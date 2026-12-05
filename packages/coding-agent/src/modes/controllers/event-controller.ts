@@ -2232,7 +2232,7 @@ export class EventController {
 					this.ctx.showPinnedError(
 						usageLimit
 							? usageLimitLabel(
-									event.message.errorMessage,
+									AIError.errorClassificationText(event.message) ?? event.message.errorMessage,
 									event.message.provider,
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
@@ -2872,6 +2872,11 @@ export class EventController {
 		// its error when the saga fails without accounting for it.
 		const model = this.ctx.viewSession.model;
 		const provider = this.#pinnedErrorMessage?.provider ?? model?.provider;
+		const pinnedClassification =
+			this.#pinnedErrorMessage?.errorMessage === event.errorMessage
+				? AIError.errorClassificationText(this.#pinnedErrorMessage)
+				: undefined;
+		const classificationText = pinnedClassification ?? event.errorMessage;
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -2879,12 +2884,12 @@ export class EventController {
 		const usageLimit =
 			event.errorId !== undefined
 				? AIError.is(event.errorId, AIError.Flag.UsageLimit)
-				: AIError.isUsageLimit(event.errorMessage);
+				: AIError.isUsageLimit(classificationText);
 		const reason = previewLine(
 			sanitizeText(
 				usageLimit
 					? usageLimitLabel(
-							event.errorMessage,
+							classificationText,
 							provider,
 							model?.provider === provider ? model?.baseUrl : undefined,
 						)

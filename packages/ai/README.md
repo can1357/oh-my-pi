@@ -564,6 +564,8 @@ if (message.stopReason === "error" || message.stopReason === "aborted") {
 }
 ```
 
+`errorMessage` holds the user-facing failure text, which may append display-only diagnostics (such as the local rejected-request dump path) or provider-specific explanations. When it does, `errorClassificationMessage` carries the underlying provider text and any response retry-after hint without those display-only additions; classification, retry timing, and credential decisions read `errorClassificationText(message)` from `@oh-my-pi/pi-ai/error` (`errorClassificationMessage ?? errorMessage`).
+
 If the provider discards partial output by returning an error message with empty `content`, the final result remains empty. Leaked-thinking healing does not reconstruct discarded blocks from earlier streaming deltas.
 
 ### Aborting Requests

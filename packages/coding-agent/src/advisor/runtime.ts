@@ -222,6 +222,7 @@ export function quarantineAdvisorUnsafeOutput(
 	message.stopDetails = undefined;
 	message.toolCallAbortMessages = undefined;
 	message.providerPayload = undefined;
+	AIError.clearErrorText(message);
 	message.errorMessage = messageText;
 	return messageText;
 }
@@ -1799,9 +1800,10 @@ export class AdvisorRuntime {
 								wip,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
+							const failureText = AIError.errorClassificationText(terminalFailure) ?? "";
 							const retryDelayMs = this.#retryDelayFor(
 								this.#consecutiveFailures,
-								`${err instanceof Error ? err.message : String(err)} ${terminalFailure?.errorMessage ?? ""}`,
+								`${err instanceof Error ? err.message : String(err)} ${failureText}`,
 							);
 							if (retryDelayMs <= 0) {
 								await Bun.sleep(0);

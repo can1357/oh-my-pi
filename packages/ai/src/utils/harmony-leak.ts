@@ -329,6 +329,7 @@ export function recoverHarmonyToolCall(
 		providerPayload: undefined,
 		stopReason: "toolUse",
 		errorMessage: undefined,
+		errorClassificationMessage: undefined,
 	};
 	return { message: cleanMessage, removed: truncated.removed };
 }

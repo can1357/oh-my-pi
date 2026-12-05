@@ -148,7 +148,23 @@ describe("AIError.finalize", () => {
 			capturedErrorResponse: { status: 403, bodyText: "Your organization has disabled this model" },
 		});
 		expect(result.message).toBe("Your organization has disabled this model");
+		expect(result.classificationMessage).toBeUndefined();
 		expect(result.status).toBe(403);
+	});
+
+	it("keeps provider rewrites in message while storing unrewritten classificationMessage", async () => {
+		const error = new AIError.ProviderHttpError("only available via cline product surfaces", 403);
+		const result = await AIError.finalize(error, { provider: "cline-pass" });
+		expect(result.message).toContain("official product surfaces");
+		expect(result.classificationMessage).toBe("only available via cline product surfaces");
+		expect(AIError.isClinePassSurfaceGateMessage(result.classificationMessage)).toBe(true);
+		expect(
+			AIError.isAuthRetryableError({
+				errorMessage: result.message,
+				errorClassificationMessage: result.classificationMessage,
+				errorStatus: result.status,
+			}),
+		).toBe(false);
 	});
 });
 

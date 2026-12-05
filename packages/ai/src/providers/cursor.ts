@@ -1629,7 +1629,7 @@ function streamCursorWithWireMode(
 				baseConversationId !== undefined &&
 				usageState !== undefined &&
 				!usageState.sawTokenDelta &&
-				isCursorConversationRejected(error, result.message) &&
+				isCursorConversationRejected(error, result.classificationMessage ?? result.message) &&
 				canRotate
 			) {
 				const rotated = crypto.randomUUID();
@@ -1650,7 +1650,7 @@ function streamCursorWithWireMode(
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
 			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
 			if (error instanceof ConnectEndStreamError) {
-				output.errorClassificationMessage = result.message;
+				output.errorClassificationMessage = result.classificationMessage ?? result.message;
 				output.errorMessage = error.diagnosticMessage;
 			}
 			stampTiming();

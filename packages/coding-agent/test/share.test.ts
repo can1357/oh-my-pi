@@ -221,7 +221,8 @@ describe("buildShareSnapshot", () => {
 					},
 				],
 				{
-					errorMessage: `boom ${secret}`,
+					errorMessage: `boom ${secret}\nraw-http-request=/tmp/dump.json`,
+					errorClassificationMessage: `boom ${secret}`,
 					providerPayload: { type: "openaiResponsesHistory", items: [{ note: "OPAQUE_REPLAY" }] },
 				},
 			),

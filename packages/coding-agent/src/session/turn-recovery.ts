@@ -837,7 +837,7 @@ export class TurnRecovery {
 			message.stopReason === "error" &&
 			AIError.retriable(id) &&
 			!this.#host.streamingEditAbortTriggered() &&
-			isUnexpectedSocketCloseMessage(message.errorMessage ?? "");
+			isUnexpectedSocketCloseMessage(AIError.errorClassificationText(message) ?? "");
 		if (!socketClosed && !AIError.isCodexSteerRejection(message) && !this.#isMidStreamTransportFailure(message, id)) {
 			this.#streamStallContinueCount = 0;
 			return false;
@@ -958,7 +958,7 @@ export class TurnRecovery {
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
-			const errorMessage = message.errorMessage || "Unknown error";
+			const errorMessage = AIError.errorClassificationText(message) || "Unknown error";
 			const parsedRetryAfterMs = this.#parseRetryAfterMsFromError(errorMessage);
 			const retryAfterMs = parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage));
 			recorded = (async (): Promise<UsageLimitOutcome> => {
@@ -1271,6 +1271,7 @@ export class TurnRecovery {
 				finalError =
 					"Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames";
 			}
+			AIError.clearErrorText(assistantMessage);
 			assistantMessage.errorMessage = finalError;
 			if (providerEmptyOutput) assistantMessage.errorId = AIError.create();
 			logger.warn(finalError, {
@@ -1671,6 +1672,7 @@ export class TurnRecovery {
 			api: activeModel.api,
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
+			errorClassificationMessage: message.errorClassificationMessage,
 			errorStatus: message.errorStatus,
 		});
 		message.errorId = id;
@@ -1678,7 +1680,7 @@ export class TurnRecovery {
 	}
 
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
-		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
+		return AIError.errorClassificationText(message)?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -1712,7 +1714,8 @@ export class TurnRecovery {
 
 		const id = this.#classifyRetryMessage(message);
 		if (message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) return true;
-		if (message.errorMessage === undefined || !Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)) {
+		const classificationText = AIError.errorClassificationText(message);
+		if (classificationText === undefined || !Object.hasOwn(GENERIC_ABORT_MESSAGES, classificationText)) {
 			return false;
 		}
 
@@ -1854,8 +1857,9 @@ export class TurnRecovery {
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
 		const id = this.#classifyRetryMessage(message);
+		const classificationText = AIError.errorClassificationText(message);
 		const genericAbort =
-			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
+			classificationText !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, classificationText);
 		const reasonlessAbort =
 			(message.stopReason === "aborted" || message.stopReason === "error") &&
 			!this.#host.abortInProgress() &&
@@ -1903,7 +1907,7 @@ export class TurnRecovery {
 	 */
 	#isMidStreamTransportFailure(message: AssistantMessage, id: number): boolean {
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
-		const errorMessage = message.errorMessage ?? "";
+		const errorMessage = AIError.errorClassificationText(message) ?? "";
 		if (STREAM_STALL_ERROR_RE.test(errorMessage)) return true;
 		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
 			return false;
@@ -1945,7 +1949,7 @@ export class TurnRecovery {
 		if (!message.content.some(block => block.type === "thinking" && block.thinking.trim().length > 0)) {
 			return false;
 		}
-		const errorMessage = message.errorMessage ?? "";
+		const errorMessage = AIError.errorClassificationText(message) ?? "";
 		return (
 			(message.provider === "openrouter" &&
 				/server_error:\s*stream closed with reason:\s*error/i.test(errorMessage)) ||
@@ -1970,7 +1974,7 @@ export class TurnRecovery {
 		if (this.#retryAttempt !== 1 || retryBudgetExhausted) return false;
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
-		if (!isUnexpectedSocketCloseMessage(message.errorMessage ?? "")) return false;
+		if (!isUnexpectedSocketCloseMessage(AIError.errorClassificationText(message) ?? "")) return false;
 		return message.content.some(
 			block =>
 				(block.type === "thinking" && block.thinking.trim().length > 0) ||
@@ -2760,6 +2764,7 @@ export class TurnRecovery {
 		const textEvidence = {
 			stopReason: message.stopReason,
 			errorMessage: message.errorMessage,
+			errorClassificationMessage: message.errorClassificationMessage,
 			errorStatus: message.errorStatus,
 		};
 		if (!AIError.isContextOverflow(textEvidence)) return false;
@@ -2921,8 +2926,9 @@ export class TurnRecovery {
 		const generation = this.#host.promptGeneration();
 		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
 		this.#retryAttempt++;
+		const abortText = AIError.errorClassificationText(message);
 		this.#genericAbortStreak =
-			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
+			abortText !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, abortText)
 				? this.#genericAbortStreak + 1
 				: 0;
 
@@ -2944,6 +2950,7 @@ export class TurnRecovery {
 			? Math.min(retrySettings.maxRetries, 1)
 			: retrySettings.maxRetries;
 		const errorMessage = message.errorMessage || "Unknown error";
+		const classificationMessage = AIError.errorClassificationText(message) || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
@@ -2962,7 +2969,7 @@ export class TurnRecovery {
 			options?.preserveFailedTurn === true ||
 			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
-		const rateLimitReason = parseRateLimitReason(errorMessage);
+		const rateLimitReason = parseRateLimitReason(classificationMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
 		// retry.rateLimitWalksChain lets it skip the signed-thinking deferral in
 		// #tryRetryModelFallback and walk the chain at once. A chain entry may sit
@@ -2976,7 +2983,7 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
-		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(classificationMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
 			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
@@ -2995,7 +3002,7 @@ export class TurnRecovery {
 				(rateLimitReason === "MODEL_CAPACITY_EXHAUSTED" &&
 					(AIError.isUsageLimitStatus(message.errorStatus) ||
 						/\b(?:429|MODEL_CAPACITY_EXHAUSTED|MODEL_CAPACITY_EXCEEDED|resource.?exhausted)\b/i.test(
-							errorMessage,
+							classificationMessage,
 						))))
 		) {
 			const reasonBackoffMs = calculateRateLimitBackoffMs(rateLimitReason);
@@ -3157,7 +3164,7 @@ export class TurnRecovery {
 					currentModel.provider,
 					this.#host.sessionId(),
 					{
-						error: message.errorClassificationMessage ?? errorMessage,
+						error: classificationMessage,
 						modelId: currentModel.id,
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
@@ -3190,7 +3197,8 @@ export class TurnRecovery {
 		// replay on the same model while same-model retries remain. Once the
 		// budget is spent, the chain keeps its last-resort consult.
 		const sameModelSteerReplay =
-			!retryBudgetExhausted && AIError.isCodexSteerRejection({ api: currentModel?.api, errorMessage });
+			!retryBudgetExhausted &&
+			AIError.isCodexSteerRejection({ api: currentModel?.api, errorMessage: classificationMessage });
 		const effectiveUsageLimitWaitMs =
 			usageLimitWaitMs ??
 			(siblingAvailabilityWaitMs === undefined
@@ -3209,7 +3217,7 @@ export class TurnRecovery {
 			retrySettings.maxDelayMs > 0 &&
 			effectiveUsageLimitWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs > retrySettings.maxDelayMs &&
-			/\bGoUsageLimitError\b/.test(errorMessage) &&
+			/\bGoUsageLimitError\b/.test(classificationMessage) &&
 			(!this.#hasReplayUnsafeOutput(message) || this.#unexecutedToolCallsReplaySafe(message));
 
 		// Fail-fast cap: if the provider asks us to wait longer than
@@ -3233,7 +3241,7 @@ export class TurnRecovery {
 		const maxDelayMs = retrySettings.maxDelayMs;
 		// An out-of-credit account has no reset to wait for. Even when the
 		// 30-minute quota heuristic fits the cap, only a fallback can recover it.
-		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, errorMessage);
+		const billingCap = !staleUsageLimit && isBillingCapUsageLimit(message.errorStatus, classificationMessage);
 		const exceedsDelayCap = (waitMs: number): boolean => {
 			const waitForUsageReset =
 				retrySettings.waitForUsageReset === true &&
@@ -3333,7 +3341,11 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					this.noteRetryFallbackCooldown(
+						currentSelector,
+						usageCooldownMs ?? parsedRetryAfterMs,
+						classificationMessage,
+					);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,

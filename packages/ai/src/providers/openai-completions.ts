@@ -2095,7 +2095,7 @@ const streamOpenAICompletionsOnce = (
 				});
 			}
 
-			output.errorMessage = undefined;
+			AIError.clearErrorText(output);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
@@ -2117,7 +2117,15 @@ const streamOpenAICompletionsOnce = (
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
+			const failure = rawMetadata
+				? {
+						...result,
+						message: `${result.message}\n${rawMetadata}`,
+						...(result.classificationMessage === undefined
+							? {}
+							: { classificationMessage: `${result.classificationMessage}\n${rawMetadata}` }),
+					}
+				: result;
 			failStream(stream, output, failure, startTime, firstTokenTime);
 		}
 	})();

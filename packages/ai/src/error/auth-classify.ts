@@ -1,5 +1,6 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import { ProviderHttpError } from "./classes";
+import { errorClassificationTextFromRecord } from "./error-text";
 import {
 	classify,
 	Flag,
@@ -45,8 +46,8 @@ function upstreamFailure(error: unknown): { status: number | undefined; message:
 		if (httpStatus === undefined && "errorStatus" in error && typeof error.errorStatus === "number") {
 			httpStatus = error.errorStatus;
 		}
-		if (message === undefined && "errorMessage" in error && typeof error.errorMessage === "string") {
-			message = error.errorMessage;
+		if (message === undefined) {
+			message = errorClassificationTextFromRecord(error);
 		}
 	}
 	return { status: httpStatus ?? (message ? extractHttpStatusFromError({ message }) : undefined), message };
@@ -69,11 +70,8 @@ const INVALIDATED_OAUTH_TOKEN_PATTERN = /\binvalidated oauth token\b/i;
 
 /** Whether an upstream response explicitly says the supplied OAuth bearer was invalidated. */
 export function isInvalidatedOAuthTokenError(error: unknown): boolean {
-	if (typeof error === "object" && error !== null && "errorMessage" in error) {
-		const errorMessage =
-			"errorClassificationMessage" in error ? error.errorClassificationMessage : error.errorMessage;
-		if (typeof errorMessage === "string" && INVALIDATED_OAUTH_TOKEN_PATTERN.test(errorMessage)) return true;
-	}
+	const errorMessage = errorClassificationTextFromRecord(error);
+	if (errorMessage !== undefined && INVALIDATED_OAUTH_TOKEN_PATTERN.test(errorMessage)) return true;
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
 	return message !== undefined && INVALIDATED_OAUTH_TOKEN_PATTERN.test(message);
 }

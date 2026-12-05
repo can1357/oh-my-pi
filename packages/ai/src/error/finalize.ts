@@ -8,7 +8,7 @@ import {
 } from "../utils/http-inspector";
 import { stripRetryAfterHint } from "../utils/retry-after";
 import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
-import { formatMessage } from "./format";
+import { formatErrorParts } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
@@ -38,10 +38,15 @@ export interface FinalizeResult {
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
 	/**
-	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
+	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatErrorParts}.
 	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
 	 */
 	message: string;
+	/**
+	 * Recovery-classification text (without local request-dump lines or user-facing rewrites)
+	 * when it differs from `message`. Stored as `AssistantMessage.errorClassificationMessage`.
+	 */
+	classificationMessage?: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
 }
@@ -62,25 +67,43 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	let message: string;
+	let classificationMessage: string | undefined;
 	try {
 		const localReason = opts.abortTracker?.getLocalAbortReason();
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
+		const abortMessage = localReason?.message ?? callerReason;
+		if (abortMessage !== undefined) {
+			message = abortMessage;
+		} else {
+			const formatted = await formatErrorParts(error, opts);
+			message = formatted.message;
+			classificationMessage = formatted.classificationMessage;
+		}
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
+		classificationMessage = undefined;
 	}
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
-	const withoutDump = stripRawHttpRequestDiagnostics(message);
-	const cause = stripRetryAfterHint(withoutDump);
+	const classificationBase = classificationMessage ?? message;
+	const cause = stripRetryAfterHint(classificationBase);
 	let blankUsageLimit = false;
 	if (!cause.trim()) {
 		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
 		// throttle, which stays transient like a worded 429.
-		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
+		blankUsageLimit = cause === classificationBase && isUsageLimitOutcome(currentStatus, cause);
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
-		message = `${description}${message.slice(cause.length)}`;
+		const describedClassification = `${description}${classificationBase.slice(cause.length)}`;
+		if (classificationMessage === undefined) {
+			message = describedClassification;
+		} else {
+			classificationMessage = describedClassification;
+			const displayCause = stripRetryAfterHint(stripRawHttpRequestDiagnostics(message));
+			if (!displayCause.trim()) {
+				message = `${description}${message.slice(displayCause.length)}`;
+			}
+		}
 	}
 
 	// A captured status is transport context for the original error. Put it at
@@ -95,6 +118,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		model: opts.model,
 		errorId: classify(classificationError, opts.api),
 		errorMessage: message,
+		errorClassificationMessage: classificationMessage,
 		errorStatus: currentStatus,
 	});
 
@@ -103,6 +127,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
+		...(classificationMessage === undefined ? {} : { classificationMessage }),
 		modelScoped: isModelScopedLimit(error),
 	};
 }

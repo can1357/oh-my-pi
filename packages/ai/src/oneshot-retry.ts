@@ -195,7 +195,7 @@ export async function retryTransientCompletion(
 				? thrown instanceof Error
 					? thrown.message
 					: String(thrown)
-				: ((message as AssistantMessage).errorMessage ?? "unknown error");
+				: (AIError.errorClassificationText(message as AssistantMessage) ?? "unknown error");
 		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
 		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {

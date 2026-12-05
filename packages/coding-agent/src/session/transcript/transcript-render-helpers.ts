@@ -48,6 +48,7 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 		content,
 		stopReason: "stop",
 		errorMessage: undefined,
+		errorClassificationMessage: undefined,
 		retryRecovery: undefined,
 	});
 

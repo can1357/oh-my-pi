@@ -8,6 +8,7 @@ import {
 	ProviderHttpError,
 	STREAM_ENVELOPE_ERROR_PREFIX,
 } from "./classes";
+import { errorClassificationText, errorClassificationTextFromRecord } from "./error-text";
 import {
 	is402BillingCapBody,
 	isAccountScopedCapText,
@@ -206,12 +207,13 @@ export function isResponsesRequestBodyReadTimeout(message: {
 	api?: Api;
 	errorStatus?: number;
 	errorMessage?: string;
+	errorClassificationMessage?: string;
 	requestBodyReadTimeoutFullReplay?: boolean;
 }): boolean {
 	return (
 		message.api === "openai-responses" &&
 		message.requestBodyReadTimeoutFullReplay === true &&
-		isRequestBodyReadTimeout(message.errorStatus, message.errorMessage)
+		isRequestBodyReadTimeout(message.errorStatus, errorClassificationText(message))
 	);
 }
 
@@ -227,10 +229,14 @@ export const CODEX_NATIVE_LANE_STEER_REJECTED_CODE = "unsupported_native_infligh
  * rejection answers our own `response.steer`, not the model's health: the
  * provider stops steering the session, so the same model replays cleanly.
  */
-export function isCodexSteerRejection(message: { api?: Api; errorMessage?: string }): boolean {
+export function isCodexSteerRejection(message: {
+	api?: Api;
+	errorMessage?: string;
+	errorClassificationMessage?: string;
+}): boolean {
 	return (
 		message.api === "openai-codex-responses" &&
-		message.errorMessage?.includes(`code=${CODEX_NATIVE_LANE_STEER_REJECTED_CODE}`) === true
+		errorClassificationText(message)?.includes(`code=${CODEX_NATIVE_LANE_STEER_REJECTED_CODE}`) === true
 	);
 }
 
@@ -295,10 +301,15 @@ const COMPACTION_CONTENT_MISMATCH_PATTERN = /\bcompaction_content_mismatch\b/i;
  */
 export function isSignedContentRejection(
 	api: Api | undefined,
-	message: { readonly errorStatus?: number; readonly errorId?: number; readonly errorMessage?: string },
+	message: {
+		readonly errorStatus?: number;
+		readonly errorId?: number;
+		readonly errorMessage?: string;
+		readonly errorClassificationMessage?: string;
+	},
 ): boolean {
 	if (api !== "anthropic-messages") return false;
-	const text = message.errorMessage ?? "";
+	const text = errorClassificationText(message) ?? "";
 	if (message.errorStatus !== 400 && message.errorId !== 400 && !text.startsWith("400 ")) return false;
 	return IMMUTABLE_LATEST_THINKING_PATTERN.test(text) || COMPACTION_CONTENT_MISMATCH_PATTERN.test(text);
 }
@@ -920,8 +931,8 @@ export function classify(error: unknown, api?: Api): number {
 		} else if (typeof link === "object") {
 			if ("message" in link && typeof link.message === "string") {
 				linkMessage = link.message;
-			} else if ("errorMessage" in link && typeof link.errorMessage === "string") {
-				linkMessage = link.errorMessage;
+			} else {
+				linkMessage = errorClassificationTextFromRecord(link);
 			}
 		}
 
@@ -960,8 +971,7 @@ function codexChatGPTAccountPolicyModel(error: unknown, depth = 0): string | und
 	if (depth > 6) return undefined;
 	if (typeof error === "string") return codexChatGPTAccountPolicyModelFromText(error);
 	if (!error || typeof error !== "object") return undefined;
-	const errorMessage =
-		"errorMessage" in error && typeof error.errorMessage === "string" ? error.errorMessage : undefined;
+	const errorMessage = errorClassificationTextFromRecord(error);
 	const message = "message" in error && typeof error.message === "string" ? error.message : undefined;
 	const direct =
 		(errorMessage ? codexChatGPTAccountPolicyModelFromText(errorMessage) : undefined) ??
@@ -982,11 +992,8 @@ function isCodexChatGPTAccountPolicyError(error: unknown, provider: string, mode
 function anthropicModelNotFoundId(error: unknown, depth = 0): string | undefined {
 	if (depth > 6 || !error || typeof error !== "object") return undefined;
 	const message =
-		"errorMessage" in error && typeof error.errorMessage === "string"
-			? error.errorMessage
-			: "message" in error && typeof error.message === "string"
-				? error.message
-				: undefined;
+		errorClassificationTextFromRecord(error) ??
+		("message" in error && typeof error.message === "string" ? error.message : undefined);
 	if (status(error) === 404 && message !== undefined) {
 		const body = parseJsonBody(message);
 		if (body?.type === "error") {
@@ -1028,10 +1035,7 @@ function antigravityCliUnknownModelId(error: unknown, depth = 0): string | undef
 	if (depth > 6) return undefined;
 	if (typeof error === "string") return AGY_UNKNOWN_MODEL.exec(error.trim())?.[1];
 	if (!error || typeof error !== "object") return undefined;
-	for (const text of [
-		"errorMessage" in error ? error.errorMessage : undefined,
-		"message" in error ? error.message : undefined,
-	]) {
+	for (const text of [errorClassificationTextFromRecord(error), "message" in error ? error.message : undefined]) {
 		const id = typeof text === "string" ? AGY_UNKNOWN_MODEL.exec(text.trim())?.[1] : undefined;
 		if (id !== undefined) return id;
 	}
@@ -1056,10 +1060,7 @@ function perUserQuotaDeniedModelId(error: unknown, depth = 0): string | undefine
 	if (depth > 6) return undefined;
 	if (typeof error === "string") return PER_USER_QUOTA_MODEL_DENIAL_PATTERN.exec(error)?.[1];
 	if (!error || typeof error !== "object") return undefined;
-	for (const text of [
-		"errorMessage" in error ? error.errorMessage : undefined,
-		"message" in error ? error.message : undefined,
-	]) {
+	for (const text of [errorClassificationTextFromRecord(error), "message" in error ? error.message : undefined]) {
 		const id = typeof text === "string" ? PER_USER_QUOTA_MODEL_DENIAL_PATTERN.exec(text)?.[1] : undefined;
 		if (id !== undefined) return id;
 	}
@@ -1071,11 +1072,8 @@ function isCursorPlanAccountPolicyError(error: unknown, provider: string, depth 
 	if (provider !== "cursor" || depth > 6) return false;
 	if (typeof error === "string") return isCursorPlanPolicyText(error);
 	if (!error || typeof error !== "object") return false;
-	if (
-		"errorMessage" in error &&
-		typeof error.errorMessage === "string" &&
-		isCursorPlanPolicyText(error.errorMessage)
-	) {
+	const errorMessage = errorClassificationTextFromRecord(error);
+	if (errorMessage !== undefined && isCursorPlanPolicyText(errorMessage)) {
 		return true;
 	}
 	if ("message" in error && typeof error.message === "string" && isCursorPlanPolicyText(error.message)) return true;
@@ -1227,7 +1225,7 @@ export function classifyMessage(message: {
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
 	const existingOverflowOnly =
 		existingId !== undefined && is(existingId, Flag.ContextOverflow) && !is(existingId, Flag.PayloadRejected);
-	const classificationMessage = message.errorClassificationMessage ?? message.errorMessage;
+	const classificationMessage = errorClassificationText(message);
 	const textId = classifyText(
 		classificationMessage,
 		currentStatus,
@@ -1267,7 +1265,7 @@ export function attach<E extends object>(error: E, id: number): E {
 /** Overflow-classification evidence, including errors received before token usage is available. */
 export interface ContextOverflowMessage extends Pick<
 	AssistantMessage,
-	"errorId" | "errorStatus" | "stopReason" | "errorMessage"
+	"errorId" | "errorStatus" | "stopReason" | "errorMessage" | "errorClassificationMessage"
 > {
 	readonly usage?: Pick<Usage, "input" | "cacheRead" | "cacheWrite" | "contextTokens">;
 }
@@ -1291,13 +1289,13 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
-	if (message.stopReason !== "error" || !message.errorMessage || !matchesOverflowText(message.errorMessage)) {
+	const text = errorClassificationText(message);
+	if (message.stopReason !== "error" || !text || !matchesOverflowText(text)) {
 		return false;
 	}
 	// A rate-limit status (field, raw-status id, or the text's own "429") vetoes
 	// the text arm, as in classifyText: "tokens" wording on a 429/402 is a throughput cap.
-	const errorStatus =
-		message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: message.errorMessage });
+	const errorStatus = message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: text });
 	return !isUsageLimitStatus(errorStatus);
 }
 
@@ -1305,9 +1303,9 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
  *  Callers with local headroom should skip compaction when this returns true. */
 export function isPayloadRejection(message: AssistantMessage): boolean {
 	if (is(message.errorId, Flag.PayloadRejected)) return true;
-	const { errorMessage } = message;
-	if (message.stopReason !== "error" || !errorMessage) return false;
-	return matchesPayloadRejectionText(errorMessage);
+	const text = errorClassificationText(message);
+	if (message.stopReason !== "error" || !text) return false;
+	return matchesPayloadRejectionText(text);
 }
 
 /** Dual-flagged 413 (PayloadRejected + ContextOverflow) with no provider-reported token excess (#9235).

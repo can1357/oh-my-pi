@@ -124,6 +124,31 @@ describe("EventController error banner", () => {
 		);
 	});
 
+	it("ignores local dump paths in errorMessage when reading usage-limit reset hints", async () => {
+		const errorClassificationMessage = "Usage limit reached";
+		const dumpLine = "raw-http-request=/home/retry-after-ms=3600000/.omp/logs/1.json";
+		const errorMessage = `${errorClassificationMessage}\n${dumpLine}`;
+		const message = errorReply(errorMessage, {
+			provider: "anthropic",
+			errorClassificationMessage,
+			errorId: AIError.create(AIError.Flag.UsageLimit),
+		});
+		const { controller, ctx, showPinnedError } = await endedOn(message);
+		expect(showPinnedError).toHaveBeenCalledWith("Anthropic account usage limit reached");
+		await emit(controller, "auto_retry_start", {
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 5_000,
+			errorMessage,
+			errorId: message.errorId,
+		});
+		const expectedReason = "Anthropic account usage limit reached";
+		expect(ctx.showWorking).toHaveBeenCalledWith(
+			"retry",
+			expect.objectContaining({ variant: expect.objectContaining({ reason: expectedReason }) }),
+		);
+	});
+
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
 		const { controller, showPinnedError, setErrorPinned } = await endedOn(emptyOutputError());
 

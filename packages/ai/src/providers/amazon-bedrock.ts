@@ -1106,7 +1106,15 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
-			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
+			// The thinking-block diagnostic is omp's local text: shown, never classified.
+			const failure = diagnostics
+				? {
+						...result,
+						message: result.message + diagnostics,
+						classificationMessage: result.classificationMessage ?? result.message,
+					}
+				: result;
+			failStream(stream, output, failure, startTime, firstTokenTime);
 		}
 	})();
 

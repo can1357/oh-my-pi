@@ -292,6 +292,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		expect(result.errorMessage).toContain(message);
 	});
 
+	// A Connect end-stream error's decoded details stay in the displayed
+	// `errorMessage`; decisions read `errorClassificationMessage`.
 	it.each([
 		["a standard detail value", "value", "quota exceeded for request field tools"],
 		["an appended debug diagnostic", "debug", "quota exceeded for this account"],
@@ -300,6 +302,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const { result } = await run(afterTurn(connectEnd("invalid_argument", "Error", [detail])));
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain(text);
+		expect(result.errorClassificationMessage).toBe("Connect error invalid_argument: Error");
+		expect(AIError.errorClassificationText(result)).toBe("Connect error invalid_argument: Error");
 		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
 	});
 
@@ -316,6 +320,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const { result } = await run(afterTurn(connectEnd("unavailable", "Error", [detail])));
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("Unable to reach the model provider");
+		expect(result.errorClassificationMessage).toBe("Connect error unavailable: Error");
+		expect(AIError.errorClassificationText(result)).toBe("Connect error unavailable: Error");
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(isRetryable);
 	});
 

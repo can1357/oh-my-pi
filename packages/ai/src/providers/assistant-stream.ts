@@ -3,6 +3,7 @@
  * the empty message they accumulate into, the timing stamps, and the terminal
  * `done` / `error` events that close the stream.
  */
+import { errorClassificationText } from "../error/error-text";
 import { ProviderResponseError, type ProviderResponseErrorKind } from "../error/provider";
 import type { FinalizeResult } from "../error/finalize";
 import type { Api, AssistantMessage, StopReason } from "../types";
@@ -45,6 +46,8 @@ export function applyFinalizeResult(output: AssistantMessage, result: FinalizeRe
 	output.errorStatus = result.status;
 	output.errorId = result.id;
 	output.errorMessage = result.message;
+	if (result.classificationMessage === undefined) delete output.errorClassificationMessage;
+	else output.errorClassificationMessage = result.classificationMessage;
 	if (result.modelScoped) output.errorModelScoped = true;
 }
 
@@ -58,7 +61,10 @@ export function assertStreamSucceeded(
 	kind: ProviderResponseErrorKind,
 ): asserts output is AssistantMessage & { stopReason: Extract<StopReason, "stop" | "length" | "toolUse"> } {
 	if (output.stopReason === "aborted" || output.stopReason === "error") {
-		throw new ProviderResponseError(output.errorMessage ?? "An unknown error occurred", { provider, kind });
+		throw new ProviderResponseError(errorClassificationText(output) ?? "An unknown error occurred", {
+			provider,
+			kind,
+		});
 	}
 }
 

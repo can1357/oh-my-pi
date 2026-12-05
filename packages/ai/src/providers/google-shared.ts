@@ -526,7 +526,7 @@ function resetGoogleStreamOutputForRetry(output: AssistantMessage): void {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	output.stopReason = "stop";
-	output.errorMessage = undefined;
+	AIError.clearErrorText(output);
 	output.timestamp = Date.now();
 }
 

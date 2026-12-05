@@ -2267,7 +2267,8 @@ export class SessionAdvisors {
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
 
 		const currentModel = advisor.agent.state.model;
-		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
+		const message =
+			AIError.errorClassificationText(assistantFailure) ?? (error instanceof Error ? error.message : String(error));
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,

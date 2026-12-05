@@ -168,7 +168,10 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
 				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
+					new FinalizedProviderStreamError(
+						AIError.errorClassificationText(failedMessage) ?? "",
+						failedMessage.errorStatus,
+					),
 				);
 
 			let delayMs: number | undefined;

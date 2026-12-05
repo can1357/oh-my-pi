@@ -3607,7 +3607,7 @@ export class SessionMaintenance {
 		// compaction availability) so both the media-exclusion decision below and
 		// the terminal dead-end check further down agree with each other.
 		const explicitMediaRejection =
-			payloadRejection && hasExplicitMediaRejectionEvidence(assistantMessage.errorMessage);
+			payloadRejection && hasExplicitMediaRejectionEvidence(AIError.errorClassificationText(assistantMessage));
 		// `payloadRejection` alone is not sufficient reason to exclude media
 		// compaction methods (snapcompact): a *usage-backed* overflow proves the
 		// rejection is a genuine token-context problem, not a byte/media budget

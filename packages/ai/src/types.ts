@@ -1514,8 +1514,14 @@ export interface AssistantMessage {
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
 	stopDetails?: StopDetails | null;
+	/** User-facing failure text; may include display-only diagnostics such as a local request-dump path or provider explanation. */
 	errorMessage?: string;
-	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
+	/**
+	 * Stable recovery-classification text when `errorMessage` includes display-only
+	 * diagnostics (local request-dump paths, provider explanations, diagnostics).
+	 * Holds the failure's text plus any header-derived retry hint; decisions read it
+	 * through `errorClassificationText`.
+	 */
 	errorClassificationMessage?: string;
 	/** True only when an exact request-body-read timeout failed on a full Responses replay, not a previous-response delta. */
 	requestBodyReadTimeoutFullReplay?: boolean;

@@ -161,16 +161,27 @@ export async function pruneHttpRequestDumps(dir: string, retention: HttpRequestD
 	}
 }
 
+/**
+ * Provider error text with any captured response body folded in and the
+ * response's retry-after hint appended, without local request-dump lines.
+ */
+export function formatErrorMessageWithCapturedBody(
+	error: unknown,
+	capturedErrorResponse?: CapturedHttpErrorResponse,
+): string {
+	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
+	const body = captured
+		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
+		: errorMessageText(error);
+	return appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
+}
+
 export async function finalizeErrorMessage(
 	error: unknown,
 	rawRequestDump: RawHttpRequestDump | undefined,
 	capturedErrorResponse?: CapturedHttpErrorResponse,
 ): Promise<string> {
-	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
-	const body = captured
-		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
-		: errorMessageText(error);
-	const message = appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
+	const message = formatErrorMessageWithCapturedBody(error, capturedErrorResponse);
 	return appendRawHttpRequestDumpFor400(message, error, rawRequestDump);
 }
 
@@ -244,18 +255,22 @@ const CLINE_PASS_MODEL_NOT_FOUND_PATTERN = /model not found/i;
  *        means Cline's gate policy changed; the classifier exempts it from
  *        credential rotation (sibling keys fail identically).
  */
-export function rewriteClinePassError(errorMessage: string, provider: string): string {
+export function rewriteClinePassError(
+	errorMessage: string,
+	provider: string,
+	classificationMessage: string = errorMessage,
+): string {
 	if (provider !== "cline-pass") return errorMessage;
-	if (CLINE_PASS_NOT_SUBSCRIBED_PATTERN.test(errorMessage)) {
+	if (CLINE_PASS_NOT_SUBSCRIBED_PATTERN.test(classificationMessage)) {
 		return 'This model requires a ClinePass subscription. Free-tier models (marked "(free)" in the picker) work with any Cline account.';
 	}
-	if (CLINE_PASS_ORG_ACCOUNT_PATTERN.test(errorMessage)) {
+	if (CLINE_PASS_ORG_ACCOUNT_PATTERN.test(classificationMessage)) {
 		return "ClinePass is unavailable for organization accounts: individual inference subscriptions are personal-plan only. Log in with a personal Cline API key.";
 	}
-	if (AIError.isClinePassSurfaceGateMessage(errorMessage)) {
+	if (AIError.isClinePassSurfaceGateMessage(classificationMessage)) {
 		return "Cline restricts this model to its official product surfaces and the mirrored CLI client identity was not accepted. Pick another model with /model and report the regression — the header mirror may need updating.";
 	}
-	if (CLINE_PASS_MODEL_NOT_FOUND_PATTERN.test(errorMessage)) {
+	if (CLINE_PASS_MODEL_NOT_FOUND_PATTERN.test(classificationMessage)) {
 		return "Cline removed this model from the roster since it was selected. Pick another with /model — the roster refreshes automatically while your API key is configured.";
 	}
 	return errorMessage;

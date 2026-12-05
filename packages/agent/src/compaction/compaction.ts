@@ -715,7 +715,7 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
  * message-based check is still required upstream — see issue #986.
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
-	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
+	const text = `${prefix}: ${AIError.errorClassificationText(response) || "Unknown error"}`;
 	return response.errorStatus === undefined
 		? new Error(text)
 		: new AIError.ProviderHttpError(text, response.errorStatus);
@@ -723,7 +723,7 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
 	if (response.errorStatus !== 400) return false;
-	const message = response.errorMessage ?? "";
+	const message = AIError.errorClassificationText(response) ?? "";
 	return /\btool_choice\b/i.test(message) && /\bauto\b/i.test(message) && /\bsupported\b/i.test(message);
 }
 

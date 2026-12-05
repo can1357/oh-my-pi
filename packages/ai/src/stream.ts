@@ -648,8 +648,9 @@ type AuthRetryFailure = {
 
 function extractStatusFromAssistantError(message: AssistantMessage): number | undefined {
 	if (message.errorStatus !== undefined) return message.errorStatus;
-	if (!message.errorMessage) return undefined;
-	return AIError.status({ message: message.errorMessage });
+	const text = AIError.errorClassificationText(message);
+	if (!text) return undefined;
+	return AIError.status({ message: text });
 }
 
 function isRetryableUpstreamError(
@@ -687,7 +688,7 @@ function isRetryableUpstreamError(
 }
 
 function createAssistantAuthError(message: AssistantMessage): Error {
-	const text = message.errorMessage ?? "Provider authentication failed";
+	const text = AIError.errorClassificationText(message) ?? "Provider authentication failed";
 	const status = extractStatusFromAssistantError(message);
 	const error =
 		status === undefined
@@ -882,7 +883,7 @@ function streamSimpleRequest<TApi extends Api>(
 							model,
 							event.error,
 							extractStatusFromAssistantError(event.error),
-							event.error.errorMessage,
+							AIError.errorClassificationText(event.error),
 						)
 					) {
 						return {

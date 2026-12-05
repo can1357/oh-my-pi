@@ -47,7 +47,7 @@ This is not context-overflow or payload-rejection handling and does not establis
    - the error is an account-scoped policy denial eligible for credential rotation
    - the normalized `AIError` classification is retryable (including stale Responses replay, transient transport/provider failures, and usage limits)
 
-Retry classification runs through `AIError.classifyMessage(...)`, using the persisted `errorId`/status when present and augmenting it from provider-aware message classification. It is not solely a regex policy, although legacy/string-only provider failures still use text classification.
+Retry classification runs through `AIError.classifyMessage(...)`, using the persisted `errorId`/status when present and augmenting it from provider-aware message classification. It is not solely a regex policy, although legacy/string-only provider failures still use text classification. Every retry and recovery decision reads `AIError.errorClassificationText(message)` (`errorClassificationMessage ?? errorMessage`) rather than `errorMessage` directly, so display-only additions — local rejected-request dump paths under the logs directory, provider explanations, and diagnostics — remain visible to users without steering classification, overflow checks, retry timing, or credential rotation.
 
 Retry additionally requires no replay-unsafe output: committed non-whitespace visible text, images, tool calls, and Anthropic server-tool blocks normally prevent replay. Thinking-only and whitespace-only partials are safe to discard and retry. Classifier refusals use the same veto.
 

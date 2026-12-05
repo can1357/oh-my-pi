@@ -5462,6 +5462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			const message = event.message as AssistantMessage;
 			if (this.#planInternalAbortPending) {
+				AIError.clearErrorText(message);
 				message.errorMessage = SILENT_ABORT_MARKER;
 				message.errorId = AIError.create(AIError.Flag.SilentAbort);
 				this.#planInternalAbortPending = false;
@@ -5834,12 +5835,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
 			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
 				const errorId = AIError.classifyMessage(msg);
-				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
+				const errorText = AIError.errorClassificationText(msg);
+				const isConcurrencyCap = AIError.parseRateLimitReason(errorText ?? "") === "CONCURRENT_LIMIT";
 				if (
 					AIError.is(errorId, AIError.Flag.AuthFailed) &&
 					!AIError.is(errorId, AIError.Flag.UsageLimit) &&
 					!isConcurrencyCap &&
-					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, msg.errorMessage)
+					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, errorText)
 				) {
 					await this.#modelRegistry.authStorage.credentials.remove("github-copilot");
 				}

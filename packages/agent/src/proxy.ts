@@ -14,6 +14,7 @@ import {
 	type StopReason,
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
+import { clearErrorText } from "@oh-my-pi/pi-ai/error";
 import {
 	clearStreamingPartialJson,
 	kStreamingPartialJson,
@@ -196,6 +197,7 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 			const errorMessage = error instanceof Error ? error.message : String(error);
 			const reason = options.signal?.aborted ? "aborted" : "error";
 			partial.stopReason = reason;
+			clearErrorText(partial);
 			partial.errorMessage = errorMessage;
 			// Disconnect/abort path: no terminal event ran, so trailing
 			// throttled deltas never reached content.arguments. Finalize
@@ -256,7 +258,7 @@ function processProxyEvent(
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			};
-			partial.errorMessage = undefined;
+			clearErrorText(partial);
 			partial.errorId = undefined;
 			partial.duration = undefined;
 			(partial as { stopReason?: string }).stopReason = undefined;

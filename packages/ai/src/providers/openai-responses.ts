@@ -1468,7 +1468,7 @@ const streamOpenAIResponsesOnce = (
 					output.content.length = 0;
 					output.responseId = undefined;
 					output.upstreamProvider = undefined;
-					output.errorMessage = undefined;
+					AIError.clearErrorText(output);
 					output.errorStatus = undefined;
 					output.errorId = undefined;
 					output.stopDetails = undefined;
@@ -1578,12 +1578,20 @@ const streamOpenAIResponsesOnce = (
 				capturedErrorResponse,
 			});
 			applyFinalizeResult(output, result);
-			if (AIError.isRequestBodyReadTimeout(result.status, result.message) && lastSubmittedRequestWasFullReplay) {
+			if (
+				AIError.isRequestBodyReadTimeout(result.status, result.classificationMessage ?? result.message) &&
+				lastSubmittedRequestWasFullReplay
+			) {
 				output.requestBodyReadTimeoutFullReplay = true;
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
+			if (rawMetadata) {
+				output.errorMessage += `\n${rawMetadata}`;
+				if (output.errorClassificationMessage !== undefined) {
+					output.errorClassificationMessage += `\n${rawMetadata}`;
+				}
+			}
 		} finally {
 			webSocketLease?.release();
 		}

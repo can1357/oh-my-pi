@@ -2888,11 +2888,12 @@ function recoverTransientErrorToolTurn(
 		if (tool.customWireName !== undefined) availableToolNames.add(tool.customWireName);
 	}
 	if (!toolCalls.every(toolCall => availableToolNames.has(toolCall.name))) return message;
-	const errorText = `${message.errorMessage ?? ""}\n${message.stopDetails?.explanation ?? ""}`;
+	const classificationText = AIError.errorClassificationText(message);
+	const errorText = `${classificationText ?? ""}\n${message.stopDetails?.explanation ?? ""}`;
 	if (
 		!AIError.isStreamReadErrorText(errorText) &&
 		!AIError.isStreamEnvelopeErrorText(errorText) &&
-		!AIError.isTransientStreamParseError(message.errorMessage) &&
+		!AIError.isTransientStreamParseError(classificationText) &&
 		!AIError.isTransientStreamParseError(message.stopDetails?.explanation)
 	)
 		return message;
@@ -2908,6 +2909,7 @@ function recoverTransientErrorToolTurn(
 						explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
 					},
 		errorMessage: undefined,
+		errorClassificationMessage: undefined,
 		errorId: undefined,
 		errorStatus: undefined,
 	};
