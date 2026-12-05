@@ -545,6 +545,8 @@ export class TranscriptPresenter {
 			: !builtIn && registered
 				? defaultPresenter
 				: undefined;
+		// A streamed call's id can change once the provider settles it (`rename`): actions name the current one.
+		const presentedId = signal(spec.id);
 		const call = new ToolCall({
 			id: spec.id,
 			name: spec.name,
@@ -559,13 +561,12 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 			// The built-in `ask` offers Change answer on an answered form.
 			...(spec.name === "ask" && builtIn && this.#host.onToolAction
-				? { onAction: (act: string) => this.#host.onToolAction?.(act, spec.id) }
+				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek()) }
 				: {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
-		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one

@@ -1832,9 +1832,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			openSpotlight: (spotlight, reduced) => void this.#showSpotlightSheet(spotlight, reduced),
 			onAssistantAction: (act, message, copyText) => this.#onTranscriptAction(act, message, copyText),
-			// Change answer acts on the main session: the cards of a focused agent or fork offer none.
+			// Change answer acts on this process's main session: the cards of a focused agent or fork, and
+			// a collab guest's (the host owns that session's tree), offer none.
 			get onToolAction() {
-				if (host.#focusController.target !== undefined) return undefined;
+				if (host.#focusController.target !== undefined || host.collabGuest) return undefined;
 				return (act: string, toolCallId: string) => {
 					if (act === ASK_REANSWER_ACTION) void host.#selectorController.changeAskAnswer(toolCallId);
 				};
