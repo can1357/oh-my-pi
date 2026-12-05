@@ -469,22 +469,26 @@ function distinctJobIds(jobIds: string[]): string[] {
  */
 const MAX_LISTED_JOB_HOLDERS = 8;
 
-/** Label of jobs registered without an owner; an agent id never holds a space, so it cannot collide with one. */
-const NO_OWNER_LABEL = "no owner";
-
-/** `Main 20, Scout 12, 3 more`: running jobs per owner, most first, then by name. Built only for a refusal. */
+/**
+ * `Main 20, Scout 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by name. Jobs registered
+ * without an owner are counted in a clause of their own after the holders, never as a holder an owner id could match.
+ * Built only for a refusal.
+ */
 function formatJobHolders(jobs: Iterable<AsyncJob>): string {
-	const holders = new Map<string | undefined, number>();
+	const holders = new Map<string, number>();
+	let ownerless = 0;
 	for (const job of jobs) {
-		if (job.status === "running" && !job.queued) holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
+		if (job.status !== "running" || job.queued) continue;
+		if (job.ownerId === undefined) ownerless++;
+		else holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
 	}
-	const sorted = [...holders]
-		.map(([holder, count]) => [holder ?? NO_OWNER_LABEL, count] as const)
-		.sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
+	const sorted = [...holders].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
 	const listed = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${holder} ${count}`);
 	const rest = sorted.length - listed.length;
 	if (rest > 0) listed.push(`${rest} more`);
-	return listed.join(", ");
+	if (ownerless === 0) return listed.join(", ");
+	const apart = `${ownerless} without an owner`;
+	return listed.length > 0 ? `${listed.join(", ")}; ${apart}` : apart;
 }
 
 export class AsyncJobManager implements AsyncJobManagerApi {

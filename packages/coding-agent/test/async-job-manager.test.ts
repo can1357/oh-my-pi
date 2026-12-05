@@ -393,8 +393,8 @@ describe("AsyncJobManager", () => {
 		manager.register("bash", "a", hold, { ownerId: "Scout" });
 		manager.register("bash", "b", hold, { ownerId: "Main" });
 		manager.register("task", "c", hold, { ownerId: "Main" });
-		// An agent may be named like the label of ownerless jobs; the two must stay apart.
-		manager.register("bash", "d", hold, { ownerId: "unowned" });
+		// An owner id is any string, so an agent may even be named "no owner": the ownerless job must stay apart.
+		manager.register("bash", "d", hold, { ownerId: "no owner" });
 		manager.register("bash", "e", hold);
 
 		let refusal = "";
@@ -404,9 +404,22 @@ describe("AsyncJobManager", () => {
 			refusal = error instanceof Error ? error.message : String(error);
 		}
 		expect(refusal).toStartWith("Background job limit reached (5).");
-		const holders = refusal.match(/Running: (.*?)\./)?.[1]?.split(", ");
-		// Most jobs first, then by name.
-		expect(holders).toEqual(["Main 2", "no owner 1", "Scout 1", "unowned 1"]);
+		const [, holders, ownerless] = refusal.match(/Running: (.*?)(?:; (\d+) without an owner)?\. Wait/) ?? [];
+		// Most jobs first, then by name; the ownerless job is counted after the holders, never as one of them.
+		expect(holders?.split(", ")).toEqual(["Main 2", "no owner 1", "Scout 1"]);
+		expect(ownerless).toBe("1");
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
+	test("counts only the ownerless jobs when no running job has an owner", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "a", hold);
+		manager.register("bash", "b", hold);
+		expect(() => manager.register("bash", "c", async () => "c")).toThrow("Running: 2 without an owner. Wait");
 		await manager.dispose({ timeoutMs: 100 });
 	});
 
