@@ -573,15 +573,23 @@ A call that reaches the provider is billed to the session, counted against its c
 
 A judgment is a probability, not an enforcement check. Use it for hints and labels, not as a security boundary.
 
+Keep the questions in a JSON file beside the extension and load them with `judgeQuestions`, the same shape OMP's own judged features use:
+
+```json
+{ "transient": { "instructions": "Do failures of this tool usually clear on a retry?" } }
+```
+
 ```ts
 // Advisory: the hint goes to the model and never blocks a call. Only the tool name reaches the judge.
+import { judgeQuestions } from "@oh-my-pi/pi-ai";
+import questionFile from "./retry-hint.json" with { type: "json" };
+
+const QUESTIONS = judgeQuestions(questionFile);
+
 pi.on("tool_result", async (event, ctx) => {
 	const judge = ctx.judge?.("retry-hint");
 	if (!judge || !event.isError) return;
-	const { answers } = await judge.judge({
-		state: { tool: event.toolName },
-		questions: { transient: { type: "noul", instructions: "Do failures of this tool usually clear on a retry?" } },
-	});
+	const { answers } = await judge.judge({ state: { tool: event.toolName }, questions: QUESTIONS });
 	if (answers.transient.noul > 0.7)
 		return { additionalContext: `${event.toolName} failures are often transient; one retry is reasonable.` };
 });

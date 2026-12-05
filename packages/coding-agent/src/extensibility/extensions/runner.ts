@@ -2200,7 +2200,7 @@ export class ExtensionRunner {
 				return {
 					label: judge.label,
 					// Re-resolved per call: a judge kept across `/new` or `/resume` spends against the active session.
-					judge: (request, options) => {
+					judge: async (request, options) => {
 						const active = this.getJudge(purpose);
 						if (!active) throw new Error(`${purpose}: the session has no native judge`);
 						return active.judge(request, { ...options, signal: callSignal(options?.signal) });

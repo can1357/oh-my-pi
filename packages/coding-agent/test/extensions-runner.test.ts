@@ -806,9 +806,9 @@ describe("ExtensionRunner", () => {
 					const signal = init?.signal;
 					if (!signal) throw new Error("judgment sent without a signal");
 					sent.resolve(signal);
-					return new Promise((_resolve, reject) => {
-						signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-					});
+					const pending = Promise.withResolvers<Response>();
+					signal.addEventListener("abort", () => pending.reject(signal.reason), { once: true });
+					return pending.promise;
 				}),
 			);
 			const controller = new AbortController();
@@ -863,9 +863,9 @@ describe("ExtensionRunner", () => {
 						);
 					}
 					secondSent.resolve();
-					return new Promise((_resolve, reject) => {
-						signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-					});
+					const pending = Promise.withResolvers<Response>();
+					signal.addEventListener("abort", () => pending.reject(signal.reason), { once: true });
+					return pending.promise;
 				}),
 			);
 			const first = new AbortController();
@@ -881,6 +881,32 @@ describe("ExtensionRunner", () => {
 
 			expect(transport.aborted).toBe(true);
 			await expect(execution).rejects.toBeDefined();
+		});
+
+		it("rejects, not throws, when a kept judge's session loses its native judge", async () => {
+			const { runner } = await setup({
+				"losing.ts": ext(`
+					let kept;
+					pi.on("before_provider_request", async (event, ctx) => {
+						if (!kept) {
+							kept = ctx.judge?.("payload-review");
+							return { kept: kept !== undefined };
+						}
+						let threw = false;
+						let pending;
+						try {
+							pending = kept.judge({ state: {}, questions: { risky: { type: "noul", instructions: "Risky?" } } });
+						} catch {
+							threw = true;
+						}
+						const rejected = pending ? await pending.then(() => false, () => true) : false;
+						return { threw, rejected };
+					});`),
+			});
+			preflightJudge(runner);
+			expect(await runner.emitBeforeProviderRequest({ risk: "low" })).toEqual({ kept: true });
+			runner.setToolCallPreflight({ judge: () => undefined });
+			expect(await runner.emitBeforeProviderRequest({ risk: "low" })).toEqual({ threw: false, rejected: true });
 		});
 
 		it("gives a handler no judge when the session has none", async () => {
