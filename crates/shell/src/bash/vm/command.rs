@@ -2139,6 +2139,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						&vp.cwd,
 						k.engine.config().platform,
 						&extensions,
+						execvp,
 					));
 					sc.io().search = Some(PathSearch {
 						cands,

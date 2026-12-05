@@ -527,6 +527,24 @@ async fn nohup_quotes_a_command_it_cannot_run_as_a_shell_word() {
 	}
 }
 
+/// The categories glibc's `setlocale(LC_ALL, "")` loads; a test sets each,
+/// so that the build host's own stay out of its environment.
+#[cfg(target_os = "linux")]
+const LOCALE_CATEGORIES: [&str; 12] = [
+	"LC_CTYPE",
+	"LC_NUMERIC",
+	"LC_TIME",
+	"LC_COLLATE",
+	"LC_MONETARY",
+	"LC_MESSAGES",
+	"LC_PAPER",
+	"LC_NAME",
+	"LC_ADDRESS",
+	"LC_TELEPHONE",
+	"LC_MEASUREMENT",
+	"LC_IDENTIFICATION",
+];
+
 /// `nohup` stays in the C locale when any category the environment names fails
 /// to load, as GNU's `setlocale(LC_ALL, "")` does: `LC_CTYPE=C.UTF-8` with an
 /// unloadable `LC_TIME` (or `LANG`) quotes a non-ASCII name in octal, while
@@ -538,20 +556,6 @@ async fn nohup_quotes_in_c_when_another_locale_category_does_not_load() {
 	use std::os::unix::process::CommandExt as _;
 
 	const MISSING: &str = "xx_YY.UTF-8";
-	const CATEGORIES: [&str; 12] = [
-		"LC_CTYPE",
-		"LC_NUMERIC",
-		"LC_TIME",
-		"LC_COLLATE",
-		"LC_MONETARY",
-		"LC_MESSAGES",
-		"LC_PAPER",
-		"LC_NAME",
-		"LC_ADDRESS",
-		"LC_TELEPHONE",
-		"LC_MEASUREMENT",
-		"LC_IDENTIFICATION",
-	];
 	let dir = tempfile::tempdir().unwrap();
 	let gnu_nohup = is_gnu_coreutils("/usr/bin/nohup");
 	let in_c = r"''$'\303\251''t'$'\303\251'";
@@ -563,7 +567,7 @@ async fn nohup_quotes_in_c_when_another_locale_category_does_not_load() {
 		("C.UTF-8", "C.UTF-8", "", Some(("LC_TIME", MISSING)), in_utf8),
 	] {
 		let mut vars: Vec<(&str, &str)> = vec![("LC_ALL", lc_all), ("LANG", lang)];
-		for category in CATEGORIES {
+		for category in LOCALE_CATEGORIES {
 			let value = match own {
 				Some((key, val)) if key == category => val,
 				_ if category == "LC_CTYPE" => "C.UTF-8",
@@ -588,6 +592,57 @@ async fn nohup_quotes_in_c_when_another_locale_category_does_not_load() {
 		for &(key, value) in &vars {
 			cmd.env(key, value);
 		}
+		let gnu = cmd.output().unwrap();
+		let (gnu_out, gnu_err) =
+			(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
+		let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
+		assert_eq!(gnu, expected, "{case}: /usr/bin/nohup itself");
+	}
+}
+
+/// A locale variable whose value is not UTF-8 is set all the same, and names
+/// no locale that loads, so `nohup` stays in the C locale as GNU's
+/// `setlocale(LC_ALL, "")` does: `LC_CTYPE=$'\xff' LANG=C.UTF-8` (or the same
+/// `LC_TIME`) quotes a non-ASCII name in octal, where an empty `LC_CTYPE`
+/// leaves it to `LANG`. Where `/usr/bin/nohup` is GNU's, it runs each case
+/// too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nohup_quotes_in_c_when_a_locale_value_is_not_utf8() {
+	use std::os::unix::process::CommandExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let gnu_nohup = is_gnu_coreutils("/usr/bin/nohup");
+	let in_c = r"''$'\303\251''t'$'\303\251'";
+	let mut vars: Vec<(&str, &str)> = vec![("LC_ALL", ""), ("LANG", "C.UTF-8")];
+	vars.extend(LOCALE_CATEGORIES.map(|category| (category, "")));
+	let mut s = session_in(dir.path(), &vars);
+	// The variable, its value as the shell writes it and as bytes, and how
+	// GNU's `nohup` quotes the name then.
+	let cases: [(&str, &str, &[u8], &str); 3] = [
+		("LC_CTYPE", r"$'\xff'", b"\xff", in_c),
+		("LC_TIME", r"$'\xff'", b"\xff", in_c),
+		("LC_CTYPE", "''", b"", "'été'"),
+	];
+	for (category, written, value, quoted) in cases {
+		let err = format!("nohup: failed to run command {quoted}: No such file or directory\n");
+		let expected = (127, "", err.as_str());
+		let case = format!("{category}={written} LANG=C.UTF-8");
+		let command = format!(r#"{category}={written} nohup "$(printf '\303\251t\303\251')""#);
+		let ran = run(&mut s, &command).await;
+		assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), expected, "{case}");
+		if !gnu_nohup {
+			continue;
+		}
+		let mut cmd = std::process::Command::new("/usr/bin/nohup");
+		cmd.arg0("nohup")
+			.arg(std::ffi::OsStr::from_bytes("été".as_bytes()))
+			.current_dir(dir.path())
+			.stdin(std::process::Stdio::null());
+		for &(key, value) in &vars {
+			cmd.env(key, value);
+		}
+		cmd.env(category, std::ffi::OsStr::from_bytes(value));
 		let gnu = cmd.output().unwrap();
 		let (gnu_out, gnu_err) =
 			(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
@@ -844,6 +899,54 @@ async fn timeout_and_nohup_report_the_error_that_ends_the_path_search() {
 	}
 }
 
+/// `timeout`, `nohup` and `env` pass over a `PATH` entry of `PATH_MAX` bytes
+/// or more, as musl's `execvp` skips it (glibc's passes over it too, then
+/// tries the current directory, which holds no `foo` or `echo` here), and run
+/// the program a later entry holds (`foo`); so does `env` for a builtin of
+/// the shell that stands in for one (`echo`). Where `/usr/bin/NAME` is GNU's,
+/// it runs each case too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_nohup_and_env_pass_over_a_path_entry_of_path_max_bytes_or_more() {
+	use std::os::unix::{fs::PermissionsExt as _, process::CommandExt as _};
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::fs::create_dir(p.join("b")).unwrap();
+	std::fs::write(p.join("b/foo"), "#!/bin/sh\necho ok\n").unwrap();
+	std::fs::set_permissions(p.join("b/foo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let path = format!("{}:{}:/bin", "x".repeat(5000), p.join("b").display());
+	let cases = ["timeout 5 foo", "nohup foo", "env foo", "env echo ok"];
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &path)]);
+	let mut outcomes = Vec::new();
+	for command in cases {
+		let ran = run(&mut s, command).await;
+		outcomes.push((command, ran.status, ran.stdout, ran.stderr));
+	}
+	let expected = cases.map(|command| (command, 0, "ok\n".to_owned(), String::new()));
+	assert_eq!(outcomes, expected, "PATH=<5000 bytes>:{}/b:/bin", p.display());
+	for command in cases {
+		let words: Vec<&str> = command.split(' ').collect();
+		let gnu_path = format!("/usr/bin/{}", words[0]);
+		if !is_gnu_coreutils(&gnu_path) {
+			continue;
+		}
+		let gnu = std::process::Command::new(&gnu_path)
+			.arg0(words[0])
+			.args(&words[1..])
+			.current_dir(p)
+			.env("LC_ALL", "C")
+			.env("PATH", &path)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let (gnu_out, gnu_err) =
+			(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
+		let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
+		assert_eq!(gnu, (0, "ok\n", ""), "{command}: {gnu_path} itself");
+	}
+}
+
 /// A configured pi command whose arguments defer to `PATH` (such as
 /// `ps -eo pid,args --forest`) is treated as a program under `timeout`,
 /// `nohup` and `env`: `set -x` does not trace it a second time, and a
@@ -895,6 +998,27 @@ async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
 		(126, "", "env: 'ps': Permission denied\n"),
 		"env refusal"
 	);
+}
+
+/// A configured pi command whose arguments defer to `PATH` (such as
+/// `ps -eo pid,args --forest`) runs after all under `env` where `PATH` has
+/// no program of its name, as the shell runs it: `ps` itself then reports
+/// the option it does not implement.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_runs_a_deferred_builtin_that_path_lacks() {
+	let dir = tempfile::tempdir().unwrap();
+	let empty = dir.path().display().to_string();
+	let mut s = session_in(dir.path(), &[("LC_ALL", "C"), ("PATH", &empty)]);
+	let shell = run(&mut s, "ps -eo pid,args --forest").await;
+	let env = run(&mut s, "env ps -eo pid,args --forest").await;
+	assert_eq!(
+		(env.status, env.stdout.as_str(), env.stderr.as_str()),
+		(shell.status, shell.stdout.as_str(), shell.stderr.as_str()),
+		"env ps beside ps"
+	);
+	assert_eq!(shell.status, 1, "{:?}", shell.stderr);
+	assert!(shell.stderr.contains("unrecognized option '--forest'"), "{:?}", shell.stderr);
 }
 
 /// A bare self-shell (`sh`, `bash`, `zsh`) under `nohup` (or inside an

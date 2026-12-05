@@ -103,11 +103,13 @@ impl Nohup {
 		}
 		let code = self.exit.or(self.child.status)?;
 		// Quoted for the command's locale as GNU's `nohup` reads it after
-		// `setlocale(LC_ALL, "")`.
+		// `setlocale(LC_ALL, "")`. A value that is not UTF-8 is set all the
+		// same and names no locale that loads, so it leaves GNU's in C: it
+		// reads here as U+FFFD, which names none either.
 		let env = &self.call.env;
 		let var = |name: &str| {
 			env.get(name.as_bytes())
-				.and_then(|value| value.to_str().ok())
+				.map(|value| value.to_str().unwrap_or("\u{fffd}"))
 		};
 		let quoted = || omp_builtins::quote_shell_word(var, &self.name);
 		if let Some(msg) = self.child.cannot_run("nohup", quoted) {

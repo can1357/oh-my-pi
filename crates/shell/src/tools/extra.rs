@@ -576,8 +576,9 @@ impl Lookup {
 	/// file, `ENOTDIR` for an entry that is a file); `PermissionDenied` when
 	/// only files that cannot be executed have it; and the error that ends
 	/// `execvp`'s search ([`crate::sys::execvp_fatal`], such as `ELOOP`) where
-	/// the search meets one first. A name with a slash is not searched: its
-	/// own error is the answer, as `execve`'s.
+	/// the search meets one first. A `PATH` entry `execvp` passes over
+	/// unsearched ([`crate::sys::execvp_skips`]) has no candidate. A name with
+	/// a slash is not searched: its own error is the answer, as `execve`'s.
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
 		if command.source().is_some() {
 			return Ok(Program::Line);
@@ -602,20 +603,19 @@ impl Lookup {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let mut builtin = self.builtin(name);
+		let builtin = self.builtin(name);
 		// A tool or an extra given an option it does not implement goes to
 		// `PATH`'s program of its name, as ordinary dispatch defers it
-		// ([`super::defers_to_path`]); a builtin of the shell and a session
-		// command never do.
-		if builtin == Some(Builtin::Added) {
+		// ([`super::defers_to_path`]), and runs where `PATH` has none; a
+		// builtin of the shell and a session command never defer.
+		let defers = || {
 			let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
-			if super::defers_to_path(args[0].as_bstr(), &args) {
-				builtin = None;
-			}
-		}
+			super::defers_to_path(args[0].as_bstr(), &args)
+		};
+		let deferred = builtin == Some(Builtin::Added) && defers();
 		// What pi adds to the shell's builtins has no program of its name to
 		// match, so `PATH` never refuses it: it runs in-process.
-		if matches!(builtin, Some(Builtin::Added | Builtin::Session)) {
+		if !deferred && matches!(builtin, Some(Builtin::Added | Builtin::Session)) {
 			return Ok(Program::Builtin);
 		}
 		let path = command
@@ -642,6 +642,9 @@ impl Lookup {
 		// The last candidate's error, unless it was a missing file.
 		let mut last = None;
 		for dir in std::env::split_paths(OsStr::new(path)) {
+			if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
+				continue;
+			}
 			match executable(cwd.join(dir).join(name), cwd, true) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,
@@ -650,7 +653,17 @@ impl Lookup {
 				None => last = None,
 			}
 		}
-		Err(crate::sys::execvp_end(denied, last))
+		let end = crate::sys::execvp_end(denied, last);
+		// A deferred tool or extra whose program `PATH` lacks (`ENOENT`) runs
+		// after all, as ordinary dispatch falls back to it. On Linux it runs too
+		// for a `PATH` script whose `#!` interpreter is missing, which the search
+		// counts as nothing found, where `timeout` and `nohup` report 127, as
+		// GNU's `env` does. A file that cannot be executed (`EACCES`), or
+		// another error the search ends with, stays the answer.
+		if deferred && end.kind() == io::ErrorKind::NotFound {
+			return Ok(Program::Builtin);
+		}
+		Err(end)
 	}
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
@@ -687,7 +700,8 @@ enum Builtin {
 	Shell,
 	/// A tool or an extra. No program has its name, and it runs in-process by
 	/// design, so `PATH` never refuses it; an option it does not implement
-	/// defers it to `PATH`'s program ([`super::defers_to_path`]).
+	/// defers it to `PATH`'s program ([`super::defers_to_path`]), and it runs
+	/// where `PATH` has none.
 	Added,
 	/// A session command of the run in flight: in-process like [`Self::Added`],
 	/// and never deferred to `PATH`, as ordinary dispatch runs it
@@ -776,11 +790,16 @@ fn runs(meta: &std::fs::Metadata) -> bool {
 /// `EACCES` where an entry has it only as a file that cannot be executed (a
 /// directory, a file without an execute bit, or a path through an entry the
 /// user cannot search). `None` where an entry has an executable file first,
-/// or none has the name, and on systems without execute bits.
+/// or none has the name, and on systems without execute bits. An entry
+/// `execvp` passes over unsearched ([`crate::sys::execvp_skips`]) counts for
+/// nothing.
 #[cfg(unix)]
 fn path_refusal(path: &str, cwd: &std::path::Path, name: &OsStr) -> Option<io::Error> {
 	let mut denied = false;
 	for dir in std::env::split_paths(OsStr::new(path)) {
+		if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
+			continue;
+		}
 		match std::fs::metadata(cwd.join(dir).join(name)) {
 			Ok(meta) if runs(&meta) => return None,
 			Ok(_) => denied = true,
