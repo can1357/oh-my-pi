@@ -36,16 +36,22 @@ export async function runEvalWrite(
 		throw new ToolError("write() expects a path and string content");
 	}
 	const { path: file, content } = args;
-	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
 	const { session, onFileChange, touchLog } = options;
+	const secrets = session.getToolContext?.()?.toolSecrets;
+	const prepared = secrets ? secrets.prepareArguments({ path: file, content }, "write") : { path: file, content };
+	const execPath = String(prepared.path);
+	if (!path.isAbsolute(execPath)) {
+		throw new ToolError(`write() bridge expects an absolute path: ${secrets?.sanitizeText(execPath) ?? execPath}`);
+	}
+	const execContent = String(prepared.content);
 	const snapshot = touchLog
-		? await touchLog.beforeWrite(file)
+		? await touchLog.beforeWrite(execPath)
 		: session.recordFileChange || onFileChange
-			? await TouchSession.snapshot(file, getFileChangePrivacy({ session }))
+			? await TouchSession.snapshot(execPath, getFileChangePrivacy({ session }))
 			: undefined;
-	await Bun.write(file, content);
+	await Bun.write(execPath, execContent);
 	if (snapshot) {
 		for (const change of await snapshot.close()) recordEvalChange(change, session, onFileChange);
 	}
-	return file;
+	return secrets?.sanitizeText(execPath) ?? file;
 }

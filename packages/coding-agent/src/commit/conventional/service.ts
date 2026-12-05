@@ -3,10 +3,13 @@ import * as path from "node:path";
 import type { VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getCommitCacheDbPath } from "@oh-my-pi/pi-utils";
+import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
+import { buildSecretObfuscator } from "../../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../../secrets/settings";
 import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
 import type { ConventionalCommit } from "../types";
@@ -103,6 +106,14 @@ async function createOmpInference(
 		const cache = config.cacheEnabled
 			? await CommitInferenceCache.open(getCommitCacheDbPath(), config.cacheTtlDays)
 			: null;
+		const mode = cfgSecretsEnabled.get(settings);
+		const obfuscator = isSecretsPasteEnabled(mode)
+			? await buildSecretObfuscator({
+					cwd: options.cwd,
+					agentDir: getAgentDir(),
+					includeScanner: isSecretsScannerEnabled(mode),
+				})
+			: undefined;
 		return new OmpCommitInference({
 			primary,
 			smol,
@@ -113,6 +124,8 @@ async function createOmpInference(
 			onProgress: options.onProgress,
 			signal: options.signal,
 			usageLedger: options.usageLedger,
+			obfuscator,
+			settings,
 		});
 	} catch (error) {
 		authStorage.close();

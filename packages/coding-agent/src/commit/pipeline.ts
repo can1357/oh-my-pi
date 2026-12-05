@@ -1,9 +1,12 @@
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { cfgCommitChangelogMaxDiffChars } from "./settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { buildSecretObfuscator } from "../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { runAgenticCommit } from "./agentic";
 import { runChangelogFlow } from "./changelog";
 import { formatConventionalCommit } from "./conventional/normalization";
@@ -75,6 +78,14 @@ async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<vo
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, cwd);
 		const primary = await resolvePrimaryModel(args.model, settings, registry);
+		const mode = cfgSecretsEnabled.get(settings);
+		const obfuscator = isSecretsPasteEnabled(mode)
+			? await buildSecretObfuscator({
+					cwd,
+					agentDir: getAgentDir(),
+					includeScanner: isSecretsScannerEnabled(mode),
+				})
+			: undefined;
 		await runChangelogFlow({
 			cwd,
 			model: primary.model,
@@ -84,6 +95,8 @@ async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<vo
 			dryRun: false,
 			maxDiffChars: cfgCommitChangelogMaxDiffChars.get(settings),
 			onProgress: message => process.stdout.write(`${message}\n`),
+			obfuscator,
+			settings,
 		});
 	} finally {
 		authStorage.close();

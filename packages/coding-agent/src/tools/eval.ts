@@ -439,7 +439,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			foreground: () => boolean,
 			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, journal, ctx);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
@@ -456,8 +456,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				? resolveAutoBackgroundWaitMs(deadlineSec === undefined ? undefined : deadlineSec * 1000)
 				: undefined;
 
+		const sanitize = ctx?.toolSecrets?.sanitizeText ?? ((t: string) => t);
 		const rawLabel = params.title?.trim() || params.code.trim().split("\n", 1)[0] || "eval cell";
-		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
+		const safeRawLabel = sanitize(rawLabel);
+		const label = safeRawLabel.length > 120 ? `${safeRawLabel.slice(0, 117)}...` : safeRawLabel;
+		const sanitizeDetails = <T extends EvalToolDetails | undefined>(details: T): T => {
+			if (!details || !ctx?.toolSecrets) return details;
+			return ctx.toolSecrets.transformResult({ content: [], details }, "eval").details as T;
+		};
 
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
@@ -478,11 +484,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const result = await run(
 						runSignal,
 						(text, details) => {
-							latestText = text;
-							latestDetails = details;
-							void reportProgress(text, { async: asyncState("running") });
-							if (backgrounded) showJobFrame(text, details, "running");
-							else emitToolUpdate?.(text, details);
+							const safeText = sanitize(text);
+							const safeDetails = sanitizeDetails(details);
+							latestText = safeText;
+							latestDetails = safeDetails;
+							void reportProgress(safeText, { async: asyncState("running") });
+							if (backgrounded) showJobFrame(safeText, safeDetails, "running");
+							else emitToolUpdate?.(safeText, safeDetails);
 						},
 						() => !backgrounded,
 						journal,
@@ -490,18 +498,31 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const finalText =
 						(result.content.find(block => block.type === "text")?.text ?? "") +
 						formatOutputNotice(result.details?.meta);
-					latestText = finalText;
-					latestDetails = result.details;
+					const safeFinalText = sanitize(finalText);
+					const safeDetails = sanitizeDetails(result.details);
+					latestText = safeFinalText;
+					latestDetails = safeDetails;
 					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
 					// An errored cell re-enters the failure path so the job manager records it as failed.
-					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
-					showJobFrame(finalText, result.details, "completed");
-					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
-					return finalText;
+					if (result.isError === true) throw new ToolError(safeFinalText || "Eval cell failed");
+					showJobFrame(safeFinalText, safeDetails, "completed");
+					await reportProgress(safeFinalText, { ...safeDetails, async: asyncState("completed") });
+					return safeFinalText;
 				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					latestText = message;
+					const safeMessage = sanitize(error instanceof Error ? error.message : String(error));
+					const safeError =
+						error instanceof ToolAbortError
+							? new ToolAbortError(safeMessage)
+							: error instanceof ToolError
+								? new ToolError(safeMessage)
+								: error instanceof Error
+									? Object.assign(new Error(safeMessage), {
+											name: error.name,
+											stack: error.stack ? sanitize(error.stack) : undefined,
+										})
+									: new Error(safeMessage);
+					latestText = safeMessage;
 					const settledCellStatus = runSignal.aborted ? ("pending" as const) : ("error" as const);
 					const failedDetails = latestDetails?.cells?.some(cell => cell.status === "running")
 						? {
@@ -512,10 +533,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							}
 						: latestDetails;
 					latestDetails = failedDetails;
-					completion.resolve({ kind: "failed", error });
-					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
-					throw error;
+					completion.resolve({ kind: "failed", error: safeError });
+					showJobFrame(safeMessage, failedDetails, runSignal.aborted ? "cancelled" : "failed");
+					await reportProgress(safeMessage, { ...failedDetails, async: asyncState("failed") });
+					throw safeError;
 				} finally {
 					journal.end();
 				}
@@ -576,6 +597,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
 		foreground: () => boolean,
 		journal?: LineJournal,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
@@ -637,6 +659,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			headBytes: resolveOutputSinkHeadBytes(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
+			sanitizeOutput: ctx?.toolSecrets?.sanitizeText,
 			onChunk: chunk => {
 				tailBuffer.append(chunk);
 				journal?.push(chunk);

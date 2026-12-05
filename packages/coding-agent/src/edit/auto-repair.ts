@@ -19,6 +19,11 @@ import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { WritethroughCallback } from "../lsp";
+import {
+	completePreparedWithSecretBoundary,
+	type PreparedSideCompletion,
+	prepareSideCompletionContext,
+} from "../secrets/side-completion";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
 import repairPromptSource from "./auto-repair.md" with { type: "text" };
@@ -276,6 +281,13 @@ export interface RegionRepair {
 	attempts: number;
 }
 
+class IrreversibleSecretSubstitutionError extends Error {
+	constructor() {
+		super("Edit auto-repair skipped because secret redaction was not reversible.");
+		this.name = "IrreversibleSecretSubstitutionError";
+	}
+}
+
 /**
  * Repair one parse regression with an injected completer. Accepts the first
  * candidate (verbatim, or realigned against the broken region or the
@@ -299,7 +311,13 @@ export async function repairParseRegression(
 			after: region.brokenText,
 			previousAttempt,
 		});
-		const candidate = stripCodeFence(await complete(built));
+		let candidate: string;
+		try {
+			candidate = stripCodeFence(await complete(built));
+		} catch (error) {
+			if (error instanceof IrreversibleSecretSubstitutionError) return undefined;
+			throw error;
+		}
 		previousAttempt = candidate;
 
 		// Realigned variants first: where the candidate echoes a known line
@@ -396,19 +414,32 @@ export async function attemptEditAutoRepair(options: {
 			role: "smol",
 			usageOnly: true,
 		});
+		let lastSnapshot: PreparedSideCompletion | undefined;
 		const response = await retryTransientCompletion(
 			async () => {
-				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
+				const prepared = prepareSideCompletionContext(
 					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
-					{
+					{ obfuscator: session.getObfuscator?.(), settings: session.settings },
+				);
+				const safeContent = prepared.context.messages[0]?.content;
+				const safePrompt = typeof safeContent === "string" ? safeContent : builtPrompt;
+				const restoredPrompt =
+					prepared.wasObfuscating && prepared.obfuscator?.hasSecrets()
+						? prepared.obfuscator.deobfuscate(safePrompt)
+						: safePrompt;
+				if (restoredPrompt !== builtPrompt) {
+					throw new IrreversibleSecretSubstitutionError();
+				}
+				session.costGate?.admit();
+				lastSnapshot = prepared;
+				const attempt = await completePreparedWithSecretBoundary(prepared, safeContext =>
+					completeSimple(model, safeContext, {
 						apiKey: registry.resolver(model, sessionId),
 						sessionId,
 						maxTokens: COMPLETION_MAX_TOKENS,
 						disableReasoning: true,
 						signal,
-					},
+					}),
 				);
 				session.costGate?.record(attempt.usage.cost.total);
 				journal?.(attempt);
@@ -428,7 +459,10 @@ export async function attemptEditAutoRepair(options: {
 					: "auto-repair aborted",
 			);
 		}
-		return response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		const responseText = response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		return lastSnapshot?.wasObfuscating && lastSnapshot.obfuscator?.hasSecrets()
+			? lastSnapshot.obfuscator.deobfuscate(responseText)
+			: responseText;
 	};
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);

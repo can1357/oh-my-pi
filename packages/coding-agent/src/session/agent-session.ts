@@ -3285,6 +3285,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			toolContext: {
+				get toolSecrets() {
+					return config.advisorGetToolContext?.()?.toolSecrets;
+				},
+			},
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
@@ -11783,6 +11788,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...baseCtx,
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 			signal: controller.signal,
+			obfuscator: this.#obfuscator,
+			settings: this.settings,
 		} as unknown as CustomCommandContext;
 
 		try {
