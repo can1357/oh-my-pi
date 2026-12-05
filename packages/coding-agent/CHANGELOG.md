@@ -6,6 +6,7 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed an RPC prompt whose own run an `abort` ended, while a follow-up stayed queued, never getting its `prompt_result` or getting a later run's; and a prompt queued with `streamingBehavior` now reports `aborted` when `remove_queued_message` or `abort_and_restore_queue` takes its message back ([#21801](https://github.com/can1357/oh-my-pi/pull/21801) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 

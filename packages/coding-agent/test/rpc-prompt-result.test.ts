@@ -420,3 +420,201 @@ test("a no-turn extension send outside a prompt scope does not leak a rejection"
 	}
 	expect(unhandled).toEqual([]);
 });
+
+describe("RpcPromptResults with input left queued", () => {
+	const userMessage = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: 0 });
+
+	/** Prompt results over a fake steer/follow-up queue, with a real settle watcher behind `settledWithoutRun`. */
+	function createQueueHarness() {
+		const frames: object[] = [];
+		const queue = new Set<AgentMessage>();
+		const session = {
+			isRunActive: false,
+			isStreaming: false,
+			hasAdmittedSubmission: false,
+			get queuedMessageCount() {
+				return queue.size;
+			},
+		};
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+			isQueued: (message: AgentMessage) => queue.has(message),
+			settledWithoutRun: () => void watcher.check(),
+		});
+		return {
+			frames,
+			session,
+			queue,
+			watcher,
+			results,
+			/** Feeds an event to the prompt results, then to the watcher, as RPC mode does. */
+			observe: (event: AgentSessionEvent) => {
+				results.observe(event);
+				watcher.observe(event);
+			},
+			/** Opens ticket `id` for a prompt that pushed its message onto the queue, as `onPromptQueued` reports. */
+			queuePrompt: (id: string) => {
+				const ticket = results.begin(id);
+				const message = userMessage(`${id}'s message`);
+				queue.add(message);
+				results.queued(ticket, [message]);
+				return { ticket, message };
+			},
+		};
+	}
+
+	test.each([
+		["reports an own run's abort at that run's yield while a follow-up stays queued", false],
+		["never gives an own-run prompt the outcome of the later run that drains the queue", true],
+	] as const)("%s", async (_name, laterRun) => {
+		const { frames, queue, results } = createQueueHarness();
+		const ticket = results.begin("P");
+		results.observe(agentStart);
+		// The abort holds a follow-up queued during P's run, and P's prompt resolves before that run's agent_end.
+		const followUp = userMessage("keep me queued");
+		queue.add(followUp);
+		results.settle(ticket);
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		if (laterRun) {
+			queue.delete(followUp);
+			results.observe(agentStart);
+			results.observe(agentEnd([assistant()]));
+			await flushFrames();
+		}
+		expect(frames).toEqual([outcome("P", "aborted", { sessionSettled: false })]);
+	});
+
+	test("writes an own run's prompt_result before the session_settled that closes its stretch", async () => {
+		const { frames, queue, results, watcher, observe } = createQueueHarness();
+		const ticket = results.begin("P");
+		observe(agentStart);
+		const followUp = userMessage("keep me queued");
+		queue.add(followUp);
+		results.settle(ticket);
+		observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		await flushFrames();
+		// The host removes the held follow-up, which leaves nothing to run.
+		queue.delete(followUp);
+		void watcher.check();
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([outcome("P", "aborted", { sessionSettled: false }), { type: "session_settled" }]);
+	});
+
+	// A regression reports the prompt for a run that never read its message, or holds it behind other input.
+	test.each([
+		["waits at a yield while its own message stays queued", false],
+		["reports the first yield after its message left the queue, while other input stays queued", true],
+	] as const)("a prompt queued into a live run %s", async (_name, taken) => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		if (taken) queue.delete(message);
+		queue.add(userMessage("queued later"));
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		expect(frames).toEqual(taken ? [outcome("Q", "aborted", { sessionSettled: false })] : []);
+	});
+
+	test("withdraw reports a queued prompt the host takes back as aborted, before session_settled", async () => {
+		const { frames, session, queue, results, observe, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		observe(agentStart);
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		// An abort ends the run and holds the message.
+		session.isStreaming = false;
+		observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		expect(results.withdraw(() => queue.delete(message))).toBe(true);
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q", "aborted"), { type: "session_settled" }]);
+	});
+
+	test("withdraw leaves a prompt whose message the run already took to report that run", async () => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		const other = userMessage("queued later");
+		queue.add(other);
+		// The run takes Q's message, then the host removes the other one.
+		queue.delete(message);
+		results.withdraw(() => queue.delete(other));
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q")]);
+	});
+
+	test("withdraw before the prompt settles reports it once", async () => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		// The host takes the message back before the prompt's own promise settles.
+		results.withdraw(() => queue.delete(message));
+		results.settle(ticket);
+		await flushFrames();
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q", "aborted", { sessionSettled: false })]);
+	});
+
+	test("a queued prompt settled on an idle session waits while its message stays queued", async () => {
+		// A regression reports it aborted at once, and its message then runs with no prompt_result.
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		// An abort ends the live run and holds the message before the prompt's promise settles.
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		results.settle(ticket);
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		// The held message runs later; that run is the prompt's outcome.
+		queue.delete(message);
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q")]);
+	});
+
+	test("a joined prompt waits for the queue to drain across a later run that leaves input queued", async () => {
+		// A regression gives it the outcome of a later run that never read the input it joined.
+		const { frames, session, queue, results } = createQueueHarness();
+		session.isStreaming = true;
+		results.observe(agentStart);
+		const ticket = results.begin("J");
+		// J's extension command queues a follow-up into live run A; J records no message of its own.
+		const followUp = userMessage("extension follow-up");
+		queue.add(followUp);
+		results.settle(ticket);
+		// An abort ends run A and holds the follow-up; run B starts and aborts while it stays queued.
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		// Run C reads the follow-up; its yield is J's outcome.
+		queue.delete(followUp);
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("J")]);
+	});
+});
