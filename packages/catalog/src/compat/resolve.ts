@@ -954,6 +954,7 @@ function resolveAnthropicPolicy(
 		supportsTurnScopedSystem: false,
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
+		supportsThinkingDisplayUpdates: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),
