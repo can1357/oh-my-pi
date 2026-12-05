@@ -28,6 +28,7 @@ import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-mod
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
+import { applyEntryPatches, isEntryPatchRecord } from "../session/entry-patches";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
@@ -647,7 +648,16 @@ export class CollabGuestLink {
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (frame.entry.type === "message") {
+				if (isEntryPatchRecord(frame.entry)) {
+					// An `entry_patch` record sets fields on entries the replica
+					// holds, as the host's patchEntries did (an elided `content`, a
+					// tool result's `prunedAt`), so the messages built from them
+					// change too. The record is a `custom` entry: never shown.
+					const sessionManager = this.#ctx.sessionManager;
+					if (applyEntryPatches([frame.entry], { get: id => sessionManager.getEntry(id) })) {
+						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					}
+				} else if (frame.entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
 				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
 					// Compaction/branch entries rewrite the host's model context: the

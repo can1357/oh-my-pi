@@ -211,10 +211,24 @@ describe("snapcompact archive read by another model", () => {
 		// Both archives' frames persist as blob references, and a resume reads the stored variant without re-rendering.
 		await reader.sessionManager.flush();
 		const sessionFile = reader.sessionManager.getSessionFile()!;
-		const lines = (await Bun.file(sessionFile).text()).split("\n").filter(Boolean);
-		const compaction = lines.find(line => line.includes('"type":"compaction"'))!;
-		const slot = JSON.parse(compaction).preserveData[snapcompact.PRESERVE_KEY];
-		const refs: string[] = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data);
+		type ArchiveSlot = { frames: { data: string }[]; withoutThinking: { archive: { frames: { data: string }[] } } };
+		type Line = {
+			type: string;
+			id: string;
+			customType?: string;
+			data?: { patches: { entryId: string; entry?: { preserveData?: Record<string, ArchiveSlot> } }[] };
+		};
+		const lines = Bun.JSONL.parse(await Bun.file(sessionFile).text()) as Line[];
+		const compaction = lines.find(entry => entry.type === "compaction");
+		// The variant lands in an appended entry_patch record that sets the
+		// compaction's preserveData, not in a rewrite of the compaction's line.
+		const patched = lines
+			.filter(entry => entry.type === "custom" && entry.customType === "entry_patch")
+			.flatMap(entry => entry.data?.patches ?? [])
+			.findLast(patch => patch.entryId === compaction?.id && patch.entry?.preserveData);
+		const slot = patched?.entry?.preserveData?.[snapcompact.PRESERVE_KEY];
+		if (!slot) throw new Error("Expected an entry_patch record that sets the compaction's archive");
+		const refs = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data);
 		expect(refs.length).toBeGreaterThan(slot.frames.length);
 		expect(refs.every(data => data.startsWith("blob:sha256:"))).toBe(true);
 

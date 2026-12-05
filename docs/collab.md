@@ -198,6 +198,8 @@ Hub topology — the host is authoritative, guests never peer:
 6. `agents` frames — agent-registry snapshots feeding a guest-local registry, so the Agent Hub table renders host subagents.
 7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`.
 
+An `entry_patch` record (an elide pass or other field update of an entry the guest already holds) goes in an `entry` frame too: the guest sets its fields on the entry it holds and never shows it. A record over 1 MiB goes out as one that sets nothing (`{ patches: [] }`), with a notice; guests get its fields at their next resync. The welcome snapshot carries no record, since its entries already hold their fields, and the entry after a record is linked past it, as past every entry guests do not receive.
+
 Guest→host: `hello`, `prompt`, `abort`, `agent-cmd` (hub chat/kill/revive), `fetch-transcript` (incremental subagent-transcript reads answered by targeted `transcript` frames), and `ui-response`. The replica loads through the regular `/resume` machinery, so theming, ctrl+o, and transcript behavior are native by construction; the guest process never chdirs to host paths.
 
 Transcript fetches are capped at 4 MiB per reply and end on complete JSONL lines. Guests continue from `newSize`; a single entry exceeding the cap produces a terminal transcript error instead of an endless empty-read retry.

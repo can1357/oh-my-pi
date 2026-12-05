@@ -162,6 +162,34 @@ it("ignores other sessions and coalesces refreshes while one fetch is in flight"
 	expect(worker.last("get_entries").since).toBe("e3");
 });
 
+// The panel keeps the entries of earlier reads: an elide pass's record that a later read returns must reach
+// them, or the panel shows the text the pass removed for the life of the view. That read's own entries already
+// carry its records, which may predate a later rewrite of the entry (docs/rpc.md).
+it("sets the fields a later read's record names on the entries of earlier reads, and not on that read's", async () => {
+	const { worker, session, snap } = await attached();
+	worker.line("message_end", { messageId: "msg-1", message: textMessage("current reply") });
+	expect(worker.last("get_entries").since).toBe("e2");
+	const reply = entry("e3", textMessage("current reply"), "e2");
+	const record = (id: string, entryId: string, content: unknown) => ({
+		type: "custom",
+		customType: "entry_patch",
+		id,
+		parentId: "e3",
+		timestamp: "2026-11-20T10:00:06Z",
+		data: { patches: [{ entryId, message: { content } }] },
+	});
+	worker.respond("get_entries", {
+		entries: [
+			reply,
+			record("p1", "e1", "[elided prompt]"),
+			record("p2", "e3", [{ type: "text", text: "older reply" }]),
+		],
+		leafId: "p2",
+	});
+	await until(session, snapshot => snapshot.entries.length === 2);
+	expect(snap().entries).toEqual([entry("e1", { role: "user", content: "[elided prompt]", timestamp: 1 }), reply]);
+});
+
 it("steers with image attachments and restores the queue only after stop is acknowledged", async () => {
 	const { worker, session, snap } = await attached();
 	const image = { type: "image" as const, data: "iVBORw0K", mimeType: "image/png" };

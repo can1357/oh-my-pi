@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A web guest and the agent drawer show an entry that an elide pass, a recovered retry or an update to a compaction entry changes, such as an elided tool output, with its new value without a rejoin, unless an entry the change touches has a line of 4 MiB or more ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

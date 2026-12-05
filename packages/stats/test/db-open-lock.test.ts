@@ -142,4 +142,48 @@ describe("opening the stats database", () => {
 			expect(backfillSentinel?.value).toBe("complete");
 		});
 	}, 20_000);
+
+	it("leaves the singleton unpublished and entry_patch_v1 unset when the entry_patch backfill fails on a transient write lock, and runs it on retry", async () => {
+		await db.initDb();
+		db.closeDb();
+
+		// A cursor the backfill drops: its file was modified after entry_patch records were first written.
+		const sessionFile = "/tmp/open-lock-entry-patch.jsonl";
+		const raw = new Database(getStatsDbPath());
+		raw.query("INSERT INTO file_offsets (session_file, offset, last_modified) VALUES (?, 1, ?)").run(
+			sessionFile,
+			Date.parse("2026-11-20T00:00:00Z"),
+		);
+		raw.run("DELETE FROM meta WHERE key = 'entry_patch_v1'");
+		raw.close();
+		const state = () => {
+			const reader = new Database(getStatsDbPath());
+			try {
+				return {
+					key: reader.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'entry_patch_v1'").get()
+						?.value,
+					cursors: reader
+						.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM file_offsets WHERE session_file = ?")
+						.get(sessionFile)?.n,
+				};
+			} finally {
+				reader.close();
+			}
+		};
+
+		const prevTimeout = process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+		process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = "25";
+		try {
+			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
+			expect(db.currentDb()).toBeNull();
+			expect(state()).toEqual({ key: undefined, cursors: 1 });
+
+			await db.initDb();
+			expect(db.currentDb()).not.toBeNull();
+			expect(state()).toEqual({ key: "complete", cursors: 0 });
+		} finally {
+			if (prevTimeout === undefined) delete process.env[db.STATS_BUSY_TIMEOUT_MS_ENV];
+			else process.env[db.STATS_BUSY_TIMEOUT_MS_ENV] = prevTimeout;
+		}
+	}, 20_000);
 });

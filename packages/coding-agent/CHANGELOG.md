@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The SDK exports `applyEntryPatches`, which applies the `entry_patch` records that raw session loaders such as `loadEntriesFromFile` now return beside entries as first written, and RPC `get_entries`, `get_tree` and `get_subagent_messages` list those records among entries that already carry their fields ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
+### Changed
+
+- Recovered retries, updates to compaction entries and elide passes no longer rewrite the whole session file unless an entry they change has a line of 4 MiB or more, so they stay fast on long sessions and reach collab guests as they happen, though the session picker's preview of a long session can show a prompt's text from before an elide pass ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
