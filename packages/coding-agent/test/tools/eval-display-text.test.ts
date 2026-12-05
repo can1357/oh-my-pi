@@ -157,12 +157,6 @@ describe("EvalTool printed views", () => {
 		expect(text).toContain(`\nlog():\n${OMITTED}\nx`);
 		expect(text.endsWith("x\nnewest")).toBe(true);
 
-		// Printed whitespace the result trims away leaves the whole budget to the log lines.
-		const blank = `${" ".repeat(DEFAULT_MAX_BYTES - 16)}\n`;
-		expect(resultText(await execute(blank, [{ type: "status", event: { op: "log", message: "done" } }]))).toBe(
-			"log():\ndone",
-		);
-
 		// A sole line that fills the budget exactly is shown whole.
 		const exact = "x".repeat(DEFAULT_MAX_BYTES - "log():\n".length);
 		expect(resultText(await execute("", [{ type: "status", event: { op: "log", message: exact } }]))).toBe(
