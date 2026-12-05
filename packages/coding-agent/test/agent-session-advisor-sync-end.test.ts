@@ -1,8 +1,9 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
+import { AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AdvisorConfig } from "@oh-my-pi/pi-coding-agent/advisor/advisor-config-types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -224,6 +225,65 @@ it("folds a lagging review into the held reply's single review", async () => {
 	expect(merged).toContain("STEP_RESULT");
 	expect(merged).toContain("final answer");
 });
+
+it.each(["on", "strict"] as const)(
+	"reviews the final reply queued while a superseded review awaits context maintenance (syncEnd: %s)",
+	async syncEnd => {
+		// The step's review stalls in context maintenance until the final reply is held: superseding it
+		// must not fold the final reply's review into the cancelled batch.
+		const maintenance = Promise.withResolvers<void>();
+		const deferred = new WeakSet<AdvisorRuntime>();
+		const onTurnEnd = AdvisorRuntime.prototype.onTurnEnd;
+		const spy = spyOn(AdvisorRuntime.prototype, "onTurnEnd").mockImplementation(function (
+			this: AdvisorRuntime,
+			...args: Parameters<AdvisorRuntime["onTurnEnd"]>
+		) {
+			const host = this["host"];
+			const maintain = host.maintainContext?.bind(host);
+			if (maintain && !deferred.has(this)) {
+				deferred.add(this);
+				host.maintainContext = async (incoming, signal) => {
+					await maintenance.promise;
+					return maintain(incoming, signal);
+				};
+			}
+			return onTurnEnd.apply(this, args);
+		});
+		onDispose(() => spy.mockRestore());
+		const { session, phases, contexts, advisorMock } = syncEndSession({
+			settings: { "advisor.syncEnd": syncEnd },
+			primary: {
+				responses: [
+					{ content: [{ type: "toolCall", id: "step-1", name: "step", arguments: {} }] },
+					{ content: ["final answer"] },
+					{ content: ["revised answer"] },
+				],
+			},
+			advisor: {
+				handler: context =>
+					JSON.stringify(context.messages).includes("final answer")
+						? advise("a1", "FINAL_BLOCKER", "blocker")
+						: { content: [] },
+			},
+		});
+		// The held reply's boundary supersedes and dispatches synchronously after this phase change, before
+		// the stalled maintenance resumes.
+		session.onSyncEnd(update => {
+			if (update.phase === "reviewing") maintenance.resolve();
+		});
+		await run(session, "run a step then answer");
+
+		// One review covered the cancelled step review and the final reply; its blocker asked for the rewrite.
+		expect(advisorMock.calls).toHaveLength(1);
+		const reviewed = JSON.stringify(advisorMock.calls[0]!.context.messages);
+		expect(reviewed).toContain("STEP_RESULT");
+		expect(reviewed).toContain("final answer");
+		expect(phases).toContain("revising");
+		expect(contexts()).toHaveLength(3);
+		expect(contexts()[2]).toContain(REWRITE_MARKER);
+		expect(contexts()[2]).toContain("FINAL_BLOCKER");
+	},
+);
 
 it("shows the reply as written when the user queues input during its review", async () => {
 	const { session, phases, contexts, shownReplies, replies } = syncEndSession({
