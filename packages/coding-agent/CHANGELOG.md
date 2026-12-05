@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise (`await tab.url()`), since it waits after an action like the other reads; cmux and Tern tabs still return a string ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Chromium tab, frame and element reads (`text`, `evaluate`, `screenshot` and the rest) now wait for the preceding action's effects, so `click()` then `text()` reads the result, not the loading state ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
@@ -50,14 +58,6 @@
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
 - Fixed Auto-Learn capture running indefinitely in the background: each capture stops after `autolearn.maxTurns` model requests (default 10), or earlier when it keeps repeating a tool call, and shows a notice saying why ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
 - Fixed Node and Bun programs run from the bash tool in an interactive Windows session reporting `process.connected` as `true`, because they inherited omp's restart-supervisor IPC channel ([#21748](https://github.com/can1357/oh-my-pi/issues/21748))
-
-### Breaking Changes
-
-- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise, since it waits for the page after an action like the other reads: use `await tab.url()`; it remains available while a dialog is open, and cmux and Tern tabs still return a string ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
-
-### Changed
-
-- Browser reads on Chromium tabs (`text`, `html`, `value`, `evaluate`, `screenshot`, `url` and the other tab, frame and element reads) wait the same way after an action, so `click()` then `text()` reads the result instead of the loading state ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
