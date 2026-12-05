@@ -53,33 +53,37 @@ async function startWorker(): Promise<Started> {
 }
 
 describe("wait on a worker", () => {
-	it("keeps the worker and finishes the wait when main answers a progress tick's job read late", async () => {
-		const manager = new AsyncJobManager({});
-		managers.push(manager);
-		const { probe, crashed } = await startWorker();
-		const finish = Promise.withResolvers<string>();
-		let report: ((text: string) => Promise<void>) | undefined;
-		manager.register(
-			"bash",
-			"build",
-			async ({ reportProgress }) => {
-				report = reportProgress;
-				return finish.promise;
-			},
-			{ ownerId: "Worker" },
-		);
+	it(
+		"keeps the worker and finishes the wait when main answers a progress tick's job read late",
+		async () => {
+			const manager = new AsyncJobManager({});
+			managers.push(manager);
+			const { probe, crashed } = await startWorker();
+			const finish = Promise.withResolvers<string>();
+			let report: ((text: string) => Promise<void>) | undefined;
+			manager.register(
+				"bash",
+				"build",
+				async ({ reportProgress }) => {
+					report = reportProgress;
+					return finish.promise;
+				},
+				{ ownerId: "Worker" },
+			);
 
-		const waited = probe("wait", manager);
-		await Promise.race([probe("awaitFirstUpdate"), crashed]);
-		// The job's progress reaches the worker's listener, which schedules the wait card's next tick.
-		if (!report) throw new Error("the job did not start");
-		await report("halfway");
-		// Main stalls (a host disk stall holds it in the kernel) past the worker's sync deadline while that
-		// tick reads the job's row from main. Only a real block of this thread starves the worker's sync
-		// call; no fake clock reaches the other thread.
-		Bun.sleepSync(MAIN_STALL_MS);
-		finish.resolve("build done");
+			const waited = probe("wait", manager);
+			await Promise.race([probe("awaitFirstUpdate"), crashed]);
+			// The job's progress reaches the worker's listener, which schedules the wait card's next tick.
+			if (!report) throw new Error("the job did not start");
+			await report("halfway");
+			// Main stalls (a host disk stall holds it in the kernel) past the worker's sync deadline while that
+			// tick reads the job's row from main. Only a real block of this thread starves the worker's sync
+			// call; no fake clock reaches the other thread.
+			Bun.sleepSync(MAIN_STALL_MS);
+			finish.resolve("build done");
 
-		expect(await Promise.race([waited, crashed])).toContain("build done");
-	});
+			expect(await Promise.race([waited, crashed])).toContain("build done");
+		},
+		MAIN_STALL_MS + 10_000,
+	);
 });
