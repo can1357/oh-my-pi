@@ -64,7 +64,7 @@ export interface IntegrationsProbe {
 	readOptions(options: ExecutorOptions): Promise<{
 		roots: unknown;
 		localRoot: string;
-		approvalTargets: readonly string[] | undefined;
+		approvalTargets: readonly unknown[] | undefined;
 	}>;
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;

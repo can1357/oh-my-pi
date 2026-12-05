@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed restricted-folder approval of a dangling symlink so the prompt names where the write would land, while a path that cannot be resolved (a symlink cycle, a link past a missing directory, or a path that cannot be read) still asks every time and is never remembered as a grant. Only a detected cycle is described as one. Denying the prompt leaves the missing file uncreated ([#21730](https://github.com/can1357/oh-my-pi/pull/21730) by [@zbh13782-lang](https://github.com/zbh13782-lang))
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 

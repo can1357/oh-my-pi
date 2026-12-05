@@ -1,6 +1,11 @@
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, normalizePathForComparison, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
+import {
+	isUnresolvableEquivalentPath,
+	logger,
+	normalizePathForComparison,
+	resolveEquivalentPath,
+} from "@oh-my-pi/pi-utils";
 
 interface CheckoutNoticeTarget {
 	/** Absolute source or edited file path. */
@@ -51,9 +56,12 @@ export function createCheckoutNotice(cwd: string): CheckoutNoticeResolver | unde
 
 		const resolveSiblingWorktree = (filePath: string, followSymlinks: boolean): ResolvedWorktree | null => {
 			if (!path.isAbsolute(filePath)) return null;
-			const dir = followSymlinks
-				? path.dirname(resolveEquivalentPath(filePath, { throughMissing: true }))
+			const equivalent = followSymlinks
+				? resolveEquivalentPath(filePath, { throughMissing: true })
 				: resolveEquivalentPath(path.dirname(filePath), { throughMissing: true });
+			// A cycle or a link past a missing directory has no checkout to compare.
+			if (isUnresolvableEquivalentPath(equivalent)) return null;
+			const dir = followSymlinks ? path.dirname(equivalent) : equivalent;
 			const cached = byDirectory.get(dir);
 			if (cached !== undefined) return cached;
 			let resolved: ResolvedWorktree | null = null;

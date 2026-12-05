@@ -80,7 +80,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly name = "find";
 	readonly approval = searchPathTier;
 	/** `always-ask-cached` keys: the tree (or file) it searches, as `grep` reports one. */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	readonly approvalCacheTargets = (args: unknown) => {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
 	};

@@ -51,7 +51,7 @@ import {
 	resolveApprovalFromContext,
 	restrictedFolderReason,
 } from "./tools/approval";
-import { approvalTargetKey } from "./tools/approval-targets";
+import { approvalTargetResolution } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import {
 	confineToWorkspace,
@@ -495,7 +495,7 @@ async function refuseByWritePolicy(
 	if (approval.policy === "allow") {
 		// The frame names its file only in `pathArg`, so the restriction check keys it here.
 		const cwd = options.getCwd?.() ?? options.cwd;
-		const target = approvalTargetKey(cwd, pathArg);
+		const target = approvalTargetResolution(cwd, pathArg);
 		const restriction = restrictedFolderReason(
 			{ name: toolName, approvalCacheTargets: () => (target === undefined ? undefined : [target]) },
 			undefined,

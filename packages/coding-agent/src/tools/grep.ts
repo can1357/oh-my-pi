@@ -565,7 +565,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 	 * the walkable base of a glob) and each costs a single stat; see
 	 * {@link searchApprovalCacheTargets}.
 	 */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	readonly approvalCacheTargets = (args: unknown) => {
 		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
 		const cwd = this.session.cwd;
 		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
