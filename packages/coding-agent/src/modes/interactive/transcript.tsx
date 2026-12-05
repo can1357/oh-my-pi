@@ -382,6 +382,7 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
+			...(options?.replacedDraft ? { replacedDraft: true } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reactionTarget
 				? { onReaction: (emoji: string | undefined) => reactionTarget.set(emoji) }

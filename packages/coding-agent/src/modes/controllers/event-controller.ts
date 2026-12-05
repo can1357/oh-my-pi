@@ -21,6 +21,7 @@ import {
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
+import type { SyncEndPhase, SyncEndUpdate } from "../../session/sync-end-gate";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -198,6 +199,13 @@ function workingIntentLabel(intent: unknown): string | undefined {
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
+
+/** The working row's label while `advisor.syncEnd` holds a reply: written, reviewed, or rewritten. */
+const SYNC_END_LABELS: Record<SyncEndPhase, string> = {
+	writing: "Writing reply…",
+	reviewing: "Reviewing reply…",
+	revising: "Revising reply…",
+};
 
 function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
 	if (ids.length === 0) return undefined;
@@ -413,6 +421,9 @@ export class EventController {
 	 * last loop's normal yield.
 	 */
 	#stoppedWaiting = false;
+	/** The {@link SYNC_END_LABELS} label on the working row, until the phase ends, a tool intent takes the row, or the run ends. */
+	#syncEndLabel: string | undefined;
+	#syncEndUnsubscribe: (() => void) | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -589,6 +600,8 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
+		this.#syncEndUnsubscribe?.();
+		this.#syncEndUnsubscribe = undefined;
 	}
 
 	/** Forget the current turn's tool-call bookkeeping: timeline cards, streamed-call routing, and reply blocks. */
@@ -1086,9 +1099,38 @@ export class EventController {
 
 	#setWorkingToolIntent(toolCallId: string | undefined, intent: string | undefined): void {
 		this.#workingIntentCallId = toolCallId;
-		if (intent === this.#workingIntent) return;
+		// A sync-end label names no call: the call's intent replaces it even when unchanged.
+		if (intent === this.#workingIntent && this.#syncEndLabel === undefined) return;
 		this.#workingIntent = intent;
-		if (!this.ctx.session.isAborting && !this.#showingAsyncWait) this.ctx.setWorkingMessage(intent);
+		if (!this.ctx.session.isAborting && !this.#showingAsyncWait) {
+			this.#syncEndLabel = undefined;
+			this.ctx.setWorkingMessage(intent);
+		}
+	}
+
+	/** Put a sync-end label on the working row, or (undefined) give the row its default back. */
+	#setSyncEndLabel(label: string | undefined): void {
+		if (label === this.#syncEndLabel) return;
+		const labelled = this.#syncEndLabel !== undefined;
+		this.#syncEndLabel = label;
+		if (label !== undefined) this.ctx.setWorkingMessage(label);
+		else if (labelled) this.ctx.setWorkingMessage();
+	}
+
+	/**
+	 * `advisor.syncEnd` changed what the main session holds: the working row names the phase,
+	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it.
+	 */
+	#onSyncEnd(update: SyncEndUpdate): void {
+		// The working row and transcript show the viewed session; the gate is the main session's.
+		if (this.ctx.viewSession !== this.ctx.session) return;
+		this.#setSyncEndLabel(update.phase ? SYNC_END_LABELS[update.phase] : undefined);
+		const draft = update.replacedDraft;
+		if (!draft) return;
+		void this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			this.ctx.presentAssistant(draft, { replacedDraft: true }).finalized.set(true);
+		}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
 	}
 
 	/**
@@ -1138,6 +1180,8 @@ export class EventController {
 		// tests assert on. `message_update` enqueue is itself synchronous and
 		// needs no serialization.
 		this.ctx.unsubscribe = this.ctx.session.subscribe(event => this.dispatchSessionEvent(event));
+		this.#syncEndUnsubscribe?.();
+		this.#syncEndUnsubscribe = this.ctx.session.onSyncEnd(update => this.#onSyncEnd(update));
 	}
 
 	/**
@@ -2701,6 +2745,8 @@ export class EventController {
 		options?: { interrupted?: boolean },
 	): Promise<void> {
 		this.#showingAsyncWait = false;
+		// The run's end ends any sync-end phase; the cleared row takes its default label back.
+		this.#syncEndLabel = undefined;
 		this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

@@ -522,17 +522,33 @@ export class AdvisorRuntime {
 		return true;
 	}
 
-	/** Hold a superseded batch ahead of everything captured after it. */
+	/**
+	 * Hold a superseded batch ahead of everything captured after it. A dispatch
+	 * that already queued a review after the supersede (`advisor.syncEnd` folding
+	 * the backlog into its final-reply review) takes the batch at its front
+	 * instead, so that review covers the cancelled work rather than leaving it held.
+	 */
 	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
-		this.#held.unshift({
-			text,
-			rawMessages: rawMessages.map(message => ({ ...message })),
-			renderRevision: this.#renderRevision,
-			turns: 1,
-			wip,
-		});
+		const detached = rawMessages.map(message => ({ ...message }));
+		const next = this.#pending[0];
+		if (next && !next.overflowRecovery) {
+			this.#pending[0] = {
+				...next,
+				text: `${text}\n\n${next.text}`,
+				rawMessages: [...detached, ...next.rawMessages],
+				renderRevision: Math.min(this.#renderRevision, next.renderRevision),
+			};
+		} else {
+			this.#held.unshift({
+				text,
+				rawMessages: detached,
+				renderRevision: this.#renderRevision,
+				turns: 1,
+				wip,
+			});
+		}
 		this.#notifyWaiters();
 	}
 

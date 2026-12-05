@@ -590,6 +590,7 @@ import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type SyncEndPhase, type SyncEndUpdate, SyncEndGate } from "./sync-end-gate";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1452,6 +1453,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
+	/** `advisor.syncEnd`: holds a possibly-final reply from every listener until its review decides. */
+	readonly #syncEnd = new SyncEndGate({
+		armed: () => this.#advisors.syncEndArmed(),
+		generation: () => this.#promptGeneration,
+		replay: events => {
+			for (const event of events) {
+				this.#noteTitleEvent(event);
+				this.#emit(event);
+				this.#queueExtensionEvent(event);
+			}
+		},
+		persist: (message, generation) => {
+			this.#queueMessageEndPersistence(message, generation).catch(err =>
+				logger.warn("held reply persistence failed", { err: String(err) }),
+			);
+		},
+		persistDraft: (message, generation) => {
+			const pending = this.#messageEndPersistenceTail.then(() => {
+				// As in #persistMessageEnd: never write into a session that replaced this one.
+				if (this.#promptGeneration === generation) this.sessionManager.appendReplacedDraft(message);
+			});
+			this.#messageEndPersistenceTail = pending.catch(err =>
+				logger.warn("replaced draft persistence failed", { err: String(err) }),
+			);
+		},
+	});
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 
@@ -3200,6 +3227,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
 			runToolCallIds: () => this.#runToolCallIds,
+			revisingDraft: () => this.#syncEnd.revisingDraft,
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
 		const streamGuardsHost: StreamGuardsHost = {
@@ -3372,6 +3400,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
+			hasQueuedUserInput: () =>
+				this.agent.peekSteeringQueue().some(isUserAuthoredQueuedMessage) ||
+				this.agent.peekFollowUpQueue().some(isUserAuthoredQueuedMessage),
+			heldReply: () => this.#syncEnd.heldReply,
+			revealHeldReply: () => this.#syncEnd.reveal(),
+			replaceHeldReply: () => this.#syncEnd.replace(),
+			setSyncEndPhase: phase => this.#syncEnd.setPhase(phase),
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
@@ -5377,6 +5412,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
+		// `advisor.syncEnd`: before anything derived from it runs, a possibly-final reply's events
+		// wait for its review. The run's end shows anything still held.
+		if (event.type === "agent_end") this.#syncEnd.end();
+		const heldBySyncEnd = this.#syncEnd.hold(event);
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
@@ -5426,11 +5465,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
 			this.#cacheWarmer?.onResponse(event.message);
-			const deferred = this.#deferredTitle;
-			if (deferred && !deferred.replied) {
-				deferred.words += titleContextWordCount(event.message);
-				if (deferred.words >= DEFERRED_TITLE_MIN_WORDS) this.#advanceDeferredTitle("replied");
-			}
 		}
 		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
 		const expectedSpawns =
@@ -5439,16 +5473,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Title the session once the reply to the operator's latest message starts
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
-		if (event.type === "message_end") {
-			this.#noteTitleInput(event.message);
-			this.#noteTitleDrift(event.message);
-		} else if (event.type === "message_update" && this.#titleInput) {
-			const kind = event.assistantMessageEvent.type;
-			if (kind === "text_start" || kind === "toolcall_start") {
-				this.#titleInput.replied = true;
-				this.#maybeStartTitle();
-			}
-		}
+		if (!heldBySyncEnd) this.#noteTitleEvent(event);
 		// Stamp suppression before emitting or persisting so live and replayed aborts agree.
 		// The one-shot plan flag applies only to this aborted message_end; TTSR's
 		// abortPending remains set until its deferred retry.
@@ -5526,7 +5551,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
-			event.type === "message_end"
+			event.type === "message_end" && !heldBySyncEnd
 				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
 				: undefined;
 
@@ -5563,7 +5588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		}
 
-		if (event.type !== "agent_end") {
+		if (event.type !== "agent_end" && !heldBySyncEnd) {
 			try {
 				await this.#emitSessionEvent(event);
 			} catch (error) {
@@ -8404,7 +8429,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the refusal error rather than the previous turn — or nothing.
 	 */
 	getLastAssistantMessage(): AssistantMessage | undefined {
-		return this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
+		const last = this.#prunedTerminalFailure ?? this.#findLastAssistantMessage();
+		// A reply held for `advisor.syncEnd` review is not shown yet.
+		if (!last || !this.#syncEnd.holds(last)) return last;
+		return this.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant" && message !== last,
+		);
+	}
+
+	/** The `advisor.syncEnd` working-row phase; undefined when no reply is held or rewritten. */
+	get syncEndPhase(): SyncEndPhase | undefined {
+		return this.#syncEnd.phase;
+	}
+
+	/** Follow `advisor.syncEnd` changes: the working-row phase, and the draft a rewrite replaced. Not a session event: no wire carries it. */
+	onSyncEnd(listener: (update: SyncEndUpdate) => void): () => void {
+		return this.#syncEnd.subscribe(listener);
+	}
+
+	/**
+	 * Title bookkeeping for an event listeners see: a deferred title counts reply words, and the
+	 * title starts once the reply to the latest prompt opens a non-thinking block. Held events
+	 * count when replayed; a replaced draft never does.
+	 */
+	#noteTitleEvent(event: AgentEvent): void {
+		if (event.type === "message_end") {
+			if (event.message.role === "assistant") {
+				const deferred = this.#deferredTitle;
+				if (deferred && !deferred.replied) {
+					deferred.words += titleContextWordCount(event.message);
+					if (deferred.words >= DEFERRED_TITLE_MIN_WORDS) this.#advanceDeferredTitle("replied");
+				}
+			}
+			this.#noteTitleInput(event.message);
+			this.#noteTitleDrift(event.message);
+		} else if (event.type === "message_update" && this.#titleInput) {
+			const kind = event.assistantMessageEvent.type;
+			if (kind === "text_start" || kind === "toolcall_start") {
+				this.#titleInput.replied = true;
+				this.#maybeStartTitle();
+			}
+		}
 	}
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
@@ -12642,6 +12707,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastEmittedQueueSnapshot: QueueSnapshot | undefined;
 
 	#emitQueueUpdateIfChanged(): void {
+		this.#advisors.onPrimaryQueueChange();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
@@ -15560,7 +15626,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Build a message snapshot for an ephemeral side-channel turn. Includes the
 	 * in-flight streaming assistant reply, detached side history, and the current
 	 * prompt after the no-tools reminder. A keyed conversation can cache its
-	 * replayable side history.
+	 * replayable side history. A reply `advisor.syncEnd` holds is left out, streaming
+	 * or under review: a side reply the user reads (`/btw`, an extension's) must not
+	 * quote a reply the user has not seen and its review may replace.
 	 */
 	#buildEphemeralSnapshot(
 		promptText: string,
@@ -15568,8 +15636,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 		conversationKey?: string,
 	): AgentMessage[] {
-		const messages = [...this.messages];
-		const streaming = this.agent.state.streamMessage;
+		const heldReply = this.#syncEnd.heldReply?.message;
+		const messages = heldReply ? this.messages.filter(message => message !== heldReply) : [...this.messages];
+		const streaming = this.#syncEnd.holding ? undefined : this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
 			// Preserve thinking blocks: DeepSeek-class encoders replay them as

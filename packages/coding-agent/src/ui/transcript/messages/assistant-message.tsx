@@ -150,7 +150,15 @@ export interface AssistantMessageModel {
 	readonly contentOffset?: number;
 	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
+	/**
+	 * A draft `advisor.syncEnd` replaced before the user saw it (a `replaced_draft` entry): it folds to a
+	 * muted "Draft replaced after review" section with the draft inside.
+	 */
+	readonly replacedDraft?: boolean;
 }
+
+/** The folded line of a draft `advisor.syncEnd` replaced before the user saw it. */
+const REPLACED_DRAFT_LABEL = "Draft replaced after review";
 
 /** Renderers that threw once: reported once, then their input is drawn. */
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
@@ -225,7 +233,9 @@ type Part =
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
-	| { kind: "error"; error: ErrorPart };
+	| { kind: "error"; error: ErrorPart }
+	/** A draft `advisor.syncEnd` replaced: one folded line, the draft behind it. */
+	| { kind: "replaced"; draft: string };
 
 /** The turn-ending error part. */
 type ErrorPart =
@@ -374,6 +384,17 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const { answer, displayed } = current;
 		const obfuscator = model.obfuscator?.();
 		const wireRefs = model.wireRefs?.();
+		if (model.replacedDraft) {
+			const draft = displayed.content
+				.flatMap(block =>
+					block.type === "text" && hasVisibleText(block)
+						? [providerDisplayText(block.text.trim(), obfuscator, false, wireRefs)]
+						: [],
+				)
+				.join("\n\n");
+			out.set("replaced", { kind: "replaced", draft });
+			return out;
+		}
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
@@ -923,6 +944,24 @@ function ReplyPart(props: {
 				}}
 				term={{ tool: initial.tool, mime: initial.image.mimeType }}
 			/>
+		);
+	}
+	if (kind === "replaced") {
+		const draft = (): string => {
+			const part = props.part();
+			return part?.kind === "replaced" ? part.draft : "";
+		};
+		return (
+			<section
+				key={slot}
+				role="omp.assistant.replaced"
+				head={[{ t: REPLACED_DRAFT_LABEL, s: "muted" }]}
+				collapsible
+				collapsed
+				term={{ note: REPLACED_DRAFT_LABEL }}
+			>
+				<md key="body" text={draft} />
+			</section>
 		);
 	}
 	if (kind === "error") return <ErrorPartNode part={props.part} />;

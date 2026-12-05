@@ -305,6 +305,8 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
+		} else if (role === "omp.assistant.replaced") {
+			rows.push(...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
 		} else if (role === "omp.error") {
 			pulse();
 			const term = termOf<ErrorTerm>(child);
