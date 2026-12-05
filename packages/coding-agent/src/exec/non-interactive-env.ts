@@ -109,21 +109,25 @@ function resolveLinuxAgentLocale(): Readonly<Record<string, string>> {
 			// The optional probe must never prevent ordinary agent commands.
 		}
 		if (installed) {
-			if (installed.some(name => /^C\.UTF-?8$/i.test(name))) return AGENT_LOCALE_ENV;
+			if (installed.some(name => /^C\.UTF-?8$/i.test(name)) && localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
 			const utf8 =
 				installed.find(name => /^en_US\.UTF-?8$/i.test(name)) ??
 				installed.find(name => /\.UTF-?8(?:@|$)/i.test(name));
 			if (utf8) {
-				return {
-					...C_CATEGORY_ENV,
-					LC_CTYPE: utf8,
-					LC_ADDRESS: "C",
-					LC_IDENTIFICATION: "C",
-					LC_MEASUREMENT: "C",
-					LC_NAME: "C",
-					LC_PAPER: "C",
-					LC_TELEPHONE: "C",
-				};
+				if (localeLoads(locale, utf8)) {
+					return {
+						...C_CATEGORY_ENV,
+						LC_CTYPE: utf8,
+						LC_ADDRESS: "C",
+						LC_IDENTIFICATION: "C",
+						LC_MEASUREMENT: "C",
+						LC_NAME: "C",
+						LC_PAPER: "C",
+						LC_TELEPHONE: "C",
+					};
+				}
+				if (localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
+				return { LANG: "C", LC_ALL: "C" };
 			}
 			// glibc's inventory does not enumerate LOCPATH; verify loadability.
 			if (localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
