@@ -112,7 +112,7 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
-	it("folds forks without a recorded trigger only when they are branched copies keeping the parent's name", () => {
+	it("folds forks without a recorded trigger when they keep their parent's name, however they were made", () => {
 		const legacy = (id: string, modified: string, title: string, parentSessionPath?: string): SessionSelectorEntry =>
 			sessionEntry(id, title, modified, {
 				firstMessage: `${id} prompt`,
@@ -122,15 +122,15 @@ describe("session selector automatic-fork families", () => {
 		const sessions = [
 			// A rewind from before triggers: branched copies name the parent's file and keep its title.
 			legacy("rewound", "2024-01-02T12:00:00Z", "Parser", "/work/origin.jsonl"),
-			// A whole-session /fork or tan names its parent by id: deliberate.
+			// A whole-session /fork or fork pane names its parent by id; same name, same conversation.
 			legacy("forked", "2024-01-02T11:00:00Z", "Parser", "origin"),
 			// A branched copy renamed since: told apart by its name.
 			legacy("renamed", "2024-01-02T10:00:00Z", "Parser, take two", "/work/origin.jsonl"),
 			legacy("origin", "2024-01-02T09:00:00Z", "Parser"),
 		];
 		const view = foldSessionFamilies(sessions, new Set(), () => false);
-		expect(view.rows.map(session => session.id)).toEqual(["rewound", "forked", "renamed"]);
-		expect(view.folded.get("/work/rewound.jsonl")).toBe(1);
+		expect(view.rows.map(session => session.id)).toEqual(["rewound", "renamed"]);
+		expect(view.folded.get("/work/rewound.jsonl")).toBe(2);
 	});
 
 	it("shows the current session for its family instead of the newest", () => {

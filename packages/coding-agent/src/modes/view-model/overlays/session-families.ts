@@ -9,16 +9,12 @@ import type { SessionSelectorEntry } from "./session-selector";
 export type SessionGraphCell = "node" | "rail" | "blank" | "across" | "cross" | "tee" | "corner";
 
 /**
- * Whether a fork that recorded no trigger (written before triggers were) is likely a rewind, edit or retry:
- * a branched copy, which names its parent by file path (whole-session forks, tans and transfers name it by
- * id), still going by its parent's name (title, else first prompt). A deliberate branched copy that kept the
- * name folds too; it stays one Alt+E away.
+ * Whether a fork that recorded no trigger (written before triggers were) folds into its parent: it still goes
+ * by its parent's name (title, else first prompt), so it reads as the same conversation, whichever way it was
+ * made (a rewind, a `/fork`, a fork pane, a continuation). One renamed since stands on its own.
  */
 function looksAutomatic(session: SessionSelectorEntry, parent: SessionSelectorEntry): boolean {
-	return (
-		session.parentSessionPath?.endsWith(".jsonl") === true &&
-		(session.title ?? session.firstMessage) === (parent.title ?? parent.firstMessage)
-	);
+	return (session.title ?? session.firstMessage) === (parent.title ?? parent.firstMessage);
 }
 
 /** A session's place in an unfolded family's fork graph. */
