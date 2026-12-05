@@ -109,7 +109,8 @@ function resolveLinuxAgentLocale(): Readonly<Record<string, string>> {
 			// The optional probe must never prevent ordinary agent commands.
 		}
 		if (installed) {
-			if (installed.some(name => /^C\.UTF-?8$/i.test(name)) && localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
+			if (installed.some(name => /^C\.UTF-?8$/i.test(name)) && localeLoads(locale, "C.UTF-8"))
+				return AGENT_LOCALE_ENV;
 			const utf8 =
 				installed.find(name => /^en_US\.UTF-?8$/i.test(name)) ??
 				installed.find(name => /\.UTF-?8(?:@|$)/i.test(name));
