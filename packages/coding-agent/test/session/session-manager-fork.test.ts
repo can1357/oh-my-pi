@@ -19,6 +19,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import {
+	IndexedSessionStorage,
+	type SessionStorageBackend,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isTaskToolDetails, type TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -361,26 +365,57 @@ describe("SessionManager.forkFrom", () => {
 		await reopened.close();
 	});
 
-	it("branches a rewind off an ancestor several edits up, reading each ancestor's header", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-ancestor-");
-		const source = await writeSource(tempDir.path(), "ancestor-source", [message("u1", null, user("start"))]);
-		const manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
-			suppressBreadcrumb: true,
-		});
-		// Three continue-then-edit cycles: each edit branches off the session before it.
-		const branches: { id: string; turn: string }[] = [];
-		for (let cycle = 0; cycle < 3; cycle++) {
-			const turn = manager.appendMessage({ role: "user", content: `turn ${cycle}`, timestamp: cycle });
-			const previous = manager.getHeader()!.id;
-			manager.createBranchedSession(turn, { trigger: "edit" });
-			expect(manager.getHeader()).toMatchObject({ forkedAt: turn, branchOf: previous });
-			branches.push({ id: manager.getHeader()!.id, turn });
-		}
-		// Back to the second cycle's turn, written in the first edit's own session: past two copied prefixes.
-		manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind" });
-		expect(manager.getHeader()).toMatchObject({ forkedAt: branches[1]!.turn, branchOf: branches[0]!.id });
-		await manager.close();
-	});
+	// Indexed storage (the SQL and Redis backends) reads only asynchronously; an in-memory backend stands in.
+	const indexedStorage = async (): Promise<IndexedSessionStorage> => {
+		const files = new Map<string, string>();
+		const backend: SessionStorageBackend = {
+			init: () => Promise.resolve(),
+			loadIndex: () => Promise.resolve([]),
+			readFull: file => Promise.resolve(files.get(file) ?? null),
+			readSlices: (file, prefixBytes, suffixBytes) => {
+				const bytes = Buffer.from(files.get(file) ?? "");
+				return Promise.resolve([
+					bytes.subarray(0, prefixBytes).toString(),
+					suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "",
+				]);
+			},
+			writeFull: (file, content) => Promise.resolve(void files.set(file, content)),
+			append: (file, line) => Promise.resolve(void files.set(file, (files.get(file) ?? "") + line)),
+			updateSessionTitle: () => Promise.resolve(),
+			truncate: file => Promise.resolve(void files.set(file, "")),
+			remove: paths => Promise.resolve(paths.forEach(file => files.delete(file))),
+			move: (src, dst) => Promise.resolve(void (files.set(dst, files.get(src) ?? ""), files.delete(src))),
+		};
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		return storage;
+	};
+
+	it.each([
+		{ name: "file", storage: async () => new FileSessionStorage() },
+		{ name: "indexed", storage: indexedStorage },
+	])(
+		"branches a rewind off an ancestor several edits up, reading each ancestor's header ($name storage)",
+		async ({ storage }) => {
+			using tempDir = TempDir.createSync("@omp-session-fork-ancestor-");
+			const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"), await storage());
+			manager.appendMessage({ role: "user", content: "start", timestamp: 0 });
+			// Three continue-then-edit cycles: each edit branches off the session before it.
+			const branches: { id: string; turn: string }[] = [];
+			for (let cycle = 0; cycle < 3; cycle++) {
+				const turn = manager.appendMessage({ role: "user", content: `turn ${cycle}`, timestamp: cycle + 1 });
+				const previous = manager.getHeader()!.id;
+				manager.createBranchedSession(turn, { trigger: "edit", origin: await manager.resolveBranchOrigin(turn) });
+				expect(manager.getHeader()).toMatchObject({ forkedAt: turn, branchOf: previous });
+				branches.push({ id: manager.getHeader()!.id, turn });
+			}
+			// Back to the second cycle's turn, written in the first edit's own session: past two copied prefixes.
+			const origin = await manager.resolveBranchOrigin(branches[1]!.turn);
+			manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind", origin });
+			expect(manager.getHeader()).toMatchObject({ forkedAt: branches[1]!.turn, branchOf: branches[0]!.id });
+			await manager.close();
+		},
+	);
 
 	it("marks the copied prefix of a reset fork and keeps it in sessions derived from it", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-inherited-");

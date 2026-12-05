@@ -229,6 +229,22 @@ interface SessionTail {
 const LAST_EXCHANGE_CHARS = 240;
 
 /**
+ * The text of a message record's `content`, blocks joined by a space. Records are read unvalidated, so a
+ * malformed one (content missing, an object, non-text or null blocks) yields what text it has, or "", rather
+ * than throwing and hiding the whole session from the listing.
+ */
+function recordText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return textContent(
+		content.filter(
+			(block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string",
+		),
+		" ",
+	);
+}
+
+/**
  * Derive {@link SessionStatus}, the newest assistant reply's `provider/model`, and the last
  * prompt with the text of its reply (each a {@link LAST_EXCHANGE_CHARS} excerpt) from
  * a tail window of a session file. Entries are newline-terminated on write, so within
@@ -244,7 +260,7 @@ function deriveSessionTail(suffix: string): SessionTail {
 	// Transcript text reaches the terminal row and the search haystack: strip controls
 	// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
 	const excerpt = (content: unknown): string | undefined => {
-		const text = singleLine(stripControl(textContent(content as Message["content"], " "))).trim();
+		const text = singleLine(stripControl(recordText(content))).trim();
 		return text ? text.slice(0, LAST_EXCHANGE_CHARS) : undefined;
 	};
 	const lines = suffix.split("\n");
@@ -644,7 +660,7 @@ async function scanSessionFile(
 				if (entry.message.role === "assistant") assistantTurns++;
 
 				if (entry.message.role === "user" || entry.message.role === "assistant") {
-					const messageText = textContent(entry.message.content, " ");
+					const messageText = recordText(entry.message.content);
 
 					if (messageText) {
 						allMessages.push(messageText);
@@ -680,7 +696,7 @@ async function scanSessionFile(
 					needTurn = false;
 				} else if (message?.role === "user" && needPrompt) {
 					// Cap at what a prompt read from the prefix could hold.
-					const prompt = textContent(message.content, " ");
+					const prompt = recordText(message.content);
 					// A substring can retain the whole backing string in the scan cache.
 					const text =
 						prompt.length <= SESSION_LIST_PREFIX_BYTES
