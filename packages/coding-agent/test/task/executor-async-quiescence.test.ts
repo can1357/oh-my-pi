@@ -98,8 +98,9 @@ function createAsyncSession(
 		finishJob,
 	};
 
+	const defaults = childSessionDefaults();
 	const session = {
-		...childSessionDefaults(),
+		...defaults,
 		state,
 		subscribe,
 		prompt: async (text: string) => {
@@ -129,7 +130,10 @@ function createAsyncSession(
 			abortCount += 1;
 			await options.abort?.();
 		},
-		dispose: options.dispose ?? (async () => {}),
+		dispose: async () => {
+			await defaults.dispose();
+			await options.dispose?.();
+		},
 	};
 	harness.session = session as unknown as AgentSession;
 	return harness;

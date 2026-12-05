@@ -11,6 +11,7 @@ import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agen
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
+import { createSessionDefaults } from "../helpers/session-defaults";
 
 const tempRoots: string[] = [];
 /** Order of worktree captures and the run's IRC wake release. */
@@ -54,9 +55,9 @@ async function commitsAcrossRelease(
 		return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: runEndPatch, nestedPatches: [] };
 	});
 	const session = {
+		...createSessionDefaults(),
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,
-		dispose: async () => {},
 	} as unknown as AgentSession;
 	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 		AgentRegistry.global().register({

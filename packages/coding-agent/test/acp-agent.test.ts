@@ -383,6 +383,9 @@ class FakeAgentSession {
 	setPlanModeState(state: PlanModeState | undefined): void {
 		this.planModeState = state;
 	}
+	holdStallReminderDelivery(): Disposable {
+		return { [Symbol.dispose]() {} };
+	}
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
 		this.planProposalHandler = handler ?? undefined;
 	}
