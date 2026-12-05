@@ -174,11 +174,11 @@ interface MemberSlot {
  * Member index of one container on a pulled path, so repeated pulls resume
  * where the previous scan stopped instead of re-lexing from the container's
  * opening delimiter. `frontier` is the source offset just after the opening
- * delimiter or the comma following the last fully scanned member — recorded
- * before skipping whitespace, so an unterminated comment at the buffer edge
- * is re-read once its tail arrives. Every member starting before the frontier
- * is recorded in `keys` (first occurrence wins) or `elements`; `tail` is the
- * array element at `elements.length`, which may still be open.
+ * delimiter or the comma following the last fully scanned member (before
+ * whitespace and comments), or at the closing array bracket.
+ * Every member starting before the frontier is recorded in `keys` (first
+ * occurrence wins) or `elements`; `tail` is the array element at
+ * `elements.length`, whose following delimiter has not yet been scanned.
  */
 class ContainerIndex {
 	frontier: number;
@@ -387,21 +387,17 @@ function selectIndex(
 		rescannedMembers++;
 		const skipped = scanValue(lex, ended, depth + 1);
 		if (skipped.tag !== "located" || skipped.end === undefined) return PENDING;
+		lex.ws();
+		const d = lex.peek();
+		// Promote the element only when the frontier can move past it too.
+		// A closed child container can arrive before its parent's delimiter.
+		if (d !== COMMA && d !== RBRACKET) return PENDING;
 		if (element === index.elements.length) {
 			index.elements.push(slot);
 			index.tail = undefined;
 		}
 		element++;
-		lex.ws();
-		const d = lex.peek();
-		if (d === COMMA) {
-			lex.pos++;
-		} else if (d === RBRACKET) {
-			lex.pos++;
-			return MISSING;
-		} else {
-			return PENDING;
-		}
+		if (d === COMMA) lex.pos++;
 	}
 }
 
