@@ -28,12 +28,17 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
-import { cfgTaskAgentModelOverrides, cfgTaskCrossInstance, cfgTaskDisabledAgents } from "../task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskCrossInstance,
+	cfgTaskDisabledAgents,
+	cfgTaskPeerMessaging,
+} from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -120,8 +125,11 @@ function peersByProject(peers: MeshPeer[], own: string | undefined, now: number)
 }
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
-	const settings = context?.session?.settings ?? context?.settings;
-	return settings !== undefined && cfgTaskCrossInstance.get(settings);
+	const session = context?.session;
+	const settings = session?.settings ?? context?.settings;
+	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
+	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
+	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
 }
 
 function decodeSegment(segment: string): string {
@@ -345,6 +353,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			.render(agentPromptDoc, {
 				subagent: host.subagent,
 				crossInstanceAgents: host.crossInstanceAgents,
+				messaging: host.agentMessaging !== false,
 			})
 			.trim();
 	}
@@ -412,7 +421,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const { model, effort } = await target.applyAgentModelChange(change);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
-		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0)) {
+		if (!isSessionIrcEnabled(session)) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {

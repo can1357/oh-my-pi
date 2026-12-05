@@ -29,7 +29,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
   `await file.doubleClick(); const doc = await computer.window({ app: "Preview", title: "report.pdf", wait: 3000 }); await doc.ax();`.
-- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods.
+- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods. `id` is a string (`"39452"`, not `39452`).
   Python: dicts (`w["x"]`, `w.get("pid")`). Handle: `await computer.window(w["id"])`.
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
@@ -228,6 +228,9 @@ await win.click(120, 48, button="right")
   - A plain left drag across the text of one native text element (TextEdit, other AppKit text views and fields)
     becomes an AX selection with no mouse input: `drag` returns `{start, length, text}`,
     or throws `AxFailed`/`AxUnconfirmed` as `selectText` does (check the selection before retrying).
+  - A left drag on a slider or scroll bar reads its value back. A web slider the page did not follow is finished with a
+    track press (the output names the value it reads) or `AXIncrement`/`AXDecrement` steps.
+    `InputFailed` means the value is unconfirmed: read it, then use arrow keys or increment/decrement actions.
   - A left-button drag or `holdMouse` anywhere else (files, rows, font tiles, links, selected text, right-to-left text, web pages including their text)
     could start a drag and drop that macOS finishes at the user's real pointer, so it has no background route.
     - To select web page text in the background, click where it starts and shift-click where it ends, or double- or triple-click it.

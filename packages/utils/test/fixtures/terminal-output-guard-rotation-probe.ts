@@ -1,5 +1,5 @@
 /**
- * Drives the production wiring of the macOS stderr guard against a rotating
+ * Drives the production wiring of the terminal output guard against a rotating
  * sink: the guard adopts the sink's active file, and the sink's `onRotate`
  * hook re-points fd 2 when a local-day rotation moves the active file.
  *
@@ -10,7 +10,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getLogPath } from "../../src/dirs";
 import { RotatingFileSink } from "../../src/logger/rotating-file";
-import { restoreTerminalStderr, setStderrRedirectTarget, suppressTerminalStderr } from "../../src/stderr-guard";
+import {
+	guardTerminalOutput,
+	releaseTerminalOutput,
+	setTerminalOutputRedirectTarget,
+} from "../../src/terminal-output-guard";
 
 const directory = process.argv[2];
 const nextDay = process.argv[3];
@@ -22,7 +26,7 @@ const sink = new RotatingFileSink({
 	filenameSuffix: String(process.pid),
 	maxBytes: 10 * 1024 * 1024,
 	maxFiles: 5,
-	onRotate: setStderrRedirectTarget,
+	onRotate: setTerminalOutputRedirectTarget,
 });
 
 sink.write(JSON.stringify({ message: "startup-day record" }));
@@ -31,7 +35,7 @@ const startupFile = fs.readdirSync(directory).find(name => name.endsWith(".log")
 const logPathBasename = path.basename(getLogPath(new Date(), process.pid));
 
 // No explicit redirectPath: the guard must adopt the file the sink reported.
-const forced = suppressTerminalStderr({ force: true });
+const forced = guardTerminalOutput({ force: true });
 fs.writeSync(2, "startup-day-marker\n");
 
 process.env.OMP_LOGGER_TEST_NOW = nextDay;
@@ -39,7 +43,7 @@ sink.write(JSON.stringify({ message: "next-day record" }));
 const currentFile = fs.readdirSync(directory).find(name => name.endsWith(".log") && name !== startupFile);
 fs.writeSync(2, "next-day-marker\n");
 
-restoreTerminalStderr();
+releaseTerminalOutput();
 // Terminal ownership is back with the shell: a rotation must only record the
 // new path, never dup2 it over the restored fd 2.
 process.env.OMP_LOGGER_TEST_NOW = thirdDay;
