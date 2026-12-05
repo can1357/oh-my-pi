@@ -106,6 +106,16 @@ pub(crate) fn execvp_end(denied: bool, last: Option<i32>) -> std::io::Error {
 	}
 }
 
+/// Whether `execvp`'s `PATH` search passes over the entry `dir`: glibc and
+/// musl skip an entry of [`PATH_MAX`] bytes or more, which their buffer for
+/// a candidate cannot hold, and go on to the next entry. After the last
+/// entry the search ends as after any other ([`execvp_end`]): the error the
+/// earlier entries left. Off Unix no search stands for `execvp`'s, and none
+/// is passed over.
+pub(crate) const fn execvp_skips(dir: &[u8]) -> bool {
+	cfg!(unix) && dir.len() >= PATH_MAX
+}
+
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.
 #[cfg(unix)]

@@ -731,12 +731,16 @@ fn failed(error: &io::Error) -> Option<Candidate> {
 /// an entry the user cannot search), else the last entry's error where the
 /// search passed over it (`ENOTDIR`: an entry that is a file), else
 /// `ENOENT`. On Linux, a script's `#!` interpreter counts too, through
-/// [`executable`].
+/// [`executable`]. An entry of `PATH_MAX` bytes or more is passed over and
+/// leaves the search as it was ([`crate::sys::execvp_skips`]).
 fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf> {
 	let mut denied = false;
 	// The last candidate's error, unless it was a missing file.
 	let mut last = None;
 	for dir in std::env::split_paths(OsStr::new(path)) {
+		if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
+			continue;
+		}
 		match executable(cwd.join(dir).join(name), cwd) {
 			Some(Candidate::Runs(file)) => return Ok(file),
 			Some(Candidate::Denied) => denied = true,

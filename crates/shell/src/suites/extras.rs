@@ -374,6 +374,72 @@ async fn env_ends_its_path_search_with_eacces_or_enoent() {
 	}
 }
 
+/// A `PATH` entry of `PATH_MAX` bytes or more is passed over, as glibc's and
+/// musl's `execvp` skip it: the search goes on to a later entry, and an
+/// overlong last entry leaves the search ending with what the earlier entries
+/// left (`ENOENT`, 127; `EACCES`, 126). Where `/usr/bin/env` is GNU's, it
+/// runs each case too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_passes_over_a_path_entry_of_path_max_bytes_or_more() {
+	use std::os::unix::{
+		fs::{PermissionsExt as _, symlink},
+		process::CommandExt as _,
+	};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	for sub in ["a", "b"] {
+		std::fs::create_dir(root.join(sub)).unwrap();
+	}
+	std::fs::write(root.join("a/foo"), "#!/bin/sh\n").unwrap();
+	std::fs::set_permissions(root.join("a/foo"), std::fs::Permissions::from_mode(0o644)).unwrap();
+	symlink("/bin/echo", root.join("b/foo")).unwrap();
+	let long = "x".repeat(5000);
+	let r = root.display();
+	let gnu_env = std::process::Command::new("/usr/bin/env")
+		.arg("--version")
+		.output()
+		.is_ok_and(|out| {
+			String::from_utf8_lossy(&out.stdout)
+				.lines()
+				.next()
+				.is_some_and(|line| line.contains("(GNU coreutils)"))
+		});
+	let denied = "env: 'foo': Permission denied\n";
+	let missing = "env: 'foo': No such file or directory\n";
+	for (path, command, status, stdout, stderr) in [
+		(format!("{long}:/bin"), "env echo ok", 0, "ok\n", ""),
+		(format!("{long}:{r}/b"), "env foo went-on", 0, "went-on\n", ""),
+		(format!("{r}/none:{long}"), "env foo", 127, "", missing),
+		(format!("{r}/a:{long}"), "env foo", 126, "", denied),
+	] {
+		let line = format!("PATH={path} {command}; echo \"status $?\"");
+		let case = format!("PATH=<{} bytes> {command}", path.len());
+		let ran = run(&mut session_in(&root, &[]), &line).await;
+		let expected = (format!("{stdout}status {status}\n"), stderr);
+		assert_eq!((ran.stdout, ran.stderr.as_str()), (expected.0, expected.1), "{case}");
+		if !gnu_env {
+			continue;
+		}
+		let gnu = std::process::Command::new("/usr/bin/env")
+			.arg0("env")
+			.args(command.split_whitespace().skip(1))
+			.current_dir(&root)
+			.env("PATH", &path)
+			.env("LC_ALL", "C")
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let gnu = (
+			gnu.status.code(),
+			String::from_utf8_lossy(&gnu.stdout).into_owned(),
+			String::from_utf8_lossy(&gnu.stderr).into_owned(),
+		);
+		let expected = (Some(status), stdout.to_owned(), stderr.to_owned());
+		assert_eq!(gnu, expected, "{case}: /usr/bin/env itself");
+	}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_runs_builtins_and_programs() {
 	let mut s = session();
