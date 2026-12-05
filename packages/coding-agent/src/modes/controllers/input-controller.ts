@@ -3555,7 +3555,7 @@ export class InputController {
 
 	/**
 	 * Record a usage hit for a submitted known slash command so autocomplete
-	 * can rank frequent commands first. Builtin aliases canonicalize to the
+	 * can rank frequently and recently used commands first. Builtin aliases canonicalize to the
 	 * primary name; skill/custom/file/template commands record their full
 	 * first token (which may contain `:`).
 	 */
@@ -3582,7 +3582,7 @@ export class InputController {
 		const provider = createPromptActionAutocompleteProvider({
 			commands,
 			basePath,
-			commandUsage: name => commandUsage.get(name),
+			commandUsage: name => commandUsage.frecency(name),
 			emojiAutocomplete: () => cfgEmojiAutocomplete.get(this.ctx.settings),
 			modelMentions: createModelMentionSource(modelHost),
 			mentionModels: modelHost,
