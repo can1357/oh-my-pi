@@ -2165,8 +2165,9 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
-		// The caller's signal plus the running handler's or tool call's, resolved at call time so a
-		// saved context or judge never inherits a completed handler's or tool call's stale signal.
+		// The caller's signal plus the signal of the handler or tool call that is running when the call
+		// starts, so a judge saved in one call follows the call that uses it. Async work that outlives
+		// its call still reads that call's signal.
 		const callSignal = (callerSignal: AbortSignal | undefined): AbortSignal | undefined => {
 			const registrationScope = this.#toolRegistrationScope.getStore();
 			const signals = [
