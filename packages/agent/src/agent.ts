@@ -995,8 +995,7 @@ export class Agent {
 	 *
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. Callers that must pin a different prompt
-	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
-	 * `before_agent_start` hook override) pass it explicitly.
+	 * pass it explicitly.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],

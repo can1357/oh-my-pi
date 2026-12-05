@@ -357,7 +357,7 @@ describe("Kimi K3 thinking transport", () => {
 			} satisfies ModelSpec<"openai-completions">);
 			const payload = await shimPayload(model, { reasoning: Effort.Max }, baseUrl);
 
-			expect(payload.tool_choice).toEqual(forced ? FORCE_TITLE : { type: "auto" });
+			expect(payload.tool_choice).toEqual(forced ? FORCE_TITLE : undefined);
 			if (forced) expect(payload.thinking).toBeUndefined();
 			else expect(payload.thinking).toMatchObject({ type: "enabled" });
 		},

@@ -5298,7 +5298,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Primary-agent (and its auto-learn capture twin) provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
-		// websocket policy reach the next call without a session recreate.
+		// websocket policy reach the next call without a session recreate. Side
+		// requests that send the main conversation's prefix (a side turn, the
+		// handoff, a compaction) take the same options: a thinking budget or an
+		// API format of their own would miss the main request's cached prefix.
 		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) => {
 			const kimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
 			return settingsAwareStreamFn(streamModel, context, {
@@ -5853,7 +5856,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			imageDescriptions,
 			onPayload,
 			onResponse,
-			sideStreamFn: settingsAwareStreamFn,
+			sideStreamFn: primaryStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
