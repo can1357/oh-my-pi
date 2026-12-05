@@ -11,7 +11,6 @@ import {
 	type AgentToolResult,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
-	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Judge, ToolCall } from "@oh-my-pi/pi-ai";
 import { logger, prompt, relativePathWithinRoot, withTimeout } from "@oh-my-pi/pi-utils";
@@ -80,6 +79,7 @@ export class TtsrCoordinator {
 	#pendingInjections: Rule[] = [];
 	#pendingExcerpts: Record<string, string> = {};
 	#perToolInjections = new Map<string, Rule[]>();
+	#refusedToolCalls = new Map<string, { rules: Rule[]; matched: Record<string, string> }>();
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
@@ -130,12 +130,14 @@ export class TtsrCoordinator {
 	 */
 	onAssistantMessageStart(): void {
 		this.#manager?.resetBuffer();
+		this.#refusedToolCalls.clear();
 	}
 
 	/** Advances repeat-gap tracking at turn end. */
 	onTurnEnd(): void {
 		this.#manager?.incrementMessageCount();
 		this.#emittedTriggerRules.clear();
+		this.#refusedToolCalls.clear();
 	}
 	/** Checks one streamed message update and reports whether TTSR consumed it by aborting. */
 	async checkMessageUpdate(event: AgentEvent): Promise<boolean> {
@@ -186,18 +188,32 @@ export class TtsrCoordinator {
 	/** AST parsing runs once on finalized arguments, before execution, not in
 	 * fire-and-forget stream listeners or on partial deltas. */
 	async beforeToolCall(ctx: BeforeToolCallContext): Promise<BeforeToolCallResult | undefined> {
-		if (!this.#manager?.hasAstRules()) return undefined;
+		const refused = this.#takeRefusedToolCall(ctx.toolCall.id);
+		const hasAstRules = this.#manager?.hasAstRules() === true;
+		if (!refused && !hasAstRules) return undefined;
 		const toolCall = { ...ctx.toolCall, arguments: ctx.args };
 		const matchContext = this.#inspector.matchContext(toolCall, 0);
-		const matches = await this.#checkAstStream(matchContext, toolCall);
-		if (matches.length > 0 && this.#handleMatches(matches, matchContext, ctx.assistantMessage.timestamp)) {
-			// Generation already ended: stop the tool turn before TTSR recovery retries it.
-			const reason = this.#formatAbortReason(matches);
-			ctx.assistantMessage.stopReason = "aborted";
-			ctx.assistantMessage.errorMessage = reason;
-			return { block: true, reason };
+		const matches = refused ? [...refused.rules] : [];
+		const matched = refused ? { ...refused.matched } : {};
+		if (hasAstRules) {
+			const astMatches = await this.#checkAstStream(matchContext, toolCall);
+			if (astMatches.length > 0) {
+				this.#emitTriggerOnce(matchContext, astMatches);
+				for (const rule of astMatches) {
+					if (!matches.some(candidate => candidate.name === rule.name)) matches.push(rule);
+					const excerpt = this.#manager?.matchExcerpt(rule.name, matchContext);
+					if (excerpt !== undefined) matched[rule.name] = excerpt;
+				}
+			}
 		}
-		return undefined;
+		if (matches.length === 0) return undefined;
+		if (!this.#shouldInterrupt(matches, matchContext)) {
+			this.#addPerToolInjections(ctx.toolCall.id, matches, { markInjected: false });
+			return undefined;
+		}
+		const reason = `${this.#formatAbortReason(matches)}\n${this.#renderInterruptReminder(matches, matched)}`;
+		this.#markInjected(matches.map(rule => rule.name));
+		return { block: true, reason };
 	}
 
 	/** Checks finalized arguments for a tool call issued through eval or another non-loop bridge. */
@@ -206,6 +222,7 @@ export class TtsrCoordinator {
 		tool: AgentTool,
 		args: unknown,
 	): Promise<{ block?: boolean; reason?: string } | undefined> {
+		this.#refusedToolCalls.delete(toolCallId);
 		if (!this.#manager?.hasRules()) return undefined;
 		const toolCall = { type: "toolCall", id: toolCallId, name: tool.name, arguments: args } as ToolCall;
 		const matchContext = this.#inspector.matchContext(toolCall, 0);
@@ -228,17 +245,7 @@ export class TtsrCoordinator {
 			return undefined;
 		}
 
-		const reminder = matches
-			.map(rule =>
-				prompt.render(ttsrInterruptTemplate, {
-					name: rule.name,
-					path: this.#displayRulePath(rule.path),
-					matched:
-						matched[rule.name] === undefined ? undefined : escapeHarnessTags(JSON.stringify(matched[rule.name])),
-					content: rule.content,
-				}),
-			)
-			.join("\n\n");
+		const reminder = this.#renderInterruptReminder(matches, matched);
 		this.#markInjected(matches.map(rule => rule.name));
 		return { block: true, reason: this.#formatAbortReason(matches) + "\n" + reminder };
 	}
@@ -348,6 +355,39 @@ export class TtsrCoordinator {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#resumePromise = promise;
 		this.#resumeResolve = resolve;
+	}
+
+	/** Calls whose streamed arguments matched an interrupting `scope: tool` rule
+	 *  are refused at dispatch; their siblings still run. */
+	#renderInterruptReminder(rules: Rule[], matched: Record<string, string>): string {
+		return rules
+			.map(rule =>
+				prompt.render(ttsrInterruptTemplate, {
+					name: rule.name,
+					path: this.#displayRulePath(rule.path),
+					matched:
+						matched[rule.name] === undefined ? undefined : escapeHarnessTags(JSON.stringify(matched[rule.name])),
+					content: rule.content,
+				}),
+			)
+			.join("\n\n");
+	}
+
+	#takeRefusedToolCall(toolCallId: string): { rules: Rule[]; matched: Record<string, string> } | undefined {
+		const refused = this.#refusedToolCalls.get(toolCallId);
+		if (refused) this.#refusedToolCalls.delete(toolCallId);
+		return refused;
+	}
+
+	#refuseToolCall(toolCallId: string, rules: Rule[], matchContext: TtsrMatchContext): void {
+		const refused = this.#refusedToolCalls.get(toolCallId) ?? { rules: [], matched: {} };
+		for (const rule of rules) {
+			if (refused.rules.some(candidate => candidate.name === rule.name)) continue;
+			refused.rules.push(rule);
+			const excerpt = this.#manager?.matchExcerpt(rule.name, matchContext);
+			if (excerpt !== undefined) refused.matched[rule.name] = excerpt;
+		}
+		if (refused.rules.length > 0) this.#refusedToolCalls.set(toolCallId, refused);
 	}
 
 	#formatAbortReason(rules: Rule[]): string {
@@ -515,7 +555,10 @@ export class TtsrCoordinator {
 	}
 
 	#queueDeferredInjectionIfNeeded(message: AssistantMessage): void {
-		if (message.stopReason === "aborted" || message.stopReason === "error") this.#perToolInjections.clear();
+		if (message.stopReason === "aborted" || message.stopReason === "error") {
+			this.#perToolInjections.clear();
+			this.#refusedToolCalls.clear();
+		}
 		if (this.#abortPending || this.#pendingInjections.length === 0) return;
 		if (message.stopReason === "aborted" || message.stopReason === "error") {
 			this.#pendingInjections = [];
@@ -690,9 +733,12 @@ export class TtsrCoordinator {
 	#handleMatches(matches: Rule[], matchContext: TtsrMatchContext, targetTimestamp: number | undefined): boolean {
 		const shouldInterrupt = this.#shouldInterrupt(matches, matchContext);
 		const matchedToolId = this.#extractToolCallId(matchContext);
-		const perToolId = shouldInterrupt ? undefined : matchedToolId;
-		if (perToolId) {
-			this.#addPerToolInjections(perToolId, matches);
+		// A match inside one tool call's stream refuses that call at dispatch and
+		// leaves the rest of the assistant message — and its sibling calls —
+		// untouched. Only a message-level (`text`/`thinking`) match aborts the turn.
+		if (matchContext.source === "tool" && matchedToolId) {
+			if (shouldInterrupt) this.#refuseToolCall(matchedToolId, matches, matchContext);
+			else this.#addPerToolInjections(matchedToolId, matches);
 			this.#emitTriggerOnce(matchContext, matches);
 			return false;
 		}
@@ -702,15 +748,7 @@ export class TtsrCoordinator {
 		this.#abortPending = true;
 		this.#ensureResumePromise();
 		const abortReason = this.#formatAbortReason(matches);
-		this.#host.agent.abort(
-			matchedToolId
-				? createToolScopedAbortReason(
-						abortReason,
-						{ [matchedToolId]: abortReason },
-						"TTSR interrupt on another tool call",
-					)
-				: abortReason,
-		);
+		this.#host.agent.abort(abortReason);
 		this.#emitTriggerOnce(matchContext, matches);
 		const retryToken = ++this.#retryToken;
 		const generation = this.#host.promptGeneration();

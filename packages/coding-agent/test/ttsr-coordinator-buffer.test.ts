@@ -381,6 +381,62 @@ describe("TTSR stream buffers", () => {
 		const isTrigger = (event: AgentSessionEvent): boolean => event.type === "ttsr_triggered";
 		expect(emitSessionEvent.mock.calls.filter(([event]) => isTrigger(event))).toHaveLength(1);
 	});
+	it("refuses only the matching tool call so a sibling tool call still executes", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "after-gap",
+			repeatGap: 0,
+		});
+		const rule = makeRule("tool:bash");
+		expect(manager.addRule(rule)).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const readCall = { type: "toolCall", id: "call-read", name: "read", arguments: { path: "/tmp/a" } };
+		const bashCall = { type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "git worktree list" } };
+		const message = assistantMessage([readCall, bashCall]);
+
+		coordinator.onAssistantMessageStart();
+		const final = (contentIndex: number) =>
+			update(message, {
+				type: "toolcall_end",
+				contentIndex,
+				partial: message as never,
+				toolCall: { type: "toolCall", ...(contentIndex === 0 ? readCall : bashCall) } as never,
+			});
+
+		// The read call ends first and must not be cancelled by the later match.
+		// The read call ends first and must not be cancelled by the later match.
+		expect(await coordinator.checkMessageUpdate(final(0))).toBe(false);
+		await coordinator.checkMessageUpdate(
+			update(message, {
+				type: "toolcall_delta",
+				contentIndex: 1,
+				delta: CONDITION,
+				partial: message as never,
+			}),
+		);
+		expect(await coordinator.checkMessageUpdate(final(1))).toBe(false);
+		expect(await coordinator.checkMessageUpdate(final(1))).toBe(false);
+		expect(host.agent.abort).not.toHaveBeenCalled();
+
+		const before = (toolCall: typeof readCall | typeof bashCall) =>
+			coordinator.beforeToolCall({
+				assistantMessage: message,
+				toolCall,
+				tool: { name: toolCall.name },
+				args: toolCall.arguments,
+				context: {},
+			} as never);
+
+		// The sibling dispatches normally; only the matching call is refused.
+		expect(await before(readCall)).toBeUndefined();
+		const refusal = await before(bashCall);
+		expect(refusal?.block).toBe(true);
+		expect(refusal?.reason).toContain(`TTSR matched rule: ${rule.name}`);
+		expect(refusal?.reason).not.toContain("Tool was not executed");
+	});
 });
 
 /**
