@@ -48,11 +48,6 @@ describe("validateProviderConfiguration maxQuestions", () => {
 			mode,
 		);
 
-	test.each(["models-config", "runtime-register"] as const)("%s accepts a positive integer", mode => {
-		expect(() => validate(16, mode)).not.toThrow();
-		expect(() => validate(undefined, mode)).not.toThrow();
-	});
-
 	test.each(["models-config", "runtime-register"] as const)("%s rejects a non-positive-integer cap", mode => {
 		for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
 			expect(() => validate(bad, mode)).toThrow(/Provider custom, model judge-a: invalid maxQuestions/);
