@@ -338,13 +338,10 @@ function isSafeEmbeddedAddonFilename(filename) {
 
 /**
  * Embedded addons extract to `<targetDir>/embedded-<hash>/<filename>`, where
- * `hash` is the manifest's build-time content hash. A path only ever receives
- * the bytes of its own build, and a file appears there only through an atomic
- * rename, so its presence at the expected size identifies it. Two builds of
- * one version never share a path, so a rebuild with a same-size addon, an
- * interrupted extraction, or two builds extracting at once cannot leave one
- * build loading the other's addon. Hashing the 100+ MB file at startup is
- * never needed.
+ * `hash` is the manifest's build-time content hash. New extractions verify
+ * the decompressed bytes before publishing by atomic rename. Reuse checks
+ * only the file size to avoid rereading the 100+ MB addon on every startup.
+ * Different builds of the same version never share an extraction path.
  */
 const EMBEDDED_ADDON_DIR_PREFIX = "embedded-";
 
@@ -407,6 +404,12 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
 	if (content.length !== file.size) {
 		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
+	}
+	const hash = Bun.hash.xxHash64(content);
+	if (hash !== BigInt(`0x${file.hash}`)) {
+		throw new Error(
+			`Embedded addon hash mismatch for ${file.filename}: expected ${file.hash}, got ${hash.toString(16).padStart(16, "0")}`,
+		);
 	}
 	try {
 		writeEmbeddedAddonFile(targetPath, content);
