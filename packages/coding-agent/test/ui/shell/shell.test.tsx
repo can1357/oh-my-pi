@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, it } from "bun:test";
-import { createRoot, effect, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as tui from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type Host, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -179,9 +180,35 @@ describe("Overlays", () => {
 });
 
 describe("Shell", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	async function flushMicrotasks(): Promise<void> {
 		for (let i = 0; i < 10; i++) await Promise.resolve();
 	}
+
+	it("a stop issued while the host is starting settles only once that host is handed back", async () => {
+		const starting = Promise.withResolvers<Host>();
+		const handedBack = Promise.withResolvers<void>();
+		const stopHost = vi.fn(() => handedBack.promise);
+		vi.spyOn(tui, "startHost").mockReturnValue(starting.promise);
+		const shell = new Shell();
+		const started = shell.start({ theme: currentTheme, native: false });
+		let stopped = false;
+		const stopping = shell.stop().then(() => {
+			stopped = true;
+		});
+
+		starting.resolve({ stop: stopHost } as unknown as Host);
+		await flushMicrotasks();
+		expect(stopHost).toHaveBeenCalledTimes(1);
+		expect(stopped).toBe(false);
+
+		handedBack.resolve();
+		await Promise.all([started, stopping]);
+		expect(shell.host).toBeUndefined();
+	});
 
 	/** A memory terminal whose final flush resolves only when `flush` (if set) does. */
 	function heldTerminal(): { driver: TerminalDriverOptions; flush: { current?: () => Promise<void> } } {
