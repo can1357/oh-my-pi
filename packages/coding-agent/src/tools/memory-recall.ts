@@ -13,6 +13,8 @@ const memoryRecallSchema = type({
 
 export type MemoryRecallParams = typeof memoryRecallSchema.infer;
 
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	readonly name = "recall";
 	readonly approval = "read" as const;
@@ -53,7 +55,8 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		}
 		const state = requireHindsight(this.session);
 		return logFailure("recall", { bankId: state.bankId }, async () => {
-			const response = await state.client.recall(state.bankId, query, {
+			const safeQuery = redactMemorySecrets(obfuscateTextWithBoundary(this.session.getObfuscator?.(), query));
+			const response = await state.client.recall(state.bankId, safeQuery, {
 				budget: state.config.recallBudget,
 				maxTokens: state.config.recallMaxTokens,
 				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,

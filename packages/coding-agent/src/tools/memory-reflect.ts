@@ -16,6 +16,8 @@ export type MemoryReflectParams = typeof memoryReflectSchema.infer;
 
 const NOTHING_FOUND = "No relevant information found to reflect on.";
 
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> {
 	readonly name = "reflect";
 	readonly approval = "read" as const;
@@ -56,8 +58,12 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		const state = requireHindsight(this.session);
 		return logFailure("reflect", { bankId: state.bankId }, async () => {
 			await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
-			const response = await state.client.reflect(state.bankId, query, {
-				context,
+			const obfuscator = this.session.getObfuscator?.();
+			const safeQuery = redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, query));
+			const safeContext =
+				context === undefined ? undefined : redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, context));
+			const response = await state.client.reflect(state.bankId, safeQuery, {
+				context: safeContext,
 				budget: state.config.recallBudget,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,

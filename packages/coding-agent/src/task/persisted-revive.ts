@@ -27,6 +27,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
+import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
@@ -121,6 +122,8 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	readonly inheritedNamedSecrets?: readonly NamedSecretEntry[];
+	readonly inheritedSecretKeyDir?: string;
 }
 
 /**
@@ -230,6 +233,8 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				inheritedNamedSecrets: ctx.session.obfuscator ? ctx.session.obfuscator.getNamedSecrets() : undefined,
+				inheritedSecretKeyDir: ctx.session.secretKeyDir,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -447,6 +452,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
+			inheritedNamedSecrets: spec.inheritedNamedSecrets,
+			inheritedSecretKeyDir: spec.inheritedSecretKeyDir,
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel

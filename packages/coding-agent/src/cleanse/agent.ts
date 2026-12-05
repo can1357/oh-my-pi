@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, formatModelStringWithRouting, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
@@ -8,6 +9,8 @@ import { holdSharedLsp } from "../lsp/client";
 import { cfgLspShared } from "../lsp/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
+import { buildSecretObfuscator } from "../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { SessionManager } from "../session/session-manager";
 import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
 import type { AgentProgress } from "../task/task-details";
@@ -90,6 +93,16 @@ export async function createCleanseAgentRuntime(options: {
 	await sessionManager.ensureOnDisk();
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile) throw new Error("Cleanse session could not be persisted");
+	const secretsMode = cfgSecretsEnabled.get(settings);
+	const secretKeyDir = getAgentDir();
+	const cleanseObfuscator = isSecretsPasteEnabled(secretsMode)
+		? await buildSecretObfuscator({
+				cwd,
+				agentDir: getAgentDir(),
+				keyDir: secretKeyDir,
+				includeScanner: isSecretsScannerEnabled(secretsMode),
+			})
+		: undefined;
 	const eventBus = new EventBus();
 	const toolSession: ToolSession = {
 		cwd,
@@ -112,6 +125,10 @@ export async function createCleanseAgentRuntime(options: {
 		settings,
 		authStorage,
 		modelRegistry,
+		obfuscate: text => cleanseObfuscator?.obfuscate(text) ?? text,
+		getObfuscator: () => cleanseObfuscator,
+		getNamedSecrets: () => (isSecretsPasteEnabled(secretsMode) ? (cleanseObfuscator?.getNamedSecrets() ?? []) : []),
+		secretKeyDir,
 	};
 	let closed = false;
 	/** Live worker number → reserved registry agent id, for follow-up steering. */
