@@ -63,15 +63,145 @@ function parseJsonErrorBody(message: string): Record<string, unknown> | undefine
 	}
 }
 
-function readJsonBodyResource(message: string): string | undefined {
-	const body = parseJsonErrorBody(message);
-	if (!body) return undefined;
+function readJsonBodyResource(body: Record<string, unknown>): string | undefined {
 	const nested = body.oauth || body.authorization || body.auth;
 	return (
 		(nested && typeof nested === "object" && !Array.isArray(nested)
 			? readResourceField(nested as Record<string, unknown>)
 			: undefined) ?? readResourceField(body)
 	);
+}
+
+function readEndpointsFromObject(obj: Record<string, unknown>): OAuthEndpoints | null {
+	const authorizationUrl =
+		(obj.authorization_url as string | undefined) ||
+		(obj.authorizationUrl as string | undefined) ||
+		(obj.authorization_endpoint as string | undefined) ||
+		(obj.authorizationEndpoint as string | undefined) ||
+		(obj.authorization_uri as string | undefined) ||
+		(obj.authorizationUri as string | undefined);
+	const tokenUrl =
+		(obj.token_url as string | undefined) ||
+		(obj.tokenUrl as string | undefined) ||
+		(obj.token_endpoint as string | undefined) ||
+		(obj.tokenEndpoint as string | undefined) ||
+		(obj.token_uri as string | undefined) ||
+		(obj.tokenUri as string | undefined);
+
+	if (!authorizationUrl || !tokenUrl) return null;
+
+	const scopeFromArray = Array.isArray(obj.scopes_supported)
+		? (obj.scopes_supported as unknown[]).filter(v => typeof v === "string").join(" ")
+		: undefined;
+	const scopes = (obj.scopes as string | undefined) || (obj.scope as string | undefined) || scopeFromArray;
+	const clientId =
+		(obj.client_id as string | undefined) ||
+		(obj.clientId as string | undefined) ||
+		(obj.default_client_id as string | undefined) ||
+		(obj.public_client_id as string | undefined);
+
+	const resource = readResourceField(obj);
+
+	return {
+		authorizationUrl,
+		tokenUrl,
+		issuerUrl: readIssuerUrl(obj),
+		registrationUrl: readRegistrationUrl(obj),
+		clientId,
+		scopes,
+		resource,
+	};
+}
+
+function clientIdFromAuthUrl(authorizationUrl: string): string | undefined {
+	try {
+		return new URL(authorizationUrl).searchParams.get("client_id") ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function scopeFromAuthUrl(authorizationUrl: string): string | undefined {
+	try {
+		return new URL(authorizationUrl).searchParams.get("scope") ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+// Many MCP servers return JSON with OAuth endpoints in error body
+function readJsonBodyEndpoints(body: Record<string, unknown>): OAuthEndpoints | null {
+	// Check for OAuth endpoints in error body
+	if (body.oauth || body.authorization || body.auth) {
+		const oauthData = (body.oauth || body.authorization || body.auth) as Record<string, unknown>;
+		const endpoints = readEndpointsFromObject(oauthData);
+		if (endpoints) {
+			return {
+				...endpoints,
+				clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
+				scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
+			};
+		}
+	}
+
+	const topLevelEndpoints = readEndpointsFromObject(body);
+	if (topLevelEndpoints) {
+		return {
+			...topLevelEndpoints,
+			clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
+			scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
+		};
+	}
+	return null;
+}
+
+function readChallengeEndpoints(errorMsg: string): OAuthEndpoints | null {
+	const challengeEntries = Array.from(errorMsg.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g));
+	if (challengeEntries.length > 0) {
+		const challengeValues = new Map<string, string>();
+		for (const [, rawKey, value] of challengeEntries) {
+			challengeValues.set(rawKey.toLowerCase(), value);
+		}
+
+		const authorizationUrl =
+			challengeValues.get("authorization_uri") ||
+			challengeValues.get("authorization_url") ||
+			challengeValues.get("authorization_endpoint") ||
+			challengeValues.get("authorize_url") ||
+			challengeValues.get("realm");
+		const tokenUrl =
+			challengeValues.get("token_url") || challengeValues.get("token_uri") || challengeValues.get("token_endpoint");
+		const resource = challengeValues.get("resource") || challengeValues.get("resource_uri");
+
+		if (authorizationUrl && tokenUrl) {
+			return {
+				authorizationUrl,
+				tokenUrl,
+				issuerUrl: challengeValues.get("issuer") || challengeValues.get("issuer_url"),
+				registrationUrl:
+					challengeValues.get("registration_endpoint") ||
+					challengeValues.get("registration_url") ||
+					challengeValues.get("registration_uri"),
+				clientId: challengeValues.get("client_id") || clientIdFromAuthUrl(authorizationUrl),
+				scopes: challengeValues.get("scope") || challengeValues.get("scopes") || scopeFromAuthUrl(authorizationUrl),
+				resource,
+			};
+		}
+	}
+
+	// Try to extract from WWW-Authenticate header format
+	// Example: Bearer realm="https://auth.example.com/oauth/authorize" token_url="https://auth.example.com/oauth/token"
+	const wwwAuthMatch = errorMsg.match(/realm="([^"]+)".*token_url="([^"]+)"/);
+	if (wwwAuthMatch) {
+		return {
+			authorizationUrl: wwwAuthMatch[1],
+			tokenUrl: wwwAuthMatch[2],
+			clientId: clientIdFromAuthUrl(wwwAuthMatch[1]),
+			scopes: scopeFromAuthUrl(wwwAuthMatch[1]),
+		};
+	}
+
+	return null;
 }
 
 function readClientId(metadata: Record<string, unknown>): string | undefined {
@@ -88,7 +218,7 @@ export interface AuthDetectionResult {
 	oauth?: OAuthEndpoints;
 	authServerUrl?: string;
 	resourceMetadataUrl?: string;
-	/** RFC 8707 resource named by the challenge (an inline JSON 401 body's resource, with or without endpoints, else WWW-Authenticate resource=). */
+	/** RFC 8707 resource named by the challenge: an inline JSON 401 body's (its endpoint block's, else a nested or top-level resource), else the WWW-Authenticate challenge's (an endpoint challenge's, else resource=). */
 	resource?: string;
 	/**
 	 * OAuth scopes advertised by the challenge (RFC 6750 `scope=` on
@@ -161,137 +291,8 @@ export function insufficientScopeOf(challenges: readonly string[]): string | und
  * Looks for WWW-Authenticate header format or JSON error bodies.
  */
 export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
-	const errorMsg = error.message;
-
-	const readEndpointsFromObject = (obj: Record<string, unknown>): OAuthEndpoints | null => {
-		const authorizationUrl =
-			(obj.authorization_url as string | undefined) ||
-			(obj.authorizationUrl as string | undefined) ||
-			(obj.authorization_endpoint as string | undefined) ||
-			(obj.authorizationEndpoint as string | undefined) ||
-			(obj.authorization_uri as string | undefined) ||
-			(obj.authorizationUri as string | undefined);
-		const tokenUrl =
-			(obj.token_url as string | undefined) ||
-			(obj.tokenUrl as string | undefined) ||
-			(obj.token_endpoint as string | undefined) ||
-			(obj.tokenEndpoint as string | undefined) ||
-			(obj.token_uri as string | undefined) ||
-			(obj.tokenUri as string | undefined);
-
-		if (!authorizationUrl || !tokenUrl) return null;
-
-		const scopeFromArray = Array.isArray(obj.scopes_supported)
-			? (obj.scopes_supported as unknown[]).filter(v => typeof v === "string").join(" ")
-			: undefined;
-		const scopes = (obj.scopes as string | undefined) || (obj.scope as string | undefined) || scopeFromArray;
-		const clientId =
-			(obj.client_id as string | undefined) ||
-			(obj.clientId as string | undefined) ||
-			(obj.default_client_id as string | undefined) ||
-			(obj.public_client_id as string | undefined);
-
-		const resource = readResourceField(obj);
-
-		return {
-			authorizationUrl,
-			tokenUrl,
-			issuerUrl: readIssuerUrl(obj),
-			registrationUrl: readRegistrationUrl(obj),
-			clientId,
-			scopes,
-			resource,
-		};
-	};
-
-	const clientIdFromAuthUrl = (authorizationUrl: string): string | undefined => {
-		try {
-			return new URL(authorizationUrl).searchParams.get("client_id") ?? undefined;
-		} catch {
-			return undefined;
-		}
-	};
-
-	const scopeFromAuthUrl = (authorizationUrl: string): string | undefined => {
-		try {
-			return new URL(authorizationUrl).searchParams.get("scope") ?? undefined;
-		} catch {
-			return undefined;
-		}
-	};
-
-	// Many MCP servers return JSON with OAuth endpoints in error body
-	const errorBody = parseJsonErrorBody(errorMsg);
-	if (errorBody) {
-		// Check for OAuth endpoints in error body
-		if (errorBody.oauth || errorBody.authorization || errorBody.auth) {
-			const oauthData = (errorBody.oauth || errorBody.authorization || errorBody.auth) as Record<string, unknown>;
-			const endpoints = readEndpointsFromObject(oauthData);
-			if (endpoints) {
-				return {
-					...endpoints,
-					clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
-					scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
-				};
-			}
-		}
-
-		const topLevelEndpoints = readEndpointsFromObject(errorBody);
-		if (topLevelEndpoints) {
-			return {
-				...topLevelEndpoints,
-				clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
-				scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
-			};
-		}
-	}
-
-	const challengeEntries = Array.from(errorMsg.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g));
-	if (challengeEntries.length > 0) {
-		const challengeValues = new Map<string, string>();
-		for (const [, rawKey, value] of challengeEntries) {
-			challengeValues.set(rawKey.toLowerCase(), value);
-		}
-
-		const authorizationUrl =
-			challengeValues.get("authorization_uri") ||
-			challengeValues.get("authorization_url") ||
-			challengeValues.get("authorization_endpoint") ||
-			challengeValues.get("authorize_url") ||
-			challengeValues.get("realm");
-		const tokenUrl =
-			challengeValues.get("token_url") || challengeValues.get("token_uri") || challengeValues.get("token_endpoint");
-		const resource = challengeValues.get("resource") || challengeValues.get("resource_uri");
-
-		if (authorizationUrl && tokenUrl) {
-			return {
-				authorizationUrl,
-				tokenUrl,
-				issuerUrl: challengeValues.get("issuer") || challengeValues.get("issuer_url"),
-				registrationUrl:
-					challengeValues.get("registration_endpoint") ||
-					challengeValues.get("registration_url") ||
-					challengeValues.get("registration_uri"),
-				clientId: challengeValues.get("client_id") || clientIdFromAuthUrl(authorizationUrl),
-				scopes: challengeValues.get("scope") || challengeValues.get("scopes") || scopeFromAuthUrl(authorizationUrl),
-				resource,
-			};
-		}
-	}
-
-	// Try to extract from WWW-Authenticate header format
-	// Example: Bearer realm="https://auth.example.com/oauth/authorize" token_url="https://auth.example.com/oauth/token"
-	const wwwAuthMatch = errorMsg.match(/realm="([^"]+)".*token_url="([^"]+)"/);
-	if (wwwAuthMatch) {
-		return {
-			authorizationUrl: wwwAuthMatch[1],
-			tokenUrl: wwwAuthMatch[2],
-			clientId: clientIdFromAuthUrl(wwwAuthMatch[1]),
-			scopes: scopeFromAuthUrl(wwwAuthMatch[1]),
-		};
-	}
-
-	return null;
+	const errorBody = parseJsonErrorBody(error.message);
+	return (errorBody ? readJsonBodyEndpoints(errorBody) : null) ?? readChallengeEndpoints(error.message);
 }
 
 /**
@@ -312,10 +313,15 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 		extractOAuthChallengeResourceMetadataUrl(error) ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
 
 	// Try to extract OAuth endpoints
-	const oauth = extractOAuthEndpoints(error);
+	const errorBody = parseJsonErrorBody(error.message);
+	const bodyOAuth = errorBody ? readJsonBodyEndpoints(errorBody) : null;
+	const oauth = bodyOAuth ?? readChallengeEndpoints(error.message);
 	const challengeScopes = extractOAuthChallengeScopes(error);
 	const challengeResource = extractOAuthChallengeResource(error);
-	const resource = oauth?.resource ?? readJsonBodyResource(error.message) ?? challengeResource;
+	// An inline JSON body names the resource ahead of any WWW-Authenticate value,
+	// including an endpoint challenge's own resource.
+	const bodyResource = errorBody ? (bodyOAuth?.resource ?? readJsonBodyResource(errorBody)) : undefined;
+	const resource = bodyResource ?? oauth?.resource ?? challengeResource;
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;

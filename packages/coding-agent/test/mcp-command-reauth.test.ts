@@ -519,6 +519,29 @@ describe("/mcp auth commands", () => {
 			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
 		});
 
+		test("pins audience to a JSON 401 body's resource over a WWW-Authenticate endpoint challenge's resource", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			const challenge = `Bearer realm="https://inline.example.com/authorize" token_url="https://inline.example.com/token" resource="https://header.example.com/mcp"`;
+			rejectConnect(
+				new Error(
+					`HTTP 401: ${JSON.stringify({ resource: CHALLENGED_RESOURCE })} [WWW-Authenticate: ${challenge}]`,
+				),
+			);
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
 		test.each([
 			["connection rejection, metadata is absent", "connect", undefined],
 			["connection rejection, metadata omits resource", "connect", {}],
