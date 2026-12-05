@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- In Tern, an answered `ask` card has a Change answer button: it reopens the form, branches the new answer beside the old one as `/tree` does, and the agent continues from it
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

@@ -123,6 +123,8 @@ export interface ToolCallOptions {
 	readonly mcpMarkdown?: boolean;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/** Runs a head action the view offers (`ToolView.tools`); without it the card offers none. */
+	readonly onAction?: (act: string) => void;
 }
 
 /** Wire names of MCP tools (`mcp__<server>_<tool>`). */
@@ -184,6 +186,8 @@ export class ToolCall {
 	readonly presenter: ToolPresenter;
 	/** Wall-clock ms the model made the call (the concise row's clock). */
 	readonly calledAt: number;
+	/** The host's runner of the view's head actions (`ToolCallOptions.onAction`). */
+	readonly onAction: ((act: string) => void) | undefined;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
 	readonly #displayArgs: Accessor<unknown>;
@@ -242,6 +246,7 @@ export class ToolCall {
 				: defaultPresenter);
 		this.#now = options.now ?? Date.now;
 		this.calledAt = options.timestamp ?? this.#now();
+		this.onAction = options.onAction;
 		this.#args = signal(options.args ?? {});
 		this.#obfuscator = options.obfuscator;
 		this.#displayArgs = computed(() =>
@@ -1031,7 +1036,9 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			preview={prop("preview")}
 			tone={prop("tone")}
 			hidden={prop("hidden")}
-			tools={prop("tools")}
+			tools={() => (call.onAction ? nodeProps().tools : undefined)}
+			// Only a card with head actions takes actions: the rest bubble past it (a job thread's buttons).
+			onAction={call.onAction}
 			intent={prop("intent")}
 			access={prop("access")}
 			term={prop("term")}
