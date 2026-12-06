@@ -48,10 +48,12 @@ interface SessionHarness {
 	promptEntered: Promise<void>;
 	emitTerminalYield(data: unknown): void;
 	emitAssistantText(text: string): void;
-	emitAssistantContent(content: AssistantMessage["content"]): void;
+	emitAssistantContent(content: AssistantMessage["content"], stopReason?: AssistantMessage["stopReason"]): void;
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
 	emitToolResult(toolName: string, text: string): void;
+	/** The session restarting an ended run with a todo reminder. */
+	emitTodoReminder(): void;
 	wakeObserver(): WakeObserver | undefined;
 }
 
@@ -72,8 +74,11 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			toolName,
 			result: { content: [{ type: "text", text }], details },
 		});
-	const emitAssistantContent = (content: AssistantMessage["content"]) => {
-		const message = { role: "assistant", content, stopReason: "stop", timestamp: Date.now() } as AssistantMessage;
+	const emitAssistantContent = (
+		content: AssistantMessage["content"],
+		stopReason: AssistantMessage["stopReason"] = "stop",
+	) => {
+		const message = { role: "assistant", content, stopReason, timestamp: Date.now() } as AssistantMessage;
 		messages.push(message);
 		fake.say(message);
 	};
@@ -85,6 +90,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
+		emitTodoReminder: () => fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 }),
 		wakeObserver: () => wakeObserver,
 	};
 	const fake = fakeSession({
@@ -610,6 +616,53 @@ describe("runSubprocess result acceptance", () => {
 			harness.emitAssistantText("Answer.");
 		});
 		expect(body).toBe("Answer.");
+	});
+
+	it("keeps the report a woken agent ended on when its todo-reminder reply only marks todos done", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "text", text: "Marking it done." },
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Todo marked done; the answer above stands.");
+		});
+		expect(body).toBe("Line 42 is fine.\n\nTodo marked done; the answer above stands.");
+	});
+
+	// Regression: a reminder reply's failed or empty first attempt ended the reply, so its retried
+	// `todo` call counted as new work and the closing line replaced the report.
+	it.each([
+		["a failed attempt", "error"],
+		["an empty stop", "stop"],
+	] as const)(
+		"keeps a woken agent's report when its todo-reminder reply is retried after %s",
+		async (_label, stop) => {
+			const body = await peerWakeRelay(harness => {
+				harness.emitAssistantText("Line 42 is fine.");
+				harness.emitTodoReminder();
+				harness.emitAssistantContent([], stop);
+				harness.emitAssistantContent([
+					{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+				]);
+				harness.emitAssistantText("Todo marked done.");
+			});
+			expect(body).toBe("Line 42 is fine.\n\nTodo marked done.");
+		},
+	);
+
+	it("relays a todo-reminder reply's new report once the reply does more work", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+				{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } },
+			]);
+			harness.emitAssistantText("Line 42 overflows on empty input.");
+		});
+		expect(body).toBe("Line 42 overflows on empty input.");
 	});
 
 	it("does not relay narration that preceded a woken agent's last Cursor-resolved call", async () => {
