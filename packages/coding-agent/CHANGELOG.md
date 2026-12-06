@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.6] - 2026-12-06
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes

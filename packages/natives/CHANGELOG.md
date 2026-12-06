@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.6] - 2026-12-06
+
 ### Added
 
 - Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
@@ -2588,46 +2590,4 @@
 - Added `getWorkProfile()` function to retrieve work scheduling profiling data from a circular buffer of recent activity
 - Added `WorkProfile` type with folded stack format, markdown summary, SVG flamegraph, and sample metrics for profiling results
 
-## [9.8.0] - 2026-02-01
-
-### Breaking Changes
-
-- Removed `resize()` function; use `PhotonImage.resize()` method instead
-- Removed `terminateImageWorker()` function
-- Changed `PhotonImage.new_from_byteslice()` to `PhotonImage.parse()`
-- Changed `PhotonImage.get_bytes()` to `encode(ImageFormat.PNG, 100)`
-- Changed `PhotonImage.get_bytes_jpeg(quality)` to `encode(ImageFormat.JPEG, quality)`
-- Removed `get_width()` and `get_height()` methods; use `width` and `height` properties instead
-- Removed manual resource management via `free()` and `Symbol.dispose`
-
-### Added
-
-- Added automatic extraction of embedded native addon to `~/.omp/natives/<version>` on first run for compiled binaries
-- Added `embed:native` build script to embed platform-specific native addon payloads into compiled binaries
-- Exported `Shell` class for creating persistent shell sessions with `run()` method and session options
-- Exported `ShellOptions`, `ShellRunOptions`, and `ShellRunResult` types for shell session management
-- Exported `find()` function for file discovery with glob patterns and .gitignore support
-- Exported `FindOptions`, `FindMatch`, and `FindResult` types for file search operations
-- Exported `ImageFormat` enum for specifying output formats (PNG, JPEG, WEBP, GIF) in image encoding
-- Added `ImageFormat` enum for specifying output format (PNG, JPEG, WEBP, GIF) in `encode()` method
-- Added `SamplingFilter` as exported enum instead of object
-- Added `Shell` class with persistent session options (`sessionEnv`, `snapshotPath`) and a `run()` command API
-- Exported `getSystemInfo()` function and `SystemInfo` type for retrieving system information including distro, kernel, CPU, and disk details
-- Exported `copyToClipboard()` and `readImageFromClipboard()` functions for clipboard operations
-- Exported `ClipboardImage` type for clipboard image data with MIME type information
-- Added `wrapTextWithAnsi()` function to wrap text to a visible width while preserving ANSI escape codes across line breaks
-- Added native clipboard helpers for copying text and reading images via arboard
-
-### Changed
-
-- Enhanced native addon loading to prioritize extracted embedded addon for compiled binaries before falling back to system paths
-- Improved error messages to provide platform-specific guidance for addon loading failures, including manual download instructions for compiled binaries
-- Reorganized native bindings into modular type files with declaration merging via `NativeBindings` interface
-- Moved type definitions from implementation files to dedicated `types.ts` modules for better separation of concerns
-- Enhanced `SystemInfo` type with additional fields: `os`, `arch`, `hostname`, `shell`, `terminal`, `de`, `wm`, and `gpu`
-- Refactored module exports to use direct destructuring from native bindings instead of wrapper functions
-- Changed `PhotonImage` API to use instance methods (`resize()`, `encode()`) instead of standalone functions
-- Changed `PhotonImage` to use property accessors for `width` and `height` instead of getter methods
-- Embedded native addon payload for compiled binaries and extract to `~/.omp/natives/<version>` on first run
-
-Older entries are archived in [packages/natives/CHANGELOG.md@86ac7682b0f8](https://github.com/can1357/oh-my-pi/blob/86ac7682b0f8a42ba8aedc171f7e8a38d9ed54ad/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@ca0e0fc19bdb](https://github.com/can1357/oh-my-pi/blob/ca0e0fc19bdb3e44c59609fae85c589b264229dc/packages/natives/CHANGELOG.md).
