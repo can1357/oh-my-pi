@@ -1335,8 +1335,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 			case "qwen-enable-thinking-false":
 				params.enable_thinking = true;
 				// Qwen 3.8+ templates steer thinking depth via the
-				// `reasoning_effort` kwarg (low/medium/xhigh, template default
-				// xhigh) — without it every effort selection lands on xhigh.
+				// `reasoning_effort` kwarg (low/medium/xhigh with an xhigh default
+				// on 3.8, low/high/xhigh on Qwen4) — without it every effort
+				// selection lands on the template default.
 				// Twin emission mirrors `preserve_thinking` above: newer
 				// llama.cpp builds map the top-level OpenAI field into the
 				// template, older builds and Alibaba-style local servers read
