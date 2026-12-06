@@ -308,7 +308,7 @@ For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `
 
 For PTY execution, live rendering is handled by custom UI overlay, not by `onUpdate` text chunks.
 
-When `async.enabled` is true and the call passes `async: true`, `BashTool` starts a managed bash job immediately, returns a running result with a job id, and stores completion through the session job manager. Auto-backgrounding (`bash.autoBackground.enabled`, default `true`) can also use this path after `bash.autoBackground.thresholdMs` (default 60,000 ms); it is skipped for PTY and client-bridge terminal routes and falls back to foreground execution when the job manager is at capacity. A queued steering message backgrounds a still-running auto-background candidate early, after any pending `propose` verdict.
+When `async.enabled` is true and the call passes `async: true`, `BashTool` starts a managed bash job immediately, returns a running result with a job id, and stores completion through the session job manager. Auto-backgrounding (`bash.autoBackground.enabled`, default `true`) can also use this path after `bash.autoBackground.thresholdMs` (default 60,000 ms); it is skipped for PTY and client-bridge terminal routes and falls back to foreground execution when the job manager is at capacity. A call that passes a positive `timeout` and an abort signal gets no threshold: cancellation ends its wait, and only a queued steering message or a tool command's approval prompt moves it to the background. `timeout: 0` and calls without an abort signal (the Cursor exec bridge) keep the threshold. A queued steering message backgrounds a still-running candidate early, after any pending `propose` verdict.
 
 ### Pipe streams (`proc://<id>/streams`)
 

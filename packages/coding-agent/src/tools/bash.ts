@@ -1144,12 +1144,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
+		// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
+		const defaultTimeoutSec = clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings));
 		return prompt.render(bashDescription, {
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
-			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
+			defaultTimeoutSec,
 			autoBackgroundEnabled: cfgBashAutoBackgroundEnabled.get(this.session.settings),
-			autoBackgroundSeconds: cfgBashAutoBackgroundThresholdMs.get(this.session.settings) / 1000,
+			// The wait of a call without a positive `timeout`; one that omits it then runs to the default deadline.
+			autoBackgroundSeconds: this.#autoBackgroundWaitMs(defaultTimeoutSec * 1000) / 1000,
 			approvalPatternsActive,
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
@@ -1397,6 +1399,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	/** Service launch mode: live `launch.enabled` while `bash` itself is an active tool. */
 	get #launchEnabled(): boolean {
 		return cfgLaunchEnabled.get(this.session.settings) === true && (this.session.isToolActive?.("bash") ?? true);
+	}
+
+	/** How long a call whose deadline is `timeoutMs` waits in the foreground before it moves to a background job. */
+	#autoBackgroundWaitMs(timeoutMs: number | undefined): number {
+		return resolveAutoBackgroundWaitMs(
+			Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
+			timeoutMs,
+		);
 	}
 
 	#formatResultOutput(result: BashResult | BashInteractiveResult): string {
@@ -2326,10 +2336,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			autoBgManager &&
 			!autoBgManager.atCapacity
 		) {
-			const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
-				Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
-				timeoutMs,
-			);
+			// A positive `timeout` the model chose asks for the result in this call: no threshold moves it to
+			// the background, only an incoming message or a tool command's approval prompt does. Its deadline
+			// and the caller's abort signal bound that wait. `timeout: 0` asks for a long job, and a caller with
+			// no signal (the Cursor exec bridge) could not cancel the wait, so both keep the threshold.
+			const autoBackgroundWaitMs =
+				(rawTimeout ?? 0) > 0 && signal !== undefined ? undefined : this.#autoBackgroundWaitMs(timeoutMs);
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();

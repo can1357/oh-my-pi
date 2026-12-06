@@ -16,6 +16,7 @@
 
 - Exa web search with an API key now defaults to Exa's low-latency `lite` search with query-relevant highlights as snippets, instead of billed per-result summaries; set `exa.searchMode: full` for the previous summaries and synthesized answer ([#21444](https://github.com/can1357/oh-my-pi/pull/21444) by [@Xytronix](https://github.com/Xytronix))
 - Running subagent rows in `wait` and `read proc://` now show an automatic retry in progress, such as `retrying 7/10 in 45s: <provider error>`, so a subagent that is only re-sending a failed request no longer reads as working ([#19015](https://github.com/can1357/oh-my-pi/pull/19015) by [@wolfiesch](https://github.com/wolfiesch))
+- A `bash` call with a positive `timeout` now waits for the command in the foreground instead of moving to a background job after `bash.autoBackground.thresholdMs`; a queued message or a tool command's approval prompt still backgrounds it, and calls without `timeout`, with `timeout: 0`, or bridged from Cursor auto-background as before ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

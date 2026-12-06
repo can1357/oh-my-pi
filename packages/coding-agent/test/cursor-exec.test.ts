@@ -22,11 +22,13 @@ import {
 	type ExecServerMessage,
 	ExecServerMessageSchema,
 	McpArgsSchema,
+	PiBashExecArgsSchema,
 	ReadArgsSchema,
 	ShellArgsSchema,
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import {
@@ -655,6 +657,41 @@ describe("bash deadline translation", () => {
 		["shell unset budget keeps the default", "shell", { timeout: 0 }, 300, undefined],
 	])("%s", async (_, frame, args, seconds, disabled) => {
 		expect(await deadline(frame, args)).toEqual({ seconds, disabled });
+	});
+
+	// The bridge calls bash without an abort signal, so nothing could end a wait that has no threshold: whatever
+	// deadline a frame sets, a long command backgrounds at the threshold instead of holding the frame until it ends.
+	it.each<[string, (h: CursorExecHandlers, command: string) => Promise<ToolResultMessage>]>([
+		// Cursor's native Shell sends a 24 h `hard_timeout` on every call.
+		[
+			"a shell frame's deadline",
+			(h, command) =>
+				h.shell(create(ShellArgsSchema, { toolCallId: "s", command, timeout: 5_000, hardTimeout: 86_400_000 })),
+		],
+		[
+			"a pi_bash timeout",
+			(h, command) => h.piBash({ toolCallId: "b", args: create(PiBashExecArgsSchema, { command, timeout: 60 }) }),
+		],
+		[
+			"a pi_bash timeout of zero",
+			(h, command) => h.piBash({ toolCallId: "b", args: create(PiBashExecArgsSchema, { command, timeout: 0 }) }),
+		],
+	])("backgrounds a long command at the threshold under %s", async (_, run) => {
+		const manager = new AsyncJobManager({});
+		const bash = new BashTool(
+			testSession({
+				asyncJobManager: manager,
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 10 }),
+			}),
+		);
+		const h = bridge({ tools: { bash }, getToolContext: yolo });
+		try {
+			const result = await run(h, "printf 'start\\n'; sleep 0.1; printf 'done\\n'");
+			expect((result.details as { async?: { state?: string } } | undefined)?.async?.state).toBe("running");
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 
