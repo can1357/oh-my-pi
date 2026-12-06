@@ -2610,13 +2610,14 @@ export class ModelRegistry {
 				const member = cache ? `${cache.payloadIdentity}:${cache.authoritative}:${cache.fresh}` : undefined;
 				startup.observed.set(providerId, `${cacheProviderId}:${member}:${hasKey}`);
 			}
-			const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-			const additiveSharedCatalogProvider = ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-			// An enabled, authenticated special provider runs its own discovery after startup.
-			const specialDiscovery =
-				SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true &&
+			// A gateway owns the entire roster even when the direct provider's shared catalog is additive.
+			const gatewayDiscovery = this.#piNativeGateway(providerId) !== undefined;
+			const sharedCatalogProvider = !gatewayDiscovery && MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			const additiveSharedCatalogProvider =
+				sharedCatalogProvider && ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			const endpointDiscovery =
 				!disabledProviders.has(providerId) &&
-				hasKey;
+				(gatewayDiscovery || (SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true && hasKey));
 			if (!cache) {
 				const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
 				const discoveryExpected =
@@ -2624,7 +2625,7 @@ export class ModelRegistry {
 					(sharedCatalogProvider ||
 						(descriptor !== undefined &&
 							(hasKey || descriptor.allowUnauthenticated === true || this.#keylessProviders.has(providerId))) ||
-						specialDiscovery);
+						endpointDiscovery);
 				if (discoveryExpected && !this.#providerDiscoveryStates.has(providerId)) {
 					this.#providerDiscoveryStates.set(providerId, {
 						provider: providerId,
@@ -2739,16 +2740,16 @@ export class ModelRegistry {
 					source: cacheContributed ? "cache" : "bundled",
 					models: cachedModels.map(model => model.id),
 				});
-			} else if (specialDiscovery && !this.#providerDiscoveryStates.has(providerId)) {
-				const hasCachedModels = cachedModels.length > 0;
-				const stale = !cache.fresh || !cache.authoritative || !hasCachedModels;
+			} else if (endpointDiscovery && !this.#providerDiscoveryStates.has(providerId)) {
+				const cacheContributed = cachedModels.length > 0 || (gatewayDiscovery && cache.authoritative);
+				const stale = !cache.fresh || !cache.authoritative || !cacheContributed;
 				this.#providerDiscoveryStates.set(providerId, {
 					provider: providerId,
-					status: hasCachedModels ? "cached" : "unavailable",
+					status: cacheContributed ? "cached" : "unavailable",
 					optional: false,
 					stale,
-					...(hasCachedModels ? { fetchedAt: cache.updatedAt } : {}),
-					source: hasCachedModels ? "cache" : "bundled",
+					...(cacheContributed ? { fetchedAt: cache.updatedAt } : {}),
+					source: cacheContributed ? "cache" : "bundled",
 					models: cachedModels.map(model => model.id),
 				});
 			}

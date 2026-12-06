@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed `pi-native` gateway models disappearing from the model picker after their roster was cached ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 
 ## [19.4.5] - 2026-12-05
 

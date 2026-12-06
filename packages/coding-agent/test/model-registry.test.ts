@@ -421,6 +421,30 @@ describe("ModelRegistry", () => {
 			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
 		});
 
+		test("startup keeps the cached pi-native gateway roster for a provider with an additive direct catalog", async () => {
+			const [served, unserved] = getBundledModels("anthropic").filter(model => modelKind(model) === "chat");
+			const endpoint = `${GATEWAY}/v1/pi/models`;
+			const { fetch, urls } = routes({ [endpoint]: { models: [toPiNativeModelSpec(served)] } });
+			const options = { fetch, cacheDbPath: cacheDb };
+			const registry = create(
+				{ anthropic: { baseUrl: GATEWAY, apiKey: "gateway-token", transport: "pi-native" } },
+				options,
+			);
+			await registry.refreshProvider("anthropic", "online");
+			expect(registry.find("anthropic", served.id)?.transport).toBe("pi-native");
+			expect(registry.find("anthropic", unserved.id)).toBeUndefined();
+
+			const reopened = create(undefined, options);
+			expect(reopened.find("anthropic", served.id)).toMatchObject({ transport: "pi-native", baseUrl: GATEWAY });
+			expect(reopened.find("anthropic", unserved.id)).toBeUndefined();
+			expect(reopened.getProviderDiscoveryState("anthropic")).toMatchObject({
+				status: "cached",
+				source: "cache",
+				stale: false,
+			});
+			expect(urls()).toEqual([endpoint]);
+		});
+
 		test("provider base URL ignores a judge row's own endpoint after discovery (#20581)", async () => {
 			// OpenCode Go lists its Jev judge (on the Console System One endpoint) ahead of
 			// chat rows; the usage probe must still read the chat base URL.
