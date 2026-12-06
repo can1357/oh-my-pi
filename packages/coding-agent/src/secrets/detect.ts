@@ -24,7 +24,8 @@ const PLACEHOLDER_RE = /^\$\$[\s\S]*\$\$$/;
 const ENV_REFERENCE_RE = /^\$(?:[a-z_]\w*|\{[a-z_]\w*\})$/i;
 const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|password)|replace[-_ ]?me|<[^>]*>|(.)\1*)$/iu;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
+const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|[a-z_]\w*=(?=[^=]))/i;
+const PATH_START_RE = /^(?:\.{1,2}\/|~\/|[a-z]:[\\/])/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
 /**
@@ -100,6 +101,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	const value = text.trim();
 	const length = value.length;
 	if (length < 20 || length > 512 || !TOKEN_CHARS_RE.test(value)) return;
+	// An `@` file mention is as safe as the path or name it mentions; only those exemptions see past the `@`.
+	const mentioned = value.startsWith("@") ? value.slice(1) : value;
 	if (
 		PLACEHOLDER_RE.test(value) ||
 		NON_SECRET_TOKEN_RE.test(value) ||
@@ -107,7 +110,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
-		isReadableName(value)
+		PATH_START_RE.test(mentioned) ||
+		isReadableName(mentioned)
 	) {
 		return;
 	}

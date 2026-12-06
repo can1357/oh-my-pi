@@ -61,6 +61,10 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 	]) {
 		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
 	}
+	// A mention prefix does not launder an opaque token or a credential assignment.
+	for (const token of [`@${highEntropy}`, `@API_TOKEN=${highEntropy}`]) {
+		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
+	}
 });
 
 test.each([`${highEntropy}.com`, "Xk3.pQ9.aZ2.mRt.7Lw.vNc.key"])(
@@ -78,6 +82,8 @@ test.each([
 	"/usr/local/bin/file.ts",
 	"relative8/path3/to/lib17/File33.ts",
 	"C:\\Users\\a1B2c3D4e5F6g7H8\\file.txt",
+	"@C:\\Users\\me\\AppData\\Local\\Temp\\orca-paste-1796548749317-f3e10884-f161-4a8d-a4c7-c0581db5c487.jpg",
+	"@Screenshot_2026-12-03_11-49-51.png",
 	"https://example.com/foo/bar",
 	"RandomA5b6C7d8E9f0@example.com",
 	"camelCaseLongIdentifierName",
