@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Message, Model, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	type AgentClientMessage,
@@ -31,6 +31,7 @@ import {
 	ToolCallStartedUpdateSchema,
 	TurnEndedUpdateSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
 type RunRequest = Extract<AgentClientMessage["message"], { case: "runRequest" }>["value"];
@@ -923,51 +924,83 @@ describe("Cursor server records", () => {
 			...settle(requestId, [reasoned]),
 		]);
 
-		async function streamReasonedTurn(modelId: string) {
-			const events: string[] = [];
-			const assistant = await withCursorServer([reasonedTurn], async baseUrl => {
-				const response = streamCursor(
+		/** Streams one turn the way the agent does (`streamSimple`, with its stream healing and watchdog). */
+		async function streamHidden(
+			handler: FixtureStream,
+			modelId: string,
+			options: Pick<
+				SimpleStreamOptions,
+				"cursorOnToolResult" | "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs"
+			> = {},
+		): Promise<AssistantMessage> {
+			const assistant = await withCursorServer([handler], async baseUrl => {
+				const response = streamSimple(
 					model(modelId, baseUrl),
 					{ messages: [firstUser] },
-					{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, hideThinkingSummary: true },
+					{
+						...options,
+						apiKey: "test-token",
+						sessionId: `records-${crypto.randomUUID()}`,
+						reasoning: Effort.High,
+						hideThinkingSummary: true,
+					},
 				);
-				for await (const event of response) events.push(event.type);
 				return await response.result();
 			});
-			return { assistant: structuredClone(assistant), events };
+			return structuredClone(assistant);
 		}
 
-		it("drops Claude thinking and replays the server's reasoning record in its place", async () => {
-			const { assistant, events } = await streamReasonedTurn("claude-opus-5-5");
+		it("keeps Claude thinking blocks empty and replays the server's reasoning record in their place", async () => {
+			const assistant = await streamHidden(reasonedTurn, "claude-opus-5-5");
 			const next = await buildRequest(model("claude-opus-5-5"), [firstUser, assistant, secondUser]);
 			const steps = turnSteps(next).flat();
 
-			expect(events.filter(type => type.startsWith("thinking"))).toEqual([]);
-			expect(assistant.content).toEqual([{ type: "text", text: "done" }]);
+			expect(assistant.content).toEqual([
+				expect.objectContaining({ type: "thinking", thinking: "" }),
+				{ type: "text", text: "done" },
+			]);
 			expect(next.records.slice(2)).toEqual([reasoned]);
 			expect(steps.map(step => step.message.case)).toEqual(["assistantMessage"]);
 		});
 
-		it("keeps Kimi K3 thinking, which its history replays from content", async () => {
-			const { assistant, events } = await streamReasonedTurn("kimi-k3");
+		it("keeps the tool round a hidden thinking block ends when no server record replays the turn", async () => {
+			const twoRounds = onRun(() => [
+				todoStarted("todo-1"),
+				todoCompleted("todo-1"),
+				thinkingFrame("Now read them again."),
+				todoStarted("todo-2"),
+				todoCompleted("todo-2"),
+				textFrame("done"),
+				turnEndedFrame(),
+			]);
+			const results: ToolResultMessage[] = [];
+			const assistant = await streamHidden(twoRounds, "claude-opus-5-5", {
+				cursorOnToolResult: result => {
+					results.push(result);
+					return result;
+				},
+			});
+			const next = await buildRequest(model("claude-opus-5-5"), [firstUser, assistant, ...results, secondUser]);
 
-			expect(events).toContain("thinking_delta");
+			expect(assistant.providerPayload).toBeUndefined();
+			expect(roles(next.records)).toEqual(["assistant", "tool", "assistant", "tool", "assistant"]);
+		});
+
+		it("keeps Kimi K3 thinking, which its history replays from content", async () => {
+			const assistant = await streamHidden(reasonedTurn, "kimi-k3");
+
 			expect(assistant.content.filter(block => block.type === "thinking")).toEqual([
 				expect.objectContaining({ thinking: "Plan the answer." }),
 			]);
 		});
 
-		it.each([
-			["first-event", ""],
-			["idle", "Answer: "],
-		])("counts dropped thinking as progress for the %s watchdog", async (_deadline, lead) => {
-			// Thinking for 3x the timeout: dropped deltas must keep the stream alive. A leading text frame moves the
-			// watchdog from its first-event to its idle deadline. Real time: the watchdog reads the clock across real
-			// HTTP/2 I/O, and a dropped delta emits no event a test could await.
+		it("counts hidden thinking as progress for the stream idle watchdog", async () => {
+			// Thinking for 3x the idle timeout: hidden deltas must still reach the watchdog. Real time: the watchdog
+			// reads the clock across real HTTP/2 I/O, and the test has no event of its own to await.
 			const slowThinking: FixtureStream = (stream, headers, received) => {
 				if (received.length !== 1 || received[0].message.case !== "runRequest") return;
 				stream.respond(CONNECT);
-				if (lead) stream.write(textFrame(lead));
+				stream.write(textFrame("Answer: "));
 				void (async () => {
 					for (let i = 0; i < 15; i++) {
 						stream.write(thinkingFrame("Still planning. "));
@@ -977,23 +1010,13 @@ describe("Cursor server records", () => {
 				})();
 			};
 
-			const assistant = await withCursorServer([slowThinking], async baseUrl => {
-				const response = streamSimple(
-					model("claude-opus-5-5", baseUrl),
-					{ messages: [firstUser] },
-					{
-						apiKey: "test-token",
-						sessionId: `records-${crypto.randomUUID()}`,
-						hideThinkingSummary: true,
-						streamFirstEventTimeoutMs: 150,
-						streamIdleTimeoutMs: 150,
-					},
-				);
-				return await response.result();
+			const assistant = await streamHidden(slowThinking, "claude-opus-5-5", {
+				streamFirstEventTimeoutMs: 150,
+				streamIdleTimeoutMs: 150,
 			});
 
 			expect(assistant.stopReason).toBe("stop");
-			expect(assistant.content).toEqual([{ type: "text", text: `${lead}done` }]);
+			expect(assistant.content.flatMap(block => (block.type === "thinking" ? [block.thinking] : []))).toEqual([""]);
 		});
 	});
 });

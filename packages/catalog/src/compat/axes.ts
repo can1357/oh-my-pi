@@ -683,6 +683,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		shape: "scalar",
 		values: ["free", "included", "variable", "unknown"],
 	},
+	/**
+	 * Cursor turns of this model rebuild their reasoning from the stored thinking blocks, so `hideThinkingSummary`
+	 * must keep that thinking. Read by the Cursor provider for both decisions.
+	 */
+	"replays-cursor-thinking-from-content": {
+		key: "replaysCursorThinkingFromContent",
+		set: "catalog",
+		shape: "scalar",
+	},
 	"requires-cursor-tool-schema-projection": {
 		key: "requiresCursorToolSchemaProjection",
 		set: "catalog",

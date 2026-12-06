@@ -213,14 +213,6 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 			if (this.#pendingLocalWork === 0) this.#localWorkSettledAt = Date.now();
 		}
 	}
-
-	/**
-	 * Count provider activity that pushes no event (Cursor thinking dropped under `hideThinkingSummary`) as progress:
-	 * idle watchdogs measure silence from now, as they do after local work settles.
-	 */
-	noteSilentProgress(): void {
-		this.#localWorkSettledAt = Date.now();
-	}
 }
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
