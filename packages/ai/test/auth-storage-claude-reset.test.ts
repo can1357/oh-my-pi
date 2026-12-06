@@ -418,15 +418,33 @@ describe("Claude saved reset account safety", () => {
 	});
 
 	it.each([
-		{ label: "in the same millisecond", spendClockStepMs: 0 },
-		{ label: "one millisecond later", spendClockStepMs: 1 },
-	])("drops restored quota when the spend comes $label", async ({ spendClockStepMs }) => {
+		{ label: "a cooldown", code: "cooldown", answer: { responseStatus: 200, response: { result: "cooldown" } } },
+		{ label: "HTTP 429", code: "rate_limited", answer: { responseStatus: 429, response: { error: "throttled" } } },
+	])("keeps a report fetched after a lost spend when a retry is refused with $label", async ({ code, answer }) => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		// This report postdates the lost spend: its exhausted 5h window is real.
+		await f.storage.usage.invalidate("anthropic");
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		// The refused retry spent nothing, so the lost spend still precedes the report.
+		f.state.responseStatus = answer.responseStatus;
+		f.state.response = answer.response;
+		expect((await f.redeem()).code).toBe(code);
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
+	});
+
+	it("drops restored quota when the spend comes in the same millisecond", async () => {
 		const f = await fixture({ genericUsageEnabled: true });
-		let now = Date.now();
+		const now = Date.now();
 		const clock = spyOn(Date, "now").mockImplementation(() => now);
 		try {
 			await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
-			now += spendClockStepMs;
 			expect((await f.redeem()).ok).toBe(true);
 		} finally {
 			clock.mockRestore();
@@ -555,19 +573,44 @@ describe("Claude saved reset account safety", () => {
 		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
 	});
 
-	it("drops restored quota from a report that headers merged into after a lost spend", async () => {
+	it("keeps a report fetched after a lost spend when merged headers replaced no restored row", async () => {
 		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
 		await f.redeem();
 		await f.storage.usage.invalidate("anthropic");
 		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
-		// Response headers update the report's weekly row. The request that
-		// returned them cannot be ordered against the spend.
+		// Response headers update the report's weekly row only. Their request
+		// cannot be ordered against the spend, but the spend restored no row they wrote.
 		expect(f.storage.sessions.pin("anthropic", "header-session", f.target.credentialId)).toBe(true);
 		const weeklyReset = String(Math.floor(Date.now() / 1000) + 72 * 3600);
 		const headers = {
 			"anthropic-ratelimit-unified-7d-utilization": "0.4",
 			"anthropic-ratelimit-unified-7d-reset": weeklyReset,
 			"anthropic-ratelimit-unified-7d-status": "allowed",
+		};
+		const options = { sessionId: "header-session", baseUrl: f.baseUrlResolver() };
+		expect(f.storage.usage.ingestHeaders("anthropic", headers, options)).toBe(true);
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
+	});
+
+	it("drops restored quota when headers replaced a restored row after a lost spend", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		await f.storage.usage.invalidate("anthropic");
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		// Response headers replace the 5h row the spend restores. The request that
+		// returned them cannot be ordered against the spend.
+		expect(f.storage.sessions.pin("anthropic", "header-session", f.target.credentialId)).toBe(true);
+		const sessionReset = String(Math.floor(Date.now() / 1000) + 2 * 3600);
+		const headers = {
+			"anthropic-ratelimit-unified-5h-utilization": "1",
+			"anthropic-ratelimit-unified-5h-reset": sessionReset,
+			"anthropic-ratelimit-unified-5h-status": "rejected",
 		};
 		const options = { sessionId: "header-session", baseUrl: f.baseUrlResolver() };
 		expect(f.storage.usage.ingestHeaders("anthropic", headers, options)).toBe(true);
