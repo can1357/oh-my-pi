@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
