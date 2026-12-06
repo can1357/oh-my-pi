@@ -17,6 +17,7 @@
 - `/fast` and `set_fast_mode` refuse to turn Fast on where it changes nothing: hosts that never receive it, such as Claude through OpenRouter, and models that always send it, which now report Fast active even with `/fast` off. An Anthropic-compatible host supports Fast when its resolved compat marks it first-party ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 
 ### Fixed
+- Routed overlay Open and Stop by the tab's current session owner ([#21820](https://github.com/can1357/oh-my-pi/pull/21820) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
