@@ -717,6 +717,47 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls).toEqual(["enable", "restore:7"]);
 	});
 
+	it("reads a VT console through its batch reader instead of stdin, resizes included, until stop", async () => {
+		const calls: string[] = [];
+		let deliver: ((text: string) => void) | undefined;
+		let resize: ((columns: number, rows: number) => void) | undefined;
+		let fail: ((reason: string) => void) | undefined;
+		const consoleMode = (vt: boolean): ProcessInputOptions["consoleMode"] => ({
+			enable: () => (vt ? 7 : null),
+			restore: mode => calls.push(`restore:${mode}`),
+			read: (onText, onResize, onFail) => {
+				calls.push("read");
+				deliver = onText;
+				resize = onResize;
+				fail = onFail;
+				return () => calls.push("stop");
+			},
+		});
+		const h = setup({ platform: "win32", nativeWindowsConsole: true, consoleMode: consoleMode(true) });
+		const done = h.input.start();
+		// stdin is never read: libuv would take the console's records from the batch reader.
+		expect(h.stdin.paused).toBe(true);
+		deliver!(`${DA1}${DA1}${DA1}`);
+		await done;
+		deliver!("a\x1b[A");
+		expect(h.ids()).toEqual(["a", "up"]);
+		resize!(90, 20);
+		expect(h.resizes).toEqual([[90, 20]]);
+		// A reader that dies on a failed console read disconnects, as a failed stdin would.
+		const disconnects: string[] = [];
+		h.input.onDisconnect(reason => disconnects.push(reason));
+		fail!("reading console input failed");
+		expect(disconnects).toEqual(["stdin failed"]);
+		await h.input.stop();
+		expect(calls).toEqual(["read", "stop", "restore:7"]);
+
+		// A console that refuses VT input reports keys without their sequences: stdin reads it.
+		calls.length = 0;
+		const plain = await started({ platform: "win32", nativeWindowsConsole: true, consoleMode: consoleMode(false) });
+		expect(calls).toEqual([]);
+		expect(plain.stdin.paused).toBe(false);
+	});
+
 	it("applies an in-band resize body whose terminator comes late, without typing the `t`", async () => {
 		const h = await started();
 		h.feed("\x1b[48;40;120;800;1200");

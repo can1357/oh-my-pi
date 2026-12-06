@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+
 ### Fixed
 
 - Mermaid flowchart and state diagram edges at a horizontal or vertical padding of 1 no longer vanish when routed beside the boxes or draw the start arrowhead of a two-way edge with no room for a stem inside the box, and at a padding of 0 both heads of a two-way edge show ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
