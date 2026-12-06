@@ -71,6 +71,23 @@ describe("incoming JSON cursors", () => {
 		feed.finish();
 	});
 
+	it.each([
+		["raw low surrogate", "\ud83d", "\ude00"],
+		["split low-surrogate escape", "\ud83d\\uDE", "00"],
+	])("does not emit a raw high surrogate before its %s", async (_label, head, tail) => {
+		const { feed, doc } = start(`"a${head}`);
+		const text = doc.root().string();
+		expect(await text.nextChunk()).toBe("a");
+		const next = text.nextChunk();
+		expect(await pending(next)).toBe(true);
+
+		feed.push(tail);
+		expect(await next).toBe("😀");
+		feed.push('"');
+		feed.finish();
+		expect(await text.nextChunk()).toBeUndefined();
+	});
+
 	it("hands out array elements as they begin and collects them once closed", async () => {
 		const { feed, doc } = start("{items:[{x:1},[");
 		const items = doc.root().object().key("items").array();
@@ -83,6 +100,22 @@ describe("incoming JSON cursors", () => {
 		feed.push("True,None]]}");
 		expect(await value).toEqual([true, null]);
 		expect(await items.next()).toBeUndefined();
+		feed.finish();
+	});
+
+	it.each([
+		["the parent closes", "]", undefined],
+		["another element arrives", ",[1]]", [1]],
+	] as const)("does not re-emit a closed nested array when %s", async (_label, tail, expected) => {
+		const { feed, doc } = start("[[]");
+		const array = doc.root().array();
+		expect(await (await array.next())?.value()).toEqual([]);
+		const next = array.next();
+		expect(await pending(next)).toBe(true);
+
+		feed.push(tail);
+		expect(await (await next)?.value()).toEqual(expected);
+		expect(await array.next()).toBeUndefined();
 		feed.finish();
 	});
 

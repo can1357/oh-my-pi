@@ -333,11 +333,6 @@ export class JsonLexer {
 					if (unit >= 0) {
 						i += 4;
 						out += String.fromCharCode(unit);
-						// A high surrogate at the streaming edge may acquire its low
-						// surrogate in the next fragment, so do not commit it yet.
-						if (unit >= 0xd800 && unit < 0xdc00 && this.mode !== "strict" && i + 7 > n && unstableFrom < 0) {
-							unstableFrom = escapeStart;
-						}
 					} else {
 						if (i + 5 > n && this.mode !== "strict" && unstableFrom < 0) unstableFrom = escapeStart;
 						out += "\\u"; // invalid \u — keep literal
@@ -353,7 +348,12 @@ export class JsonLexer {
 		if (this.mode === "strict") throw new SyntaxError("Unterminated string");
 		out += s.slice(runStart, n);
 		this.pos = i;
-		return { value: out, stableLen: unstableFrom < 0 ? out.length : unstableFrom, complete: false };
+		let stableLen = unstableFrom < 0 ? out.length : unstableFrom;
+		// A high surrogate may acquire its low half from later raw text or
+		// an escape. Check the decoded prefix, not the input spelling.
+		const last = out.charCodeAt(stableLen - 1);
+		if (last >= 0xd800 && last < 0xdc00) stableLen--;
+		return { value: out, stableLen, complete: false };
 	}
 
 	/**
