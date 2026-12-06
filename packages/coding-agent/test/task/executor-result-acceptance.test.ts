@@ -52,6 +52,7 @@ interface SessionHarness {
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
 	emitToolResult(toolName: string, text: string): void;
+	emitReadResult(): void;
 	/** The session restarting an ended run with a todo reminder. */
 	emitTodoReminder(): void;
 	/** The session starting a loop on a new prompt; a synthetic prompt is a developer message. */
@@ -94,6 +95,23 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
+		emitReadResult: () => {
+			emitAssistantContent(
+				[{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } }],
+				"toolUse",
+			);
+			fake.emit({
+				type: "message_end",
+				message: {
+					role: "toolResult",
+					toolCallId: "read-1",
+					toolName: "read",
+					content: [{ type: "text", text: "file contents" }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			});
+		},
 		emitTodoReminder: () => {
 			fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 });
 			fake.emit({ type: "agent_start" });
@@ -243,6 +261,24 @@ describe("runSubprocess result acceptance", () => {
 		expect(AgentRegistry.global().staleAcceptedRuns()).toEqual([]);
 		// Launch milestone is the registration timestamp the acceptance must not move.
 		expect(settled?.createdAt).toBe(ref!.createdAt);
+	});
+
+	it("fails a first run that ends after a tool result with no assistant reply", async () => {
+		const harness = createHarness();
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			harness.emitReadResult();
+			harness.emitAgentEnd();
+			return true;
+		});
+		mockCreateAgentSession(() => {
+			registerRunning(harness.session);
+			return harness.session;
+		});
+
+		expect(await runOnce()).toMatchObject({
+			exitCode: 1,
+			error: expect.stringContaining("ended after a tool result without answering"),
+		});
 	});
 
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
@@ -552,6 +588,44 @@ describe("runSubprocess result acceptance", () => {
 		},
 	);
 
+	it.each(["Parent", "OtherAgent"])(
+		"delivers an unanswered tool result as a failure to the parent (waker: %s)",
+		async waker => {
+			const jobs = manager();
+			const delivered: string[] = [];
+			jobs.registerDeliverySink("Parent", (_jobId, text) => {
+				delivered.push(text);
+			});
+			const harness = createHarness({ asyncJobManager: jobs });
+			const finish = idleChild(harness)([ircRecord(waker, "check the file")]);
+			harness.emitReadResult();
+			harness.emitAgentEnd();
+			await finish?.(undefined);
+			await jobs.drainDeliveries({ timeoutMs: 1000 });
+
+			expect(jobs.getAllJobs({ ownerId: "Parent" }).map(job => job.status)).toEqual(["failed"]);
+			expect(delivered).toEqual([expect.stringContaining("ended after a tool result without answering")]);
+			expect(delivered[0]).toContain(`history://${AGENT_ID}`);
+		},
+	);
+
+	it("relays the failure to the parent when there is no job manager", async () => {
+		AgentRegistry.global().register({
+			id: "Parent",
+			displayName: "Parent",
+			kind: "sub",
+			session: createHarness().session,
+			status: "running",
+		});
+		const harness = createHarness();
+		const finish = idleChild(harness)([ircRecord("OtherAgent", "check the file")]);
+		const notice = IrcBus.global().wait("Parent", { from: AGENT_ID }, 1000);
+		harness.emitReadResult();
+		harness.emitAgentEnd();
+		await finish?.(undefined);
+		expect((await notice)?.body).toContain("ended after a tool result without answering");
+	});
+
 	it("blocks the parent's wait on a turn its message woke and returns the turn's answer once", async () => {
 		const jobs = manager();
 		const harness = createHarness({ asyncJobManager: jobs });
@@ -559,6 +633,7 @@ describe("runSubprocess result acceptance", () => {
 
 		const finish = observer([ircRecord("Parent", "fix the mask path too")]);
 		const waiting = new WaitTool(parentToolSession(jobs)).execute("parent-wait", {});
+		harness.emitReadResult();
 		// A conversational answer: the turn ends without a yield.
 		harness.emitAssistantText("mask path fixed too");
 		await finish?.(undefined);
