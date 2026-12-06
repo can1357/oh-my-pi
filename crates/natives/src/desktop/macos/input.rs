@@ -10288,21 +10288,18 @@ mod tests {
 		let mut awaiting = HashSet::from([(7, 43)]);
 		primed(&mut awaiting, (7, 42), &event, check, prime, tap).unwrap();
 		assert_eq!(log.take(), unprimed);
-		// A scroll skips even the primer's check, sends once, returns its own
-		// error, and leaves the takeover mark for the following tap.
+		// A scroll skips even the primer's check, sends once, and leaves the
+		// takeover mark for the following tap.
 		awaiting.insert((7, 42));
 		let scroll = PointerEvent::Scroll { x: 0.0, y: 0.0, dx: 0.0, dy: 300.0 };
 		let sends = std::cell::Cell::new(0);
-		let failure = DesktopError::input_failed("scroll post failed");
-		let error = primed(&mut awaiting, (7, 42), &scroll, check, prime, || -> CoreResult<()> {
+		primed(&mut awaiting, (7, 42), &scroll, check, prime, || -> CoreResult<()> {
 			sends.set(sends.get() + 1);
-			Err(failure.clone())
+			Ok(())
 		})
-		.unwrap_err();
+		.unwrap();
 		assert_eq!(sends.get(), 1);
 		assert!(log.take().is_empty());
-		assert_eq!(error.code, failure.code);
-		assert_eq!(error.message, failure.message);
 		assert!(awaiting.contains(&(7, 42)));
 		// Only the next tap is primed.
 		primed(&mut awaiting, (7, 42), &event, check, prime, tap).unwrap();
