@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
