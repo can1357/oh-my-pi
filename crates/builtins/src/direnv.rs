@@ -570,7 +570,14 @@ fn physical_cwd(host: &Host) -> String {
 fn os_error(err: &io::Error) -> String {
 	match err.kind() {
 		io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-		io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+		// `PermissionDenied` is `EPERM` as well as `EACCES`: only `EACCES`,
+		// or an error with no errno, takes this text, and any other errno is
+		// spelled as Go spells it (`operation not permitted`).
+		io::ErrorKind::PermissionDenied
+			if err.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
+		{
+			"permission denied".to_owned()
+		},
 		_ => {
 			let text = strip_errno(err);
 			let mut chars = text.chars();
@@ -1456,7 +1463,15 @@ impl Run<'_> {
 		}
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
-			Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+			// Go's `LookPath` passes over a file without its execute bits, so
+			// `ENOENT` and `EACCES` (or a refusal with no errno) are "not
+			// found"; any other errno, such as `EPERM` from `execve`, is the
+			// OS's error.
+			Err(err)
+				if err.kind() == io::ErrorKind::NotFound
+					|| (err.kind() == io::ErrorKind::PermissionDenied
+						&& err.raw_os_error().is_none_or(|errno| errno == libc::EACCES)) =>
+			{
 				let path = env.get("PATH").map_or("", String::as_str);
 				Err(format!("command '{}' not found on PATH '{path}'", argv[0]))
 			},

@@ -728,6 +728,22 @@ mod running {
 		assert!(err.contains("watchexec: no-such-program-of-ours: command not found\n"), "{err}");
 	}
 
+	/// A command that `exec` refuses with `EPERM` is reported with
+	/// `strerror`'s text, `Operation not permitted`, not with the text of
+	/// `EACCES`, though Rust's `ErrorKind` for both is `PermissionDenied`.
+	/// Returns early where [`eperm_program`](crate::host::eperm_program)
+	/// cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_command_refused_with_eperm_is_operation_not_permitted() {
+		let programs = tempfile::tempdir().unwrap();
+		let Some(program) = crate::host::eperm_program(programs.path()) else { return };
+		let name = program.to_str().unwrap();
+		let (code, _, err) = once(&["-n", name]).await;
+		assert_eq!(code, 126);
+		assert!(err.contains(&format!("watchexec: {name}: Operation not permitted\n")), "{err}");
+	}
+
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn command_options_shape_how_the_command_runs() {
 		assert_eq!(once(&["-q", "-E", "FOO=bar", "-E", "BAZ=a=b", "echo $FOO $BAZ"]).await.1, "bar a=b\n");

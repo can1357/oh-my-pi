@@ -3438,6 +3438,88 @@ mod testing {
 		tree
 	}
 
+	/// A copy of `/bin/true` in `dir` that `execve` refuses with `EPERM`, or
+	/// `None`, with the reason on stderr, where this process cannot make one.
+	/// The copy gets a file capability, with the effective bit, that the
+	/// process's bounding set lacks, and the kernel refuses to run such a
+	/// file with `EPERM`. That takes a `/bin/true` to copy, `CAP_SETFCAP` (a
+	/// process that is not root lacks it), a file system that keeps
+	/// `security.capability` and is not mounted `nosuid`, and a bounding set
+	/// that lacks a capability.
+	///
+	/// A `cp` child makes the copy: had this process written it, a child that
+	/// another test forks meanwhile would hold the write descriptor until its
+	/// own `exec`, and running the copy could fail with `ETXTBSY` (`Text file
+	/// busy`) instead.
+	///
+	/// Linux only: it reads the bounding set from `/proc/self/status`, and
+	/// `setxattr` takes Linux's arguments.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn eperm_program(dir: &std::path::Path) -> Option<PathBuf> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+		let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+		let bounding = status
+			.lines()
+			.find_map(|line| line.strip_prefix("CapBnd:"))
+			.and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok());
+		let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+			.ok()
+			.and_then(|cap| cap.trim().parse::<u32>().ok());
+		let (Some(bounding), Some(last)) = (bounding, last) else {
+			eprintln!("skipped: no bounding set to read");
+			return None;
+		};
+		let Some(cap) = (0..=last.min(63)).find(|&cap| bounding & (1 << cap) == 0) else {
+			eprintln!("skipped: the bounding set lacks no capability");
+			return None;
+		};
+		let program = dir.join("capped");
+		match std::process::Command::new("cp").arg("/bin/true").arg(&program).status() {
+			Ok(status) if status.success() => {},
+			Ok(status) => {
+				eprintln!("skipped: cp /bin/true: {status}");
+				return None;
+			},
+			Err(error) => {
+				eprintln!("skipped: cp /bin/true: {error}");
+				return None;
+			},
+		}
+		let path = CString::new(program.as_os_str().as_bytes()).unwrap();
+		// `vfs_cap_data` revision 2 with the effective bit: `cap` in the
+		// permitted set, nothing in the inheritable set.
+		let permitted = 1u64 << cap;
+		let mut data = Vec::with_capacity(20);
+		data.extend_from_slice(&0x0200_0001u32.to_le_bytes());
+		for half in [permitted as u32, (permitted >> 32) as u32] {
+			data.extend_from_slice(&half.to_le_bytes());
+			data.extend_from_slice(&0u32.to_le_bytes());
+		}
+		let attr = c"security.capability";
+		// SAFETY: both names are NUL-terminated and `data` outlives the call.
+		let set = unsafe {
+			libc::setxattr(path.as_ptr(), attr.as_ptr(), data.as_ptr().cast(), data.len(), 0)
+		};
+		if set != 0 {
+			eprintln!("skipped: setxattr: {}", io::Error::last_os_error());
+			return None;
+		}
+		// SAFETY: a `statvfs` of zeros is valid; the call fills it.
+		let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `path` is NUL-terminated and `mount` is writable.
+		let stat = unsafe { libc::statvfs(path.as_ptr(), &raw mut mount) };
+		if stat != 0 {
+			eprintln!("skipped: statvfs: {}", io::Error::last_os_error());
+			return None;
+		}
+		if mount.f_flag & libc::ST_NOSUID != 0 {
+			eprintln!("skipped: the file system is mounted nosuid");
+			return None;
+		}
+		Some(program)
+	}
+
 	/// Runs the extra `argv` through [`run`](crate::extras::run) from `cwd`
 	/// with `stdin` on fd 0 and the process environment plus `env`, returning
 	/// its status, stdout, and stderr.
@@ -4359,6 +4441,9 @@ mod testing {
 	}
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by the direnv, env, entr, flock and watchexec test modules, which are feature-gated")]
+pub(crate) use testing::eperm_program;
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
