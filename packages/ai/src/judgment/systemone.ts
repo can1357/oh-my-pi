@@ -25,6 +25,10 @@
  *   go in a top-level array of base64 data URLs. Drex also rejects any text
  *   holding a base64 media data URL, so each one in `state`, `instructions` or
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
+ * - `subq-systemone`: SubQ Snap at `POST {baseUrl}/v1/systemone`. The same
+ *   typed body as System One; images are top-level `{ mediaType, base64 }`
+ *   objects rather than assets, data URLs, or `image_url` parts. Box questions
+ *   are not part of the API.
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
@@ -285,4 +289,38 @@ export const naceWire: JudgmentWire = {
 			},
 			model,
 		),
+};
+
+/**
+ * SubQ Snap decision models (`subq-snap-1.3`, `subq-snap-latest`, and the
+ * retired ids the API routes to 1.3). SubQ posts the System One body to
+ * `/v1/systemone` and takes images as `{ mediaType, base64 }` objects rather
+ * than TypeSafe's asset map, a data-URL array, or an `image_url` part.
+ * https://docs.subq.ai/endpoints/decisions-api
+ */
+export const subqWire: JudgmentWire = {
+	...systemOneWire("/v1/systemone"),
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxCount: 16,
+		maxBytes: 4 * 1024 * 1024,
+		maxTotalBytes: 8 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode(request, model) {
+		const images = request.images ?? [];
+		return {
+			state: request.state,
+			model,
+			questions: wireQuestions(request.questions),
+			...(images.length > 0
+				? {
+						images: images.map(image => ({
+							mediaType: image.mimeType.toLowerCase(),
+							base64: Buffer.from(image.data, "base64").toString("base64"),
+						})),
+					}
+				: {}),
+		};
+	},
 };

@@ -1,0 +1,100 @@
+// SubQ (docs.subq.ai/llms.txt) serves two model families on one key.
+//
+// Savant (`subq-savant-*`) is OpenAI-compatible Chat Completions at
+// https://api.subq.ai/v1. It always reasons, samples at temperature 1, and
+// returns its trace on the message `reasoning` field. The endpoint rejects
+// temperature other than 1, `reasoning_effort: none`, logprobs, logit_bias,
+// audio, and the deprecated functions fields, so sampling controls are off
+// and every request carries a thinking effort.
+//
+// Snap (`subq-snap-*`) answers typed judgments at POST /v1/systemone. It takes
+// images as `{ mediaType, base64 }` objects, not TypeSafe's asset map or the
+// data-URL arrays Liquid and Nace accept, so it has its own runner API.
+
+provider "subq" {
+	default-model "subq-savant-1.4"
+	env "SUBQ_API_KEY"
+	base-url "https://api.subq.ai/v1"
+	discovery label="SubQ"
+	// GET /v1/models lists the models the key can use. A successful fetch
+	// prunes the authored rows a key cannot call.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+
+	// https://docs.subq.ai/using-the-api/models
+	// Savant image input bills at $0.20/M, Snap image input at $0.08/M; the
+	// catalog's token card carries one input rate, so these rows use the text
+	// rate. Snap output is free.
+	seed api="openai-completions" base-url="https://api.subq.ai/v1" bundle="always" {
+		model "subq-savant-1.4" name="SubQ Savant 1.4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0
+			limits context=4000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "subq-savant-latest" name="SubQ Savant Latest" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0
+			limits context=4000000 max-tokens=128000
+			supports-tools #true
+		}
+		model "subq-snap-1.3" name="SubQ Snap 1.3" api="subq-systemone" base-url="https://api.subq.ai" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.04 output=0 cache-read=0 cache-write=0
+			limits context=393216
+			supports-tools #false
+		}
+		model "subq-snap-latest" name="SubQ Snap Latest" api="subq-systemone" base-url="https://api.subq.ai" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.04 output=0 cache-read=0 cache-write=0
+			limits context=393216
+			supports-tools #false
+		}
+	}
+
+	on-api "openai-completions" {
+		max-tokens-field "max_tokens"
+		// Savant fixes temperature at 1 and rejects every other sampling
+		// control it does not document. OMP omits all of them.
+		supports-sampling-params #false
+		supports-store #false
+		supports-forced-tool-choice #false
+		supports-strict-mode #false
+		reasoning-content-field "reasoning"
+		// A 4M-token prompt with reasoning can take minutes before its first
+		// token and between later events.
+		stream-first-event-timeout-ms 600000
+		stream-idle-timeout-ms 600000
+	}
+
+	models "subq-savant-*" {
+		thinking-mode "effort"
+		thinking-format "openai"
+		// https://docs.subq.ai/endpoints/chat-completions-api/#reasoning-effort.
+		// minimal/medium/xhigh are compatibility aliases for low/high/max.
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #true
+	}
+
+	// Snap rows are decision models, not chat transports. The API also serves
+	// only the `judge` kind; the explicit catalog kind keeps bundled and
+	// discovered rows out of the chat/model picker surface.
+	models "subq-snap-*" {
+		kind "judge"
+	}
+
+	// Snap 1.3 raised the request cap from 4 images to 16. The retired ids it
+	// routes keep the earlier 4-image limit; the wire's byte limits are shared.
+	models "subq-snap-1.1" "subq-snap-1.2" "subq-snap-preview" {
+		judgment-image-input {
+			mime-types "image/png,image/jpeg,image/webp"
+			max-count 4
+			max-bytes 4194304
+			max-total-bytes 8388608
+		}
+	}
+}

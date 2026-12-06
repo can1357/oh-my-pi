@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
-import { PROVIDER_DESCRIPTORS, resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
-import { openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
+import {
+	isCredentialScopedModelCacheProvider,
+	PROVIDER_DESCRIPTORS,
+	resolveModelCacheProviderId,
+} from "@oh-my-pi/pi-catalog/provider-models";
+import { openaiCodexModelManagerOptions, subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 
 const scope = (providerId: string, apiKey?: string, baseUrl?: string) =>
@@ -43,6 +47,17 @@ test.each([
 		if (providerId === "cursor") expect(accountA).not.toContain("api2.cursor.sh");
 	},
 );
+
+test("SubQ cache scope isolates credentials and endpoints without exposing the key", () => {
+	expect(isCredentialScopedModelCacheProvider("subq")).toBe(true);
+	const key = "subq-cache-test-key";
+	const scoped = scope("subq", key);
+	expect(scoped).toBe(resolveModelCacheProviderId("subq", { apiKey: key }));
+	expect(subqModelManagerOptions({ apiKey: key }).cacheProviderId).toBe(scoped);
+	expect(scoped).not.toBe(scope("subq", "other-key"));
+	expect(scoped).not.toBe(scope("subq", key, "https://proxy.example/v1"));
+	expect(scoped).not.toContain(key);
+});
 
 test("canonical-reference consumers invalidate pre-isolation cache rows", () => {
 	for (const providerId of ["gmi-cloud", "siliconflow", "siliconflow-cn"]) {

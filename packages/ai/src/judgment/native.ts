@@ -5,10 +5,12 @@
  * Each judgment API is one wire dialect: TypeSafe's System One route
  * (`POST /v1/systemone`), OpenRouter Decisions (`POST /api/alpha/decisions`,
  * same body), Cloudflare Workers AI (`POST /ai/run/{model}`, same body plus
- * top-level data URL images; `systemone.ts`), OpenAI Decisions
- * (`POST /v1/decisions`, translated both ways; `openai-decisions.ts`), and
- * Gemini Decisions (`POST /v1beta/decisions`, positional question keys and an
- * `x-goog-api-key` credential; `google-decisions.ts`).
+ * top-level data URL images; `systemone.ts`), SubQ Snap
+ * (`POST /v1/systemone`, same body plus `{ mediaType, base64 }` images),
+ * OpenAI Decisions (`POST /v1/decisions`, translated both ways;
+ * `openai-decisions.ts`), and Gemini Decisions (`POST /v1beta/decisions`,
+ * positional question keys and an `x-goog-api-key` credential;
+ * `google-decisions.ts`).
  * Credentials flow through {@link withAuth}, so a stored key rotates on
  * 401/403 exactly like chat providers; transient 429/5xx responses retry with
  * bounded, `retry-after`-aware backoff, except a gateway's 502 that
@@ -45,6 +47,7 @@ import {
 	naceWire,
 	openrouterDecisionsWire,
 	referencedImageAssets,
+	subqWire,
 	typesafeWire,
 	workersAiWire,
 } from "./systemone";
@@ -74,6 +77,7 @@ const JUDGMENT_WIRES = {
 	"google-decisions": googleDecisionsWire,
 	"liquid-systemone": liquidWire,
 	"nace-systemone": naceWire,
+	"subq-systemone": subqWire,
 } as const satisfies Partial<Record<Api, JudgmentWire>>;
 
 /** APIs {@link NativeJudge} can serve. */
