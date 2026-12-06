@@ -195,7 +195,6 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-11T00:01:00Z"));
 		await writeSubagent(mainFile, cwd, "Fresh", cutOff);
 		setSystemTime(new Date("2026-10-22T00:00:00Z"));
-		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -240,7 +239,6 @@ describe("restoreSession (omp --restore)", () => {
 		setSystemTime(new Date("2026-10-12T00:01:00Z"));
 		const cut = await writeSubagent(mainFile, cwd, "Cut", cutOff, undefined, "call_cut");
 		await writeSubagent(cut, cwd, "Kid", cutOff, undefined, "call_kid");
-		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
 		const active = await SessionManager.open(mainFile);
@@ -282,7 +280,6 @@ describe("restoreSession (omp --restore)", () => {
 
 		setSystemTime(new Date("2026-10-22T00:00:00Z"));
 		const first = await SessionManager.open(mainFile);
-		recordSessionActivation(first);
 		const result = taskResult("Cut", "Cut", { agentSource: "user", task: "Cut task", output: "done" });
 		const pending = Promise.withResolvers<typeof result>();
 		const followUp = vi
@@ -305,7 +302,6 @@ describe("restoreSession (omp --restore)", () => {
 			setSystemTime(new Date("2026-10-23T00:00:00Z"));
 			const second = await SessionManager.open(mainFile);
 			try {
-				recordSessionActivation(second);
 				manager = new AsyncJobManager({});
 				const secondRun = {
 					sessionManager: second,
@@ -382,7 +378,13 @@ describe("restoreSession (omp --restore)", () => {
 
 		manager = new AsyncJobManager({});
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
+			sessionManager: {
+				getSessionFile: () => mainFile,
+				getEntries: () => main.getEntries(),
+				appendCustomEntry: () => {},
+				ensureOnDisk: async () => {},
+				flush: async () => {},
+			},
 			asyncJobManager: manager,
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;
