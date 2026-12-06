@@ -7,75 +7,125 @@ import type {
 	UsageLimit,
 	UsageProvider,
 	UsageReport,
-	UsageUnit,
 	UsageWindow,
 } from "../usage";
-import { buildUsageAmount, parseIsoTimestamp, percentUsageAmount, usageStatus } from "./shared";
+import { buildUsageAmount, DAY_MS, parseIsoTimestamp, percentUsageAmount, usageStatus } from "./shared";
 
 const DEFAULT_BASE_URL = "https://api.mistral.ai/v1";
+const DEFAULT_CONSOLE_ORIGIN = "https://console.mistral.ai";
+const MONTHLY_WINDOW = { id: "monthly", label: "Monthly", durationMs: 30 * DAY_MS } as const;
 
-/**
- * Mistral plan + monthly-allowance usage, mirroring the Vibe CLI's billing reads
- * (`mistral-vibe/vibe/app_server/_billing.py`):
- *
- *   GET {base}/billing/subscription → { plan_name, vibe_payg_enabled }
- *   GET {base}/billing/budget       → { vibe_budget?, api_budget?: { usage_percentage, initial_budget, reset_at } }
- *
- * 401 throws so credential checks flag the key; 403 (member without the
- * `see_org_inference_usage` permission) and 404 (self-hosted platforms without
- * billing) read as "unknown", exactly like upstream treats them.
- */
-async function fetchMistralJson(
-	ctx: UsageFetchContext,
-	params: UsageFetchParams,
-	url: string,
-): Promise<{ status: number; payload: unknown } | null> {
-	try {
-		const response = await ctx.fetch(url, {
-			headers: { Authorization: `Bearer ${params.credential.apiKey ?? ""}`, Accept: "application/json" },
-			signal: params.signal,
-		});
-		if (response.status === 401) {
-			throw new ProviderHttpError(`Mistral billing endpoint returned 401 ${response.statusText}`.trim(), 401);
-		}
-		if (!response.ok) return null;
-		return { status: response.status, payload: await response.json() };
-	} catch (error) {
-		if (error instanceof ProviderHttpError) throw error;
-		ctx.logger?.warn("Mistral usage fetch error", { url, error: String(error) });
-		return null;
-	}
+/** Display titles for `plan_name`, as the Vibe CLI shows them. */
+const PLAN_TITLES: Record<string, string> = {
+	FREE: "Free",
+	INDIVIDUAL: "Pro",
+	EDU: "Student",
+	TEAM: "Team",
+};
+
+/** Strips control characters and caps length: the value reaches terminal output verbatim. */
+function sanitizeCode(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const cleaned = value
+		.replace(/[^\x20-\x7E]/g, "")
+		.trim()
+		.slice(0, 24);
+	return cleaned || undefined;
 }
 
-/** Maps one allowance bucket to a limit; empty or shapeless records read as absent. */
-function budgetLimit(args: { id: string; label: string; detail: unknown; unit: UsageUnit }): UsageLimit | null {
+function optionalBoolean(value: unknown): boolean | undefined {
+	return typeof value === "boolean" ? value : undefined;
+}
+
+function planTitle(subscription: unknown): string | undefined {
+	if (!isRecord(subscription)) return undefined;
+	if (subscription.enterprise === true) return "Enterprise";
+	const name = typeof subscription.plan_name === "string" ? subscription.plan_name.trim() : "";
+	return name ? (PLAN_TITLES[name.toUpperCase()] ?? name) : undefined;
+}
+
+/**
+ * One budget from `/billing/budget`. The spec's examples carry string-typed
+ * amounts, so `toNumber` accepts both shapes. A nonpositive `initial_budget`
+ * is no allowance at all (Vibe omits it), and a missing or non-numeric
+ * `usage_percentage` is unknown, not empty.
+ */
+function budgetLimit(args: {
+	id: string;
+	label: string;
+	detail: unknown;
+	payg: boolean;
+	provider: UsageFetchParams["provider"];
+}): UsageLimit | null {
 	if (!isRecord(args.detail) || !Object.keys(args.detail).length) return null;
 	const pctRaw = toNumber(args.detail.usage_percentage);
 	if (pctRaw === undefined) return null;
 	const pct = Math.min(Math.max(pctRaw, 0), 100);
-	const total = toNumber(args.detail.initial_budget);
-	if (args.unit === "usd" && total === undefined) return null;
-	const limit = Math.max(total ?? 0, 0);
-	const used = Math.round(limit * pct) / 100;
+	const usedFraction = pct / 100;
+	const budget = toNumber(args.detail.initial_budget);
+	if (budget === undefined || budget <= 0) return null;
+	const currency = sanitizeCode(args.detail.currency);
+	const used = Math.round(budget * pct) / 100;
 	const resetsAt = parseIsoTimestamp(args.detail.reset_at);
-	const window: UsageWindow | undefined = resetsAt ? { id: "monthly", label: "Monthly", resetsAt } : undefined;
+	const window: UsageWindow = { ...MONTHLY_WINDOW, ...(resetsAt !== undefined ? { resetsAt } : {}) };
+	const notes: string[] = [];
+	// Renderers hard-code `$` for `unit: "usd"`: only a bucket that explicitly
+	// reports USD gets absolute amounts, every other currency stays percent.
+	if (currency !== "USD") notes.push(`${budget} ${currency ?? "unknown currency"} monthly budget`);
+	if (args.payg) notes.push("pay-as-you-go past the allowance");
 	return {
 		id: args.id,
 		label: args.label,
-		scope: { provider: "mistral", ...(window ? { windowId: window.id } : {}) },
-		...(window ? { window } : {}),
+		scope: { provider: args.provider, windowId: window.id, shared: true },
+		window,
 		amount:
-			args.unit === "usd"
+			currency === "USD"
 				? buildUsageAmount({
 						used,
-						limit,
-						remaining: Math.max(limit - used, 0),
-						usedFraction: pct / 100,
+						limit: budget,
+						remaining: Math.max(budget - used, 0),
+						usedFraction,
 						unit: "usd",
 					})
 				: percentUsageAmount(pct),
-		status: usageStatus(pct / 100),
+		// With pay-as-you-go, usage past 100% bills instead of stopping.
+		status: args.payg && usedFraction >= 1 ? "warning" : usageStatus(usedFraction),
+		...(notes.length > 0 ? { notes } : {}),
 	};
+}
+
+/**
+ * GET one billing route. Only a rejected budget read may fail the whole
+ * report (`fatal401`); every other failure — including the auxiliary reads'
+ * own 401s — degrades to `undefined` so a successful budget survives.
+ */
+async function getJson(
+	ctx: UsageFetchContext,
+	params: UsageFetchParams,
+	url: string,
+	fatal401: boolean,
+): Promise<unknown | undefined> {
+	try {
+		const response = await ctx.fetch(url, {
+			headers: { Accept: "application/json", Authorization: `Bearer ${params.credential.apiKey ?? ""}` },
+			signal: params.signal,
+		});
+		if (response.status === 401 && fatal401) {
+			throw new ProviderHttpError(`Mistral billing endpoint returned 401 ${response.statusText}`.trim(), 401);
+		}
+		if (!response.ok) {
+			// 403: a member without the `see_org_inference_usage` permission;
+			// 404: a platform without billing. Neither invalidates the key.
+			const log = response.status === 403 || response.status === 404 ? ctx.logger?.debug : ctx.logger?.warn;
+			log?.call(ctx.logger, "Mistral billing read failed", { url, status: response.status });
+			return undefined;
+		}
+		return await response.json();
+	} catch (error) {
+		if (error instanceof ProviderHttpError) throw error;
+		ctx.logger?.warn("Mistral billing read error", { url, error: String(error) });
+		return undefined;
+	}
 }
 
 async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
@@ -83,46 +133,60 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const credential = params.credential;
 	if (credential.type !== "api_key" || !credential.apiKey) return null;
 
-	const baseUrl = (params.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+	const trimmedBase = params.baseUrl?.trim().replace(/\/+$/, "");
+	const baseUrl = trimmedBase ? (/\/v1$/i.test(trimmedBase) ? trimmedBase : `${trimmedBase}/v1`) : DEFAULT_BASE_URL;
 	const budgetUrl = `${baseUrl}/billing/budget`;
-	const [budget, subscription] = await Promise.all([
-		fetchMistralJson(ctx, params, budgetUrl),
-		fetchMistralJson(ctx, params, `${baseUrl}/billing/subscription`),
+	const [budget, subscription, whoami] = await Promise.all([
+		getJson(ctx, params, budgetUrl, true),
+		getJson(ctx, params, `${baseUrl}/billing/subscription`, false),
+		getJson(ctx, params, `${DEFAULT_CONSOLE_ORIGIN}/api/vibe/whoami`, false),
 	]);
-	if (!budget || !isRecord(budget.payload)) return null;
+	if (!isRecord(budget)) return null;
 
-	const currency =
-		[budget.payload.vibe_budget, budget.payload.api_budget]
-			.map(detail =>
-				isRecord(detail) && typeof detail.currency === "string" && detail.currency ? detail.currency : undefined,
-			)
-			.find(present => present !== undefined) ?? "USD";
-	// Renderers hard-code `$` for `unit: "usd"`; non-USD accounts fall back to percent so the glyph stays honest.
-	const unit: UsageUnit = currency.toUpperCase() === "USD" ? "usd" : "percent";
+	const vibeDetail = budget.vibe_budget;
+	const apiDetail = budget.api_budget;
+	// Per Vibe's account view, the budget's own `payg_enabled` wins over the
+	// subscription's; the API budget falls back to the subscription's API flag.
+	const vibePayg =
+		(isRecord(vibeDetail) ? optionalBoolean(vibeDetail.payg_enabled) : undefined) ??
+		(isRecord(subscription) ? optionalBoolean(subscription.vibe_payg_enabled) : undefined) ??
+		false;
+	const apiPayg =
+		(isRecord(apiDetail) ? optionalBoolean(apiDetail.payg_enabled) : undefined) ??
+		(isRecord(subscription) ? optionalBoolean(subscription.payg_enabled) : undefined) ??
+		false;
 	const limits = [
-		budgetLimit({ id: "mistral:vibe-budget", label: "Vibe Budget", detail: budget.payload.vibe_budget, unit }),
-		budgetLimit({ id: "mistral:api-budget", label: "API Budget", detail: budget.payload.api_budget, unit }),
+		budgetLimit({
+			id: "mistral:vibe-budget",
+			label: "Vibe Budget",
+			detail: vibeDetail,
+			payg: vibePayg,
+			provider: params.provider,
+		}),
+		budgetLimit({
+			id: "mistral:api-budget",
+			label: "API Budget",
+			detail: apiDetail,
+			payg: apiPayg,
+			provider: params.provider,
+		}),
 	].filter(limit => limit !== null);
 	if (limits.length === 0) return null;
 
-	const planName =
-		subscription && isRecord(subscription.payload) && typeof subscription.payload.plan_name === "string"
-			? subscription.payload.plan_name
-			: undefined;
-	const paygEnabled =
-		subscription && isRecord(subscription.payload) && typeof subscription.payload.vibe_payg_enabled === "boolean"
-			? subscription.payload.vibe_payg_enabled
-			: undefined;
-	const metadata: Record<string, unknown> = { endpoint: budgetUrl, currency };
-	if (planName) metadata.subscriptionPlan = planName;
-	if (paygEnabled !== undefined) metadata.paygEnabled = paygEnabled;
+	const metadata: Record<string, unknown> = { endpoint: budgetUrl };
+	const plan = planTitle(subscription);
+	if (plan) metadata.subscriptionPlan = plan;
+	// The billing payloads carry no workspace identity; `whoami.customer_id`
+	// does, so same-workspace keys dedupe into one shared budget.
+	const customerId = isRecord(whoami) ? sanitizeCode(whoami.customer_id) : undefined;
+	if (customerId) metadata.accountId = customerId;
 
 	return {
 		provider: params.provider,
 		fetchedAt: Date.now(),
 		limits,
 		metadata,
-		raw: budget.payload,
+		raw: { budget, subscription },
 	};
 }
 
@@ -131,4 +195,7 @@ export const mistralUsageProvider: UsageProvider = {
 	fetchUsage: fetchMistralUsage,
 	supports: params => params.provider === "mistral" && params.credential.type === "api_key",
 	validatesCredentials: true,
+	// A lost budget permission (403/404 after a successful read) is the real
+	// state, not a transient failure: never re-serve the stale report.
+	retainLastGoodOnFailure: false,
 };
