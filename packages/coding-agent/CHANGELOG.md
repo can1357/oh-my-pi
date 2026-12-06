@@ -8,6 +8,10 @@
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
 
 
+### Changed
+
+- On macOS, an automatic retry now waits for the machine to fully wake when it would run during a Power Nap or maintenance dark wake with the lid closed, instead of sending a request that stalls and re-writes the prompt cache; `power.sleepPrevention = "system"` keeps retrying as before ([#19543](https://github.com/can1357/oh-my-pi/issues/19543))
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build

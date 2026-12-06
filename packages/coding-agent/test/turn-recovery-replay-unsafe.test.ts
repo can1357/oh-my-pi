@@ -163,6 +163,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		isStreaming: () => false,
 		isCompacting: () => false,
 		abortInProgress: () => false,
+		waitForFullWake: async () => {},
 		streamingEditAbortTriggered: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
