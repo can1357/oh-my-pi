@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `link: "remote"` to the status line's `path` and `git` segment options: the working directory links to the repository on GitHub and the branch to its GitHub page instead of the local directory, falling back to the local link when `origin` is not on GitHub ([#21911](https://github.com/can1357/oh-my-pi/pull/21911) by [@saforem2](https://github.com/saforem2))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

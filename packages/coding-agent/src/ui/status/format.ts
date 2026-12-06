@@ -188,3 +188,51 @@ export function displayCwd(
 export function clampStart(text: string, max: number): string {
 	return text.length <= max ? text : `…${text.slice(-Math.max(0, max - 1))}`;
 }
+
+/** GitHub account names: alphanumerics and hyphens, starting with an alphanumeric, at most 39 characters. */
+const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+/** GitHub repository names: alphanumerics, `.`, `_` and `-`. */
+const GITHUB_REPO = /^[A-Za-z0-9._-]{1,100}$/;
+const REMOTE_PROTOCOLS = new Set(["https:", "http:", "ssh:", "git:", "git+ssh:", "ssh+git:"]);
+
+/**
+ * Browser URL of a GitHub repository from its remote URL, or `null` for any
+ * other host, a local path, or a name GitHub would not accept. Explicit URLs
+ * (`https://github.com/owner/repo.git`, `ssh://git@github.com:22/owner/repo`)
+ * are parsed as URLs; scp-like remotes (`git@github.com:owner/repo.git`) need
+ * the `host:` form. Owner and repository are checked against GitHub's own
+ * character sets, so no control byte reaches a terminal hyperlink.
+ */
+export function githubWebUrl(remoteUrl: string): string | null {
+	const remote = remoteUrl.trim();
+	let host: string;
+	let repoPath: string;
+	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(remote)) {
+		let url: URL;
+		try {
+			url = new URL(remote);
+		} catch {
+			return null;
+		}
+		if (!REMOTE_PROTOCOLS.has(url.protocol)) return null;
+		host = url.hostname;
+		repoPath = url.pathname;
+	} else {
+		const scp = /^(?:[^@/:\s]+@)?([^/:\s]+):(?!\/)(\S+)$/.exec(remote);
+		if (!scp) return null;
+		host = scp[1]!;
+		repoPath = scp[2]!;
+	}
+	if (host.toLowerCase() !== "github.com") return null;
+	const parts = repoPath.replace(/^\/+|\/+$/g, "").split("/");
+	if (parts.length !== 2) return null;
+	const owner = parts[0]!;
+	const repo = parts[1]!.replace(/\.git$/i, "");
+	if (!GITHUB_OWNER.test(owner) || !GITHUB_REPO.test(repo) || repo === "." || repo === "..") return null;
+	return `https://github.com/${owner}/${repo}`;
+}
+
+/** GitHub page for `branch` under a repository web URL; slashes in the branch name stay literal. */
+export function githubBranchUrl(webUrl: string, branch: string): string {
+	return `${webUrl}/tree/${branch.split("/").map(encodeURIComponent).join("/")}`;
+}
