@@ -107,8 +107,9 @@ export interface OutputSinkOptions {
 	/**
 	 * When > 0, the sink keeps the first `headBytes` of output in addition to
 	 * the rolling tail window. Output between the two windows is elided
-	 * (middle elision). Clamped to `spillThreshold / 2` so the tail keeps at
-	 * least half the inline budget. Default 0 = tail-only behavior.
+	 * (middle elision). Clamped to a third of `spillThreshold` so the tail keeps
+	 * at least two-thirds of the inline budget: a build's header survives and so
+	 * does its final summary or stack trace. Default 0 = tail-only behavior.
 	 */
 	headBytes?: number;
 	/**
@@ -942,6 +943,10 @@ export class OutputSink {
 	#headRetentionDisabled = false;
 	#totalLines = 0; // newline count
 	#totalBytes = 0;
+	/** Inline characters stored so far (head and tail windows), counting what the windows later dropped. */
+	#storedChars = 0;
+	/** `#storedChars` at the last {@link livePreview}; undefined before the first. */
+	#previewedChars: number | undefined;
 	#sawData = false;
 	#truncated = false;
 	#lastChunkTime = 0;
@@ -1019,7 +1024,7 @@ export class OutputSink {
 		this.#allocateArtifact = allocateArtifact;
 		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
-		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
+		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 3)));
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
@@ -1132,6 +1137,7 @@ export class OutputSink {
 			this.#writeToFile(chunk);
 		}
 		if (cappedBytes === 0) return;
+		this.#storedChars += capped.length;
 
 		// Head retention: drain the (capped) chunk into #head until the budget is
 		// exhausted, then forward any leftover to the tail buffer.
@@ -1600,11 +1606,31 @@ export class OutputSink {
 	}
 
 	/**
+	 * {@link preview} for a live frame, with how many characters at its end are output no earlier
+	 * call showed: the whole view the first time, then what the stream gained since, as far back
+	 * as the view keeps the stream verbatim (output that passed through the rolling tail between
+	 * two calls never shows). Counted before `sanitizeOutput`, so a secret it masks inside that
+	 * end can shift the count by the mask's length difference.
+	 */
+	livePreview(): { text: string; newChars: number } {
+		const { body, tailChars } = this.#composeBody();
+		const text = this.#sanitizeOutput?.(body) ?? body;
+		const newChars =
+			this.#previewedChars === undefined
+				? text.length
+				: Math.min(this.#storedChars - this.#previewedChars, tailChars, text.length);
+		this.#previewedChars = this.#storedChars;
+		return { text, newChars };
+	}
+
+	/**
 	 * Compose the visible output. With head retention, splice head + marker +
 	 * tail when content was elided. Otherwise return the rolling buffer.
 	 */
 	#composeBody(): {
 		body: string;
+		/** Length of the end of `body` that is the stream's latest output verbatim. */
+		tailChars: number;
 		outputBytes: number;
 		outputLines: number;
 		elidedBytes?: number;
@@ -1642,6 +1668,7 @@ export class OutputSink {
 			const tailSep = tail.startsWith("\n") ? "" : "\n";
 			return {
 				body: `${head}${headSep}${marker}${tailSep}${tail}`,
+				tailChars: tail.length,
 				outputBytes: keptHeadBytes + markerBytes + keptTailBytes + headSep.length + tailSep.length,
 				outputLines: keptHeadLines + 1 + keptTailLines,
 				elidedBytes,
@@ -1653,11 +1680,12 @@ export class OutputSink {
 			const body = `${this.#head}${tailBuf}`;
 			return {
 				body,
+				tailChars: body.length,
 				outputBytes: headBytes + tailBytes,
 				outputLines: body.length > 0 ? countNewlines(body) + 1 : 0,
 			};
 		}
-		return { body: tailBuf, outputBytes: tailBytes, outputLines: tailLines };
+		return { body: tailBuf, tailChars: tailBuf.length, outputBytes: tailBytes, outputLines: tailLines };
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {

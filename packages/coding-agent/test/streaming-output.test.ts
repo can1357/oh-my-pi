@@ -676,6 +676,25 @@ describe("OutputSink head-retain mode", () => {
 		expect(sink.preview()).toBe("progress 50%");
 		expect((await sink.dump()).output).toBe("progress 50%\n");
 	});
+
+	test("livePreview() counts only output no earlier call showed, never reaching back past the verbatim tail", () => {
+		const sink = new OutputSink({ spillThreshold: 300, headBytes: 100 });
+		const rows = Array.from({ length: 200 }, (_, i) => `row ${i}\n`);
+		const newPart = ({ text, newChars }: { text: string; newChars: number }) => text.slice(text.length - newChars);
+		sink.push(rows.slice(0, 5).join(""));
+		const first = sink.livePreview();
+		expect(newPart(first)).toBe(first.text);
+		sink.push(rows.slice(5, 8).join(""));
+		expect(newPart(sink.livePreview())).toBe(rows.slice(5, 8).join(""));
+		// A burst past both windows: the new part is the rolling tail, not the head or the elision marker.
+		sink.push(rows.slice(8).join(""));
+		const burst = sink.livePreview();
+		expect(burst.text).toContain("elided");
+		expect(newPart(burst)).not.toContain("elided");
+		expect(rows.join("").endsWith(newPart(burst))).toBe(true);
+		expect(newPart(burst).length).toBeGreaterThan(100);
+		expect(sink.livePreview().newChars).toBe(0);
+	});
 });
 
 describe("OutputSink maxColumns (per-line cap)", () => {

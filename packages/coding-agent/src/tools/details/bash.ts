@@ -64,6 +64,12 @@ export interface BashToolDetails {
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */
 	terminalId?: string;
+	/**
+	 * Live output frames only: how many characters at the end of the frame's text are output no earlier
+	 * frame of the call showed (the whole text on the first). A consumer that keeps every frame appends just
+	 * those instead of the repeated window; `--mode json` prints them as the update's `outputDelta`.
+	 */
+	newOutputChars?: number;
 	service?: {
 		name: string;
 		state: string;

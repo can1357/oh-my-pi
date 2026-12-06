@@ -82,11 +82,12 @@ export interface BashExecutorOptions {
 	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
-	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
-	 * body the final result will carry so far) at the `onChunk` cadence. Use it
-	 * for live previews instead of re-buffering `onChunk` chunks.
+	 * Receives the sink's live inline view ({@link OutputSink.livePreview}: the
+	 * body the final result will carry so far) at the `onChunk` cadence, with how
+	 * many characters at its end are output no earlier call showed. Use it for
+	 * live previews instead of re-buffering `onChunk` chunks.
 	 */
-	onPreview?: (text: string) => void;
+	onPreview?: (text: string, newChars: number) => void;
 	chunkThrottleMs?: number;
 	signal?: AbortSignal;
 	/** Session key suffix to isolate shell sessions per agent */
@@ -860,7 +861,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			onChunk || onPreview
 				? chunk => {
 						onChunk?.(chunk);
-						onPreview?.(sink.preview());
+						if (!onPreview) return;
+						const live = sink.livePreview();
+						onPreview(live.text, live.newChars);
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,

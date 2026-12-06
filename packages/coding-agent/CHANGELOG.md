@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `--mode json` `tool_execution_update` events now carry only the new output in `outputDelta` instead of repeating the whole output on every progress tick ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
+- Large streamed bash/eval output now keeps the first third and the last two thirds of the inline budget, so build headers and the final summary both survive ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
