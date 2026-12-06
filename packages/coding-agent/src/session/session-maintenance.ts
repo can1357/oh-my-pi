@@ -71,7 +71,9 @@ import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -4024,6 +4026,20 @@ export class SessionMaintenance {
 			logger.warn("response.incomplete with no recovery path (promotion + compaction both unavailable)", {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
+			// The branch keeps the cut-off turn, so a resumed session's request leaves a reply that wrote no text and no
+			// tool call out and keeps the message before it in the role the cut-off request sent it with. The live
+			// context dropped the turn above: mark that message as a rebuild marks the message before a reply it leaves
+			// out, so the next request sends it as the resumed one does.
+			if (shouldDropTruncatedThinkingOnlyAssistant(assistantMessage)) {
+				const messages = this.#host.agent.state.messages;
+				const index = lastContextIndex(messages);
+				const message = messages[index];
+				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
+					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
+					markReplyLeftOut(marked);
+					this.#host.agent.replaceMessages(messages.with(index, marked));
+				}
+			}
 			return COMPACTION_CHECK_NONE;
 		}
 

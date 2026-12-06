@@ -856,18 +856,20 @@ const HIDDEN_NOTICE = "The workspace was recreated: files outside the repository
 /**
  * Runs a session whose extension adds {@link HIDDEN_NOTICE} to the first prompt's run and to no later one. `failFirst`
  * makes the first prompt, whose reply stops or fails; `next` (the next prompt unless given) starts another run, and a
- * process that reopens the session file prompts once more. The endpoint answers with `reply` of each request's number.
+ * process that reopens the session file prompts once more. The endpoint answers with `reply` of each request's number;
+ * `settings` add to the processes' settings.
  */
 async function promptsAfterStoppedReply(
 	reply: (turn: number) => Response,
 	failFirst: (session: AgentSession) => Promise<void>,
 	next: (session: AgentSession) => Promise<unknown> = session => session.prompt("next task"),
+	settings: Record<string, unknown> = {},
 ): Promise<MessagesRequest[]> {
 	using dir = TempDir.createSync("@pi-prompt-cache-hidden-role-");
 	const requests = mockMessagesFetch(reply);
 	let noticed = false;
 	const options: ProcessOptions = {
-		settings: { "retry.enabled": false },
+		settings: { "retry.enabled": false, ...settings },
 		extensions: [
 			pi => {
 				pi.on("before_agent_start", () => {
@@ -996,6 +998,35 @@ it("a reply that wrote text before the user stopped it is not described as empty
 // error turn after the notice, and the resumed process's rebuild leaves it out.
 it("a hidden message keeps its role after an empty error turn", async () => {
 	const requests = await promptsAfterStoppedReply(turn => (turn === 1 ? emptyRateLimit() : answer(turn)), failsEmpty);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+// With context promotion and compaction off, a reply that only thought and stopped at its output limit has no recovery:
+// the live context drops it, while the session file keeps it, and a resumed process's request leaves it out with a
+// stand-in turn after the notice. The next live request must send the notice and that stand-in as the resumed one
+// does, as the request that cached the notice sent it.
+it("a hidden message keeps its role after a reply that only thought and stopped at its output limit", async () => {
+	const requests = await promptsAfterStoppedReply(
+		turn =>
+			turn === 1
+				? streamedAnswer(
+						turn,
+						{ type: "thinking", thinking: "" },
+						[
+							{ type: "thinking_delta", thinking: "Planning the whole task." },
+							{ type: "signature_delta", signature: "sig_length_stop" },
+						],
+						"max_tokens",
+					)
+				: answer(turn),
+		async session => {
+			await session.prompt("task");
+			// Precondition: the live context dropped the cut-off reply.
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "custom", customType: "workspace-notice" });
+		},
+		undefined,
+		{ "compaction.enabled": false, "contextPromotion.enabled": false },
+	);
 	expectNoticeKeepsRole(requests);
 }, 60_000);
 
