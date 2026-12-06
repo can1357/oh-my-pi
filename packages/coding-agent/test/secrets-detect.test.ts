@@ -61,10 +61,10 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 	]) {
 		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
 	}
-	// A mention prefix does not launder an opaque token.
-	expect(detectPastedSecrets(`@${highEntropy}`).map(({ kind, value }) => [kind, value])).toEqual([
-		["high-entropy", `@${highEntropy}`],
-	]);
+	// A mention prefix does not launder an opaque token or a credential assignment.
+	for (const token of [`@${highEntropy}`, `@API_TOKEN=${highEntropy}`]) {
+		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
+	}
 });
 
 test.each([`${highEntropy}.com`, "Xk3.pQ9.aZ2.mRt.7Lw.vNc.key"])(
