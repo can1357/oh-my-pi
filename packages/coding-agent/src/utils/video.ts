@@ -393,10 +393,65 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 const INLINE_VIDEO_HEIGHTS = [720, 480, 360] as const;
 
 /**
- * Re-encode `absolutePath` (optionally cut to `range`) into an MP4 of at most
- * `maxBytes`, for wires that only take inline video. Each pass trades height
- * for size at 1 fps with mono speech-grade audio; the bytes of the first pass
- * that fits are returned, or a `VideoError` when even the smallest does not.
+ * Re-encode `absolutePath` (optionally cut to `range`) into `out`, an MP4 of at
+ * most `maxBytes`. Each pass trades height for size at 1 fps with mono
+ * speech-grade audio; the first pass that fits stays at `out`, or a `VideoError`
+ * is thrown when even the smallest does not. Nothing is read into memory, so an
+ * upload can stream `out` as a file-backed Blob.
+ */
+export async function transcodeVideoToFile(
+	absolutePath: string,
+	range: VideoClipRange | undefined,
+	maxBytes: number,
+	out: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const cut = range
+		? ["-ss", String(range.start), ...(range.end === undefined ? [] : ["-to", String(range.end)])]
+		: [];
+	let smallest = Number.POSITIVE_INFINITY;
+	for (const height of INLINE_VIDEO_HEIGHTS) {
+		await runFfmpeg(
+			[
+				...cut,
+				"-i",
+				absolutePath,
+				"-vf",
+				`fps=1,scale=-2:'min(${height},ih)'`,
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"30",
+				"-pix_fmt",
+				"yuv420p",
+				"-c:a",
+				"aac",
+				"-b:a",
+				"32k",
+				"-ac",
+				"1",
+				"-movflags",
+				"+faststart",
+				out,
+			],
+			signal,
+		);
+		// Size the pass on disk: an over-limit pass is retried smaller, never read into memory.
+		const size = Bun.file(out).size;
+		if (size === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
+		if (size <= maxBytes) return;
+		smallest = Math.min(smallest, size);
+	}
+	throw new VideoError(
+		`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (${formatByteSize(smallest)} > ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,
+	);
+}
+
+/**
+ * {@link transcodeVideoToFile} for wires that only take inline video: the bytes
+ * of the clip that fits `maxBytes`, which an inline request carries anyway.
  */
 export async function transcodeVideoForInline(
 	absolutePath: string,
@@ -407,47 +462,8 @@ export async function transcodeVideoForInline(
 	const tmp = await TempDir.create("@omp-video-inline-");
 	try {
 		const out = tmp.join("clip.mp4");
-		const cut = range
-			? ["-ss", String(range.start), ...(range.end === undefined ? [] : ["-to", String(range.end)])]
-			: [];
-		let smallest = Number.POSITIVE_INFINITY;
-		for (const height of INLINE_VIDEO_HEIGHTS) {
-			await runFfmpeg(
-				[
-					...cut,
-					"-i",
-					absolutePath,
-					"-vf",
-					`fps=1,scale=-2:'min(${height},ih)'`,
-					"-c:v",
-					"libx264",
-					"-preset",
-					"veryfast",
-					"-crf",
-					"30",
-					"-pix_fmt",
-					"yuv420p",
-					"-c:a",
-					"aac",
-					"-b:a",
-					"32k",
-					"-ac",
-					"1",
-					"-movflags",
-					"+faststart",
-					out,
-				],
-				signal,
-			);
-			// Size the pass on disk first: an over-limit pass is retried smaller, never read into memory.
-			const size = Bun.file(out).size;
-			if (size === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
-			if (size <= maxBytes) return await Bun.file(out).bytes();
-			smallest = Math.min(smallest, size);
-		}
-		throw new VideoError(
-			`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (${formatByteSize(smallest)} > ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,
-		);
+		await transcodeVideoToFile(absolutePath, range, maxBytes, out, signal);
+		return await Bun.file(out).bytes();
 	} finally {
 		await tmp.remove().catch(() => {});
 	}

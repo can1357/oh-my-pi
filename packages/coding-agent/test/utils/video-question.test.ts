@@ -259,6 +259,51 @@ describe("askVideoQuestion", () => {
 		expect(parts[0]).toEqual({ inlineData: { mimeType: "video/mp4", data: "AAAAGGZ0eXA=" } });
 	});
 
+	it("uploads a re-encoded clip from disk instead of reading it into memory", async () => {
+		const clip = path.join(testDir, "long.mp4");
+		await Bun.write(clip, new Uint8Array([1, 2, 3, 4]));
+		const reencoded = new Uint8Array([9, 8, 7, 6, 5]);
+		let uploaded: unknown;
+		let uploadedBytes: Uint8Array | undefined;
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/upload/v1beta/files")) {
+				return new Response(null, { headers: { "X-Goog-Upload-URL": "https://upload.example.test/u" } });
+			}
+			if (url === "https://upload.example.test/u") {
+				uploaded = init.body;
+				uploadedBytes = new Uint8Array(await new Response(init.body).arrayBuffer());
+				return Response.json({
+					file: {
+						name: "files/clip-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/clip-1",
+						mimeType: "video/mp4",
+						expirationTime: "2026-12-03T00:00:00Z",
+						state: "ACTIVE",
+					},
+				});
+			}
+			return new Response(null, { status: 200 });
+		};
+		await askVideoQuestion(
+			session([aiStudio]),
+			{ model: aiStudio, selectedPattern: undefined },
+			{ kind: "file", absolutePath: clip, sizeBytes: 4, range: { kind: "range", start: 600, end: 900, raw: "" } },
+			"What happens?",
+			undefined,
+			{
+				completeImpl: completion(geminiPayload).fn,
+				fetchImpl,
+				transcodeVideo: async (_input, _range, _maxBytes, out) => {
+					await Bun.write(out, reencoded);
+				},
+			},
+		);
+		// A file-backed Blob streams from disk; a materialized buffer would hold the whole clip in memory.
+		expect(uploaded).toBeInstanceOf(Blob);
+		expect(uploadedBytes).toEqual(reencoded);
+	});
+
 	it("fails instead of answering when the video never reaches the request", async () => {
 		const ignored = completion(geminiPayload, "A golden retriever in a blue collar.", false);
 		await expect(
