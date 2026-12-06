@@ -31,6 +31,7 @@ import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
 import { bodySpans, paintPresenterRows } from "../figures/presented";
 import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
+import { cardStatusIcon } from "./frame";
 import { lookFor, type ToolProps, toolProps } from "./look";
 
 /** `cx` with some fields replaced (its getters keep reading the paint environment). */
@@ -87,6 +88,8 @@ function compactText(props: ToolProps, cx: PaintContext): string {
 /** The compact row's lead glyph: the muted spinner while running, else a dim bullet. */
 function compactGlyph(node: UiNode, props: ToolProps, cx: PaintContext, allocated = false): string {
 	const theme = cx.theme;
+	const status = props.term?.compactStatus;
+	if (status) return cardStatusIcon(cx, status);
 	// A viewport allocation's row spins while the call runs. A presenter's compact row: a view that
 	// says whether it spins decides, else running animated looks spin.
 	const spins = allocated

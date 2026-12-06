@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `display.toolActivity: grouped` folds back-to-back tool calls into one row (`Ran 4 commands (+2 · bun check · bun test)`, or `5 tool calls (Read ×2 · Grep · Bash ×2)`) that names the running call and counts failures; Ctrl+O opens every call ([#21438](https://github.com/can1357/oh-my-pi/pull/21438) by [@STRML](https://github.com/STRML), based on [#16726](https://github.com/can1357/oh-my-pi/pull/16726) by [@Quentin-M](https://github.com/Quentin-M))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
