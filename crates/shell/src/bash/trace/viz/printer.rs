@@ -376,9 +376,6 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
-const UNKNOWN_LOCAL_BINDING: &str =
-	"\nLocal binding identity unavailable; no function frame inferred.";
-
 /// Each run of one setter binds anew (a command prefix per run, a function
 /// body per subshell): only the latest binding of each variable a setter
 /// assigns annotates it, in the place of its first. Watches are in setter
@@ -409,6 +406,9 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
+	// Rows already noting a local without binding identity, by id: one note per
+	// row, however many of its locals lack one.
+	let mut noted: HashSet<String> = HashSet::new();
 	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
@@ -430,18 +430,17 @@ fn attach_annotations(
 			row.annotations
 				.get_or_insert_with(Vec::new)
 				.push(watch.clone());
-			// One note per row, however many of its locals lack a binding
-			// identity.
 			if watch.scope.as_deref() == Some("local")
 				&& watch
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
+				&& !noted.contains(&row.id)
 			{
-				let detail = row.detail.get_or_insert_with(String::new);
-				if !detail.contains(UNKNOWN_LOCAL_BINDING) {
-					detail.push_str(UNKNOWN_LOCAL_BINDING);
-				}
+				noted.insert(row.id.clone());
+				row.detail
+					.get_or_insert_with(String::new)
+					.push_str("\nLocal binding identity unavailable; no function frame inferred.");
 			}
 		} else if let Some(unit) = source.unit(key.unit as usize) {
 			let span = analysis.spans.get(&key).copied();
