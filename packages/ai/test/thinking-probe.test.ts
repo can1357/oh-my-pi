@@ -123,6 +123,23 @@ function deepseekModel(spec: Partial<ModelSpec<"openai-completions">> = {}): Mod
 	});
 }
 
+function magpieModel(thinking: { requiresEffort: boolean }): Model<"openai-completions"> {
+	return deepseekModel({
+		id: "unlisted-reasoner",
+		provider: "magpie",
+		baseUrl: "http://127.0.0.1:3425/v1",
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max], ...thinking },
+	});
+}
+
+function strictChatGateway(body: Record<string, unknown>): Response {
+	if (body.reasoning === undefined) return chatSuccess(8);
+	return Response.json(
+		{ detail: [{ type: "extra_forbidden", loc: ["body", "reasoning"], msg: "Extra inputs are not permitted" }] },
+		{ status: 422 },
+	);
+}
+
 /** Which off encoding a chat-completions body carries. */
 function offEncoding(body: Record<string, unknown>): string {
 	const kwargs = nested(body, "chat_template_kwargs");
@@ -206,6 +223,32 @@ describe("unknown-dialect thinking off switch", () => {
 		await test.off();
 		expect(test.probes()).toHaveLength(probes);
 		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
+	});
+
+	it("does not probe off encodings when an auxiliary request must use the lowest effort", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = harness(temp, strictChatGateway, magpieModel({ requiresEffort: true }));
+		const result = await test.off();
+		expect(test.requests.map(body => [body.reasoning_effort, body.reasoning])).toEqual([["low", undefined]]);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("keeps top-level effort when the host only uses nested reasoning to turn thinking off", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const model = magpieModel({ requiresEffort: false });
+		const test = harness(
+			temp,
+			body => (nested(body, "reasoning").enabled === false ? chatSuccess() : strictChatGateway(body)),
+			model,
+		);
+		expect((await test.off()).stopReason).toBe("stop");
+		expect(test.sent().reasoning).toEqual({ enabled: false });
+
+		const start = test.requests.length;
+		const result = await test.run(Effort.Low);
+		const turns = test.requests.slice(start).filter(body => !isCapabilityProbe(body));
+		expect(turns.map(body => [body.reasoning_effort, body.reasoning])).toEqual([["low", undefined]]);
+		expect(result.stopReason).toBe("stop");
 	});
 
 	it("prefers a top-level none effort when the host honors it as well as template kwargs", async () => {

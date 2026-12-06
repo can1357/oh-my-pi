@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed a deterministic 5xx chat-template failure ("got multiple values for keyword argument 'reasoning_effort'") exhausting the whole retry budget; the request now falls back to top-level `reasoning_effort` on the first failure ([#21672](https://github.com/can1357/oh-my-pi/issues/21672))
+- Fixed auxiliary requests to OpenAI-compatible Chat Completions gateways sending nested `reasoning.effort` and triggering HTTP 422 when the gateway accepts top-level `reasoning_effort` ([#22021](https://github.com/can1357/oh-my-pi/issues/22021))
 
 ## [19.4.6] - 2026-12-06
 

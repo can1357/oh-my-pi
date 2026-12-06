@@ -1315,8 +1315,10 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 	const reasoning = policy.reasoning;
 	if ((!reasoning.modelSupported && !reasoning.disabled) || !reasoning.supportsParams) return;
 	if (reasoning.enabled) {
-		switch (reasoning.disableMode) {
-			case "zai-thinking-disabled":
+		// An off switch can be learned independently of the enabled wire dialect.
+		switch (reasoning.dialect) {
+			case "zai":
+			case "kimi":
 				if (reasoning.wireEffort === "none") {
 					encodeChatCompletionsDisabledReasoning(params, reasoning.disableMode);
 					return;
@@ -1332,7 +1334,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 					params.reasoning_effort = reasoning.wireEffort as Effort;
 				}
 				break;
-			case "qwen-enable-thinking-false":
+			case "qwen":
 				params.enable_thinking = true;
 				// Qwen 3.8+ templates steer thinking depth via the
 				// `reasoning_effort` kwarg (low/medium/xhigh, template default
@@ -1351,7 +1353,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 					};
 				}
 				break;
-			case "qwen-template-false":
+			case "qwen-chat-template":
 				// Spread so the `preserve_thinking` kwarg hoisted above
 				// survives the merge — a bare `{ enable_thinking: true }`
 				// would clobber it.
@@ -1363,7 +1365,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 						: {}),
 				};
 				break;
-			case "chat-template-thinking-false":
+			case "chat-template":
 				params.chat_template_kwargs = {
 					...params.chat_template_kwargs,
 					thinking: true,
@@ -1373,11 +1375,9 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 						: {}),
 				};
 				break;
-			case "openrouter-enabled-false":
-				if (reasoning.wireEffort !== undefined) {
-					(params as typeof params & { reasoning?: { effort?: string } }).reasoning = {
-						effort: reasoning.wireEffort,
-					};
+			case "openrouter":
+				if (!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined) {
+					params.reasoning = { effort: reasoning.wireEffort };
 				}
 				break;
 			default:

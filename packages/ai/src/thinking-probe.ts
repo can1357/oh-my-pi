@@ -526,7 +526,8 @@ function dispatchLearned<TApi extends Api>(
  * transcript and session state. An effort request learns the on controls of an unverified
  * ladder or host dialect; an off request on an unverified chat-completions dialect learns
  * which encoding actually stops reasoning. `forceReasoningOff` (external scratchpads,
- * internal summaries) never probes: it applies only what earlier requests learned.
+ * internal summaries) and off requests on models with mandatory reasoning use only cached
+ * controls.
  */
 export function withProbedThinking<TApi extends Api>(
 	model: Model<TApi>,
@@ -542,7 +543,8 @@ export function withProbedThinking<TApi extends Api>(
 		if (!thinking.dialectUnverified || !model.reasoning || model.api !== "openai-completions") {
 			return run(model, context, options);
 		}
-		if (!options.disableReasoning) {
+		// The adapter sends the lowest enabled effort when thinking cannot be turned off.
+		if (!options.disableReasoning || (thinking.requiresEffort && !thinking.suppressWhenOff)) {
 			const cached = readThinkingCapability(model, dbPath);
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
