@@ -52,7 +52,7 @@ export const webSearchSchema = type({
 	query: "string",
 	recency: "'day' | 'week' | 'month' | 'year'?",
 	"objective?": type("string").describe(
-		"goal for this search beyond the query: which documents should rank first, which to exclude, and what facts to pull from them; sent to providers that rank by a goal (Exa, Parallel, TinyFish), ignored elsewhere",
+		"goal for this search beyond the query: which documents should rank first, which to exclude, and what facts to pull from them; sent to providers that rank by a goal (Exa with an API key, Parallel, TinyFish), ignored elsewhere",
 	),
 	limit: "number?",
 	max_tokens: "number?",

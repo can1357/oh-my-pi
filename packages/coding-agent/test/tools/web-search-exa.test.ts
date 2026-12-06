@@ -281,6 +281,12 @@ describe("Exa without an environment key", () => {
 		});
 	});
 
+	it("keeps an objective out of the keyless MCP call, whose tool has no such field", async () => {
+		const f = fixture(mcpReply(payload));
+		await searchExa({ query: "q", objective: "prefer vendor documentation", fetch: f.fetch });
+		expect(f.request().body.params).toEqual({ name: "web_search_exa", arguments: { query: "q" } });
+	});
+
 	it("posts filters as query operators and identifies the client", async () => {
 		const f = fixture(mcpReply(payload));
 		await searchExa({

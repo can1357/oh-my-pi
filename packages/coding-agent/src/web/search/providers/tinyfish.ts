@@ -17,6 +17,8 @@ const TINYFISH_SEARCH_URL = "https://api.search.tinyfish.ai";
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 20;
 const MAX_PAGE = 10;
+/** TinyFish's documented upper bound for the `purpose` query parameter. */
+const MAX_TINYFISH_PURPOSE_CHARS = 2000;
 
 /** TinyFish is SERP-backed: common Google-style operators pass through. */
 const TINYFISH_QUERY_SYNTAX: QuerySyntax = { phrases: true, negation: true, filetype: true };
@@ -81,7 +83,7 @@ async function callTinyFishSearch(apiKey: string, params: TinyFishSearchParams):
 		url.searchParams.set("num_results", String(params.num_results));
 	}
 	if (params.purpose) {
-		url.searchParams.set("purpose", params.purpose.slice(0, 2000));
+		url.searchParams.set("purpose", params.purpose.slice(0, MAX_TINYFISH_PURPOSE_CHARS));
 	}
 	if (params.page !== undefined) {
 		url.searchParams.set("page", String(params.page));

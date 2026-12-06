@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added an `objective` parameter to `web_search` for the goal behind a query; Exa receives it as `objective`, Parallel as its `objective` with the query kept in `search_queries`, and TinyFish as `purpose`, so those providers rank by what the search is for instead of the keywords alone ([#22053](https://github.com/can1357/oh-my-pi/pull/22053) by [@Xytronix](https://github.com/Xytronix))
+- Added an `objective` parameter to `web_search` for the goal behind a query; Exa receives it as `objective` on API-key requests, Parallel as its `objective` with the query kept in `search_queries`, and TinyFish as `purpose`, so those providers rank by what the search is for instead of the keywords alone ([#22053](https://github.com/can1357/oh-my-pi/pull/22053) by [@Xytronix](https://github.com/Xytronix))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 
