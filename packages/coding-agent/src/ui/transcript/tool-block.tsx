@@ -312,6 +312,8 @@ export class ToolCall {
 			// A state that fails keeps failing for its readers. Disposal runs inside its owner's cleanup
 			// loop, where a throw would skip this scope and every cleanup after it.
 		}
+		// Whatever still holds the call (an unfolded job thread) must not hold its run.
+		this.#shellRun = undefined;
 		this.#scope.dispose();
 	}
 
