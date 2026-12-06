@@ -415,6 +415,18 @@ function resolveThroughMissing(resolvedPath: string): ThroughMissing {
 	}
 }
 
+/**
+ * Drop the Windows extended-length prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\host\share` → `\\host\share`),
+ * so prefixed and plain spellings of one path agree. Other device paths (`\\?\Volume{…}\x`) have no plain
+ * spelling and stay as they are. Identity off Windows, where the prefix means nothing.
+ */
+export function stripWindowsExtendedLengthPrefix(inputPath: string): string {
+	if (process.platform !== "win32" || !inputPath.startsWith("\\\\?\\")) return inputPath;
+	const rest = inputPath.slice(4);
+	if (/^[a-z]:/i.test(rest)) return rest;
+	return /^unc\\/i.test(rest) ? `\\\\${rest.slice(4)}` : inputPath;
+}
+
 export function resolveEquivalentPath(inputPath: string): string;
 export function resolveEquivalentPath(
 	inputPath: string,
@@ -428,7 +440,7 @@ export function resolveEquivalentPath(
 	inputPath: string,
 	options?: EquivalentPathOptions,
 ): string | UnresolvableEquivalentPath {
-	const resolvedPath = path.resolve(inputPath);
+	const resolvedPath = path.resolve(stripWindowsExtendedLengthPrefix(inputPath));
 	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
 	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
 	try {

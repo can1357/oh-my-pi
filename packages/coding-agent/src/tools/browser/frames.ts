@@ -1,5 +1,8 @@
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
+import { redactUrlForLog } from "../../utils/redact-url";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { truncateToWidth } from "../../utils/text-width";
 import { markHandled } from "../run-scope";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
@@ -153,6 +156,49 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
+/** The refusal of a `tab.frame(query)` that matched no frame, listing the page's child frames. */
+export function noFrameError(query: string, children: readonly Pick<BrowserFrameInfo, "name" | "url">[]): ToolError {
+	const quoted = JSON.stringify(query);
+	if (children.length === 0) return new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
+	return new ToolError(
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or exact frame URL; iframe[src*="…"] selects a frame by part of its src. The page's child frames:\n${frameList(children)}`,
+	);
+}
+
+/** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
+function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
+	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
+		const redacted = redactUrlForLog(frame.url, "omit");
+		// A decoded path, or a URL too malformed to parse, holds whatever the page wrote: drop controls and cap its
+		// code units, since zero-width characters take no display width.
+		const location = redacted.startsWith("file:") ? shortenPath(filePathOf(redacted)) : redacted;
+		const label = sanitizeText(location.slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ");
+		// A page sets the name: cap its code units first, since zero-width characters take no display width.
+		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
+		const row = `- ${name ? `name ${name}, ` : ""}${label}`;
+		const shown = truncateToWidth(row, TRUNCATE_LENGTHS.LINE);
+		if (label !== frame.url || name !== quotedName || frame.name.length > TRUNCATE_LENGTHS.SHORT || shown !== row) {
+			shortened = true;
+		}
+		return shown;
+	});
+	if (frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS)
+		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
+	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
+	return lines.join("\n");
+}
+
+/** The path a `file:` URL names, or the URL itself when it names none here (a remote host on POSIX). */
+function filePathOf(url: string): string {
+	try {
+		return Bun.fileURLToPath(url);
+	} catch {
+		return url;
+	}
+}
+
 /** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
 export async function resolveFrame(
 	page: Page,
@@ -177,11 +223,18 @@ export async function resolveFrame(
 	} finally {
 		await element?.dispose().catch(() => undefined);
 	}
-	const frame = page
-		.frames()
-		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
-	return frame;
+	const frames = page.frames();
+	const frame = frames.find(
+		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
+	);
+	if (frame) return frame;
+	const mainFrame = page.mainFrame();
+	throw noFrameError(
+		selectorOrNameOrUrl,
+		frames
+			.filter(candidate => candidate !== mainFrame)
+			.map(candidate => ({ name: candidate.name(), url: candidate.url() })),
+	);
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
@@ -265,10 +318,13 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			},
 			{
 				selector,
+				// As the tab's wait: `hidden` and an explicit timeout keep only the parse check.
 				zeroMatchAfterMs:
-					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
-						? hooks.zeroMatchAfterMs
-						: undefined,
+					options?.state === "detached"
+						? undefined
+						: options?.timeout === undefined && !options?.hidden
+							? hooks.zeroMatchAfterMs
+							: Number.POSITIVE_INFINITY,
 			},
 		);
 	};
