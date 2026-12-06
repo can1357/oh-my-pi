@@ -139,6 +139,16 @@ describe("TinyFish web search provider", () => {
 		expect(response.sources.at(-1)?.url).toBe("https://example.com/raw-page-11");
 	});
 
+	it("stops after a short page below 10 results even when a small limit is not met", async () => {
+		const firstPage = results("short", 7);
+		firstPage[3] = { ...firstPage[3], url: null };
+		const { fetch, requests } = pagedFetch([firstPage, results("short", 10, 7)]);
+		const response = await searchTinyFish({ ...params("short fish"), limit: 7, fetch });
+		// A page below TinyFish's 10-result page size is the last one, whatever the local limit.
+		expect(pagesOf(requests)).toEqual(["0"]);
+		expect(response.sources).toHaveLength(6);
+	});
+
 	it("deduplicates and normalizes results across pages", async () => {
 		const firstPage = results("dedupe", 10);
 		firstPage[0] = {
