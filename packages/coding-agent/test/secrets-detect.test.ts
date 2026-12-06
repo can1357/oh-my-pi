@@ -52,6 +52,9 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 	expect(detectPastedSecrets(`  ${highEntropy}\r\n`)).toEqual([
 		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 2, end: 2 + highEntropy.length },
 	]);
+	expect(detectPastedSecrets(`"${highEntropy}"`)).toEqual([
+		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 1, end: 1 + highEntropy.length },
+	]);
 	expect(detectPastedSecrets(`unstructured text ${highEntropy}`)).toEqual([]);
 	for (const token of [
 		"Xk3pQ9aZ_m2Rt7Lw-8vNc4Hy",
@@ -78,6 +81,8 @@ test.each([
 	"/usr/local/bin/file.ts",
 	"relative8/path3/to/lib17/File33.ts",
 	"C:\\Users\\a1B2c3D4e5F6g7H8\\file.txt",
+	'"C:\\Users\\a1B2c3D4e5F6g7H8\\file.txt"',
+	"'PrayStation_POEM_6_DOME_v2.mp4'",
 	"https://example.com/foo/bar",
 	"RandomA5b6C7d8E9f0@example.com",
 	"camelCaseLongIdentifierName",
