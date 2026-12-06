@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- PTY launch failures identify the executable that could not be started. ([#21707](https://github.com/can1357/oh-my-pi/pull/21707) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
