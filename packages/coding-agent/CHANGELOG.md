@@ -23,6 +23,10 @@
 
 - `/` command autocomplete ranks commands by frecency: recent uses count more than old ones, so commands you have stopped using drift down
 
+### Changed
+
+- In npm installs, named services, JS eval kernels and the omp daemon each use 60–260 MB less committed memory and 70–230 MB less resident memory; sessions use the same as before ([#20121](https://github.com/can1357/oh-my-pi/pull/20121) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
 ### Fixed
 
 - Fixed the browser's in-page dialog watcher renewing the page's user activation twice a second during runs, which let pages open popups and pass other activation checks no one made
