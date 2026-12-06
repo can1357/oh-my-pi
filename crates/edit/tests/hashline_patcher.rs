@@ -99,6 +99,72 @@ async fn mismatch_tag(workspace: &common::Workspace, input: &str) -> String {
 }
 
 #[tokio::test]
+async fn repeated_section_rows_are_not_written_into_the_previous_hunk() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", "one\ntwo\n");
+	let tag = workspace.snapshot("a.txt", "one\ntwo\n", None);
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{tag}]\nPUT 1.=1:\n+x\n[a.txt#{tag}]\n+y\n") }),
+			&writer,
+		)
+		.await
+		.expect_err("`+y` opens a section with no hunk header")
+		.to_string();
+	assert!(error.contains("line 3: payload line has no preceding hunk header"), "{error}");
+	assert!(writer.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn streaming_preview_keeps_a_merged_section_while_its_first_row_arrives() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.raw_input = true;
+	workspace.write("a.txt", "one\ntwo\n");
+	let tag = workspace.snapshot("a.txt", "one\ntwo\n", None);
+	let mut session = workspace.session();
+	session.push(&format!("[a.txt#{tag}]\nPUT 1.=1:\n+x\n[a.txt#{tag}]\nP"));
+	let preview = session.preview();
+	assert!(preview.streaming);
+	assert_eq!(preview.files.len(), 1, "{preview:?}");
+	assert!(preview.files[0].error.is_none(), "{preview:?}");
+	assert!(
+		preview.files[0]
+			.diff
+			.as_deref()
+			.is_some_and(|diff| diff == "-1|one\n+1|x"),
+		"{preview:?}"
+	);
+}
+
+#[tokio::test]
+async fn unseen_reply_too_long_to_reveal_asks_for_raw_when_a_display_cut_a_line() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	workspace.config.max_columns = 256;
+	let text = (1..=50)
+		.map(|n| {
+			if n == 30 {
+				format!("{}\n", "x".repeat(300))
+			} else {
+				format!("line {n}\n")
+			}
+		})
+		.collect::<String>();
+	workspace.write("a.txt", &text);
+	let tag = workspace.snapshot("a.txt", &text, Some(&[1]));
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{tag}]\nPUT 2.=50:\n+y\n") }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("lines 2-50 were never displayed")
+		.to_string();
+	assert!(error.contains("`a.txt:2-50:raw`"), "{error}");
+}
+
+#[tokio::test]
 async fn tag_from_a_mismatch_reply_covers_only_the_rows_it_displayed() {
 	let mut workspace = common::Workspace::new(EditMode::Hashline);
 	workspace.config.enforce_seen_lines = true;

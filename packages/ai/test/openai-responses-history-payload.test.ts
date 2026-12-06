@@ -65,14 +65,14 @@ const APPLY_PATCH_OUTPUT = "patch applied";
 const PNG_URL = "data:image/png;base64,ZmFrZQ==";
 const REBUILT = "generic assistant that should be rebuilt";
 const SUMMARY = "summary that should be preserved";
-const DEFAULT_MODEL = { openai: "gpt-5-mini", "openai-codex": "gpt-5.5", "github-copilot": "gpt-5.4" } as const;
+const DEFAULT_MODEL = { openai: "gpt-5-mini", "openai-codex": "gpt-5.5", "github-copilot": "gpt-5.2" } as const;
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const zeroUsage = { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } };
 
 const bundled = (provider: GeneratedProvider, id: string): ResponsesModel =>
 	getBundledModel<"openai-responses">(provider, id);
 const gpt5Mini = bundled("openai", "gpt-5-mini");
-const copilot = bundled("github-copilot", "gpt-5.4");
+const copilot = bundled("github-copilot", "gpt-5.2");
 const xai = bundled("xai-oauth", "grok-4.7");
 
 function customModel(id: string, provider: string, baseUrl: string, extra: Partial<Spec> = {}): ResponsesModel {

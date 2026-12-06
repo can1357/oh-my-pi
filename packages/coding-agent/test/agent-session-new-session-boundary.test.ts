@@ -10,6 +10,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/exten
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
@@ -376,5 +377,91 @@ describe("AgentSession.newSession boundary", () => {
 		expect(reported).toMatchObject({ reason: "new", sessionId: sessionManager.getSessionId() });
 		expect(reported?.sessionId).not.toBe(previousSessionId);
 		expect(await Bun.file(reported!.sessionFile!).exists()).toBe(true);
+	});
+
+	/** Event types the session forwards for one agent message, i.e. whether it still listens to its agent. */
+	async function forwardedEvents(agent: Agent, session: AgentSession, text: string): Promise<string[]> {
+		const observed: string[] = [];
+		const unsubscribe = session.subscribe(event => observed.push(event.type));
+		try {
+			agent.emitExternalEvent({ type: "message_end", message: assistantMsg(text) });
+			await session.settleInFlightMessagePersistence();
+		} finally {
+			unsubscribe();
+		}
+		return observed;
+	}
+
+	it("starts the new session and keeps answering when its memory context reset fails", async () => {
+		const { agent, session } = await createHarness();
+		const reset = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockRejectedValueOnce(
+			new Error("memory prompt rebuild failed"),
+		);
+		try {
+			expect(await session.newSession()).toBe(true);
+		} finally {
+			reset.mockRestore();
+		}
+		expect(await forwardedEvents(agent, session, "after reset failure")).toContain("message_end");
+	});
+
+	it("reports a failure after the commit and still answers in the new session", async () => {
+		const { agent, session, sessionManager } = await createHarness();
+		const previousSessionId = sessionManager.getSessionId();
+		const reload = spyOn(session.scheduledPrompts, "reload").mockImplementationOnce(() => {
+			throw new Error("scheduled prompts reload failed");
+		});
+		try {
+			await expect(session.newSession()).rejects.toThrow("scheduled prompts reload failed");
+		} finally {
+			reload.mockRestore();
+		}
+		expect(sessionManager.getSessionId()).not.toBe(previousSessionId);
+		expect(await forwardedEvents(agent, session, "after late failure")).toContain("message_end");
+	});
+
+	it("does not reattach agent subscriptions when dispose finishes while newSession awaits mode reconciliation", async () => {
+		const reconcile = gate();
+		const { agent, session } = await createHarness();
+		session.setSessionSwitchReconciler(reconcile.pass);
+
+		const starting = session.newSession();
+		await reconcile.reached;
+		await session.dispose();
+		reconcile.open();
+		await starting;
+
+		expect(await forwardedEvents(agent, session, "after dispose")).toEqual([]);
+	});
+
+	it("preserves a nested transition's agent disconnect when an outer newSession unwinds", async () => {
+		const childDisconnected = gate();
+		const target: { file?: string } = {};
+		let childSwitch: Promise<boolean> | undefined;
+		const { agent, session, sessionManager } = await createHarness(pi =>
+			pi.on("session_switch", async () => {
+				if (childSwitch || !target.file) return;
+				// An unawaited nested transition can reach #disconnectFromAgent() while the outer hook unwinds.
+				childSwitch = session.switchSession(target.file);
+				await childDisconnected.reached;
+			}),
+		);
+		const cwd = sessionManager.getCwd();
+		const targetManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await targetManager.ensureOnDisk();
+		target.file = targetManager.getSessionFile();
+		await targetManager.close();
+		if (!target.file) throw new Error("Expected persisted target session");
+		session.setSessionBeforeSwitchReconciler(childDisconnected.pass);
+
+		expect(await session.newSession()).toBe(true);
+		expect(childSwitch).toBeDefined();
+
+		try {
+			expect(await forwardedEvents(agent, session, "while child disconnected")).toEqual([]);
+		} finally {
+			childDisconnected.open();
+		}
+		expect(await childSwitch!).toBe(true);
 	});
 });

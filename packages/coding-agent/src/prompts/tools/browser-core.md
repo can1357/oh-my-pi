@@ -12,7 +12,7 @@ Drive real Chromium tabs from JavaScript or Python Eval with the global `browser
 - Tab helpers:
   - Navigation: `url`, `title`, `goto`, `back`, `forward`, `reload`.
   - Look: `observe({selector?, viewportOnly?, includeAll?})` lists interactive elements with ids;
-    `text(selector?)`, `extract(format?)`, `value`, `attr`, `count`, `isVisible`,
+    `text(selector?)`, `extract("markdown"|"text"?, {selector?, outline?, filter?})`, `value`, `attr`, `count`, `isVisible`,
     `form(selector?)` (a form's fields with labels and current values, hidden inputs, submit buttons; no raw HTML),
     `screenshot({selector?, fullPage?})`. `text()` without a selector reads `<body>`.
   - Act: `click(selector, {button?, count?, waitUnobscured?})` (`waitUnobscured: ms` waits for an overlay to clear), `dblclick`, `hover`, `check`, `uncheck`,

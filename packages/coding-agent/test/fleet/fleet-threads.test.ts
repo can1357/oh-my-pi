@@ -339,10 +339,43 @@ describe("mention marks", () => {
 
 	it("mark whole-word names of known agents and jobs, never Main or a short id", () => {
 		expect(fleetMarks("UxDialogs is editing; bg_4 failed. Main and Ux wait.", known)).toEqual([
-			{ t: "UxDialogs", href: "agent://UxDialogs", status: "running" },
-			{ t: "bg_4", href: "job://bg_4", status: "failed" },
+			{ t: "UxDialogs", from: 0, to: 9, href: "agent://UxDialogs", status: "running" },
+			{ t: "bg_4", from: 22, to: 26, href: "job://bg_4", status: "failed" },
 		]);
 		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
+	});
+
+	it("range each whole-word mention so a longer word holding the id stays prose", () => {
+		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
+		expect(fleetMarks("Still running; run finished, nothing left running.", jobs)).toEqual([
+			{ t: "run", from: 15, to: 18, href: "job://run", status: "done" },
+		]);
+	});
+
+	it("leave mentions in code, paths, URLs and links unmarked", () => {
+		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
+		const text = "`run`, npm/run, https://x.dev/run/, [run](agent://run) and\n```sh\nrun\n```\nrun ends.";
+		expect(fleetMarks(text, jobs)).toEqual([
+			{
+				t: "run",
+				from: text.lastIndexOf("run ends"),
+				to: text.lastIndexOf("run ends") + 3,
+				href: "job://run",
+				status: "done",
+			},
+		]);
+	});
+
+	it("mark a nested id once, as the longer id, and skip ranges another mark holds", () => {
+		const agents = new Map([
+			["Parent", { kind: "agent" as const, status: "running" as const }],
+			["Parent.Child", { kind: "agent" as const, status: "done" as const }],
+		]);
+		expect(fleetMarks("Parent.Child reported to Parent.", agents)).toEqual([
+			{ t: "Parent.Child", from: 0, to: 12, href: "agent://Parent.Child", status: "done" },
+			{ t: "Parent", from: 25, to: 31, href: "agent://Parent", status: "running" },
+		]);
+		expect(fleetMarks("see Parent.Child", agents, [{ t: "Parent.Child", from: 4, to: 16 }])).toBeUndefined();
 	});
 
 	it("follow the item's state, and keep a card that went at how its run ended", () => {
@@ -351,7 +384,7 @@ describe("mention marks", () => {
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {
 			const marks = computed(() => threads.marks("UxSettings finished the page"));
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "running" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
 			sessions.set("UxSettings", {
 				id: "UxSettings",
 				kind: "subagent",
@@ -361,7 +394,7 @@ describe("mention marks", () => {
 			});
 			// Its result reached the parent: the card goes, the chip reads done.
 			items.set([]);
-			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "done" }]);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "done" }]);
 			dispose();
 		});
 	});

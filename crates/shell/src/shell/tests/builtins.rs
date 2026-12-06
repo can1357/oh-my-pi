@@ -231,6 +231,47 @@ async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 	let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A non-UTF-8 operand reaches a utility builtin as the bytes the shell
+/// expanded, not as U+FFFD (#21785). Linux only: APFS refuses non-UTF-8 names.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn utility_builtins_keep_non_utf8_operand_bytes() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let tmp = std::env::temp_dir().join(format!("pi-nonutf8-argv-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&tmp);
+	std::fs::create_dir_all(&tmp).expect("temp dir");
+	let tmp_str = tmp.to_str().expect("utf8 temp path");
+
+	let config = ShellConfig {
+		session_env:   None,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	};
+	let mut session = create_session(&config).await.expect("create_session");
+	session
+		.run_test(format!("cd {}", quote_arg(tmp_str)), &TestStdio::null())
+		.await
+		.expect("set cwd");
+
+	let exec = session
+		.run_test("touch \"$(printf '\\377')\"", &TestStdio::null())
+		.await
+		.expect("run");
+	assert!(exec.status == 0, "exit {}", exit_code(&exec));
+
+	let entries: Vec<Vec<u8>> = std::fs::read_dir(&tmp)
+		.expect("read_dir")
+		.map(|entry| entry.expect("dir entry").file_name().as_bytes().to_vec())
+		.collect();
+	assert_eq!(entries, [vec![0xff]], "touch lost the 0xFF operand");
+
+	let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// `command -v`/`-V` must iterate over every operand like bash/zsh, printing
 /// one line per name that resolves and skipping the misses, rather than
 /// honoring only the first operand. Regression test for silently dropped

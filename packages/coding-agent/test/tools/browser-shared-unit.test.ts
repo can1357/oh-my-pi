@@ -358,6 +358,84 @@ describe("ensureSharedBrowser", () => {
 		await drainMicrotasks();
 		expect(stub.opens).toHaveLength(opens);
 	});
+
+	describe.skipIf(process.platform === "win32")("when a Chrome outside the daemon holds the profile", () => {
+		// An omp 18 broker's Chrome keeps running on the same profile across an upgrade, and the
+		// daemon adopts nothing it did not start: the new Chrome exits 21 on the profile's lock.
+		const CHROME_OUTPUT =
+			"Failed to create /profile/SingletonLock: File exists (17)\nFailed to create a ProcessSingleton for your profile directory.";
+		let profile: string;
+		let holder: Bun.Subprocess<"pipe", "pipe", "ignore"> | undefined;
+
+		beforeEach(() => {
+			profile = path.join(runtimeDir, `${NAME}.profile`);
+			fs.mkdirSync(profile, { recursive: true });
+			stub.launch = () => ({ state: "failed", exitCode: 21, pids: [], readyMatch: undefined });
+			stub.logs.set(`unit-${NAME}`, CHROME_OUTPUT);
+		});
+
+		afterEach(async () => {
+			holder?.kill();
+			await holder?.exited;
+			holder = undefined;
+		});
+
+		/**
+		 * Starts a live Chromium-named process and locks the profile for it, as Chrome does. Resolves to its
+		 * executable and pid.
+		 */
+		async function holdProfile(): Promise<{ browser: string; pid: number }> {
+			const browser = path.join(tmp, "chromium");
+			fs.symlinkSync(process.execPath, browser);
+			const child = Bun.spawn(
+				[
+					browser,
+					"--eval",
+					'process.stdout.write("ready\\n"); await Bun.stdin.text()',
+					`--user-data-dir=${profile}`,
+				],
+				{ stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+			);
+			holder = child;
+			const readiness = child.stdout.getReader();
+			await readiness.read();
+			readiness.releaseLock();
+			fs.symlinkSync(`${os.hostname()}-${child.pid}`, path.join(profile, "SingletonLock"));
+			return { browser, pid: child.pid };
+		}
+
+		async function attachError(): Promise<Error> {
+			const error = await attachShared().then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			expect(error).toBeInstanceOf(Error);
+			return error as Error;
+		}
+
+		it("names the live process holding the profile instead of Chrome's ProcessSingleton output", async () => {
+			const { browser, pid } = await holdProfile();
+
+			const { message } = await attachError();
+
+			expect(message).toContain(`held by ${browser} (pid ${pid})`);
+			expect(message).not.toContain("ProcessSingleton");
+			expect(stub.leases.size).toBe(0);
+		});
+
+		it("keeps the existing error when the daemon refuses the start", async () => {
+			// A daemon that refused the start may still run its own Chrome on the profile.
+			await holdProfile();
+			stub.beforeOpen = () => {
+				throw new Error("daemon connection reset");
+			};
+
+			const { message } = await attachError();
+
+			expect(message).toContain("daemon connection reset");
+			expect(message).not.toContain("held by");
+		});
+	});
 });
 
 it.each(["same", "different", "exited"])("handles daemon reconnect when the browser generation is %s", async state => {

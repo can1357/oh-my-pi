@@ -272,15 +272,31 @@ function quarantineCorruptSqliteStore(dbPath: string, db: Database | undefined):
 			}
 		}
 	} catch (error) {
+		let restored = true;
 		for (const suffix of removed) {
 			try {
 				fs.copyFileSync(`${backupPath}${suffix}`, `${dbPath}${suffix}`, fs.constants.COPYFILE_EXCL);
 			} catch (rollbackError) {
+				restored = false;
 				logger.error("SQLite quarantine rollback failed; original preserved at backup path", {
 					path: `${dbPath}${suffix}`,
 					backupPath: `${backupPath}${suffix}`,
 					error: String(rollbackError),
 				});
+			}
+		}
+		// Every original is back in place, so the copies are redundant; a caller that retries the
+		// quarantine would otherwise leave one full copy of the store per failed attempt.
+		if (restored) {
+			for (const suffix of preserved) {
+				try {
+					fs.unlinkSync(`${backupPath}${suffix}`);
+				} catch (cleanupError) {
+					logger.warn("SQLite quarantine copy could not be removed", {
+						backupPath: `${backupPath}${suffix}`,
+						error: String(cleanupError),
+					});
+				}
 			}
 		}
 		throw error;
@@ -413,6 +429,10 @@ export function openSqliteDatabaseSync<T>(
 export function annotateSqliteError(error: unknown, dbPath: string): Error {
 	const annotated = toError(error);
 	annotated.message = `Database "${dbPath}": ${annotated.message}`;
+	if (isSqliteBusyError(annotated)) {
+		annotated.message +=
+			". Another connection kept the database locked; close other omp sessions (especially ones started before an update) and try again";
+	}
 	return annotated;
 }
 

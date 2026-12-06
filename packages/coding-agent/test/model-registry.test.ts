@@ -10,6 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1290,6 +1291,28 @@ describe("ModelRegistry", () => {
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
 		});
 
+		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
+			const id = "kimi-k2.7-code";
+			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+			expect(reference?.provider).toBe("fireworks");
+			expect(reference?.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+			const custom = (provider: string) =>
+				finalizeCustomModel(
+					{
+						id,
+						provider,
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						reasoning: true,
+						compat: { thinkingFormat: "openai" },
+					},
+					{ useDefaults: true },
+				).compatConfig;
+			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
+			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
+			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
+		});
+
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
 			const registry = create({
 				gateway: {
@@ -1953,7 +1976,14 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache("cached-compact-proxy:openai-models-list-context-v9", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache(
+				"cached-compact-proxy:openai-models-list-context-v10",
+				Date.now(),
+				[cached],
+				true,
+				"",
+				cacheDb,
+			);
 			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
 			const registry = create({ "cached-compact-proxy": provider });
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
@@ -1985,10 +2015,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v10 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v10", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });

@@ -685,7 +685,7 @@ async fn a_watch_into_a_file_delivers_as_it_goes_and_ends_with_130_when_cancelle
 	fs::write(&filters, "nonsense\n").expect("filter file");
 	let argv = ["fswatch", "-l", "0.05", "--filter-from", text(&filters), text(dir.path())];
 	let mut invocation = Invocation::new(
-		argv.iter().map(ToString::to_string).collect(),
+		argv.iter().map(OsString::from).collect(),
 		dir.path().to_path_buf(),
 		omp_vfs::Fs::native(),
 	);

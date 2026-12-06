@@ -125,6 +125,12 @@ export function resolveSnapcompactVariant(target: ImageTokenizationTarget): stri
 	return typeof variant === "string" ? variant : undefined;
 }
 
+/** Snapcompact frame edge for the reader's resolution tier, if the catalog sizes it past its grid's own. */
+export function resolveSnapcompactFrameSize(target: ImageTokenizationTarget): number | undefined {
+	const size = resolveImageAxes(target).snapcompactFrameSize;
+	return typeof size === "number" && size > 0 ? size : undefined;
+}
+
 /**
  * Scale `size` down (never up) so its longest side is at most `maxEdge`: what a host's `image-max-edge` does to
  * an image, and how a caller sizes one to pass such a host untouched.

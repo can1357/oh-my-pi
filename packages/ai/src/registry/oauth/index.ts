@@ -7,6 +7,7 @@ import {
 	providerDisabledReason,
 	providerListedFrom,
 	providerLoginWarning,
+	scheduledDisablesInEffect,
 } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
@@ -44,11 +45,12 @@ let pauseRevision = 0;
 
 /**
  * Counter that moves whenever which providers are paused may have changed: the
- * unpaused list, or an extension login taking or releasing a paused id. Caches
- * that filter on {@link providerPauseReason} compare it to know when to refilter.
+ * unpaused list, an extension login taking or releasing a paused id, or a
+ * scheduled pause (`disabled … from=`) taking effect. Caches that filter on
+ * {@link providerPauseReason} compare it to know when to refilter.
  */
 export function providerPauseRevision(): number {
-	return pauseRevision;
+	return pauseRevision + scheduledDisablesInEffect();
 }
 
 /** Bumps {@link pauseRevision} when `provider` is one the auth rules pause. */

@@ -96,6 +96,8 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		mode,
 		term,
 		async dispose() {
+			// The terminal hand-back waits on a real timer; a test's fake clock would never release it.
+			vi.useRealTimers();
 			mode.stop();
 			await mode.shell.stop();
 			term.dispose();

@@ -354,7 +354,7 @@ describe("generated model policies", () => {
 			{ applyPatchToolType: "freeform" },
 		],
 		["freeform apply_patch on Codex Spark", codex("gpt-5.3-codex-spark"), { applyPatchToolType: "freeform" }],
-		// Paid xAI Responses effort dials are stripped for off-allowlist reasoners; other hosts are outside the policy.
+		// Grok effort dials are lineage: stripped for dial-less reasoners on every host.
 		[
 			"strips xAI grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "xai", xaiLadder),
@@ -366,9 +366,9 @@ describe("generated model policies", () => {
 			{ "thinking.efforts": [Minimal, Low, Medium, High], "compat.supportsReasoningEffort": true },
 		],
 		[
-			"keeps OpenRouter grok-code-fast-1 effort",
+			"strips OpenRouter grok-code-fast-1 effort",
 			spec("grok-code-fast-1", "openai-responses", "openrouter", xaiLadder),
-			{ "thinking.mode": "effort", "compat.supportsReasoningEffort": true },
+			{ thinking: undefined, "compat.supportsReasoningEffort": false, "compat.omitReasoningEffort": true },
 		],
 	])("%s", (_label, model, fields) => {
 		expectFields(buildGenerated(model), fields);
@@ -517,7 +517,7 @@ describe("generated model policies", () => {
 	it("normalizes Copilot generated fallback limits", () => {
 		const models = [
 			spec("claude-opus-4.6", "anthropic-messages", "github-copilot", { contextWindow: 144_000, maxTokens: 64_000 }),
-			spec("gpt-5.4-mini", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
+			spec("gpt-5.2", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
 			spec("grok-code-fast-1", "openai-completions", "github-copilot", {
 				contextWindow: 128_000,
 				maxTokens: 64_000,

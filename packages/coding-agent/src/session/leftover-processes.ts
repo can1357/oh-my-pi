@@ -9,6 +9,7 @@ import { killLeftoverProcesses, type LeftoverProcess, listLeftoverProcesses } fr
 import { listServices } from "../launch/services";
 import leftoverProcessesPrompt from "../prompts/system/leftover-processes.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { cfgLaunchEnabled } from "../tools/settings";
 import type { SessionManager } from "./session-manager";
 
 /** How long a service listing may hold up a yield or a dispose. */
@@ -64,6 +65,7 @@ export class LeftoverProcessTracker {
 			})),
 			hasAmpersand: fresh.some(proc => proc.kind === "&"),
 			hasNohup: fresh.some(proc => proc.kind === "nohup"),
+			servicesEnabled: cfgLaunchEnabled.get(this.#host.settings),
 		});
 		logger.debug("Leftover processes: sending reminder", { pids: fresh.map(proc => proc.pid) });
 		const message: Message = {

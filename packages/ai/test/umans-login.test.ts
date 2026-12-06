@@ -21,5 +21,5 @@ it("validates a trimmed Umans key through the Anthropic messages endpoint", asyn
 
 it("surfaces Umans authentication failures with status and body", async () => {
 	const { login } = loginAttempt("umans", "sk-umans-bad", () => new Response("invalid key", { status: 401 }));
-	await expect(login()).rejects.toThrow("Umans AI Coding Plan API key validation failed (401): invalid key");
+	await expect(login()).rejects.toThrow("Umans AI API key validation failed (401): invalid key");
 });
