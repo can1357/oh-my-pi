@@ -1188,8 +1188,9 @@ export class SessionManager {
 	#forceFileCreation = false;
 	/**
 	 * Armed only when this manager observed a draft sidecar lifecycle that
-	 * materialized an otherwise metadata-only session file. Explicit
-	 * ensureOnDisk() callers (ACP session/new, handoff) must survive close().
+	 * materialized an otherwise metadata-only session file, or by
+	 * dropOnCloseIfEmpty() (ACP session/close). Other explicit ensureOnDisk()
+	 * records (ACP session/new, handoff) must survive close().
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
@@ -3221,6 +3222,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * Delete the session file on `close()` when it still holds only startup
+	 * metadata. The close-time check re-reads the file under its lock, so a
+	 * session that gained conversation or extension state stays.
+	 */
+	dropOnCloseIfEmpty(): void {
+		if (this.#persist && this.#sessionFile) this.#draftOnlySessionCleanupArmed = true;
+	}
+
+	/**
 	 * Force the session onto disk even with no assistant message yet (ACP
 	 * session/new must create a discoverable file immediately).
 	 */
@@ -3387,8 +3397,10 @@ export class SessionManager {
 
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
-	 * that still contain no durable conversation or extension state. Explicit
-	 * ensureOnDisk() records (ACP session/new, handoff) stay resumable.
+	 * that still contain no durable conversation or extension state, or that
+	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
+	 * ensureOnDisk() records (an ACP session/new until its session/close,
+	 * handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
