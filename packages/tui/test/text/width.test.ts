@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { visibleWidth as nativeVisibleWidth } from "@oh-my-pi/pi-natives";
-import { SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
+import { hyperlinkOpen, SgrState, stripEscapes, tokens } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	align,
 	padTo,
@@ -254,6 +254,38 @@ describe("truncate", () => {
 		expect(truncateMiddle("abc", 1)).toBe("…");
 		expect(truncateMiddle("abc", 0)).toBe("");
 		expect(truncateMiddle("\x1b[31mabcdefghij", 5)).toBe("\x1b[31mab\x1b[0m…\x1b[31mij");
+	});
+});
+
+describe("hyperlink state across a cut", () => {
+	const target = "https://example.com/a/long/target";
+	const open8 = `\x1b]8;;${target}\x07`;
+	const CLOSE8 = "\x1b]8;;\x07";
+
+	it("closes a link the cut landed inside", () => {
+		// A dangling opener would leave the ellipsis and every later cell opening the link.
+		expect(truncate(`${open8}abcdefghijklmnop`, 8)).toBe(`${open8}abcdefg…${CLOSE8}`);
+	});
+
+	it("leaves a row whose links are already closed alone", () => {
+		const text = `${open8}abc${CLOSE8} tail`;
+		expect(truncate(text, 12)).toBe(text);
+	});
+
+	it("keeps the padding outside the link", () => {
+		expect(padTo(`${open8}abcdefghijklmnop`, 8)).toBe(`${open8}abcdefgh${CLOSE8}`);
+	});
+
+	it("closes the link truncateStart keeps and the one truncateMiddle reopens", () => {
+		expect(truncateStart(`${open8}abcdefghijklmnop`, 8)).toBe(`…${open8}jklmnop${CLOSE8}`);
+		const middle = truncateMiddle(`${open8}abcdefghijklmnop`, 8);
+		expect(hyperlinkOpen(middle)).toBe(false);
+		expect(visibleWidth(middle)).toBe(8);
+	});
+
+	it("closes a link opened with an ST terminator", () => {
+		const st = `\x1b]8;;${target}\x1b\\abcdefghijklmnop`;
+		expect(truncate(st, 6)).toBe(`\x1b]8;;${target}\x1b\\abcde…${CLOSE8}`);
 	});
 });
 

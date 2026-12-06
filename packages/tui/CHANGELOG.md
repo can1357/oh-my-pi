@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A row truncated inside a terminal hyperlink now closes the link before its padding, so the ellipsis and the cells after it no longer open that link
 - Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
 
 ## [19.4.5] - 2026-12-05
