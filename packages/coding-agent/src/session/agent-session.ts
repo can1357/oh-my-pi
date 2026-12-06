@@ -194,6 +194,7 @@ import type {
 	SessionBeforeTreeResult,
 	SessionStopEventResult,
 	TodoBackendChange,
+	ToolCallEventResult,
 	ToolInfo,
 	TreePreparation,
 } from "../extensibility/extensions";
@@ -6557,6 +6558,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return this.#ttsr.afterToolCall(ctx);
 	}
+	/**
+	 * Fires the extension `tool_call` event for a call that bypasses the tool
+	 * wrapper (eval `sh()`), so handlers see exactly what a `bash` tool call of
+	 * the same command would see. Returns the handlers' aggregate result; the
+	 * caller decides what a block or input revision means.
+	 */
+	async emitExtensionToolCall(
+		tool: AgentTool,
+		input: Record<string, unknown>,
+		signal?: AbortSignal,
+	): Promise<ToolCallEventResult | undefined> {
+		const runner = this.#extensionRunner;
+		if (!runner?.hasHandlers("tool_call")) return undefined;
+		return await runner.emitToolCall(
+			{
+				type: "tool_call",
+				toolName: tool.name,
+				toolCallId: `eval-${tool.name}-${crypto.randomUUID()}`,
+				input: normalizeToolEventInput(tool.name, resolveToolEventInput(tool, input)),
+			},
+			signal,
+		);
+	}
+
 	/**
 	 * Emits the extension `tool_call` event for a loop-dispatched call at
 	 * arg-prep time — before access scheduling, `tool_execution_start`,

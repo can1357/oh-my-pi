@@ -14,7 +14,8 @@ import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { recordEvalChange } from "./touch-log";
+import type { AgentTool, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
+import { shellChangeSnapshots } from "../commit/selective/journal";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
@@ -32,6 +33,24 @@ export const EVAL_SHELL_BRIDGE_NAME = "__shell__";
 
 /** Output characters kept per command, so a runaway command cannot exhaust host or kernel memory. */
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
+
+/**
+ * The `bash`-tool denial (or unanswerable prompt) for a command, resolved through the session's
+ * wrapped bash tool's `approval` — the same gate a `bash` call and `tool.bash` from the same cell
+ * go through (bash.patterns `deny`/`prompt`, critical patterns). A `prompt` decision fails here
+ * because this bridge has no approval UI to ask through.
+ */
+function bashApprovalDenial(tool: AgentTool, command: string): string | undefined {
+	const approval = tool.approval;
+	const decision: ToolApprovalDecision | undefined =
+		typeof approval === "function" ? approval({ command }) : undefined;
+	if (!decision || typeof decision === "string") return undefined;
+	if (decision.policy === "deny") return decision.reason ?? "Blocked by bash pattern";
+	if (decision.policy === "prompt") {
+		return `${decision.reason ?? "Approval required"} (no approval prompt is available for eval sh())`;
+	}
+	return undefined;
+}
 
 export interface EvalShellBridgeOptions {
 	session: ToolSession;
@@ -60,12 +79,36 @@ export interface EvalShellResult {
  */
 export async function runEvalShell(args: unknown, options: EvalShellBridgeOptions): Promise<EvalShellResult> {
 	if (!isRecord(args) || typeof args.command !== "string") throw new ToolError("sh() expects a command string");
-	const { command, timeout } = args;
+	const { timeout } = args;
+	let command: string = args.command as string;
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
 	const { session, signal } = options;
 	const sessionId = session.getSessionId?.() ?? undefined;
+	// sh() bypasses the `bash` tool wrapper (ExtensionToolWrapper), so nothing
+	// else applies the bash tool's remaining command guards for it — the ones a
+	// `bash` call and `tool.bash` from the same cell go through. Re-apply them
+	// here in the wrapper's order: a pattern deny short-circuits before
+	// extensions see the call, the extensions' `tool_call` handlers may block
+	// or revise the command, and the (possibly revised) command is resolved
+	// once more so a handler cannot rewrite into a denied or newly
+	// prompt-gated command.
+	const bashTool = session.getToolForEvalBridge?.("bash") ?? session.getToolByName?.("bash");
+	if (bashTool) {
+		const denied = bashApprovalDenial(bashTool, command);
+		if (denied) throw new ToolError(denied);
+		const callResult = await session.emitExtensionToolCall?.(bashTool, { command }, signal);
+		if (callResult?.block) throw new ToolError(callResult.reason || "Command blocked by an extension");
+		let revised = command;
+		if (isRecord(callResult?.input) && typeof callResult.input.command === "string") {
+			revised = callResult.input.command;
+		}
+		const revisedDenial = bashApprovalDenial(bashTool, revised);
+		if (revisedDenial) throw new ToolError(revisedDenial);
+		// A revised command proceeds through the interceptor and execution below.
+		command = revised;
+	}
 	const chunks: string[] = [];
 	let length = 0;
 	let truncated = false;
