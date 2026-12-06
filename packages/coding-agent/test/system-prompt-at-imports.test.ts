@@ -15,13 +15,7 @@ import {
 	discoverSystemPromptOverride,
 	resolvePromptInput,
 } from "@oh-my-pi/pi-coding-agent/system-prompt";
-import {
-	__resetDirsFromEnvForTests,
-	CONFIG_DIR_NAME,
-	getProjectDir,
-	setProjectDir,
-	TempDir,
-} from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, CONFIG_DIR_NAME, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 // Issue #17261: `@path` imports in APPEND_SYSTEM.md and SYSTEM.md were inserted verbatim.
