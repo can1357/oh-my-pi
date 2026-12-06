@@ -278,6 +278,7 @@
 - Chrome relay download helpers now find downloads started in popups or new tabs and report what they saw on timeout instead of hanging or returning an empty list.
 - Printing browser tab, frame or element handles in JavaScript eval shows a short identifier instead of listing every helper method.
 - Browser calls that exceed their time budget now raise a catchable eval error identifying the call and its time limit instead of hanging the cell.
+- Fixed waking a parked subagent that cannot be resumed (such as an isolated run after a restart) reporting "no reviver registered"; the error now states the reason ([#16448](https://github.com/can1357/oh-my-pi/issues/16448), [#19967](https://github.com/can1357/oh-my-pi/pull/19967) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Interrupting JavaScript eval during a host call now preserves JavaScript globals. Eval reports which call was interrupted and whether state survived. On Windows, cancelling or timing out a Python cell now interrupts it without immediately discarding the kernel and its variables ([#20716](https://github.com/can1357/oh-my-pi/issues/20716)).
 - Chrome relay tabs stay attached to the session when they visit PDF viewers, browser pages or other extension pages. Errors identify the current destination, navigation helpers still work, and normal browser control resumes on a supported page.
 - Reopening a named browser tab reports its current URL and title, and `browser.targets()` lists each Chrome tab only once across relays.
