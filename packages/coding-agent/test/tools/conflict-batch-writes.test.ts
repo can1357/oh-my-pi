@@ -10,6 +10,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const temporaryDirectories: string[] = [];
 
@@ -36,15 +37,7 @@ const THREE_BLOCKS = [
 ].join("\n");
 
 function createSession(directory: string): ToolSession {
-	return {
-		cwd: directory,
-		hasUI: false,
-		enableLsp: false,
-		skills: [],
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-	} as unknown as ToolSession;
+	return toolSession(directory, { enableLsp: false, getSessionSpawns: () => "*" });
 }
 
 type ToolCall = { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };
