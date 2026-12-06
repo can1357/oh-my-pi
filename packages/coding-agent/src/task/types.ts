@@ -301,8 +301,8 @@ export interface AgentDefinition {
 	structured?: boolean;
 	autoloadSkills?: string[];
 	/**
-	 * Allowlist of parent skills its subagents receive: exact names or `Bun.Glob` patterns, matched like
-	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` still load.
+	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
+	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
 	 */
 	skills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
