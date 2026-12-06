@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Model lists in the terminal (`/model` hub, `Alt+P` switcher, model browser) show each provider's icon: brand Nerd Font logos under `symbolPreset: nerd`, Unicode symbols under `unicode`; the `/model` hub sidebar shows it for connected providers ([#21207](https://github.com/can1357/oh-my-pi/pull/21207) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

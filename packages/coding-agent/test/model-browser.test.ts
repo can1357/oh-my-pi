@@ -25,6 +25,7 @@ import {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { ModelBrowser, modelPreview } from "../src/ui/overlays/pickers/model-browser";
@@ -403,6 +404,40 @@ describe("ModelBrowser perf display", () => {
 		const tiny = firstRow(browser, 16);
 		expect(tiny).toContain("gpt-5");
 		expect(tiny).not.toContain("128k");
+	});
+});
+
+describe("ModelBrowser provider glyphs", () => {
+	const rowOf = (selector: string, width = 100): string => firstRow(makeBrowser([makeModel(selector)]), width);
+
+	test("rows lead with the provider's glyph per symbol preset; ascii and narrow rows draw none", async () => {
+		const previous = currentTheme().symbols.preset;
+		try {
+			initTheme({ symbolPreset: "unicode" });
+			expect(rowOf("anthropic/claude-x")).toContain("✻ anthropic/claude-x");
+			// A Bifrost row takes its upstream's glyph, else Bifrost's own.
+			expect(rowOf("bifrost/openrouter/z-ai/glm")).toContain("⇄ bifrost/openrouter/z-ai/glm");
+			expect(rowOf("bifrost/acme/x")).toContain("⋈ bifrost/acme/x");
+			// Unknown providers keep a blank column so names stay aligned.
+			expect(rowOf("mystery/x")).toContain("❯   mystery/x");
+			// Narrow rows give the glyph's cells back to the name.
+			expect(rowOf("anthropic/claude-x", 40)).not.toContain("✻");
+
+			initTheme({ symbolPreset: "nerd" });
+			expect(rowOf("anthropic/claude-x")).toContain("\uec82 anthropic/claude-x");
+			// Brand logos where Nerd Fonts ships one; aliases share their parent's.
+			expect(rowOf("amazon-bedrock/claude-x")).toContain("\u{f0e0f} amazon-bedrock/claude-x");
+			expect(rowOf("gitlab-duo-agent/x")).toContain("\u{f0ba0} gitlab-duo-agent/x");
+			expect(rowOf("bifrost/vercel-ai-gateway/x")).toContain("\ue8d3 bifrost/vercel-ai-gateway/x");
+
+			initTheme({ symbolPreset: "ascii" });
+			const ascii = rowOf("anthropic/claude-x");
+			expect(ascii).toStartWith("> anthropic/claude-x");
+			expect(ascii).not.toContain("✻");
+			expect(ascii).not.toContain("\uec82");
+		} finally {
+			await setSymbolPreset(previous);
+		}
 	});
 });
 
