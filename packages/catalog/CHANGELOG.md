@@ -5,6 +5,12 @@
 ### Removed
 
 - Removed the `prompt-cache-lookback` catalog rule and `resolvePromptCacheLookback()`; nothing reads them now that normal turns never rewrite sent messages ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- QwenCloud Token Plan's `qwen4-max` now shows its context window, max output, image input and thinking levels, and `glm-5.3`, `glm-5.4` and `deepseek-v4.1-flash` show their limits ([#21899](https://github.com/can1357/oh-my-pi/pull/21899) by [@qazz92](https://github.com/qazz92))
+- Fixed `compat.signingEndpoint: true` in `models.yml` still sending another model's thinking to the endpoint as unsigned `thinking` blocks ([#21933](https://github.com/can1357/oh-my-pi/issues/21933))
 
 ## [19.4.5] - 2026-12-05
 

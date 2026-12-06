@@ -50,17 +50,7 @@ async function resolveCipher(db: Database, explicit?: CredentialCipher): Promise
 	const hasSealed = db.query("SELECT 1 FROM user_secrets WHERE salt IS NOT NULL LIMIT 1").get() !== null;
 	const encrypt = hasSealed || (await credentialVaultAvailable());
 	if (!encrypt) return undefined;
-	let cipher = await loadCredentialCipher();
-	if (!cipher) {
-		// Mirror SqliteAuthCredentialStore.unlock: hold the DB write lock while creating the OS vault key.
-		db.run("BEGIN IMMEDIATE");
-		try {
-			cipher = await loadCredentialCipher({ create: true });
-		} finally {
-			db.run("COMMIT");
-		}
-	}
-	return cipher;
+	return loadCredentialCipher({ create: true });
 }
 
 /**
