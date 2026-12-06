@@ -164,6 +164,10 @@ export const eventDefs = {
 		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]` },
 		"Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.",
 	),
+	TtsrRewindCancelledEvent: doc(
+		{ type: "'ttsr_rewind_cancelled'" },
+		"A TTSR rewind ended without re-running the request (cancelled or skipped), so the rewound request was the last of its turn.",
+	),
 	TodoReminderEvent: {
 		type: "'todo_reminder'",
 		todos: "TodoItem[]",
@@ -230,6 +234,7 @@ export const eventDefs = {
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",
 			"TtsrTriggeredEvent",
+			"TtsrRewindCancelledEvent",
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",
 			"IrcMessageEvent",

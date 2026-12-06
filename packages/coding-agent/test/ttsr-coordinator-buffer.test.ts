@@ -37,7 +37,9 @@ interface CoordinatorHostBundle {
 	appendMessage: Mock<(message: AgentMessage) => void>;
 	replaceMessages: Mock<(messages: AgentMessage[]) => void>;
 	waitForIdle: Mock<() => Promise<void>>;
-	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
+	schedulePostPromptTask: Mock<
+		(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number; onSkip?: () => void }) => void
+	>;
 }
 
 function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
@@ -51,7 +53,8 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	});
 	const waitForIdle = vi.fn(async () => undefined);
 	const schedulePostPromptTask = vi.fn(
-		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
+		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number; onSkip?: () => void }) =>
+			undefined,
 	);
 	const scheduleAgentContinue = vi.fn(
 		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
@@ -565,6 +568,49 @@ describe("TTSR injection notice", () => {
 });
 
 describe("TTSR interrupt retry", () => {
+	it("reports the rewind cancelled when its rerun is skipped or the retry is dropped", async () => {
+		const setup = async () => {
+			const bundle = makeHost();
+			const manager = new TtsrManager({
+				enabled: true,
+				contextMode: "keep",
+				interruptMode: "always",
+				repeatMode: "after-gap",
+				repeatGap: 0,
+			});
+			expect(manager.addRule(makeRule("text"))).toBe(true);
+			const coordinator = new TtsrCoordinator(bundle.host, manager);
+			const interrupted = assistantMessage();
+			bundle.host.agent.state.messages.push(interrupted);
+			coordinator.onAssistantMessageStart();
+			expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+			const task = bundle.schedulePostPromptTask.mock.calls[0]?.[0];
+			if (!task) throw new Error("Expected a scheduled retry task");
+			const cancelled = () =>
+				bundle.emitSessionEvent.mock.calls.filter(([event]) => event.type === "ttsr_rewind_cancelled").length;
+			return { ...bundle, coordinator, task, cancelled };
+		};
+
+		const skipped = await setup();
+		await skipped.task(new AbortController().signal);
+		expect(skipped.scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		expect(skipped.cancelled()).toBe(0);
+		skipped.scheduleAgentContinue.mock.calls[0]?.[0].onSkip?.("should-continue-false");
+		expect(skipped.cancelled()).toBe(1);
+
+		const dropped = await setup();
+		await dropped.task(AbortSignal.abort());
+		expect(dropped.scheduleAgentContinue).not.toHaveBeenCalled();
+		expect(dropped.cancelled()).toBe(1);
+
+		// An abort during the retry task's delay skips the task before it runs. The rewind ends there:
+		// the aborted reply that may still be unwinding must not read as rewound when it lands.
+		const abortedInDelay = await setup();
+		abortedInDelay.schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(abortedInDelay.cancelled()).toBe(1);
+		expect(abortedInDelay.coordinator.abortPending).toBe(false);
+	});
+
 	it("appends the injection only after the interrupted run settles its aborted tail", async () => {
 		const { host, appendMessage, waitForIdle, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
 		const manager = new TtsrManager({

@@ -81,7 +81,10 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: () => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -406,6 +409,19 @@ export class TtsrCoordinator {
 		this.#resumeResolve();
 		this.#resumeResolve = undefined;
 		this.#resumePromise = undefined;
+	}
+
+	/**
+	 * Ends a rewind whose rerun will not run: the rewound request stays the last of its turn. The rewind's
+	 * state goes with it, so an aborted reply still unwinding reads as a plain abort, not a rewind.
+	 */
+	#cancelRewind(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#perToolInjections.clear();
+		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
+		this.resolveResume();
 	}
 
 	#ensureResumePromise(): void {
@@ -813,11 +829,7 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
-					this.resolveResume();
+					this.#cancelRewind();
 					return;
 				}
 				this.#abortPending = false;
@@ -879,11 +891,12 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					onSkip: () => this.resolveResume(),
-					onError: () => this.resolveResume(),
+					onSkip: () => this.#cancelRewind(),
+					onError: () => this.#cancelRewind(),
 				});
 			},
-			{ delayMs: 50 },
+			// An abort before the task starts (during its delay) ends the rewind without a rerun too.
+			{ delayMs: 50, onSkip: () => this.#cancelRewind() },
 		);
 		return true;
 	}

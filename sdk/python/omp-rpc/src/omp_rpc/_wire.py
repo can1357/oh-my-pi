@@ -1307,6 +1307,12 @@ class TtsrTriggeredEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TtsrRewindCancelledEvent:
+    """A TTSR rewind ended without re-running the request (cancelled or skipped), so the rewound request was the last of its turn."""
+    type: Literal["ttsr_rewind_cancelled"] = "ttsr_rewind_cancelled"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TodoReminderEvent:
     type: Literal["todo_reminder"] = "todo_reminder"
     todos: tuple[TodoItem, ...]
@@ -1849,7 +1855,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TtsrRewindCancelledEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -2867,6 +2873,13 @@ def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") 
     )
 
 
+def parse_ttsr_rewind_cancelled_event(value: object, path: str = "TtsrRewindCancelledEvent") -> TtsrRewindCancelledEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["ttsr_rewind_cancelled"]]', literal(frozenset({"ttsr_rewind_cancelled"}))), path)
+    return TtsrRewindCancelledEvent(
+    )
+
+
 def parse_todo_reminder_event(value: object, path: str = "TodoReminderEvent") -> TodoReminderEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["todo_reminder"]]', literal(frozenset({"todo_reminder"}))), path)
@@ -3506,6 +3519,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
+        "ttsr_rewind_cancelled": parse_ttsr_rewind_cancelled_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
         "irc_message": parse_irc_message_event,
@@ -3565,6 +3579,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
+        "ttsr_rewind_cancelled": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
@@ -4258,6 +4273,10 @@ class WireClient:
         """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
         return self._listen("ttsr_triggered", listener)
 
+    def on_ttsr_rewind_cancelled(self, listener: Callable[[TtsrRewindCancelledEvent], None]) -> Callable[[], None]:
+        """Subscribe to `ttsr_rewind_cancelled`: A TTSR rewind ended without re-running the request (cancelled or skipped), so the rewound request was the last of its turn."""
+        return self._listen("ttsr_rewind_cancelled", listener)
+
     def on_todo_reminder(self, listener: Callable[[TodoReminderEvent], None]) -> Callable[[], None]:
         """Subscribe to `todo_reminder` frames."""
         return self._listen("todo_reminder", listener)
@@ -4490,6 +4509,7 @@ __all__ = [
     "ToolLoadMode",
     "ToolResultMessage",
     "ToolStreamUpdateEvent",
+    "TtsrRewindCancelledEvent",
     "TtsrTriggeredEvent",
     "TurnEndEvent",
     "TurnStartEvent",
@@ -4670,6 +4690,7 @@ __all__ = [
     "parse_tool_execution_update_event",
     "parse_tool_result_message",
     "parse_tool_stream_update_event",
+    "parse_ttsr_rewind_cancelled_event",
     "parse_ttsr_triggered_event",
     "parse_turn_end_event",
     "parse_turn_start_event",

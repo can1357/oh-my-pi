@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed a stream rule (TTSR) rewind dropping or splitting the turn's usage line; RPC clients get a new `ttsr_rewind_cancelled` event when a rewind does not rerun ([#21607](https://github.com/can1357/oh-my-pi/pull/21607) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.5] - 2026-12-05
 
