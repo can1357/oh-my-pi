@@ -8,10 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 
 #[test]
 fn kill_sends_signal_to_real_process() {
-	let mut child = obash_support::command("/bin/sleep")
-		.arg("60")
-		.spawn()
-		.unwrap();
+	let mut child = obash_support::command("sleep").arg("60").spawn().unwrap();
 	let script = format!("kill -0 {0}; kill -TERM {0}", child.id());
 	let result = obash_support::output(obash_support::obash().args(["-c", &script]));
 	if !result.status.success() {

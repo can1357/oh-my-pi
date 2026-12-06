@@ -9,8 +9,12 @@ use std::os::unix::process::ExitStatusExt as _;
 use tokio::process::Command;
 
 use super::*;
+use crate::testkit::quote_arg;
 #[cfg(unix)]
-use crate::proctree;
+use crate::{
+	proctree,
+	testkit::{test_executable, test_executable_word},
+};
 
 mod builtins;
 mod direnv;
@@ -272,25 +276,6 @@ async fn interactive_kill_test_context(terminal_stdin: &fs::File) -> (ShellSessi
 	(session, stdio)
 }
 
-/// Shell-quotes an argument when building a command string for a test.
-///
-/// Mirrors what the `timeout`/`nohup` builtins do when they rebuild a
-/// command line; kept local because it exists only to construct these
-/// fixtures.
-fn quote_arg(arg: &str) -> String {
-	if arg.is_empty() {
-		return "''".to_string();
-	}
-	if arg
-		.chars()
-		.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '+'))
-	{
-		return arg.to_string();
-	}
-	let escaped = arg.replace('\'', "'\"'\"'");
-	format!("'{escaped}'")
-}
-
 async fn execute_captured(command: String) -> (ShellExecuteResult, String) {
 	let (tx, rx) = flume::unbounded();
 	let result = execute_shell(
@@ -323,23 +308,6 @@ async fn wait_for_process_name(pid: i32, expected: &str) {
 	})
 	.await
 	.expect("child did not enter expected executable");
-}
-
-#[cfg(unix)]
-fn test_executable(name: &str) -> std::path::PathBuf {
-	use std::os::unix::fs::PermissionsExt as _;
-
-	std::env::var_os("PATH")
-		.and_then(|path| {
-			std::env::split_paths(&path)
-				.map(|directory| directory.join(name))
-				.find(|candidate| {
-					candidate.metadata().is_ok_and(|metadata| {
-						metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-					})
-				})
-		})
-		.unwrap_or_else(|| panic!("{name} executable on PATH"))
 }
 
 #[cfg(unix)]

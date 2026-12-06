@@ -123,10 +123,16 @@ async fn fifo_redirect_waits_for_a_late_writer() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
+	// The writers' `sh` runs in `root`, where a relative `PATH` entry names
+	// another directory, so it gets `sleep` as `$1`.
+	let (cat, sleep) = (test_executable_word("cat"), test_executable_word("sleep"));
+	let command = format!(
+		"/bin/sh -c '\"$1\" 0.15; echo one > f' _ {sleep} & {cat} < f; /bin/sh -c '\"$1\" 0.15; \
+		 echo two > f' _ {sleep} & x=$(< f); echo \"x=$x\"; wait"
+	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(5),
-		"/bin/sh -c 'sleep 0.15; echo one > f' & /bin/cat < f; /bin/sh -c 'sleep 0.15; echo two > \
-		 f' & x=$(< f); echo \"x=$x\"; wait",
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -168,14 +174,14 @@ fn fifo_redirects_do_not_hold_the_worker_their_other_end_needs() {
 #[tokio::test(flavor = "current_thread")]
 async fn session_runs_pipelines_on_a_current_thread_runtime() {
 	let _guard = shell_test_lock().lock().await;
+	let command = format!(
+		"{{ {} 0.05; echo late; }} | {}; echo after; ps --help | head -n 1 | wc -l",
+		test_executable_word("sleep"),
+		test_executable_word("cat")
+	);
 	let (result, output) = time::timeout(
 		Duration::from_secs(5),
-		capture_unlocked(
-			"{ /bin/sleep 0.05; echo late; } | /bin/cat; echo after; ps --help | head -n 1 | wc -l",
-			None,
-			None,
-			CancelToken::default(),
-		),
+		capture_unlocked(&command, None, None, CancelToken::default()),
 	)
 	.await
 	.expect("the session must not block the runtime's only thread");
@@ -198,16 +204,21 @@ async fn background_external_command_opens_its_fifo_redirect_itself() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
-	let (result, output) = run_command_capture_within(
-		Duration::from_secs(10),
+	let (sleep, cat) = (test_executable_word("sleep"), test_executable_word("cat"));
+	let command = format!(
 		concat!(
 			// First, so the job is `%1`.
-			"/bin/sleep 30 < f & jobs; kill %1; wait $!; echo \"kill-job=$?\"\n",
-			"/bin/sleep 30 < f & kill $!; wait $!; echo \"kill-pid=$?\"\n",
-			"/bin/cat < f & pid=$!; echo one > f; wait $pid; echo \"wait=$?\"\n",
+			"{0} 30 < f & jobs; kill %1; wait $!; echo \"kill-job=$?\"\n",
+			"{0} 30 < f & kill $!; wait $!; echo \"kill-pid=$?\"\n",
+			"{1} < f & pid=$!; echo one > f; wait $pid; echo \"wait=$?\"\n",
 			"/bin/sh -c 'echo $$' > f & bg=$!; read -r self < f; wait $bg\n",
 			"[ \"$self\" = \"$bg\" ] && echo same-pid",
 		),
+		sleep, cat
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(10),
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -269,15 +280,19 @@ async fn killed_job_releases_its_fifo_before_the_next_command() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
-	let (result, output) = run_command_capture_within(
-		Duration::from_secs(30),
+	let command = format!(
 		concat!(
 			"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n",
 			"  cat < f & sleep 0.05; kill %%\n",
-			"  /bin/cat < f > got & sleep 0.1; echo \"hi$i\" > f; wait\n",
+			"  {} < f > got & sleep 0.1; echo \"hi$i\" > f; wait\n",
 			"  read -r x < got; [ \"$x\" = \"hi$i\" ] || echo \"lost $i\"\n",
 			"done; echo done",
 		),
+		test_executable_word("cat")
+	);
+	let (result, output) = run_command_capture_within(
+		Duration::from_secs(30),
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -300,12 +315,14 @@ async fn deferred_redirects_keep_descriptor_paths_and_the_environment() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
+	let command = format!(
+		concat!("{} out > /dev/stdout & wait\n", "export f1=orig; {} > f & grep '^f1=' < f; wait",),
+		test_executable_word("echo"),
+		test_executable_word("env")
+	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(10),
-		concat!(
-			"/bin/echo out > /dev/stdout & wait\n",
-			"export f1=orig; /usr/bin/env > f & grep '^f1=' < f; wait",
-		),
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -328,15 +345,19 @@ async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
+	let command = format!(
+		concat!(
+			"{echo} replaced >f >/dev/null & cat <f; wait; echo \"replace=$?\"\n",
+			"{echo} closed 3>f >&3 3>&- & cat <f; wait\n",
+			"{echo} moved 3>f 1>&3- & cat <f; wait\n",
+			"{echo} both >f &>/dev/null & cat <f; wait; echo \"both=$?\"\n",
+			"{echo} descriptor >f >/dev/stdout & cat <f; wait",
+		),
+		echo = test_executable_word("echo")
+	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(10),
-		concat!(
-			"/bin/echo replaced >f >/dev/null & cat <f; wait; echo \"replace=$?\"\n",
-			"/bin/echo closed 3>f >&3 3>&- & cat <f; wait\n",
-			"/bin/echo moved 3>f 1>&3- & cat <f; wait\n",
-			"/bin/echo both >f &>/dev/null & cat <f; wait; echo \"both=$?\"\n",
-			"/bin/echo descriptor >f >/dev/stdout & cat <f; wait",
-		),
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -361,13 +382,17 @@ async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
+	let command = format!(
+		concat!(
+			"{{ {echo} dup3 >f 1>&3 3>/dev/null & cat <f; wait; }} 3>out3; cat out3\n",
+			"{{ {echo} moved4 >f 1>&4- & cat <f; wait; }} 4>out4; cat out4\n",
+			"{echo} sw 2>f 3>&1 1>&2 2>&3 3>&- & cat <f; wait",
+		),
+		echo = test_executable_word("echo")
+	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(10),
-		concat!(
-			"{ /bin/echo dup3 >f 1>&3 3>/dev/null & cat <f; wait; } 3>out3; cat out3\n",
-			"{ /bin/echo moved4 >f 1>&4- & cat <f; wait; } 4>out4; cat out4\n",
-			"/bin/echo sw 2>f 3>&1 1>&2 2>&3 3>&- & cat <f; wait",
-		),
+		&command,
 		Some(root.path()),
 		None,
 		CancelToken::default(),
@@ -1070,8 +1095,8 @@ async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 	let last_pidfile = tempfile::NamedTempFile::new().expect("last stage pidfile");
 	// `$!` names the job for `wait`; each stage reports its OS pid itself.
 	let command = format!(
-		"/bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 15' _ {} | /bin/sh -c 'echo $$ > \"$1\"; \
-		 sleep 1; exit 9' _ {} >/dev/null 2>&1 & pid=$!",
+		"/bin/sh -c 'echo $$ > \"$1\"; exec sleep 15' _ {} | /bin/sh -c 'echo $$ > \"$1\"; sleep 1; \
+		 exit 9' _ {} >/dev/null 2>&1 & pid=$!",
 		quote_arg(&first_pidfile.path().to_string_lossy()),
 		quote_arg(&last_pidfile.path().to_string_lossy())
 	);
@@ -1237,16 +1262,13 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 	assert!(shell.pids().is_empty(), "no run in flight");
 
 	// The bare `sleep` builtin runs in-process; use the external binary.
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	let run = tokio::spawn({
 		let shell = shell.clone();
 		async move {
 			shell
 				.run(
-					ShellRunOptions {
-						command: format!("'{}' 30", sleep.display()),
-						..Default::default()
-					},
+					ShellRunOptions { command: format!("{sleep} 30"), ..Default::default() },
 					None,
 					CancelToken::default(),
 				)
@@ -2470,11 +2492,11 @@ async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
 #[cfg(unix)]
 fn spawn_sleep_run(shell: &Arc<Shell>) -> JoinHandle<Result<ShellRunResult>> {
 	let shell = shell.clone();
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	tokio::spawn(async move {
 		shell
 			.run(
-				ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+				ShellRunOptions { command: format!("{sleep} 30"), ..Default::default() },
 				None,
 				CancelToken::default(),
 			)
@@ -2553,11 +2575,11 @@ async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
 async fn cancelled_run_cleanup_keeps_queued_runs_abort_token() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Arc::new(Shell::new(None));
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	let mut cancel_token = CancelToken::default();
 	let cancel_first = cancel_token.emplace_abort_token();
 	let mut first = pin!(shell.run(
-		ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+		ShellRunOptions { command: format!("{sleep} 30"), ..Default::default() },
 		None,
 		cancel_token,
 	));
@@ -3171,10 +3193,11 @@ async fn process_shell_runs_pi_utilities_and_keeps_externals_in_its_group() {
 	let (sum, group) = (root.path().join("sum"), root.path().join("group"));
 	// Nothing reaches the test's own streams: every command redirects.
 	let command = format!(
-		"PATH={}; echo '{{\"a\":[40,2]}}' | jq '.a | add' > {}; /bin/sh -c '/bin/ps -o pgid= -p $$' \
-		 > {} 2>&1",
+		"PATH={}; echo '{{\"a\":[40,2]}}' | jq '.a | add' > {}; /bin/sh -c '\"$1\" -o pgid= -p $$' \
+		 _ {} > {} 2>&1",
 		quote_arg(&empty.to_string_lossy()),
 		quote_arg(&sum.to_string_lossy()),
+		test_executable_word("ps"),
 		quote_arg(&group.to_string_lossy()),
 	);
 	let shell = Shell::for_process(ShellOptions::default());
