@@ -3,7 +3,19 @@
  * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  */
 import { describe, expect, it } from "bun:test";
-import { parseVideoSelector, parseVideoTimestamp, splitVideoReadTarget } from "@oh-my-pi/pi-coding-agent/utils/video";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	parseVideoSelector,
+	parseVideoTimestamp,
+	probeVideo,
+	splitVideoReadTarget,
+	transcodeVideoToFile,
+} from "@oh-my-pi/pi-coding-agent/utils/video";
+import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+
+const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
 describe("video selectors", () => {
 	it.each([
@@ -48,5 +60,27 @@ describe("video selectors", () => {
 		["clip.mp4", null],
 	])("splits read target %p", (target, split) => {
 		expect(splitVideoReadTarget(target)).toEqual(split);
+	});
+});
+
+describe.skipIf(!hasFfmpeg)("transcodeVideoToFile", () => {
+	it("re-encodes a video with an odd height on its first pass", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "video-transcode-"));
+		try {
+			const source = path.join(dir, "odd.mkv");
+			const make = Bun.spawn(
+				"ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=duration=1:size=641x481:rate=5 -c:v ffv1"
+					.split(" ")
+					.concat(source),
+			);
+			expect(await make.exited).toBe(0);
+			const out = path.join(dir, "clip.mp4");
+			// A 481-row frame is below the 720 cap; yuv420p rejects it unless the height is rounded to even.
+			await transcodeVideoToFile(source, undefined, 64 * 1024 * 1024, out);
+			const meta = await probeVideo(out);
+			expect([meta.width, meta.height]).toEqual([640, 480]);
+		} finally {
+			await removeWithRetries(dir);
+		}
 	});
 });
