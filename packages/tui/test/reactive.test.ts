@@ -329,4 +329,19 @@ describe("reactive errors", () => {
 			dispose();
 		});
 	});
+
+	it("does not rerun an effect whose own cleanup disposed its root", () => {
+		const count = signal(0);
+		let runs = 0;
+		createRoot(dispose =>
+			effect(() => {
+				count();
+				runs++;
+				onCleanup(dispose);
+			}),
+		);
+		count.set(1);
+		count.set(2);
+		expect(runs).toBe(1);
+	});
 });
