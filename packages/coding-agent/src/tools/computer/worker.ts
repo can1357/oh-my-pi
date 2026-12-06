@@ -1944,12 +1944,10 @@ export class ComputerWorkerCore {
 					const { window: shown, ...application } = await nativeCall(context.signal, () =>
 						session.openApplication(target, open),
 					);
-					if (application.inFrontOf !== undefined) {
-						const names = await appNames(session, context.signal);
-						const [app, user] = [
-							application.name,
-							names.get(application.inFrontOf) ?? `pid ${application.inFrontOf}`,
-						].map(name => sanitizeText(name).replace(/[\t\n]/g, " "));
+					if (application.inFrontOf) {
+						const [app, user] = [application.name, application.inFrontOf.name].map(name =>
+							sanitizeText(name).replace(/[\t\n]/g, " "),
+						);
 						context.output.push({ type: "text", text: prompt.render(openInFrontNote, { app, user }).trim() });
 					}
 					return { ...application, window: shown ? makeWin(shown) : null };

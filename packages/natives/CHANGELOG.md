@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `OpenedApplication.inFrontOf` on macOS: the pid of the process that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns
+- Added `OpenedApplication.inFrontOf` on macOS: the application that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns
 
 ## [19.4.5] - 2026-12-05
 
