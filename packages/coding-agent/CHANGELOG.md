@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+
 ### Changed
 
 - A `bash` call with a positive `timeout` now waits for the command in the foreground instead of moving to a background job after `bash.autoBackground.thresholdMs`; a queued message or a tool command's approval prompt still backgrounds it, and calls without `timeout`, with `timeout: 0`, or bridged from Cursor auto-background as before ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
