@@ -413,13 +413,21 @@ describe("anthropic stream envelope handling", () => {
 		[
 			"unwraps literal thinking tags and drops the unsigned block on replay",
 			`<thinking>\n<thinking>${signedThinking}</thinking></thinking>`,
-			[{ type: "thinking", thinking: signedThinking.trim() }],
+			[{ type: "thinking", thinking: signedThinking.trim(), duration: expect.any(Number) }],
 			[],
 		],
 		[
 			"preserves signed thinking bytes when no literal thinking envelope is present",
 			signedThinking,
-			[{ type: "thinking", thinking: signedThinking, thinkingSignature: "sig_thinking" }],
+			[
+				{
+					type: "thinking",
+					thinking: signedThinking,
+					thinkingSignature: "sig_thinking",
+					duration: expect.any(Number),
+				},
+			],
+			// The measured duration stays home: the replayed wire block is exactly what Anthropic signed.
 			[[{ type: "thinking", thinking: signedThinking, signature: "sig_thinking" }]],
 		],
 	])("%s", async (_case, streamed, content, replayedAssistants) => {
@@ -730,6 +738,28 @@ describe("anthropic stream envelope handling", () => {
 			expect(contentOf(result)).toEqual(content);
 		},
 	);
+
+	it.each([
+		// An `error` frame with no data line: nothing in it to quote.
+		[
+			"an error frame without a payload",
+			() => rawSse(["event: error\n\n"]),
+			"Anthropic stream error frame without a payload",
+		],
+		// A rejection whose error has an empty message but keeps its status and type.
+		[
+			"a rejection with an empty message",
+			() => new AIError.ProviderHttpError("", 403, { code: "permission_error" }),
+			"anthropic request failed: HTTP 403, permission_error",
+		],
+	] as const)("names the cause of %s", async (_label, reply, expected) => {
+		stubCreate(() => reply());
+
+		const { result } = await run({ providerRetryWait: async () => {} });
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(expected);
+	});
 
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)

@@ -9,6 +9,7 @@ import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
+	ExtensionComposerVimState,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
@@ -113,6 +114,23 @@ describe("ExtensionUiController form dialog", () => {
 		expect(await pending).toEqual({ data: { db: "postgres" } });
 		expect(h.askSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("offers Decline beside Cancel on a declinable form and resolves the button pressed", async () => {
+		const harness = makeHarness();
+		const declined = harness.controller.showDeclinableFormDialog(formHtml);
+		harness.term.press("tab"); // the Submit row
+		expect(harness.screen()).toMatch(/Submit\s+Decline\s+Cancel/);
+		harness.term.press("right"); // Decline
+		harness.term.press("enter");
+		expect(await declined).toBe("decline");
+		expect(harness.composerFocused()).toBe(true);
+
+		const cancelled = harness.controller.showDeclinableFormDialog(formHtml);
+		harness.term.press("tab");
+		harness.term.press("left"); // wraps back to Cancel
+		harness.term.press("enter");
+		expect(await cancelled).toBe("cancel");
 	});
 
 	it("gives the form's text boxes the app's Vim mode: Esc leaves Insert before handing the keys back", async () => {
@@ -351,6 +369,53 @@ describe("ExtensionUiController editor UI", () => {
 		remove();
 		h.term.type("x");
 		expect(seen).toEqual(["x", "y"]);
+	});
+
+	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		expect(ui.composer!.vimState()).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const seen: ExtensionComposerVimState[] = [];
+		const remove = ui.composer!.onVimChange(state => seen.push(state));
+		expect(seen).toEqual([]);
+		h.composer.setVim(true);
+		h.composer.setText("one\ntwo");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		h.term.type("2");
+		expect(ui.composer!.vimState().pending).toBe("2");
+		h.term.press("escape");
+		h.term.type("gg");
+		h.term.type("V");
+		h.term.type("j");
+		expect(ui.composer!.vimState()).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.at(-1)).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.some(state => state.pending === "2")).toBe(true);
+		h.composer.setVim(false);
+		expect(seen.at(-1)).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const count = seen.length;
+		remove();
+		h.composer.setVim(true);
+		expect(seen).toHaveLength(count);
+	});
+
+	it("keeps keys working when a Vim listener throws, and drops listeners on session teardown (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let calls = 0;
+		ui.composer!.onVimChange(() => {
+			calls += 1;
+			throw new Error("listener bug");
+		});
+		h.composer.setVim(true);
+		h.composer.setText("one");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		expect(calls).toBeGreaterThan(0);
+		const seen = calls;
+		h.controller.clearExtensionTerminalInputListeners();
+		h.composer.setVim(false);
+		expect(calls).toBe(seen);
 	});
 
 	it("shows line and view widgets above and below the composer", async () => {

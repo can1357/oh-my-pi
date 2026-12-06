@@ -1,41 +1,6 @@
 import * as url from "node:url";
 import { isVideoPath } from "../../../utils/video-preview";
 
-/** Live composer state the TSP layout shows; the interactive host wires {@link CustomEditor.composerState}. */
-export interface ComposerNativeState {
-	/**
-	 * The draft runs as a shell command (`!`, `!!`), Python (`$`, `$$`) or a `/btw` side question (`?`);
-	 * `excluded` keeps it from the model. Role `omp.editor.<kind>`, except btw's `omp.editor.btw-ask`
-	 * (`omp.editor.btw` is the focused note's).
-	 */
-	readonly shell?: {
-		readonly kind: "bash" | "python" | "btw";
-		readonly excluded: boolean;
-	};
-	/** Thinking effort word (`high`, `off`, `auto`); undefined when the model has no thinking. */
-	readonly thinking?: string;
-	/** The thinking level draws as the model chip's icon instead of its own chip (where the terminal has `effort`). */
-	readonly thinkingInModel?: boolean;
-	/** Generation tok/s after the thinking level (live while running, else the last reading); undefined hides it. */
-	readonly rate?: number;
-	/** A turn is running: the send keycap becomes a Stop button. */
-	readonly running: boolean;
-	/** Native dictation control; undefined hides it for hosts without speech-to-text. */
-	readonly dictation?: "idle" | "starting" | "recording" | "transcribing";
-	/** The viewed subagent's lineage, outermost first and the viewed agent last; undefined on the main session. */
-	readonly viewing?: readonly string[];
-	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip. */
-	readonly btw?: boolean;
-	/**
-	 * An ask waits inline above the composer (Tern). `pending`: the placeholder says typing here skips it, and
-	 * the composer folds to its compact row while the keys are away from it. `skip`: sending the draft skips
-	 * the ask, so a `skips ask` chip leads the input and send reads Skip & send.
-	 */
-	readonly ask?: "pending" | "skip";
-	/** The session's title, quoted in italics as the TSP placeholder; undefined until it has one. */
-	readonly title?: string;
-}
-
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
 
 const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`])/g;

@@ -129,7 +129,7 @@ Core methods:
 - `registerComposerShape`
 - `setLabel`, `getFlag`
 - `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
-- `getActiveTools`, `getAllTools`, `setActiveTools`
+- `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
@@ -256,7 +256,7 @@ pi.registerProvider("google-generative-ai", {
 
 These overrides last only while the registration is active. Unregistering the provider or unloading the extension restores the built-in behavior. Subagents in worker threads run these hooks on the main thread. Thread-local stream state, such as `providerSessionState`, stays in the worker.
 
-Extension-registered providers (`registerProvider`) can supply `fetchDynamicModels` for runtime model discovery; these fetches are hard-bounded to a 15-second timeout (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS` in `model-provider-discovery.ts`) so a hung endpoint cannot stall discovery.
+Extension-registered providers (`registerProvider`) can supply `fetchDynamicModels` for runtime model discovery; these fetches are hard-bounded to a 15-second timeout (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS` in `model-provider-discovery.ts`) so a hung endpoint cannot stall discovery. A successful roster is cached for two hours before the next fetch; a failed or partial one is retried after five minutes.
 
 A provider's `apiKey` (a literal key or an environment variable name) normally overrides any stored OAuth or `/login` credential for that provider. When the registration also supplies `oauth`, `apiKey` becomes a fallback instead: the key the user saved with `/login` wins, and `apiKey` is used only when no stored login credential exists. This keeps an unset env-var name from being sent as the literal key. Registering a built-in provider id with both `oauth` and a gateway `apiKey` therefore lets a stored upstream credential take precedence over the gateway key.
 
@@ -445,8 +445,10 @@ Handlers and tool `execute` receive `ctx` with:
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`)
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape with `options` re-measured for the tier currently selected in the slider, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
+- `resolveToolApproval(approvalId, answer)`: answer the pending tool approval whose `tool_approval_requested` event carried `approvalId` (`"once" | "session" | "deny" | { grant, always }`, as in the approval dialog); the host's dialog closes and notes that an extension answered. Returns `false` when the call is not pending (unknown, already answered, aborted, or not `answerable`) or the prompt does not offer the answer
+- `getPendingToolApprovals()`: approvals still awaiting an answer, oldest first, in the `tool_approval_requested` shape, with the call's live `signal`
 - `openPlanReview()`: open the interactive plan review on the newest plan file, like `/plan-review`; resolves `true` once a review awaits an answer, without waiting for a choice. An already-open review is kept rather than replaced. Unlike `/plan-review` it never aborts work: it resolves `false`, silently, while the agent is streaming or compacting, when plan mode is inactive, or when no non-empty plan file exists
-- `sessionModes` (interactive TUI sessions only; `undefined` in print, JSON, RPC, ACP, and subagents): direct control of the built-in plan, vibe, goal, and loop modes without slash commands or dialogs. `getState()` returns a detached snapshot (`plan`/`goal`: `inactive | active | paused`, `vibe`: `inactive | active`, `loop`: `inactive | active | paused`, plus the plan file and goal objective/budget), so an extension that loaded late can read the current state. `set(request)` runs one explicit transition: `{ mode: "plan" | "vibe", action: "enter" | "exit" }`, `{ mode: "goal", action: "enter", objective, tokenBudget? }`, `{ mode: "goal", action: "pause" | "resume" | "drop" }`, `{ mode: "loop", action: "enter", prompt?, limit?, condition? }`, or `{ mode: "loop", action: "exit" }`. Requesting a state that already holds returns `{ ok: true, changed: false }`. Refusals return `{ ok: false, code, message, state }` with `code` `busy` (a turn, compaction, or another mode transition is running; the session is still restoring its saved modes, as during `session_start` or a session switch; or a completed goal is still being torn down), `conflict` (another mode blocks it, as with the slash commands), `disabled` (`extensionHandlers.modeControl` off, or `plan.enabled` / `goal.enabled` off), or `invalid_request`. No transition submits a prompt — send one separately; goal continuation and loop repetition start once the next turn ends. Loop `prompt` is the text repeated after each turn (without it, the user's next typed prompt); on an active loop it replaces that text, and `enter` on a paused loop resumes it. Plan `exit` leaves plan mode fully, restoring tools and model, without approving the plan or deleting its draft. Setting `extensionHandlers.modeControl: false` refuses every `set()` while `getState()` and `mode_changed` keep working.
+- `sessionModes` (interactive TUI sessions only; `undefined` in print, JSON, RPC, ACP, and subagents): direct control of the built-in plan, vibe, goal, and loop modes without slash commands or dialogs. `getState()` returns a detached snapshot (`plan`/`vibe`: `inactive | active`, `goal`/`loop`: `inactive | active | paused`, plus the plan file and goal objective/budget), so an extension that loaded late can read the current state. `set(request)` runs one explicit transition: `{ mode: "plan" | "vibe", action: "enter" | "exit" }`, `{ mode: "goal", action: "enter", objective, tokenBudget? }`, `{ mode: "goal", action: "pause" | "resume" | "drop" }`, `{ mode: "loop", action: "enter", prompt?, limit?, condition? }`, or `{ mode: "loop", action: "exit" }`. Requesting a state that already holds returns `{ ok: true, changed: false }`. Refusals return `{ ok: false, code, message, state }` with `code` `busy` (a turn, compaction, or another mode transition is running; the session is still restoring its saved modes, as during `session_start` or a session switch; or a completed goal is still being torn down), `conflict` (another mode blocks it, as with the slash commands), `disabled` (`extensionHandlers.modeControl` off, or `plan.enabled` / `goal.enabled` off), or `invalid_request`. No transition submits a prompt — send one separately; goal continuation and loop repetition start once the next turn ends. Loop `prompt` is the text repeated after each turn (without it, the user's next typed prompt); on an active loop it replaces that text, and `enter` on a paused loop resumes it. Plan `exit` leaves plan mode fully, restoring tools and model, without approving the plan or deleting its draft. Setting `extensionHandlers.modeControl: false` refuses every `set()` while `getState()` and `mode_changed` keep working.
 
    ```ts
    pi.registerCommand("mission", {
@@ -459,8 +461,10 @@ Handlers and tool `execute` receive `ctx` with:
    ```
 
 - `getSystemPrompt()`
+- `skills` — the session's skills, read-only and live (reflects skill reloads and re-pointing); skills hidden from the listing are included
+- `hideSkill(name)` / `unhideSkill(name)` — hide a skill (exact name) from the system prompt's `<skills>` listing and from the skill notices, for this session only (never persisted). A hidden skill stays loadable: `/skill:<name>` and `skill://<name>` keep working. Subagents spawned afterwards see it hidden too. Before the first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable (provider cache intact) until its next rebuild, and a skill shown again is announced by the skill notice
 - `isProjectTrusted()` — always `true`; OMP does not ask for per-directory trust before loading project inputs
-- `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
+- `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
@@ -614,7 +618,7 @@ Cancelable pre-events:
 - `session_before_tree` → `{ cancel?: boolean; summary?: { summary: string; details?: unknown } }`
 - `session_before_shutdown` → `{ cancel?: boolean }`
 
-Pre-events are gates: handlers may ask the operator before deciding, so time spent awaiting a host dialog (`ctx.ui.select`, `confirm`, `input`, `askDialog`, `formDialog`, `approve`, `editor`, a presented `custom` component) does not count against the 30-second handler budget. The `signal` on `session_before_compact` and `session_before_tree` is cooperative: pass it to your own work, but the operation still waits for your handler. The `signal` on `session_before_shutdown` releases the close: on abort the host stops waiting, closes your pending dialogs, and ignores a late result.
+Pre-events are gates: handlers may ask the operator before deciding, so time spent awaiting a host dialog (`ctx.ui.select`, `confirm`, `input`, `askDialog`, `formDialog`, `declinableFormDialog`, `approve`, `editor`, a presented `custom` component) does not count against the 30-second handler budget. The `signal` on `session_before_compact` and `session_before_tree` is cooperative: pass it to your own work, but the operation still waits for your handler. The `signal` on `session_before_shutdown` releases the close: on abort the host stops waiting, closes your pending dialogs, and ignores a late result.
 
 `session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session.
 
@@ -712,14 +716,25 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 ### Tool lifecycle
 
-- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by concurrency scheduling, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
+- `tool_call` (pre-exec, may block, revise the tool's execution `input`, or return passive `additionalContext`; for model-issued calls it fires at arg-prep time in the agent loop, so a revision is revalidated and seen by the batch's effect ordering, execution events, the persisted assistant message, and the approval gate alike; passive context from non-blocking handlers is delivered after the batch's tool results in assistant call order, before the next provider request)
 - `tool_result` (post-exec, may patch content/details/isError or return passive `additionalContext`; result context is delivered outside the tool output even when `event.isError` is true, so a failure-specific handler can guide the next model step)
 - `tool_execution_start` / `tool_execution_update` / `tool_execution_end` (observability)
-- `tool_approval_requested` / `tool_approval_resolved` (observability; emitted by `wrapper.ts` only when a tool requires approval and an approval handler is registered)
+- `tool_approval_requested` / `tool_approval_resolved` (emitted only when an approval handler is registered and a tool call waits for approval: by `wrapper.ts` for the interactive gate, and by the ACP permission gate while `session/request_permission` is pending, without awaiting handlers before the client dialog opens or before an approved call runs; see [Answering tool approvals](#answering-tool-approvals))
 
 `tool_call` and `tool_result` identify the call with `toolCallId`. When a JS or Python eval cell or kernel-defined tool calls a session tool, both events also carry `parentToolCallId`: the ID of the invocation that made the nested call, not the ID of the eval that defined the tool. Direct calls omit this field.
 
 `tool_result` is middleware-style: handlers run in extension order and each sees prior modifications. Distinct non-blank `additionalContext` from every handler is preserved in registration order (repeats, compared ignoring surrounding whitespace, are dropped) and delivered before that call's `tool_call` context.
+
+### Answering tool approvals
+
+An extension can answer the approval prompts a user would otherwise answer at the host, for example to relay them to a phone:
+
+- `tool_approval_requested` carries the rendered `prompt` (`full`, `compact`, the `session` label when the call can be approved for the session, and `always-ask-cached` `grants`) and `safetyChecks`. Answer with `ctx.resolveToolApproval(event.approvalId, answer)`. `session` and grant answers have the same effect as in the dialog: a session approval, or a grant recorded for the session or (`always: true`) across sessions.
+- The first answer wins. The host's dialog stays open alongside the extension; when the extension answers first the dialog closes and the host shows a notice, and a later `resolveToolApproval` call returns `false`. `tool_approval_resolved` reports `by: "local" | "extension"` (`local` also covers aborts and headless refusals), and the session journal's `tool_approval_resolved` entry records the same `by`.
+- The dialog opens after every `tool_approval_requested` handler returns, so hand long work (a remote round-trip) off instead of awaiting it. A `resolveToolApproval` call made inside the handler answers before any dialog opens; the host still shows that an extension answered. The event carries the call's `signal`: when the call is aborted, the host stops waiting on handlers at once and the prompt closes, so a later `resolveToolApproval` returns `false`; pass the signal to remote work so it stops too. An answer that arrives while the turn is being aborted is discarded and the call takes the abort path. That holds even when `resolveToolApproval` returned `true`. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite it: `approved`, in the event and in the journal, reports the answer, and the call's tool result shows the abort.
+- Extensions only race a dialog the user can see. `tool_approval_requested` reports `answerable: false`, and `resolveToolApproval` returns `false`, for hosts without a UI (print, JSON, `--no-ui`, where the call fails closed as before), for calls with provider safety checks, and for prompts raised by `tools.restrictedFolders`; only the host answers those.
+- Answers are keyed by `approvalId`, which is unique within the runner; the provider's `toolCallId` is reported for information only, since concurrent agent loops sharing a runner (advisors) can reuse it. `tool_approval_resolved` carries the same id.
+- `getPendingToolApprovals()` lists what is still open, for an extension that loaded or reconnected late. Each entry keeps its live `signal`, so remote work started from a listing stops when the call is aborted. Approvals an eval prelude asks for are reported, listed and answerable the same way as a tool's, with the prelude's name as `toolName`.
 
 ### Plan review lifecycle
 
@@ -793,7 +808,9 @@ Prefer registration in the factory, but tools discovered later (for example in
 `session_start`) are also mounted into the live registry. Registrations made
 inside a dispatched event handler are flushed before that handler completes;
 `await pi.setActiveTools(...)` also waits for pending registration. Restricted
-children do not admit extension tools, including late registrations. Host-RPC
+sessions do not admit extension tools, including late registrations, unless the
+host sets `allowRestrictedExtensionTools: true`; admitted tools (and same-name
+overrides) start active only when the host's `toolNames` names them. Host-RPC
 and SDK custom tools retain precedence over conflicting extension tools.
 
 Current `execute` signature:
@@ -1108,11 +1125,12 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `classifyMultiplexer(env)` to
+Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
+multiplexer, else Herdr in a Herdr desktop terminal) to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
-optional shell confirmation. Both helpers are exported by
+optional shell confirmation. These helpers are exported by
 `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
 `pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
@@ -1146,6 +1164,15 @@ Targets are provider-native IDs/refs, with different meanings by placement:
 - Herdr pane placement targets a pane ID and defaults to `HERDR_PANE_ID`; tab
   placement targets a workspace ID and defaults to `HERDR_WORKSPACE_ID`. The
   destination must be in an active Herdr pane or workspace.
+- In a Herdr desktop app terminal (herdr-core, `HC_TERMINAL_ID`, no `HERDR_*`
+  pane identity), Herdr launches go through `hc` instead. Pane placement targets a
+  herdr-core terminal address and joins its tab, defaulting to `HC_TERMINAL_ID`;
+  tab placement targets a Herdr space ID and defaults to the calling terminal's
+  space. Both read the `herdr.space`/`herdr.tab` labels with `hc get` and label the
+  new terminal with them; the app chooses its position, so `direction`, `focus`,
+  and `label` are rejected, as are another machine's `machine/id` targets.
+  `detectTerminalLaunchMultiplexer(env)` resolves such a terminal to Herdr, while
+  `classifyMultiplexer(env)` stays null there (the TUI renders it as a direct terminal).
 - Orca pane splits resolve `ORCA_PANE_KEY` to the current terminal handle;
   detection requires both `ORCA_PANE_KEY` and `ORCA_WORKTREE_ID`. Tab creation
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
@@ -1183,7 +1210,10 @@ Herdr `pane run` types text into the destination's interactive shell, so the
 adapter writes the POSIX-quoted argv to a private, self-deleting `/bin/sh` script
 under the temp directory and types only its absolute path. Any interactive shell
 that runs a bare path (POSIX shells, fish, Nushell) launches the exact argv, so
-Herdr requests take no `shellGrammar`. Herdr launches are rejected on Windows.
+Herdr requests take no `shellGrammar`. In a Herdr desktop terminal the same line is
+typed with `hc send` into a new shell started by `hc run --bg --no-parent`, so the
+command gets the user's shell environment rather than the core's; `result.id` is the
+new terminal's address. Herdr launches are rejected on Windows.
 
 CMUX `--command` and Orca `terminal split`/`terminal create`
 submit shell command text to the destination's interactive shell rather than
@@ -1426,6 +1456,19 @@ pi.on("session_start", (_event, ctx) => {
 ```
 
 `addKeyHandler` and `addDecorator` return their removal. There is one submit transform: setting it replaces the previous one, `undefined` removes it.
+
+The composer's Vim state, the same inputs the built-in `vim` status-line segment draws from, is readable too:
+
+```ts
+const composer = ctx.ui.composer;
+const show = (state: ExtensionComposerVimState) =>
+	ctx.ui.setStatus("vim", state.mode === null ? undefined : `${state.mode.toUpperCase()} ${state.pending}`);
+// { mode: "insert" | "normal" | "visual" | "visual-line" | "replace" | null, pending: "2d", selectedLines: 0 }
+if (composer) show(composer.vimState());
+// Called on every change of mode, pending command (`2d`, `"a`) or Visual selection height (not for
+// the current state); mode is null while Vim is off (`tui.vimMode`). Returns its removal.
+const stop = composer?.onVimChange(show);
+```
 
 ## Custom message renderer
 

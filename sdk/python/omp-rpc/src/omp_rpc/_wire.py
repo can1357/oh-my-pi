@@ -344,6 +344,7 @@ class ToolResultMessage(TypedDict):
     attribution: NotRequired[Attribution]
     prunedAt: NotRequired[float]
     useless: NotRequired[bool]
+    noop: NotRequired[bool]
 
 
 class BashExecutionMessage(TypedDict):
@@ -704,6 +705,8 @@ class BashResult:
     output_bytes: int
     exit_code: int | None = None
     timed_out: bool | None = None
+    output_incomplete: bool | None = None
+    """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -848,6 +851,7 @@ class PromoteQueuedMessageResult:
 class RestoredQueuedMessage:
     """Queued user content withdrawn from the queue, as the editor would restore it."""
     text: str
+    rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
 
 
@@ -1540,6 +1544,8 @@ class BtwRecordEvent:
     """Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."""
     type: Literal["btw_record"] = "btw_record"
     record: BtwHistoryRecord
+    inject: str | None = None
+    """Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2208,6 +2214,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         output_bytes=required(payload, "outputBytes", decode_int, path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
+        output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),
@@ -2351,6 +2358,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
     payload = expect_object(value, path)
     return RestoredQueuedMessage(
         text=required(payload, "text", decode_str, path),
+        rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
     )
 
@@ -3124,6 +3132,7 @@ def parse_btw_record_event(value: object, path: str = "BtwRecordEvent") -> BtwRe
     required(payload, "type", cast('Decoder[Literal["btw_record"]]', literal(frozenset({"btw_record"}))), path)
     return BtwRecordEvent(
         record=required(payload, "record", parse_btw_history_record, path),
+        inject=optional(payload, "inject", decode_str, path),
     )
 
 
@@ -3626,11 +3635,13 @@ class WireClient:
         params: dict[str, object] = {}
         self._command("resume", params)
 
-    def new_session(self, parent_session: str | None = None) -> CancellationResult:
-        """Start a new session."""
+    def new_session(self, *, parent_session: str | None = None, session_id: str | None = None) -> CancellationResult:
+        """Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays."""
         params: dict[str, object] = {}
         if parent_session is not None:
             params["parentSession"] = parent_session
+        if session_id is not None:
+            params["sessionId"] = session_id
         return parse_cancellation_result(self._command("new_session", params), "new_session")
 
     def clear_context(self) -> ClearContextResult:
@@ -3638,10 +3649,13 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_clear_context_result(self._command("clear_context", params), "clear_context")
 
-    def open_session(self, session_dir: str | Path, *, provider: str | None = None, model_id: str | None = None) -> OpenSessionResult:
-        """Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request."""
+    def open_session(self, *, session_dir: str | Path | None = None, session_id: str | None = None, provider: str | None = None, model_id: str | None = None) -> OpenSessionResult:
+        """Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request."""
         params: dict[str, object] = {}
-        params["sessionDir"] = str(session_dir)
+        if session_dir is not None:
+            params["sessionDir"] = str(session_dir)
+        if session_id is not None:
+            params["sessionId"] = session_id
         if provider is not None:
             params["provider"] = provider
         if model_id is not None:
@@ -3908,10 +3922,13 @@ class WireClient:
             params["outputPath"] = str(output_path)
         return Path(required(expect_object(self._command("export_html", params), "export_html"), "path", decode_str, "export_html"))
 
-    def switch_session(self, session_path: str | Path, *, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
-        """Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
+    def switch_session(self, *, session_path: str | Path | None = None, session_id: str | None = None, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
+        """Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
         params: dict[str, object] = {}
-        params["sessionPath"] = str(session_path)
+        if session_path is not None:
+            params["sessionPath"] = str(session_path)
+        if session_id is not None:
+            params["sessionId"] = session_id
         if provider is not None:
             params["provider"] = provider
         if model_id is not None:
@@ -4027,12 +4044,14 @@ class WireClient:
         params["accepted"] = accepted
         self._command("predict_word_feedback", params)
 
-    def btw(self, question: str, *, record_id: str | None = None) -> BtwHistoryRecord:
+    def btw(self, question: str, *, record_id: str | None = None, inject: bool | None = None) -> BtwHistoryRecord:
         """Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running."""
         params: dict[str, object] = {}
         params["question"] = question
         if record_id is not None:
             params["recordId"] = record_id
+        if inject is not None:
+            params["inject"] = inject
         return required(expect_object(self._command("btw", params), "btw"), "record", parse_btw_history_record, "btw")
 
     def btw_cancel(self, record_id: str | None = None) -> bool:

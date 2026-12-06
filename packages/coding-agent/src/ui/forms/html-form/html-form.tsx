@@ -15,7 +15,15 @@ import { keyLabel } from "../../setup/scenes/choice";
 import "../../styles/forms";
 import { type HtmlFormLook, noteEditHint } from "../../styles/forms/html-form";
 import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
-import { isDropdown, OTHER_ROW, type HtmlFormModel, type TextBox } from "./model";
+import {
+	ACTION_ACT,
+	CANCEL_ENTRY,
+	type HtmlFormAction,
+	type HtmlFormModel,
+	isDropdown,
+	OTHER_ROW,
+	type TextBox,
+} from "./model";
 import { idleCountdown } from "./countdown";
 import { type MediaState, pictureRowLimit } from "./media";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
@@ -444,7 +452,23 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				? ["alt", "n"]
 				: ["n"]
 			: undefined;
-	const enterSubmits = active === "submit" || model.sole;
+	// Enter on the Submit row presses its picked button: Submit, one of the form's actions, or Cancel.
+	const pressed = active === "submit" ? model.pressed() : undefined;
+	const enterSubmits = (active === "submit" && !pressed) || model.sole;
+	const enterTitle = (label: string): string => `${label}  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}`;
+	// A button Enter presses while picked on the Submit row.
+	const pickableButton = (id: string, entry: HtmlFormAction): JSXNode => {
+		const on = entry === pressed;
+		return (
+			<ActionButton
+				id={id}
+				label={entry.label}
+				title={on ? enterTitle(entry.label) : entry.label}
+				tone={on ? "accent" : undefined}
+				keys={on ? confirmKbd() : undefined}
+			/>
+		);
+	};
 	return (
 		<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
 			{props.remaining !== undefined ? (
@@ -455,7 +479,8 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				/>
 			) : null}
 			<spacer grow={1} />
-			<ActionButton id="cancel" label="Cancel" title="Cancel" />
+			{model.actions.map(action => pickableButton(`${ACTION_ACT}${action.id}`, action))}
+			{pickableButton("cancel", CANCEL_ENTRY)}
 			{noteKeys ? (
 				<ActionButton
 					id="note"
@@ -467,8 +492,8 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 			<ActionButton
 				id="submit"
 				label="Submit"
-				tone="accent"
-				title={enterSubmits ? `Submit  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}` : "Submit"}
+				tone={pressed ? undefined : "accent"}
+				title={enterSubmits ? enterTitle("Submit") : "Submit"}
 				keys={enterSubmits ? confirmKbd() : undefined}
 			/>
 		</row>

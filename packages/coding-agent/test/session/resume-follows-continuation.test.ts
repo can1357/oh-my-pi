@@ -5,7 +5,11 @@ import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import {
+	findRpcOpenSessionTarget,
+	openRpcSession,
+	type RpcOpenSessionSession,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { findSessionContinuation, type SessionContinuation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -255,7 +259,8 @@ async function rpcOpens(): Promise<string[]> {
 		newSession: async () => true,
 		switchSession: async (sessionPath: string) => switchedTo.push(sessionPath) > 0,
 	} as unknown as RpcOpenSessionSession;
-	expect((await openRpcSession(host, tempDir.path())).resumed).toBe(true);
+	const target = await findRpcOpenSessionTarget(host, { sessionDir: tempDir.path() });
+	expect((await openRpcSession(host, target)).resumed).toBe(true);
 	return switchedTo;
 }
 
