@@ -1013,7 +1013,10 @@ public static class Pager {
 			SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, (&raw mut characters).cast(), 0);
 		}
 		assert!((1..=20).contains(&per_notch), "the test needs 1 to 20 wheel lines per notch");
-		assert!(characters > 0, "the test needs horizontal wheel scrolling enabled");
+		assert!(
+			(1..=273).contains(&characters) || characters == u32::MAX,
+			"the test needs 1 to 273 wheel characters per notch, or page scrolling"
+		);
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
 		assert!(window::wait_for_foreground(list.other, Duration::from_secs(2)).unwrap());
@@ -1095,7 +1098,7 @@ public static class Pager {
 		assert_eq!(mixed[ACROSS], pinned[ACROSS]);
 		assert_eq!(mixed[OFFSET], pinned[OFFSET] + f64::from(per_notch));
 		assert!(mixed[CALLS] > pinned[CALLS]);
-		scroll(x, y, (0.0, 27_300.0), None).unwrap();
+		scroll(x, y, (0.0, f64::from(273 / per_notch) * 100.0), None).unwrap();
 		let end = list.state();
 		assert!(end[OFFSET] > moved[OFFSET]);
 		let error = scroll(x, y, (0.0, 100.0), None).unwrap_err();
@@ -1142,6 +1145,12 @@ public static class Pager {
 		}
 		assert!((1..=20).contains(&per_notch), "the test needs 1 to 20 wheel lines per notch");
 		assert!(characters > 0, "the test needs horizontal wheel scrolling enabled");
+		let horizontal_notches = if characters == u32::MAX {
+			273
+		} else {
+			273 / characters
+		};
+		assert!(horizontal_notches > 0, "the test needs at most 273 wheel characters per notch");
 		pager.post(FRONT);
 		assert!(window::wait_for_foreground(pager.window, Duration::from_secs(2)).unwrap());
 		let request = Request::Capture {
@@ -1159,7 +1168,7 @@ public static class Pager {
 			target,
 			x,
 			y,
-			dx: 27_300.0,
+			dx: f64::from(horizontal_notches) * 100.0,
 			dy: 100.0,
 			takeover: Takeover::new(None, None),
 			reply: flume::unbounded().0,
