@@ -79,6 +79,7 @@ export class RpcPromptResults {
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
+	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
 
@@ -88,9 +89,11 @@ export class RpcPromptResults {
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
 	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
 	 *   prompt's own message is not tracked (see {@link queued}).
-	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused or aborted before
-	 *   dispatch, or its queued message taken back): no `agent_end` follows, so the host re-checks
-	 *   session settlement here.
+	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
+	 *   allowing the settle watcher to mark activity when `false` is reported.
+	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused, aborted before
+	 *   dispatch, completed locally, failed, or its queued message taken back): no `agent_end` follows,
+	 *   so the host re-checks session settlement here.
 	 */
 	constructor(
 		session: SessionSettleState,
@@ -99,6 +102,7 @@ export class RpcPromptResults {
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
 			isQueued?: (message: AgentMessage) => boolean;
+			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
 		},
 	) {
@@ -107,6 +111,7 @@ export class RpcPromptResults {
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
 		this.#isQueued = hooks?.isQueued;
+		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
 
@@ -166,11 +171,13 @@ export class RpcPromptResults {
 	/** The prompt was handled locally without an agent turn. */
 	completeLocal(ticket: RpcPromptTicket): void {
 		this.#report(ticket, false, { status: "completed" });
+		this.#settledWithoutRun?.();
 	}
 
 	/** The prompt failed before reaching the agent. */
 	fail(ticket: RpcPromptTicket, message: string): void {
 		this.#report(ticket, false, { status: "error", error: { message, retryable: false } });
+		this.#settledWithoutRun?.();
 	}
 
 	/**
@@ -263,7 +270,7 @@ export class RpcPromptResults {
 				id: ticket.id,
 				agentInvoked,
 				status: outcome.status,
-				sessionSettled: isSessionSettled(this.#session, this.#scheduledTurn),
+				sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
 			};
 			if (outcome.error) frame.error = outcome.error;
 			this.#output(frame);
