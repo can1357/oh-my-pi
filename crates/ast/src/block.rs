@@ -1454,9 +1454,21 @@ mod tests {
 		(comparisons, none_verdicts)
 	}
 
+	/// The language turns of the corpus sample, over and over: two `.rs`, one
+	/// `.ts` and one `.py` (0 is `.rs`, 1 `.ts`, 2 `.py`). In sorted path order
+	/// the 49 `.rs` candidates of 64 KiB or less nearly fill the budget alone,
+	/// since `crates/` sorts first. On 8079c28c3803 the stride sample this
+	/// replaced took 10 `.ts`, 1 `.py` and 37 `.rs` files, and these turns take
+	/// 21, 4 and 40, none fewer than before.
+	const SAMPLE_TURNS: [usize; 4] = [0, 0, 1, 2];
+
 	/// Repository `.ts` / `.py` / `.rs` sources, sorted for determinism. With a
-	/// budget, files are taken on a stride so the sample spans the whole tree
-	/// instead of one directory, skipping anything over 64 KiB.
+	/// budget, the candidates are the files whose path hashes to a multiple of
+	/// 38 ([`path_hash`]). They are taken by language in [`SAMPLE_TURNS`], each
+	/// language in hash order, and those up to 64 KiB are kept while they still
+	/// fit, so no one language takes the budget first. Non-candidate additions
+	/// do not change the sample. An added candidate can consume budget and
+	/// displace later picks, especially near 64 KiB.
 	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
 		let root = Path::new("../..").canonicalize().expect("repository root");
 		let opts = omp_xfs::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
@@ -1486,24 +1498,65 @@ mod tests {
 		let Some(budget) = byte_budget else {
 			return files;
 		};
-		let stride = (files.len() / 240).max(1);
+		// Non-candidate additions do not change the sample. An added candidate
+		// can consume budget and displace later picks, especially near 64 KiB.
+		let mut by_language: [Vec<(u64, PathBuf)>; 3] = Default::default();
+		for path in files {
+			let hash = path_hash(path.strip_prefix(&root).expect("walked under the root"));
+			if !hash.is_multiple_of(38) {
+				continue;
+			}
+			let language = match path.extension().and_then(std::ffi::OsStr::to_str) {
+				Some("rs") => 0,
+				Some("ts") => 1,
+				_ => 2,
+			};
+			by_language[language].push((hash, path));
+		}
+		let mut queues = by_language.map(|mut candidates| {
+			candidates.sort(); // hash order; two paths with one hash in path order
+			candidates.into_iter()
+		});
 		let mut picked = Vec::new();
 		let mut used = 0;
-		for path in files.iter().step_by(stride) {
-			let Ok(meta) = std::fs::metadata(path) else {
-				continue;
-			};
-			let len = meta.len() as usize;
-			if len == 0 || len > 64 * 1024 {
-				continue;
+		loop {
+			let mut took = false;
+			for language in SAMPLE_TURNS {
+				let Some((_, path)) = queues[language].next() else {
+					continue;
+				};
+				took = true;
+				let Ok(meta) = std::fs::metadata(&path) else {
+					continue;
+				};
+				let len = meta.len() as usize;
+				if len == 0 || len > 64 * 1024 || used + len > budget {
+					continue;
+				}
+				used += len;
+				picked.push(path);
 			}
-			if used + len > budget {
+			if !took {
 				break;
 			}
-			used += len;
-			picked.push(path.clone());
 		}
 		picked
+	}
+
+	/// FNV-1a 64 of a repository-relative path, its components joined by `/`,
+	/// so a file hashes the same on every platform and in every run.
+	fn path_hash(rel: &Path) -> u64 {
+		const PRIME: u64 = 0x0100_0000_01b3;
+		let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+		for (i, part) in rel.components().enumerate() {
+			if i > 0 {
+				hash = (hash ^ u64::from(b'/')).wrapping_mul(PRIME);
+			}
+			for &byte in part.as_os_str().as_encoded_bytes() {
+				hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+			}
+		}
+		hash
 	}
 
 	fn sweep_corpus(files: &[PathBuf]) -> (usize, usize) {
