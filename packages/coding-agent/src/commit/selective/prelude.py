@@ -74,7 +74,15 @@ def _make_commit():
             return details["patch"] if details else text
 
         async def commit(
-            self, subject, body=None, *, fixes=None, amend=False, no_verify=False, silent=False
+            self,
+            subject,
+            body=None,
+            *,
+            fixes=None,
+            amend=False,
+            no_verify=False,
+            allow_empty=False,
+            silent=False,
         ):
             if isinstance(fixes, (int, str)):
                 fixes = [fixes]
@@ -86,6 +94,7 @@ def _make_commit():
                     "fixes": fixes,
                     "amend": amend or None,
                     "noVerify": no_verify or None,
+                    "allowEmpty": allow_empty or None,
                 },
                 silent,
             )
