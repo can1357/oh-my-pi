@@ -296,6 +296,19 @@ describe("YieldTool", () => {
 			await expect(submission).rejects.toThrow(/Send `data` as the object itself/);
 		});
 
+		it("does not prescribe an array when malformed JSON-string data could match an object branch", async () => {
+			const tool = makeTool({
+				anyOf: [
+					{ type: "array", items: { type: "number" } },
+					{ type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+				],
+			});
+			const submission = tool.execute("call-malformed-union-data", { data: '{"n":4}}' });
+			await expect(submission).rejects.toThrow(/`data`.*decoded value.*not a JSON string/);
+			const corrected = await tool.execute("call-corrected-union-data", { data: { n: 4 } });
+			expect(corrected.details).toMatchObject({ status: "success", data: { n: 4 } });
+		});
+
 		it("arg validation serializes object payloads for string-typed output fields", () => {
 			const tool = makeTool({ type: "object", properties: { summary: { type: "string" } }, required: ["summary"] });
 			expect(

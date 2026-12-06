@@ -12,9 +12,10 @@ import {
 	sanitizeSchemaForStrictMode,
 	tryEnforceStrictSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
-import { errorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
+import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
+import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
@@ -117,24 +118,27 @@ function parseJsonEncodedValue(value: string): { parsed: true; value: unknown } 
 	}
 }
 
-function formatMalformedJsonHint(value: string, error: unknown, expectedTypes: readonly string[]): string {
+function renderMalformedJsonHint(value: string, error: unknown, expectedTypes: readonly string[] | undefined): string {
 	const start = value.search(/\S/);
 	const first = value[start];
 	if (first !== "{" && first !== "[") return "";
 
 	const end = jsonContainerEnd(value, start);
-	let reason: string;
+	let trailingPreview: string | undefined;
 	// The balanced prefix is only checked to diagnose trailing input, never adopted.
 	if (end !== -1 && end < value.length && tryParseJson(value.slice(0, end)) !== null) {
 		const previewEnd = end + 32;
-		const preview = `${JSON.stringify(value.slice(end, previewEnd))}${previewEnd < value.length ? "…" : ""}`;
-		reason = `a complete JSON value ends at character ${end}, and extra characters follow: ${preview}`;
-	} else {
-		reason = errorMessage(error);
+		trailingPreview = `${JSON.stringify(value.slice(end, previewEnd))}${previewEnd < value.length ? "…" : ""}`;
 	}
 	const shape = first === "{" ? "object" : "array";
-	const expectedShape = expectedTypes.includes(shape) ? shape : shape === "object" ? "array" : "object";
-	return ` \`data\` arrived as a JSON string that does not parse (${reason}). Send \`data\` as the ${expectedShape} itself, not a JSON string.`;
+	const expectedShape =
+		expectedTypes && (expectedTypes.includes(shape) ? shape : shape === "object" ? "array" : "object");
+	return prompt.render(yieldMalformedJsonHint, {
+		expectedShape,
+		trailingOffset: end,
+		trailingPreview,
+		parseError: trailingPreview === undefined ? getErrorMessage(error) : undefined,
+	});
 }
 
 /**
@@ -654,14 +658,20 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 							? " Send one element per call."
 							: "";
 					if (jsonParseFailure && typeof data === "string") {
-						const expectedTypes = sectionFailure.issues.find(
+						const typeIssue = sectionFailure.issues.find(
 							({ path, keyword, expectedTypes }) =>
 								path.length === 0 &&
 								keyword === "type" &&
 								(expectedTypes?.includes("object") || expectedTypes?.includes("array")),
-						)?.expectedTypes;
-						if (expectedTypes)
-							jsonStringHint = formatMalformedJsonHint(data, jsonParseFailure.error, expectedTypes);
+						);
+						if (typeIssue) {
+							// A failed union branch cannot prescribe the shape of the resubmission.
+							jsonStringHint = renderMalformedJsonHint(
+								data,
+								jsonParseFailure.error,
+								typeIssue.fromUnionBranch ? undefined : typeIssue.expectedTypes,
+							);
+						}
 					}
 					throw new Error(
 						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
