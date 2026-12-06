@@ -7,9 +7,10 @@ import type {
 	UsageLimit,
 	UsageProvider,
 	UsageReport,
+	UsageUnit,
 	UsageWindow,
 } from "../usage";
-import { buildUsageAmount, parseIsoTimestamp, usageStatus } from "./shared";
+import { buildUsageAmount, parseIsoTimestamp, percentUsageAmount, usageStatus } from "./shared";
 
 const DEFAULT_BASE_URL = "https://api.mistral.ai/v1";
 
@@ -46,28 +47,33 @@ async function fetchMistralJson(
 	}
 }
 
-/** Maps one allowance bucket to a USD-unit limit; empty or shapeless records read as absent. */
-function budgetLimit(args: { id: string; label: string; detail: unknown }): UsageLimit | null {
+/** Maps one allowance bucket to a limit; empty or shapeless records read as absent. */
+function budgetLimit(args: { id: string; label: string; detail: unknown; unit: UsageUnit }): UsageLimit | null {
 	if (!isRecord(args.detail) || !Object.keys(args.detail).length) return null;
-	const pct = Math.min(Math.max(toNumber(args.detail.usage_percentage) ?? 0, 0), 100);
-	const total = Math.max(toNumber(args.detail.initial_budget) ?? 0, 0);
-	const used = Math.round(total * pct) / 100;
+	const pctRaw = toNumber(args.detail.usage_percentage);
+	if (pctRaw === undefined) return null;
+	const pct = Math.min(Math.max(pctRaw, 0), 100);
+	const total = toNumber(args.detail.initial_budget);
+	if (args.unit === "usd" && total === undefined) return null;
+	const limit = Math.max(total ?? 0, 0);
+	const used = Math.round(limit * pct) / 100;
 	const resetsAt = parseIsoTimestamp(args.detail.reset_at);
-	const window: UsageWindow | undefined = resetsAt
-		? { id: "monthly", label: "Monthly", resetsAt }
-		: undefined;
+	const window: UsageWindow | undefined = resetsAt ? { id: "monthly", label: "Monthly", resetsAt } : undefined;
 	return {
 		id: args.id,
 		label: args.label,
 		scope: { provider: "mistral", ...(window ? { windowId: window.id } : {}) },
 		...(window ? { window } : {}),
-		amount: buildUsageAmount({
-			used,
-			limit: total,
-			remaining: Math.max(total - used, 0),
-			usedFraction: pct / 100,
-			unit: "usd",
-		}),
+		amount:
+			args.unit === "usd"
+				? buildUsageAmount({
+						used,
+						limit,
+						remaining: Math.max(limit - used, 0),
+						usedFraction: pct / 100,
+						unit: "usd",
+					})
+				: percentUsageAmount(pct),
 		status: usageStatus(pct / 100),
 	};
 }
@@ -85,16 +91,20 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	]);
 	if (!budget || !isRecord(budget.payload)) return null;
 
+	const currency =
+		[budget.payload.vibe_budget, budget.payload.api_budget]
+			.map(detail =>
+				isRecord(detail) && typeof detail.currency === "string" && detail.currency ? detail.currency : undefined,
+			)
+			.find(present => present !== undefined) ?? "USD";
+	// Renderers hard-code `$` for `unit: "usd"`; non-USD accounts fall back to percent so the glyph stays honest.
+	const unit: UsageUnit = currency.toUpperCase() === "USD" ? "usd" : "percent";
 	const limits = [
-		budgetLimit({ id: "mistral:vibe-budget", label: "Vibe Budget", detail: budget.payload.vibe_budget }),
-		budgetLimit({ id: "mistral:api-budget", label: "API Budget", detail: budget.payload.api_budget }),
+		budgetLimit({ id: "mistral:vibe-budget", label: "Vibe Budget", detail: budget.payload.vibe_budget, unit }),
+		budgetLimit({ id: "mistral:api-budget", label: "API Budget", detail: budget.payload.api_budget, unit }),
 	].filter(limit => limit !== null);
 	if (limits.length === 0) return null;
 
-	const currency =
-		[budget.payload.vibe_budget, budget.payload.api_budget]
-			.map(detail => (isRecord(detail) && typeof detail.currency === "string" && detail.currency ? detail.currency : undefined))
-			.find(present => present !== undefined) ?? "USD";
 	const planName =
 		subscription && isRecord(subscription.payload) && typeof subscription.payload.plan_name === "string"
 			? subscription.payload.plan_name
