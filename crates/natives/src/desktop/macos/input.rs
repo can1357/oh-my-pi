@@ -4366,14 +4366,14 @@ fn report_scroll(
 	mut wait: impl FnMut(Duration) -> CoreResult<()>,
 ) -> CoreResult<()> {
 	let (wheel_x, wheel_y) = quartz_scroll_deltas(dx, dy)?;
-	let steps = wheel_steps_within(wheel_x, wheel_y, MAX_REPORT_WHEEL_EVENTS);
-	if steps.is_empty() {
+	let mut steps = wheel_steps_iter(wheel_x, wheel_y, MAX_REPORT_WHEEL_EVENTS).peekable();
+	if steps.peek().is_none() {
 		return Ok(());
 	}
 	before_post()?;
 	aim()?;
 	wait(TAP_HOLD)?;
-	for (index, (wheel_x, wheel_y)) in steps.into_iter().enumerate() {
+	for (index, (wheel_x, wheel_y)) in steps.enumerate() {
 		if index > 0 {
 			wait(WHEEL_STEP_GAP)?;
 		}
@@ -5703,6 +5703,11 @@ fn wheel_steps(dx: i32, dy: i32) -> Vec<(i32, i32)> {
 
 /// [`wheel_steps`] with at most `max_events` events.
 fn wheel_steps_within(dx: i32, dy: i32, max_events: u32) -> Vec<(i32, i32)> {
+	wheel_steps_iter(dx, dy, max_events).collect()
+}
+
+/// Lazily splits a pixel scroll into at most `max_events` wheel events.
+fn wheel_steps_iter(dx: i32, dy: i32, max_events: u32) -> impl Iterator<Item = (i32, i32)> {
 	let count = dx
 		.unsigned_abs()
 		.max(dy.unsigned_abs())
@@ -5710,12 +5715,10 @@ fn wheel_steps_within(dx: i32, dy: i32, max_events: u32) -> Vec<(i32, i32)> {
 		.min(max_events);
 	// `index <= count` keeps each share between 0 and `total`, so it fits i32.
 	let share =
-		|total: i32, index: u32| (i64::from(total) * i64::from(index) / i64::from(count)) as i32;
-	(0..count)
-		.map(|index| {
-			(share(dx, index + 1) - share(dx, index), share(dy, index + 1) - share(dy, index))
-		})
-		.collect()
+		move |total: i32, index: u32| (i64::from(total) * i64::from(index) / i64::from(count)) as i32;
+	(0..count).map(move |index| {
+		(share(dx, index + 1) - share(dx, index), share(dy, index + 1) - share(dy, index))
+	})
 }
 
 fn held_flags(keys: &[KeyName]) -> CGEventFlags {
