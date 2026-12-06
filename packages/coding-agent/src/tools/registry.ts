@@ -196,6 +196,11 @@ export interface ToolSession {
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
 	 */
 	tuiTranscript?: boolean;
+	/**
+	 * A top-level print run (`-p`, `--mode json`); false for interactive, RPC, ACP, and subagent
+	 * sessions. See `CreateAgentSessionOptions.printMode`.
+	 */
+	printMode?: boolean;
 	/** Whether this session has begun disposal. */
 	isDisposed?: () => boolean;
 	/**
@@ -323,8 +328,8 @@ export interface ToolSession {
 	taskDepth?: number;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
-	 * assignment is blocked on a job or service, instead of steering it away
-	 * from back-to-back waits like a top-level session.
+	 * assignment is blocked on an owed reply, instead of steering it away from
+	 * back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
 	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */

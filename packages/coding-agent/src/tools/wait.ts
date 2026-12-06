@@ -11,6 +11,7 @@ import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
+import waitElapsedTemplate from "../prompts/tools/wait-elapsed.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -26,25 +27,26 @@ import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgAsyncPrintWake, cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
- * Windows (ms) a blocking wait gives its first wake before it returns with
- * nothing new under `wait.idleTimeout: ladder` (the default; a job or service
- * wait otherwise takes the configured window, or none, every time; a reply or
- * parent wait always takes these). The first idle wait hands the agent its turn back early while
- * work warms up; a back-to-back idle wait means it has nothing else to do, so
- * it takes the top window, and keeps taking it while the waits stay
- * back-to-back. The top-level interactive session skips the floor on job
- * waits: an early return there can only end its turn, one more request
- * than blocking until the result. Every idle return re-reads the whole prompt, and each one is a
- * request. Without a known prompt-cache lifetime, the top window stays inside
- * the shortest (5-minute) prompt-cache lifetime; when the session tracks a
- * longer cache lifetime (see {@link waitTopMs}), both job/service waits and
- * reply/parent waits stretch to `ttlMs - margin` (capped at 30m) so idle
- * returns still hit a warm cache with far fewer requests per hour of waiting
- * (live job progress still streams to the UI via `onUpdate` every 500ms).
+ * Windows (ms) a blocking wait for a reply or a parent's message gives its
+ * first wake before it returns with nothing new. The first idle wait hands the
+ * agent its turn back early while the agent asked works; a back-to-back idle
+ * wait means it has nothing else to do, so it takes the top window, and keeps
+ * taking it while the waits stay back-to-back. A wait on the caller's own jobs
+ * or services takes the top window from the start under
+ * `wait.idleTimeout: ladder` (the default; it otherwise takes the configured
+ * window, or none): an agent waits only with nothing else to do, so an early
+ * return could only send it into another wait, one more request than blocking
+ * until the result. Every idle return re-reads the whole prompt, and each one
+ * is a request. Without a known prompt-cache lifetime, the top window stays
+ * inside the shortest (5-minute) prompt-cache lifetime; when the session
+ * tracks a longer cache lifetime (see {@link waitTopMs}), both job/service
+ * waits and reply/parent waits stretch to `ttlMs - margin` (capped at 30m) so
+ * idle returns still hit a warm cache with far fewer requests per hour of
+ * waiting (live job progress still streams to the UI via `onUpdate` every 500ms).
  */
 const WAIT_LADDER_MS = [5_000, 240_000] as const;
 const WAIT_TOP_RUNG = WAIT_LADDER_MS.length - 1;
@@ -74,7 +76,7 @@ function waitTopMs(entry: PromptCacheEntry | undefined): number {
 	return Math.min(Math.max(entry.ttlMs - WAIT_CACHE_MARGIN_MS, floor), WAIT_TOP_MAX_MS);
 }
 
-/** Back-to-back waits that each elapsed with nothing new. */
+/** Back-to-back reply or parent waits that each elapsed with nothing new. */
 interface IdleStreak {
 	/** When the latest elapsed wait returned. */
 	endedAt: number;
@@ -258,29 +260,32 @@ function noReplyText(replies: PendingReplies): string {
 	return "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.";
 }
 
+/** What an elapsed wait was for: the caller's jobs, its services, a reply, or its parent's next message (`parent`). */
+type ElapsedKind = { kind: "job" | "service" | "reply" } | { kind: "parent"; parent: string };
+
 /**
- * The line an elapsed wait reports: the window it spent, then what to do once
+ * The text an elapsed wait reports: the window it spent, then what to do once
  * nothing else is left. A bare still-running snapshot reads as an empty
- * result, and agents then start `sleep` jobs to block for longer. Every result
- * and message starts the next turn of an `endTurn` caller (see
- * `ToolSession.tuiTranscript`), so it is told to end its turn, unless agents
- * stay blocked on it with nothing left to wake it (`blocking`, see
- * `stalledWaiters`): those are named instead. Any other caller is told to wait
- * again right away, which takes the top window (a minute away from `wait`
- * restarts at the first window).
+ * result, and agents then start `sleep` jobs to block for longer. A caller
+ * whose next turn the awaited results and messages start (`endTurn`) is told
+ * to end its turn, unless agents stay blocked on it with nothing left to wake
+ * it (`blocking`, see `stalledWaiters`): those are named instead. Any other
+ * caller is told to wait again right away, which takes the top window.
  */
 function elapsedReport(
-	what: string,
+	what: ElapsedKind,
 	span: { ms: number; topMs: number },
 	endTurn: boolean,
 	blocking: readonly string[],
 ): string {
-	const next = !endTurn
-		? `Nothing else left? Call \`wait\` again right away: it then blocks up to ${formatDuration(span.topMs)}.`
-		: blocking.length > 0
-			? `${idList(blocking)} is waiting on you, and nothing will wake you once your turn ends: message it first, or start a job that does what it waits for.`
-			: "Nothing else left? End your turn: results and messages start your next one.";
-	return `${what} within ${formatDuration(span.ms)}. ${next}`;
+	return prompt.render(waitElapsedTemplate, {
+		kind: what.kind,
+		parent: what.kind === "parent" ? what.parent : "",
+		window: formatDuration(span.ms),
+		top: formatDuration(span.topMs),
+		endTurn,
+		blocking: blocking.length > 0 ? idList(blocking) : "",
+	});
 }
 
 /** Whether `session` has the `wait` tool active, so prompts may point blocked callers at it. */
@@ -300,11 +305,11 @@ export function hasWaitTool(session: ToolSession): boolean {
  * blocks on agents (subagents' jobs, the agents asked, the parent), a wait
  * holds on them in `AgentAwaits`, which their own waits and turn ends read.
  * With nothing new, a wait returns after a window from {@link WAIT_LADDER_MS}:
- * the first for a first idle wait (the top for the interactive session's job
- * waits), the top for each back-to-back one. A job or service wait follows
- * `wait.idleTimeout` instead when set: one fixed window, or (`none`) no window,
- * blocking until a job or service finishes, a message arrives, or the call is
- * interrupted. A
+ * a job or service wait the top one; a reply or parent wait the first for a
+ * first idle wait, the top for each back-to-back one. A job or service wait
+ * follows `wait.idleTimeout` instead when set: one fixed window, or (`none`) no
+ * window, blocking until a job or service finishes, a message arrives, or the
+ * call is interrupted. A
  * direct message arriving mid-wait ends any wait. Messages never ride in the wait's result: each one
  * reaches the caller as a user turn right after it (see `handOffMail`).
  * A progress note, or a broadcast leg from a peer, asks the caller nothing, so
@@ -330,7 +335,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	#idle: IdleStreak | undefined;
 	/** The top-level interactive session: every result and message starts its next turn, so it ends its turn instead of waiting. */
 	readonly #endTurn: boolean;
-	/** A `/tan` fork runs one assignment: an idle wait keeps waiting while that assignment is blocked. */
+	/**
+	 * Results of the caller's own jobs and services start its next turn: the
+	 * interactive session, or a print run that stays open for them
+	 * (`async.printWake`, `--wait-async`). Such a caller ends its turn instead of
+	 * waiting on them.
+	 */
+	readonly #resultsWake: boolean;
+	/** A `/tan` fork runs one assignment: an idle reply wait keeps waiting while that assignment is blocked. */
 	readonly #tanFork: boolean;
 	#description = "";
 	/** The `wait.idleTimeout` value {@link #description} was rendered for. */
@@ -338,6 +350,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	constructor(private readonly session: ToolSession) {
 		this.#endTurn = session.tuiTranscript === true;
+		this.#resultsWake = this.#endTurn || (session.printMode === true && cfgAsyncPrintWake.get(session.settings));
 		this.#tanFork = session.tanFork === true;
 	}
 
@@ -346,10 +359,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (idleTimeout !== this.#descriptionFor) {
 			this.#description = prompt.render(waitDescription, {
 				endTurn: this.#endTurn,
+				resultsWake: this.#resultsWake,
 				subagent: (this.session.taskDepth ?? 0) > 0,
 				ladder: idleTimeout === "ladder",
 				untilNews: idleTimeout === "none",
 				longest: formatDuration(typeof idleTimeout === "number" ? idleTimeout : WAIT_LADDER_MS[WAIT_TOP_RUNG]),
+				replyLongest: formatDuration(WAIT_LADDER_MS[WAIT_TOP_RUNG]),
 			});
 			this.#descriptionFor = idleTimeout;
 		}
@@ -372,7 +387,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			// drain path below, which this call must run to consume the wake.
 			if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
 		}
-		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
+		// Any wait ends a reply wait's idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
 		const registry = this.session.agentRegistry;
@@ -523,7 +538,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs.length);
+		const span = this.#idleSpan(replyWait, streak);
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
 		const asked = initialReplies?.from ?? [];
 		// Only the parent can end this wait, and the caller asked it nothing.
@@ -658,11 +673,12 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					settledAtEntry,
 				});
 				if (wake === "timeout" && span) {
-					// The report is one text block (`buildJobResult`); the timeout line joins it.
+					// The report is one text block (`buildJobResult`); the timeout line joins it. Waiting on its own
+					// jobs is what an agent with nothing else to do is told to do: no idle streak, no reminder.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
-					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
-					const text = `${report}\n\n${elapsedReport("No job finished", span, this.#endTurn, blocking)}`;
-					return this.#elapsed({ ...result, content: [{ type: "text", text }] }, span.ms, streak);
+					const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, this.#resultsWake);
+					const text = `${report}\n\n${elapsedReport({ kind: "job" }, span, this.#resultsWake, blocking)}`;
+					return { ...result, content: [{ type: "text", text }] };
 				}
 				// A finished service is news even while every watched job still runs.
 				if (wake !== "service") return result;
@@ -670,22 +686,20 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return woke;
 			}
 			if (wake === "timeout" && span) {
-				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning);
-				const text = replyWait
-					? elapsedReport(
-							parentOnly ? `No message from \`${asked[0]}\`` : "No reply",
-							span,
-							this.#endTurn,
-							blocking,
-						)
-					: `${elapsedReport("No service finished", span, this.#endTurn, blocking)} Read proc:// for status.`;
+				const endTurn = replyWait ? this.#endTurn : this.#resultsWake;
+				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, endTurn);
+				const what: ElapsedKind = !replyWait
+					? { kind: "service" }
+					: parentOnly
+						? { kind: "parent", parent: asked[0]! }
+						: { kind: "reply" };
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
-					content: [{ type: "text", text }],
+					content: [{ type: "text", text: elapsedReport(what, span, endTurn, blocking) }],
 					details: { op: "wait", jobs: [] },
 					useless: true,
 				};
-				return this.#elapsed(result, span.ms, streak);
+				return replyWait ? this.#elapsed(result, span.ms, streak) : result;
 			}
 			return {
 				content: [
@@ -707,36 +721,34 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/**
 	 * The window a wait blocks with nothing new before it returns, and the top
 	 * window its elapsed report promises the next wait; `undefined` when only
-	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
-	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * news ends it. A job or service wait follows `wait.idleTimeout`, taking the
+	 * top window at once under the ladder; a reply or parent wait always takes
+	 * the ladder from its floor, since it also ends once no agent asked can
+	 * still answer.
 	 */
-	#idleSpan(
-		replyWait: boolean,
-		streak: IdleStreak | undefined,
-		jobCount: number,
-	): { ms: number; topMs: number } | undefined {
+	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined): { ms: number; topMs: number } | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout };
-		const rung = streak || (this.#endTurn && jobCount > 0) ? WAIT_TOP_RUNG : 0;
+		const rung = streak || !replyWait ? WAIT_TOP_RUNG : 0;
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: rung === WAIT_TOP_RUNG ? topMs : WAIT_LADDER_MS[rung], topMs };
 	}
 
 	/**
-	 * Agents blocked on an `endTurn` caller that nothing wakes once its turn
-	 * ends (see `stalledWaiters`): no job of its own that can settle without it
-	 * (a subagent's job whose subagent waits on it cannot), no live service, and
-	 * no other wake of its session. Empty for any other caller, or when
-	 * something will wake it.
+	 * Agents blocked on a caller told to end its turn (`endTurn`) that nothing
+	 * wakes once its turn ends (see `stalledWaiters`): no job of its own that
+	 * can settle without it (a subagent's job whose subagent waits on it
+	 * cannot), no live service, and no other wake of its session. Empty when the
+	 * caller is told to wait again, or when something will wake it.
 	 */
 	#blockedOnIdleCaller(
 		messaging: WaitMessaging | undefined,
 		jobs: readonly AsyncJob[],
 		serviceRunning: boolean,
+		endTurn: boolean,
 	): string[] {
-		if (!this.#endTurn || !messaging || serviceRunning) return [];
+		if (!endTurn || !messaging || serviceRunning) return [];
 		const { registry, senderId } = messaging;
 		if (jobs.some(job => !job.agentId || !registry.awaits.blocksOn(job.agentId, senderId, 0))) return [];
 		if (this.session.hasWakeAfterTurn?.()) return [];
@@ -744,9 +756,10 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	}
 
 	/**
-	 * End a wait whose window elapsed with nothing new: extend the idle streak
-	 * and, once the streak holds a second wait, append the reminder to get on with
-	 * work that does not need the result instead of waiting again.
+	 * End a reply or parent wait whose window elapsed with nothing new: extend
+	 * the idle streak and, once the streak holds a second wait, append the
+	 * reminder to get on with work that does not need the answer instead of
+	 * waiting again.
 	 */
 	#elapsed(
 		result: AgentToolResult<CoordinationDetails>,
@@ -759,7 +772,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		if (!streak) return result;
 		const notice = prompt.render(this.#tanFork ? waitIdleForkTemplate : waitIdleTemplate, {
 			waited: formatDuration(waitedMs),
-			endTurn: this.#endTurn,
+			resultsWake: this.#resultsWake,
 		});
 		return { ...result, content: [...result.content, { type: "text", text: notice }] };
 	}
