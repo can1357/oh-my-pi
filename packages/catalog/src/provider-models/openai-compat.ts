@@ -5689,11 +5689,27 @@ function nanoUsdPerMillion(value: unknown, fallback: number): number {
 	return nano !== undefined && nano >= 0 ? nano / 1_000_000_000 : fallback;
 }
 
-/** Effort ladder from a `reasoning_efforts` list (`none`, `low`, `high`, `max`); without `none`/`off`, thinking stays on. */
+/**
+ * Effort ladder from a `reasoning_efforts` list (`none`, `low`, `high`, `max`,
+ * etc.); without `none`/`off`, thinking stays on. Only unserved `medium`/`xhigh`
+ * step up to `high`/`max` so advertised efforts always stay wire-exact.
+ */
 function mapUncensoredLabsThinking(levels: unknown[]): ThinkingConfig | undefined {
 	const efforts = parseWireEfforts(levels);
 	if (efforts.length === 0) return undefined;
-	return { mode: "effort", efforts, requiresEffort: !levels.includes("none") && !levels.includes("off") };
+	const effortMap: Partial<Record<Effort, string>> = {};
+	if (!efforts.includes(Effort.Medium) && efforts.includes(Effort.High)) {
+		effortMap[Effort.Medium] = Effort.High;
+	}
+	if (!efforts.includes(Effort.XHigh) && efforts.includes(Effort.Max)) {
+		effortMap[Effort.XHigh] = Effort.Max;
+	}
+	return {
+		mode: "effort",
+		efforts,
+		requiresEffort: !levels.includes("none") && !levels.includes("off"),
+		...(Object.keys(effortMap).length > 0 && { effortMap }),
+	};
 }
 
 /**
@@ -5712,16 +5728,26 @@ function mapUncensoredLabsModel(
 	const levels = Array.isArray(entry.reasoning_efforts) ? entry.reasoning_efforts : undefined;
 	const thinking = levels ? mapUncensoredLabsThinking(levels) : model.thinking;
 	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
-	const compat: OpenAICompat | undefined =
-		levels !== undefined
-			? {
-					...model.compat,
-					trustExplicitThinkingOnly: true,
-					...(thinking !== undefined && {
-						reasoningDisableMode: thinking.requiresEffort ? "lowest-effort" : "none-effort",
-					}),
-				}
-			: model.compat;
+	let compat = model.compat;
+	if (levels !== undefined) {
+		const {
+			reasoningEffortMap: _inheritedMap,
+			omitReasoningEffort: _inheritedOmit,
+			...baseCompat
+		} = model.compat ?? {};
+		const wireExactEfforts: Partial<Record<Effort, string>> | undefined =
+			thinking !== undefined
+				? Object.fromEntries(thinking.efforts.map(effort => [effort, effort] as const))
+				: undefined;
+		compat = {
+			...baseCompat,
+			trustExplicitThinkingOnly: true,
+			...(thinking !== undefined && {
+				reasoningDisableMode: thinking.requiresEffort ? "lowest-effort" : "none-effort",
+				reasoningEffortMap: wireExactEfforts,
+			}),
+		};
+	}
 	return {
 		...model,
 		...(compat !== undefined && { compat }),
@@ -5740,10 +5766,11 @@ function mapUncensoredLabsModel(
 }
 
 /**
- * UncensoredLabs model manager. Anonymous `/v1/models` serves the public
- * catalog while a Bearer key restricts results to the key's model allowlist,
- * so discovery is authoritative and cached per key; without live discovery the
- * seed rows from `rules/providers/uncensoredlabs.kdl` are served.
+ * UncensoredLabs model manager. Keyed `/v1/models` restricts results to the
+ * API key's model allowlist, so runtime discovery requires a key, is
+ * authoritative, and caches per key and base URL; without a key or when
+ * offline, the curated seed rows from `rules/providers/uncensoredlabs.kdl` are
+ * served.
  */
 export function uncensoredlabsModelManagerOptions(
 	config?: SimpleProviderConfig,
@@ -5755,6 +5782,7 @@ export function uncensoredlabsModelManagerOptions(
 			providerId: "uncensoredlabs",
 			defaultBaseUrl,
 			config,
+			requireApiKey: true,
 			skipPublishedEffortLadders: true,
 			dynamicModelsAuthoritative: true,
 			dynamicCostAuthoritative: true,
