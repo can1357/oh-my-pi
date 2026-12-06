@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed pasting a content digest such as `sha256:<hex>` or a session's `blob:sha256:<hash>` ref, a `host:port` address, or a version string opening the "Secret detected" dialog and hiding it from the model as an ephemeral secret
+- Fixed pasting a content digest such as `sha256:<hex>` or a session's `blob:sha256:<hash>` ref, a `host:port` address, or a version string opening the "Secret detected" dialog and hiding it from the model as an ephemeral secret ([#21993](https://github.com/can1357/oh-my-pi/pull/21993) by [@yyydddkkk](https://github.com/yyydddkkk))
 
 ## [19.4.6] - 2026-12-06
 
