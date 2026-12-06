@@ -2725,6 +2725,13 @@
 					"$ref": "#/$defs/InterruptMode",
 					"default": "immediate"
 				},
+				"continueShortcuts": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`."
+				},
 				"sessionFile": {
 					"type": "string"
 				},
