@@ -18,6 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { isAdvisorCard } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -1115,13 +1116,26 @@ describe("AgentSession advisor toggle", () => {
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
 			// The model-visible prompt carries the same resolved budget.
 			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
+			// Keep the primary idle after a final answer so accepted concerns become
+			// visible cards without starting another model request.
+			session.agent.replaceMessages([advisorMessage(0, 0)]);
+			const notes = Array.from({ length: budget }, (_, index) => `${prefix} note ${index + 1}`);
 			tool.beginUpdate(true);
-			for (let i = 1; i <= budget + 1; i++) {
-				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
-				expect(JSON.stringify(result.content)).toContain(
-					i > budget ? "budget is spent" : "Queued for the end of the turn",
-				);
+			for (const [index, note] of notes.entries()) {
+				await tool.execute(`${prefix}-${index + 1}`, { note, severity: "concern" });
 			}
+			const rejected = await tool.execute(`${prefix}-${budget + 1}`, {
+				note: `${prefix} note ${budget + 1}`,
+				severity: "concern",
+			});
+			expect(JSON.stringify(rejected.content)).toContain("budget is spent");
+			await session.waitForIdle();
+
+			// The first concern wakes the finished run and lands with the continuation; the rest are
+			// preserved as cards. The contract is the delivery count and the set of notes.
+			const delivered = session.messages.filter(isAdvisorCard).map(message => String(message.content));
+			expect(delivered).toHaveLength(notes.length);
+			for (const note of notes) expect(delivered.some(content => content.includes(note))).toBe(true);
 		};
 
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 2);
