@@ -91,7 +91,7 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgSpellingAutocomplete } from "../settings";
+import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
@@ -2630,6 +2630,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					steeringMode: session.steeringMode,
 					followUpMode: session.followUpMode,
 					interruptMode: session.interruptMode,
+					continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 					sessionFile: session.sessionFile,
 					sessionId: session.sessionManager.getSessionId(),
 					sessionName: session.sessionName,

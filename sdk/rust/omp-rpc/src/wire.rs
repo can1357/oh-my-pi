@@ -3139,6 +3139,9 @@ pub struct SessionState {
 	pub follow_up_mode: QueueMode,
 	#[serde(rename = "interruptMode", default = "default_session_state_interrupt_mode")]
 	pub interrupt_mode: InterruptMode,
+	/// Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.
+	#[serde(rename = "continueShortcuts", default, skip_serializing_if = "Option::is_none")]
+	pub continue_shortcuts: Option<Vec<String>>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(rename = "sessionName", default, skip_serializing_if = "Option::is_none")]

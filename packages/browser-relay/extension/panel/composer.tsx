@@ -110,8 +110,8 @@ interface Attachment {
 
 type TabMode = { kind: "follow" } | { kind: "pinned"; tab: TabContext } | { kind: "none" };
 
-/** Messages that mean "continue", as in omp's composer. */
-const CONTINUE: ReadonlySet<string> = new Set([".", "c"]);
+/** omp's continue shortcuts on hosts that don't report `continueShortcuts`. */
+const DEFAULT_CONTINUE_SHORTCUTS: readonly string[] = [".", "c"];
 
 /** What the composer needs from the app. */
 export interface ComposerProps {
@@ -243,6 +243,7 @@ export function Composer(props: ComposerProps): ReactNode {
 	const uiRequest = canPrompt ? (snapshot?.uiRequest ?? null) : null;
 	const queued = snapshot?.state?.queuedMessageCount ?? 0;
 	const currentModel = snapshot?.state?.model ?? null;
+	const continueShortcuts = snapshot?.state?.continueShortcuts ?? DEFAULT_CONTINUE_SHORTCUTS;
 	// The picker hangs off the model chip, so switching needs a current model to show.
 	const canSwitchModel = session?.pickModels !== undefined && session.setModel !== undefined && currentModel !== null;
 	const thinking = session?.setThinkingLevel !== undefined ? snapshot?.thinking : undefined;
@@ -474,7 +475,7 @@ export function Composer(props: ComposerProps): ReactNode {
 			!options.followUp &&
 			ready.length === 0 &&
 			content.shortcutIds.length === 0 &&
-			CONTINUE.has(content.display)
+			continueShortcuts.includes(content.display)
 		) {
 			props.onResume();
 			editor.clear();
