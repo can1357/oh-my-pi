@@ -125,6 +125,11 @@ interface SessionWindow {
 export interface ReplayOptions {
 	/** Keep an inline dock that has already reached the bottom at the same terminal size. */
 	readonly preserveDock?: boolean;
+	/**
+	 * The dock gave up rows for good (a dismissed panel): replay only if the next inline frame would
+	 * hold them as blank rows over a dock at the bottom; the replay lets the dock leave the bottom.
+	 */
+	readonly ifHeld?: boolean;
 }
 
 /** Options of a {@link TermBackend}. */
@@ -520,6 +525,10 @@ export class TermBackend {
 	/** Blocks the retirement in the frame being composed moves into history (separators may ask). */
 	readonly #retiring = new Set<UiNode>();
 	#nextPin: Pin | undefined;
+	/** A {@link ReplayOptions.ifHeld} replay awaits the next inline frame's decision. */
+	#releaseHeld = false;
+	/** The owed replay releases a dock held at the bottom instead of keeping it there. */
+	#unpin = false;
 	#nextHistoryId = 1;
 	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
@@ -656,6 +665,11 @@ export class TermBackend {
 
 	/** Clear and replay the screen, optionally keeping the dock of the same transcript anchored. */
 	replayHistory(options?: ReplayOptions): void {
+		if (options?.ifHeld) {
+			this.#releaseHeld = true;
+			this.requestRender();
+			return;
+		}
 		const pin = this.#pin;
 		this.#driver.resetDisplay();
 		// resetDisplay invalidates this display synchronously; a fresh display starts without a pin.
@@ -841,7 +855,10 @@ export class TermBackend {
 			if (replay || pending.last) this.#historyTail = pending.last;
 			this.#pending = undefined;
 			this.#frontierChecked = undefined;
-			if (replay) this.#replay = false;
+			if (replay) {
+				this.#replay = false;
+				this.#unpin = false;
+			}
 			// What became eligible while the batch waited retires in the next frame.
 			this.requestRender();
 		}
@@ -1126,6 +1143,9 @@ export class TermBackend {
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor, fullscreen: session.rows };
 		}
+		// Decided by the first inline frame: a fullscreen layer leaves the normal screen as it was.
+		const release = this.#releaseHeld;
+		this.#releaseHeld = false;
 		if (this.#window) this.#leavePointerWindow();
 		if (!flush) this.#anchor = undefined;
 
@@ -1455,12 +1475,24 @@ export class TermBackend {
 			const written = history ? history.rows.length : 0;
 			const natural = viewport.length + dockRows;
 			// An internal replay starts at row zero. Keep a dock that already reached the bottom
-			// there even if the replacement transcript is short. A display reset discards the pin.
-			const pinned = !resized && pin.bottom && (!replay || dockRows > 0);
+			// there even if the replacement transcript is short, unless the replay releases it (a dismissed
+			// panel). A display reset discards the pin.
+			// A replay this frame already owes releases the dock itself.
+			if (release && replay) this.#unpin = true;
+			const pinned = !resized && pin.bottom && (!replay || (dockRows > 0 && !this.#unpin));
 			const bottom = pinned || below + written + natural >= height;
 			// History written under a viewport at the bottom scrolls it: the rows it covered shrink by as much.
 			const hold = pinned ? Math.min(height, (replay ? height : pin.rows) - written) : 0;
-			if (bottom && dockRows > 0) while (viewport.length + dockRows < hold) viewport.push("");
+			if (bottom && dockRows > 0) {
+				// Rows a dismissed panel vacated would stay blank until something grows into them:
+				// replaying history moves the dock up against the transcript instead.
+				if (release && !replay && viewport.length + dockRows < hold) {
+					this.#requestReplay();
+					this.#unpin = true;
+					this.requestRender();
+				}
+				while (viewport.length + dockRows < hold) viewport.push("");
+			}
 			if (!bottom) free = Math.max(0, height - (below + written) - (viewport.length + dockRows));
 			// The rows from the viewport's top down: a shrunk viewport keeps its top (only a dock pads it down).
 			const held = !fresh && pin.bottom ? Math.min(height, pin.span - written) : 0;

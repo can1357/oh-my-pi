@@ -164,6 +164,16 @@ describe("InteractiveMode loop auto-submit", () => {
 		expect(mode.statusLine.facts().loop).toBeUndefined();
 	});
 
+	it("replaces an active loop's prompt with /loop <prompt>; a bare /loop turns it off", async () => {
+		await mode.handleLoopCommand("3");
+		mode.setLoopPrompt("first body");
+		expect(await mode.handleLoopCommand("second body")).toBe("second body");
+		expect(mode.loopModeEnabled).toBe(true);
+		expect(mode.loopPrompt).toBe("second body");
+		expect(await mode.handleLoopCommand("")).toBeUndefined();
+		expect(mode.loopModeEnabled).toBe(false);
+	});
+
 	describe("continue condition", () => {
 		// A halted iteration never ran, so `/loop 3 --until ...` keeps all 3 remaining.
 		it("disables the loop without submitting or spending budget when the condition halts", async () => {
