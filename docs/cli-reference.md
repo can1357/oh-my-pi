@@ -146,6 +146,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off).                                                                                 |
 | `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
 | `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
+| `--no-web-search`          | Disable the `web_search` tool for this run (overrides `web_search.enabled`).                                                                                                                         |
 | `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
@@ -227,6 +228,7 @@ Related flags for headless runs:
 - `--max-time <duration>` — bound the run.
 - `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
+- `--no-web-search` — keep the model on local sources by removing the `web_search` tool.
 
 Print mode does not exit while the run's background jobs (`bash` or `task`
 calls run asynchronously, or slow calls auto-backgrounded) are still running:

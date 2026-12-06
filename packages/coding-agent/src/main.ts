@@ -165,7 +165,7 @@ import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
 import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
-import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode, cfgWebSearchEnabled } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -1882,6 +1882,7 @@ export async function runRootCommand(
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
+		if (parsedArgs.noWebSearch) cfgWebSearchEnabled.override(settingsInstance, false);
 		if (isRpcMode(parsedArgs.mode)) applyProtocolDefaults("rpc", settingsInstance);
 		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
 

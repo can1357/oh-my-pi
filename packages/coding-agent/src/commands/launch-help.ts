@@ -95,6 +95,7 @@ export const launchHelp = {
 			description: "Restrict auxiliary services to the active model's provider (not a network firewall)",
 		}),
 		"no-lsp": Flags.boolean({ description: "Disable LSP tools, formatting, and diagnostics" }),
+		"no-web-search": Flags.boolean({ description: "Disable the web_search tool for this run" }),
 		"no-pty": Flags.boolean({ description: "Disable PTY-based interactive bash execution" }),
 		tools: Flags.string({
 			description:
