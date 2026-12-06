@@ -98,6 +98,37 @@ describe("queued builtins", () => {
 	});
 });
 
+test("queued /plan prompt is dispatched once and keeps its loop continuation armed", async () => {
+	const slashText = "/plan investigate";
+	const { ctx, helpers } = makeBuiltinCtx([{ text: slashText, mode: "followUp" }]);
+	ctx.loopPrompt = slashText;
+	ctx.composer.clearDraft = mock(() => {});
+	const pendingPrompt = Promise.withResolvers<boolean>();
+	const requests: string[] = [];
+	ctx.session.prompt = mock(async text => {
+		requests.push(text);
+		return text === "investigate" ? pendingPrompt.promise : true;
+	});
+	ctx.handlePlanModeCommand = mock(async rest => {
+		// The real mode handler schedules its prompt and returns true before
+		// the turn finishes; replay must consume the command without parking it.
+		void ctx.session.prompt(rest!);
+		return true;
+	});
+
+	try {
+		await helpers.flushCompactionQueue({ willRetry: false });
+
+		expect(ctx.handlePlanModeCommand).toHaveBeenCalledWith("investigate", undefined);
+		expect(requests).toEqual(["investigate"]);
+		expect(ctx.pauseLoop).not.toHaveBeenCalled();
+		expect(ctx.loopPrompt).toBe(slashText);
+		expect(ctx.compactionQueuedMessages).toEqual([]);
+	} finally {
+		pendingPrompt.resolve(true);
+	}
+});
+
 describe("flushCompactionQueue loop parking", () => {
 	test.each([
 		["all-slash", [{ text: "/void-cmd", mode: "steer" }]],

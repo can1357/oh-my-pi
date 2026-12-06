@@ -11,6 +11,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { PromptFollowUp } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -73,6 +74,7 @@ export interface PromptOptionsLike {
 	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
+	onAccepted?: () => void;
 }
 
 type SubmissionInput = {
@@ -80,6 +82,8 @@ type SubmissionInput = {
 	richText?: readonly RichTextPart[];
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	followUps?: PromptFollowUp[];
+	onAccepted?: () => void;
 };
 
 function stubSession() {
@@ -115,6 +119,7 @@ function stubSession() {
 		})),
 		getQueuedMessages: vi.fn(() => ({ steering: [] as string[], followUp: [] as string[], liveSteered: 0 })),
 		prewarmModelConnection: vi.fn(),
+		maybeStartTitleGeneration: vi.fn(),
 		subscribe: vi.fn((listener: (event: { type: string }) => void) => {
 			listeners.push(listener);
 			return () => listeners.splice(listeners.indexOf(listener), 1);
@@ -219,6 +224,8 @@ export function createInputContext<C extends object = object, S extends object =
 		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => {}),
 		showError: vi.fn((_message: string) => {}),
 		showWarning: vi.fn((_message: string) => {}),
+		notifyComposerStash: vi.fn(),
+		cancelComposerStashNotice: vi.fn(),
 		showModelSelector: vi.fn(),
 		showDebugSelector: vi.fn(),
 		showHistorySearch: vi.fn(),
