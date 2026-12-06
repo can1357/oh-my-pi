@@ -2200,6 +2200,12 @@ const MAX_WHEEL_STEP: u32 = 30;
 /// Upper bound on the wheel events of one scroll, which keeps the wheel train
 /// under about 0.6 s; beyond 1200 px the events grow instead.
 const MAX_WHEEL_EVENTS: u32 = 40;
+/// Upper bound on the wheel events of one iPhone Mirroring scroll, whose
+/// device moves each event only so far: up to 6000 px goes out in steps of at
+/// most 30 px per axis, about 3.3 s of paced waits under the input lease. A
+/// longer scroll keeps 200 events, some of them over 30 px per axis, which
+/// the phone was not measured with.
+const MAX_REPORT_WHEEL_EVENTS: u32 = 200;
 /// Pacing between the wheel events of one scroll, roughly one 60 Hz frame
 /// like a physical wheel's detents.
 const WHEEL_STEP_GAP: Duration = Duration::from_millis(16);
@@ -4143,6 +4149,18 @@ fn background_scroll(
 	// the event reaches the process.
 	post_hover(source, pid, wid, window, x, y)?;
 	control::wait(Duration::from_millis(12))?;
+	post_background_wheel(source, pid, wid, window, x, y, (wheel_x, wheel_y))
+}
+
+fn post_background_wheel(
+	source: &CGEventSource,
+	pid: libc::pid_t,
+	wid: u32,
+	window: &DesktopWindow,
+	x: f64,
+	y: f64,
+	(wheel_x, wheel_y): (i32, i32),
+) -> CoreResult<()> {
 	let event = CGEvent::new_scroll_wheel_event2(
 		Some(source),
 		CGScrollEventUnit::Pixel,
@@ -4222,9 +4240,18 @@ fn report_pointer(
 		PointerEvent::Scroll { x, y, dx, dy } => {
 			primed(awaiting_primer, (pid, wid), before_post, prime, || {
 				report_scroll(
+					dx,
+					dy,
 					before_post,
-					|| post(CGEventType::LeftMouseUp, x, y, 1),
-					|| background_scroll(source, pid, wid, window, x, y, dx, dy),
+					|| {
+						post(CGEventType::LeftMouseUp, x, y, 1)?;
+						post_hover(source, pid, wid, window, x, y)?;
+						control::wait(Duration::from_millis(12))
+					},
+					|wheel_x, wheel_y| {
+						post_background_wheel(source, pid, wid, window, x, y, (wheel_x, wheel_y))
+					},
+					control::wait,
 				)
 			})
 		},
@@ -4326,18 +4353,34 @@ fn report_taps(
 	Ok(())
 }
 
-/// A [`report_pointer`] scroll: `aim` moves the device's pointer, then
-/// `scroll` posts; each first passes `before_post`.
+/// A [`report_pointer`] scroll: aim once, then post the distance as wheel
+/// events of at most `MAX_WHEEL_STEP` pixels (the device moves one event
+/// only so far) for up to `MAX_REPORT_WHEEL_EVENTS` of them, 6000 px, larger
+/// events beyond that, checking the target before every post.
 fn report_scroll(
+	dx: f64,
+	dy: f64,
 	before_post: impl Fn() -> CoreResult<()>,
 	aim: impl FnOnce() -> CoreResult<()>,
-	scroll: impl FnOnce() -> CoreResult<()>,
+	mut scroll: impl FnMut(i32, i32) -> CoreResult<()>,
+	mut wait: impl FnMut(Duration) -> CoreResult<()>,
 ) -> CoreResult<()> {
+	let (wheel_x, wheel_y) = quartz_scroll_deltas(dx, dy)?;
+	let mut steps = wheel_steps_iter(wheel_x, wheel_y, MAX_REPORT_WHEEL_EVENTS).peekable();
+	if steps.peek().is_none() {
+		return Ok(());
+	}
 	before_post()?;
 	aim()?;
-	control::wait(TAP_HOLD)?;
-	before_post()?;
-	scroll()
+	wait(TAP_HOLD)?;
+	for (index, (wheel_x, wheel_y)) in steps.enumerate() {
+		if index > 0 {
+			wait(WHEEL_STEP_GAP)?;
+		}
+		before_post()?;
+		scroll(wheel_x, wheel_y)?;
+	}
+	Ok(())
 }
 
 /// A pointer event whose flags carry no modifiers: a `HIDSystemState` source
@@ -5655,19 +5698,27 @@ fn scroll_plan(dx: f64, dy: f64) -> CoreResult<Vec<(i32, i32)>> {
 /// event (iPhone Mirroring moves about 99 points however large it is); in the
 /// `AppKit` scroll views measured, per-event pixel deltas add up.
 fn wheel_steps(dx: i32, dy: i32) -> Vec<(i32, i32)> {
+	wheel_steps_within(dx, dy, MAX_WHEEL_EVENTS)
+}
+
+/// [`wheel_steps`] with at most `max_events` events.
+fn wheel_steps_within(dx: i32, dy: i32, max_events: u32) -> Vec<(i32, i32)> {
+	wheel_steps_iter(dx, dy, max_events).collect()
+}
+
+/// Lazily splits a pixel scroll into at most `max_events` wheel events.
+fn wheel_steps_iter(dx: i32, dy: i32, max_events: u32) -> impl Iterator<Item = (i32, i32)> {
 	let count = dx
 		.unsigned_abs()
 		.max(dy.unsigned_abs())
 		.div_ceil(MAX_WHEEL_STEP)
-		.min(MAX_WHEEL_EVENTS);
+		.min(max_events);
 	// `index <= count` keeps each share between 0 and `total`, so it fits i32.
 	let share =
-		|total: i32, index: u32| (i64::from(total) * i64::from(index) / i64::from(count)) as i32;
-	(0..count)
-		.map(|index| {
-			(share(dx, index + 1) - share(dx, index), share(dy, index + 1) - share(dy, index))
-		})
-		.collect()
+		move |total: i32, index: u32| (i64::from(total) * i64::from(index) / i64::from(count)) as i32;
+	(0..count).map(move |index| {
+		(share(dx, index + 1) - share(dx, index), share(dy, index + 1) - share(dy, index))
+	})
 }
 
 fn held_flags(keys: &[KeyName]) -> CGEventFlags {
@@ -10363,18 +10414,18 @@ mod tests {
 		.unwrap_err();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert_eq!(*posted.borrow(), [(down, 1), (up, 1)]);
-		// A scroll checks before its aiming release and again before it scrolls.
+		// A scroll checks before its aiming release and before each wheel event.
 		front.set(9);
 		let scrolled = std::cell::Cell::new(false);
 		let aim = || {
 			front.set(7);
 			Ok(())
 		};
-		let scroll = || {
+		let scroll = |_, _| {
 			scrolled.set(true);
 			Ok(())
 		};
-		let error = report_scroll(before_post, aim, scroll).unwrap_err();
+		let error = report_scroll(0.0, 600.0, before_post, aim, scroll, |_| Ok(())).unwrap_err();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(!scrolled.get(), "nothing scrolls once the user has the target");
 		let aimed = std::cell::Cell::new(false);
@@ -10382,9 +10433,106 @@ mod tests {
 			aimed.set(true);
 			Ok(())
 		};
-		let error = report_scroll(before_post, aim, || Ok(())).unwrap_err();
+		let error =
+			report_scroll(0.0, 600.0, before_post, aim, |_, _| Ok(()), |_| Ok(())).unwrap_err();
 		assert_eq!(error.code, ErrorCode::UserIntervened);
 		assert!(!aimed.get(), "no aiming release once the user has the target");
+	}
+
+	#[test]
+	fn report_scroll_aims_once_then_posts_the_requested_distance_in_paced_chunks() {
+		let posted = std::cell::RefCell::new(Vec::new());
+		report_scroll(
+			300.0,
+			600.0,
+			|| {
+				posted.borrow_mut().push(("check", 0, 0));
+				Ok(())
+			},
+			|| {
+				posted.borrow_mut().push(("aim", 0, 0));
+				Ok(())
+			},
+			|x, y| {
+				posted.borrow_mut().push(("wheel", x, y));
+				Ok(())
+			},
+			|gap| {
+				posted
+					.borrow_mut()
+					.push(("wait", i32::try_from(gap.as_millis()).unwrap(), 0));
+				Ok(())
+			},
+		)
+		.unwrap();
+		let mut expected = vec![("check", 0, 0), ("aim", 0, 0), ("wait", 60, 0)];
+		for index in 0..20 {
+			if index > 0 {
+				expected.push(("wait", 16, 0));
+			}
+			expected.push(("check", 0, 0));
+			expected.push(("wheel", -15, -30));
+		}
+		assert_eq!(posted.into_inner(), expected);
+	}
+
+	#[test]
+	fn report_scroll_stops_mid_train_and_keeps_long_distances_in_small_steps() {
+		use crate::desktop::error::ErrorCode;
+		let wheels = std::cell::Cell::new(0);
+		let error = report_scroll(
+			0.0,
+			300.0,
+			|| Ok(()),
+			|| Ok(()),
+			|_, _| {
+				wheels.set(wheels.get() + 1);
+				Ok(())
+			},
+			|gap| {
+				if gap == WHEEL_STEP_GAP {
+					Err(DesktopError::cancelled("cancelled"))
+				} else {
+					Ok(())
+				}
+			},
+		)
+		.unwrap_err();
+		assert_eq!(error.code, ErrorCode::Cancelled);
+		assert_eq!(wheels.get(), 1, "a cancel in the first gap stops the train after one event");
+		let mut steps = Vec::new();
+		report_scroll(
+			0.0,
+			6000.0,
+			|| Ok(()),
+			|| Ok(()),
+			|x, y| {
+				steps.push((x, y));
+				Ok(())
+			},
+			|_| Ok(()),
+		)
+		.unwrap();
+		assert_eq!(steps, vec![(0, -30); 200]);
+		// One pixel more still sums exactly, with one step over 30.
+		let longer = wheel_steps_within(0, -6001, MAX_REPORT_WHEEL_EVENTS);
+		assert_eq!(longer.iter().map(|&(_, y)| y).sum::<i32>(), -6001);
+		assert_eq!(longer.iter().map(|&(_, y)| y).min(), Some(-31));
+		assert_eq!(longer.len(), 200);
+		let mut posted = false;
+		report_scroll(
+			0.0,
+			0.0,
+			|| Ok(()),
+			|| {
+				posted = true;
+				Ok(())
+			},
+			|_, _| Ok(()),
+			|_| Ok(()),
+		)
+		.unwrap();
+		assert!(!posted, "a zero scroll aims nothing");
 	}
 
 	#[test]
