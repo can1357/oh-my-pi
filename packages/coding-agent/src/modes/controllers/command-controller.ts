@@ -254,7 +254,7 @@ export class CommandController {
 		const report = this.#report;
 		if (!report || report.sheet) return false;
 		this.#report = undefined;
-		this.ctx.shell.dock.slot("report").clear();
+		this.ctx.shell.dismissDock("report");
 		report.dispose();
 		return true;
 	}

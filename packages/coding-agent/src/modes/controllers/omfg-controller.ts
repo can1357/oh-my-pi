@@ -311,7 +311,7 @@ export class OmfgController {
 			request.abortController.abort();
 		}
 		request.panel.close();
-		this.ctx.shell.dock.slot("omfg").clear();
+		this.ctx.shell.dismissDock("omfg");
 	}
 
 	#isActiveRequest(request: OmfgRequest): boolean {
