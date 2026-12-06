@@ -19,7 +19,7 @@
 
 ### Fixed
 
-- Fixed a backgrounded bash call's card flickering between the shell visualization and the plain command on every job update, which made the fullscreen transcript jump when the two differed in height
+- Fixed the card of a bash command running in the background switching between the shell visualization and the plain command on every update, which made the fullscreen transcript jump ([#22036](https://github.com/can1357/oh-my-pi/pull/22036) by [@morali](https://github.com/morali))
 - Fixed ACP clients (such as Zed) listing an empty history entry for every new session that was never prompted; such sessions are now hidden from `session/list` and deleted on `session/close` ([#22033](https://github.com/can1357/oh-my-pi/pull/22033))
 - Fixed closing the `/btw`, `/omfg`, cleanse or command-report panel leaving a blank gap above the composer until the screen was redrawn
 - Eval `commit` accepts `allowEmpty: true` (`allow_empty=True` in Python) to create a new commit with HEAD's tree when nothing is selected; other staged work stays staged ([#21558](https://github.com/can1357/oh-my-pi/pull/21558) by [@JamieJ5926](https://github.com/JamieJ5926), fixes [#21463](https://github.com/can1357/oh-my-pi/issues/21463)).
