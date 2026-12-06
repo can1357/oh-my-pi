@@ -238,6 +238,20 @@ describe("retry fallback selector resolution", () => {
 		expect(resolveRetryFallbackChainKey(context, live, gemini, hint)).toBe(expected);
 	});
 
+	it("does not borrow another role's chain when the hinted role has none (#21588)", () => {
+		const model = gemini;
+		const context = createContext({ plan: ["openai/gpt-4o-mini"] }, { plan: base });
+		// The default role has no chain of its own: it must not adopt the
+		// plan role's chain just because they share the same model.
+		expect(resolveRetryFallbackChainKey(context, base, model, "default")).toBeUndefined();
+		// An explicit `default` chain still applies as the global fallback.
+		const withDefault = createContext(
+			{ plan: ["openai/gpt-4o-mini"], default: ["xai-oauth/grok-4.7"] },
+			{ plan: base, default: base },
+		);
+		expect(resolveRetryFallbackChainKey(withDefault, base, model, "default")).toBe("default");
+	});
+
 	it("uses the default chain when the live model matches no role primary (#12421)", () => {
 		const live = "openrouter/google/gemini-3.5-flash";
 		const context = createContext(

@@ -515,9 +515,15 @@ export function resolveRetryFallbackChainKey(
 	// models too), so it must not adopt that chain. They apply only through the
 	// explicit role hint above.
 	if (roleHint && Array.isArray(context.chains[roleHint])) return roleHint;
+	// A hinted role without its own chain (#21588, #13187) has not opted into
+	// fallbacks: never borrow another role's chain by model match. An explicit
+	// `default` chain still applies below, but a chain belonging to another
+	// role (e.g. `plan`) must not leak into this session.
+	const hintedRoleConfigured = roleHint === undefined || Array.isArray(context.chains[roleHint]);
 	let matchedRole: string | undefined;
 	let effortRole: string | undefined;
 	for (const key in context.chains) {
+		if (!hintedRoleConfigured) break;
 		if (isRetryFallbackModelKey(key) || isKindRole(key)) continue;
 		const kind = selectorMatchKind(
 			getRetryFallbackPrimarySelector(context, key),
