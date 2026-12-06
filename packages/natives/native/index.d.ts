@@ -1898,7 +1898,11 @@ export interface DesktopCapabilities {
   capturePermission: string
   inputPermission: string
   axPermission: string
-  displayCount: number
+  /**
+   * Displays capture and coordinate input can use; absent while the backend
+   * cannot tell yet: Wayland learns its monitor from the first capture.
+   */
+  displayCount?: number
   /**
    * The session is locked, or on Windows disconnected or on a secure
    * desktop. Linux reports `false`.
@@ -1984,6 +1988,13 @@ export interface DesktopDragResult {
    * [`DesktopFocusReturn`].
    */
   focusReturn?: DesktopFocusReturn
+  /**
+   * What the drag found about its outcome that it does not show by itself:
+   * on macOS, the value a web slider with no thumb position reads after the
+   * drag or after a press on its track at the path's end, and the
+   * straight-line value under the path's end when the two differ.
+   */
+  note?: string
 }
 
 /**
