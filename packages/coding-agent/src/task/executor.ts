@@ -294,8 +294,8 @@ function sameFields(a: object, b: object): boolean {
 	return true;
 }
 
-/** Events the run monitor tracks: the core loop events plus the session's `agent_pause`. */
-type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" }>;
+/** Events the run monitor tracks: the core loop events plus the session's `agent_pause` and `todo_reminder`. */
+type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" | "todo_reminder" }>;
 
 /** Event types the run monitor tracks for progress and output. */
 const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
@@ -310,6 +310,7 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 	"tool_execution_start",
 	"tool_execution_update",
 	"tool_execution_end",
+	"todo_reminder",
 ]);
 
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
@@ -1606,7 +1607,9 @@ interface SubagentRunMonitor {
 	lastAssistantSalvageText(): string | undefined;
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
-	 * further work started. Source for `yield`'s data-less finalize.
+	 * further work started. A todo reminder's reply that only reconciles the
+	 * list adds its closing prose to that report instead of replacing it.
+	 * Source for `yield`'s data-less finalize.
 	 */
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
@@ -1755,6 +1758,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	// Set by a todo reminder until the reply to it does work or closes. The
+	// reminder restarts a run the model had ended on its report: `todo` calls
+	// in the reply only reconcile the list with that report.
+	let answeringTodoReminder = false;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
@@ -2568,6 +2575,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
+						let reconciledTodos = false;
 						for (const block of messageContent) {
 							if (!isRecord(block)) continue;
 							if (block.type === "text" && typeof block.text === "string") {
@@ -2583,18 +2591,36 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 								}
 								continue;
 							}
-							if (isCursorExecResolved(block)) completedServerWork = true;
+							if (answeringTodoReminder && block.name === "todo") reconciledTodos = true;
+							else if (isCursorExecResolved(block)) completedServerWork = true;
 							else startedMoreWork = true;
 							turnText.length = 0;
 						}
-						// Locally runnable calls make all prose in or before this turn
-						// mid-work narration. Cursor exec-resolved calls already ran, so
-						// text after the last one is a report; without such text, prior
-						// prose predates that work and is invalidated.
-						const text = turnText.join("\n");
-						if (startedMoreWork) lastReportTurnText = undefined;
-						else if (text.trim()) lastReportTurnText = text;
-						else if (completedServerWork) lastReportTurnText = undefined;
+						// A failed attempt is retried, so a reminder reply that failed is
+						// still to come: it neither touches the report nor ends the reply.
+						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+						const failedAttempt = stopReason === "error" || stopReason === "aborted";
+						if (!(answeringTodoReminder && failedAttempt)) {
+							// Locally runnable calls make all prose in or before this turn
+							// mid-work narration. Cursor exec-resolved calls already ran, so
+							// text after the last one is a report; without such text, prior
+							// prose predates that work and is invalidated.
+							const text = turnText.join("\n");
+							const didWork = startedMoreWork || completedServerWork;
+							if (startedMoreWork) {
+								lastReportTurnText = undefined;
+							} else if (text.trim()) {
+								// A reminder reply that did no work stands by the report it
+								// follows: its closing prose adds to that report.
+								const standingReport = answeringTodoReminder && !didWork ? lastReportTurnText : undefined;
+								lastReportTurnText = standingReport === undefined ? text : `${standingReport}\n\n${text}`;
+							} else if (completedServerWork) {
+								lastReportTurnText = undefined;
+							}
+							// The reply ends at its first work or at its closing prose; an
+							// empty stop is retried like a failed attempt.
+							if (didWork || (text.trim() && !reconciledTodos)) answeringTodoReminder = false;
+						}
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
@@ -2647,6 +2673,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "agent_start":
 				pausedLoopCollected = false;
+				break;
+
+			case "todo_reminder":
+				answeringTodoReminder = true;
 				break;
 
 			case "agent_pause":

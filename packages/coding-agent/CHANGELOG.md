@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed an agent's report being replaced by its closing "marked the todo done" line when a todo reminder arrived after it reported
 
 ## [19.4.5] - 2026-12-05
 
