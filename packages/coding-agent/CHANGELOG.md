@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt, and drops the `todo` tool unless `--tools` names it ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes

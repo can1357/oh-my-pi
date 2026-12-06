@@ -1132,6 +1132,12 @@ export interface CreateAgentSessionOptions {
 	 */
 	tuiTranscript?: boolean;
 	/**
+	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
+	 * drops reader-facing chrome (LaTeX/color formatting, personality). RPC and ACP clients keep it.
+	 * Default: false.
+	 */
+	printMode?: boolean;
+	/**
 	 * Name the unnamed session from the operator's messages once each reply begins
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
 	 */
@@ -4882,6 +4888,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				model: getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(settings),
+				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),

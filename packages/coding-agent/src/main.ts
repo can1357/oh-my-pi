@@ -165,7 +165,7 @@ import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
 import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
-import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgTodoEnabled, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -1933,6 +1933,10 @@ export async function runRootCommand(
 			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
 			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
+		// A print run has no reader for a todo list: it only costs calls, unless `--tools` asks for it.
+		if (!isInteractive && !isProtocolMode && !parsedArgs.tools?.includes("todo")) {
+			cfgTodoEnabled.override(settingsInstance, false);
+		}
 		if (parsedArgs.externalThinking) cfgExternalThinking.override(settingsInstance, true);
 		if (parsedArgs.spinnerInterval !== undefined) {
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
@@ -2185,6 +2189,7 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
+				printMode: !isInteractive && !isProtocolMode,
 				autoTitle: isInteractive,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,

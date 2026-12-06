@@ -258,6 +258,10 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
 
+Print mode also leaves out the `todo` tool unless `--tools` names it, and the
+system prompt omits TUI-only guidance (visuals, LaTeX/color formatting, emoji
+reactions, personality).
+
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.
 
