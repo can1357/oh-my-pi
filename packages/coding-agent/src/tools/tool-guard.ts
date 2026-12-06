@@ -13,7 +13,6 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
-import * as path from "node:path";
 import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
 	type Answer,
@@ -33,15 +32,14 @@ import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" 
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
 import { isAskToolDetails } from "./details/ask";
-import { fileOrder, OBSERVED_BY } from "./earlier-calls";
-import { resolveShellDirectory, resolveToCwd } from "./path-utils";
+import { fileOrder } from "./earlier-calls";
+import { resolveToCwd } from "./path-utils";
 import {
 	cfgToolGuardAllowances,
 	cfgToolGuardAskedThreshold,
 	cfgToolGuardEnabled,
 	cfgToolGuardRiskThreshold,
 } from "./settings";
-import { extractLeadingCdTarget, isShellEnvironmentAssignment, lexShellCommand } from "./shell-tokenize";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -74,9 +72,6 @@ const BREAKER_FAILURES = 3;
 const BREAKER_COOLDOWN_MS = 5 * 60_000;
 /** A call's arguments beyond this tell the judge nothing more about what it does. */
 const CALL_CHARS = 6000;
-/** Characters of each script shown, and how many scripts one call shows. */
-const SCRIPT_CHARS = CALL_CHARS;
-const SCRIPTS_SHOWN = 3;
 /** The recent session shown, newest entries kept. */
 const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
@@ -93,29 +88,6 @@ const CONSENT_CHARS = 1000;
 /** Tools that need no judgement although they are not read-tier: a search sends only its query, and a
  * subagent's own calls pass the guard in its session. */
 const UNJUDGED_TOOLS = wordTable("web_search task");
-
-/** Directory changes: a script after one resolves in the directory it moves to. */
-const DIRECTORY_CHANGES = wordTable("cd pushd popd");
-const SCRIPT_WRAPPERS = wordTable("time nice timeout command sudo doas env nohup exec");
-
-const SHELLS = wordTable("sh bash zsh dash ksh ash fish");
-const INTERPRETER = /^(?:python[\d.]*|perl|ruby|node|php|pwsh)$/;
-/** Project tools whose `run` runs the rest as a command in the project's environment. */
-const RUNNERS = wordTable("uv poetry pipenv pdm hatch rye");
-/** JavaScript runtimes whose `run` (or a bare file operand) runs a file: `bun run ./x.ts`, `deno run x.ts`, `bun x.ts`. */
-const JS_RUNTIMES = wordTable("bun deno");
-const SCRIPT_SUFFIX = /\.(?:py|sh|js|mjs|cjs|ts|mts|cts|tsx|jsx|rb|pl)$/;
-/** Options that take a value before the script, per interpreter; any other option stands alone (`python -I -O`). */
-const SHELL_VALUE_OPTIONS = wordTable("-o +o -O +O");
-const PYTHON_VALUE_OPTIONS = wordTable("-W -X");
-const INCLUDE_VALUE_OPTIONS = wordTable("-I");
-const NO_VALUE_OPTIONS: WordTable = {};
-/** Node options that load a module before the script; a local file named there runs first. */
-const NODE_PRELOADS = wordTable("-r --require --import --loader --experimental-loader");
-/** A preload that names a file rather than a package (`./hook.js`, `/tmp/x.cjs`, `~/x.mjs`). Node resolves any other specifier (`dotenv/config`, `pkg/preload.js`, even `hook.js`) as a package in `node_modules`, never in the working directory. */
-const LOCAL_MODULE = /^(?:\.{0,2}\/|~\/)/;
-/** The system's own programs (`/usr/bin/env`), never shown as scripts. */
-const SYSTEM_TREES = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/System", "/nix", "/opt/homebrew"];
 
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
@@ -181,390 +153,34 @@ function stringArg(args: unknown, key: string): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
-/** `word` resolved against `base` (with `~/` as the home directory); undefined when it needs expansion. */
-function resolveWord(word: string, base: string): string | undefined {
-	if (/[$`*?{[]/.test(word)) return undefined;
-	if (word === "~" || word.startsWith("~/")) return path.join(os.homedir(), word.slice(1));
-	if (word.startsWith("~")) return undefined;
-	return path.resolve(base, word);
-}
-
-/** `env` options that take the next word as their value when nothing follows them in the word: GNU `-u NAME`, BSD `-P PATH`, `-L`/`-U USER`. */
-const ENV_VALUE_FLAGS = "uPLU";
-
-/**
- * How `env OPTION` moves where its command starts: `"unknown"` for `-C DIR` and `-S STRING`, which run the command
- * in another directory or from a split string the words do not show; otherwise how many following words it takes.
- */
-function envOperands(option: string): number | "unknown" {
-	if (option.startsWith("--")) {
-		if (longOption(option, ["--chdir", "--split-string"])) return "unknown";
-		return !option.includes("=") && longOption(option, ["--unset"]) ? 1 : 0;
-	}
-	for (let j = 1; j < option.length; j++) {
-		if (option[j] === "C" || option[j] === "S") return "unknown";
-		if (ENV_VALUE_FLAGS.includes(option[j])) return j === option.length - 1 ? 1 : 0;
-	}
-	return 0;
-}
-
-/** Leading assignments and read-only wrappers removed (`FOO=1 timeout 5 cat x` → `cat x`); empty when an `env` option hides where the command runs. */
-function unwrapCommand(words: string[], wrappers: WordTable): string[] {
-	let rest = words;
-	for (;;) {
-		while (rest.length > 0 && isShellEnvironmentAssignment(rest[0])) rest = rest.slice(1);
-		const name = rest[0];
-		if (name === undefined || !inTable(wrappers, name)) return rest;
-		rest = rest.slice(1);
-		while (rest.length > 0 && rest[0].startsWith("-")) {
-			const option = rest[0];
-			rest = rest.slice(1);
-			if (name === "env") {
-				const operands = envOperands(option);
-				if (operands === "unknown") return [];
-				rest = rest.slice(operands);
-			} else if (
-				(name === "nice" && option === "-n") ||
-				(name === "sudo" && (option === "-u" || option === "-g")) ||
-				(name === "timeout" &&
-					(option === "-k" ||
-						option === "-s" ||
-						(!option.includes("=") && longOption(option, ["--kill-after", "--signal"]))))
-			) {
-				rest = rest.slice(1);
-			}
-		}
-		if (name === "timeout" && rest.length > 0) rest = rest.slice(1);
-		if (name === "env") while (rest.length > 0 && isShellEnvironmentAssignment(rest[0])) rest = rest.slice(1);
-	}
-}
-
-/**
- * Whether `arg` names one of the long `options`, alone or with `=VALUE`. getopt takes any unambiguous prefix
- * (`--kill` for `--kill-after`), so every prefix counts, as does a longer name.
- */
-function longOption(arg: string, options: readonly string[]): boolean {
-	if (!arg.startsWith("--")) return false;
-	const name = arg.split("=", 1)[0];
-	if (name.length <= 2) return false;
-	return options.some(option => name.startsWith(option) || option.startsWith(name));
-}
-
-/**
- * A runner's words after its own options; `null` when an option may take the next word as its value
- * (`uv run --with ./pkg task.py`), so the call does not tell what runs. Only `--opt=VALUE` and an option followed
- * by another option are certain.
- */
-function afterRunnerOptions(args: string[]): string[] | null {
-	let i = 0;
-	while (i < args.length && args[i].startsWith("-")) {
-		const option = args[i++];
-		if (option === "--") break;
-		const next = args[i];
-		if (!option.includes("=") && next !== undefined && !next.startsWith("-")) return null;
-	}
-	return args.slice(i);
-}
-
-function scriptValueOptions(name: string, shell: boolean): WordTable {
-	if (shell) return SHELL_VALUE_OPTIONS;
-	if (name.startsWith("python")) return PYTHON_VALUE_OPTIONS;
-	return name === "perl" || name === "ruby" ? INCLUDE_VALUE_OPTIONS : NO_VALUE_OPTIONS;
-}
-
-/**
- * The files a simple command runs as code, as written: a node preload (`-r ./hook.js`) before its script. Code in the
- * call or a module is none; `null` when it runs a script the call does not tell, past an option whose value it may take.
- */
-function scriptFiles(words: string[]): string[] | null {
-	const command = unwrapCommand(words, SCRIPT_WRAPPERS);
-	const program = command[0];
-	if (program === undefined) return [];
-	const name = path.basename(program);
-	const args = command.slice(1);
-	// A sourced file (`source .env`) is often credentials; the judge reasons from the call text alone.
-	if (name === "source" || name === ".") return [];
-	if (inTable(RUNNERS, name) && args[0] === "run") {
-		const rest = afterRunnerOptions(args.slice(1));
-		if (rest === null || rest.length === 0) return rest;
-		return SCRIPT_SUFFIX.test(rest[0]) ? [rest[0]] : scriptFiles(rest);
-	}
-	if (inTable(JS_RUNTIMES, name)) {
-		// `bun run ./x.ts` and `bun ./x.ts` run the file; `bun run build` or `bun test` runs no file of its own.
-		let rest = afterRunnerOptions(args);
-		if (rest?.[0] === "run") rest = afterRunnerOptions(rest.slice(1));
-		if (rest === null) return null;
-		const file = rest[0];
-		return file !== undefined && (SCRIPT_SUFFIX.test(file) || file.includes("/")) ? [file] : [];
-	}
-	const shell = inTable(SHELLS, name);
-	if (!shell && !INTERPRETER.test(name)) return program.includes("/") ? [program] : [];
-	const valueOptions = scriptValueOptions(name, shell);
-	const files: string[] = [];
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "-") return files;
-		const option = arg.split("=", 1)[0];
-		const next = args[i + 1];
-		if (name === "node" && inTable(NODE_PRELOADS, option)) {
-			const value = option === arg ? args[++i] : arg.slice(option.length + 1);
-			if (value !== undefined && LOCAL_MODULE.test(value)) files.push(value);
-		} else if (inTable(valueOptions, arg)) {
-			i++;
-		} else if (!arg.startsWith("-") && !arg.startsWith("+")) {
-			files.push(arg);
-			return files;
-		} else if (arg.startsWith("--")) {
-			// A long option may take the next word as its value (`--check-hash-based-pycs always x.py`).
-			if (arg !== "--" && !arg.includes("=") && next !== undefined && !next.startsWith("-")) return null;
-		} else if (shell ? arg.slice(1).includes("c") : /[cemrE]/.test(arg.slice(1))) {
-			return files; // code in the call (`-c`, `-e`) or a module (`-m`)
-		}
-	}
-	return files;
-}
-
-/** Package managers that run the scripts of a package.json. */
-const PACKAGE_MANAGERS = wordTable("npm pnpm yarn bun");
-/** `npm run NAME` and its aliases. */
-const PACKAGE_RUN = wordTable("run run-script rum urn");
-/** Commands npm, pnpm and yarn carry out by running the package script they name (`npm t` runs `test`). */
-const PACKAGE_SCRIPT_COMMANDS: Record<string, string> = {
-	test: "test",
-	t: "test",
-	tst: "test",
-	start: "start",
-	stop: "stop",
-	restart: "restart",
-};
-/** Options that run the script of another package than the nearest one: a workspace, a prefix, a filter. */
-const PACKAGE_MOVING_OPTION = /^(?:-w|-ws|-C|-F|-r|--(?:workspaces?|prefix|dir|cwd|filter|recursive)(?:=.*)?)$/;
-
-/** A package script a command runs: `name` in the nearest package.json from `dir`; `null` for a script, of a package or a file, the call does not tell. */
-export interface PackageScript {
-	dir: string;
-	name: string | null;
-}
-
-/** The package script a simple command runs (`npm run build`, `npm test`); `null` when the call does not tell which, `undefined` when none. */
-function packageScript(words: string[]): string | null | undefined {
-	const command = unwrapCommand(words, SCRIPT_WRAPPERS);
-	const manager = path.basename(command[0] ?? "");
-	if (!inTable(PACKAGE_MANAGERS, manager)) return undefined;
-	const verb = command[1];
-	// `bun --watch x.ts` runs a file; bun's other commands run no package script.
-	if (verb === undefined || (manager === "bun" && verb.startsWith("-"))) return undefined;
-	// An option before the command can move the package or take the command as its value.
-	if (verb.startsWith("-")) return null;
-	let name: string | undefined;
-	let rest: string[];
-	if (inTable(PACKAGE_RUN, verb)) {
-		name = command[2];
-		// Bare `npm run` lists the scripts; `bun run ./x.ts` runs a file, shown as one.
-		if (name === undefined || (manager === "bun" && (SCRIPT_SUFFIX.test(name) || name.includes("/"))))
-			return undefined;
-		if (name.startsWith("-")) return null;
-		rest = command.slice(3);
-	} else {
-		// `bun test` is bun's own test runner.
-		name =
-			manager !== "bun" && Object.hasOwn(PACKAGE_SCRIPT_COMMANDS, verb) ? PACKAGE_SCRIPT_COMMANDS[verb] : undefined;
-		if (name === undefined) return undefined;
-		rest = command.slice(2);
-	}
-	const end = rest.indexOf("--");
-	const options = end === -1 ? rest : rest.slice(0, end);
-	return options.some(option => PACKAGE_MOVING_OPTION.test(option)) ? null : name;
-}
-
-/** Files a command writes by redirection or `tee`; a script it writes itself is shown in the call. */
-function writtenWords(segment: string[]): string[] {
-	const written: string[] = [];
-	for (let i = 0; i < segment.length; i++) {
-		const word = segment[i];
-		const redirect = /^\d*>>?(.*)$/.exec(word);
-		if (redirect) written.push(redirect[1] || (segment[i + 1] ?? ""));
-	}
-	if (segment[0] === "tee") written.push(...segment.slice(1).filter(arg => !arg.startsWith("-")));
-	return written;
-}
-
-/** Separators that run the next command in the shell the previous one left: `&&`, `;` and newlines. */
-const SEQUENTIAL = /^(?:&&|[;\n])*$/;
-
-/** Where `cd DIR`, `pushd DIR` or a bare `cd` moves from `base`; undefined for a move the call does not show (`cd -`, `popd`, a bare `pushd`, an expanded name). */
-function changedDirectory(command: string[], base: string): string | undefined {
-	const [name, ...args] = command;
-	let i = 0;
-	while (i < args.length && args[i].startsWith("-") && args[i] !== "-") {
-		if (args[i++] === "--") break;
-	}
-	const target = args[i];
-	if (name === "popd" || target === "-" || (target === undefined && name !== "cd")) return undefined;
-	return resolveWord(target ?? "~", base);
-}
-
-/**
- * The files a shell command runs as code (`python x.py`, `bash x.sh`, `./x`, `uv run x.py`), at most three. Sourced files are never read: they are often credentials.
- * A script after `cd DIR &&` resolves in DIR. Only scripts of the first command after any directory changes are shown: any
- * other command before a script may change it first (`cp x task.py`, `pip install`, another script).
- * The package scripts it runs (`npm run build`, `npm test`), at most three, go to `packageScripts`, with one entry whose
- * `name` is `null` for scripts the call does not tell: after another command, after a directory change the scanner cannot
- * follow (`cd -`, `popd`, a change inside a pipeline, group or `||`), or past an option that may take the next word.
- */
-export function scriptsRun(command: string, cwd: string, packageScripts: PackageScript[] = []): string[] {
-	const tokens = lexShellCommand(command);
-	const grouped = tokens.some(token => token.kind === "separator" && /[()]/.test(token.raw));
-	// Each simple command with the operators before and after it, split as `tokenizeShellSegments` splits.
-	const segments: { words: string[]; before: string; after: string }[] = [];
-	let words: string[] = [];
-	let before = "";
-	for (const token of tokens) {
-		if (token.kind === "word") {
-			if (token.value.length > 0) words.push(token.value);
-		} else if (/[\n;&|()]/.test(token.raw) && words.length > 0) {
-			const operators = token.raw.replace(/[ \t]/g, "");
-			// Bash's `>|` overwrites the file named next; the lexer splits it into a `>` word and a pipe.
-			if (operators === "|" && /^\d*>$/.test(words[words.length - 1])) continue;
-			segments.push({ words, before, after: operators });
-			words = [];
-			before = operators;
-		}
-	}
-	if (words.length > 0) segments.push({ words, before, after: "" });
-	let base: string | undefined = cwd;
-	// Set once a command other than a directory change runs: what a later script holds now may not be what runs.
-	let stale = false;
-	const note = (name: string | null): void => {
-		if (packageScripts.length >= SCRIPTS_SHOWN) return;
-		if (name === null && packageScripts.some(script => script.name === null)) return;
-		packageScripts.push({ dir: base ?? cwd, name });
-	};
-	const found: string[] = [];
-	for (const segment of segments) {
-		const plain =
-			segment.words[0] === "builtin" || segment.words[0] === "command" ? segment.words.slice(1) : segment.words;
-		if (base !== undefined && inTable(DIRECTORY_CHANGES, plain[0] ?? "")) {
-			const sequential = !grouped && SEQUENTIAL.test(segment.before) && SEQUENTIAL.test(segment.after);
-			base = sequential ? changedDirectory(plain, base) : undefined;
-			continue;
-		}
-		const dir = stale ? undefined : base;
-		const script = packageScript(segment.words);
-		if (script !== undefined) note(dir === undefined ? null : script);
-		const files = scriptFiles(segment.words);
-		if (files === null || (files.length > 0 && dir === undefined)) note(null);
-		else if (dir !== undefined) {
-			// A script this command overwrites first (`python task.py >| task.py`) holds nothing it will run.
-			const written = writtenWords(segment.words).map(word => resolveWord(word, dir));
-			for (const script of files) {
-				const file = resolveWord(script, dir);
-				if (file === undefined || written.includes(file) || found.includes(file)) continue;
-				if (SYSTEM_TREES.some(tree => file === tree || file.startsWith(`${tree}/`))) continue;
-				found.push(file);
-			}
-		}
-		stale = true;
-	}
-	return found.slice(0, SCRIPTS_SHOWN);
-}
-
-async function readScript(file: string): Promise<string> {
-	let bytes: Uint8Array;
-	try {
-		// A FIFO or device named as a script would block the read until a writer comes; only a file is read.
-		if (!(await fs.promises.stat(file)).isFile()) return "(not a regular file)";
-		bytes = await Bun.file(file)
-			.slice(0, SCRIPT_CHARS * 4)
-			.bytes();
-	} catch {
-		return "(no file there to read)";
-	}
-	if (bytes.includes(0)) return "(a compiled program)";
-	const text = new TextDecoder().decode(bytes);
-	return text.length > SCRIPT_CHARS ? `${text.slice(0, SCRIPT_CHARS)}\n[... the rest cut]` : text;
-}
-
-/** The largest package.json read for a script; one larger is not parsed. */
-const PACKAGE_JSON_BYTES = 1 << 20;
-
-/** What the judge sees of a package script: the lines of the nearest package.json that it and its `pre`/`post` scripts hold. */
-async function readPackageScript(script: PackageScript): Promise<JsonValue> {
-	const { name } = script;
-	if (name === null) {
-		return {
-			script: "(not told by the call)",
-			content: "(a script runs that the call does not name plainly, or that an earlier command may change first)",
-		};
-	}
-	let dir = script.dir;
-	for (;;) {
-		const manifest = path.join(dir, "package.json");
-		const stat = await fs.promises.stat(manifest).catch(() => undefined);
-		if (stat?.isFile())
-			return { path: manifest, script: name, content: await packageScriptLines(manifest, name, stat.size) };
-		const parent = path.dirname(dir);
-		if (parent === dir) return { script: name, content: "(no package.json found)" };
-		dir = parent;
-	}
-}
-
-async function packageScriptLines(manifest: string, name: string, size: number): Promise<string> {
-	if (size > PACKAGE_JSON_BYTES) return "(package.json too large to read)";
-	let scripts: unknown;
-	try {
-		scripts = (JSON.parse(await Bun.file(manifest).text()) as { scripts?: unknown } | null)?.scripts;
-	} catch {
-		return "(package.json does not parse)";
-	}
-	if (!scripts || typeof scripts !== "object") return `(no script "${name}" in it)`;
-	// `npm restart` runs `stop` and `start` when the package has no `restart` script.
-	const names = name === "restart" ? ["restart", "stop", "start"] : [name];
-	const lines: string[] = [];
-	for (const each of names) {
-		for (const key of [`pre${each}`, each, `post${each}`]) {
-			const body = Object.hasOwn(scripts, key) ? (scripts as Record<string, unknown>)[key] : undefined;
-			if (typeof body === "string") lines.push(`${key}: ${body}`);
-		}
-	}
-	if (lines.length === 0) return `(no script "${name}" in it)`;
-	const text = lines.join("\n");
-	return text.length > SCRIPT_CHARS ? `${text.slice(0, SCRIPT_CHARS)}\n[... the rest cut]` : text;
-}
-
 /**
  * Whether a call can do harm the approval layer does not judge, so the judge should see it. Every built-in `bash`
  * call is judged: its persistent shell can redefine any name the command uses (a function, an alias, `PATH`) and
- * carry environment and git config the guard cannot see, so no command text is safe on its own.
+ * carry environment and git config the guard cannot see, so no command text is safe on its own. A write is skipped
+ * only when every target it names stays in the session; one that names none (an image request to a provider, a
+ * notebook) is judged.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
 	if (call.toolName === "bash" && !call.extension) return true;
 	if (call.tier === "write") {
 		const targets = call.targets ?? [];
-		if (targets.length > 0) return targets.some(target => !staysInside(target, cwd));
-		// A write-tier tool without targets is judged unless it only keeps this session's own state.
-		return call.extension === true || !inTable(SESSION_STATE_TOOLS, call.toolName);
+		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
 	}
 	return true;
 }
 
 /**
  * The earlier calls of the batch that can change what the guard reads to judge `call`; `undefined` when none can.
- * A call it never judges reads nothing, and a write without targets only its arguments. A command's scripts are read
- * after the calls a command itself waits for. A write's targets resolve through links that only a command or a write
- * of the same or unknown files can leave or move.
+ * The guard reads a call's arguments and, for a write, where its targets resolve: through links that only a command
+ * or a write of the same or unknown files can leave or move.
  */
 function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolean) | undefined {
-	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return undefined;
-	if (call.tier === "exec" || (call.toolName === "bash" && !call.extension)) return OBSERVED_BY.exec;
-	if (!call.targets?.length) return undefined;
+	if (call.tier !== "write" || (call.toolName === "bash" && !call.extension) || !call.targets?.length)
+		return undefined;
 	const relinks = fileOrder("write", call.targets);
 	return earlier => earlier.effect !== "read" && relinks(earlier);
 }
-
-/** Write-tier tools without targets that change only the session's own state: its notebook, its context, and fresh temp images. */
-const SESSION_STATE_TOOLS = wordTable("context_notes new_context generate_image");
 
 /** Internal URLs that are the session's own artifacts (`local://`). */
 const SESSION_URL = /^local:\/\//;
@@ -580,26 +196,14 @@ function staysInside(target: string, cwd: string): boolean {
 	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
 }
 
-/** `command` and `builtin` before a leading `cd`: they run the same builtin, so the shell still moves. */
-const CD_WRAPPERS = /^(?:(?:command|builtin)[ \t]+)+(?=cd[ \t])/;
-
 /**
- * The directory a bash call's process runs in, as bash resolves it: its `cwd` (`~` expanded), moved by a leading
- * `cd DIR &&` / `cd DIR;`, also as `command cd` or `builtin cd` (bash hoists a bare one into the directory when no
- * `cwd` is given; with one, the shell starts there and then moves). A URL directory, or one that does not exist,
- * leaves the session's directory.
+ * The directory a bash call's process starts in, for host pressure: its `cwd` argument (`~` expanded). A URL
+ * directory, or one that does not exist, leaves the session's directory.
  */
-function processDirectory(command: string | undefined, runIn: string | undefined, cwd: string): string {
-	if (runIn?.includes("://")) return cwd;
-	const isDirectory = (dir: string): boolean => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
-	let dir = runIn ? resolveToCwd(runIn, cwd) : cwd;
-	if (!isDirectory(dir)) return cwd;
-	const cd = command === undefined ? null : extractLeadingCdTarget(command.replace(CD_WRAPPERS, ""));
-	if (cd && !cd.path.includes("://")) {
-		const moved = resolveShellDirectory(cd.path, dir);
-		if (isDirectory(moved)) dir = moved;
-	}
-	return dir;
+function processDirectory(runIn: string | undefined, cwd: string): string {
+	if (!runIn || runIn.includes("://")) return cwd;
+	const dir = resolveToCwd(runIn, cwd);
+	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true ? dir : cwd;
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -809,7 +413,7 @@ export class ToolGuard {
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: isExtensionTool(tool),
 		};
-		// Targets, links and scripts are read as the batch's earlier calls that can change them leave them.
+		// Targets and links are read as the batch's earlier calls that can change them leave them.
 		const observed = guardWaitsFor(call);
 		const waited = observed && earlier?.(observed);
 		if (waited) {
@@ -884,17 +488,7 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
-			const command = call.toolName === "bash" ? stringArg(call.args, "command") : undefined;
-			const runIn = stringArg(call.args, "cwd");
-			// Resolved as bash resolves it (`~` expanded); a URL directory runs its process in the session's.
-			const urlCwd = runIn?.includes("://") === true;
-			const runDir = runIn && !urlCwd ? resolveToCwd(runIn, cwd) : cwd;
-			const packageScripts: PackageScript[] = [];
-			const scripts = command === undefined || urlCwd ? [] : scriptsRun(command, runDir, packageScripts);
-			const processDir = processDirectory(command, runIn, cwd);
-			const shown: JsonValue[] = [];
-			for (const file of scripts) shown.push({ path: file, content: await readScript(file) });
-			for (const script of packageScripts) shown.push(await readPackageScript(script));
+			const processDir = processDirectory(stringArg(call.args, "cwd"), cwd);
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
 			// form shows the user anything, so only its answers are consents.
 			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
@@ -911,7 +505,6 @@ export class ToolGuard {
 					tier: call.tier,
 					arguments: clip(JSON.stringify(call.args ?? {}), CALL_CHARS),
 				},
-				...(shown.length > 0 ? { scripts: shown } : {}),
 			};
 			const pressure = await untilAborted(
 				deadline,
