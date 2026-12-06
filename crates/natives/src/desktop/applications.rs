@@ -66,10 +66,10 @@ pub struct OpenedApplication {
 	pub running:     bool,
 	pub pid:         Option<u32>,
 	pub window:      Option<DesktopWindow>,
-	/// On macOS, the process that was in front when an open without
+	/// On macOS, the application that was in front when an open without
 	/// `activate` or `reveal` started, when the opened application is in
 	/// front instead once the open returns; absent otherwise.
-	pub in_front_of: Option<u32>,
+	pub in_front_of: Option<Application>,
 }
 
 impl OpenedApplication {
@@ -304,7 +304,7 @@ pub(crate) fn open(input: &str, options: ApplicationOpenOptions) -> CoreResult<O
 		let app = application(&apps, input)?;
 		let activate = options.activate.unwrap_or(false);
 		#[cfg(target_os = "macos")]
-		return platform::noting_front(!activate, super::macos::front_pid, || {
+		return platform::noting_front(!activate, platform::front_application, || {
 			platform::open(app, activate)
 		});
 		#[cfg(not(target_os = "macos"))]
@@ -362,7 +362,7 @@ fn open_document(
 			.map(|app| application(apps, app))
 			.transpose()?;
 		let (reveal, activate) = (options.reveal.unwrap_or(false), options.activate.unwrap_or(false));
-		platform::noting_front(!reveal && !activate, super::macos::front_pid, || {
+		platform::noting_front(!reveal && !activate, platform::front_application, || {
 			platform::open_document(input, app, reveal, activate)
 		})
 	}

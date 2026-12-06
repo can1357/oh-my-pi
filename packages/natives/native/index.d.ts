@@ -3717,11 +3717,11 @@ export interface OpenedApplication {
   pid?: number
   window?: DesktopWindow
   /**
-   * On macOS, the process that was in front when an open without
+   * On macOS, the application that was in front when an open without
    * `activate` or `reveal` started, when the opened application is in
    * front instead once the open returns; absent otherwise.
    */
-  inFrontOf?: number
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
