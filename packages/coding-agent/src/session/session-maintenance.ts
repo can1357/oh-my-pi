@@ -5474,6 +5474,7 @@ export class SessionMaintenance {
 		let result: snapcompact.CompactionResult | undefined;
 		let rebuilt: snapcompact.Archive | undefined;
 		let tokensAfter = 0;
+		let evalStateContext: CustomMessage | undefined;
 		for (let render = 0; render < 3; render++) {
 			try {
 				result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames, includeThinking);
@@ -5484,6 +5485,9 @@ export class SessionMaintenance {
 				return undefined;
 			}
 			if (signal.aborted) return undefined;
+			// The note appended right after the rebuilt entry, counted below; built after each render, since a
+			// kernel can exit while one runs.
+			evalStateContext = this.#host.evalStateContextMessage();
 			rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 			if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
 			if (band !== undefined) {
@@ -5494,6 +5498,7 @@ export class SessionMaintenance {
 					tokensBefore: result.tokensBefore,
 					firstKeptEntryId: result.firstKeptEntryId,
 					preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+					followingMessage: evalStateContext,
 				});
 				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
 			}
@@ -5503,6 +5508,7 @@ export class SessionMaintenance {
 				tokensBefore: result.tokensBefore,
 				firstKeptEntryId: result.firstKeptEntryId,
 				preserveData: result.preserveData,
+				followingMessage: evalStateContext,
 			});
 			// A reader of the archive's text reads more per frame than the frame's planned price when the middle
 			// foveates into the denser companion shape or the text tokenizes densely (CJK): render again (at most
@@ -5532,7 +5538,6 @@ export class SessionMaintenance {
 				tokensAfter,
 			},
 		);
-		const evalStateContext = this.#host.evalStateContextMessage();
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		this.#failedRemoteSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
