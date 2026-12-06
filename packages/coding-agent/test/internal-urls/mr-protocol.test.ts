@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
 import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
-import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
+import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const diffText = `diff --git a/src/one.ts b/src/one.ts
@@ -373,5 +373,53 @@ describe("mr:// list and single-MR views", () => {
 		const singleLabel = await router.resolve("mr://gitlab/acme/api/7");
 		expect(singleLabel.content).toContain("# Merge Request !7:");
 		expect(hostsSeen).toContain("gitlab");
+	});
+
+	it("surfaces host-specific glab auth login guidance on OAuth invalid_grant errors", async () => {
+		delete process.env.GITLAB_TOKEN;
+		delete process.env.GITLAB_HOST;
+		vi.spyOn(gitlab, "run").mockResolvedValue({
+			exitCode: 1,
+			stdout: "",
+			stderr: 'oauth2: "invalid_grant" "The provided authorization grant is invalid, expired, revoked"',
+		});
+
+		await expect(InternalUrlRouter.instance().resolve("mr://gitlab.example.com/acme/api/7/diff")).rejects.toThrow(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
+		);
+	});
+
+	it("extracts host from -R repo URL when glab mr diff fails with invalid_grant", async () => {
+		delete process.env.GITLAB_TOKEN;
+		delete process.env.GITLAB_HOST;
+		stubMrRevision();
+		vi.spyOn(gitlab, "run").mockResolvedValue({
+			exitCode: 1,
+			stdout: "",
+			stderr: 'oauth2: "invalid_grant"',
+		});
+
+		await expect(InternalUrlRouter.instance().resolve("mr://gitlab.example.com/acme/api/7/diff")).rejects.toThrow(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
+		);
+	});
+
+	it("formats OAuth invalid_grant failures using stderr URL, generic fallback, or raw non-auth errors", () => {
+		delete process.env.GITLAB_HOST;
+		expect(
+			formatGlabFailure(
+				["repo", "view", "-F", "json"],
+				"",
+				'Post "https://gitlab.example.com/oauth/token": oauth2: "invalid_grant"',
+			),
+		).toBe(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
+		);
+
+		expect(formatGlabFailure(["repo", "view", "-F", "json"], "", 'oauth2: "invalid_grant"')).toBe(
+			"GitLab CLI is not authenticated. Run `glab auth login`.",
+		);
+
+		expect(formatGlabFailure(["api", "projects/1"], "", "404 Not Found")).toBe("404 Not Found");
 	});
 });
