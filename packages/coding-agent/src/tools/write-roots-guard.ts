@@ -4,7 +4,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
 import type { ToolSession } from ".";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
-import { resolveToCwd } from "./path-utils";
+import { expandPath, normalizeWindowsDriveAliasPath, resolveToCwd } from "./path-utils";
 import { cfgToolsWriteRoots } from "./settings";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
@@ -43,8 +43,16 @@ async function canonicalWriteTarget(absolutePath: string): Promise<string | unde
 	// the link's target — not from the authored parent. Normalizing with
 	// `path.resolve` first would delete `link/..` before `link` resolves and
 	// check the wrong directory.
-	const parts = absolutePath.split(path.sep).filter(part => part !== "" && part !== ".");
-	let resolved: string = path.sep;
+	const { root } = path.parse(absolutePath);
+	const parts = absolutePath
+		.slice(root.length)
+		.split(path.sep)
+		.filter(part => part !== "" && part !== ".");
+	// Start at the parsed root (posix root, or the drive root on Windows) so
+	// qualified components resolve against their own drive; starting at the
+	// bare separator would mangle them and silently degrade every lookup to a
+	// lexical miss with symlinks never resolved.
+	let resolved: string = root || path.sep;
 	const tail: string[] = [];
 	for (const part of parts) {
 		if (part === "..") {
@@ -155,11 +163,14 @@ export async function resolveWriteTargetAbsolute(
 			return undefined;
 		}
 	}
-	// Join without collapsing: `path.resolve` would delete `link/..` before the
-	// link resolves, checking the wrong directory. `canonicalWriteTarget`
-	// walks the authored components with kernel semantics instead.
-	if (path.isAbsolute(normalized)) return normalized;
-	return `${session.cwd}${path.sep}${normalized}`;
+	// Expand exactly like tool-path resolution does (home-directory shorthand,
+	// file URLs, stray prefixes) — but join WITHOUT collapsing: resolving
+	// first would delete a parent traversal after a symlink before the link
+	// resolves, checking the wrong directory. `canonicalWriteTarget` walks the
+	// authored components with kernel semantics instead.
+	const expanded = normalizeWindowsDriveAliasPath(expandPath(normalized));
+	if (path.isAbsolute(expanded)) return expanded;
+	return `${session.cwd}${path.sep}${expanded}`;
 }
 
 /**

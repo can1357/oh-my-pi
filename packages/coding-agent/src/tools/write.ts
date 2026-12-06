@@ -65,7 +65,7 @@ import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialF
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
-import { enforceWriteRoots, enforceWriteRootsAbsolute, resolveWriteTargetAbsolute } from "./write-roots-guard";
+import { enforceWriteRoots, enforceWriteRootsAbsolute } from "./write-roots-guard";
 import {
 	deleteRowByKey,
 	deleteRowByRowId,
@@ -650,13 +650,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					}
 					if (!touchesNoFiles) {
 						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
-						// A `via: "file"` scheme lands in the file pipeline below (second
-						// roots check); handler-owned writes with a workspace scope
-						// (cfg://, conflict://) resolve to a backing file here.
-						const backing = await resolveWriteTargetAbsolute(this.session, path, signal);
-						if (backing !== undefined) {
-							await enforceWriteRootsAbsolute(this.session, backing, { authored: path, signal });
-						}
+						// No roots check here: handler-owned writes bind no backing file
+						// (`resolveWriteTargetAbsolute` only resolves file-backed URLs and
+						// plain paths). The conflict handler enforces roots on its target
+						// file itself; file-backed schemes skip this branch and land in the
+						// file pipeline below with the double roots check.
 					}
 					emitWriteProgress(cleanBytes, path);
 					const handlerResult = await router.write(
