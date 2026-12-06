@@ -75,6 +75,10 @@
         "resource": {
           "type": "string",
           "description": "MCP resource URI persisted for OAuth resource indicators."
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Authorization-server issuer the persisted OAuth client belongs to."
         }
       }
     },
@@ -101,6 +105,10 @@
         },
         "callbackPath": {
           "type": "string"
+        },
+        "authorizationServer": {
+          "type": "string",
+          "description": "OAuth authorization server issuer; must be an absolute https: URL (other schemes are rejected). Supersedes the protected resource's advertised authorization_servers and must exactly match the issuer in the server's metadata."
         },
         "prompt": {
           "type": "string",
