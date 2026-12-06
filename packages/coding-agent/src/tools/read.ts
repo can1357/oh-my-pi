@@ -2979,9 +2979,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						| { text: string; startLine: number; lineNumbers?: Array<number | null> }
 						| undefined;
 					let emittedHashlineHeader = false;
-					// Callers pass the displayed line count: raw text keeps its last line's terminator,
-					// so the count cannot be derived from the text.
-					const formatText = (text: string, startNum: number, lineCount: number): string => {
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,
