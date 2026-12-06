@@ -24,6 +24,7 @@
 - `/tree` has a Branches graph of where the session's branches part and end, and opens on it once a session has branched; Alt+B (`app.tree.graph`) swaps between it and the entry list, keeping the selection, and Tern shows the graph beside every tab ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - In Tern, `/rewind` docks a clickable map of the current branch's split points, each counting the branches (and forked sessions) that leave it; fork columns count the branches under them ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- `maxQuestions` on a `models.yml` model, `modelOverrides` entry, or `registerProvider()` model sets the most questions one System One judgment request may carry, so custom judge ids the catalog cannot identify are split instead of sent whole ([#21214](https://github.com/can1357/oh-my-pi/pull/21214) by [@dev-dami](https://github.com/dev-dami))
 
 ### Changed
 
