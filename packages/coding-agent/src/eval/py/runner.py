@@ -1990,6 +1990,100 @@ async def _exec_source_async(
 
 
 # ---------------------------------------------------------------------------
+# asyncio.run from cells
+# ---------------------------------------------------------------------------
+
+
+_STDLIB_ASYNCIO_RUN = asyncio.run
+# A blocking lock wait wakes for SIGINT on POSIX but not on Windows, where the
+# interrupt handler runs only once the main thread executes bytecode again.
+_ASYNCIO_RUN_POLL_SECONDS = 0.1 if os.name == "nt" else None
+
+
+class _OffloadedAsyncioRun:
+    """One ``asyncio.run`` call a cell made, running on a worker thread."""
+
+    __slots__ = ("lock", "done", "task", "cancelled", "result", "error")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.task: asyncio.Task | None = None
+        self.cancelled = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+    async def track(self, main: Any) -> Any:
+        """Await coroutine ``main`` in the worker loop's main task, recorded for ``cancel``."""
+        with self.lock:
+            if self.cancelled:
+                main.close()
+                raise asyncio.CancelledError
+            self.task = asyncio.current_task()
+        return await main
+
+    def run(self, context: contextvars.Context, main: Any, kwargs: dict) -> None:
+        try:
+            self.result = context.run(_STDLIB_ASYNCIO_RUN, main, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the waiting cell
+            self.error = exc
+        finally:
+            self.done.set()
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            task = self.task
+        if task is not None:
+            try:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # the worker loop already closed
+
+
+@functools.wraps(_STDLIB_ASYNCIO_RUN)
+def _asyncio_run(main: Any, **kwargs: Any) -> Any:
+    """``asyncio.run`` that also works in a cell.
+
+    Cells run on the kernel's event loop, where the stdlib ``asyncio.run``
+    refuses to start. Called there, this runs the stdlib ``asyncio.run`` (a
+    fresh loop; async generators and the default executor shut down after) on
+    a worker thread in a copy of the caller's context, blocks until it
+    returns, and hands back its result or exception. An interrupt of the cell
+    cancels the coroutine and propagates at once, without awaiting its
+    cleanup. Anywhere else (no running loop, or another loop, as in a nested
+    call) it is the stdlib function, errors included.
+    """
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is None or running is not _STATE.loop:
+        return _STDLIB_ASYNCIO_RUN(main, **kwargs)
+    call = _OffloadedAsyncioRun()
+    # Only coroutines are wrapped; anything else meets the stdlib's own validation.
+    target = call.track(main) if asyncio.iscoroutine(main) else main
+    threading.Thread(
+        target=call.run,
+        args=(contextvars.copy_context(), target, kwargs),
+        name="omp-asyncio-run",
+        daemon=True,
+    ).start()
+    try:
+        while not call.done.wait(_ASYNCIO_RUN_POLL_SECONDS):
+            pass
+    except BaseException:
+        call.cancel()
+        raise
+    if call.error is not None:
+        raise call.error
+    return call.result
+
+
+asyncio.run = _asyncio_run
+
+
+# ---------------------------------------------------------------------------
 # Signal handling
 # ---------------------------------------------------------------------------
 
