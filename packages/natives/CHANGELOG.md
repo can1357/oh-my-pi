@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

@@ -1594,20 +1594,30 @@ export class SelectorController {
 
 	/**
 	 * Alternate branches of `entryId`'s turn for the rewind selector's strip:
-	 * every other child of its parent, each unrolled along its most-recent
-	 * descendants (children are timestamp-ordered, so the last child chain is
-	 * the branch's latest continuation) and filtered to message entries.
+	 * every other child of its parent, each unrolled along its newest child that
+	 * leads to a transcript entry (children are timestamp-ordered; a usage record
+	 * journaled after the turn went on is no continuation) and filtered to
+	 * message entries.
 	 */
 	#siblingBranchPaths(entryId: string): BranchVariantPath[] {
 		const entry = this.ctx.sessionManager.getEntry(entryId);
 		if (!entry) return [];
 		const forest = this.ctx.sessionManager.getTree();
 		const byId = new Map<string, SessionTreeNode>();
+		const order: SessionTreeNode[] = [];
 		const stack = [...forest];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
 			byId.set(node.entry.id, node);
+			order.push(node);
 			stack.push(...node.children);
+		}
+		// Children before parents: the nodes with a transcript entry at or under them. A usage record journaled
+		// after the turn that goes on is a newer child, yet no continuation.
+		const carries = new Set<SessionTreeNode>();
+		for (let index = order.length - 1; index >= 0; index--) {
+			const node = order[index]!;
+			if (isTranscriptEntry(node.entry) || node.children.some(child => carries.has(child))) carries.add(node);
 		}
 		const siblings =
 			entry.parentId === null
@@ -1619,7 +1629,7 @@ export class SelectorController {
 			let node: SessionTreeNode | undefined = sibling;
 			while (node) {
 				if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-				node = node.children.at(-1);
+				node = node.children.findLast(child => carries.has(child));
 			}
 			if (entries.length > 0) paths.push({ rootId: sibling.entry.id, entries });
 		}
