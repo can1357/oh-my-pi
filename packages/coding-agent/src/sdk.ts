@@ -30,6 +30,7 @@ import type {
 	SimpleStreamOptions,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-retry";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
@@ -5261,21 +5262,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// each LLM HTTP request — not the whole subagent lifecycle — holds the
 		// slot, preventing the nested-spawn deadlock from issue #3749.
 		// Every attempt this session sends (primary, side-channel, advisor, cache warming,
-		// image-source retries) passes the session tree's cost gate once it holds its
-		// concurrency slot, and adds its cost to the gate before releasing the slot.
+		// image-source retries, output-cap replays) passes the session tree's cost gate once it
+		// holds its concurrency slot, and adds its cost to the gate before releasing the slot:
+		// the guard wraps the one-attempt `streamSimple`, inside the settings-aware replay.
 		const settingsBoundStreamFn = wrapStreamFnWithBlobUrlFallback(
 			wrapStreamFnWithProviderConcurrency(
 				settings,
-				guardStreamFn(
-					createSettingsAwareStreamFn(settings, undefined, {
-						canAutoAccept: streamModel =>
-							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
-						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
-						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
-					}),
-					currentCostGate,
-				),
+				createSettingsAwareStreamFn(settings, guardStreamFn(streamSimple, currentCostGate), {
+					canAutoAccept: streamModel =>
+						anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+					notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+					onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+					disableServerSideFallback: options.disableServerSideFallback,
+				}),
 			),
 			() => blobBroker.current,
 		);
@@ -5464,12 +5463,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});
-				// A request that waited for a provider slot is checked again when it goes out.
-				if (stream instanceof Promise) {
-					stream.catch(error => {
-						if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
-					});
-				}
+				// A request that waited for a provider slot is checked again when it goes out, and so is
+				// an output-cap replay, whose refusal fails the stream that already opened.
+				const reportRefusal = (error: unknown) => {
+					if (error instanceof CostCapError) session.reportCostCapRefusal(error.refusal);
+				};
+				Promise.resolve(stream).then(opened => opened.result().catch(reportRefusal), reportRefusal);
 				// Every request through this streamFn is this session's own main
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the

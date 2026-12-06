@@ -409,10 +409,19 @@ describe("refitOutputTokensAfterOverflow", () => {
 			undefined,
 			undefined,
 		],
+		// The host's count is exact, and the 1,024-token floor is omp's fitting rule, not the
+		// endpoint's minimum: 868 tokens of room still fit a reply.
 		[
-			"a prompt that leaves the host no room for the floor",
+			"a prompt that leaves the host less room than the floor, at all of that room",
 			host,
 			"This model's maximum context length is 32768 tokens. However, you requested 33000 tokens (31900 in the messages, 1100 in the completion).",
+			1_100,
+			868,
+		],
+		[
+			"a prompt that leaves the host no output room at all",
+			host,
+			"This model's maximum context length is 32768 tokens. However, you requested 33868 tokens (32768 in the messages, 1100 in the completion).",
 			1_100,
 			undefined,
 		],
@@ -426,5 +435,14 @@ describe("refitOutputTokensAfterOverflow", () => {
 		["a transport that never sends a cap", { ...host, omitMaxOutputTokens: true }, unparseable, undefined, undefined],
 	])("%s", (_name, model, errorMessage, maxTokens, expected) => {
 		expect(refitOutputTokensAfterOverflow(model, maxTokens, rejected(errorMessage))).toBe(expected);
+	});
+
+	// Transports clamp the cap they are handed to the model's own and, OpenAI-compatible ones, a
+	// 64k ceiling: halving the larger option would resend the clamped cap unchanged.
+	test.each<[string, Model, number | undefined, number | undefined, number]>([
+		["the model's cap, not a larger caller cap", { ...host, maxTokens: 4_096 }, 16_384, undefined, 2_048],
+		["the cap the request body carried, not the model default", deepseek, undefined, 64_000, 32_000],
+	])("halves %s", (_name, model, maxTokens, sentCap, expected) => {
+		expect(refitOutputTokensAfterOverflow(model, maxTokens, rejected(unparseable), sentCap)).toBe(expected);
 	});
 });

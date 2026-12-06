@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the first request failing with HTTP 400 on self-hosted OpenAI-compatible servers (vLLM, SGLang) when the output cap overflowed the window: output caps now keep a reserve of max(4096, 2% of the window), and a cap-caused overflow is resent once at a smaller cap instead of compacting ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+- Fixed the first request failing with HTTP 400 on self-hosted OpenAI-compatible servers (vLLM, SGLang) when the output cap overflowed the window: output caps now keep a reserve of max(4096, 2% of the window), and a cap-caused overflow is resent once at a smaller cap instead of compacting, using all the room the server's own prompt count leaves even when that is under 1,024 tokens. The resend is checked against `session.maxCost`, and the rejected attempt counts toward session usage ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
 

@@ -24,9 +24,10 @@ import {
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { reportDiscardedAttempt } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
@@ -104,7 +105,10 @@ export interface SettingsStreamSlowModeContext {
  * because prompt plus cap overran its window is sent once more, before any
  * output, at the cap the host's own counts leave (see
  * {@link refitOutputTokensAfterOverflow}); every request this session drives,
- * including side turns like `/btw`, goes through here.
+ * including side turns like `/btw`, goes through here. `base` sends one provider
+ * attempt and that replay is a second call to it, so a cost guard wrapped around
+ * `base` admits and meters each attempt; the attempt the replay replaces is
+ * reported through `onDiscardedAttempt`.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
@@ -185,9 +189,17 @@ export function createSettingsAwareStreamFn(
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
 		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		// The cap the request body carried: transports clamp `maxTokens` to the model's and their own limits.
+		let sentOutputCap: number | undefined;
+		const onPayload = streamOptions?.onPayload;
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,
+			onPayload: async (payload, payloadModel, signal) => {
+				const replacement = await onPayload?.(payload, payloadModel, signal);
+				sentOutputCap = requestOutputCap(replacement === undefined ? payload : replacement);
+				return replacement;
+			},
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
@@ -222,7 +234,7 @@ export function createSettingsAwareStreamFn(
 		// one replay at a cap its own counts leave answers that without compaction.
 		const replayWithRefittedCap = (failed: AssistantMessage) => {
 			if (merged.signal?.aborted) return undefined;
-			const refitted = refitOutputTokensAfterOverflow(model, maxTokens, failed);
+			const refitted = refitOutputTokensAfterOverflow(model, maxTokens, failed, sentOutputCap);
 			if (refitted === undefined) return undefined;
 			logger.debug("Output cap overran the host's context window; replaying with a smaller cap", {
 				provider: model.provider,
@@ -230,6 +242,8 @@ export function createSettingsAwareStreamFn(
 				maxTokens: refitted,
 				error: failed.errorMessage,
 			});
+			// The rejected attempt reached the host and may be billed; the replay replaces it.
+			reportDiscardedAttempt(merged, failed, "provider-error");
 			return base(model, context, { ...merged, maxTokens: refitted });
 		};
 		const stream = base(model, context, merged);
@@ -243,7 +257,8 @@ export function createSettingsAwareStreamFn(
  * Forwards `first`, except that a failure before any output for which `replay` returns a
  * stream (the same request at a smaller output cap) is replaced by that single replay. The
  * attempt's `start` stays buffered until the attempt commits, so a discarded attempt never
- * reaches the consumer.
+ * reaches the consumer; a replay refused before it is sent (the cost cap) fails the stream
+ * with that refusal.
  */
 function withOutputCapOverflowRetry(
 	first: AssistantMessageEventStream,
@@ -287,4 +302,14 @@ function withOutputCapOverflowRetry(
 		}
 	})();
 	return out;
+}
+
+/**
+ * Output cap a Chat Completions, Responses or Messages request body carries; other wire
+ * shapes read as unseen, and the refit falls back to the requested cap.
+ */
+function requestOutputCap(payload: unknown): number | undefined {
+	if (!isRecord(payload)) return undefined;
+	const cap = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens;
+	return typeof cap === "number" && cap > 0 ? cap : undefined;
 }

@@ -116,25 +116,31 @@ export function fitOutputTokensToContextWindow(
 
 /**
  * Output cap for the single replay of a request that `failed` because prompt plus its output
- * cap overran the host's context window ({@link AIError.parseOutputCapOverflow}); `maxTokens`
- * is the cap handed to the transport, undefined when it sent the model default.
+ * cap overran the host's context window ({@link AIError.parseOutputCapOverflow}). `maxTokens`
+ * is the cap handed to the transport, undefined when it sent the model default; `sentCap` is
+ * the cap the request body carried, when the caller saw it. Transports clamp `maxTokens` to the
+ * model's output cap, OpenAI-compatible ones also to their own ceiling, so the replay shrinks
+ * the smallest of the three: shrinking a larger option would send the same clamped cap again.
  *
- * When the host reported its prompt count, the cap is the window it enforced (or the model's,
- * if smaller) minus that count and {@link outputFitReserveTokens}; otherwise it is half the
- * failed cap. Neither goes below {@link MIN_FITTED_OUTPUT_TOKENS}. Undefined when the failure is
- * anything else, the transport sent no cap, the host's own prompt count leaves no room for the
- * floor (a real overflow, compaction's job), or the new cap would not be smaller.
+ * When the host reported its prompt count, the room it leaves is exact: the cap is that room
+ * minus {@link outputFitReserveTokens}, never below {@link MIN_FITTED_OUTPUT_TOKENS} and never
+ * above the room, so a prompt that leaves the host less than the floor is still replayed with
+ * all of it. Otherwise the cap is half the failed one, never below the floor. Undefined when the
+ * failure is anything else, the transport sent no cap, the host's own prompt count leaves no
+ * output room at all (a real overflow, compaction's job), or the new cap would not be smaller.
  */
 export function refitOutputTokensAfterOverflow(
 	model: Model,
 	maxTokens: number | undefined,
 	failed: AssistantMessage,
+	sentCap?: number,
 ): number | undefined {
 	if (model.omitMaxOutputTokens) return undefined;
-	const sent = maxTokens ?? (omitsDefaultOutputCap(model.compat) ? undefined : model.maxTokens);
-	if (!sent) return undefined;
+	const requested = maxTokens ?? (omitsDefaultOutputCap(model.compat) ? undefined : model.maxTokens);
+	if (!requested) return undefined;
 	const overflow = AIError.parseOutputCapOverflow(failed, model.contextWindow ?? undefined);
 	if (!overflow) return undefined;
+	const sent = Math.min(requested, model.maxTokens || Number.POSITIVE_INFINITY, sentCap ?? Number.POSITIVE_INFINITY);
 	const contextWindow = Math.min(
 		overflow.contextWindow ?? Number.POSITIVE_INFINITY,
 		model.contextWindow || Number.POSITIVE_INFINITY,
@@ -142,8 +148,8 @@ export function refitOutputTokensAfterOverflow(
 	let cap: number;
 	if (overflow.inputTokens !== undefined && Number.isFinite(contextWindow)) {
 		const room = contextWindow - overflow.inputTokens;
-		if (room <= MIN_FITTED_OUTPUT_TOKENS) return undefined;
-		cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, room - outputFitReserveTokens(contextWindow));
+		if (room <= 0) return undefined;
+		cap = Math.min(room, Math.max(MIN_FITTED_OUTPUT_TOKENS, room - outputFitReserveTokens(contextWindow)));
 	} else {
 		cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, Math.floor(sent / 2));
 	}

@@ -3,6 +3,7 @@ import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -293,6 +294,49 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(calls[0]?.options?.maxTokens).toBeLessThan(13_000);
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
 		expect(calls[2]?.options?.maxTokens).toBeLessThan(13_000);
+	});
+
+	it("halves the cap the request body carried when a host's overflow names no counts", async () => {
+		// A hosted OpenAI-compatible endpoint sends the 384k model default clamped to its 64k
+		// ceiling (loopback and local backends clamp to the model's cap instead): a replay
+		// halving the 384k option would resend that same 64k request.
+		const model = buildModel({
+			id: "hosted-coder",
+			name: "Hosted coder",
+			api: "openai-completions",
+			provider: "example-inference",
+			baseUrl: "https://inference.example.com/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 384_000,
+		});
+		const completion = [
+			{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
+			{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+		]
+			.map(chunk => `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", ...chunk })}\n\n`)
+			.join("");
+		const caps: unknown[] = [];
+		const fetch = (async (_url: unknown, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			caps.push(body.max_completion_tokens ?? body.max_tokens);
+			if (caps.length === 1) {
+				const error = { message: "Input plus max_tokens exceeds the context window of this model." };
+				return Response.json({ error }, { status: 400 });
+			}
+			return new Response(`${completion}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+		}) as FetchImpl;
+
+		const stream = await createSettingsAwareStreamFn(Settings.isolated())(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: "k", fetch },
+		);
+
+		expect((await stream.result()).stopReason).toBe("stop");
+		expect(caps).toEqual([64_000, 32_000]);
 	});
 
 	// #13059: fallback targets must be among the model's allowed_fallback_models.

@@ -73,6 +73,22 @@ export interface StreamRetryOptions {
  */
 export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
 
+/**
+ * Reports an attempt a replay discarded: it reached the provider and may be billed, and the
+ * delivered result never carries its usage. One that carried no token and no billing frame (a
+ * bare 429 or 5xx) billed nothing. Accounting never fails the request it accounts for.
+ */
+export function reportDiscardedAttempt(
+	options: Pick<StreamRetryOptions, "onDiscardedAttempt"> | undefined,
+	message: AssistantMessage,
+	reason: DiscardedAttemptReason,
+): void {
+	try {
+		if ((message.usage?.totalTokens ?? 0) > 0 || message.usage?.aiu !== undefined)
+			options?.onDiscardedAttempt?.(message, reason);
+	} catch {}
+}
+
 /** Controls which replay-safe provider results may issue a fresh request. */
 export interface ReplaySafeStreamRetryPolicy {
 	/** Retry benign terminal stops that contain no visible output. */
@@ -192,14 +208,10 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 					}
 					return;
 				}
-				// The discarded attempt reached the provider and may be billed; report it before replacing
-				// it. One that carried no token and no billing frame (a bare 429 or 5xx) billed nothing.
-				// Accounting never fails the request it accounts for.
+				// The discarded attempt reached the provider; report it before replacing it.
 				const discarded = retryEmpty ? completedMessage : failedMessage;
-				try {
-					if (discarded && ((discarded.usage?.totalTokens ?? 0) > 0 || discarded.usage?.aiu !== undefined))
-						options?.onDiscardedAttempt?.(discarded, retryEmpty ? "empty-completion" : "provider-error");
-				} catch {}
+				const reason = retryEmpty ? "empty-completion" : "provider-error";
+				if (discarded) reportDiscardedAttempt(options, discarded, reason);
 				continue;
 			}
 

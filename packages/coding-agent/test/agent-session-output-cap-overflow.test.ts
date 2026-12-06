@@ -1,14 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { Agent, type AgentMessage, outputFitReserveTokens } from "@oh-my-pi/pi-agent-core";
-import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
+import { Agent, outputFitReserveTokens } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 // A self-hosted host counts more prompt than omp's local estimate and rejects prompt plus
 // output cap with a 400. That is the output cap's fault, not the context's: the request is
@@ -31,20 +34,12 @@ const host = buildModel({
 
 const VLLM_OVERFLOW =
 	"This model's maximum context length is 32768 tokens. However, you requested 33000 tokens (20500 in the messages, 12500 in the completion). Please reduce the length of the messages or completion.";
+/** The host's 31,900-token prompt leaves 868 tokens of its window, under omp's 1,024-token fitting floor. */
+const NARROW_OVERFLOW =
+	"This model's maximum context length is 32768 tokens. However, you requested 44400 tokens (31900 in the messages, 12500 in the completion). Please reduce the length of the messages or completion.";
 const UNPARSEABLE_OVERFLOW = "Input plus max_tokens exceeds the context window of this model.";
 const PROMPT_OVERFLOW =
 	"This model's maximum context length is 32768 tokens. However, your request has 40000 input tokens. Please reduce the length of the input messages.";
-
-/** Answers `session_before_compact` itself, so compaction makes no model call. */
-const compactingExtensions = {
-	hasHandlers: (type: string) => type === "session_before_compact",
-	emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
-		if (event.type !== "session_before_compact" || !event.preparation) return undefined;
-		const { firstKeptEntryId, tokensBefore } = event.preparation;
-		return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
-	},
-	emitBeforeAgentStart: async () => undefined,
-};
 
 const rejection = (errorMessage: string): MockResponse => ({ stopReason: "error", errorMessage });
 
@@ -82,8 +77,23 @@ describe("AgentSession output-cap overflow", () => {
 		});
 		const caps: Array<number | undefined> = [];
 		const sessionManager = SessionManager.inMemory();
-		const hello: AgentMessage = { role: "user", content: "hello", timestamp: Date.now() };
-		sessionManager.appendMessage(hello as never);
+		const cwd = sessionManager.getCwd();
+		const hello: Message = { role: "user", content: "hello", timestamp: Date.now() };
+		sessionManager.appendMessage(hello);
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				// Answers compaction itself, so compacting makes no model call.
+				pi.on("session_before_compact", async event => {
+					const { firstKeptEntryId, tokensBefore } = event.preparation;
+					return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
+				});
+			},
+			cwd,
+			new EventBus(),
+			runtime,
+			"output-cap-overflow",
+		);
 		const agent = new Agent({
 			initialState: { model: host, systemPrompt: ["Test"], tools: [], messages: [hello] },
 			streamFn: createSettingsAwareStreamFn(Settings.isolated(), (model, context, options) => {
@@ -100,7 +110,7 @@ describe("AgentSession output-cap overflow", () => {
 				"contextPromotion.enabled": false,
 			}),
 			modelRegistry,
-			extensionRunner: compactingExtensions as never,
+			extensionRunner: new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry),
 		});
 		session = current;
 		let requestsBeforeCompaction: number | undefined;
@@ -126,6 +136,16 @@ describe("AgentSession output-cap overflow", () => {
 		expect(r.requestsBeforeCompaction).toBeUndefined();
 		expect(r.last?.stopReason).toBe("stop");
 		expect(r.last?.content).toContainEqual(expect.objectContaining({ text: "recovered" }));
+		expect(r.keptErrors).toBe(0);
+	});
+
+	it("replays at all the room the host's prompt count leaves when that is under the 1,024-token floor", async () => {
+		const r = await prompt([rejection(NARROW_OVERFLOW), { content: ["recovered"] }]);
+
+		expect(r.caps).toHaveLength(2);
+		expect(r.caps[1]).toBe(32_768 - 31_900);
+		expect(r.requestsBeforeCompaction).toBeUndefined();
+		expect(r.last?.stopReason).toBe("stop");
 		expect(r.keptErrors).toBe(0);
 	});
 
