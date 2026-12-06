@@ -2,6 +2,8 @@
 
 {% if publishedEmpty %}
 Published output is empty. Concise transcript: `history://{{id}}`.
+{% elif main %}
+A main agent publishes no output; below is its progress. Concise transcript: `history://{{id}}`.
 {% else %}
 No final output yet: `agent://{{id}}` shows progress until the run publishes its output. Concise transcript: `history://{{id}}`.
 {% endif %}
@@ -21,5 +23,5 @@ No final output yet: `agent://{{id}}` shows progress until the run publishes its
 {% endif %}
 {% if empty %}
 
-Nothing produced yet.
+Nothing produced{% if not main %} yet{% endif %}.
 {% endif %}
