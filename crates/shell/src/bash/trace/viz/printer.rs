@@ -379,6 +379,29 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 const UNKNOWN_LOCAL_BINDING: &str =
 	"\nLocal binding identity unavailable; no function frame inferred.";
 
+/// Each run of one setter binds anew (a command prefix per run, a function
+/// body per subshell): only the latest binding of each variable a setter
+/// assigns annotates it, in the place of its first. Watches are in setter
+/// order; an unlocated one names no setter and stays.
+fn latest_bindings(watches: &[Watch]) -> Vec<&Watch> {
+	let mut latest: Vec<&Watch> = Vec::with_capacity(watches.len());
+	let mut setters: HashMap<(NodeKey, &str, Option<&str>), usize> = HashMap::new();
+	for watch in watches {
+		let Some(node) = watch.node else {
+			latest.push(watch);
+			continue;
+		};
+		match setters.entry((node, watch.name.as_str(), watch.scope.as_deref())) {
+			Entry::Occupied(slot) => latest[*slot.get()] = watch,
+			Entry::Vacant(slot) => {
+				slot.insert(latest.len());
+				latest.push(watch);
+			},
+		}
+	}
+	latest
+}
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -386,7 +409,7 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
-	for watch in watches {
+	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
 			continue;
@@ -404,18 +427,11 @@ fn attach_annotations(
 		let target = direct.or(inline);
 		if let Some(index) = target {
 			let row = &mut rows[index];
-			let annotations = row.annotations.get_or_insert_with(Vec::new);
-			// Each execution of one setter binds anew (a command prefix per run, a
-			// function body per subshell); the row shows its latest value per
-			// variable. Watches are in setter order, so the last one wins.
-			if let Some(shown) = annotations
-				.iter_mut()
-				.find(|shown| shown.name == watch.name && shown.scope == watch.scope)
-			{
-				shown.clone_from(watch);
-			} else {
-				annotations.push(watch.clone());
-			}
+			row.annotations
+				.get_or_insert_with(Vec::new)
+				.push(watch.clone());
+			// One note per row, however many of its locals lack a binding
+			// identity.
 			if watch.scope.as_deref() == Some("local")
 				&& watch
 					.scope_id
