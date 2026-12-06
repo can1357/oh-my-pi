@@ -103,6 +103,12 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 	return { ctx, state };
 }
 
+/**
+ * The real publisher, captured before any spy: after an abandoned afterEach skips restoreAllMocks, reading it in
+ * beforeEach would capture the stale spy, which spyOn hands back again, and `redirected` would call itself forever.
+ */
+const realPublishCollabHost = registry.publishCollabHost;
+
 let tmp: string;
 let publishSpy: Mock<typeof registry.publishCollabHost>;
 let redirected: typeof registry.publishCollabHost;
@@ -119,8 +125,7 @@ beforeEach(async () => {
 			capturedSockets.push(this);
 		}
 	} as unknown as typeof WebSocket;
-	const real = registry.publishCollabHost;
-	redirected = (source, options) => real(source, { ...options, dir: tmp });
+	redirected = (source, options) => realPublishCollabHost(source, { ...options, dir: tmp });
 	publishSpy = spyOn(registry, "publishCollabHost").mockImplementation(redirected);
 	host = undefined;
 });
