@@ -26,6 +26,9 @@
 
 - Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
 - Fixed the mouse wheel recalling composer history instead of scrolling the terminal in inline sessions on terminals that honor alternate scroll (DEC 1007) on the normal screen, such as Kaku: it is now set only while the alternate screen is up ([#21897](https://github.com/can1357/oh-my-pi/issues/21897))
+### Added
+
+- Subagent rows expose their resolved model and fallback through `resolvedModelDisplay()` in the TUI task tools ([#16135](https://github.com/can1357/oh-my-pi/pull/16135) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.5] - 2026-12-05
 
