@@ -14,6 +14,7 @@ import type { FetchImpl } from "../blob-broker/uploader-runtime";
 import { DownloadTooLargeError, downloadFile, readPrefix } from "../downloads/file";
 import { ToolError } from "../tools/tool-errors";
 import { parseXUrl, xHandle } from "../web/x";
+import { readUrlHref } from "../tools/details/fetch";
 import { findYtDlp, formatByteSize, runFfmpeg, runYtDlp } from "./video";
 
 export type SocialVideoPlatform = "x" | "tiktok" | "reddit";
@@ -128,10 +129,12 @@ export function socialVideoPost(url: URL): SocialVideoPost | null {
  * carries no question.
  */
 export function splitSocialVideoQuestionTarget(readPath: string): { post: SocialVideoPost; question: string } | null {
-	if (!/^https?:\/\//i.test(readPath)) return null;
+	// The same URL forms `read` fetches, scheme-less `www.` hosts included.
+	const href = readUrlHref(readPath);
+	if (href === null) return null;
 	let url: URL;
 	try {
-		url = new URL(readPath);
+		url = new URL(href);
 	} catch {
 		return null;
 	}

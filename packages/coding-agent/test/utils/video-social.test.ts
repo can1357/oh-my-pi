@@ -119,6 +119,16 @@ describe("splitVideoUrlQuestionTarget on social posts", () => {
 				"https://redd.it/1VZIJCO",
 				{ platform: "reddit", url: "https://www.reddit.com/comments/1vzijco/", id: "1vzijco" },
 			],
+			// Scheme-less `www.` URLs `read` fetches over https.
+			["www.x.com/NASA/status/123", { platform: "x", url: "https://x.com/NASA/status/123", id: "123" }],
+			[
+				"www.tiktok.com/@nasa/video/7676868860749827342",
+				{
+					platform: "tiktok",
+					url: "https://www.tiktok.com/@nasa/video/7676868860749827342",
+					id: "7676868860749827342",
+				},
+			],
 		];
 		for (const [url, expected] of cases) {
 			expect(splitVideoUrlQuestionTarget(`${url}${url.includes("?") ? "&" : "?"}q=what%20happens`)).toEqual({
