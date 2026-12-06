@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 - Fixed tool calls that use another harness's argument names (`file_path`, `cmd`, `old_text`) failing validation, and `todo` calls that send `list`, `items` or all of their arguments as a JSON string ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.7] - 2026-12-06
