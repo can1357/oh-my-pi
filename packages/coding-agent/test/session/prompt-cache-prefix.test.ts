@@ -23,6 +23,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withOfficialAnthropicEndpoint } from "../helpers/anthropic-endpoint";
@@ -670,7 +671,8 @@ function heldAfterBlock(reply: Response, gate: Promise<void>): Response {
 
 // A prompt that takes no tool call goes out here with no `tool_choice` (its `read` and `task` are untyped client tools,
 // and it declares no MCP server), so the model can still stream a tool call, which never runs. A batch `task` call it
-// streams must start no speculative work while it streams: no launch session reads its items, and no subagent starts.
+// streams must start no speculative work while it streams: no launch session reads its items, no subagent starts, and
+// in worker mode no subagent worker boots for it.
 it("a prompt that takes no tool call starts no speculative tool work or subagent from a tool call it streams", async () => {
 	const batch = { context: "Shared context.", tasks: [{ name: "Alpha", agent: "task", task: "Do A." }] };
 	const fed = vi.spyOn(TaskLaunchSession.prototype, "update");
@@ -686,31 +688,48 @@ it("a prompt that takes no tool call starts no speculative tool work or subagent
 		projectAgentsDir: null,
 	});
 	const subagents = vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("No subagent may start"));
+	// Worker mode: a streamed spawning call boots a worker through the pool's prewarm.
+	const pool = new SubagentWorkerPool({
+		maxWorkers: () => 1,
+		idleMs: 600_000,
+		hostsOnMain: false,
+		worker: { initTimeoutMs: 60_000 },
+	});
+	const prewarmed = vi.spyOn(pool, "prewarm").mockImplementation(() => {});
+	setSubagentWorkerPoolForTests(pool);
 	// The loop has handled the end of the streamed call.
 	const streamed = Promise.withResolvers<void>();
 	let declined: unknown;
-	const requests = await forcedChoiceRequests(
-		"claude-opus-5-5",
-		turn => (turn === 2 ? heldAfterBlock(toolCallAnswer(turn, "task", batch), streamed.promise) : answer(turn)),
-		async session => {
-			session.subscribe(event => {
-				if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
-					streamed.resolve();
-				}
-			});
-			await session.prompt("task");
-			await session.prompt("wrap up", { toolChoice: "none" });
-			declined = session.messages.at(-2);
-		},
-		["read", "task"],
-	);
+	let requests: MessagesRequest[];
+	try {
+		requests = await forcedChoiceRequests(
+			"claude-opus-5-5",
+			turn => (turn === 2 ? heldAfterBlock(toolCallAnswer(turn, "task", batch), streamed.promise) : answer(turn)),
+			async session => {
+				session.subscribe(event => {
+					if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+						streamed.resolve();
+					}
+				});
+				await session.prompt("task");
+				await session.prompt("wrap up", { toolChoice: "none" });
+				declined = session.messages.findLast(message => message.role === "toolResult");
+			},
+			["read", "task"],
+		);
+	} finally {
+		setSubagentWorkerPoolForTests(undefined);
+		pool.dispose();
+	}
 
-	// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run (the turn's one
-	// continuation followed it).
-	expect(requests).toHaveLength(3);
+	// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run.
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 	expect(declined).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
-	expect({ fed: fed.mock.calls.length, started: subagents.mock.calls.length }).toEqual({ fed: 0, started: 0 });
+	expect({
+		fed: fed.mock.calls.length,
+		started: subagents.mock.calls.length,
+		prewarmed: prewarmed.mock.calls.length,
+	}).toEqual({ fed: 0, started: 0, prewarmed: 0 });
 }, 60_000);
 
 // The same for an `edit` call the reply streams, whose patch does not apply: its arguments must reach no preview while

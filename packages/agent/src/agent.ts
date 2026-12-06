@@ -470,6 +470,15 @@ export class Agent {
 	get isPaused(): boolean {
 		return this.#isPaused && agentPauseGate.paused && !this.#abortController?.signal.aborted;
 	}
+	#toolFreeTurn = false;
+
+	/**
+	 * The running turn takes no tool call: nothing of a tool call its reply streams runs, so a host starts no work from
+	 * it ({@link AgentLoopConfig.onToolFreeTurn}). False between runs.
+	 */
+	get toolFreeTurn(): boolean {
+		return this.#toolFreeTurn;
+	}
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
@@ -2165,6 +2174,9 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
+			onToolFreeTurn: toolFree => {
+				if (this.#abortController === loopAbortController) this.#toolFreeTurn = toolFree;
+			},
 			getModel: () => {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
@@ -2426,6 +2438,7 @@ export class Agent {
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
 				this.#state.pendingToolCalls.clear();
+				this.#toolFreeTurn = false;
 				this.#abortController = undefined;
 				this.#runningPrompt = undefined;
 				this.#resolveRunningPrompt = undefined;

@@ -1552,6 +1552,7 @@ async function runLoopBody(
 							turnModel.compat.supportsNoneToolChoice !== false;
 						turnToolChoice = choice;
 						toolFreeContinuation = false;
+						config.onToolFreeTurn?.(toolFreeTurn);
 						if (toolFreeTurn) {
 							toolFreeReminder = createAdditionalContextMessage(toolFreeTurnPrompt);
 							currentContext.messages.push(toolFreeReminder);

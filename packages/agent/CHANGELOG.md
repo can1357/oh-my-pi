@@ -6,6 +6,10 @@
 
 - `HandoffFromContextOptions.thinkingLevel` is removed: `generateHandoffFromContext` sends the thinking settings of `streamOptions` as given, so pass the live turn's `reasoning` and `disableReasoning` there ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
 
+### Added
+
+- `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn` tell a host whether the running turn takes no tool call, so it can skip work it would start from a tool call the reply streams ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - A `transformContext` hook that switches the model and its thinking level together no longer sends the old model with the new thinking settings: the request keeps the settings of the model it was bound to, and the switch applies to the next request as a whole ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
