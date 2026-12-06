@@ -627,6 +627,8 @@ type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
 const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
 const GOAL_ALREADY_ACTIVE = "Goal mode is already active. Use /goal to manage it, or /goal drop to start over.";
 const GOAL_RESUME_FIRST = "Resume the current goal first, or drop it before setting a new objective.";
+const GUIDED_GOAL_PENDING =
+	"No active goal yet. Continue the interview, or use /goal set with the finalized objective.";
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 
@@ -676,8 +678,22 @@ function formatContextTokenCount(value: number): string {
 	return formatNumber(Math.max(0, Math.round(value))).toLowerCase();
 }
 
-function hasAssistantToolCall(message: AgentMessage): boolean {
-	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
+function isGuidedGoalKickoff(message: AgentMessage): boolean {
+	if (message.role !== "developer" || !message.synthetic) return false;
+	// Match the command label in journaled kickoff prompts, including those from before resume support.
+	const content = message.content;
+	return typeof content === "string"
+		? content.startsWith("`/guided-goal`:")
+		: content[0]?.type === "text" && content[0].text.startsWith("`/guided-goal`:");
+}
+
+function hasInterviewEndingToolCall(message: AgentMessage): boolean {
+	return (
+		message.role === "assistant" &&
+		message.stopReason !== "aborted" &&
+		message.stopReason !== "error" &&
+		message.content.some(block => block.type === "toolCall" && block.name !== "goal")
+	);
 }
 
 /** Tool-name snapshot from a persisted (user-editable) `mode_change` payload; anything but a string array is absent. */
@@ -4217,7 +4233,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (event.type !== "agent_end") return;
-		if (this.#guidedGoalInterviewActive && event.messages.some(hasAssistantToolCall)) {
+		if (this.#guidedGoalInterviewActive && event.messages.some(hasInterviewEndingToolCall)) {
 			this.#guidedGoalInterviewActive = false;
 		}
 		if (this.#pendingGoalContinuationTurns > 0) {
@@ -4323,8 +4339,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
 		}
 
+		if (this.#goalToolAddedByMode) await this.#removeGoalToolPreservingRoster();
 		if (this.goalModeEnabled || this.goalModePaused) {
-			await this.#removeGoalToolPreservingRoster();
 			this.session.setGoalModeState(undefined);
 			this.#resetGoalMode(false);
 		}
@@ -4391,16 +4407,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			this.goalModeEnabled = restored?.enabled === true;
 			this.goalModePaused = restored?.enabled !== true && restored?.goal.status === "paused";
-			// The initial active tool set never includes "goal": re-add it for this goal.
-			if (restored?.goal) {
-				const enabledTools = this.session.getEnabledToolNames();
-				if (!enabledTools.includes("goal")) this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
-			}
+			// Goal is excluded from the startup roster; restore it for a journaled goal.
+			if (restored?.goal) await this.#enableGoalTool();
 			this.#updateGoalModeStatus();
 			return;
 		}
 		this.session.goalRuntime.clearAccounting();
+		if (sessionContext.mode === "none") await this.#restoreGuidedGoalInterview();
 		if (sessionContext.mode === "vibe") {
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
@@ -4443,6 +4456,22 @@ export class InteractiveMode implements InteractiveModeContext {
 							}
 						: undefined,
 			});
+		}
+	}
+
+	async #restoreGuidedGoalInterview(): Promise<void> {
+		if (!cfgGoalEnabled.get(this.session.settings) || this.session.restrictToolNames) return;
+		const branch = this.sessionManager.getBranchView();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type === "mode_change" || entry.type === "reset_boundary") return;
+			if (entry.type !== "message") continue;
+			if (hasInterviewEndingToolCall(entry.message)) return;
+			if (!isGuidedGoalKickoff(entry.message)) continue;
+			await this.#enableGoalTool();
+			this.#guidedGoalInterviewActive = true;
+			this.showStatus(GUIDED_GOAL_PENDING, { collapse: false });
+			return;
 		}
 	}
 
@@ -4685,6 +4714,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options.silent) this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.");
 	}
 
+	async #enableGoalTool(): Promise<void> {
+		const enabledTools = this.session.getEnabledToolNames();
+		if (enabledTools.includes("goal")) return;
+		await this.session.setActiveToolsByName([...enabledTools, "goal"]);
+		this.#goalToolAddedByMode = true;
+	}
+
 	/** Undo only goal mode's own tool change; tools registered or enabled after entry stay live. */
 	async #removeGoalToolPreservingRoster(): Promise<void> {
 		if (!this.#goalToolAddedByMode) return;
@@ -4692,6 +4728,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (liveTools.includes("goal")) {
 			await this.session.setActiveToolsByName(liveTools.filter(name => name !== "goal"));
 		}
+		this.#goalToolAddedByMode = false;
 	}
 
 	async #exitGoalMode(options?: {
@@ -5572,13 +5609,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				return false;
 			}
 
-			// Expose the goal tool so the interview can end with `goal create`; exit drops only the tool this added.
-			const enabledTools = this.session.getEnabledToolNames();
-			if (!enabledTools.includes("goal")) {
-				this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...enabledTools, "goal"]);
-			}
+			// Expose the goal tool so the interview can end with `goal create`.
+			await this.#enableGoalTool();
 			this.#guidedGoalInterviewActive = true;
+			this.showStatus(GUIDED_GOAL_PENDING, { collapse: false });
 
 			// The kickoff is a hidden message queued behind an in-flight run; the interview is a normal conversation.
 			const marker = "\uFFFC";

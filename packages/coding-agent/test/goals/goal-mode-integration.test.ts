@@ -20,7 +20,7 @@ import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-ag
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { createModeTerminal } from "../helpers/mode-terminal";
+import { createModeTerminal, transcriptText } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
 
 interface InputWaiter {
@@ -35,6 +35,17 @@ function image(data = "aW1hZ2U="): ImageContent {
 /** Pure microtask flush: fake-timer-safe, lets queued `.then` callbacks settle. */
 async function waitForMicrotasks(): Promise<void> {
 	for (let i = 0; i < 3; i++) await Promise.resolve();
+}
+
+function streamAssistantMessage(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		stream.push({ type: "start", partial: message });
+		const reason = message.stopReason;
+		if (reason === "aborted" || reason === "error") stream.push({ type: "error", reason, error: message });
+		else stream.push({ type: "done", reason, message });
+	});
+	return stream;
 }
 
 describe("InteractiveMode goal mode integration", () => {
@@ -64,7 +75,11 @@ describe("InteractiveMode goal mode integration", () => {
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
-		const cwd = tempDir.path();
+		await openSession(SessionManager.create(tempDir.path(), tempDir.path()), settings);
+	});
+
+	async function openSession(sessionManager: SessionManager, settings: Settings): Promise<void> {
+		const cwd = sessionManager.getCwd();
 		const baseToolSession: ToolSession = {
 			cwd,
 			hasUI: false,
@@ -76,8 +91,15 @@ describe("InteractiveMode goal mode integration", () => {
 		const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
 		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
 		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
-			sessionManager: SessionManager.create(cwd, cwd),
+			agent: new Agent({
+				initialState: {
+					model,
+					systemPrompt: ["Test"],
+					tools,
+					messages: sessionManager.buildSessionContext().messages,
+				},
+			}),
+			sessionManager,
 			settings,
 			modelRegistry,
 			toolRegistry,
@@ -94,7 +116,7 @@ describe("InteractiveMode goal mode integration", () => {
 		};
 		for (const tool of await createTools(toolSession, ["todo"])) toolRegistry.set(tool.name, tool);
 		toolRegistry.set("goal", new GoalTool(toolSession) as unknown as Tool);
-	});
+	}
 
 	afterEach(async () => {
 		vi.useRealTimers();
@@ -386,12 +408,7 @@ describe("InteractiveMode goal mode integration", () => {
 						stopReason: "toolUse",
 					}
 				: textTurn;
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				stream.push({ type: "start", partial: message });
-				stream.push({ type: "done", reason: toolTurn ? "toolUse" : "stop", message });
-			});
-			return stream;
+			return streamAssistantMessage(message);
 		};
 		const runContinuation = async (): Promise<void> => {
 			const waiter = await fireContinuation();
@@ -736,6 +753,72 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { objective } });
 			expect(events.at(-1)).toMatchObject({ type: "goal_updated", state: { enabled: true } });
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+		});
+
+		async function restart(): Promise<void> {
+			const { sessionManager, settings } = session;
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected the interview to be journaled");
+			mode.stop();
+			await session.dispose();
+			await openSession(await SessionManager.open(file, tempDir.path()), settings);
+			await initMode();
+		}
+
+		it("can create the confirmed goal after restarting an interrupted interview", async () => {
+			await initMode();
+			const objective = "Publish the release notes after the release check passes.";
+			session.agent.streamFn = () => streamAssistantMessage(createAssistantMessage(`Start this goal? ${objective}`));
+			await mode.handleGuidedGoalCommand("publish release notes");
+			session.sessionManager.appendMessage({
+				role: "user",
+				content: "Yes, start now.",
+				timestamp: Date.now(),
+			});
+			session.sessionManager.appendMessage({
+				...createAssistantMessage("Starting"),
+				stopReason: "aborted",
+			});
+			await restart();
+
+			expect(session.getGoalModeState()).toBeUndefined();
+			expect(transcriptText(mode.shell)).toContain("/goal set");
+			session.agent.streamFn = (_model, context) =>
+				streamAssistantMessage(
+					context.tools?.some(tool => tool.name === "goal") &&
+						!context.messages.some(message => message.role === "toolResult" && message.toolName === "goal")
+						? {
+								...createAssistantMessage(""),
+								stopReason: "toolUse",
+								content: [
+									{ type: "toolCall", id: "activate", name: "goal", arguments: { op: "create", objective } },
+								],
+							}
+						: createAssistantMessage("Understood."),
+				);
+			await session.prompt("Please confirm and start the proposed goal now.");
+
+			expect(session.sessionManager.buildSessionContext()).toMatchObject({
+				mode: "goal",
+				modeData: { goal: { objective, status: "active" } },
+			});
+			const waiter = await fireContinuation();
+			expect(waiter.input()?.customType).toBe("goal-continuation");
+			await waiter.done;
+		});
+
+		it("does not restore the interview after subsequent tool work", async () => {
+			await initMode();
+			session.agent.streamFn = () => streamAssistantMessage(createAssistantMessage("Which release?"));
+			await mode.handleGuidedGoalCommand("publish release notes");
+			session.sessionManager.appendMessage({
+				...createAssistantMessage(""),
+				content: [{ type: "toolCall", id: "work", name: "read", arguments: { path: "README.md" } }],
+				stopReason: "toolUse",
+			});
+			await restart();
+
+			expect(session.getEnabledToolNames()).not.toContain("goal");
 		});
 
 		it("keeps the interview active across question turns and ends it once a turn makes tool calls", async () => {
