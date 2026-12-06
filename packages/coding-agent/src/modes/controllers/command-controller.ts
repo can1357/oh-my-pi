@@ -24,6 +24,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
+import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -52,6 +53,7 @@ import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
+import { buildContextReportText } from "../../slash-commands/helpers/context-report";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
@@ -1065,8 +1067,17 @@ export class CommandController {
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	async handleContextCommand(): Promise<void> {
+	async handleContextCommand(showAll = false): Promise<void> {
 		const session = this.ctx.session;
+		if (showAll) {
+			// Keep the detailed text report without restoring the superseded static context view.
+			const epoch = this.#reportEpoch;
+			const report = await buildContextReportText({ session }, true);
+			if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+			const fence = markdownFenceFor(report);
+			this.#showMarkdownPanel("Context Usage", `${fence}text\n${report}\n${fence}`);
+			return;
+		}
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
