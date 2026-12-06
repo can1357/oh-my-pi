@@ -5,6 +5,9 @@
 ### Fixed
 
 - Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text
+### Added
+
+- `copyToClipboard(text, primary)` writes the Linux primary selection (middle-click paste) when `primary` is true; elsewhere it does nothing ([#22035](https://github.com/can1357/oh-my-pi/pull/22035) by [@morali](https://github.com/morali))
 
 ## [19.4.7] - 2026-12-06
 

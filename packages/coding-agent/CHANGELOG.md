@@ -5,6 +5,9 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+### Added
+
+- `tui.copyOnSelect` takes `off`, `clipboard` or `primary`: `primary` copies a fullscreen selection into the primary selection (middle-click paste on Linux); the copy keys still use the clipboard. `true`/`false` configs keep their behavior ([#22035](https://github.com/can1357/oh-my-pi/pull/22035) by [@morali](https://github.com/morali))
 
 ## [19.4.7] - 2026-12-06
 

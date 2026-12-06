@@ -145,14 +145,15 @@ fn clipboard_has_bitmap() -> bool {
 ///
 /// # Parameters
 /// - `text`: UTF-8 text to place on the clipboard.
+/// - `primary`: write the Linux primary selection instead (no-op elsewhere).
 ///
 /// # Errors
 /// Returns an error if clipboard access fails.
 #[napi]
-pub fn copy_to_clipboard(text: JsString) -> Result<()> {
+pub fn copy_to_clipboard(text: JsString, primary: Option<bool>) -> Result<()> {
 	let text = js::utf8(text)?;
 	let _access = CLIPBOARD_ACCESS.lock();
-	set_clipboard_text(&text)
+	set_clipboard_text(&text, primary.unwrap_or(false))
 }
 
 /// Linux: keep a single `arboard::Clipboard` alive for the whole process.
@@ -169,7 +170,8 @@ pub fn copy_to_clipboard(text: JsString) -> Result<()> {
 /// (`wl-clipboard-rs` forks its own serving process) but sharing the instance
 /// is harmless there.
 #[cfg(target_os = "linux")]
-fn set_clipboard_text(text: &str) -> Result<()> {
+fn set_clipboard_text(text: &str, primary: bool) -> Result<()> {
+	use arboard::{LinuxClipboardKind, SetExtLinux};
 	use parking_lot::Mutex;
 
 	static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
@@ -183,7 +185,13 @@ fn set_clipboard_text(text: &str) -> Result<()> {
 	guard
 		.as_mut()
 		.expect("clipboard initialized above")
-		.set_text(text)
+		.set()
+		.clipboard(if primary {
+			LinuxClipboardKind::Primary
+		} else {
+			LinuxClipboardKind::Clipboard
+		})
+		.text(text)
 		.map_err(|err| Error::from_reason(format!("Failed to copy to clipboard: {err}")))?;
 	Ok(())
 }
@@ -193,7 +201,11 @@ fn set_clipboard_text(text: &str) -> Result<()> {
 /// calling thread also avoids worker-thread `AppKit` pasteboard warnings on
 /// macOS.
 #[cfg(not(target_os = "linux"))]
-fn set_clipboard_text(text: &str) -> Result<()> {
+fn set_clipboard_text(text: &str, primary: bool) -> Result<()> {
+	// No primary selection here: leave the clipboard alone.
+	if primary {
+		return Ok(());
+	}
 	let mut clipboard = Clipboard::new()
 		.map_err(|err| Error::from_reason(format!("Failed to access clipboard: {err}")))?;
 	clipboard

@@ -7,9 +7,12 @@ import { TranscriptWheel } from "../../src/term/transcript-wheel";
 
 let term: TestTerminal;
 let copied: string[];
+let sources: string[];
+const record = (text: string, source: string) => (copied.push(text), sources.push(source));
 
 function mount(lines: readonly string[] | Signal<readonly string[]>, options: TestTerminalOptions = {}) {
 	copied = [];
+	sources = [];
 	const layer = signal(false);
 	term = createTestTerminal(
 		() => ({
@@ -22,7 +25,7 @@ function mount(lines: readonly string[] | Signal<readonly string[]>, options: Te
 					</overlay>
 				) : undefined,
 		}),
-		{ columns: 20, rows: 6, screen: () => "fullscreen", copySelection: text => copied.push(text), ...options },
+		{ columns: 20, rows: 6, screen: () => "fullscreen", copySelection: record, ...options },
 	);
 	return layer;
 }
@@ -61,6 +64,7 @@ describe("fullscreen transcript pointer", () => {
 		expect(copied).toEqual(["👩‍💻Z\n中é"]);
 		expect(term.backend.copySelection()).toBe(true);
 		expect(copied.at(-1)).toBe("👩‍💻Z\n中é");
+		expect(sources).toEqual(["select", "command"]);
 	});
 
 	it("treats repeated clicks on a path as word then row, and a timed-out single click as no selection", () => {

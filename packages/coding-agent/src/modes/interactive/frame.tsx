@@ -158,7 +158,7 @@ export class AppFrame {
 	readonly textSizing: Signal<boolean> = signal(false);
 	/** `tui.screen`: where the terminal renderer draws the session. */
 	readonly screen: Signal<ScreenMode> = signal<ScreenMode>("inline");
-	readonly copyOnSelect: Signal<boolean> = signal(true);
+	readonly copyOnSelect: Signal<"off" | "clipboard" | "primary"> = signal("clipboard");
 	readonly wheelLines: Signal<number> = signal(0);
 	readonly scrollbar: Signal<boolean> = signal(true);
 	readonly exitTranscript: Signal<boolean> = signal(true);

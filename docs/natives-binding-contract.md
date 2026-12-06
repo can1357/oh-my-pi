@@ -19,7 +19,7 @@ There is no `NativeBindings` declaration-merging lifecycle or `packages/natives/
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `@oh-my-pi/pi-natives`           | Generated root classes, functions, and enum objects from `native/index.js` / `index.d.ts`. Importing is eager.                  |
 | `@oh-my-pi/pi-natives/desktop`   | `createDesktopSession(options): DesktopSession`, `desktopEscapeStops(key): number`, `forgetDesktopEscapeStops(key): void`, `closeDesktopEventTaps(): void`, and `desktopWindowRoster(): DesktopRosterWindow[]`; addon load is deferred until invocation. |
-| `@oh-my-pi/pi-natives/clipboard` | `copyToClipboard(text)` and `readImageFromClipboard()` plus the `ClipboardImage` type; addon load is deferred until invocation. |
+| `@oh-my-pi/pi-natives/clipboard` | `copyToClipboard(text, primary?)` (with `primary`, the Linux primary selection) and `readImageFromClipboard()` plus the `ClipboardImage` type; addon load is deferred until invocation. |
 
 Two additional public subpaths are lazy:
 

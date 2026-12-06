@@ -91,6 +91,9 @@ export type ScreenMode = "inline" | "fullscreen";
 /** Adjust the active transcript selection from the keyboard. */
 export type SelectionMotion = "left" | "right" | "up" | "down" | "line-start" | "line-end" | "clear";
 
+/** Why transcript text is copied: a released selection (`select`) or an explicit copy command (`command`). */
+export type CopySource = "select" | "command";
+
 /** A terminal-only viewport action, not a native node scroll request. */
 export type TranscriptScroll =
 	| ScrollRequest["by"]
@@ -175,7 +178,7 @@ export interface TermBackendOptions {
 	/** Where the session draws (may change at runtime: frames follow it). Default `inline`. */
 	readonly screen?: Accessor<ScreenMode>;
 	/** Copy plain transcript text through the host's clipboard service. */
-	readonly copySelection?: (text: string) => void;
+	readonly copySelection?: (text: string, source: CopySource) => void;
 	/** Copy non-empty fullscreen selections on release (default true). */
 	readonly copyOnSelect?: Accessor<boolean>;
 	/** Fullscreen wheel rows per report; 0 (default) follows the terminal's input velocity. */

@@ -59,14 +59,7 @@ import { Transcript } from "./transcript";
 /** Configuration of {@link Shell.start}. */
 export interface ShellStartOptions extends Pick<
 	HostOptions,
-	| "screen"
-	| "copyOnSelect"
-	| "wheelLines"
-	| "scrollbar"
-	| "exitTranscript"
-	| "spinnerInterval"
-	| "reduceMotion"
-	| "clear"
+	"screen" | "wheelLines" | "scrollbar" | "exitTranscript" | "spinnerInterval" | "reduceMotion" | "clear"
 > {
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
@@ -87,6 +80,8 @@ export interface ShellStartOptions extends Pick<
 	/** The terminal clock painters read (scripted replays); default the wall clock. */
 	readonly clock?: Accessor<number>;
 	readonly fullscreenMouse?: Accessor<boolean>;
+	/** Where a released fullscreen selection is copied (`tui.copyOnSelect`); copy commands use the clipboard. */
+	readonly copyOnSelect?: Accessor<"off" | "clipboard" | "primary">;
 }
 
 /**
@@ -234,10 +229,14 @@ export class Shell {
 			...(options.spinnerInterval !== undefined ? { spinnerInterval: options.spinnerInterval } : {}),
 			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
 			...(options.screen ? { screen: options.screen } : {}),
-			copySelection: text =>
-				void copyToClipboard(text, { terminalOnly: !isClipboardTerminalLocal(), passthrough: true }),
+			copySelection: (text, source) =>
+				void copyToClipboard(text, {
+					terminalOnly: !isClipboardTerminalLocal(),
+					passthrough: true,
+					primary: source === "select" && options.copyOnSelect?.() === "primary",
+				}),
 			isPrompt: node => this.transcript.blockOf(node)?.prompt === true,
-			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
+			...(options.copyOnSelect ? { copyOnSelect: () => options.copyOnSelect?.() !== "off" } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
