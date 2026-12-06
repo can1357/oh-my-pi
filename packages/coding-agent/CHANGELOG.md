@@ -9,7 +9,7 @@
 
 ### Changed
 
-- OpenRouter grounded search asks the web plugin for Parallel's `fast` engine instead of leaving the engine to the model's native search or Exa, which answers faster and costs less per search
+- OpenRouter grounded search asks the web plugin for Parallel's `fast` engine instead of leaving the engine to the model's native search or Exa, which answers faster and costs less per search ([#22058](https://github.com/can1357/oh-my-pi/pull/22058) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
