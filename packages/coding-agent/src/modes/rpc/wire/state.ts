@@ -117,6 +117,10 @@ export const stateDefs = {
 		steeringMode: absentAs("QueueMode", "one-at-a-time"),
 		followUpMode: absentAs("QueueMode", "one-at-a-time"),
 		interruptMode: absentAs("InterruptMode", "immediate"),
+		"continueShortcuts?": doc(
+			"string[]",
+			"Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.",
+		),
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
