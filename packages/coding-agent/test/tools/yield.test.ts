@@ -291,8 +291,10 @@ describe("YieldTool", () => {
 			const tool = makeTool({ type: "object", properties: { answer: { type: "string" } }, required: ["answer"] });
 			const json = JSON.stringify({ answer: 'a quote " and a brace } before a trailing \\' });
 			const submission = tool.execute("call-malformed-data", { data: `${json}}` });
-			await expect(submission).rejects.toThrow(/JSON string that does not parse/);
-			await expect(submission).rejects.toThrow(new RegExp(`character ${json.length}.*extra characters.*"}"`));
+			await expect(submission).rejects.toThrow(/`data` is a string of malformed JSON/);
+			await expect(submission).rejects.toThrow(
+				new RegExp(`complete after ${json.length} characters, but more follow.*"}"`),
+			);
 			await expect(submission).rejects.toThrow(/Send `data` as the object itself/);
 		});
 
@@ -304,7 +306,7 @@ describe("YieldTool", () => {
 				],
 			});
 			const submission = tool.execute("call-malformed-union-data", { data: '{"n":4}}' });
-			await expect(submission).rejects.toThrow(/`data`.*decoded value.*not a JSON string/);
+			await expect(submission).rejects.toThrow(/Send `data` as the object or array itself, not a JSON string/);
 			const corrected = await tool.execute("call-corrected-union-data", { data: { n: 4 } });
 			expect(corrected.details).toMatchObject({ status: "success", data: { n: 4 } });
 		});
@@ -597,10 +599,10 @@ describe("YieldTool", () => {
 			});
 			const submission = tool.execute("call-malformed-section", { type: ["rows"], data: " [1,]]" });
 			await expect(submission).rejects.toThrow(
-				/Section "rows" does not match schema.*JSON string that does not parse/,
+				/Section "rows" does not match schema.*`data` is a string of malformed JSON: JSON Parse error/,
 			);
 			await expect(submission).rejects.toThrow(/Send `data` as the array itself/);
-			await expect(submission).rejects.not.toThrow(/extra characters follow/);
+			await expect(submission).rejects.not.toThrow(/but more follow/);
 		});
 
 		it("keeps a string section's own violations when its text happens to parse as JSON", async () => {

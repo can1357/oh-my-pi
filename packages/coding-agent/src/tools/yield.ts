@@ -125,7 +125,7 @@ function renderMalformedJsonHint(value: string, error: unknown, expectedTypes: r
 
 	const end = jsonContainerEnd(value, start);
 	let trailingPreview: string | undefined;
-	// The balanced prefix is only checked to diagnose trailing input, never adopted.
+	// Parse the balanced prefix only to report what trails it; never adopt it as the payload.
 	if (end !== -1 && end < value.length && tryParseJson(value.slice(0, end)) !== null) {
 		const previewEnd = end + 32;
 		trailingPreview = `${JSON.stringify(value.slice(end, previewEnd))}${previewEnd < value.length ? "…" : ""}`;
