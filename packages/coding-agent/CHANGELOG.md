@@ -6,6 +6,7 @@
 
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)
 
 ### Changed
 
@@ -14,6 +15,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed the startup "What's New" notes showing in Tern as monospace terminal rows marked `fallback`; they now show as a card with a foldable section per category
 - A queued message no longer backgrounds a `bash` run while a tool command in it waits on the user's `propose` verdict, so the turn no longer ends with the plan undecided ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.7] - 2026-12-06
