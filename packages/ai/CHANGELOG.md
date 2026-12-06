@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a Claude account's cached usage keeping the limits and saved reset that a spent reset cleared when that usage was fetched just before or while the reset was spent, which could keep account selection off the recovered account. Usage that another process or an earlier session cached now also drops them on a spend, until the next usage fetch ([#<RACE_PR>](https://github.com/can1357/oh-my-pi/pull/<RACE_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

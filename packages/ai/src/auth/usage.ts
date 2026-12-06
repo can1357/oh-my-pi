@@ -558,6 +558,9 @@ export class UsageService implements UsageApi {
 		const usageCacheEpoch = this.#deps.cache.epoch;
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
+		// Taken before the provider request starts: a saved-reset spend keeps the
+		// report whole only when this fetch began after the spend's request ended.
+		const fetchOrder = this.#deps.cache.nextOrder();
 		const promise = (async () => {
 			const result = await this.#fetchUsageUncached(request, timeoutMs);
 			// Block marks bump the generation too: a report racing a fresh 429 may
@@ -578,6 +581,7 @@ export class UsageService implements UsageApi {
 				this.#deps.cache.set(cacheKey, {
 					value: report,
 					expiresAt: Date.now() + ttlMs * (1 - Math.random() * 0.25),
+					fetchOrder,
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -588,7 +592,7 @@ export class UsageService implements UsageApi {
 			// so an expired login does not display stale quota indefinitely.
 			const providerImpl = this.providerFor(request.provider);
 			const retainLastGood = !invalidated && providerImpl?.retainLastGoodOnFailure !== false;
-			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const lastGood = retainLastGood ? this.#deps.cache.lastGoodEntry(cacheKey) : undefined;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
 			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
@@ -601,8 +605,15 @@ export class UsageService implements UsageApi {
 				// rejection without resolving the stored reference again for display.
 				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
 			}
-			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
-			return lastGood;
+			// The fallback is still the report its own fetch produced, so it keeps that fetch's order.
+			if (!invalidated) {
+				this.#deps.cache.set(cacheKey, {
+					value: lastGood?.value ?? null,
+					expiresAt: coolDown,
+					fetchOrder: lastGood?.fetchOrder,
+				});
+			}
+			return lastGood?.value ?? null;
 		})().finally(() => {
 			this.#usageRequestInFlight.delete(cacheKey);
 		});
@@ -781,6 +792,8 @@ export class UsageService implements UsageApi {
 		// reports refetch on their original 5-minute schedule and full-payload-only
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
+		// Headers come from a request whose start this path cannot order against a
+		// saved-reset spend, so the merged report carries no fetch order.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
 		this.#deps.cache.set(cacheKey, { value: merged, expiresAt });
 		this.#usageHeaderIngestAt.set(cacheKey, now);

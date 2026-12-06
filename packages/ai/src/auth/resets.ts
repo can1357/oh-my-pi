@@ -20,7 +20,7 @@ import type {
 	ResetsApi,
 } from "./types";
 import type { UsageService } from "./usage";
-import type { SpentReset, UsageCache } from "./usage-cache";
+import type { SpentReset, UsageCache, UsageCacheOrder } from "./usage-cache";
 
 /** Dependencies for listing and redeeming stored-account reset credits. */
 export interface ResetCreditsDeps {
@@ -32,21 +32,27 @@ export interface ResetCreditsDeps {
 	blocks: CredentialBlocks;
 }
 
+/**
+ * An ambiguous Claude claim, kept with its idempotency key until reconciled.
+ * `spentOrder` is the point at which the latest attempt under that key ended,
+ * answered or lost: a usage fetch begun before then may predate the spend.
+ */
+interface PendingClaudeReset {
+	creditId: string;
+	requestId: string;
+	spentOrder?: UsageCacheOrder;
+	program?: string;
+	remainingCount?: number;
+}
+
 /** Saved rate-limit resets (Codex / Claude): list offers and redeem one per account. */
 export class ResetCredits implements ResetsApi {
 	#deps: ResetCreditsDeps;
 	/** Manual and automatic attempts on one stored account share a mutation. */
 	#resetInFlight = new Map<string, { creditId?: string; promise: Promise<ResetCreditRedeemOutcome> }>();
 	#listInFlight = new Map<string, Promise<ResetCreditAccountStatus[]>>();
-	/**
-	 * Ambiguous Claude claims retain their idempotency key until reconciled.
-	 * `startedAt` is when the first attempt under that key was sent: the earliest
-	 * moment the claim could have been spent.
-	 */
-	#pendingClaudeResets = new Map<
-		string,
-		{ creditId: string; requestId: string; startedAt: number; program?: string; remainingCount?: number }
-	>();
+	/** Ambiguous Claude claims retain their idempotency key until reconciled. */
+	#pendingClaudeResets = new Map<string, PendingClaudeReset>();
 
 	constructor(deps: ResetCreditsDeps) {
 		this.#deps = deps;
@@ -184,7 +190,7 @@ export class ResetCredits implements ResetsApi {
 		let creditId = options.creditId;
 		let result: ResetCreditRedeemOutcome;
 		let report: UsageReport | null = null;
-		let spentAt: number | undefined;
+		let spentOrder: UsageCacheOrder | undefined;
 		if (provider === "anthropic") {
 			const list = await listClaudeResetCredits(auth);
 			if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
@@ -221,7 +227,7 @@ export class ResetCredits implements ResetsApi {
 					await this.#invalidateAfterSpend(provider, options, {
 						credentialId: access.credentialId,
 						cleared: selected.clears,
-						spentAt: pending.startedAt,
+						spentOrder: pending.spentOrder,
 					});
 					return { ...identity, ok: false, code: "already_redeemed", creditId };
 				}
@@ -230,23 +236,28 @@ export class ResetCredits implements ResetsApi {
 				}
 			}
 			report = list.report ?? null;
-			spentAt = pending?.startedAt ?? Date.now();
 			const requestId = pending?.requestId ?? crypto.randomUUID();
 			options.signal?.throwIfAborted();
-			this.#pendingClaudeResets.set(accountKey, {
+			const attempt: PendingClaudeReset = {
 				creditId,
 				requestId,
-				startedAt: spentAt,
 				program: selected.program,
 				remainingCount: selected.remainingCount,
-			});
+			};
+			this.#pendingClaudeResets.set(accountKey, attempt);
 			const consumed = await consumeClaudeResetCredit({
 				...auth,
 				baseUrl: list.baseUrl ?? auth.baseUrl,
 				orgId: list.orgId ?? access.orgId,
 				credit: selected,
 				redeemRequestId: requestId,
+			}).finally(() => {
+				// A usage fetch begun while the request was in flight can still read the
+				// quota from before the spend, so the spend takes its order when the
+				// request ends, answered or lost.
+				attempt.spentOrder = this.#deps.usageCache.nextOrder();
 			});
+			spentOrder = attempt.spentOrder;
 			if (
 				consumed.ok ||
 				consumed.code === "already_redeemed" ||
@@ -283,7 +294,7 @@ export class ResetCredits implements ResetsApi {
 			await this.#invalidateAfterSpend(provider, options, {
 				credentialId: access.credentialId,
 				cleared: result.cleared,
-				spentAt,
+				spentOrder,
 			});
 			if (access.credentialId !== undefined) {
 				if (provider === "anthropic") {
