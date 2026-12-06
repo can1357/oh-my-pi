@@ -10,10 +10,24 @@
  * OpenRouter never saw `providers.openrouterVariant`, breaking sticky routing
  * and OpenRouter response-cache hits across advisor calls.
  */
-import { fitOutputTokensToContextWindow, type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	fitOutputTokensToContextWindow,
+	refitOutputTokensAfterOverflow,
+	type StreamFn,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { reportDiscardedAttempt } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
@@ -87,8 +101,14 @@ export interface SettingsStreamSlowModeContext {
  * Caller-supplied `streamOptions` normally win. Standard Responses WS requires
  * its opt-in setting and honors either explicit false; the output cap is lowered
  * when prompt plus cap would exceed the model's context window (see
- * {@link fitOutputTokensToContextWindow}); every request this session drives,
- * including side turns like `/btw`, goes through here.
+ * {@link fitOutputTokensToContextWindow}), and a request the host still rejects
+ * because prompt plus cap overran its window is sent once more, before any
+ * output, at the cap the host's own counts leave (see
+ * {@link refitOutputTokensAfterOverflow}); every request this session drives,
+ * including side turns like `/btw`, goes through here. `base` sends one provider
+ * attempt and that replay is a second call to it, so a cost guard wrapped around
+ * `base` admits and meters each attempt; the attempt the replay replaces is
+ * reported through `onDiscardedAttempt`.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,
@@ -169,9 +189,17 @@ export function createSettingsAwareStreamFn(
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
 		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		// The cap the request body carried: transports clamp `maxTokens` to the model's and their own limits.
+		let sentOutputCap: number | undefined;
+		const onPayload = streamOptions?.onPayload;
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,
+			onPayload: async (payload, payloadModel, signal) => {
+				const replacement = await onPayload?.(payload, payloadModel, signal);
+				sentOutputCap = requestOutputCap(replacement === undefined ? payload : replacement);
+				return replacement;
+			},
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
@@ -202,6 +230,86 @@ export function createSettingsAwareStreamFn(
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
-		return base(model, context, merged);
+		// The host can count more prompt than the fit estimated and reject prompt plus cap;
+		// one replay at a cap its own counts leave answers that without compaction.
+		const replayWithRefittedCap = (failed: AssistantMessage) => {
+			if (merged.signal?.aborted) return undefined;
+			const refitted = refitOutputTokensAfterOverflow(model, maxTokens, failed, sentOutputCap);
+			if (refitted === undefined) return undefined;
+			logger.debug("Output cap overran the host's context window; replaying with a smaller cap", {
+				provider: model.provider,
+				model: model.id,
+				maxTokens: refitted,
+				error: failed.errorMessage,
+			});
+			// The rejected attempt reached the host and may be billed; the replay replaces it.
+			reportDiscardedAttempt(merged, failed, "provider-error");
+			return base(model, context, { ...merged, maxTokens: refitted });
+		};
+		const stream = base(model, context, merged);
+		return stream instanceof Promise
+			? stream.then(first => withOutputCapOverflowRetry(first, replayWithRefittedCap))
+			: withOutputCapOverflowRetry(stream, replayWithRefittedCap);
 	};
+}
+
+/**
+ * Forwards `first`, except that a failure before any output for which `replay` returns a
+ * stream (the same request at a smaller output cap) is replaced by that single replay. The
+ * attempt's `start` stays buffered until the attempt commits, so a discarded attempt never
+ * reaches the consumer; a replay refused before it is sent (the cost cap) fails the stream
+ * with that refusal.
+ */
+function withOutputCapOverflowRetry(
+	first: AssistantMessageEventStream,
+	replay: (failed: AssistantMessage) => AssistantMessageEventStream | Promise<AssistantMessageEventStream> | undefined,
+): AssistantMessageEventStream {
+	const out = new AssistantMessageEventStream();
+	out.forwardLocalWorkFrom(first);
+	void (async () => {
+		let source = first;
+		try {
+			let start: AssistantMessageEvent | undefined;
+			let replacement: AssistantMessageEventStream | Promise<AssistantMessageEventStream> | undefined;
+			let committed = false;
+			for await (const event of first) {
+				if (!committed) {
+					if (event.type === "start") {
+						start = event;
+						continue;
+					}
+					committed = true;
+					if (event.type === "error") {
+						replacement = replay(event.error);
+						if (replacement) break;
+					}
+					if (start) out.push(start);
+				}
+				out.push(event);
+			}
+			if (replacement) {
+				source = await replacement;
+				out.forwardLocalWorkFrom(source);
+				for await (const event of source) out.push(event);
+			} else if (!committed && start) {
+				out.push(start);
+			}
+			if (!out.resultSettled) out.end(await source.result());
+		} catch (error) {
+			out.fail(error);
+		} finally {
+			out.forwardLocalWorkFrom(undefined);
+		}
+	})();
+	return out;
+}
+
+/**
+ * Output cap a Chat Completions, Responses or Messages request body carries; other wire
+ * shapes read as unseen, and the refit falls back to the requested cap.
+ */
+function requestOutputCap(payload: unknown): number | undefined {
+	if (!isRecord(payload)) return undefined;
+	const cap = payload.max_completion_tokens ?? payload.max_output_tokens ?? payload.max_tokens;
+	return typeof cap === "number" && cap > 0 ? cap : undefined;
 }

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AIError.parseOutputCapOverflow()`, which reads the prompt token count and window from vLLM, SGLang, OpenAI-compatible, OpenRouter and Strata errors that blame the requested output cap ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+- Added `reportDiscardedAttempt()` (`@oh-my-pi/pi-ai/utils/empty-completion-retry`), which reports an attempt a replay replaced to `onDiscardedAttempt` when it carried tokens or a billing frame ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

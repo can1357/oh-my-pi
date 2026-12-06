@@ -1773,7 +1773,9 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
-		// Context overflow is handled by compaction, not retry.
+		// Context overflow is handled by compaction, not retry. Where a smaller output cap
+		// could fix one the requested cap caused, the settings-aware stream already replayed
+		// the request once at that cap, before any output (`refitOutputTokensAfterOverflow`).
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
 

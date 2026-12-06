@@ -68,10 +68,29 @@ function response(cost: number, toolCall = false): AssistantMessage {
 	return message;
 }
 
+/**
+ * A host 400 blaming prompt plus the 1,024-token cap fitted into the 4,096-token window. The
+ * host's 3,172-token prompt count leaves 924 tokens, so the session's stream replays it once.
+ */
+function capOverflow(cost: number): AssistantMessage {
+	const message = response(cost);
+	message.content = [];
+	message.stopReason = "error";
+	message.errorMessage =
+		"This model's maximum context length is 4096 tokens. However, you requested 4196 tokens (3172 in the messages, 1024 in the completion).";
+	message.usage.input = 3_172;
+	message.usage.totalTokens = 3_172;
+	return message;
+}
+
 function streamOf(message: AssistantMessage): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() =>
-		stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message }),
+		stream.push(
+			message.stopReason === "error"
+				? { type: "error", reason: "error", error: message }
+				: { type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message },
+		),
 	);
 	return stream;
 }
@@ -393,6 +412,39 @@ describe("cost gate in a running session", () => {
 
 		expect(provider()).toBe(1);
 		expect(parent.costCapRefusal?.spent).toBe(1.2);
+	});
+
+	it("refuses the output-cap replay once a request that finished meanwhile reaches the cap", async () => {
+		let calls = 0;
+		registerCustomApi(api, () => {
+			// A side request's response lands while the turn's first attempt is in flight.
+			if (++calls === 1) session.costGate.record(1.2);
+			return streamOf(calls === 1 ? capOverflow(0) : response(0.1));
+		});
+		const session = await createSession();
+		const notices = costNotices(session);
+
+		await prompt(session);
+
+		expect(calls).toBe(1);
+		expect(session.costCapRefusal?.spent).toBe(1.2);
+		expect(notices[0]?.level).toBe("error");
+	});
+
+	it("meters and journals the output-cap attempt its replay replaced", async () => {
+		const provider = scriptedProvider(capOverflow(0.3), response(0.1));
+		const session = await createSession({});
+
+		await prompt(session);
+
+		expect(provider()).toBe(2);
+		expect(session.costGate.spent).toBeCloseTo(0.4, 10);
+		const replaced = session.sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "model_usage" && entry.purpose.startsWith("stream-retry") ? [entry] : []));
+		expect(replaced.map(entry => [entry.purpose, entry.usage.totalTokens, entry.usage.cost.total])).toEqual([
+			["stream-retry:provider-error", 3_172, 0.3],
+		]);
 	});
 
 	it("hands a prompt back, unsent and unrecorded, when a resumed session is already past its cap", async () => {

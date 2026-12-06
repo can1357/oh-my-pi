@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Renamed `OUTPUT_FIT_HEADWAY_TOKENS` to `REQUEST_FRAMING_TOKENS`; it now only pads `countContextOverrun` ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Added
+
+- Added `outputFitReserveTokens()`, `MIN_OUTPUT_FIT_RESERVE_TOKENS` and `refitOutputTokensAfterOverflow()`, which sizes the one resend of a request a server rejected for prompt plus output cap: from the server's own prompt count, or by halving the cap the request actually carried ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Changed
+
+- `fitOutputTokensToContextWindow` now leaves max(4096, 2% of the window) unused below the context window instead of 64 tokens, and never raises a caller cap below the 1,024-token floor ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
