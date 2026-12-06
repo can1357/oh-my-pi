@@ -1,7 +1,12 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { UsageReport } from "../usage";
-import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
+import {
+	claudeResetClearedBlockScopes,
+	type ClaudeResetConsumeResult,
+	consumeClaudeResetCredit,
+	listClaudeResetCredits,
+} from "../usage/claude-reset";
 import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
 import type { CredentialBlocks } from "./blocks";
 import { providerTypeKey } from "./blocks";
@@ -34,8 +39,10 @@ export interface ResetCreditsDeps {
 
 /**
  * An ambiguous Claude claim, kept with its idempotency key until reconciled.
- * `spentOrder` is the point at which the latest attempt under that key ended,
- * answered or lost: a usage fetch begun before then may predate the spend.
+ * `spentOrder` is the point at which the latest attempt under that key that
+ * could have spent ended, answered or lost: a usage fetch begun before then
+ * may predate the spend. An attempt Claude refused, or one never sent, spent
+ * nothing and leaves the order of the attempt before it.
  */
 interface PendingClaudeReset {
 	creditId: string;
@@ -44,6 +51,24 @@ interface PendingClaudeReset {
 	program?: string;
 	remainingCount?: number;
 }
+
+/**
+ * A redeem answer by which Claude refused the request, so it spent nothing.
+ * An earlier lost attempt under the same key may still have spent.
+ */
+function isClaudeResetRefusal({ code, status }: ClaudeResetConsumeResult): boolean {
+	return code === "cooldown" || status === 401 || status === 403 || status === 429;
+}
+
+/** Codes `consumeClaudeResetCredit` returns before it sends the redeem request. */
+const CLAUDE_RESET_UNSENT_CODES: Record<string, true> = {
+	unknown_program: true,
+	unavailable: true,
+	invalid_credit: true,
+	invalid_request: true,
+	invalid_base_url: true,
+	organization_unavailable: true,
+};
 
 /** Saved rate-limit resets (Codex / Claude): list offers and redeem one per account. */
 export class ResetCredits implements ResetsApi {
@@ -240,33 +265,40 @@ export class ResetCredits implements ResetsApi {
 			const attempt: PendingClaudeReset = {
 				creditId,
 				requestId,
+				spentOrder: pending?.spentOrder,
 				program: selected.program,
 				remainingCount: selected.remainingCount,
 			};
 			this.#pendingClaudeResets.set(accountKey, attempt);
+			// A usage fetch begun while a request that could spend was in flight can
+			// still read the quota from before the spend, so the claim takes its order
+			// when the latest such request ends, answered or lost. A refused or unsent
+			// attempt spent nothing and keeps the earlier attempt's order.
 			const consumed = await consumeClaudeResetCredit({
 				...auth,
 				baseUrl: list.baseUrl ?? auth.baseUrl,
 				orgId: list.orgId ?? access.orgId,
 				credit: selected,
 				redeemRequestId: requestId,
-			}).finally(() => {
-				// A usage fetch begun while the request was in flight can still read the
-				// quota from before the spend, so the spend takes its order when the
-				// request ends, answered or lost.
-				attempt.spentOrder = this.#deps.usageCache.nextOrder();
-			});
+			}).then(
+				outcome => {
+					if (!isClaudeResetRefusal(outcome) && !Object.hasOwn(CLAUDE_RESET_UNSENT_CODES, outcome.code)) {
+						attempt.spentOrder = this.#deps.usageCache.nextOrder();
+					}
+					return outcome;
+				},
+				(error: unknown) => {
+					attempt.spentOrder = this.#deps.usageCache.nextOrder();
+					throw error;
+				},
+			);
 			spentOrder = attempt.spentOrder;
 			if (
 				consumed.ok ||
 				consumed.code === "already_redeemed" ||
 				consumed.code === "nothing_to_reset" ||
 				consumed.code === "ineligible" ||
-				(!pending &&
-					(consumed.code === "cooldown" ||
-						consumed.status === 401 ||
-						consumed.status === 403 ||
-						consumed.status === 429))
+				(!pending && isClaudeResetRefusal(consumed))
 			) {
 				this.#pendingClaudeResets.delete(accountKey);
 			}

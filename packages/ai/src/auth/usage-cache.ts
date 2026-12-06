@@ -54,10 +54,17 @@ export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 export type UsageCacheOrder = { lifetimeId: string; sequence: number };
 /**
  * Cached value and its logical expiry; used by UsageService. `fetchOrder` is
- * the point at which the cached report's fetch began. A write without one (a
- * header merge, a cleared snapshot) records no order.
+ * the point at which the cached report's fetch began; a cleared snapshot, or a
+ * report built from headers alone, records none. `headerLimitIds` lists the
+ * limit rows header merges have written over that fetched report since: their
+ * requests cannot be ordered against a saved-reset spend.
  */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number; fetchOrder?: UsageCacheOrder };
+export type UsageCacheEntry<T> = {
+	value: T;
+	expiresAt: number;
+	fetchOrder?: UsageCacheOrder;
+	headerLimitIds?: readonly string[];
+};
 /**
  * A confirmed saved-reset spend; used by ResetCredits to invalidate the spent
  * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
@@ -77,10 +84,28 @@ function parseUsageCacheOrder(value: unknown): UsageCacheOrder | undefined {
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown; fetchOrder?: unknown };
+		const parsed = JSON.parse(raw) as {
+			value?: T;
+			expiresAt?: unknown;
+			fetchOrder?: unknown;
+			headerLimitIds?: unknown;
+		};
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		return { value: parsed.value as T, expiresAt, fetchOrder: parseUsageCacheOrder(parsed.fetchOrder) };
+		const { headerLimitIds } = parsed;
+		if (headerLimitIds === undefined) {
+			return { value: parsed.value as T, expiresAt, fetchOrder: parseUsageCacheOrder(parsed.fetchOrder) };
+		}
+		// Header rows that cannot be read leave the report unordered against a spend.
+		if (!Array.isArray(headerLimitIds) || !headerLimitIds.every((id): id is string => typeof id === "string")) {
+			return { value: parsed.value as T, expiresAt };
+		}
+		return {
+			value: parsed.value as T,
+			expiresAt,
+			fetchOrder: parseUsageCacheOrder(parsed.fetchOrder),
+			headerLimitIds,
+		};
 	} catch {
 		return undefined;
 	}
@@ -97,17 +122,26 @@ function withoutRawPayload(value: unknown): unknown {
  * What survives of a report once its account spends a saved reset: the spent
  * inventory and the restored limits go. Without the restored limit ids no
  * quota value is known to still hold, so nothing survives. A report whose
- * fetch began after the spend's request ended is kept: its limits may already
- * be used up again. Orders compare only within one cache lifetime, so a report
- * with no order, or one another process or an earlier lifetime cached, cannot
- * be placed after the spend and loses what the spend restored.
+ * fetch began after the spend's request ended is kept whole: its limits may
+ * already be used up again. A row a header merge wrote is not ordered by that
+ * fetch, so a report is not kept whole when one of its header rows is a
+ * restored limit, or when it has header rows and the restored ids are unknown.
+ * Orders compare only within one cache lifetime, so a report with no order,
+ * or one another process or an earlier lifetime cached, cannot be placed
+ * after the spend and loses what the spend restored.
  */
 function withoutSpentReset(
 	report: UsageReport,
 	{ cleared, spentOrder }: SpentReset,
 	fetchOrder: UsageCacheOrder | undefined,
+	headerLimitIds: readonly string[] | undefined,
 ): UsageReport | null {
-	if (spentOrder && fetchOrder?.lifetimeId === spentOrder.lifetimeId && fetchOrder.sequence > spentOrder.sequence) {
+	if (
+		spentOrder &&
+		fetchOrder?.lifetimeId === spentOrder.lifetimeId &&
+		fetchOrder.sequence > spentOrder.sequence &&
+		!headerLimitIds?.some(id => !cleared || cleared.includes(id))
+	) {
 		return report;
 	}
 	if (!cleared) return null;
@@ -283,10 +317,10 @@ export class UsageCache {
 	}
 
 	/** Last successful report under `key`, with its fetch order, while inside its retention window. */
-	lastGoodEntry(key: string): UsageCacheEntry<UsageReport> | undefined {
+	lastGoodEntry(key: string): UsageCacheEntry<UsageReport | null> | undefined {
 		const entry = this.getStale<UsageReport | null>(key);
 		if (!entry?.value || Date.now() >= retentionDeadline(entry.value)) return undefined;
-		return entry as UsageCacheEntry<UsageReport>;
+		return entry;
 	}
 
 	/** Last successful report under `key` while inside its retention window; the failure-path fallback. */
@@ -299,7 +333,12 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt, fetchOrder: entry.fetchOrder });
+		const payload = JSON.stringify({
+			value,
+			expiresAt,
+			fetchOrder: entry.fetchOrder,
+			headerLimitIds: entry.headerLimitIds,
+		});
 		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));
 	}
 
@@ -416,9 +455,14 @@ export class UsageCache {
 			const cached = this.getStale<UsageReport | null>(cacheKey);
 			let value = cached?.value ?? null;
 			if (value && entry.id === spentReset?.credentialId) {
-				value = withoutSpentReset(value, spentReset, cached?.fetchOrder);
+				value = withoutSpentReset(value, spentReset, cached?.fetchOrder, cached?.headerLimitIds);
 			}
-			this.set(cacheKey, { value, expiresAt: expired, fetchOrder: cached?.fetchOrder });
+			this.set(cacheKey, {
+				value,
+				expiresAt: expired,
+				fetchOrder: cached?.fetchOrder,
+				headerLimitIds: cached?.headerLimitIds,
+			});
 		}
 	}
 

@@ -39,7 +39,7 @@ import {
 	usageCacheIdentity,
 	usageRequest,
 } from "./usage-cache";
-import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
+import type { UsageCache, UsageCacheOrder, UsageRequestDescriptor } from "./usage-cache";
 import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
@@ -606,12 +606,14 @@ export class UsageService implements UsageApi {
 				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
 			}
 			const fallback = lastGood?.value ?? null;
-			// The fallback is still the report its own fetch produced, so it keeps that fetch's order.
+			// The fallback is still the report its own fetch produced, so it keeps that
+			// fetch's order and the rows header merges wrote over it since.
 			if (!invalidated) {
 				this.#deps.cache.set(cacheKey, {
 					value: fallback,
 					expiresAt: coolDown,
 					fetchOrder: lastGood?.fetchOrder,
+					headerLimitIds: lastGood?.headerLimitIds,
 				});
 			}
 			return fallback;
@@ -760,6 +762,9 @@ export class UsageService implements UsageApi {
 		const priorEntry = this.#deps.cache.getStale<UsageReport | null>(cacheKey);
 		const prior = priorEntry?.value;
 		let merged = report;
+		// A report built from headers alone has no fetch to order against a spend.
+		let fetchOrder: UsageCacheOrder | undefined;
+		let headerLimitIds: string[] | undefined;
 		if (prior && Array.isArray(prior.limits)) {
 			const headerLimitsById = new Map(report.limits.map(limit => [limit.id, limit]));
 			const limits: UsageLimit[] = [];
@@ -786,6 +791,13 @@ export class UsageService implements UsageApi {
 					headersUpdatedAt: now,
 				},
 			};
+			// The rows the fetch read keep its order. These header rows join those
+			// earlier merges wrote: their requests cannot be ordered against a
+			// saved-reset spend, so a spend that restored one still strips it.
+			fetchOrder = priorEntry?.fetchOrder;
+			const written = new Set(priorEntry?.headerLimitIds);
+			for (const limit of report.limits) written.add(limit.id);
+			headerLimitIds = [...written];
 		}
 
 		// Header ingestion merges values but never extends a cache entry's lifetime.
@@ -793,10 +805,8 @@ export class UsageService implements UsageApi {
 		// reports refetch on their original 5-minute schedule and full-payload-only
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
-		// Headers come from a request whose start this path cannot order against a
-		// saved-reset spend, so the merged report carries no fetch order.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
-		this.#deps.cache.set(cacheKey, { value: merged, expiresAt });
+		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, fetchOrder, headerLimitIds });
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return true;
 	}
