@@ -33,6 +33,7 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-spotlight": true,
 	"--offline": true,
 	"--no-lsp": true,
+	"--no-web-search": true,
 	"--no-title": true,
 	"--no-prewalk": true,
 	"--no-pty": true,

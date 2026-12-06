@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `--no-web-search` to turn off the `web_search` tool for a run; the tool now tells the model to check the repo and installed docs before searching the web ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
