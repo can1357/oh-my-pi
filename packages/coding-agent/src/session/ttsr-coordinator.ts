@@ -411,8 +411,15 @@ export class TtsrCoordinator {
 		this.#resumePromise = undefined;
 	}
 
-	/** Ends a rewind whose rerun will not run: the rewound request stays the last of its turn. */
+	/**
+	 * Ends a rewind whose rerun will not run: the rewound request stays the last of its turn. The rewind's
+	 * state goes with it, so an aborted reply still unwinding reads as a plain abort, not a rewind.
+	 */
 	#cancelRewind(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#perToolInjections.clear();
 		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
 		this.resolveResume();
 	}
@@ -822,10 +829,6 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
 					this.#cancelRewind();
 					return;
 				}

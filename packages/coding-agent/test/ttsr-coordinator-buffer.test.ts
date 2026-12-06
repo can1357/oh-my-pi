@@ -588,7 +588,7 @@ describe("TTSR interrupt retry", () => {
 			if (!task) throw new Error("Expected a scheduled retry task");
 			const cancelled = () =>
 				bundle.emitSessionEvent.mock.calls.filter(([event]) => event.type === "ttsr_rewind_cancelled").length;
-			return { ...bundle, task, cancelled };
+			return { ...bundle, coordinator, task, cancelled };
 		};
 
 		const skipped = await setup();
@@ -603,10 +603,12 @@ describe("TTSR interrupt retry", () => {
 		expect(dropped.scheduleAgentContinue).not.toHaveBeenCalled();
 		expect(dropped.cancelled()).toBe(1);
 
-		// An abort during the retry task's delay skips the task before it runs.
+		// An abort during the retry task's delay skips the task before it runs. The rewind ends there:
+		// the aborted reply that may still be unwinding must not read as rewound when it lands.
 		const abortedInDelay = await setup();
 		abortedInDelay.schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
 		expect(abortedInDelay.cancelled()).toBe(1);
+		expect(abortedInDelay.coordinator.abortPending).toBe(false);
 	});
 
 	it("appends the injection only after the interrupted run settles its aborted tail", async () => {
