@@ -36,7 +36,14 @@ import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort 
 import type { ToolSession } from "../tools";
 import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
-import { formatVideoTimestamp, probeVideo, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+import {
+	formatVideoTimestamp,
+	probeVideo,
+	transcodeVideoForInline,
+	transcodeVideoToFile,
+	type VideoClipRange,
+	VideoError,
+} from "./video";
 import {
 	resolveSocialVideo,
 	type SocialVideoDeps,
@@ -123,6 +130,8 @@ export interface VideoQuestionDeps {
 	cleanupTimeoutMs?: number;
 	/** Duration probe for local videos; defaults to ffprobe. */
 	probeVideo?: typeof probeVideo;
+	/** Re-encode for Files API uploads; defaults to ffmpeg. */
+	transcodeVideo?: typeof transcodeVideoToFile;
 }
 
 const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -291,6 +300,24 @@ function offset(seconds: number): string {
 }
 
 /**
+ * Re-encode a local video for a Files API upload into a temp file (removed through `cleanup`) and return it as a
+ * file-backed Blob, so a clip up to the 2 GB upload limit streams from disk instead of being read into memory.
+ */
+async function reencodedUpload(
+	absolutePath: string,
+	range: VideoClipRange | undefined,
+	deps: VideoQuestionDeps,
+	cleanup: Cleanup[],
+	signal: AbortSignal | undefined,
+): Promise<Blob> {
+	const dir = await TempDir.create("@omp-video-upload-");
+	cleanup.push(() => dir.remove());
+	const out = dir.join("clip.mp4");
+	await (deps.transcodeVideo ?? transcodeVideoToFile)(absolutePath, range, FILES_API_MAX_BYTES, out, signal);
+	return Bun.file(out);
+}
+
+/**
  * The generateContent part for the video. Local files ride inline unless a
  * direct AI Studio key can upload them; a clip range, an unsupported container
  * or an oversized file on a wire without uploads is re-encoded (cut, then
@@ -337,7 +364,7 @@ async function staticVideoPart(
 				);
 			}
 			const bytes = reencode
-				? await transcodeVideoForInline(source.absolutePath, source.range, FILES_API_MAX_BYTES, signal)
+				? await reencodedUpload(source.absolutePath, source.range, deps, cleanup, signal)
 				: Bun.file(source.absolutePath);
 			const mimeType = reencode ? "video/mp4" : nativeMime;
 			const handle = await files.upload({ bytes, mimeType, signal });
@@ -581,11 +608,11 @@ async function askAgentic(
 				"Video exceeds the 2 GB Files API limit. Ask about a clip range instead (e.g. clip.mp4:10m-15m?q=...).",
 			);
 		}
-		let bytes: Uint8Array | Blob;
+		let bytes: Blob;
 		try {
 			bytes = nativeMime
 				? Bun.file(source.absolutePath)
-				: await transcodeVideoForInline(source.absolutePath, undefined, FILES_API_MAX_BYTES, signal);
+				: await reencodedUpload(source.absolutePath, undefined, deps, cleanup, signal);
 		} catch (error) {
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
