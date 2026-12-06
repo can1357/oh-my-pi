@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import type { AstEditToolDetails } from "./details/ast-edit";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { type } from "@oh-my-pi/omptype";
@@ -492,23 +491,30 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 							}
 						}
 						// Constrain the apply run to the preview's verified file set: the
-						// dry run's glob would otherwise re-discover files added after the
+						// dry run's scope would otherwise re-discover files added after the
 						// preview (or newly outside narrowed roots) and rewrite them
-						// unchecked. Each verified file runs as its own directory-plus-
-						// exact-basename target — a file path as basePath would rebase
-						// the native basename result into a doubled path. Unconfined runs
+						// unchecked. Each verified file re-runs as its own file target so
+						// the native layer never walks the original scope again; URL
+						// results keep their URL identity so handler-backed schemes route
+						// through the filesystem bridge exactly like the dry run did.
+						// Unconfined runs reuse the original scope. Skipping an entry the
+						// check above could not bind fails closed: the stale-preview
+						// comparison below reports the divergence instead of writing it.
 						const confined = writeRoots(this.session) !== undefined;
-						const applyTargets = confined
-							? fileList.map(relativePath => {
-									const absolute = resolveSearchResultPath(resolvedSearchPath, relativePath);
-									return {
-										basePath: path.dirname(absolute),
-										// Exact-name glob (metachars bracketed, mirroring
-										// `escapeGlobMetachars` in path-utils).
-										glob: path.basename(absolute).replace(/[*?[{]/g, "[$&]"),
-									};
-								})
-							: multiTargets;
+						let applyTargets = multiTargets;
+						if (confined) {
+							const router = InternalUrlRouter.instance();
+							applyTargets = [];
+							for (const relativePath of fileList) {
+								if (router.canHandle(relativePath)) {
+									applyTargets.push({ basePath: relativePath, isDirectory: false });
+									continue;
+								}
+								const backing = await resultSnapshotPath(relativePath, this.session.cwd, applyContext);
+								if (backing === undefined) continue;
+								applyTargets.push({ basePath: backing, isDirectory: false });
+							}
+						}
 						const applyResult = await runAstEditOnce(
 							applyTargets,
 							resolvedSearchPath,

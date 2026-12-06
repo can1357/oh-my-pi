@@ -18,6 +18,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import { createTools } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveWriteTargetAbsolute } from "@oh-my-pi/pi-coding-agent/tools/write-roots-guard";
 
 const OUTSIDE_TEXT = "original-outside\n";
 const SOURCE_TEXT = `console.log("before");\n`;
@@ -255,7 +256,7 @@ describe("tools.writeRoots confinement", () => {
 		expect(fs.readFileSync(victim, "utf8")).toContain("<<<<<<< ours");
 	});
 
-	it("apply cannot rewrite files added after the preview outside narrowed roots", async () => {
+	it("apply cannot rewrite files added after the preview outside the roots", async () => {
 		fs.writeFileSync(path.join(candidate, "inside.ts"), `${SOURCE_TEXT}`);
 		const settings = Settings.isolated({ "tools.writeRoots": [candidate], "tools.xdev": false });
 		const queue = new ToolChoiceQueue();
@@ -272,12 +273,15 @@ describe("tools.writeRoots confinement", () => {
 		const tools = await createTools(session, ["ast_edit"]);
 		const tool = tools.find(entry => entry.name === "ast_edit");
 		expect(tool).toBeDefined();
+		// Wide scope covering outside the roots: the preview passes because no
+		// outside file matches yet — checks are per file, never on the scope.
 		const preview = await tool!.execute("preview", {
 			ops: [{ pat: 'console.log("before")', out: 'console.log("after")' }],
-			paths: ["**/*.ts"],
+			paths: [base],
 		});
 		expect(preview.isError).not.toBe(true);
-		// A matching file appears outside the roots after the preview.
+		// A matching file appears outside the roots after the preview: an apply
+		// that re-walked the scope would rewrite it unchecked.
 		fs.writeFileSync(path.join(outside, "late.ts"), `${SOURCE_TEXT}`);
 		expect(queue.hasPendingInvoker).toBe(true);
 		const invoker = queue.peekPendingInvoker()!;
@@ -287,5 +291,44 @@ describe("tools.writeRoots confinement", () => {
 		expect(applied.isError).toBeUndefined();
 		expect(fs.readFileSync(path.join(candidate, "inside.ts"), "utf8")).toContain("after");
 		expect(fs.readFileSync(path.join(outside, "late.ts"), "utf8")).toBe(SOURCE_TEXT);
+	});
+
+	it("apply re-checks the previewed files when roots narrow before apply", async () => {
+		fs.writeFileSync(path.join(candidate, "inside.ts"), `${SOURCE_TEXT}`);
+		fs.writeFileSync(path.join(outside, "target.ts"), `${SOURCE_TEXT}`);
+		const queue = new ToolChoiceQueue();
+		const sessionInit = {
+			cwd: candidate,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "tools.writeRoots": [base], "tools.xdev": false }),
+			getToolChoiceQueue: () => queue,
+			buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
+			steer: () => {},
+		};
+		const session = sessionInit as unknown as ToolSession;
+		const tools = await createTools(session, ["ast_edit"]);
+		const tool = tools.find(entry => entry.name === "ast_edit");
+		expect(tool).toBeDefined();
+		const preview = await tool!.execute("preview", {
+			ops: [{ pat: 'console.log("before")', out: 'console.log("after")' }],
+			paths: [base],
+		});
+		expect(preview.isError).not.toBe(true);
+		// Roots narrow after the preview: the outside file matched legitimately,
+		// but the apply must refuse the whole batch rather than write it.
+		sessionInit.settings = Settings.isolated({ "tools.writeRoots": [candidate], "tools.xdev": false });
+		expect(queue.hasPendingInvoker).toBe(true);
+		const invoker = queue.peekPendingInvoker()!;
+		await expectRefused(invoker({ action: "apply", reason: "apply previewed edit" }), outside);
+		expect(fs.readFileSync(path.join(candidate, "inside.ts"), "utf8")).toBe(SOURCE_TEXT);
+		expect(fs.readFileSync(path.join(outside, "target.ts"), "utf8")).toBe(SOURCE_TEXT);
+	});
+
+	it("authored home-directory shorthand expands before confinement", async () => {
+		const session = createSession(candidate, [candidate]);
+		const resolved = await resolveWriteTargetAbsolute(session, "~/inside.md");
+		expect(resolved).toBe(`${os.homedir()}/inside.md`);
 	});
 });
