@@ -210,6 +210,83 @@ fn rejects_a_body_that_restates_both_neighbours_of_its_range() {
 	assert!(error.contains("write line 5 (just below the range) a second time"), "{error}");
 }
 
+/// A restated neighbour is dropped only where the patch needs it gone: a body
+/// that ends with the closer just below its range, also when the row differs
+/// from that line by trailing whitespace, breaks the parse as written and not
+/// without the row; with no parser, it unbalances the body's delimiters. A
+/// restated statement the result holds either way is refused instead, and so
+/// is an echo that reads two ways: a body too short for the range (the range
+/// may be off by that line, so the body would delete line 3), or one that
+/// restates the line twice.
+#[test]
+fn drops_a_restated_neighbour_only_where_the_patch_needs_it_gone() {
+	let closer = "function f() {\n\told();\n}\nafter();\n";
+	for (path, body) in [(Some("x.ts"), "}  "), (None, "}")] {
+		let result = apply(closer, &replacement(2, 2, &["\tfresh();", body], 1), path);
+		assert_eq!(result.text, "function f() {\n\tfresh();\n}\nafter();\n", "{path:?}");
+		assert_eq!(result.warnings.len(), 1, "{path:?}: {:?}", result.warnings);
+		assert!(
+			result.warnings[0].contains("dropped its last body row, which restated line 3 just below"),
+			"{path:?}: {:?}",
+			result.warnings
+		);
+	}
+
+	let file = "start();\nold1();\nold2();\nend();\n";
+	let error =
+		apply_edits(file, &replacement(2, 3, &["new1();", "new2();", "end();"], 1), ApplyOptions {
+			clipboard:      None,
+			path:           None,
+			on_empty_paste: EmptyPaste::Throw,
+		})
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("write line 4 (just below the range) a second time"), "{error}");
+
+	let error = rejection(file, &replacement(2, 3, &["start();", "new1();"], 1), "x.ts");
+	assert!(
+		error.contains("opens by restating the 1 line(s) just above the range")
+			&& error.contains("leaves out line 3"),
+		"{error}"
+	);
+	let error = rejection(file, &replacement(2, 3, &["start();", "start();", "new2();"], 1), "x.ts");
+	assert!(error.contains("just above the range more than once"), "{error}");
+}
+
+/// A paste writes the lines its register captured: a moved block whose first
+/// line repeats the line above the target span keeps every moved line.
+#[test]
+fn keeps_a_pasted_row_that_repeats_the_line_above_its_span() {
+	let cut = Edit::Cut {
+		range:    ParsedRange { start: Anchor { line: 4 }, end: Anchor { line: 5 } },
+		register: Some("r".into()),
+		line_num: 1,
+		index:    0,
+	};
+	let paste = Edit::Paste {
+		at:          PasteTarget::Span {
+			range: ParsedRange { start: Anchor { line: 2 }, end: Anchor { line: 2 } },
+		},
+		register:    Some("r".into()),
+		line_num:    2,
+		index:       1,
+		block_start: None,
+	};
+	let mut clipboard = Clipboard::default();
+	let result = apply_edits(
+		"keep\nold\ntail\nkeep\nnew\n",
+		&[cut, delete(4, 1), delete(5, 1), paste],
+		ApplyOptions {
+			clipboard:      Some(&mut clipboard),
+			path:           None,
+			on_empty_paste: EmptyPaste::Throw,
+		},
+	)
+	.unwrap();
+	assert_eq!(result.text, "keep\nkeep\nnew\ntail\n");
+	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
 /// A body row equal to the line just outside its range is content when
 /// another edit in the batch deletes that line: an `.await` the next hunk
 /// cuts, a closer the same patch replaces. It used to be dropped as an echo.
@@ -492,6 +569,63 @@ fn keeps_a_trailing_statement_echo_literal_on_a_single_line_range() {
 	let result =
 		apply("foo();\nold();\nbar();", &replacement(2, 2, &["new();", "bar();"], 1), Some("x.ts"));
 	assert_eq!(result.text, "foo();\nnew();\nbar();\nbar();");
+}
+
+/// A body that repeats the line just below its range on purpose: `[1, 2]`
+/// becoming `[3, 2, 2]`. The result is valid as written, so the repeat is
+/// content, with or without a parser; a parse cannot tell it from a restated
+/// line. It used to be dropped, leaving `[3, 2]`.
+#[test]
+fn keeps_a_repeated_neighbour_when_the_result_is_valid_as_written() {
+	let file = "const xs = [\n  1,\n  2,\n];\n";
+	for path in [Some("x.ts"), None] {
+		let result = apply(file, &replacement(2, 2, &["  3,", "  2,"], 1), path);
+		assert_eq!(result.text, "const xs = [\n  3,\n  2,\n  2,\n];\n", "{path:?}");
+		assert!(result.warnings.is_empty(), "{path:?}: {:?}", result.warnings);
+	}
+}
+
+/// Two hunks of one file that each restate the closer just below their range:
+/// dropping either echo alone leaves the other's extra `}`, so the drops are
+/// checked together against the final file.
+#[test]
+fn drops_the_restated_closers_of_two_hunks_together() {
+	let file = "function a() {\n  a1();\n  a2();\n}\nfunction b() {\n  b1();\n  b2();\n}\n";
+	let mut edits = replacement(2, 3, &["  a3();", "  a4();", "}"], 1);
+	edits.extend(replacement(6, 7, &["  b3();", "  b4();", "}"], 2));
+	let result = apply(file, &edits, Some("x.ts"));
+	assert_eq!(
+		result.text,
+		"function a() {\n  a3();\n  a4();\n}\nfunction b() {\n  b3();\n  b4();\n}\n"
+	);
+	assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+	assert!(
+		result.warnings[0]
+			.contains("`PUT 2.=3:` dropped its last body row, which restated line 4 just below")
+			&& result.warnings[1]
+				.contains("`PUT 6.=7:` dropped its last body row, which restated line 8 just below"),
+		"{:?}",
+		result.warnings
+	);
+}
+
+/// Of the restated rows in one batch, only those the file cannot parse without
+/// are dropped: the closer one hunk restates goes, while another hunk's
+/// repeated list item, which parses either way, stays.
+#[test]
+fn drops_only_the_restated_rows_the_parse_needs_gone() {
+	let file = "const xs = [\n  1,\n  2,\n];\nfunction f() {\n  a();\n}\n";
+	let mut edits = replacement(2, 2, &["  3,", "  2,"], 1);
+	edits.extend(replacement(6, 6, &["  b();", "}"], 2));
+	let result = apply(file, &edits, Some("x.ts"));
+	assert_eq!(result.text, "const xs = [\n  3,\n  2,\n  2,\n];\nfunction f() {\n  b();\n}\n");
+	assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+	assert!(
+		result.warnings[0]
+			.contains("`PUT 6.=6:` dropped its last body row, which restated line 7 just below"),
+		"{:?}",
+		result.warnings
+	);
 }
 
 /// `PUT >N:` inserts after line N whatever the body's indentation; it used to

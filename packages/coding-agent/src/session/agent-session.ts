@@ -3106,6 +3106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			toolState: () => this.#evalToolSession?.state,
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
@@ -15817,6 +15818,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#usagePreflightReadyModel = undefined;
 
+		// The resumed session's tools and prompt render below, before the session-change callbacks
+		// replace the departing conversation's tool state; marked superseded, nothing that conversation
+		// recorded (its hashline fallback) speaks for them meanwhile.
+		const departingToolState = this.#evalToolSession?.state;
 		let cwdChangeTarget: string | undefined;
 		try {
 			if (switchingToDifferentSession) {
@@ -15828,6 +15833,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
 			await this.sessionManager.setSessionFile(sessionPath);
+			if (departingToolState && this.sessionManager.getSessionId() !== previousSessionState.sessionId) {
+				departingToolState.superseded = true;
+			}
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -16049,6 +16057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
+			if (departingToolState) departingToolState.superseded = false;
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;

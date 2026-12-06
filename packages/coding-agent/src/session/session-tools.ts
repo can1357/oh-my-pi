@@ -109,6 +109,7 @@ import {
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
+import type { ToolConversationState } from "../tools/tool-state";
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
@@ -181,6 +182,11 @@ export interface SessionToolsHost {
 	sessionAgents(): readonly AgentDefinition[];
 	/** Runs a wait for the user's answer, such as an ACP client's permission request. */
 	waitForUser<T>(dialog: () => Promise<T>): Promise<T>;
+	/**
+	 * The conversation state of the session's tools, where a hashline session records its switch to
+	 * `replace`; undefined where the session has none.
+	 */
+	toolState?(): ToolConversationState | undefined;
 }
 
 /** Registry delta applied by the SDK's settings-gated tool reconcile. */
@@ -1275,6 +1281,7 @@ export class SessionTools {
 				const model = this.#host.model();
 				return model ? formatModelString(model) : undefined;
 			},
+			state: this.#host.toolState?.(),
 		} as const;
 	}
 

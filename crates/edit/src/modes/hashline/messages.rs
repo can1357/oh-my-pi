@@ -587,6 +587,38 @@ pub fn boundary_echo_outcome_message(
 	)
 }
 
+/// A replacement body's first (`leading`) or last (`trailing`) row restated
+/// the unchanged line just outside the range and was dropped.
+pub fn boundary_echo_dropped_warning(
+	start_line: u32,
+	end_line: u32,
+	leading: bool,
+	trailing: bool,
+) -> String {
+	let (rows, restated, lines) = match (leading, trailing) {
+		(true, true) => (
+			"first and last body rows",
+			format!(
+				"line {} just above and line {} just below the range",
+				start_line - 1,
+				end_line + 1
+			),
+			"those lines",
+		),
+		(true, false) => {
+			("first body row", format!("line {} just above the range", start_line - 1), "that line")
+		},
+		(false, _) => {
+			("last body row", format!("line {} just below the range", end_line + 1), "that line")
+		},
+	};
+	format!(
+		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` dropped its {rows}, which restated {restated}, \
+		 instead of writing {lines} twice. Body rows are only the range's final content; to repeat \
+		 a neighbouring line, include it in the range."
+	)
+}
+
 fn line_span((first, last): (u32, u32)) -> String {
 	if first == last {
 		format!("line {first}")
@@ -1091,9 +1123,11 @@ fn block_op_plain(op: BlockOp, line: u32) -> String {
 	}
 }
 
-/// A block-op anchor resolved to a single line: line N is a bare statement,
-/// not the opening line of a multi-line construct. The plain op is exact for
-/// one line, so reject and point at it.
+/// A block-op anchor resolved to a single line the op cannot take.
+///
+/// That is `CUT N*` or `PUT >N*` on a bare statement, or any block op on a
+/// closer or on an attribute clamped to its first line. Reject and point at
+/// the plain op.
 pub fn block_single_line_message(
 	line: u32,
 	op: BlockOp,
@@ -1115,6 +1149,23 @@ pub fn block_single_line_message(
 		);
 	}
 	message
+}
+
+/// `PUT N*:` (or `PUT N* @name`) resolved to a one-line statement; applied as
+/// a replacement of exactly that line.
+pub fn block_single_line_replaced_warning(line: u32, register: Option<&str>) -> String {
+	let (form, plain_form) = match register {
+		Some(name) => (
+			format!("{HL_PUT_KEYWORD} {line}* @{name}"),
+			format!("{HL_PUT_KEYWORD} {line}.={line} @{name}"),
+		),
+		None => (block_op_form(BlockOp::Replace, line), format!("{HL_PUT_KEYWORD} {line}.={line}:")),
+	};
+	format!(
+		"`{form}` resolved a single-line block — line {line} is a bare statement, so it was applied \
+		 as `{plain_form}` and replaced only line {line}. If you meant a multi-line construct, \
+		 anchor `*` on the line that OPENS it."
+	)
 }
 
 #[cfg(test)]

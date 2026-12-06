@@ -1031,10 +1031,14 @@ async fn block_ops_on_a_first_rust_attribute_or_doc_comment_cover_the_item() {
 async fn block_ops_refuse_a_rust_line_that_opens_no_item() {
 	let cases = [
 		("impl S {\n    fn f() {}\n    #[allow(dead_code)]\n}\n", "CUT 3*"),
-		("#![allow(dead_code)]\nfn f() {\n    work();\n}\n", "PUT 1*:\n+#![allow(unused)]"),
 		("impl S {\n    fn f() {}\n    /// Dangling docs.\n}\n", "CUT 3*"),
-		("//! Crate docs.\nfn f() {\n    work();\n}\n", "PUT 1*:\n+//! New docs."),
 		("// Note.\nfn f() {\n    work();\n}\n", "CUT 1*"),
+		("fn f() {\n    work();\n}\n", "PUT >2*:\n+    more();"),
+		(
+			"#[derive(Debug)]\n#[cfg_attr(\n    feature = \"serde\",\n    \
+			 derive(Serialize)\n)]\nstruct S {\n    x: u32,\n}\n",
+			"PUT 2*:\n+#[cfg_attr(test, derive(Default))]",
+		),
 	];
 	for (source, op) in cases {
 		let workspace = Workspace::new(EditMode::Hashline);
@@ -1050,6 +1054,74 @@ async fn block_ops_refuse_a_rust_line_that_opens_no_item() {
 		assert!(error.to_string().contains("resolved a single-line block"), "{op}: {error}");
 		assert_eq!(workspace.read("x.rs").as_deref(), Some(source), "{op}");
 	}
+}
+
+/// `PUT N*:` on a one-line statement names exactly that line: it replaces
+/// the line, as `PUT N.=N:` would, and warns instead of refusing.
+#[tokio::test]
+async fn block_replace_on_a_one_line_statement_replaces_that_line() {
+	let cases = [
+		(
+			"x.ts",
+			"function x() {\n  work();\n  stop();\n}\n",
+			"PUT 2*:\n+  go();\n+  again();",
+			"function x() {\n  go();\n  again();\n  stop();\n}\n",
+			2,
+		),
+		(
+			"x.rs",
+			"#![allow(dead_code)]\nfn f() {\n    work();\n}\n",
+			"PUT 1*:\n+#![allow(unused)]",
+			"#![allow(unused)]\nfn f() {\n    work();\n}\n",
+			1,
+		),
+		(
+			"x.rs",
+			"//! Crate docs.\nfn f() {\n    work();\n}\n",
+			"PUT 1*:\n+//! New docs.",
+			"//! New docs.\nfn f() {\n    work();\n}\n",
+			1,
+		),
+	];
+	for (path, source, op, expected, line) in cases {
+		let workspace = Workspace::new(EditMode::Hashline);
+		workspace.write(path, source);
+		let tag = workspace.snapshot(path, source, None);
+		let result = workspace
+			.apply_json(
+				&json!({ "input": format!("[{path}#{tag}]\n{op}") }),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.unwrap_or_else(|error| panic!("{op}: {error}"));
+		assert_eq!(workspace.read(path).as_deref(), Some(expected), "{op}");
+		assert!(
+			result.text.contains(&format!(
+				"`PUT {line}*:` resolved a single-line block — line {line} is a bare statement, so it \
+				 was applied as `PUT {line}.={line}:` and replaced only line {line}."
+			)),
+			"{op}: {}",
+			result.text
+		);
+	}
+}
+
+/// A closing tag is a closer, not a statement: `PUT N*:` on it still refuses.
+#[tokio::test]
+async fn block_replace_on_a_closing_tag_is_refused() {
+	let source = "const x = (\n  <div>\n    <span />\n  </div>\n);\n";
+	let workspace = Workspace::new(EditMode::Hashline);
+	workspace.write("x.tsx", source);
+	let tag = workspace.snapshot("x.tsx", source, None);
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[x.tsx#{tag}]\nPUT 4*:\n+  </section>") }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("a closing tag names no block of its own");
+	assert!(error.to_string().contains("resolved a single-line block"), "{error}");
+	assert_eq!(workspace.read("x.tsx").as_deref(), Some(source));
 }
 
 /// `CUT 2*` on a later annotation of a Rust item: the refusal, after checking

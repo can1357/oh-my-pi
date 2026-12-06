@@ -186,7 +186,7 @@
 			]
 		},
 		{
-			"name": "rejects a `PUT N*:` that resolves to a single line",
+			"name": "applies a `PUT N*:` that resolves to a one-line statement as a one-line replace",
 			"parse": [
 				{
 					"input": "PUT 2*:\n+X",
@@ -210,7 +210,7 @@
 			]
 		},
 		{
-			"name": "drops a single-line block resolution on the lenient preview path",
+			"name": "previews a one-line `PUT N*:` resolution as a one-line replace on the lenient preview path",
 			"parse": [
 				{
 					"input": "PUT 2*:\n+X",

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sessions whose `hashline` edits keep failing (3 in a row, or more than a quarter of the last 8, counted in the order the model made the calls) now switch the `edit` tool to the replace format for the rest of the session, together with the system prompt; `PI_EDIT_VARIANT`, `PI_STRICT_EDIT_MODE` and `edit.modelVariants` keep hashline ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+- `hashline` edits whose body restates the unchanged line just above or below the range now drop that line with a warning when the result is broken with it and valid without it (checked across all of a file's hunks together, by bracket balance where the file can't be parsed); results that are valid as written are applied or refused as before ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+- `hashline` `PUT N*:` on a one-line statement now replaces that line, with a warning, instead of being rejected ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

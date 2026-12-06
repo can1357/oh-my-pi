@@ -88,7 +88,7 @@
 			]
 		},
 		{
-			"name": "rejects a body that repeats the structural closer just below the range (`});`)",
+			"name": "drops a body row that repeats the structural closer just below the range (`});`)",
 			"parse": [
 				{
 					"input": "PUT 2-3:\n+\tsetup2();\n+\trun2();\n+});",
@@ -103,12 +103,18 @@
 					"text": "it('a', () => {\n\tsetup();\n\trun();\n});\nafter();",
 					"input": "PUT 2-3:\n+\tsetup2();\n+\trun2();\n+});",
 					"path": "fixture.ts",
-					"error": "`PUT 2.=3:` rejected: the body restates lines next to the range, and as written the result would write line 4 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 2.=4:` and write both copies."
+					"expect": {
+						"text": "it('a', () => {\n\tsetup2();\n\trun2();\n});\nafter();",
+						"firstChangedLine": 2,
+						"warnings": [
+							"`PUT 2.=3:` dropped its last body row, which restated line 4 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
+						]
+					}
 				}
 			]
 		},
 		{
-			"name": "rejects a body that repeats the structural opener just above the range (`planRender(`)",
+			"name": "drops a body row that repeats the structural opener just above the range (`planRender(`)",
 			"parse": [
 				{
 					"input": "PUT 4-6:\n+\tplanRender(\n+\t\ta: string[],\n+\t\tb: boolean,\n+\t\tc: number,\n+\t): Intent {",
@@ -123,7 +129,13 @@
 					"text": "class Foo {\n\t/** doc */\n\tplanRender(\n\t\ta: string[],\n\t\tb: boolean,\n\t): Intent {\n\t\treturn x;\n\t}\n}",
 					"input": "PUT 4-6:\n+\tplanRender(\n+\t\ta: string[],\n+\t\tb: boolean,\n+\t\tc: number,\n+\t): Intent {",
 					"path": "fixture.ts",
-					"error": "`PUT 4.=6:` rejected: the body restates lines next to the range, and as written the result would write line 3 (just above the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 3.=6:` and write both copies."
+					"expect": {
+						"text": "class Foo {\n\t/** doc */\n\tplanRender(\n\t\ta: string[],\n\t\tb: boolean,\n\t\tc: number,\n\t): Intent {\n\t\treturn x;\n\t}\n}",
+						"firstChangedLine": 4,
+						"warnings": [
+							"`PUT 4.=6:` dropped its first body row, which restated line 3 just above the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
+						]
+					}
 				}
 			]
 		},
@@ -392,7 +404,7 @@
 			]
 		},
 		{
-			"name": "suggests dropping a JSX closer echo in a single-line expansion",
+			"name": "drops a JSX closer echo in a single-line expansion",
 			"parse": [
 				{
 					"input": "PUT 3-3:\n+    <New />\n+  </section>",
@@ -407,12 +419,18 @@
 					"text": "const view = (\n  <section>\n    <Old />\n  </section>\n);",
 					"input": "PUT 3-3:\n+    <New />\n+  </section>",
 					"path": "fixture.tsx",
-					"error": "Edit rejected: the file parses now but would not after this edit as written (first syntax error near line 5). It parses if, for `PUT 3.=3:` its last 1 body row(s), which repeat the line(s) just below the range, are dropped. Nothing was applied. If that is what you meant, re-issue it that way; otherwise correct the body so the result parses."
+					"expect": {
+						"text": "const view = (\n  <section>\n    <New />\n  </section>\n);",
+						"firstChangedLine": 3,
+						"warnings": [
+							"`PUT 3.=3:` dropped its last body row, which restated line 4 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
+						]
+					}
 				}
 			]
 		},
 		{
-			"name": "suggests dropping a JSX closer echo after a self-closing tag with a greater-than prop expression",
+			"name": "drops a JSX closer echo after a self-closing tag with a greater-than prop expression",
 			"parse": [
 				{
 					"input": "PUT 3-3:\n+<Foo value={a > b} />\n+</Foo>",
@@ -427,7 +445,13 @@
 					"text": "const view = (\n<Foo>\nold text\n</Foo>\n);",
 					"input": "PUT 3-3:\n+<Foo value={a > b} />\n+</Foo>",
 					"path": "fixture.tsx",
-					"error": "Edit rejected: the file parses now but would not after this edit as written (first syntax error near line 5). It parses if, for `PUT 3.=3:` its last 1 body row(s), which repeat the line(s) just below the range, are dropped. Nothing was applied. If that is what you meant, re-issue it that way; otherwise correct the body so the result parses."
+					"expect": {
+						"text": "const view = (\n<Foo>\n<Foo value={a > b} />\n</Foo>\n);",
+						"firstChangedLine": 3,
+						"warnings": [
+							"`PUT 3.=3:` dropped its last body row, which restated line 4 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
+						]
+					}
 				}
 			]
 		},

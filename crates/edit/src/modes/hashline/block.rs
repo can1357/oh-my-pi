@@ -10,7 +10,7 @@ use std::{
 
 use omp_ast::{
 	SupportLang,
-	block::{BlockRangeOptions, block_range_at},
+	block::{BlockRangeOptions, block_range_at, is_one_line_block_at},
 };
 use xxhash_rust::xxh64::xxh64;
 
@@ -18,7 +18,7 @@ use super::{
 	apply::is_structural_closer,
 	messages::{
 		AbsoluteRangeOp, BlockCoverage, BlockDiagnosticSuggestions, BlockOp,
-		block_single_line_message, block_unresolved_message,
+		block_single_line_message, block_single_line_replaced_warning, block_unresolved_message,
 		insert_after_block_closer_lowered_warning, insert_after_block_unresolved_lowered_warning,
 		paste_after_block_closer_lowered_warning, paste_after_block_unresolved_lowered_warning,
 	},
@@ -197,14 +197,27 @@ pub fn resolve_block_edits<'e>(
 			)));
 		};
 		if span.start == span.end {
-			if on_unresolved == Unresolved::Drop {
-				continue;
+			// `PUT N*:` on a one-line statement names exactly that line, so it
+			// applies as `PUT N:`. A closer, or an attribute clamped to its
+			// first line, keeps the refusal: replacing that line alone would
+			// not replace what the anchor names.
+			if mode.is_none()
+				&& lines
+					.get((anchor.line - 1) as usize)
+					.is_some_and(|line| !is_structural_closer(line) && !line.trim().starts_with("</"))
+				&& is_one_line_block_at(text, path, anchor.line).unwrap_or(false)
+			{
+				on_warning(block_single_line_replaced_warning(anchor.line, register.as_deref()));
+			} else {
+				if on_unresolved == Unresolved::Drop {
+					continue;
+				}
+				let enclosing = find_enclosing_block(anchor.line, &lines, path, text);
+				return Err(EditError::apply(format!(
+					"line {line_num}: {}",
+					block_single_line_message(anchor.line, message_op, enclosing)
+				)));
 			}
-			let enclosing = find_enclosing_block(anchor.line, &lines, path, text);
-			return Err(EditError::apply(format!(
-				"line {line_num}: {}",
-				block_single_line_message(anchor.line, message_op, enclosing)
-			)));
 		}
 		on_resolved(BlockResolution {
 			anchor_line: anchor.line,
