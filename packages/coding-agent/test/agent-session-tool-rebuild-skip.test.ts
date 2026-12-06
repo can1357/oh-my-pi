@@ -208,7 +208,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 					? { ...model, thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true } }
 					: model,
 				systemPrompt: ["initial"],
-				tools: [...builtIns, initialMcp, ...extraTools],
+				tools: [...builtIns, ...extraTools, initialMcp],
 				messages: options.initialMessages ?? [],
 			},
 			convertToLlm,
@@ -1167,5 +1167,66 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expect(rebuilds()).toBeGreaterThan(before);
 		}
 		expect(session.getMountedToolCommandNames()).toContain("rpc_reader");
+	});
+
+	it("skips prompt rebuild on a no-op reconcileBuiltinTools while still rebuilding when live tool metadata changes", async () => {
+		let mode = "hashline";
+		const editTool = basicTool("edit", "Edit");
+		Object.defineProperty(editTool, "description", { get: () => `edit:${mode}` });
+		const { session, rebuilds, systemPrompts } = newSession({
+			responses: 3,
+			prefixBound: true,
+			extraTools: [editTool],
+			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
+			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+		});
+
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		await session.prompt("turn 1");
+		const rebuildsAfterTurn1 = rebuilds();
+
+		// A no-op settings-gated reconcile (e.g. raising task.maxRecursionDepth from 1 to 2 at depth 0)
+		// leaves the tool roster and metadata unchanged, so it must not rebuild the cached prompt prefix.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1);
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+
+		// Changing live tool metadata (e.g. edit.mode or eval.py) with an empty add/remove delta
+		// still rebuilds on an explicit reconcile even when the transcript is prefix-bound.
+		mode = "patch";
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
+		await session.prompt("turn 3");
+		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
+
+	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
+		let findAllowed = true;
+		const { session, rebuilds, systemPrompts, toolRegistry } = newSession({
+			responses: 2,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => {
+				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
+				return { added: [], removed, toolCommands: undefined };
+			},
+		});
+
+		// No prior apply occurred; a startup no-op reconcile skips rebuilding and adopts the startup signature.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(0);
+
+		await session.prompt("turn 1");
+		expect(rebuilds()).toBe(0);
+
+		// After a prefix-bound reply, an implicit roster change must freeze the prompt rather than rebuilding.
+		findAllowed = false;
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(rebuilds()).toBe(0);
+		expect(session.getActiveToolNames()).not.toContain("find");
+
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
 	});
 });
