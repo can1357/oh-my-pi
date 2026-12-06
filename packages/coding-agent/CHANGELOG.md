@@ -145,6 +145,7 @@
 - Fixed Node and Bun programs run from the bash tool in an interactive Windows session reporting `process.connected` as `true`, because they inherited omp's restart-supervisor IPC channel ([#21748](https://github.com/can1357/oh-my-pi/issues/21748))
 - Deleting a SQL- or Redis-backed session whose removal fails after the transcript is already gone now still purges its `history.db` and `stats.db` rows while reporting the error, instead of leaving orphaned rows behind ([#21804](https://github.com/can1357/oh-my-pi/pull/21804) by [@sjawhar](https://github.com/sjawhar))
 - Fixed `ask` forms showing the column header as every option's label in a table that lists one radio or checkbox per row (a "Pick" column made every option read "Pick"): each option now reads as its own label, if it has one, followed by its row's text, and the row's text no longer shows as stray lines around the options ([#21849](https://github.com/can1357/oh-my-pi/pull/21849) by [@tuschla](https://github.com/tuschla))
+- Fixed another omp process being able to take over the session still open here after a failed or refused session switch (malformed target header, rejected project change, or unrestorable saved model) or a reload of that session ([#21811](https://github.com/can1357/oh-my-pi/pull/21811) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
