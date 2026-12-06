@@ -908,8 +908,9 @@ describe("OpenRouter routing variants", () => {
 });
 
 describe("anthropic cache control for OpenAI-compatible chat completions", () => {
+	// Not LiteLLM: its KDL rule opts Claude into Anthropic markers.
 	const claudeProxy = (compat?: OpenAICompat) =>
-		fromGpt4oMini({ provider: "litellm", baseUrl: "https://litellm.example/v1", id: "claude-opus-4-8", compat });
+		fromGpt4oMini({ provider: "custom-proxy", baseUrl: "https://proxy.example/v1", id: "claude-opus-4-8", compat });
 	const sonnet = getBundledModel<"openai-completions">("openrouter", "anthropic/claude-sonnet-4.6");
 
 	it.each([
