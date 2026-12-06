@@ -385,6 +385,15 @@ export class InputController {
 		};
 	}
 
+	/**
+	 * Whether typed input becomes the loop prompt: only while an active loop has none yet. Once
+	 * captured, the prompt belongs to the loop; typed input steers once and `/loop <prompt>`
+	 * replaces it (#7348). A paused loop captures nothing, and input never resumes it.
+	 */
+	#capturesLoopPrompt(): boolean {
+		return this.ctx.loopModeEnabled && !this.ctx.loopModePaused && !this.ctx.loopPrompt;
+	}
+
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 	}
@@ -1683,7 +1692,7 @@ export class InputController {
 			if (isKnownSkillCommand(this.ctx, text, richText)) {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
-				if (this.ctx.loopModeEnabled) {
+				if (this.#capturesLoopPrompt()) {
 					this.ctx.setLoopPrompt(text);
 				}
 				if (this.ctx.session.isCompacting) {
@@ -1793,7 +1802,7 @@ export class InputController {
 			// reschedule timer and strand the waiter. Non-forward outcomes (local
 			// consume, rejection) park the loop at their own dispatch sites, so a
 			// failed body degrades to idle instead of looping errors.
-			if (this.ctx.loopModeEnabled) {
+			if (this.#capturesLoopPrompt()) {
 				this.ctx.setLoopPrompt(text);
 			}
 			// First, move any pending bash components to chat
