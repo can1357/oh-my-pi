@@ -1205,6 +1205,9 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		// The client discarded this thread: a never-prompted stub goes with it. Connection
+		// teardown keeps it, since clients restore their last open thread id on restart.
+		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
@@ -1865,8 +1868,7 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			// Loadable by id at once, but gone again on close when never prompted.
-			await session.sessionManager.ensureOnDisk({ dropIfEmptyOnClose: true });
+			await session.sessionManager.ensureOnDisk();
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;

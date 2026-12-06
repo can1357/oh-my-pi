@@ -260,11 +260,6 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
-	/**
-	 * Remove `dir` when it holds no entries; a non-empty or missing directory
-	 * is left alone. Optional: only directory-backed storage has one to remove.
-	 */
-	removeDirIfEmpty?(dir: string): Promise<void>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1526,16 +1521,6 @@ export class FileSessionStorage implements SessionStorage {
 			return true;
 		});
 		return Promise.resolve(deleted);
-	}
-
-	async removeDirIfEmpty(dir: string): Promise<void> {
-		try {
-			await fs.promises.rmdir(dir);
-		} catch (err) {
-			const code = (err as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ENOTEMPTY" || code === "EEXIST") return;
-			throw err;
-		}
 	}
 
 	/**

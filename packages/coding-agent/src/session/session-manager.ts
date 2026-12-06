@@ -1187,10 +1187,10 @@ export class SessionManager {
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
-	 * Armed only when this manager materialized an otherwise metadata-only
-	 * session file for a draft or an `ensureOnDisk({ dropIfEmptyOnClose })`
-	 * caller (ACP session/new). Plain ensureOnDisk() records (handoff) must
-	 * survive close().
+	 * Armed only when this manager observed a draft sidecar lifecycle that
+	 * materialized an otherwise metadata-only session file, or by
+	 * dropOnCloseIfEmpty() (ACP session/close). Other explicit ensureOnDisk()
+	 * records (ACP session/new, handoff) must survive close().
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
@@ -3222,25 +3222,24 @@ export class SessionManager {
 	}
 
 	/**
-	 * Force the session onto disk even with no assistant message yet (ACP
-	 * session/new must create a loadable file immediately).
-	 *
-	 * `dropIfEmptyOnClose`: when this call materializes a file that holds only
-	 * startup metadata, `close()` deletes it again unless conversation state
-	 * landed in the meantime.
+	 * Delete the session file on `close()` when it still holds only startup
+	 * metadata. The close-time check re-reads the file under its lock, so a
+	 * session that gained conversation or extension state stays.
 	 */
-	async ensureOnDisk(options?: { dropIfEmptyOnClose?: boolean }): Promise<void> {
+	dropOnCloseIfEmpty(): void {
+		if (this.#persist && this.#sessionFile) this.#draftOnlySessionCleanupArmed = true;
+	}
+
+	/**
+	 * Force the session onto disk even with no assistant message yet (ACP
+	 * session/new must create a discoverable file immediately).
+	 */
+
+	async ensureOnDisk(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		const armDropOnClose =
-			options?.dropIfEmptyOnClose === true &&
-			!this.#storage.existsSync(this.#sessionFile) &&
-			this.#entries.every(isDraftOnlyMetadataEntry);
 		this.#forceFileCreation = true;
-		if (!this.#fileIsCurrent || this.#rewriteRequired) await this.#rewriteAtomically();
-		if (armDropOnClose) {
-			await this.#writeDraftOnlySessionMarker();
-			this.#draftOnlySessionCleanupArmed = true;
-		}
+		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
+		await this.#rewriteAtomically();
 	}
 
 	/** Persist this session's transcript as a newly identified OMP session. */
@@ -3398,9 +3397,10 @@ export class SessionManager {
 	}
 
 	/**
-	 * Drop only session files that this manager saw materialized for a draft or
-	 * ACP session/new and that still contain no durable conversation or
-	 * extension state. Plain ensureOnDisk() records (handoff) stay resumable.
+	 * Drop only session files that this manager saw materialized for a draft and
+	 * that still contain no durable conversation or extension state, or that
+	 * dropOnCloseIfEmpty() marked. Other explicit ensureOnDisk() records (ACP
+	 * session/new, handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
@@ -3442,15 +3442,6 @@ export class SessionManager {
 			this.#forceFileCreation = false;
 			this.#hasTitleSlot = false;
 			this.#draftOnlySessionCleanupArmed = false;
-			// The project bucket this session created goes too once nothing else lives there.
-			const sessionDir = path.dirname(sessionFile);
-			if (resolveManagedSessionRoot(sessionDir, this.#cwd)) {
-				try {
-					await this.#storage.removeDirIfEmpty?.(sessionDir);
-				} catch (err) {
-					logger.warn("Failed to remove empty session directory", { sessionDir, error: String(err) });
-				}
-			}
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to drop empty session on close", { sessionFile, error: String(err) });
@@ -3854,8 +3845,17 @@ export class SessionManager {
 			return;
 		}
 
+		const sessionFile = this.#sessionFile;
+		const draftWillMaterializeMetadataOnlyFile =
+			sessionFile !== undefined &&
+			!this.#storage.existsSync(sessionFile) &&
+			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
-		await this.ensureOnDisk({ dropIfEmptyOnClose: true });
+		await this.ensureOnDisk();
+		if (draftWillMaterializeMetadataOnlyFile) {
+			await this.#writeDraftOnlySessionMarker();
+			this.#draftOnlySessionCleanupArmed = true;
+		}
 		await this.#storage.writeText(draftPath, text);
 	}
 
