@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { ConcatSink } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
@@ -9,7 +10,7 @@ import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/sess
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
-import { persistedVibeChildIds, VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
+import { persistedVibeChildIds } from "../vibe/lifecycle";
 import {
 	type AgentHistorySummary,
 	type AgentMetricsSummary,
@@ -435,10 +436,7 @@ const VIBE_INDEX_READ_BYTES = 1024 * 1024;
 const VIBE_INDEX_BOUNDARY_BYTES = 64;
 /** Root transcripts whose Vibe children stay indexed; the least recently scanned are forgotten first. */
 const MAX_VIBE_CHILD_INDEXES = 32;
-/** The type tag as the session writer serializes it. */
-const VIBE_LIFECYCLE_TAG = Buffer.from(JSON.stringify(VIBE_LIFECYCLE_CUSTOM_TYPE));
-/** A JSON `\u` escape: the only way a record can spell the tag other than as {@link VIBE_LIFECYCLE_TAG}. */
-const JSON_UNICODE_ESCAPE = Buffer.from("\\u");
+const LF = new Uint8Array([0x0a]);
 
 /**
  * Vibe child ids recorded in the first `offset` bytes of one root transcript. Apart from the title
@@ -450,7 +448,7 @@ const JSON_UNICODE_ESCAPE = Buffer.from("\\u");
 interface VibeChildIndex {
 	dev: bigint;
 	ino: bigint;
-	/** Bytes indexed, always just past a newline. */
+	/** Bytes indexed, always just past a whole record. */
 	offset: number;
 	/** The bytes just before `offset`. */
 	boundary: Buffer;
@@ -468,29 +466,32 @@ interface VibeChildScan {
 const vibeChildIndexes = new Map<string, Promise<VibeChildIndex | undefined>>();
 
 /**
- * Add the Vibe children named by spawn records among `lines` (newline-separated, no trailing
- * newline). Only lines holding the tag or a `\u` escape can name it, so only those are parsed.
+ * Add the Vibe children named by the records in `bytes`, parsed and skipped as the session stream
+ * visitor does, and return how many bytes were consumed: a record still unfinished at the end stays
+ * unread.
  */
-function collectVibeChildIds(lines: Buffer, ids: Set<string>): void {
-	let tag = lines.indexOf(VIBE_LIFECYCLE_TAG);
-	let escape = lines.indexOf(JSON_UNICODE_ESCAPE);
-	while (tag !== -1 || escape !== -1) {
-		const at = tag === -1 ? escape : escape === -1 ? tag : Math.min(tag, escape);
-		const start = lines.lastIndexOf(0x0a, at) + 1;
-		const newline = lines.indexOf(0x0a, at);
-		const end = newline === -1 ? lines.length : newline;
-		try {
-			for (const id of persistedVibeChildIds([JSON.parse(lines.toString("utf8", start, end))])) ids.add(id);
-		} catch {
-			// A malformed record is skipped, as the session stream visitor skips it.
+function collectVibeChildIds(bytes: Uint8Array, ids: Set<string>): number {
+	let consumed = 0;
+	while (consumed < bytes.length) {
+		const input = bytes.subarray(consumed);
+		const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+		for (const id of persistedVibeChildIds(values)) ids.add(id);
+		if (error) {
+			// A malformed record is skipped through the next newline.
+			const newline = input.indexOf(0x0a, read);
+			if (newline === -1) break;
+			consumed += newline + 1;
+			continue;
 		}
-		if (tag !== -1 && tag < end) tag = lines.indexOf(VIBE_LIFECYCLE_TAG, end);
-		if (escape !== -1 && escape < end) escape = lines.indexOf(JSON_UNICODE_ESCAPE, end);
+		if (done) return bytes.length;
+		if (read === 0) break;
+		consumed += read;
 	}
+	return consumed;
 }
 
 /** The last {@link VIBE_INDEX_BOUNDARY_BYTES} of `before` followed by `bytes`, copied out of the read buffer. */
-function boundaryAfter(before: Buffer, bytes: Buffer): Buffer {
+function boundaryAfter(before: Buffer, bytes: Uint8Array): Buffer {
 	if (bytes.length >= VIBE_INDEX_BOUNDARY_BYTES) return Buffer.from(bytes.subarray(-VIBE_INDEX_BOUNDARY_BYTES));
 	return Buffer.concat([before, bytes]).subarray(-VIBE_INDEX_BOUNDARY_BYTES);
 }
@@ -525,40 +526,35 @@ async function indexVibeChildIds(
 		if (base?.offset === size) return { index: base, ids: base.ids };
 		const ids = new Set(base?.ids);
 		let offset = base?.offset ?? 0;
-		let position = offset;
-		// The bytes just before `offset`, and the last bytes read: both taken from what was read.
 		let boundary = base?.boundary ?? Buffer.alloc(0);
-		let recent = boundary;
-		// The line the last read ended inside, piece by piece.
-		const pending: Buffer[] = [];
+		let position = offset;
+		// Bytes read past `offset` that are not a whole record yet.
+		const sink = new ConcatSink();
 		const chunk = Buffer.allocUnsafe(VIBE_INDEX_READ_BYTES);
 		while (position < size) {
 			if (!shouldContinue()) return { index: previous, ids: previous?.ids ?? new Set() };
 			const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
 			if (bytesRead === 0) break;
-			const bytes = chunk.subarray(0, bytesRead);
 			position += bytesRead;
-			const first = bytes.indexOf(0x0a);
-			if (first !== -1) {
-				pending.push(bytes.subarray(0, first));
-				collectVibeChildIds(Buffer.concat(pending), ids);
-				pending.length = 0;
-				const last = bytes.lastIndexOf(0x0a);
-				collectVibeChildIds(bytes.subarray(first + 1, last), ids);
-				offset = position - bytesRead + last + 1;
-				boundary = boundaryAfter(recent, bytes.subarray(0, last + 1));
-				if (last + 1 < bytesRead) pending.push(Buffer.from(bytes.subarray(last + 1)));
-			} else {
-				pending.push(Buffer.from(bytes));
-			}
-			recent = boundaryAfter(recent, bytes);
+			const bytes = chunk.subarray(0, bytesRead);
+			sink.append(bytes);
+			// Only newline-ended bytes are parsed, and only once a read ends a line: an unfinished record
+			// is not re-parsed on every read.
+			if (bytes.lastIndexOf(0x0a) === -1) continue;
+			const pending = sink.flush()!;
+			const consumed = collectVibeChildIds(pending.subarray(0, pending.lastIndexOf(0x0a) + 1), ids);
+			if (consumed === 0) continue;
+			boundary = boundaryAfter(boundary, pending.subarray(0, consumed));
+			offset += consumed;
+			sink.consume(consumed);
 		}
 		const index = { dev: stat.dev, ino: stat.ino, offset, boundary, ids };
-		if (pending.length === 0) return { index, ids };
+		const rest = sink.flush();
+		if (!rest) return { index, ids };
 		// The stream visitor also reads a final record that has no newline yet. It counts for this scan; the
 		// index stops before it, so the next scan reads it again once it is complete or gone.
 		const scanIds = new Set(ids);
-		collectVibeChildIds(Buffer.concat(pending), scanIds);
+		collectVibeChildIds(Buffer.concat([rest, LF]), scanIds);
 		return { index, ids: scanIds };
 	} finally {
 		await handle.close();
