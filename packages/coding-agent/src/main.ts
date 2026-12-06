@@ -199,6 +199,7 @@ import {
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
 	cfgOmitThinking,
+	cfgPrewalkAuto,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
 	cfgSessionMaxCost,
@@ -323,6 +324,20 @@ function applyProtocolDefaults(host: ProtocolHost, targetSettings: Settings): vo
 	for (const setting of all()) {
 		if (setting.definition.protocolDefault?.includes(host)) setting.pinDefault(targetSettings);
 	}
+}
+
+/**
+ * Whether this launch asks for prewalk, whose plan nudge has the model write its plan with `todo`: `--prewalk`,
+ * `--prewalk-into`, `prewalk.enabled`, or a `prewalk.auto` that arms (`on`, `escalate`); `--no-prewalk` turns all off.
+ */
+function prewalkRequested(
+	parsed: Pick<Args, "prewalk" | "prewalkInto" | "noPrewalk">,
+	targetSettings: Settings,
+): boolean {
+	if (parsed.noPrewalk) return false;
+	if (parsed.prewalk === true || parsed.prewalkInto !== undefined) return true;
+	const auto = cfgPrewalkAuto.get(targetSettings);
+	return cfgPrewalkEnabled.get(targetSettings) || auto === "on" || auto === "escalate";
 }
 
 /** `--no-ui` only applies to RPC modes; reject it elsewhere (exit 1). */
@@ -1933,10 +1948,6 @@ export async function runRootCommand(
 			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
 			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
-		// A print run has no reader for a todo list: it only costs calls, unless `--tools` asks for it.
-		if (!isInteractive && !isProtocolMode && !parsedArgs.tools?.includes("todo")) {
-			cfgTodoEnabled.override(settingsInstance, false);
-		}
 		if (parsedArgs.externalThinking) cfgExternalThinking.override(settingsInstance, true);
 		if (parsedArgs.spinnerInterval !== undefined) {
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
@@ -2169,6 +2180,18 @@ export async function runRootCommand(
 			startupWarning(
 				"SQLite lock protection is unavailable with this Bun build: reading omp's own databases from inside omp (e.g. `grep -r ~/.omp`, `cp ~/.omp/agent/agent.db`) can corrupt them. Avoid it, and report this with your Bun version (#15586).",
 			);
+		}
+		// A print run has no reader for a todo list: it only costs calls. Off only while nothing configures
+		// `todo.enabled`, and kept when `--tools` names it or prewalk is asked for. Decided here, after a resumed
+		// session's project is adopted, so that project's settings count.
+		if (
+			!isInteractive &&
+			!isProtocolMode &&
+			!parsedArgs.tools?.includes("todo") &&
+			!cfgTodoEnabled.isConfigured(settingsInstance) &&
+			!prewalkRequested(parsedArgs, settingsInstance)
+		) {
+			cfgTodoEnabled.override(settingsInstance, false);
 		}
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
 			const options = await logger.time(

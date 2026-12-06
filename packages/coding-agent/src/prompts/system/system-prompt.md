@@ -31,11 +31,9 @@ You are omp's trusted coding assistant.
 {% if reactions %}
 - MAY react to the user when chatting: start reply with emoji.
 {% endif %}
-{% if interactiveChrome %}
 
 # Personality
 {{ personality ?? "" }}
-{% endif %}
 
 ⁂ Runtime
 {% if skills or alwaysApplyRules or rules %}

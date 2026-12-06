@@ -620,8 +620,8 @@ export interface BuildSystemPromptOptions {
 	/** Personality preset rendered into the default system prompt. "none" omits the block. Default: "default" */
 	personality?: Personality;
 	/**
-	 * Whether a reader sees the reply rendered (TUI, RPC/ACP clients): keeps the LaTeX/color formatting line and the
-	 * personality block. False for a print run, whose reply is read as plain text. Default: true
+	 * Whether a reader sees the reply rendered (TUI, RPC/ACP clients): keeps the LaTeX/color formatting line. False
+	 * for a print run, whose reply is read as plain text. Default: true
 	 */
 	interactiveChrome?: boolean;
 	/** Whether to include the workspace directory tree in the system prompt. Default: false */
@@ -764,7 +764,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		evalPreludes = [],
 		model,
 		includeModelInPrompt = true,
-		personality: configuredPersonality = "default",
+		personality = "default",
 		interactiveChrome = true,
 		includeWorkspaceTree = false,
 		renderMermaid = true,
@@ -936,8 +936,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		providedActiveRepoContext !== undefined
 			? Promise.resolve(providedActiveRepoContext)
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
-	// "none" (explicit off — and every subagent) omits the block and skips the file lookup; so does a print run.
-	const personality = interactiveChrome ? configuredPersonality : "none";
+	// "none" (explicit off — and every subagent and print run) omits the block and skips the file lookup.
 	const bundledPersonality = personality === "none" ? "" : PERSONALITY_SPECS[personality].trim();
 	const personalityPromise: Promise<string> =
 		personality === "none"
