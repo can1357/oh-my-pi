@@ -98,6 +98,9 @@
 - Fixed Antigravity CLI turns failing when tool call notifications arrive late.
 - OpenAI usage-policy refusals now end the request without retrying, even when a gateway reports them as a 5xx error ([#23151](https://github.com/can1357/oh-my-pi/pull/23151) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed Z.ai Coding Plan sign-in after Z.ai retired its API key-copy endpoint. Sign-in now uses short-lived project tokens that renew automatically ([#22712](https://github.com/can1357/oh-my-pi/pull/22712) by [@rico-vz](https://github.com/rico-vz)).
+### Added
+
+- Added an optional abort message to `raceWithSignal`, so it reports the same abort reason as the published `raceSignal` alias that already took one ([#15308](https://github.com/can1357/oh-my-pi/pull/15308) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.7.0] - 2026-12-15
 
@@ -281,9 +284,6 @@
 
 - Added `AuthStorage.usage.setRefreshInterval()`: sets how long fetched usage reports stay fresh, or turns background usage polling off with `null` ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
-### Added
-
-- Added an optional abort message to `raceWithSignal`, so it reports the same abort reason as the published `raceSignal` alias that already took one ([#15308](https://github.com/can1357/oh-my-pi/pull/15308) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
