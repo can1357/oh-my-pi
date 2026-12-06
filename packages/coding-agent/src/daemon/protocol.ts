@@ -149,7 +149,7 @@ export type DaemonOp =
 			replays?: string[];
 			unsubscribes?: string[];
 	  }
-	/** Re-exec the daemon into the client's newer build, keeping its `survive: "exec"` units. */
+	/** Re-exec into the client's newer build once no touch routes are open, keeping its `survive: "exec"` units. */
 	| { op: "upgrade" }
 	| { op: "shutdown" };
 
@@ -187,7 +187,8 @@ export interface DaemonResults {
 	register: { unit: UnitSnapshot };
 	unregister: { removed: boolean };
 	subscribe: Record<string, never>;
-	upgrade: { reexec: boolean };
+	/** `deferred` means the daemon will upgrade without another request. Older daemons omit `reason`. */
+	upgrade: { reexec: true } | { reexec: false; reason?: "deferred" | "not-newer" | "no-executable" };
 	shutdown: Record<string, never>;
 }
 

@@ -9,9 +9,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { IpcConnection, TouchOwner } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
+import { daemonEndpoint, daemonTokenPath, daemonTouchEndpoint, unitLogDir } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
 	type DaemonClient,
@@ -141,6 +141,46 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 }
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
+	it("re-execs after the last touch route closes without another upgrade request", async () => {
+		const client = await daemonClient();
+		const before = client.welcome.daemon;
+		harness.track(before.pid);
+		const token = (await Bun.file(daemonTokenPath()).text()).trim();
+		const owner = await TouchOwner.connect(daemonTouchEndpoint(), token);
+		try {
+			const first = await owner.open("first-step");
+			await owner.open("second-step");
+			const newer = await wireClient("999.0.0+1");
+			try {
+				expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "deferred" });
+			} finally {
+				newer.close();
+			}
+			owner.revoke(first);
+			// A pending upgrade must not refuse tracking for new steps while any route is still open.
+			await owner.open("third-step");
+			expect(await client.request({ op: "ping" })).toEqual({ pid: before.pid, build: before.build });
+			owner.close();
+
+			await waitFor(
+				async () => {
+					const after = await probeDaemon();
+					try {
+						return (
+							after?.welcome.daemon.pid === before.pid && after.welcome.daemon.startedAt !== before.startedAt
+						);
+					} finally {
+						after?.close();
+					}
+				},
+				"the new daemon image after the route owner disconnects",
+				5_000,
+			);
+		} finally {
+			owner.close();
+		}
+	}, 15_000);
+
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;
@@ -213,7 +253,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 
 			const older = await wireClient("0.0.1+1");
 			try {
-				expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false });
+				expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "not-newer" });
 				// Still the same image, still serving the older client.
 				expect(await older.request({ op: "ping" })).toMatchObject({ pid: daemonPid });
 			} finally {

@@ -61,6 +61,9 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const MODULE_OPEN_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 5 * 60_000;
 const UPGRADE_TIMEOUT_MS = 60_000;
+/** Back off while an older daemon that cannot defer an upgrade still has open routes. */
+const UPGRADE_RETRY_MIN_MS = 1_000;
+const UPGRADE_RETRY_MAX_MS = 30_000;
 /** Extra time over a server-side timeout before the client gives up on the answer. */
 const TIMEOUT_SLACK_MS = 5_000;
 const RECONNECT_MIN_MS = 50;
@@ -401,6 +404,7 @@ class DaemonConnection implements DaemonClient {
 	#closed = false;
 	#reconnectTimer: NodeJS.Timeout | undefined;
 	#reconnectDelayMs = RECONNECT_MIN_MS;
+	#upgradeRetryTimer: NodeJS.Timeout | undefined;
 	#replayTimer: NodeJS.Timeout | undefined;
 	readonly #pending = new Map<string, PendingRequest>();
 	/** `open` requests given up on (timeout, abort): a late answer's lease must be released. */
@@ -645,6 +649,8 @@ class DaemonConnection implements DaemonClient {
 		this.#closed = true;
 		clearTimeout(this.#reconnectTimer);
 		this.#reconnectTimer = undefined;
+		clearTimeout(this.#upgradeRetryTimer);
+		this.#upgradeRetryTimer = undefined;
 		clearTimeout(this.#replayTimer);
 		this.#replayTimer = undefined;
 		this.#link?.conn.destroy();
@@ -754,9 +760,23 @@ class DaemonConnection implements DaemonClient {
 	async #upgrade(link: Link, token: string): Promise<Link> {
 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
 		try {
-			const { reexec } = await this.#request({ op: "upgrade" });
-			// The daemon does not consider this build newer: it stays, nothing closes.
-			if (!reexec) return link;
+			const result = await this.#request({ op: "upgrade" });
+			if (!result.reexec) {
+				if (result.reason === "deferred") {
+					logger.warn("The omp daemon will upgrade once file-change tracking is idle", {
+						from: link.welcome.daemon.build,
+						to: daemonBuildId(),
+					});
+				} else if (result.reason === undefined) {
+					// Legacy daemons sent a bare refusal even when they agreed this build was newer.
+					logger.warn("The older omp daemon declined an upgrade; it may still be tracking file changes", {
+						from: link.welcome.daemon.build,
+						to: daemonBuildId(),
+					});
+					if (this.#options.reconnect) this.#retryLegacyUpgrade(link, UPGRADE_RETRY_MIN_MS);
+				}
+				return link;
+			}
 		} catch (error) {
 			// Another client's upgrade is under way, or the daemon dropped the connection before answering.
 			logger.debug("Daemon upgrade request ended without an answer", { error: toError(error).message });
@@ -788,6 +808,23 @@ class DaemonConnection implements DaemonClient {
 			});
 		}
 		return next;
+	}
+
+	#retryLegacyUpgrade(link: Link, delay: number): void {
+		if (this.#link !== link || link.conn.closed) return;
+		this.#upgradeRetryTimer = setTimeout(() => {
+			this.#upgradeRetryTimer = undefined;
+			if (this.#link !== link || link.conn.closed) return;
+			// A successful retry closes the link. Ordinary reconnect handles the handover.
+			void this.#request({ op: "upgrade" }).then(
+				result => {
+					if (!result.reexec && result.reason === undefined) {
+						this.#retryLegacyUpgrade(link, Math.min(delay * 2, UPGRADE_RETRY_MAX_MS));
+					}
+				},
+				error => logger.debug("Daemon upgrade retry ended without an answer", { error: toError(error).message }),
+			);
+		}, delay).unref();
 	}
 
 	#afterReconnect(): void {
@@ -901,6 +938,8 @@ class DaemonConnection implements DaemonClient {
 	#onClose(conn: IpcConnection): void {
 		if (this.#link?.conn !== conn) return;
 		this.#link = undefined;
+		clearTimeout(this.#upgradeRetryTimer);
+		this.#upgradeRetryTimer = undefined;
 		// Leases die with the connection; nothing left to release.
 		this.#abandonedOpens.clear();
 		this.#rejectPending(new Error("Daemon connection closed"));

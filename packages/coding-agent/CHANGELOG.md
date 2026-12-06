@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed upgrades getting stuck on an old daemon build when file-change tracking was busy; the upgrade now proceeds when tracking goes idle ([#21943](https://github.com/can1357/oh-my-pi/issues/21943))
 
 ## [19.4.5] - 2026-12-05
 

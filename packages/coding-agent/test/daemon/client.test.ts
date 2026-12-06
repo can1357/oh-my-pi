@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { IpcServer } from "@oh-my-pi/pi-natives";
 import { procmgr } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
 	daemonDbPath,
@@ -13,7 +15,13 @@ import {
 	daemonStartFailurePath,
 	daemonTokenPath,
 } from "../../src/daemon/paths";
-import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
+import {
+	DAEMON_PROTOCOL_VERSION,
+	type DaemonCompletionEvent,
+	type DaemonRequest,
+	GLOBAL_SCOPE,
+	type ProcSpec,
+} from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -71,6 +79,64 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
 }
 
 describe("daemon client", () => {
+	it("retries a legacy busy upgrade on the same connection without blocking daemon requests", async () => {
+		const older = "0.0.1+1";
+		let build = older;
+		let busy = true;
+		let refusals = 0;
+		const info = () => ({ pid: process.pid, build });
+		const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
+			let greeted = false;
+			connection.start(
+				line => {
+					if (!greeted) {
+						greeted = true;
+						connection.send(
+							JSON.stringify({
+								v: DAEMON_PROTOCOL_VERSION,
+								daemon: { ...info(), startedAt: Date.now() },
+								caps: {},
+							}),
+						);
+						return;
+					}
+					const request: DaemonRequest = JSON.parse(line);
+					if (request.op === "ping") {
+						connection.send(JSON.stringify({ id: request.id, ok: true, result: info() }));
+					} else if (request.op === "upgrade") {
+						connection.send(JSON.stringify({ id: request.id, ok: true, result: { reexec: !busy } }));
+						if (busy) {
+							refusals++;
+						} else {
+							build = daemonBuildId();
+							connection.end();
+						}
+					}
+				},
+				() => {},
+			);
+		});
+		try {
+			const daemon = await daemonClient();
+			let reconnected = false;
+			const removeReconnect = daemon.onReconnect(() => {
+				reconnected = true;
+			});
+			try {
+				expect((await daemon.request({ op: "ping" })).build).toBe(older);
+				await waitFor(() => refusals >= 2, "an upgrade retry while still busy", 4_000);
+				busy = false;
+				await waitFor(() => reconnected, "reconnect after the legacy daemon accepts the retry", 5_000);
+				expect((await daemon.request({ op: "ping" })).build).toBe(daemonBuildId());
+			} finally {
+				removeReconnect();
+			}
+		} finally {
+			await closeDaemonClient();
+			await server.close();
+		}
+	}, 15_000);
+
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
 		const children = [0, 1].map(() =>
 			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {

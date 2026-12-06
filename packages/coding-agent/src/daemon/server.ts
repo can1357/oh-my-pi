@@ -178,6 +178,7 @@ class Daemon {
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
 	#touch: TouchBroker | undefined;
+	#pendingUpgrade: DaemonHello["client"] | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
@@ -219,7 +220,10 @@ class Daemon {
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
 		// A successful control handshake also signals that the local touch endpoint is ready.
-		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => {
+			if (this.#claimUpgrade()) this.#replace();
+			else this.#scheduleIdleExit();
+		});
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
@@ -328,12 +332,7 @@ class Daemon {
 			}
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
 			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
-			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
-				void this.#replace(state.hello).catch(error => {
-					logger.error("Daemon replacement failed", { error: errorMessage(error) });
-					process.exit(1);
-				});
-			}
+			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) this.#replace();
 		} catch (error) {
 			if (!state.connection.closed)
 				state.connection.send(JSON.stringify({ id, ok: false, error: errorMessage(error) }));
@@ -418,19 +417,38 @@ class Daemon {
 	}
 
 	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
-		const hello = state.hello;
-		if (!hello || hello.client.exe.length === 0) return { reexec: false };
-		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
-		if (this.#touch && !this.#touch.stopIfIdle()) return { reexec: false };
+		const client = state.hello?.client;
+		if (!client?.exe.length) return { reexec: false, reason: "no-executable" };
+		if (compareDaemonBuilds(client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		if (!this.#pendingUpgrade || compareDaemonBuilds(client.build, this.#pendingUpgrade.build) > 0) {
+			this.#pendingUpgrade = client;
+		}
+		return this.#claimUpgrade() ? { reexec: true } : { reexec: false, reason: "deferred" };
+	}
+
+	#claimUpgrade(): boolean {
+		if (this.#closing || !this.#pendingUpgrade) return false;
+		// Stop admitting routes only if none are open, atomically with the broker's idle check.
+		if (this.#touch && !this.#touch.stopIfIdle()) return false;
 		this.#closing = true;
-		return { reexec: true };
+		return true;
+	}
+
+	#replace(): void {
+		const target = this.#pendingUpgrade;
+		if (!target) throw new Error("No daemon upgrade target");
+		this.#pendingUpgrade = undefined;
+		void this.#execUpgrade(target).catch(error => {
+			logger.error("Daemon replacement failed", { error: errorMessage(error) });
+			process.exit(1);
+		});
 	}
 
 	/** Become the client's newer build in place (Unix) or step aside for a respawn (Windows). */
-	async #replace(hello: DaemonHello | undefined): Promise<void> {
+	async #execUpgrade(target: DaemonHello["client"]): Promise<void> {
 		// Let the `upgrade` reply reach the client first.
 		await Promise.all(Array.from(this.#connections, connection => connection.connection.drained()));
-		if (process.platform === "win32" || !hello) {
+		if (process.platform === "win32") {
 			await this.shutdown();
 			process.exit(0);
 		}
@@ -445,7 +463,7 @@ class Daemon {
 		);
 		await this.#units.prepareReexec();
 		await this.#closeTransport();
-		const [command, ...rest] = hello.client.exe;
+		const [command, ...rest] = target.exe;
 		const application = Bun.which(command) ?? command;
 		const env: Record<string, string> = {};
 		for (const name in process.env) {
@@ -459,7 +477,7 @@ class Daemon {
 		await this.#units.releaseLogs();
 		// From here to the exec nothing awaits: no callback of this image can run in between.
 		const keepFds = this.#units.reexecFds();
-		logger.debug("omp daemon re-exec", { from: daemonBuildId(), to: hello.client.build, keepFds });
+		logger.debug("omp daemon re-exec", { from: daemonBuildId(), to: target.build, keepFds });
 		try {
 			// Closed explicitly so no store fd crosses the exec, whatever its close-on-exec flag.
 			this.#store.close();
