@@ -170,10 +170,12 @@ import {
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
+	loadSkillPath,
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
@@ -928,6 +930,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
+	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -2622,6 +2626,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const discovered = await (discoveredSkillsPromise ?? Promise.resolve({ skills: [], warnings: [] }));
 		skills = discovered.skills;
 		skillWarnings = discovered.warnings;
+	}
+	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(loadSkillPath));
+	const explicitSkills = explicitLoads.flatMap(load => load.skills);
+	if (explicitLoads.length > 0) {
+		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
+		skills = withExplicitSkills(skills, explicitSkills);
 	}
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
@@ -5866,6 +5876,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
