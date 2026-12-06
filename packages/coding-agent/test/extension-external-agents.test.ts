@@ -24,6 +24,7 @@ import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-j
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { collectIrcPeerRoster } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveArtifactSpillThreshold } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -110,6 +111,13 @@ describe("ExtensionContext.agents.registerExternal", () => {
 			readTranscript: async fromByte => ({ text: "", newSize: fromByte }),
 			...overrides,
 		};
+	}
+
+	/** A job body that runs until it is cancelled. */
+	function heldUntilAborted(signal: AbortSignal): Promise<string> {
+		const { promise, reject } = Promise.withResolvers<string>();
+		signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		return promise;
 	}
 
 	/** One session JSONL line holding an assistant reply. */
@@ -290,6 +298,30 @@ describe("ExtensionContext.agents.registerExternal", () => {
 			[{ type: "text", text: "kept" }],
 		]);
 		expect(reads).toEqual([0]);
+	});
+
+	it("cancels the remote run when the running-job limit refuses it", async () => {
+		const ctx = await extensionContext(Settings.isolated({ "async.maxJobs": 1 }));
+		ctx.asyncJobs!.register("holds the only slot", ({ signal }) => heldUntilAborted(signal));
+		const cancel = vi.fn(async () => {});
+
+		expect(() => ctx.agents!.registerExternal(remoteAgent({ cancel }))).toThrow("Background job limit reached");
+		await until(() => cancel.mock.calls.length === 1, "remote run cancelled");
+	});
+
+	it("takes an id no async job holds, so cancel reaches its own job", async () => {
+		const ctx = await extensionContext();
+		const taken = session!.asyncJobManager!.register(
+			"extension",
+			"retained job",
+			({ signal }) => heldUntilAborted(signal),
+			{ id: "TakenName" },
+		);
+		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValueOnce(taken).mockReturnValueOnce("FreshName");
+
+		const agent = ctx.agents!.registerExternal(remoteAgent());
+		expect(agent.id).toBe("FreshName");
+		expect(session!.asyncJobManager!.getJob("FreshName")?.status).toBe("running");
 	});
 
 	it("reads its whole transcript for agent://<id>, page by page", async () => {

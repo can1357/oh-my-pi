@@ -918,7 +918,8 @@ export interface ExtensionAgents {
 	 * `complete()` delivers its result; `agent://<id>` writes reach `steer`; and cancelling it (`cancel`,
 	 * `proc://<id>/kill`, the Agent Hub) calls `cancel`. Session shutdown cancels nothing: the agent is
 	 * marked parked. `label` and the `execution` fields are each stripped of terminal escapes, collapsed
-	 * to one line, and cut to 120 characters. Throws when the session's running-job limit is reached.
+	 * to one line, and cut to 120 characters. Throws when the session's running-job limit is reached,
+	 * after calling `cancel` so a run the extension already started does not keep going untracked.
 	 */
 	registerExternal(spec: ExternalAgentSpec): ExternalAgentHandle;
 }

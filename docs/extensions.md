@@ -605,7 +605,7 @@ pi.registerTool({
 - Cancelling it (`cancel`, `proc://<id>/kill`, the Agent Hub kill, RPC `cancel_subagent`) marks it `aborted` and calls `cancel()` once. Session shutdown cancels nothing: the agent is marked `parked` and the remote work keeps running.
 - `update({ status, progress, model, thinking })` reports its state (`"running"` or `"idle"`), a one-line activity the roster and job views show, and the model and reasoning level it runs on. Updates after it settled are ignored.
 
-`label` and the `execution` fields are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `registerExternal` throws when the session's running-job limit is reached.
+`label` and the `execution` fields are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `registerExternal` throws when the session's running-job limit is reached, after calling `cancel()` so a run the extension already started does not keep going untracked.
 
 ### Model selection (`ctx.models`)
 

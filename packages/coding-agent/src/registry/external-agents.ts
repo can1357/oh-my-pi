@@ -95,7 +95,8 @@ export function registerExternalAgent(host: ExternalAgentHost, spec: ExternalAge
 	let thinking = spec.execution.thinking ? displayLine(spec.execution.thinking) : undefined;
 	let progress: string | undefined;
 	let id = generateTaskName();
-	while (registry.get(id)) id = generateTaskName();
+	// Free in both: the manager would suffix a taken job id, leaving `cancel`/`proc://` to find the other job.
+	while (registry.get(id) || jobs.getJob(id)) id = generateTaskName();
 	const startedAt = Date.now();
 	const outcome = Promise.withResolvers<string>();
 	const steer = spec.steer?.bind(spec);
@@ -178,6 +179,15 @@ export function registerExternalAgent(host: ExternalAgentHost, spec: ExternalAge
 		return true;
 	};
 
+	const cancelRemote = (): void => {
+		void (async () => {
+			try {
+				await spec.cancel?.();
+			} catch (error) {
+				logger.warn("External agent cancel failed", { id, error: String(error) });
+			}
+		})();
+	};
 	let jobId: string;
 	let reportJobProgress: ((text: string) => Promise<void>) | undefined;
 	try {
@@ -189,15 +199,8 @@ export function registerExternalAgent(host: ExternalAgentHost, spec: ExternalAge
 				const onAbort = (): void => {
 					// Session shutdown leaves the remote work running and only detaches it here.
 					const shutdown = signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON;
-					if (settle(shutdown ? "parked" : "aborted", shutdown ? undefined : "aborted") && !shutdown) {
-						void (async () => {
-							try {
-								await spec.cancel?.();
-							} catch (error) {
-								logger.warn("External agent cancel failed", { id, error: String(error) });
-							}
-						})();
-					}
+					if (settle(shutdown ? "parked" : "aborted", shutdown ? undefined : "aborted") && !shutdown)
+						cancelRemote();
 					outcome.reject(signal.reason);
 				};
 				if (signal.aborted) onAbort();
@@ -208,6 +211,8 @@ export function registerExternalAgent(host: ExternalAgentHost, spec: ExternalAge
 		);
 	} catch (error) {
 		registry.unregister(id, ref);
+		// The extension may have started the remote run already; nothing could cancel it without a handle.
+		cancelRemote();
 		throw error;
 	}
 	// A kill that reaches only the registry (the Agent Hub, a lifecycle release) cancels the backing job.
