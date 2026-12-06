@@ -4674,5 +4674,161 @@ mod tests {
 			assert!(elapsed < std::time::Duration::from_secs(1), "grep -cw {pattern} on 7.25 MiB took {elapsed:?}");
 		}
 	}
+
+	/// `-o -w` prints the longest word that starts where a match does, as GNU
+	/// grep does in both locales: `a\|a-` on `a- b` prints `a-`, including
+	/// large Unicode repetitions (`a|a \w{1000}`) and patterns up to 247 nested
+	/// groups. On a line that is not UTF-8, in a UTF-8 locale, a mark or a
+	/// connector such as U+203F `‿` or U+0301 is no word character, as GNU grep
+	/// 3.11 reads them, so `\<` does not hold before one; and `-w` still reads
+	/// word edges beside an invalid byte up to 247 nested groups and for large
+	/// repetitions. Each expectation here is GNU grep 3.11's measured answer;
+	/// every row that differs is reported.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn longest_words_and_marks_beside_words_are_read_as_gnu() {
+		let mut wrong = Vec::new();
+		for (locale, args, stdin, (code, out)) in [
+			("C", &["-ow", r"a\|a-"][..], &b"a- b\n"[..], (0, &b"a-\n"[..])),
+			("C.UTF-8", &["-ow", r"a\|a-"], b"a- b\n", (0, b"a-\n")),
+			("C", &["-ow", r"ab\|ab-"], b"ab- c\n", (0, b"ab-\n")),
+			("C.UTF-8", &["-ow", r"ab\|ab-"], b"ab- c\n", (0, b"ab-\n")),
+			("C.UTF-8", &["-cw", "\\<\u{203F}"], b"\x80\xe2\x80\xbf\n", (1, b"0\n")),
+			("C.UTF-8", &["-c", "\\<\u{203F}"], b"\x80\xe2\x80\xbf\n", (1, b"0\n")),
+			("C.UTF-8", &["-cw", "\\<\u{301}"], b"\x80\xcc\x81\n", (1, b"0\n")),
+			("C.UTF-8", &["-c", "\\<\u{301}"], b"\x80\xcc\x81\n", (1, b"0\n")),
+		] {
+			let (found, output, err) = run_in_locale(args, stdin, locale).await;
+			if (found, output.as_slice()) != (code, out) || !err.is_empty() {
+				wrong.push(format!(
+					"grep {args:?} on {} in {locale}: got ({found}, {:?}), want ({code}, {:?}); stderr={err:?}",
+					stdin.escape_ascii(),
+					output.escape_ascii().to_string(),
+					out.escape_ascii().to_string()
+				));
+			}
+		}
+		struct GnuLimitCase {
+			label:   String,
+			pattern: String,
+			stdin:   String,
+			word:    String,
+		}
+		let long_line = format!("a {}\n", "a".repeat(1000));
+		let cases = std::iter::once(GnuLimitCase {
+			label:   "size1000".to_owned(),
+			pattern: r"a|a \w{1000}".to_owned(),
+			stdin:   long_line.clone(),
+			word:    long_line,
+		})
+		.chain((245..=247).map(|depth| GnuLimitCase {
+			label:   format!("depth{depth}"),
+			pattern: format!("a|{}a-{}", "(".repeat(depth), ")".repeat(depth)),
+			stdin:   "a- b\n".to_owned(),
+			word:    "a-\n".to_owned(),
+		}));
+		for case in cases {
+			for locale in ["C", "C.UTF-8"] {
+				for flags in ["-Eow", "-Ew", "-E"] {
+					let wanted = if flags == "-Eow" { case.word.as_bytes() } else { case.stdin.as_bytes() };
+					let args = [flags, &case.pattern];
+					let (found, output, err) = run_in_locale(&args, case.stdin.as_bytes(), locale).await;
+					if (found, output.as_slice()) != (0, wanted) || !err.is_empty() {
+						wrong.push(format!(
+							"{} {flags} in {locale}: got ({found}, {:?}), want (0, {:?}); stderr={err:?}",
+							case.label,
+							output.escape_ascii().to_string(),
+							wanted.escape_ascii().to_string()
+						));
+					}
+				}
+			}
+		}
+		// Non-UTF-8 lines in C.UTF-8 must keep using ByteWords at depths
+		// accepted by the primary matcher (245-247) and for large repetitions.
+		for depth in 245..=247 {
+			let pattern = format!("a|{}a-{}", "(".repeat(depth), ")".repeat(depth));
+			for (flags, wanted) in [("-cwE", &b"1\n"[..]), ("-aEow", &b"a\n"[..])] {
+				let (found, output, err) = run_in_locale(&[flags, &pattern], b"a\xff\n", "C.UTF-8").await;
+				if (found, output.as_slice()) != (0, wanted) || !err.is_empty() {
+					wrong.push(format!(
+						"depth{depth} invalid-byte {flags} in C.UTF-8: got ({found}, {:?}), want (0, {:?}); stderr={err:?}",
+						output.escape_ascii().to_string(),
+						wanted.escape_ascii().to_string()
+					));
+				}
+			}
+		}
+		let adj_inv = [b"a\xff".as_slice(), "a".repeat(1000).as_bytes(), b"\n"].concat();
+		let (found, output, err) = run_in_locale(&["-cwE", r"a|a \w{1000}"], &adj_inv, "C.UTF-8").await;
+		if (found, output.as_slice()) != (0, b"1\n") || !err.is_empty() {
+			wrong.push(format!(
+				"size1000 invalid-byte -cwE in C.UTF-8: got ({found}, {:?}), want (0, \"1\\n\"); stderr={err:?}",
+				output.escape_ascii().to_string()
+			));
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
+	/// Controls that deliberately pin the primary matcher's unchanged non-GNU
+	/// answers: `-Eo` without `-w` keeps the first-alternative match (GNU
+	/// prints the longest match), and 248 nested groups keep the primary
+	/// matcher's exit-2 nesting refusal at 250 AST levels (GNU accepts it).
+	#[tokio::test(flavor = "multi_thread")]
+	async fn compiler_limit_controls_keep_primary_answers() {
+		let mut wrong = Vec::new();
+		let long_line = format!("a {}\n", "a".repeat(1000));
+		let plain_long = "a\n".repeat(1001);
+		for (label, pattern, stdin, wanted) in std::iter::once((
+			"size1000".to_owned(),
+			r"a|a \w{1000}".to_owned(),
+			long_line.as_bytes().to_vec(),
+			plain_long.as_bytes().to_vec(),
+		))
+		.chain((245..=247).map(|depth| {
+			(
+				format!("depth{depth}"),
+				format!("a|{}a-{}", "(".repeat(depth), ")".repeat(depth)),
+				b"a- b\n".to_vec(),
+				b"a\n".to_vec(),
+			)
+		})) {
+			for locale in ["C", "C.UTF-8"] {
+				let (found, output, err) = run_in_locale(&["-Eo", &pattern], &stdin, locale).await;
+				if (found, output.as_slice()) != (0, wanted.as_slice()) || !err.is_empty() {
+					wrong.push(format!(
+						"{label} -Eo in {locale}: got ({found}, {:?}), want (0, {:?}); stderr={err:?}",
+						output.escape_ascii().to_string(),
+						wanted.escape_ascii().to_string()
+					));
+				}
+			}
+		}
+		let depth248 = format!("a|{}a-{}", "(".repeat(248), ")".repeat(248));
+		for locale in ["C", "C.UTF-8"] {
+			for flags in ["-Eow", "-Ew", "-Eo", "-E"] {
+				let (found, output, err) = run_in_locale(&[flags, &depth248], b"a- b\n", locale).await;
+				if found != 2
+					|| !output.is_empty()
+					|| !err.contains("exceed the maximum number of nested parentheses/brackets (250)")
+				{
+					wrong.push(format!(
+						"depth248 {flags} in {locale}: got ({found}, {:?}), want exit 2; stderr={err:?}",
+						output.escape_ascii().to_string()
+					));
+				}
+			}
+		}
+		let (found, output, err) = run_in_locale(&["-cwE", &depth248], b"a\xff\n", "C.UTF-8").await;
+		if found != 2
+			|| !output.is_empty()
+			|| !err.contains("exceed the maximum number of nested parentheses/brackets (250)")
+		{
+			wrong.push(format!(
+				"depth248 invalid-byte -cwE in C.UTF-8: got ({found}, {:?}), want exit 2; stderr={err:?}",
+				output.escape_ascii().to_string()
+			));
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
 }
 
