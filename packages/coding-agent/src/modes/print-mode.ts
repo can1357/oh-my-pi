@@ -35,6 +35,7 @@ import { submitCliPrompt } from "./skill-command";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
+import { windowOverlap } from "../tools/streaming-output";
 
 /**
  * Options for print mode.
@@ -82,30 +83,21 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 }
 
 /**
- * Shortest end of a call's previous update text that, found again in its next one, shows the next is
- * the same rolling output window moved on rather than a text the tool replaced.
+ * Shortest overlap of a call's previous update text with the start of its next one that shows the next is
+ * the same rolling output window moved on, rather than a replaced text that happens to begin as the last one ended.
  */
 const MIN_WINDOW_OVERLAP = 64;
 
 /**
  * Where the output in `text` that `shown` (the call's previous update text) lacks begins: past `shown`
- * when `text` extends it; past the longest end of `shown` that `text` repeats when a rolling window moved
- * on; else 0, since a replaced text (a status line) is new as a whole.
+ * when `text` extends it; past the end of `shown` that `text` begins with when a rolling window moved
+ * on; else 0, since a replaced text (a status snapshot whose stable part follows a changed header) is new
+ * as a whole.
  */
 function newOutputStart(shown: string, text: string): number {
 	if (text.startsWith(shown)) return shown.length;
-	let low = MIN_WINDOW_OVERLAP;
-	let high = Math.min(shown.length, text.length);
-	if (low > high || !text.includes(shown.slice(-low))) return 0;
-	// Every shorter end of `shown` is repeated wherever a longer one is: search for the longest.
-	while (low < high) {
-		const mid = Math.ceil((low + high) / 2);
-		if (text.includes(shown.slice(-mid))) low = mid;
-		else high = mid - 1;
-	}
-	const overlap = shown.slice(-low);
-	// The latest match: with periodic output this may skip a repeat, never print one twice.
-	return text.lastIndexOf(overlap) + overlap.length;
+	const overlap = windowOverlap(shown, text);
+	return overlap >= MIN_WINDOW_OVERLAP ? overlap : 0;
 }
 
 /**
@@ -118,8 +110,8 @@ export class ToolOutputDeltas {
 
 	/**
 	 * The output `text` (an update's text content) adds to what the call showed before. `newChars` is the
-	 * tool's own count of it (`details.newOutputChars`), exact where a rolling window or burst defeats
-	 * comparing the two texts.
+	 * tool's own count of it (`details.newOutputChars`): only the tool can tell a bounded window that a
+	 * repeated line rolled, or that rolled further than it holds, from one that did not move.
 	 */
 	next(toolCallId: string, text: string, newChars: number | undefined): string {
 		const shown = this.#shown.get(toolCallId);
@@ -190,8 +182,9 @@ function printableMessage(message: AgentMessage): AgentMessage {
  *   is printed. The authoritative message follows in `message_end`.
  * - `tool_execution_update` carries `outputDelta`, the output the call added
  *   since its previous update, instead of re-sending its output so far (text
- *   content, eval cells' output). The result follows in `tool_execution_end`.
- *   `toolOutputs` remembers each call's last update.
+ *   content, eval cells' output). The result follows in `tool_execution_end`,
+ *   or for a call that left a background job running, in the job's settled
+ *   update. `toolOutputs` remembers each call's last update.
  * - bash's shell trace (`details.trace`) is TUI replay data whose history
  *   re-sends the run's output: no event prints it, neither updates nor the
  *   result in `tool_execution_end` and the tool-result messages of

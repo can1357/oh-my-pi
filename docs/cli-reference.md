@@ -257,10 +257,12 @@ since its previous update (absent when it gained none), instead of the output so
 (`details.cells[].output`). A tool that replaces its text instead of extending it (a
 status line) sends the new text whole. Output that scrolls past a command's live view
 between two updates is skipped there; the truncated result, with its full-output
-artifact, still arrives in `tool_execution_end`. No event carries `bash`'s live shell
-trace (`details.trace`, the TUI's replay of the run): `tool_execution_update`,
-`tool_execution_end` and the tool-result messages in `message_start`, `message_end`,
-`turn_end` and `agent_end` omit it and keep the result text and other details.
+artifact, still arrives in `tool_execution_end`, or for a call that left a background
+job running, in the job's last update (`details.async.state` `completed`, `failed` or
+`cancelled`). No event carries `bash`'s live shell trace (`details.trace`, the TUI's
+replay of the run): `tool_execution_update`, `tool_execution_end` and the tool-result
+messages in `message_start`, `message_end`, `turn_end` and `agent_end` omit it and keep
+the result text and other details.
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.

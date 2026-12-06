@@ -71,6 +71,8 @@ export interface RunExperimentProgressDetails {
 	phase: "running";
 	elapsed: string;
 	truncation?: TruncationResult;
+	/** Characters at the end of the update's text that no earlier update showed. */
+	newOutputChars: number;
 	fullOutputPath?: string;
 	runDirectory?: string;
 }

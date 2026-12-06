@@ -1782,11 +1782,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// Records the job's progress and shows it on the call's card: plain output
 				// while the call still waits on it, the job frame (`details.async`) once
 				// backgrounded, so the card keeps filling and settles with the job.
-				// `newOutputChars`: output at the end of `text` that no earlier frame showed.
-				const report = async (text: string, details: BashProgressDetails, newOutputChars = 0): Promise<void> => {
+				// `newOutputChars`: output at the end of `text` that no earlier frame showed. The settled frame leaves
+				// it out: while the call still waits on the run it adds nothing (the call's result follows), and a job's
+				// adds the end of `text` past `frameText`, the previous frame's text, when it extends that text, else
+				// all of it — the result replaced the live output.
+				let frameText = "";
+				const report = async (
+					text: string,
+					details: BashProgressDetails,
+					newOutputChars?: number,
+				): Promise<void> => {
 					text = sanitizeOutput?.(text) ?? text;
 					const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
 					details = (safe?.details ?? details) as BashProgressDetails;
+					newOutputChars ??= !backgrounded
+						? 0
+						: text.startsWith(frameText)
+							? text.length - frameText.length
+							: text.length;
+					frameText = text;
 					latestText = text;
 					const reported = reportProgress(text, { ...details });
 					// `output` feeds job listings; the card already shows `text`.
@@ -1856,11 +1870,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							signal: runSignal,
 							context: toolContext,
 							recorder: toolCommandRecorder,
+							// The card's text again, with the dispatches so far: nothing new.
 							onChange: () => {
-								void report(latestText, {
-									output: latestText,
-									async: { state: "running", jobId, type: "bash" },
-								});
+								void report(
+									latestText,
+									{ output: latestText, async: { state: "running", jobId, type: "bash" } },
+									0,
+								);
 							},
 						}),
 						allocateArtifact: this.session.allocateOutputArtifact,
@@ -1878,10 +1894,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							? trace => {
 									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
 										trace) as ShellTrace;
-									void report(latestText, {
-										output: latestText,
-										async: { state: "running", jobId, type: "bash" },
-									});
+									void report(
+										latestText,
+										{ output: latestText, async: { state: "running", jobId, type: "bash" } },
+										0,
+									);
 								}
 							: undefined,
 						onMinimizedSave: originalText =>

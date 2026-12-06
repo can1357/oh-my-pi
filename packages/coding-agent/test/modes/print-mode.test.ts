@@ -1,13 +1,14 @@
 /**
  * Contract: `--mode json` output stays linear in conversation size. Streaming
  * `message_update` events must not re-serialize the in-progress message, tool
- * progress updates must not re-send output an earlier update printed, no event
- * may carry bash's shell trace (TUI replay data that re-sends a run's output),
- * and printed messages must not carry provider-opaque replay payloads (encrypted
- * reasoning history), which previously produced multi-GB transcripts.
+ * progress updates must not re-send output an earlier update printed nor drop
+ * output the tool reports as new, no event may carry bash's shell trace (TUI
+ * replay data that re-sends a run's output), and printed messages must not carry
+ * provider-opaque replay payloads (encrypted reasoning history), which previously
+ * produced multi-GB transcripts.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
@@ -15,8 +16,12 @@ import { printableEvent, ToolOutputDeltas } from "../../src/modes/print-mode";
 import type { AgentSessionEvent } from "../../src/session/agent-session";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
+import type { GhRunSnapshot } from "../../src/tools/details/github";
+import { EvalTool } from "../../src/tools/eval";
+import { formatRunWatchSnapshot } from "../../src/tools/gh-run-watch";
 import { DEFAULT_MAX_BYTES, TailBuffer } from "../../src/tools/streaming-output";
 import { toolCallResponse, useSessionHarness } from "../helpers/agent-session-8";
+import { evalToolSandbox } from "../helpers/codingagen-11";
 
 const assistant: AssistantMessage = {
 	role: "assistant",
@@ -71,7 +76,7 @@ interface PrintedMessage {
 interface PrintedEvent {
 	type: string;
 	outputDelta?: string;
-	partialResult: { content: unknown[]; details?: Record<string, unknown> };
+	partialResult: { content: unknown[]; details?: { cells?: Record<string, unknown>[]; [key: string]: unknown } };
 	result: { content: unknown[] };
 	message: PrintedMessage;
 	toolResults: PrintedMessage[];
@@ -108,6 +113,19 @@ describe("tool output in the printed stream", () => {
 	);
 	const outputBytes = Buffer.byteLength(`${rows.join("\n")}\n`);
 
+	/** The bash tool on a bare session that leaves the developer's shell config out. */
+	const bashTool = (manager: AsyncJobManager, settings: Record<string, unknown>) =>
+		new BashTool({
+			cwd: harness.cwd,
+			hasUI: false,
+			skills: [],
+			getAgentId: () => "Main",
+			getSessionFile: () => null,
+			getClientBridge: () => undefined,
+			asyncJobManager: manager,
+			settings: Settings.isolated({ "bashInterceptor.enabled": false, ...settings }),
+		} as unknown as ToolSession);
+
 	it.each([
 		["direct run", { "async.enabled": false, "bash.autoBackground.enabled": false }],
 		["foreground job", { "bash.autoBackground.enabled": true, "bash.autoBackground.thresholdMs": 60_000 }],
@@ -115,16 +133,7 @@ describe("tool output in the printed stream", () => {
 		"prints a bash %s's output once across progress ticks, and its result without the shell trace",
 		async (_path, overrides) => {
 			const manager = new AsyncJobManager({});
-			const bash = new BashTool({
-				cwd: harness.cwd,
-				hasUI: false,
-				skills: [],
-				getAgentId: () => "Main",
-				getSessionFile: () => null,
-				getClientBridge: () => undefined,
-				asyncJobManager: manager,
-				settings: Settings.isolated({ "bashInterceptor.enabled": false, ...overrides }),
-			} as unknown as ToolSession);
+			const bash = bashTool(manager, overrides);
 			// Each tick prints a burst; past the first few the sink's inline view rolls (head, marker, moving tail).
 			const command = 'for t in 1 2 3 4 5 6 7 8; do printf "tick $t row %s\\n" {1..800}; sleep 0.1; done';
 			const { session } = harness.create({
@@ -212,32 +221,69 @@ describe("tool output in the printed stream", () => {
 		20_000,
 	);
 
-	it("prints only what an eval cell's rolling output window gained, without its output copy", () => {
+	it("prints a status snapshot whole when only its header changed above a long unchanged part", () => {
 		const toolOutputs = new ToolOutputDeltas();
-		const notice = "[timeout clamped: 900s → 300s]";
-		const tail = new TailBuffer(4096);
-		const lines = Array.from({ length: 2000 }, (_, i) => `progress ${i}: loss ${(1 / (i + 1)).toFixed(6)}\n`);
-		// Eval's first update is its notice alone; later ones put it above the cell's rolling output window.
-		const windows = [""];
-		for (let at = 0; at < lines.length; at += 37) {
-			for (const line of lines.slice(at, at + 37)) tail.append(line);
-			windows.push(tail.text());
-		}
-		const deltas = windows.map(window => {
-			const printed = printableEvent(
-				update("cell", "eval", {
-					content: [{ type: "text", text: window ? `${notice}\n\n${window}` : notice }],
-					details: {
-						language: "python",
-						cells: [{ index: 0, code: "loop()", output: window, status: "running" }],
-					},
-				}),
-				toolOutputs,
-			) as PrintedEvent;
-			expect(printed.partialResult.details?.cells).toEqual([{ index: 0, code: "loop()", status: "running" }]);
-			return printed.outputDelta;
+		const run: GhRunSnapshot = {
+			id: 42,
+			workflowName: "CI",
+			status: "in_progress",
+			jobs: ["lint", "unit tests (ubuntu-latest)", "integration tests (windows-latest)"].map((name, index) => ({
+				id: index + 1,
+				name,
+				status: "in_progress",
+			})),
+		};
+		// Each poll rewrites the `Poll` line in the header; the jobs section below it stays the same.
+		const snapshots = [1, 2, 3].map(poll => formatRunWatchSnapshot("acme/app", run, poll));
+		const deltas = snapshots.map(text => {
+			const event = update("watch", "github", { content: [{ type: "text", text }], details: {} });
+			return (printableEvent(event, toolOutputs) as PrintedEvent).outputDelta;
 		});
-		expect(deltas.join("")).toBe(`${notice}\n\n${lines.join("")}`);
+		expect(deltas).toEqual(snapshots);
+	});
+
+	it("prints only the end a rolling window gained when its tool does not count new output", () => {
+		const toolOutputs = new ToolOutputDeltas();
+		const tail = new TailBuffer(1024);
+		const lines = Array.from({ length: 300 }, (_, i) => `progress ${i}: loss ${(1 / (i + 1)).toFixed(6)}\n`);
+		const deltas: (string | undefined)[] = [];
+		for (let at = 0; at < lines.length; at += 20) {
+			for (const line of lines.slice(at, at + 20)) tail.append(line);
+			const event = update("follow", "remote", { content: [{ type: "text", text: tail.text() }] });
+			deltas.push((printableEvent(event, toolOutputs) as PrintedEvent).outputDelta);
+		}
+		expect(deltas.join("")).toBe(lines.join(""));
+	});
+
+	it("prints the result a detached bash job settles with after streaming its progress", async () => {
+		const manager = new AsyncJobManager({});
+		const bash = bashTool(manager, { "async.enabled": true });
+		const events: AgentSessionEvent[] = [];
+		const frames: AgentToolResult<unknown>[] = [];
+		try {
+			const started = await bash.execute(
+				"job",
+				{ command: "printf 'started\\n'; printf 'done\\n'; exit 3", async: true },
+				undefined,
+				partialResult => {
+					frames.push(partialResult);
+					events.push(update("job", "bash", partialResult));
+				},
+			);
+			// The call returns while the job runs; the job's updates keep the call's id.
+			events.push({ type: "tool_execution_end", toolCallId: "job", toolName: "bash", result: started });
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose({ timeoutMs: 2_000 });
+		}
+
+		const toolOutputs = new ToolOutputDeltas();
+		const printed = events.map(event => printableEvent(event, toolOutputs) as PrintedEvent);
+		expect(printed.at(-1)?.partialResult.details?.async).toMatchObject({ state: "failed" });
+		const resultText = (frames.at(-1)?.content ?? []).flatMap(block => (block.type === "text" ? [block.text] : []));
+		expect(resultText.join("\n")).toContain("[exit code 3]");
+		// A client appending each update's delta holds the job's result, with its output once.
+		expect(printed.map(event => event.outputDelta ?? "").join("")).toBe(resultText.join("\n"));
 	});
 
 	it("keeps a call's place across the tool_execution_end of a call that left its job running", () => {
@@ -264,4 +310,47 @@ describe("tool output in the printed stream", () => {
 		const deltas = events.map(event => (printableEvent(event, toolOutputs) as Partial<PrintedEvent>).outputDelta);
 		expect(deltas).toEqual(["compiling a\n", undefined, "compiling b\n"]);
 	});
+});
+
+describe("eval output in the printed stream", () => {
+	const sandbox = evalToolSandbox("print-mode-eval");
+
+	it("prints every line an eval cell repeats after its rolling window filled, without the cell's output copy", async () => {
+		// The cell's live window holds twice the inline budget. The first print leaves room for three ticks;
+		// later ticks roll the full window over repeats of one line, so it reads exactly as before. The cell
+		// paces its ticks on the eval worker's own clock, which host fake timers cannot drive: each pause lets
+		// the host's 50 ms update coalescing show the tick in a frame of its own.
+		const line = "same line";
+		const perTick = 8;
+		const ticks = 6;
+		const fill = (2 * DEFAULT_MAX_BYTES) / (line.length + 1) - 3 * perTick;
+		const code = [
+			`const burst = count => print(Array(count).fill(${JSON.stringify(line)}).join("\\n"));`,
+			`burst(${fill});`,
+			`for (let tick = 0; tick < ${ticks}; tick++) {`,
+			"\tawait Bun.sleep(100);",
+			`\tburst(${perTick});`,
+			"}",
+		].join("\n");
+		const toolOutputs = new ToolOutputDeltas();
+		const printed: PrintedEvent[] = [];
+		const result = await new EvalTool(sandbox.session()).execute(
+			"cell",
+			// A timeout past the cap opens the call with its clamp notice, alone in the first update.
+			{ language: "js", code, timeout: 7200 },
+			undefined,
+			partialResult =>
+				printed.push(printableEvent(update("cell", "eval", partialResult), toolOutputs) as PrintedEvent),
+		);
+		expect(result.isError).not.toBe(true);
+		const notice = printed[0]?.outputDelta;
+		expect(notice).toStartWith("[timeout clamped: 7200s");
+		expect(printed.map(event => event.outputDelta ?? "").join("")).toBe(
+			`${notice}\n\n${`${line}\n`.repeat(fill + ticks * perTick)}`,
+		);
+		const cells = printed.flatMap(event => event.partialResult.details?.cells ?? []);
+		expect(cells.length).toBeGreaterThan(0);
+		for (const cell of cells) expect(cell).not.toHaveProperty("output");
+		for (const event of printed) expect(event.partialResult.content).toEqual([]);
+	}, 20_000);
 });
