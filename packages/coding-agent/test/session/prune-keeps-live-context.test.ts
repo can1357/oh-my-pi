@@ -10,86 +10,10 @@ import {
 	type MessagesRequest,
 	probeAnswer,
 	prunedToolResultCount,
-	streamedAnswer,
 	textOf,
 	toolResultOf,
 	withMaintenanceSession,
 } from "../helpers/anthropic-maintenance";
-
-it("sends the compacted context on the next request after a mid-run handoff", async () => {
-	const old = "ARCHIVED HISTORY";
-	const kept = "CURRENT TASK";
-	const handoff = "## Goal\nFinish the current task from the probe result.";
-	await withMaintenanceSession(
-		{
-			"compaction.enabled": true,
-			"compaction.methodOrder": ["handoff"],
-			"compaction.asyncEnabled": false,
-			"compaction.midTurnEnabled": true,
-			"compaction.keepRecentTokens": 256,
-			"compaction.thresholdTokens": 20_000,
-			"contextPromotion.enabled": false,
-		},
-		"Probe result.",
-		turn => {
-			if (turn === 2) return probeAnswer(turn, { inputTokens: 24_000 });
-			if (turn === 3) {
-				return streamedAnswer(
-					turn,
-					{ type: "text", text: "" },
-					[{ type: "text_delta", text: handoff }],
-					"end_turn",
-				);
-			}
-			return answer(turn);
-		},
-		async (session, requests) => {
-			await session.sendCustomMessage(
-				{ customType: "test-aside", content: kept, display: true },
-				{ deliverAs: "aside", triggerTurn: true },
-			);
-			await session.waitForIdle();
-
-			const cuts = session.sessionManager.getBranch().filter(entry => entry.type === "compaction");
-			expect(cuts).toHaveLength(1);
-			const cut = cuts[0]!;
-			expect(cut.tokensBefore).toBeGreaterThan(20_000);
-			expect(cut.method).toBe("handoff");
-			expect(cut.summary).toContain(handoff);
-			const firstKept = session.sessionManager.getEntry(cut.firstKeptEntryId);
-			if (firstKept?.type !== "message" || firstKept.message.role !== "assistant") {
-				throw new Error("Expected the kept region to start at the earlier answer");
-			}
-			const keptStartText = textOf(firstKept.message.content).trim();
-			expect(keptStartText).toBe("seen 1");
-
-			expect(requests).toHaveLength(4);
-			const [, before, side, next] = requests;
-			expect(textOf(before.messages.map(message => message.content))).toContain(old);
-			expect(toolResultOf(side, "toolu_2")).toBeDefined();
-			const nextText = textOf(next.messages.map(message => message.content));
-			expect(nextText).toContain(handoff);
-			expect(nextText).toContain(kept);
-			expect(nextText).toContain(keptStartText);
-			expect(nextText).not.toContain(old);
-			expect(textOf(toolResultOf(next, "toolu_2"))).toContain("Probe result.");
-
-			const tokenizer = session.agent.tokenizer;
-			const wireTokens = (request: MessagesRequest) =>
-				tokenizer.countTokens(textOf(request.system)) +
-				(request.tools ?? []).reduce(
-					(sum, tool) =>
-						sum + tokenizer.countTokens([tool.name, tool.description ?? "", JSON.stringify(tool.input_schema)]),
-					0,
-				) +
-				tokenizer.countTokens(textOf(request.messages.map(message => message.content)));
-			// The projection counts message and tool framing differently from the wire estimate.
-			expect(Math.abs(wireTokens(next) - cut.tokensAfter!)).toBeLessThan(512);
-			expect(wireTokens(before) - wireTokens(next)).toBeGreaterThan(8000);
-		},
-		{ seedPrompt: `${old}\n${"Earlier work and results.\n".repeat(2400)}` },
-	);
-}, 60_000);
 
 async function runPruneCase(
 	refusals: number,

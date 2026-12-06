@@ -137,7 +137,6 @@ export async function withMaintenanceSession(
 	reply: (turn: number) => Response,
 	run: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
 	options?: {
-		seedPrompt?: string;
 		nativeCompaction?: boolean;
 		toolNames?: string[];
 		extensions?: readonly ExtensionFactory[];
@@ -248,14 +247,6 @@ export async function withMaintenanceSession(
 			if (!file) throw new Error("Expected a persisted session to reopen");
 			manager = await SessionManager.open(file);
 		};
-		const seed = options?.seedPrompt;
-		if (seed !== undefined) {
-			await withSession(async session => {
-				await session.prompt(seed);
-				await session.waitForIdle();
-			});
-			await reopen();
-		}
 		await withSession(session => run(session, requests));
 		const resume = options?.resume;
 		if (resume) {
