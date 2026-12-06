@@ -5,6 +5,7 @@
 ### Added
 
 - Added `continueShortcuts` to the collab `SessionState` ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `icon` and `meta` to `TspCardProps`: a head icon by name and muted text after the head
 
 ## [19.4.5] - 2026-12-05
 
