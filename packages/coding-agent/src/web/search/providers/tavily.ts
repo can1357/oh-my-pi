@@ -1,12 +1,14 @@
 /**
  * Tavily Web Search Provider
  *
- * Uses Tavily's agent-focused search API (`search_depth: "fast"`) to return ranked
- * results with query-relevant snippets; omp's model writes the answer, so no
- * Tavily answer is requested.
+ * Uses Tavily's agent-focused search API to return structured results. With
+ * `tavily.searchMode: basic` (default) Tavily also writes an answer; `fast` asks
+ * for fast depth and returns sources and snippets only.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord } from "@oh-my-pi/pi-utils";
+import { settings } from "../../../config/settings";
+import { cfgTavilySearchMode } from "../../settings";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery } from "../query";
@@ -23,6 +25,8 @@ export interface TavilySearchParams {
 	query: string;
 	num_results?: number;
 	recency?: "day" | "week" | "month" | "year";
+	/** `basic` (default): basic depth plus a Tavily answer. `fast`: fast depth, sources and snippets only. */
+	mode?: "basic" | "fast";
 	/** `site:` hosts mapped to Tavily's `include_domains`. */
 	include_domains?: string[];
 	/** `-site:` hosts mapped to Tavily's `exclude_domains`. */
@@ -37,6 +41,7 @@ export interface TavilySearchParams {
 }
 
 interface TavilySearchResponse {
+	answer?: unknown;
 	results?: unknown;
 	request_id?: unknown;
 }
@@ -68,7 +73,8 @@ export function buildRequestBody(params: TavilySearchParams): Record<string, unk
 	// the default "general" topic and only send `time_range` when recency is set.
 	const body: Record<string, unknown> = {
 		query: params.query,
-		search_depth: "fast",
+		// Fast depth leaves the answer to the calling model; basic keeps Tavily's.
+		...(params.mode === "fast" ? { search_depth: "fast" } : { search_depth: "basic", include_answer: "advanced" }),
 		max_results: numResults,
 		include_raw_content: false,
 	};
@@ -144,20 +150,31 @@ function toSearchResponse(response: TavilySearchResponse, numResults: number): S
 		}
 	}
 
+	const answer = typeof response.answer === "string" ? response.answer.trim() || undefined : undefined;
 	return {
 		provider: "tavily",
+		answer,
 		sources: sources.slice(0, numResults),
 		requestId: typeof response.request_id === "string" ? response.request_id : undefined,
 		authMode: "api_key",
 	};
 }
 
-/** Execute Tavily web search. */
-export async function searchTavily(params: SearchParams): Promise<SearchResponse> {
+function hasRenderableResponse(response: SearchResponse): boolean {
+	if (response.answer?.trim()) return true;
+	return response.sources.length > 0;
+}
+
+/** Execute Tavily web search; `mode` is `tavily.searchMode`, read by the provider. */
+export async function searchTavily(
+	params: SearchParams,
+	mode: TavilySearchParams["mode"] = "basic",
+): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const tavilyParams: TavilySearchParams = {
 		query: params.query,
 		num_results: params.numSearchResults ?? params.limit,
+		mode,
 		recency: params.recency,
 		signal: params.signal,
 		timeoutMs: params.timeoutMs,
@@ -188,7 +205,7 @@ export async function searchTavily(params: SearchParams): Promise<SearchResponse
 
 	const response = toSearchResponse(await callWithAuth(tavilyParams), numResults);
 	const hasTimeFilter = Boolean(tavilyParams.recency || tavilyParams.start_date || tavilyParams.end_date);
-	if (!hasTimeFilter || response.sources.length > 0) {
+	if (!hasTimeFilter || hasRenderableResponse(response)) {
 		return response;
 	}
 
@@ -209,6 +226,6 @@ export class TavilyProvider extends SearchProvider {
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
-		return searchTavily(params);
+		return searchTavily(params, cfgTavilySearchMode.get(settings));
 	}
 }

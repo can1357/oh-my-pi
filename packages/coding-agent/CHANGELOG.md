@@ -4,12 +4,9 @@
 
 ### Added
 
+- Added the `tavily.searchMode` setting: `basic` (default) keeps Tavily's basic search with its written answer; `fast` uses Tavily's fast search depth and returns sources and snippets only, so standalone `omp search` shows no answer in that mode ([#22054](https://github.com/can1357/oh-my-pi/pull/22054) by [@Xytronix](https://github.com/Xytronix))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-
-### Changed
-
-- Tavily searches use Tavily's `fast` search depth and no longer request a Tavily-written answer: results come back sooner with snippets chosen for the query, and the calling model writes the answer from them ([#22054](https://github.com/can1357/oh-my-pi/pull/22054) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
