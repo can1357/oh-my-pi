@@ -108,6 +108,13 @@ export interface SchemeWritePolicy {
 	 * still follows {@link SchemeWritePolicy.tier}.
 	 */
 	cancels?(url: InternalUrl): boolean;
+	/**
+	 * The local file a handler write of this URL rewrites (`conflict://3` splices the file block 3 lives in), so
+	 * `write` orders it after earlier calls of its batch on that file instead of running them side by side and
+	 * losing all but the last rewrite. `undefined` when the file is not known: the call then waits for every
+	 * earlier write of the batch.
+	 */
+	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
 }
 
 /**
