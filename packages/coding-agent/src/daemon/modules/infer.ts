@@ -36,6 +36,12 @@ export const INFER_IDLE_MS = 15 * 60 * 1_000;
 export const INFER_LINGER_MS = 10_000;
 /** Bound on one steady-state `embed`; a longer stall means a hung native runtime (issues #4792, #7352). */
 export const INFER_EMBED_TIMEOUT_MS = 120_000;
+/**
+ * Bound on an embed unit's `init` (model load). First use can install the runtime and download the
+ * model, so this is generous; past it the child is wedged (issue #12276) and is reaped like a stalled
+ * embed, so the caller's retry gets a fresh child instead of the wedged one.
+ */
+export const INFER_EMBED_INIT_TIMEOUT_MS = 15 * 60_000;
 /** Prefix of the error a client sees when its tunnel to an infer unit closes. */
 export const INFER_CONNECTION_CLOSED = "infer connection closed";
 
@@ -52,7 +58,7 @@ const TERMINAL_REPLIES: Record<string, true> = {
 
 /** Launch parameters of one infer unit; read only when the unit is created. */
 export interface InferParams {
-	/** `tiny` units end with their child; `embed` units respawn it lazily and reap wedged embeds. */
+	/** `tiny` units end with their child; `embed` units respawn it lazily and reap wedged inits/embeds. */
 	worker: "tiny" | "embed";
 	label: string;
 	application: string;
@@ -237,9 +243,10 @@ class InferUnit implements ModuleUnit {
 		}
 		const id = String(++this.#nextId);
 		const entry: InFlight = { tunnel, id: clientId };
-		if (this.#params.worker === "embed" && request.type === "embed") {
+		if (this.#params.worker === "embed" && (request.type === "embed" || request.type === "init")) {
 			const wedged = child;
-			entry.timer = setTimeout(() => this.#reap(wedged), INFER_EMBED_TIMEOUT_MS);
+			const timeoutMs = request.type === "init" ? INFER_EMBED_INIT_TIMEOUT_MS : INFER_EMBED_TIMEOUT_MS;
+			entry.timer = setTimeout(() => this.#reap(wedged), timeoutMs);
 		}
 		this.#inFlight.set(id, entry);
 		child.write(`${JSON.stringify({ ...request, id })}\n`);
@@ -293,7 +300,7 @@ class InferUnit implements ModuleUnit {
 	#reap(child: ManagedChild): void {
 		if (child !== this.#child) return;
 		this.#child = undefined;
-		logger.warn("infer: embed request timed out; killing worker", { unit: this.#unitId, pid: child.pid });
+		logger.warn("infer: embed worker request timed out; killing worker", { unit: this.#unitId, pid: child.pid });
 		child.kill("SIGKILL");
 		this.#clearOrphanedReapers();
 		this.#failAll(`${this.label} request timed out`);

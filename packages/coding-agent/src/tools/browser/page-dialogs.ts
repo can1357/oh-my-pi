@@ -104,9 +104,22 @@ const SHOWN_DIALOGS_SOURCE = `(() => {
 /** Page expression for the dialogs shown now, without their ids: `tab.pageDialogs()` on any backend that evaluates. */
 export const PAGE_DIALOGS_EXPRESSION = `${SHOWN_DIALOGS_SOURCE}.map(({ id, ...dialog }) => dialog)`;
 
+/**
+ * The value of `expression` in `page`'s main frame. Puppeteer's `evaluate` runs with a user gesture, which renews the
+ * page's transient user activation (and DevTools may run it between two statements of a page handler); a look at the
+ * page must not hand it an activation the user never gave, so this evaluates without one.
+ */
+async function evaluateWithoutGesture(page: Page, expression: string): Promise<unknown> {
+	const { result, exceptionDetails } = await page
+		.mainFrame()
+		.client.send("Runtime.evaluate", { expression, returnByValue: true });
+	if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+	return result.value;
+}
+
 /** The in-page dialogs `page` shows now, in its main frame and same-origin frames. */
 export async function listPageDialogs(page: Page): Promise<PageDialog[]> {
-	return (await page.evaluate(PAGE_DIALOGS_EXPRESSION)) as PageDialog[];
+	return (await evaluateWithoutGesture(page, PAGE_DIALOGS_EXPRESSION)) as PageDialog[];
 }
 
 /** The notice for a dialog the page showed: what it says, where it is, and what it offers. */
@@ -182,7 +195,7 @@ export class PageDialogWatcher {
 	async #lookOnce(): Promise<void> {
 		let dialogs: ShownDialog[];
 		try {
-			dialogs = (await this.#page.evaluate(SHOWN_DIALOGS_SOURCE)) as ShownDialog[];
+			dialogs = (await evaluateWithoutGesture(this.#page, SHOWN_DIALOGS_SOURCE)) as ShownDialog[];
 		} catch {
 			// Mid-navigation or a closed page: the next look sees the new document.
 			return;

@@ -88,7 +88,9 @@ import { createModelBrowserSource } from "../model-browser-source";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
+	cfgConfirmClear,
 	cfgConfirmExit,
+	cfgConfirmInterrupt,
 	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
@@ -165,6 +167,8 @@ interface ImagePasteSink {
 		sourcePath?: string,
 	): Promise<boolean>;
 	pasteText(text: string): void;
+	/** Aborted when the user cancels the paste (Esc or Ctrl+C while it holds input). */
+	readonly signal?: AbortSignal;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
 }
@@ -173,7 +177,17 @@ interface ImagePasteSink {
 interface PasteHold {
 	/** Let input through before the paste settles: its chip is in the draft. */
 	release(): void;
+	/** Aborted when the user cancels the paste; the hold is released then too. */
+	readonly signal: AbortSignal;
 }
+
+/** A hold kept until the paste settles: loading chips do not release it, cancelling the paste does. */
+function holdUntilSettled(hold: PasteHold): PasteHold {
+	return { release: () => {}, signal: hold.signal };
+}
+
+/** Longest a pasted video's probe and preview may take before its path lands as text instead. */
+const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
@@ -325,6 +339,8 @@ export class InputController {
 	#leftTapCount = 0;
 	/** Arms the `input.confirmExit: double` gate; the tap window matches the Ctrl+C double-press. */
 	#lastExitTapTime = 0;
+	/** Arms the `input.confirmClear: double` gate on a non-empty draft; same window as the exit double-press. */
+	#lastClearTapTime = 0;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -335,6 +351,8 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
+	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
+	readonly #imagePasteAborts = new Set<AbortController>();
 	#secretPastes = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
@@ -351,23 +369,53 @@ export class InputController {
 	 */
 	#pendingLargePaste: { readonly text: string; readonly lineCount: number } | undefined;
 	/**
-	 * Main-editor destination of one paste: each image becomes an attachment whose chip shows at
-	 * once, loading, which ends the paste's `hold` on later input.
+	 * Main-editor destination of one paste: a loading chip can release the hold on later input
+	 * unless more parts of the same paste still need to take their places in the draft.
 	 */
-	#editorImageSink(hold: PasteHold): ImagePasteSink {
+	#editorImageSink(hold?: PasteHold): ImagePasteSink {
 		return {
 			attach: (image, unsupportedMessage, sourcePath) => {
 				const load = this.#beginComposerAttachment("image");
-				hold.release();
+				hold?.release();
 				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
 			},
 			pasteText: text => this.#pasteIntoComposer(text),
+			signal: hold?.signal,
 			attachVideo: path => this.#attachPastedVideo(path, hold),
 		};
 	}
 
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+	}
+
+	/**
+	 * The opt-in `input.confirmInterrupt` gate in front of a main-turn stop: runs `stop` at once
+	 * when the setting is off or the press came from the stop control (`confirmed`), else only
+	 * after the dialog answers yes. The dialog belongs to the turn that opened it: that turn's
+	 * `agent_end` dismisses it, so a late yes can never stop a turn started after it (loop mode).
+	 */
+	#confirmTurnStop(confirmed: boolean, stop: () => void): void {
+		if (confirmed || !cfgConfirmInterrupt.get(this.ctx.settings)) {
+			stop();
+			return;
+		}
+		const session = this.ctx.session;
+		const turnEnded = new AbortController();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") turnEnded.abort();
+		});
+		this.ctx
+			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
+				signal: turnEnded.signal,
+			})
+			.then(
+				yes => {
+					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
+				},
+				error => logger.warn("Stop confirmation failed; the turn keeps running", { error: String(error) }),
+			)
+			.finally(unsubscribe);
 	}
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
@@ -796,7 +844,8 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			this.handleInterrupt();
+			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleInterrupt({ confirmed: true });
 			return true;
 		}
 		// The viewing header: an ancestor crumb, or back to main.
@@ -901,9 +950,8 @@ export class InputController {
 		}
 		const paths = extractImagePastePathsFromText(content);
 		if (!paths) return false;
-		void (async () => {
-			for (const path of paths) await this.handleImagePathPaste(path);
-		})();
+		if (paths.length === 1) void this.handleImagePathPaste(paths[0]!);
+		else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), { holdUntilSettled: true });
 		return true;
 	}
 
@@ -913,9 +961,23 @@ export class InputController {
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
+		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
+			const id = event.key.id;
+			if (id === "escape" || id === "ctrl+c") {
+				// Cancels the pastes that hold input: unloaded paths land as text, and held input resumes.
+				for (const abort of this.#imagePasteAborts) abort.abort();
+				return true;
+			}
+		}
 		const composer = this.ctx.composer;
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
-		if (this.#secretPastes === 0 && this.#imagePastes === 0 && !composer.waitingForAttachments()) return false;
+		if (
+			this.#secretPastes === 0 &&
+			this.#imagePastes === 0 &&
+			!composer.waitingForAttachments() &&
+			this.#heldInput.length === 0
+		)
+			return false;
 		this.#heldInput.push(event);
 		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
@@ -926,19 +988,25 @@ export class InputController {
 	/**
 	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
 	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
-	 * right after the paste submits with the image attached.
+	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
+	 * cancels it through `hold.signal` and releases the hold.
 	 */
 	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
 		this.#imagePastes++;
 		let holding = true;
+		const abort = new AbortController();
+		this.#imagePasteAborts.add(abort);
 		const hold: PasteHold = {
 			release: () => {
 				if (!holding) return;
 				holding = false;
+				this.#imagePasteAborts.delete(abort);
 				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
 				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
 			},
+			signal: abort.signal,
 		};
+		abort.signal.addEventListener("abort", hold.release, { once: true });
 		const pasted = paste(hold);
 		pasted.then(hold.release, hold.release);
 		return pasted;
@@ -960,7 +1028,8 @@ export class InputController {
 	}
 
 	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
-	handleInterrupt(): void {
+	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
+		const confirmed = options?.confirmed === true;
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
 		// Cancel every overlapping test before any main-turn or side-channel action.
 		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
@@ -1032,13 +1101,17 @@ export class InputController {
 			// then drop the captured prompt so the 800ms auto-resubmit never
 			// fires. Loop stays enabled (paused) — the next manual prompt
 			// resumes with a new body.
-			if (this.ctx.session.isStreaming) {
-				this.#abortStreamingTurn();
-			}
-			this.ctx.pauseLoop();
-			this.ctx.cancelPendingSubmission();
-			// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
-			this.#restoreYieldCompactionOnStop();
+			const pause = (): void => {
+				if (this.ctx.session.isStreaming) {
+					this.#abortStreamingTurn();
+				}
+				this.ctx.pauseLoop();
+				this.ctx.cancelPendingSubmission();
+				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
+				this.#restoreYieldCompactionOnStop();
+			};
+			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
+			else pause();
 			return;
 		}
 		if (this.ctx.focusedAgentId) {
@@ -1070,7 +1143,9 @@ export class InputController {
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
-			this.restoreQueuedMessagesToEditor({ abort: true });
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.working === "turn") this.restoreQueuedMessagesToEditor({ abort: true });
+			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
 		} else if (this.ctx.isBashMode) {
@@ -1092,7 +1167,9 @@ export class InputController {
 			// land in context for the next prompt instead of starting a turn.
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
-			this.#abortStreamingTurn();
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
+			});
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
@@ -2038,10 +2115,42 @@ export class InputController {
 		const now = Date.now();
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
-		} else {
-			this.ctx.clearEditor();
-			this.ctx.lastSigintTime = now;
+			return;
 		}
+		if (this.#gateClear(now)) return;
+		this.ctx.clearEditor();
+		this.ctx.lastSigintTime = now;
+	}
+
+	/**
+	 * The opt-in `input.confirmClear` gate for clearing a non-empty draft. `double` hints on the
+	 * first press and clears on a second inside the 500ms window; `confirm` clears only on an
+	 * explicit yes. A gated clear never arms the double-press exit, so a burst of presses on a
+	 * full draft cannot clear it and quit in one go. An empty draft keeps the plain
+	 * clear-then-exit ladder.
+	 */
+	#gateClear(now: number): boolean {
+		const mode = cfgConfirmClear.get(this.ctx.settings);
+		if (mode === "off") return false;
+		const composer = this.ctx.composer;
+		if (!composer.text().trim() && composer.pendingImages.length === 0) return false;
+		if (mode === "double") {
+			if (now - this.#lastClearTapTime < 500) {
+				this.#lastClearTapTime = 0;
+				this.ctx.clearEditor();
+			} else {
+				this.#lastClearTapTime = now;
+				this.ctx.showStatus(`Press ${actionKey("app.clear", this.ctx.keybindings)} again to clear the prompt`);
+			}
+			return true;
+		}
+		this.ctx.showHookConfirm("Clear the prompt?", "This discards the current draft.").then(
+			yes => {
+				if (yes) this.ctx.clearEditor();
+			},
+			error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
+		);
+		return true;
 	}
 
 	handleCtrlD(): void {
@@ -2062,7 +2171,7 @@ export class InputController {
 	 */
 	#gateExit(): boolean {
 		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
-		const mode = cfgConfirmExit.get(settings);
+		const mode = cfgConfirmExit.get(this.ctx.settings);
 		if (mode === "off") return false;
 		if (mode === "double") {
 			const now = Date.now();
@@ -2958,14 +3067,16 @@ export class InputController {
 	 * failure) degrades to a text paste with an actionable status; ENOENT
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #attachPastedVideo(pastedPath: string, hold: PasteHold): Promise<void> {
+	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
-		hold.release();
+		hold?.release();
+		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
-			const meta = await probeVideo(absolutePath);
+			const meta = await probeVideo(absolutePath, signal);
 			load.progress(0.2);
-			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
+			const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
 			load.progress(0.6);
 			const preview = await this.#normalizePastedImage(
 				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
@@ -2977,12 +3088,14 @@ export class InputController {
 			}
 			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
 		} catch (error) {
-			load.fail();
 			if (error instanceof VideoError) {
 				this.ctx.composer.insertText(pastedPath);
+				// Failing the last load can synchronously submit this draft.
+				load.fail();
 				this.ctx.showStatus(error.message);
 				return;
 			}
+			load.fail();
 			throw error;
 		}
 	}
@@ -3043,11 +3156,14 @@ export class InputController {
 	}
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
-	#pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, hold));
+	#pasteImageIntoFocus(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		{ holdUntilSettled: untilSettled = false } = {},
+	): Promise<void> {
+		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, untilSettled ? holdUntilSettled(hold) : hold));
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold: PasteHold): Promise<void> {
+	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
 		if (this.#composerTakesPaste()) {
 			await paste(this.#editorImageSink(hold));
 			return;
@@ -3116,6 +3232,18 @@ export class InputController {
 
 	handleImagePathPaste(path: string): Promise<void> {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
+	}
+
+	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
+		// The fallback for one path (a clipboard image or literal text) must land before the next path.
+		for (const [index, path] of paths.entries()) {
+			if (sink.signal?.aborted) {
+				// A cancelled paste keeps the paths it has not loaded, as text.
+				sink.pasteText(paths.slice(index).join(" "));
+				return;
+			}
+			await this.#pasteImagePath(path, sink);
+		}
 	}
 
 	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
@@ -3208,7 +3336,6 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			const sink = promptPaste?.sink ?? this.#editorImageSink(hold);
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
 			// `public.file-url` representation and a generated 1024x1024
 			// file-icon bitmap on the pasteboard. `arboard::get_image()`
@@ -3229,15 +3356,18 @@ export class InputController {
 			// `readMacFileUrls` returns an empty list off Darwin, so on every
 			// other platform this is a no-op and the bitmap read below still
 			// runs first.
-			const fileUrls = textOnlyFocus ? [] : ((await this.clipboard.readMacFileUrls?.()) ?? []);
-			let attachedFromFileUrls = false;
-			for (const url of fileUrls) {
-				const candidate = extractImagePathFromText(url);
-				if (!candidate) continue;
-				await this.#pasteImagePath(candidate, sink);
-				attachedFromFileUrls = true;
+			const paths: string[] = [];
+			if (!textOnlyFocus) {
+				for (const url of (await this.clipboard.readMacFileUrls?.()) ?? []) {
+					const candidate = extractImagePathFromText(url);
+					if (candidate) paths.push(candidate);
+				}
 			}
-			if (attachedFromFileUrls) return true;
+			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
+			if (paths.length > 0) {
+				await this.#pasteImagePaths(paths, sink);
+				return true;
+			}
 			// No usable image-file URL (pure bitmap pasteboard: screenshots,
 			// browser copies, or a non-image Finder selection). Fall to the
 			// image representation. The text bridge starts alongside the image
@@ -3425,7 +3555,7 @@ export class InputController {
 
 	/**
 	 * Record a usage hit for a submitted known slash command so autocomplete
-	 * can rank frequent commands first. Builtin aliases canonicalize to the
+	 * can rank frequently and recently used commands first. Builtin aliases canonicalize to the
 	 * primary name; skill/custom/file/template commands record their full
 	 * first token (which may contain `:`).
 	 */
@@ -3452,7 +3582,7 @@ export class InputController {
 		const provider = createPromptActionAutocompleteProvider({
 			commands,
 			basePath,
-			commandUsage: name => commandUsage.get(name),
+			commandUsage: name => commandUsage.frecency(name),
 			emojiAutocomplete: () => cfgEmojiAutocomplete.get(this.ctx.settings),
 			modelMentions: createModelMentionSource(modelHost),
 			mentionModels: modelHost,
