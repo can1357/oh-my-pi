@@ -1301,6 +1301,77 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
 	return !isUsageLimitStatus(errorStatus);
 }
 
+/**
+ * Overflow wording that names the requested output as part of the excess: the cap parameter
+ * (vLLM `'max_tokens' or 'max_completion_tokens' is too large`, Strata `max tokens (N)`), the
+ * output's share of the requested total (OpenAI-compatible `N in the completion`, OpenRouter
+ * `N in the output`, SGLang `N tokens for the completion`), or vLLM `requested N output tokens`.
+ */
+const OUTPUT_CAP_OVERFLOW_PATTERN =
+	/\bmax_(?:completion_|new_|output_)?tokens\b|\bmax tokens\s*\(\s*\d+\s*\)|\b(?:in|for) the (?:completion|output)\b|\bmessages or completion\b|\brequested \d+ output tokens\b/i;
+/** OpenAI-style split of the requested total: the prompt is everything but the output share (messages, functions, tools). */
+const OVERFLOW_REQUESTED_SPLIT_PATTERN =
+	/\byou requested (?:about )?(\d+) tokens \([^)]*?\b(\d+) in the (?:completion|output)\)/i;
+/** The server's own prompt count beside an output-cap overflow. */
+const OVERFLOW_PROMPT_TOKEN_PATTERNS = [
+	/\b(\d+) tokens from the input messages\b/i, // SGLang
+	/\byour request has (\d+) input tokens\b/i, // vLLM
+	/\bprompt contains (?:at least )?(\d+) input tokens\b/i, // vLLM
+	/\bprompt\s*\(\s*(\d+)\s+tokens\s*\)\s*\+\s*max\s+tokens\b/i, // Strata server
+] as const;
+/** The context window the server enforced. */
+const OVERFLOW_CONTEXT_WINDOW_PATTERNS = [
+	/\bmaximum context length (?:is|of) (\d+) tokens\b/i, // OpenAI-compatible, SGLang
+	/\bexceeds\s+the\s+context\s*\(\s*(\d+)\s*\)/i, // Strata server
+] as const;
+
+/** Server-reported facts of a context overflow the requested output cap caused; see {@link parseOutputCapOverflow}. */
+export interface OutputCapOverflow {
+	/** Prompt tokens the server counted, when its error reports them. */
+	readonly inputTokens?: number;
+	/** Context window the server enforced, when its error reports it. */
+	readonly contextWindow?: number;
+}
+
+/**
+ * A context overflow whose error blames prompt plus requested output rather than the prompt
+ * alone ({@link OUTPUT_CAP_OVERFLOW_PATTERN}), with the prompt count and window the server
+ * reported. A smaller output cap fixes such a request without touching the context.
+ * Undefined for any other error, including a prompt-only or usage-backed overflow.
+ */
+export function parseOutputCapOverflow(
+	message: ContextOverflowMessage,
+	contextWindow?: number,
+): OutputCapOverflow | undefined {
+	const text = message.errorMessage;
+	if (
+		message.stopReason !== "error" ||
+		!text ||
+		!OUTPUT_CAP_OVERFLOW_PATTERN.test(text) ||
+		!isContextOverflow(message, contextWindow) ||
+		isUsageBackedContextOverflow(message, contextWindow)
+	) {
+		return undefined;
+	}
+	const split = OVERFLOW_REQUESTED_SPLIT_PATTERN.exec(text);
+	const inputTokens = split
+		? Number(split[1]) - Number(split[2])
+		: firstTokenCount(text, OVERFLOW_PROMPT_TOKEN_PATTERNS);
+	return {
+		inputTokens: inputTokens !== undefined && inputTokens > 0 ? inputTokens : undefined,
+		contextWindow: firstTokenCount(text, OVERFLOW_CONTEXT_WINDOW_PATTERNS),
+	};
+}
+
+/** The count the first matching pattern captures. */
+function firstTokenCount(text: string, patterns: readonly RegExp[]): number | undefined {
+	for (const pattern of patterns) {
+		const match = pattern.exec(text);
+		if (match) return Number(match[1]);
+	}
+	return undefined;
+}
+
 /** HTTP 413 byte/media rejection (#9235); may co-occur with {@link isContextOverflow} for bare `413 (no body)`.
  *  Callers with local headroom should skip compaction when this returns true. */
 export function isPayloadRejection(message: AssistantMessage): boolean {

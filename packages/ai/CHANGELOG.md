@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AIError.parseOutputCapOverflow()`, which reads the prompt token count and window from vLLM, SGLang, OpenAI-compatible, OpenRouter and Strata errors that blame the requested output cap ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

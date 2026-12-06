@@ -221,8 +221,17 @@ describe("createSettingsAwareStreamFn", () => {
 	it("recounts replayed reasoning for a model it does not replay to", () => {
 		// Same encoding, different Responses reader: only the producing model
 		// replays the turn's 5,000 reasoning tokens.
-		const sol: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000, maxTokens: 9_000 };
-		const other: Model = { ...getBundledModel("openai-codex", "gpt-6-sol"), contextWindow: 10_000, maxTokens: 9_000 };
+		// 20,000 - 4,096 reserve leaves a 13,000 cap room only beside a few-token prompt.
+		const sol: Model = {
+			...getBundledModel("openai-codex", "gpt-6.1-sol"),
+			contextWindow: 20_000,
+			maxTokens: 13_000,
+		};
+		const other: Model = {
+			...getBundledModel("openai-codex", "gpt-6-sol"),
+			contextWindow: 20_000,
+			maxTokens: 13_000,
+		};
 		const context = replayedReasoningContext(sol);
 		const { fn: base, calls } = captureBase();
 		const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base);
@@ -231,7 +240,7 @@ describe("createSettingsAwareStreamFn", () => {
 		wrapped(other, context, { apiKey: "k" });
 
 		// The producing model's prompt carries the reasoning, so its cap is fitted.
-		expect(calls[0]?.options?.maxTokens).toBeLessThan(9_000);
+		expect(calls[0]?.options?.maxTokens).toBeLessThan(13_000);
 		// The other model's prompt is a few tokens, so it keeps the transport default.
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
 	});
@@ -239,8 +248,8 @@ describe("createSettingsAwareStreamFn", () => {
 	it("does not fit the output cap over reasoning a cold Responses session leaves out", () => {
 		const copilot: Model = {
 			...getBundledModel("github-copilot", "gpt-5.2"),
-			contextWindow: 10_000,
-			maxTokens: 9_000,
+			contextWindow: 20_000,
+			maxTokens: 13_000,
 		};
 		const context = replayedReasoningContext(copilot);
 		const { fn: base, calls } = captureBase();
@@ -253,14 +262,14 @@ describe("createSettingsAwareStreamFn", () => {
 		wrapped(copilot, context, { apiKey: "k" });
 
 		expect(calls[0]?.options?.maxTokens).toBeUndefined();
-		expect(calls[1]?.options?.maxTokens).toBeLessThan(9_000);
+		expect(calls[1]?.options?.maxTokens).toBeLessThan(13_000);
 	});
 
 	it("fits a cold request that may wait for a provider slot as replaying", () => {
 		const copilot: Model = {
 			...getBundledModel("github-copilot", "gpt-5.2"),
-			contextWindow: 10_000,
-			maxTokens: 9_000,
+			contextWindow: 20_000,
+			maxTokens: 13_000,
 		};
 		const context = replayedReasoningContext(copilot);
 		const { fn: base, calls } = captureBase();
@@ -281,9 +290,9 @@ describe("createSettingsAwareStreamFn", () => {
 		// Explicit transport preference cannot change native-history accounting.
 		queued(copilot, context, { apiKey: "k", providerSessionState: new Map(), preferWebsockets: true });
 
-		expect(calls[0]?.options?.maxTokens).toBeLessThan(9_000);
+		expect(calls[0]?.options?.maxTokens).toBeLessThan(13_000);
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
-		expect(calls[2]?.options?.maxTokens).toBeLessThan(9_000);
+		expect(calls[2]?.options?.maxTokens).toBeLessThan(13_000);
 	});
 
 	// #13059: fallback targets must be among the model's allowed_fallback_models.

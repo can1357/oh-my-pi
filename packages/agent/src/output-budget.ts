@@ -1,4 +1,5 @@
-import type { Context, Model, Tool } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Model, Tool } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { findRequestUsageAnchor, usageTailStart } from "./compaction/transcript-tokens";
@@ -29,13 +30,31 @@ const PROMPT_ESTIMATE_MARGIN_DIVISOR = 10;
 export const MESSAGE_FRAMING_TOKENS = 16;
 
 /**
- * Absolute headway subtracted from the remaining room (unconditionally, on anchored and
- * fully-local counts alike). Covers per-request framing no message count sees: the
- * generation prompt, the anchoring turn's end marker, reasoning wrappers. Measured
- * against a 262,144-token host: fitted caps landed +11 to +42 tokens over and were
- * rejected with 400s. The {@link MIN_FITTED_OUTPUT_TOKENS} floor still applies.
+ * Per-request framing no message count sees: the generation prompt, the anchoring turn's
+ * end marker, reasoning wrappers (measured at +11 to +42 tokens against a 262,144-token
+ * host). {@link countContextOverrun} charges it to the smallest request; a fitted cap's
+ * {@link outputFitReserveTokens} covers it many times over.
  */
-export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
+export const REQUEST_FRAMING_TOKENS = 64;
+
+/**
+ * Least room {@link fitOutputTokensToContextWindow} leaves unused between the estimated
+ * prompt and the window; larger windows reserve 2% of themselves instead
+ * ({@link outputFitReserveTokens}). Self-hosted servers (vLLM, SGLang) render the prompt
+ * through the model's own chat template and counted 2 to 1,527 tokens more than the local
+ * estimate, so caps fitted to within a 64-token headway of the window came back as 400s on
+ * the first request. The reserve replaces that headway rather than adding to it: it already
+ * covers the {@link REQUEST_FRAMING_TOKENS} the headway was sized for.
+ */
+export const MIN_OUTPUT_FIT_RESERVE_TOKENS = 4096;
+
+/** Windows reserve 1/this of themselves (2%) once that exceeds {@link MIN_OUTPUT_FIT_RESERVE_TOKENS}. */
+const OUTPUT_FIT_RESERVE_WINDOW_DIVISOR = 50;
+
+/** Tokens a fitted output cap leaves unused below `contextWindow`: `max(4096, ⌈2% of the window⌉)`. */
+export function outputFitReserveTokens(contextWindow: number): number {
+	return Math.max(MIN_OUTPUT_FIT_RESERVE_TOKENS, Math.ceil(contextWindow / OUTPUT_FIT_RESERVE_WINDOW_DIVISOR));
+}
 
 /**
  * Output cap for a request, so prompt plus output stays inside the model's
@@ -62,12 +81,12 @@ export const OUTPUT_FIT_HEADWAY_TOKENS = 64;
  * Claude 4.5+ on the Claude API), or nothing would be requested (including an
  * OpenRouter-hosted model with no caller cap: the transport omits the catalog
  * default there so each upstream self-caps, and a fitted value would turn into
- * an explicit cap that filters upstreams). Otherwise returns
- * the remaining room minus {@link OUTPUT_FIT_HEADWAY_TOKENS} (never below
- * {@link MIN_FITTED_OUTPUT_TOKENS}); a
- * prompt that fills the whole window still overflows and is left to the
- * caller's compaction. Near a full window the floor means a turn can stop on
- * `length` instead of failing with a 400.
+ * an explicit cap that filters upstreams). Otherwise returns the remaining room
+ * minus {@link outputFitReserveTokens}, never below {@link MIN_FITTED_OUTPUT_TOKENS}
+ * and never above the requested cap; a prompt that fills the whole window still
+ * overflows and is left to the caller's compaction. Near a full window the floor
+ * means a turn can stop on `length` instead of failing with a 400, and a small
+ * window whose reserve leaves less than the floor gets the floor.
  *
  * Lives here, not next to the default in pi-ai's `mapOptionsForApi`, because
  * pi-ai has no tokenizer; callers apply it in their `streamFn` (coding-agent
@@ -90,9 +109,45 @@ export function fitOutputTokensToContextWindow(
 	if (!requested || !contextWindow || contextWindow <= 0) return maxTokens;
 	if (stopsOutputAtContextWindow(model)) return maxTokens;
 
-	const room = contextWindow - countPromptTokens(context, tokenizer) - OUTPUT_FIT_HEADWAY_TOKENS;
+	const room = contextWindow - countPromptTokens(context, tokenizer) - outputFitReserveTokens(contextWindow);
 	if (room >= requested) return maxTokens;
-	return Math.max(MIN_FITTED_OUTPUT_TOKENS, room);
+	return Math.min(requested, Math.max(MIN_FITTED_OUTPUT_TOKENS, room));
+}
+
+/**
+ * Output cap for the single replay of a request that `failed` because prompt plus its output
+ * cap overran the host's context window ({@link AIError.parseOutputCapOverflow}); `maxTokens`
+ * is the cap handed to the transport, undefined when it sent the model default.
+ *
+ * When the host reported its prompt count, the cap is the window it enforced (or the model's,
+ * if smaller) minus that count and {@link outputFitReserveTokens}; otherwise it is half the
+ * failed cap. Neither goes below {@link MIN_FITTED_OUTPUT_TOKENS}. Undefined when the failure is
+ * anything else, the transport sent no cap, the host's own prompt count leaves no room for the
+ * floor (a real overflow, compaction's job), or the new cap would not be smaller.
+ */
+export function refitOutputTokensAfterOverflow(
+	model: Model,
+	maxTokens: number | undefined,
+	failed: AssistantMessage,
+): number | undefined {
+	if (model.omitMaxOutputTokens) return undefined;
+	const sent = maxTokens ?? (omitsDefaultOutputCap(model.compat) ? undefined : model.maxTokens);
+	if (!sent) return undefined;
+	const overflow = AIError.parseOutputCapOverflow(failed, model.contextWindow ?? undefined);
+	if (!overflow) return undefined;
+	const contextWindow = Math.min(
+		overflow.contextWindow ?? Number.POSITIVE_INFINITY,
+		model.contextWindow || Number.POSITIVE_INFINITY,
+	);
+	let cap: number;
+	if (overflow.inputTokens !== undefined && Number.isFinite(contextWindow)) {
+		const room = contextWindow - overflow.inputTokens;
+		if (room <= MIN_FITTED_OUTPUT_TOKENS) return undefined;
+		cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, room - outputFitReserveTokens(contextWindow));
+	} else {
+		cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, Math.floor(sent / 2));
+	}
+	return cap < sent ? cap : undefined;
 }
 
 /** OpenRouter hosts drop the catalog default cap unless the endpoint always needs one. */
@@ -168,13 +223,14 @@ function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
  * Unlike {@link fitOutputTokensToContextWindow}, no usage anchor is trusted:
  * history re-expanded behind a native compaction the model cannot replay
  * carries reports describing the compacted prefix. Nor is a tokenizer margin
- * added: a caller refuses on this verdict, so only a clear overrun counts, and
- * a near-full request is still left to the provider.
+ * or the fit's {@link outputFitReserveTokens} added: a caller refuses on this
+ * verdict, so only a clear overrun counts, and a near-full request is still
+ * left to the provider.
  */
 export function countContextOverrun(context: Context, model: Model, tokenizer: Tokenizer): number | undefined {
 	const contextWindow = model.contextWindow;
 	if (!contextWindow || contextWindow <= 0) return undefined;
-	const budget = contextWindow - OUTPUT_FIT_HEADWAY_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
+	const budget = contextWindow - REQUEST_FRAMING_TOKENS - MIN_FITTED_OUTPUT_TOKENS;
 	let tokens = countFramingTokens(context, tokenizer);
 	for (const message of context.messages) {
 		if (tokens > budget) break;

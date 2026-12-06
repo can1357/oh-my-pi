@@ -8,7 +8,9 @@ import {
 	fitOutputTokensToContextWindow,
 	MESSAGE_FRAMING_TOKENS,
 	MIN_FITTED_OUTPUT_TOKENS,
-	OUTPUT_FIT_HEADWAY_TOKENS,
+	outputFitReserveTokens,
+	refitOutputTokensAfterOverflow,
+	REQUEST_FRAMING_TOKENS,
 } from "../src/output-budget";
 import { Tokenizer } from "../src/tokenizer";
 import { createAssistantMessage } from "./helpers";
@@ -34,7 +36,7 @@ const deepseek: Model = {
 	contextWindow: 1_000_000,
 	maxTokens: 384_000,
 };
-const SLACK = MESSAGE_FRAMING_TOKENS + OUTPUT_FIT_HEADWAY_TOKENS;
+const SLACK = MESSAGE_FRAMING_TOKENS + outputFitReserveTokens(deepseek.contextWindow ?? 0);
 
 describe("fitOutputTokensToContextWindow", () => {
 	const tokenizer = new Tokenizer();
@@ -65,27 +67,50 @@ describe("fitOutputTokensToContextWindow", () => {
 			undefined,
 			MIN_FITTED_OUTPUT_TOKENS,
 		],
-		// The anchor is exact at 990,000 and the 1,000-token tail gets only a 100-token
-		// proportional margin; a host counting ~64 tokens of template framing would 400 on
-		// the old cap of 8,900 (the measured +11..+42 token overshoots).
+		// The anchor is exact at 900,000, yet the cap still leaves the reserve unused: hosts
+		// count framing no report or local count sees (the measured +11..+42 token overshoots).
 		[
-			"keeps anchored small tails inside the window via the absolute headway",
+			"leaves the reserve below the window behind an exactly reported prompt",
 			deepseek,
-			{ messages: [reported(990_000, 1), userOf(1_000, 2)] },
+			{ messages: [reported(900_000, 1), userOf(1_000, 2)] },
 			384_000,
-			1_000_000 - 991_100 - SLACK,
+			1_000_000 - 901_100 - SLACK,
 		],
-		// room = 200,050 >= requested 200,000, but room - headway = 199,986 < 200,000, and a
-		// host counting the headway's worth of framing would 400.
+		// room = 210,000 >= requested 200,000, but room - reserve = 190,000 < 200,000, and a
+		// host counting more than the estimate would 400.
 		[
-			"clamps when room lands between requested and requested + headway",
+			"clamps when room lands between requested and requested + reserve",
 			deepseek,
-			{ messages: [reported(799_950, 1)] },
+			{ messages: [reported(790_000, 1)] },
 			200_000,
-			199_986,
+			190_000,
 		],
 	])("%s", (_name, model, context, requested, expected) => {
 		expect(fitOutputTokensToContextWindow(model, context, requested, tokenizer)).toBe(expected);
+	});
+
+	// Self-hosted servers counted up to 1,527 tokens more than the local estimate, so the cap
+	// leaves max(4,096, ⌈2% of the window⌉) unused instead of fitting to the last token.
+	test.each([
+		[32_768, 4_096],
+		[262_144, 5_243],
+		[1_000_000, 20_000],
+	])("leaves a %d-token window's %d-token reserve unused", (contextWindow, reserve) => {
+		const prompt = contextWindow / 2;
+		const estimate = prompt + Math.ceil(prompt / 10) + MESSAGE_FRAMING_TOKENS;
+		const model = { ...deepseek, contextWindow, maxTokens: contextWindow };
+		expect(fitOutputTokensToContextWindow(model, promptOf(prompt), undefined, tokenizer)).toBe(
+			contextWindow - estimate - reserve,
+		);
+	});
+
+	test("gives a small window the floor once its reserve leaves less, never above the caller's cap", () => {
+		// 8,192 - (3,500 + 350 + 16) - 4,096 reserve = 230 tokens of room.
+		const small = { ...deepseek, contextWindow: 8_192, maxTokens: 4_096 };
+		expect(fitOutputTokensToContextWindow(small, promptOf(3_500), undefined, tokenizer)).toBe(
+			MIN_FITTED_OUTPUT_TOKENS,
+		);
+		expect(fitOutputTokensToContextWindow(small, promptOf(3_500), 512, tokenizer)).toBe(512);
 	});
 
 	test("counts system prompt, active and retired tool definitions, not just messages", () => {
@@ -210,7 +235,7 @@ describe("fitOutputTokensToContextWindow", () => {
 		// The summary, the kept turn at its output size, and the tail.
 		const prompt = 2 + 12_000 + 4_000;
 		expect(fitOutputTokensToContextWindow(model, { messages }, 32_000, new Tokenizer(model))).toBe(
-			40_000 - (prompt + Math.ceil(prompt / 10) + 3 * MESSAGE_FRAMING_TOKENS) - OUTPUT_FIT_HEADWAY_TOKENS,
+			40_000 - (prompt + Math.ceil(prompt / 10) + 3 * MESSAGE_FRAMING_TOKENS) - outputFitReserveTokens(40_000),
 		);
 	});
 
@@ -259,7 +284,7 @@ describe("fitOutputTokensToContextWindow", () => {
 
 describe("countContextOverrun", () => {
 	const tokenizer = new Tokenizer();
-	const minimumRequest = OUTPUT_FIT_HEADWAY_TOKENS + MIN_FITTED_OUTPUT_TOKENS;
+	const minimumRequest = REQUEST_FRAMING_TOKENS + MIN_FITTED_OUTPUT_TOKENS;
 
 	test("refuses only a prompt that leaves no room for the minimum fitted output", () => {
 		// No tokenizer margin: a request the provider may still accept is not refused locally.
@@ -324,5 +349,82 @@ describe("countContextOverrun", () => {
 		expect(countContextOverrun(context, { ...exact, contextWindow: exact.contextWindow - 1 }, modelTokenizer)).toBe(
 			baseTokens,
 		);
+	});
+});
+
+describe("refitOutputTokensAfterOverflow", () => {
+	// A self-hosted vLLM/SGLang deployment: 32,768-token window, 12,500-token default cap.
+	const host: Model = { ...deepseek, contextWindow: 32_768, maxTokens: 12_500 };
+	const rejected = (errorMessage: string): AssistantMessage => ({
+		...createAssistantMessage([], "error"),
+		errorMessage,
+		errorStatus: 400,
+	});
+	// The host's own 20,500-token prompt count, less the reserve.
+	const refit = 32_768 - 20_500 - outputFitReserveTokens(32_768);
+	const unparseable = "Input plus max_tokens exceeds the context window of this model.";
+
+	test.each<[string, Model, string, number | undefined, number | undefined]>([
+		[
+			"vLLM",
+			host,
+			"This model's maximum context length is 32768 tokens. However, you requested 33000 tokens (20500 in the messages, 12500 in the completion). Please reduce the length of the messages or completion.",
+			undefined,
+			refit,
+		],
+		[
+			"vLLM, naming the cap parameter",
+			host,
+			"'max_tokens' or 'max_completion_tokens' is too large: 12500. This model's maximum context length is 32768 tokens and your request has 20500 input tokens (12500 > 32768 - 20500).",
+			undefined,
+			refit,
+		],
+		[
+			"SGLang",
+			host,
+			"Requested token count exceeds the model's maximum context length of 32768 tokens. You requested a total of 33000 tokens: 20500 tokens from the input messages and 12500 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.",
+			undefined,
+			refit,
+		],
+		[
+			"OpenRouter, with tool input in the prompt",
+			host,
+			"This endpoint's maximum context length is 32768 tokens. However, you requested about 33000 tokens (20000 of text input, 500 of tool input, 12500 in the output).",
+			undefined,
+			refit,
+		],
+		[
+			"a host serving a smaller window than the model declares",
+			{ ...host, contextWindow: 131_072 },
+			"This model's maximum context length is 32768 tokens. However, you requested 36884 tokens (20500 in the messages, 16384 in the completion).",
+			16_384,
+			refit,
+		],
+		["an output-cap overflow without the host's prompt count, halved", host, unparseable, undefined, 6_250],
+		["a halved cap that would fall to the floor it already requested", host, unparseable, 1_024, undefined],
+		[
+			"a prompt-only overflow",
+			host,
+			"This model's maximum context length is 32768 tokens. However, your request has 40000 input tokens. Please reduce the length of the input messages.",
+			undefined,
+			undefined,
+		],
+		[
+			"a prompt that leaves the host no room for the floor",
+			host,
+			"This model's maximum context length is 32768 tokens. However, you requested 33000 tokens (31900 in the messages, 1100 in the completion).",
+			1_100,
+			undefined,
+		],
+		[
+			"an output limit that is no overflow",
+			host,
+			"max_tokens must be less than or equal to 8192",
+			undefined,
+			undefined,
+		],
+		["a transport that never sends a cap", { ...host, omitMaxOutputTokens: true }, unparseable, undefined, undefined],
+	])("%s", (_name, model, errorMessage, maxTokens, expected) => {
+		expect(refitOutputTokensAfterOverflow(model, maxTokens, rejected(errorMessage))).toBe(expected);
 	});
 });
