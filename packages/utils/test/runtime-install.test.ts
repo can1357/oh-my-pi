@@ -240,14 +240,23 @@ describe("ensureRuntimeInstalled partial-cache retry (#21731)", () => {
 	}
 
 	test("retries when a required package is missing from an otherwise probed-complete cache", async () => {
-		const { runtimeDir, install } = await fixture();
+		const { runtimeDir, spec, install } = await fixture();
 		// Simulate the broken state: fastembed extracted, onnxruntime-node missing.
 		await fs.mkdir(path.join(runtimeDir, "node_modules", probe), { recursive: true });
 		await Bun.write(path.join(runtimeDir, "node_modules", probe, "package.json"), "{}");
-		let phases: string[] = [];
-		await install({ requirePackages: ["onnxruntime-node"], onPhase: phase => phases.push(phase) });
+		const phases: string[] = [];
+		const required = "omp-runtime-required";
+		const requiredSrc = path.join(path.dirname(runtimeDir), `${required}-dependency`);
+		await Bun.write(path.join(requiredSrc, "package.json"), JSON.stringify({ name: required, version: "1.0.0" }));
+		await install({
+			install: { dependencies: { [probe]: spec, [required]: `file:${requiredSrc}` } },
+			probePackage: [probe, required],
+			onPhase: phase => phases.push(phase),
+		});
 		expect(phases).toContain("download");
 		expect(await Bun.file(path.join(runtimeDir, "node_modules", probe, "package.json")).exists()).toBe(true);
+		// The retry must materialize the missing required package, not just re-run.
+		expect(await Bun.file(path.join(runtimeDir, "node_modules", required, "package.json")).exists()).toBe(true);
 	});
 
 	test("skips reinstall when probe and all required packages exist", async () => {
@@ -256,10 +265,32 @@ describe("ensureRuntimeInstalled partial-cache retry (#21731)", () => {
 		await Bun.write(path.join(runtimeDir, "node_modules", probe, "package.json"), "{}");
 		await fs.mkdir(path.join(runtimeDir, "node_modules", "onnxruntime-node"), { recursive: true });
 		await Bun.write(path.join(runtimeDir, "node_modules", "onnxruntime-node", "package.json"), "{}");
-		let phases: string[] = [];
-		await install({ requirePackages: ["onnxruntime-node"], onPhase: phase => phases.push(phase) });
+		const phases: string[] = [];
+		await install({ probePackage: [probe, "onnxruntime-node"], onPhase: phase => phases.push(phase) });
 		expect(phases).toEqual([]);
 	});
+
+	test("passes env through to the bun install child", async () => {
+		const { runtimeDir, spec, install } = await fixture();
+		// The fixture dependency's postinstall records the env var it saw; a
+		// missing value fails the install, so a green run proves the pass-through.
+		const src = path.join(path.dirname(runtimeDir), "env-probe-dependency");
+		await Bun.write(
+			path.join(src, "package.json"),
+			JSON.stringify({
+				name: "omp-runtime-env-probe",
+				version: "1.0.0",
+				scripts: { postinstall: `test "$OMP_TEST_ENV_MARKER" = "1" || exit 1` },
+			}),
+		);
+		await install({
+			install: { dependencies: { [probe]: spec, "omp-runtime-env-probe": `file:${src}` } },
+			env: { OMP_TEST_ENV_MARKER: "1" },
+		});
+		expect(await Bun.file(path.join(runtimeDir, "node_modules", "omp-runtime-env-probe", "package.json")).exists()).toBe(
+			true,
+		);
+	}, 20_000);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.

@@ -334,13 +334,6 @@ export interface EnsureRuntimeInstalledOptions {
 	install: RuntimeInstallSpec;
 	/** Package(s) whose installed manifests mark the runtime complete; defaults to the first dependency. */
 	probePackage?: string | readonly string[];
-	/**
-	 * Additional packages verified installed before the runtime is considered
-	 * complete (e.g. a transitive dependency whose lifecycle script may have
-	 * failed after the probe package was already extracted — a partial install
-	 * the next start must retry instead of trusting, issue #21731).
-	 */
-	requirePackages?: string[];
 	/** Extra environment variables passed to the runtime `install` child process. */
 	env?: Record<string, string>;
 	/** Phase notifications (progress UI); not emitted when already installed. */
@@ -479,8 +472,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 			? Object.keys(install.dependencies).slice(0, 1)
 			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const requiredPackages = [...new Set([...probePackages, ...(options.requirePackages ?? [])])];
-	const probeManifests = requiredPackages.map(pkg =>
+	const probeManifests = probePackages.map(pkg =>
 		Bun.file(path.join(runtimeDir, "node_modules", ...pkg.split("/"), "package.json")),
 	);
 	const allInstalled = async (): Promise<boolean> =>
