@@ -474,6 +474,15 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 
 /** How long after a tab's document response says PDF Chrome may still turn it into a download by itself. */
 const PDF_DOWNLOAD_GRACE_MS = 1_500;
+
+/** A PDF a tab's document response named, until omp saves or drops it (`#tabPdfs`). */
+interface TabPdf {
+	url: string;
+	shown: boolean;
+	graced: boolean;
+	/** The tab reported a load since the response; a finished one at another URL means the PDF never showed. */
+	loading: boolean;
+}
 /** How long, and how many, download events wait for the next worker of a tab no worker drives. */
 const HELD_TAB_EVENT_MS = 5 * 60_000;
 const HELD_TAB_EVENTS = 50;
@@ -593,8 +602,11 @@ export class RelayBridge {
 	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
-	/** The PDF each tab's document response just named, and whether the tab went to it (not a frame of it). */
-	readonly #tabPdfs = new Map<string, { url: string; shown: boolean }>();
+	/**
+	 * The PDF each tab's document response named and omp has yet to save: whether the tab went to it (not a frame of
+	 * it), and whether Chrome's grace to download it by itself is over.
+	 */
+	readonly #tabPdfs = new Map<string, TabPdf>();
 	#log: (message: string, data?: Record<string, unknown>) => void;
 	/** Tab-group appearance for driven tabs; null disables grouping. */
 	#group: { title: string; color: string } | null;
@@ -2328,6 +2340,7 @@ export class RelayBridge {
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
 		this.#downloadOwners.tabClosed(tabKey);
+		this.#tabPdfs.delete(tabKey);
 		if (this.#downloadNames.delete(tabKey)) void this.#syncDownloadNaming(tab.instanceId);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
 		tab.overlayMounted = false;
@@ -2341,7 +2354,15 @@ export class RelayBridge {
 		if (!inst) return;
 		const key = tabKeyOf(inst.code, snap.tabId);
 		const pdf = this.#tabPdfs.get(key);
-		if (pdf && pdf.url === snap.url) pdf.shown = true;
+		if (pdf && pdf.url === snap.url) {
+			pdf.shown = true;
+			this.#saveShownPdf(key, pdf);
+		} else if (pdf && !pdf.shown) {
+			// With the debugger detached for the viewer, a finished load elsewhere may be the only sign the PDF's
+			// navigation was cancelled or replaced; a stale entry would save a later visit to the same URL.
+			if (snap.status === "loading") pdf.loading = true;
+			else if (snap.status === "complete" && pdf.loading) this.#tabPdfs.delete(key);
+		}
 		this.#downloadOwners.tabChanged(
 			key,
 			snap.url,
@@ -3015,9 +3036,15 @@ export class RelayBridge {
 	/**
 	 * Follow root-session document responses: a GET of a PDF the tab then shows is in Chrome's viewer, which omp
 	 * cannot drive (Chrome detaches the debugger), so Chrome downloads it for the tab with the user's session, unless
-	 * it downloaded it by itself.
+	 * it downloaded it by itself. The viewer may commit after the grace (a loaded machine); the PDF waits for it until
+	 * the tab commits another document instead.
 	 */
 	#watchPdfNavigation(tab: TabState, method: string, params: Record<string, unknown> | undefined): void {
+		if (method === "Page.frameNavigated" && isRecord(params?.frame) && !isChildFrame(params.frame)) {
+			const pdf = this.#tabPdfs.get(tab.tabKey);
+			if (pdf && !pdf.shown && params.frame.url !== pdf.url) this.#tabPdfs.delete(tab.tabKey);
+			return;
+		}
 		if (params?.type !== "Document" || typeof params.requestId !== "string") return;
 		if (method === "Network.requestWillBeSent") {
 			const request = params.request;
@@ -3038,20 +3065,29 @@ export class RelayBridge {
 		if (requestMethod !== "GET" || !this.#tabDriven(tab.tabKey)) return;
 		const url = response.url;
 		const tabKey = tab.tabKey;
-		const pdf = { url, shown: tab.url === url };
+		const pdf: TabPdf = { url, shown: tab.url === url, graced: false, loading: false };
 		this.#tabPdfs.set(tabKey, pdf);
 		setTimeout(() => {
-			if (this.#tabPdfs.get(tabKey) === pdf) this.#tabPdfs.delete(tabKey);
-			const shown = this.#tabs.get(tabKey);
-			// A frame's PDF is no PDF the tab shows, and one Chrome downloaded by itself is saved already.
-			if (!shown || !pdf.shown || this.#downloadOwners.downloaded(tabKey, url)) return;
-			const inst = this.#instances.get(shown.instanceId);
-			if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
-			this.#log("downloading the PDF a tab shows", { tabKey, url: redactUrlForLog(url) });
-			void this.#rpc({ op: "download", tabId: shown.tabId, url }, inst).catch(err => {
-				this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
-			});
+			pdf.graced = true;
+			this.#saveShownPdf(tabKey, pdf);
 		}, PDF_DOWNLOAD_GRACE_MS).unref?.();
+	}
+
+	/**
+	 * Have Chrome download `pdf` for the tab once the tab shows it and the grace is over, unless Chrome downloaded it by
+	 * itself. A frame's PDF is no PDF the tab shows: it waits until the tab commits another document.
+	 */
+	#saveShownPdf(tabKey: string, pdf: TabPdf): void {
+		if (!pdf.shown || !pdf.graced) return;
+		if (this.#tabPdfs.get(tabKey) === pdf) this.#tabPdfs.delete(tabKey);
+		const shown = this.#tabs.get(tabKey);
+		if (!shown || this.#downloadOwners.downloaded(tabKey, pdf.url)) return;
+		const inst = this.#instances.get(shown.instanceId);
+		if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
+		this.#log("downloading the PDF a tab shows", { tabKey, url: redactUrlForLog(pdf.url) });
+		void this.#rpc({ op: "download", tabId: shown.tabId, url: pdf.url }, inst).catch(err => {
+			this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
+		});
 	}
 
 	/** Connections that drive `tabKey`: they claimed it, or hold a page session on it. */

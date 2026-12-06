@@ -118,6 +118,22 @@ it("indents linear descendants of a root past the shared column-0 roots", () => 
 	}
 });
 
+// A fork whose other branches hold only hidden bookkeeping entries reads as a linear chain in the
+// filtered view: no connector, no extra indent.
+it("does not indent past a fork whose other branches the filter hides entirely", () => {
+	const root = messageNode("user", "original");
+	const fork = messageNode("user", "hi again", messageNode("assistant", "resp", root));
+	treeNode({ type: "custom", customType: "marker" }, fork);
+	const rendered = rows([root], messageChain(fork, ["assistant", "still here"], ["user", "more"]));
+
+	const column = rowWith(rendered, "user: original").indexOf("user: original");
+	for (const needle of ["user: hi again", "assistant: still here", "user: more"]) {
+		const row = rowWith(rendered, needle);
+		expect(row).not.toMatch(/[│├└]/);
+		expect(row.indexOf(needle)).toBe(column);
+	}
+});
+
 // The guide belongs to the fork, not to the head's row: a hidden head (a bookkeeping entry the
 // default view drops) still has siblings below it, and the rows under it must say so.
 it("keeps the fork's guide on the rows under a branch head the filter hides", () => {

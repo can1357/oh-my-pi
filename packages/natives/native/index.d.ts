@@ -29,6 +29,15 @@ export declare class AudioPlayback {
   stop(): void
 }
 
+/** Reads the stdin console's input on a native thread until stopped. */
+export declare class ConsoleInputReader {
+  /**
+   * Stop reading. Input not yet read stays in the console for the next
+   * reader (another program after a handoff). Idempotent.
+   */
+  stop(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
   constructor(options?: DesktopSessionOptions | undefined | null)
@@ -1804,6 +1813,19 @@ export interface ClipboardImage {
  * the host calls this from its exit handler.
  */
 export declare function closeDesktopEventTaps(): void
+
+/**
+ * One batch of console input: the text typed or pasted, and the window size
+ * when the batch resized the console.
+ */
+export interface ConsoleInputChunk {
+  /** Characters the batch typed, in order; empty for a resize alone. */
+  text: string
+  /** The console window's new column count; absent unless it resized. */
+  columns?: number
+  /** The console window's new row count; absent unless it resized. */
+  rows?: number
+}
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -3716,6 +3738,12 @@ export interface OpenedApplication {
   running: boolean
   pid?: number
   window?: DesktopWindow
+  /**
+   * On macOS, the application that was in front when an open without
+   * `activate` or `reveal` started, when the opened application is in
+   * front instead once the open returns; absent otherwise.
+   */
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
@@ -5130,6 +5158,16 @@ export interface SpellingRange {
   /** UTF-16 length of the misspelled span. */
   length: number
 }
+
+/**
+ * Start reading the stdin console's input in batches, `callback` hearing each.
+ *
+ * Call after `enableConsoleVtInput`: without VT input the console reports
+ * keys without the sequences a terminal sends. `null` when stdin is not a
+ * console, and always off Windows; stop the reader before anything else reads
+ * stdin.
+ */
+export declare function startConsoleInputReader(callback: (err: null | Error, chunk: ConsoleInputChunk) => void): ConsoleInputReader | null
 
 /**
  * Unified-diff hunks with jsdiff

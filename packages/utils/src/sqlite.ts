@@ -429,6 +429,10 @@ export function openSqliteDatabaseSync<T>(
 export function annotateSqliteError(error: unknown, dbPath: string): Error {
 	const annotated = toError(error);
 	annotated.message = `Database "${dbPath}": ${annotated.message}`;
+	if (isSqliteBusyError(annotated)) {
+		annotated.message +=
+			". Another connection kept the database locked; close other omp sessions (especially ones started before an update) and try again";
+	}
 	return annotated;
 }
 

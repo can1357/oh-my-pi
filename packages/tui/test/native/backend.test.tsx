@@ -20,6 +20,7 @@ import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
 import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
@@ -1202,6 +1203,36 @@ describe("native blobs", () => {
 		expect(h.tern.sent("b")).toEqual([]);
 		h.clock.advance(1);
 		expect(h.tern.sent("b")).toHaveLength(1);
+	});
+});
+
+describe("native stylesheets", () => {
+	it("sends a registered sheet once ahead of the frame using it, again on change and on a reopened surface", async () => {
+		installNativeStylesheet("test-graph", ".g{color:red}");
+		const shown = signal(false);
+		const h = await mount(() => ({ main: () => (shown() ? <el tag="div" class="g" /> : null) }), {
+			features: ["blobs", "styles"],
+		});
+		const sheets = () =>
+			(h.tern.sent("s") as { sf: string; name: string; css: string }[]).filter(sheet => sheet.name === "test-graph");
+		expect(sheets()).toEqual([{ sf: "s:t", name: "test-graph", css: ".g{color:red}" }]);
+		h.run(() => shown.set(true));
+		expect(sheets()).toHaveLength(1);
+
+		installNativeStylesheet("test-graph", ".g{color:blue}");
+		h.run(() => shown.set(false));
+		expect(h.tern.received.map(m => m.verb).slice(-2)).toEqual(["s", "f"]);
+		expect(sheets().at(-1)).toEqual({ sf: "s:t", name: "test-graph", css: ".g{color:blue}" });
+
+		// A surface the terminal dropped opens fresh, without the sheets it had.
+		h.fire({ ev: "gone", ids: ["s:t"] });
+		expect(sheets()).toHaveLength(3);
+	});
+
+	it("sends no sheet to a terminal without the styles feature", async () => {
+		installNativeStylesheet("test-plain", ".p{}");
+		const h = await mount(() => ({ main: <text text="x" /> }), { features: ["blobs"] });
+		expect(h.tern.sent("s")).toEqual([]);
 	});
 });
 

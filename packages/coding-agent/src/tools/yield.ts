@@ -12,9 +12,10 @@ import {
 	sanitizeSchemaForStrictMode,
 	tryEnforceStrictSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
+import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
@@ -109,12 +110,35 @@ function parseYieldType(value: unknown): string | string[] | undefined {
  * so decoded `null`/`false` stay distinguishable from a parse error.
  * Runs only after raw validation already failed, and the caller adopts the
  * value only if it revalidates. */
-function parseJsonEncodedValue(value: string): { parsed: true; value: unknown } | { parsed: false } {
+function parseJsonEncodedValue(value: string): { parsed: true; value: unknown } | { parsed: false; error: unknown } {
 	try {
 		return { parsed: true, value: JSON.parse(value) };
-	} catch {
-		return { parsed: false };
+	} catch (error) {
+		return { parsed: false, error };
 	}
+}
+
+function renderMalformedJsonHint(value: string, error: unknown, expectedTypes: readonly string[] | undefined): string {
+	const start = value.search(/\S/);
+	const first = value[start];
+	if (first !== "{" && first !== "[") return "";
+
+	const end = jsonContainerEnd(value, start);
+	let trailingPreview: string | undefined;
+	// Parse the balanced prefix only to report what trails it; never adopt it as the payload.
+	if (end !== -1 && end < value.length && tryParseJson(value.slice(0, end)) !== null) {
+		const previewEnd = end + 32;
+		trailingPreview = `${JSON.stringify(value.slice(end, previewEnd))}${previewEnd < value.length ? "…" : ""}`;
+	}
+	const shape = first === "{" ? "object" : "array";
+	const expectedShape =
+		expectedTypes && (expectedTypes.includes(shape) ? shape : shape === "object" ? "array" : "object");
+	return prompt.render(yieldMalformedJsonHint, {
+		expectedShape,
+		trailingOffset: end,
+		trailingPreview,
+		parseError: trailingPreview === undefined ? getErrorMessage(error) : undefined,
+	});
 }
 
 /**
@@ -588,7 +612,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 							? this.#validate(value)
 							: undefined;
 			let sectionFailure = validateData(data);
-			let decodedFailureHint = "";
+			let jsonStringHint = "";
+			let jsonParseFailure: { error: unknown } | undefined;
 			if (sectionFailure && !sectionFailure.success && typeof data === "string") {
 				// Lossless recovery: a JSON-encoded payload string parses to exactly
 				// the intended value (executor finalization already parses terminal
@@ -599,7 +624,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				// (`resolveYieldPayload`), so accepting it here would report success
 				// and then warn post-mortem instead of giving a retryable error.
 				const decoded = parseJsonEncodedValue(data);
-				if (decoded.parsed && decoded.value !== null) {
+				if (!decoded.parsed) {
+					jsonParseFailure = decoded;
+				} else if (decoded.value !== null) {
 					const normalized = normalizeData(decoded.value);
 					const revalidated = validateData(normalized);
 					if (revalidated === undefined || revalidated.success) {
@@ -609,7 +636,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						// Only a string the schema rejects outright was meant as the decoded
 						// value; a string it accepts keeps its own violations (`maxLength`, …).
 						sectionFailure = revalidated;
-						decodedFailureHint = " Send `data` as the decoded value, not a JSON string.";
+						jsonStringHint = " Send `data` as the decoded value, not a JSON string.";
 					}
 				}
 			}
@@ -630,8 +657,24 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						data.every(element => validateData(element)?.success !== false)
 							? " Send one element per call."
 							: "";
+					if (jsonParseFailure && typeof data === "string") {
+						const typeIssue = sectionFailure.issues.find(
+							({ path, keyword, expectedTypes }) =>
+								path.length === 0 &&
+								keyword === "type" &&
+								(expectedTypes?.includes("object") || expectedTypes?.includes("array")),
+						);
+						if (typeIssue) {
+							// A failed union branch cannot prescribe the shape of the resubmission.
+							jsonStringHint = renderMalformedJsonHint(
+								data,
+								jsonParseFailure.error,
+								typeIssue.fromUnionBranch ? undefined : typeIssue.expectedTypes,
+							);
+						}
+					}
 					throw new Error(
-						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${decodedFailureHint}${elementsHint}${retryHint}`,
+						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
 					);
 				}
 				// Budget exhausted: capture the count for the message, accept, and

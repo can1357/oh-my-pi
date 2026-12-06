@@ -18,7 +18,7 @@ The `commit` object exists in JavaScript and Python Eval; it is not a standalone
   - "edits lines added by X that were never committed": committing yours commits part of theirs.
   - "in-scope lines rewritten afterwards by …": a formatter or script you ran → take the hunk; otherwise someone else did.
   - "the edit record cannot be replayed": history lost; `show(path)` and take your lines yourself.
-- Methods are async and print their result (`silent=True` skips it); `print(d)` repeats the summary. `details()` is synchronous and silent → `{ id, head, scope }`; `commit(…)` returns the same for its commit, plus `remaining`.
+- Methods are async and print their result (`silent=True` skips it); `print(d)` repeats the summary. `details()` is synchronous and silent → `{ id, head, scope }`. `commit(…)` returns `{ sha, parent, subject, paths, indexNotes, remaining }`, plus `amended` (the replaced commit) with `amend=True`; `remaining` is the leftover draft's `{ id, head, scope }`.
 - JavaScript: same names with an options object: `commit.draft({ agents: "self", repo: "../other" })`, `d.take("src/a.ts", { units: ["2a"] })`, `d.commit("fix: …", { body: ["- …"], fixes: 12, noVerify: true })`.
 </instruction>
 

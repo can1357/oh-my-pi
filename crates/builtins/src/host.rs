@@ -3566,6 +3566,43 @@ mod testing {
 		(code, read(output), read(error))
 	}
 
+	/// Spawns `sleep <seconds>` and returns it once its exec has finished.
+	/// `spawn` returns while the child's exec is still under way: for a
+	/// moment `/proc/<pid>/comm` and `/proc/<pid>/cmdline` show this test
+	/// process, then the cmdline is empty, until the kernel sets the child's,
+	/// so a name or `-f` pattern selector misses it. The kernel sets the name
+	/// before the command line, so waiting for `sleep <seconds>` there covers
+	/// both. Fails the test, the child killed and reaped, when it shows no such
+	/// command line within 10 s.
+	#[cfg(unix)]
+	pub(crate) fn sleeper(seconds: &str) -> std::process::Child {
+		#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+		let mut child = std::process::Command::new("sleep").arg(seconds).spawn().expect("spawn sleep");
+		#[cfg(target_os = "linux")]
+		{
+			let pid = child.id();
+			let path = format!("/proc/{pid}/cmdline");
+			let expected = format!("sleep\0{seconds}\0");
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+			loop {
+				let read = std::fs::read(&path);
+				if read.as_ref().is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes()) {
+					break;
+				}
+				if std::time::Instant::now() >= deadline {
+					let shown = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+					let killed = child.kill();
+					let reaped = child.wait();
+					panic!(
+						"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
+					);
+				}
+				std::thread::sleep(std::time::Duration::from_millis(1));
+			}
+		}
+		child
+	}
+
 	/// The [`CommandRunner`](super::CommandRunner) of [`run_extra`]: runs a
 	/// command as an extra when one has its name, else as one of the shell
 	/// builtins `echo`, `true`, `false`, `pwd`, and `cd`, else as a program
@@ -4391,4 +4428,7 @@ pub(crate) use testing::{
 };
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
+pub(crate) use testing::sleeper;
 

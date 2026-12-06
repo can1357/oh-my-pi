@@ -148,6 +148,16 @@ interface ProgressSource {
 	sessionFile: string | null;
 }
 
+/** How a progress view is framed. */
+interface ProgressOptions {
+	/** The URL asks for a JSON path, which only a published output has. */
+	extraction?: boolean;
+	/** The agent published an empty `<id>.md`. */
+	publishedEmpty?: boolean;
+	/** A main agent: it never publishes an output, so none is still to come. */
+	main?: boolean;
+}
+
 /** Where {@link AgentProtocolHandler.resolve} looks up one output id. */
 interface OutputTarget {
 	outputId: string;
@@ -529,7 +539,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!sessionFile) throw new Error(`Instance ${pid} has no session file; its agents cannot be read.`);
 		if (!id) {
 			if (target.segments.length > 0) throw new Error(`agent://${pid} is a main agent; it has no JSON output.`);
-			return this.#resolveProgress(url, { id: String(pid), status: peer.status, session: null, sessionFile }, false);
+			return this.#resolveProgress(
+				url,
+				{ id: String(pid), status: peer.status, session: null, sessionFile },
+				{ main: true },
+			);
 		}
 		const dir = sessionFile.slice(0, -".jsonl".length);
 		const agent = peer.agents.find(agent => agent.id === id);
@@ -565,7 +579,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, extraction);
+			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
@@ -584,7 +598,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!extraction && !rawContent.trim()) {
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, false, true);
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
 		let content = rawContent.trim()
@@ -667,12 +681,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async #resolveProgress(
 		url: InternalUrl,
 		ref: ProgressSource,
-		extraction: boolean,
-		publishedEmpty = false,
+		options: ProgressOptions = {},
 	): Promise<InternalResource> {
+		const { extraction, publishedEmpty = false, main = false } = options;
 		if (extraction) {
 			throw new Error(
-				`Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
+				main
+					? `${ref.id} is a main agent; it publishes no output. Read agent://${ref.id} for its progress.`
+					: `Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
 			);
 		}
 		let messages: readonly AgentMessage[] = [];
@@ -692,6 +708,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			sections,
 			lastText,
 			empty: sections.length === 0 && !lastText,
+			main,
 			publishedEmpty,
 		})}\n`;
 		return {
