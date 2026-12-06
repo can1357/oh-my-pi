@@ -312,6 +312,8 @@ export interface ComposerOptions {
 	readonly autocompleteMaxVisible?: number;
 	/** `drawn`: the caret is drawn in the text (default); `terminal`: the hardware cursor alone shows it. */
 	readonly caret?: "drawn" | "terminal";
+	/** Whether a focused dialog forwards editing keys to this composer without focusing the field. */
+	readonly cursorWhenUnfocused?: Accessor<boolean>;
 	/** `tui.imeSafeCursor`: move the box bottom border to its own row at the end of input. */
 	readonly imeSafeCursor?: boolean;
 	/** Symbol lookup for chip glyphs (the theme's `symbols.symbol`). */
@@ -2740,6 +2742,7 @@ export class Composer {
 					: glyph !== undefined || m === null || m === "insert" || m === "replace"
 						? "bar"
 						: "block",
+				cursorWhenUnfocused: this.#options.cursorWhenUnfocused?.() ?? false,
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??

@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- The hardware cursor stays at the composer caret while a tool approval dialog is open, including with `tools.approvalKeys: strict` ([#22064](https://github.com/can1357/oh-my-pi/issues/22064))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 - Fixed the bash trace view repeating a variable once per run of the same assignment (a command prefix in a loop, a function called in many subshells); each row now shows its latest value ([#22057](https://github.com/can1357/oh-my-pi/pull/22057) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran ([#22055](https://github.com/can1357/oh-my-pi/pull/22055) by [@JustasMasiulis](https://github.com/JustasMasiulis))

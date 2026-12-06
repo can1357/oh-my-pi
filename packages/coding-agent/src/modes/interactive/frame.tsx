@@ -177,10 +177,15 @@ export class AppFrame {
 		this.#rolls = { nag: Math.random(), tip: Math.random() };
 		this.#shape = signal(options.shape);
 		this.#quiet = signal(options.quiet === true);
+		const approval = this.shell.dock.slot("approval");
 		this.composer = new Composer({
 			shape: options.shape,
 			vim: options.vim === true,
 			caret: options.hardwareCursor === false ? "drawn" : "terminal",
+			cursorWhenUnfocused: () => {
+				const focused = this.shell.focused();
+				return focused !== null && focused === approval.view();
+			},
 			imeSafeCursor: options.imeSafeCursor === true,
 			dictating: () => {
 				const state = this.dictation();

@@ -17,6 +17,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { cfgToolsApprovalKeys } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -612,6 +613,27 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 	});
+
+	it.each<"default" | "strict">(["default", "strict"])(
+		"shows the hardware cursor at the draft caret with %s approval keys",
+		async keys => {
+			spyOn(cfgToolsApprovalKeys, "get").mockReturnValue(keys);
+			const { h, pending } = approving();
+			h.composer.setCaret("terminal");
+			try {
+				h.term.type("draft");
+				h.press("left");
+				const rows = h.term.screen();
+				const row = rows.findIndex(line => line.includes("draft"));
+				expect(row).toBeGreaterThanOrEqual(0);
+				expect(h.term.cursor()).toEqual({ row, col: rows[row]!.indexOf("draft") + 4 });
+			} finally {
+				h.press("escape");
+				await pending;
+				h.term.dispose();
+			}
+		},
+	);
 
 	it("steers with bracketed paste on Enter instead of approving the armed default", async () => {
 		const { h, pending } = approving();
