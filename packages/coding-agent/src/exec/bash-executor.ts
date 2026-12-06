@@ -6,6 +6,7 @@
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	hasSeccompTracking,
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
@@ -20,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatTimeoutNotice } from "../tools/details/bash";
+import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
@@ -41,6 +42,9 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -144,6 +148,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -187,6 +193,11 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/**
+	 * The shell stopped delivering output before the command's output ended (the output
+	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 */
+	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
 	/**
@@ -219,6 +230,8 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** Cadence of the `onTrace` poll while an embedded run is in flight. */
 const TRACE_POLL_MS = 80;
+/** Distinguishes embedded shell runs that share an enclosing tool call ID. */
+let touchStepSeq = 0;
 
 /**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
@@ -545,12 +558,6 @@ export function heldShellProcesses(agentSessionKey: string | undefined): HeldPro
 	return held;
 }
 
-function resolveShellCwd(cwd: string | undefined): string | undefined {
-	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
-	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
-	return cwd;
-}
-
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
 export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerOptions | undefined {
 	if (!group.enabled) return undefined;
@@ -810,7 +817,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		!isPersistentShellCdCommand(command);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
-	const commandCwd = resolveShellCwd(options?.cwd);
+	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
+	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
+	const commandCwd = options?.cwd;
 	const virtualCwd = commandCwd !== undefined && URL_CWD_RE.test(commandCwd);
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
@@ -855,6 +864,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -922,6 +932,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
+	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
+	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange);
+	const seccompTracking = touchTracked && hasSeccompTracking();
+	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
@@ -1024,6 +1039,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		timeoutTimer = setTimeout(onDeadline, fallbackTimeoutMs);
 	}
 
+	let touchRoute: DaemonTouchRoute | undefined;
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
@@ -1039,11 +1055,34 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
+		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		if (touchTracked) {
+			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
+			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
+		}
+		if (userSignal?.aborted || runAbortController.signal.aborted) {
+			return {
+				exitCode: undefined,
+				cancelled: true,
+				...settleTrace(),
+				...(await dump("cancelled")),
+			};
+		}
+		const runEnv = touchRoute
+			? {
+					...commandEnv,
+					...hooks,
+					[TOUCH_SOCK_ENV]: touchRoute.sock,
+					[TOUCH_ID_ENV]: touchRoute.id,
+					[TOUCH_SYNC_ENV]: "0",
+					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
+				}
+			: commandEnv;
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
 				cwd: commandCwd,
-				env: commandEnv,
+				env: runEnv,
 				timeoutMs: nativeTimeoutMs,
 				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
@@ -1160,7 +1199,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion
+		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
+		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
+		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
@@ -1169,9 +1210,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump()),
+			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
@@ -1179,6 +1221,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	} finally {
 		settleTrace();
 		await sink.dispose();
+		touchRoute?.close();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 		}

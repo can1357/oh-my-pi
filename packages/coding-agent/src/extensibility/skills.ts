@@ -8,6 +8,8 @@ import {
 	prompt,
 	relativePathWithinNormalizedRoot,
 } from "@oh-my-pi/pi-utils";
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { richTextToPlainCopy } from "../atoms/format";
 import {
 	isValidManagedSkillName,
 	MANAGED_SKILLS_PROVIDER_ID,
@@ -64,6 +66,24 @@ export interface Skill {
 	pluginRoot?: string;
 	/** Source metadata for display */
 	_source?: SourceMeta;
+}
+
+/**
+ * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
+ * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).
+ * Hidden skills stay reachable through `skill://<name>` and `/skill:<name>`.
+ */
+export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefined): boolean {
+	return skill.hide !== true && hidden?.has(skill.name) !== true;
+}
+
+/**
+ * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
+ * but never edit the records `skill://` and the provenance checks resolve.
+ */
+export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
+	const source = skill._source && Object.freeze({ ...skill._source });
+	return Object.freeze({ ...skill, _source: source });
 }
 
 export interface SkillWarning {
@@ -804,6 +824,97 @@ export interface ParsedSkillInvocation {
 	prompt: string;
 }
 
+interface SkillToken {
+	name: string;
+	from: number;
+	to: number;
+}
+
+function locateSkillToken(text: string): SkillToken | undefined {
+	const trimmedStart = text.trimStart();
+	if (trimmedStart.startsWith("/skill:")) {
+		const spaceIndex = trimmedStart.search(/\s/);
+		const end = spaceIndex === -1 ? trimmedStart.length : spaceIndex;
+		const name = trimmedStart.slice("/skill:".length, end);
+		if (!name) return undefined;
+		const from = text.length - trimmedStart.length;
+		return { name, from, to: from + end };
+	}
+	if (!allowsSkillTokens(trimmedStart)) return undefined;
+	SKILL_TOKEN_RE.lastIndex = 0;
+	const match = SKILL_TOKEN_RE.exec(text);
+	if (!match) return undefined;
+	return { name: match[2]!, from: match.index + match[1]!.length, to: match.index + match[0].length };
+}
+
+/** Route on explicit draft text and skill atoms, never the contents of other atoms. */
+function skillRoutingPart(part: RichTextPart): string {
+	if (typeof part === "string") return part;
+	return part.type === "skill" ? ` /skill:${part.name} ` : " \ufffc ";
+}
+
+function trimSkillParts(parts: RichTextPart[]): void {
+	const first = parts[0];
+	if (typeof first === "string") {
+		parts[0] = first.trimStart();
+		if (!parts[0]) parts.shift();
+	}
+	const last = parts.at(-1);
+	if (typeof last === "string") {
+		parts[parts.length - 1] = last.trimEnd();
+		if (!parts.at(-1)) parts.pop();
+	}
+}
+
+/** Separate the selected token from the user arguments without expanding atoms. */
+export function splitSkillDraft(
+	draft: RichText,
+	name?: string,
+	path?: string,
+): { name: string; richText: readonly RichTextPart[]; argsRichText: readonly RichTextPart[] } | undefined {
+	const parts = flattenRichText(draft);
+	const index =
+		name === undefined
+			? -1
+			: parts.findIndex(part => typeof part !== "string" && part.type === "skill" && part.name === name);
+	let before: RichTextPart[];
+	let after: RichTextPart[];
+	if (index >= 0) {
+		const selected = parts[index]!;
+		if (typeof selected !== "string" && selected.type === "skill") path ??= selected.path;
+		before = parts.slice(0, index);
+		after = parts.slice(index + 1);
+	} else {
+		const token = locateSkillToken(parts.map(skillRoutingPart).join(""));
+		if (!token || (name !== undefined && token.name !== name)) return undefined;
+		name = token.name;
+		before = [];
+		after = [];
+		let offset = 0;
+		for (const part of parts) {
+			const end = offset + skillRoutingPart(part).length;
+			if (end <= token.from) before.push(part);
+			else if (offset >= token.to) after.push(part);
+			else if (typeof part === "string") {
+				if (offset < token.from) before.push(part.slice(0, token.from - offset));
+				if (end > token.to) after.push(part.slice(token.to - offset));
+			} else if (part.type === "skill" && part.name === name) {
+				path ??= part.path;
+			} else {
+				return undefined;
+			}
+			offset = end;
+		}
+	}
+	const skillName = name!;
+	const richText: RichTextPart[] = [...before, { type: "skill", name: skillName, path }, ...after];
+	trimSkillParts(before);
+	trimSkillParts(after);
+	const argsRichText =
+		before.length && after.length ? flattenRichText([before, " ", after]) : before.length ? before : after;
+	return { name: skillName, richText, argsRichText };
+}
+
 /**
  * Detect a `/skill:<name>` invocation in a user draft.
  *
@@ -815,37 +926,35 @@ export interface ParsedSkillInvocation {
  *
  * Mid-prompt detection is gated by {@link allowsSkillTokens}.
  */
-export function parseSkillInvocation(text: string): ParsedSkillInvocation | undefined {
-	const trimmedStart = text.trimStart();
-	const prompt = trimmedStart.trimEnd();
-	if (trimmedStart.startsWith("/skill:")) {
-		const spaceIndex = trimmedStart.search(/\s/);
-		const name =
-			spaceIndex === -1 ? trimmedStart.slice("/skill:".length) : trimmedStart.slice("/skill:".length, spaceIndex);
-		if (!name) return undefined;
-		const args = spaceIndex === -1 ? "" : trimmedStart.slice(spaceIndex + 1).trim();
-		return { name, args, prompt };
+export function parseSkillInvocation(
+	text: string,
+	richText?: readonly RichTextPart[],
+): (ParsedSkillInvocation & Pick<SkillPromptInput, "richText" | "argsRichText">) | undefined {
+	if (richText !== undefined) {
+		const split = splitSkillDraft(richText);
+		return (
+			split && {
+				...split,
+				args: richTextToPlainCopy(split.argsRichText).trim(),
+				prompt: richTextToPlainCopy(split.richText).trim(),
+			}
+		);
 	}
-	if (!allowsSkillTokens(trimmedStart)) return undefined;
-	SKILL_TOKEN_RE.lastIndex = 0;
-	const match = SKILL_TOKEN_RE.exec(text);
-	if (!match) return undefined;
-	const tokenStart = match.index + match[1].length;
-	const tokenEnd = match.index + match[0].length;
-	const name = match[2];
-	const before = text.slice(0, tokenStart).trimEnd();
-	const after = text.slice(tokenEnd).trimStart();
-	const args = [before, after]
-		.filter(part => part.length > 0)
-		.join(" ")
-		.trim();
-	return { name, args, prompt };
+	const token = locateSkillToken(text);
+	if (!token) return undefined;
+	const before = text.slice(0, token.from).trim();
+	const after = text.slice(token.to).trim();
+	return { name: token.name, args: before && after ? `${before} ${after}` : before || after, prompt: text.trim() };
 }
 
 export type SkillInvocationKind = "user" | "autoload";
 
-/** What the user typed around a skill token: `args` feed the template, `prompt` only the transcript. */
-export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> & Partial<Pick<ParsedSkillInvocation, "prompt">>;
+/** The draft drives the transcript; only its arguments feed the model template. */
+export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
+	Partial<Pick<ParsedSkillInvocation, "prompt">> & {
+		richText?: readonly RichTextPart[];
+		argsRichText?: readonly RichTextPart[];
+	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
 export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
@@ -901,44 +1010,64 @@ export function renderSkillPromptMessage(
 	input: SkillPromptInput,
 	body: string,
 	invocation: SkillInvocationKind = "user",
-	options?: { expandUserArgs?: (args: string) => string },
+	options?: { maskRichText?: (rich: RichText) => readonly RichTextPart[] },
 ): BuiltSkillPromptMessage {
 	const trimmedArgs = input.args.trim();
-	const renderedArgs =
-		invocation === "user" && trimmedArgs ? (options?.expandUserArgs?.(trimmedArgs) ?? trimmedArgs) : trimmedArgs;
-	let message: string;
-	if (invocation === "user") {
-		// User-invoked skills announce themselves and expose their skill directory
-		// so the model resolves the skill's own relative paths (scripts/, templates/).
-		message = prompt
-			.render(userInvocationTemplate, {
-				name: skill.name,
-				body,
-				baseDir: skill.baseDir,
-				userArgs: renderedArgs || undefined,
-			})
-			.trim();
-	} else {
-		// Autoload skills are hidden, non-user context — they MUST NOT claim the
-		// user invoked them; this keeps the minimal provenance-only format.
-		message = prompt
+	const mask = options?.maskRichText;
+	const details: SkillPromptDetails = {
+		name: skill.name,
+		path: skill.filePath,
+		lineCount: body ? body.split("\n").length : 0,
+	};
+	if (invocation === "autoload") {
+		// Hidden context must not claim that the user invoked this skill.
+		const message = prompt
 			.render(autoloadTemplate, {
 				body,
 				filePath: skill.filePath,
 				userArgs: trimmedArgs || undefined,
 			})
 			.trim();
+		return { message, details: { ...details, args: trimmedArgs || undefined, prompt: input.prompt } };
 	}
-	return {
-		message,
-		details: {
+
+	const draft =
+		input.richText ?? input.prompt ?? (trimmedArgs ? `/skill:${skill.name} ${trimmedArgs}` : `/skill:${skill.name}`);
+	const split = splitSkillDraft(draft, skill.name, skill.filePath);
+	const draftSource = split?.richText ?? draft;
+	details.richText = mask?.(draftSource) ?? split?.richText ?? flattenRichText(draft);
+	if (input.richText !== undefined || input.prompt !== undefined) {
+		details.prompt = richTextToPlainCopy(details.richText).trim();
+	}
+	if (mask) {
+		details.name = richTextToPlainCopy(mask(skill.name));
+		// A masked path is no longer a valid navigation target.
+		if (richTextToPlainCopy(mask(skill.filePath)) !== skill.filePath) details.path = "";
+	}
+	const authoredArgs = input.argsRichText ?? (input.richText === undefined ? undefined : split?.argsRichText);
+	const args = mask?.(authoredArgs ?? trimmedArgs) ?? authoredArgs;
+	const plainArgs = args ? richTextToPlainCopy(args).trim() : trimmedArgs;
+	details.args = plainArgs || undefined;
+	const structuredArgs = args?.some(part => typeof part !== "string") === true;
+	const hasArgs = structuredArgs || plainArgs.length > 0;
+	// The argument slot is the last text in the template. Render the prefix once
+	// with that branch enabled, then discard the sentinel, not the slot's space.
+	const slot = "\u0000";
+	const rendered = prompt
+		.render(userInvocationTemplate, {
 			name: skill.name,
-			path: skill.filePath,
-			args: trimmedArgs || undefined,
-			prompt: input.prompt,
-			lineCount: body ? body.split("\n").length : 0,
-		},
-	};
+			body,
+			baseDir: skill.baseDir,
+			userArgs: hasArgs ? slot : undefined,
+		})
+		.trim();
+	const prefix = hasArgs ? rendered.slice(0, -slot.length) : rendered;
+	const safePrefix = mask?.(prefix);
+	const structuredBody = safePrefix?.some(part => typeof part !== "string") === true;
+	if (structuredBody) details.bodyRichText = safePrefix;
+	if (structuredArgs || (structuredBody && hasArgs)) details.argsRichText = args ?? [plainArgs];
+	const text = structuredBody ? "" : (safePrefix?.join("") ?? prefix);
+	return { message: details.argsRichText === undefined ? text + plainArgs : text, details };
 }
 
 /**

@@ -815,12 +815,12 @@ export type MarkUsageLimitOptions = {
 	 */
 	providerTimed?: boolean;
 	/**
-	 * Refusal text. When it names only the requested model (Devin "rate limit
-	 * for this model"), `modelId` is blocked on the credential instead of the
-	 * whole account, whose other models still serve, until the provider-stated
-	 * reset rather than any account usage-report window.
+	 * The limit covers only `modelId` (`AIError.isModelScopedLimit`): block that
+	 * model on the credential instead of the whole account, whose other models
+	 * still serve, until the provider-stated reset rather than any account
+	 * usage-report window.
 	 */
-	errorMessage?: string;
+	modelScoped?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;
@@ -1001,6 +1001,17 @@ export interface CredentialsApi {
 	 * `false` when no active row with this ID exists.
 	 */
 	disable(id: number, disabledCause: string): Promise<boolean>;
+	/**
+	 * Compare-and-set {@link disable} for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route: disables the row only while
+	 * its wire-redacted form still serializes to `expectedWireData` and the
+	 * stored row is unchanged. `"missing"` when no active row has this ID.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing";
 	/**
 	 * Disabled credential tombstones for display surfaces (`omp usage`,
 	 * broker `GET /v1/credentials/disabled`). Empty when the backing store
@@ -1416,6 +1427,15 @@ export interface UsageApi {
 	 * built-in fallback. Removing the override restores that resolver unchanged.
 	 */
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	/**
+	 * How long a fetched usage report stays fresh before the next read refetches it
+	 * (default 5 minutes); a shorter interval also shortens reports cached under a
+	 * longer one. `null` turns polling off: reads serve the last known report, and
+	 * a credential is probed only once after each refresh ({@link invalidate}, a
+	 * confirmed reset) or once an exhausted window's reset time has passed. Reports
+	 * a broker-backed store serves follow the broker's schedule.
+	 */
+	setRefreshInterval(intervalMs: number | null): void;
 	/** Remove a runtime usage provider override and restore configured/default resolution. */
 	removeProvider(provider: Provider): void;
 	/**
@@ -1466,8 +1486,21 @@ export interface HealthApi {
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]>;
 }
 
+/** Local block state for a stored credential in the request's managed pool. */
+export interface CredentialBlockStatus {
+	credentialId: number;
+	blockedUntilMs?: number;
+	/** The effective deadline is known from the provider, not a guessed backoff. */
+	providerTimed?: boolean;
+}
+
 /** Usage-limit blocking and credential rotation operations. */
 export interface LimitsApi {
+	/**
+	 * Read stored credential blocks for this session and model without resolving keys
+	 * or probing usage. Does not include credentials shadowed by an override.
+	 */
+	credentialBlocks(provider: string, sessionId: string | undefined, modelId: string): CredentialBlockStatus[];
 	/**
 	 * Marks the current session's credential as temporarily blocked due to usage limits.
 	 * Uses usage reports to determine accurate reset time when available.

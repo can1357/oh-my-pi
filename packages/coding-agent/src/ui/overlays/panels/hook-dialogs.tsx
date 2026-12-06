@@ -75,7 +75,11 @@ export interface HookInputProps {
 }
 
 /** Mask of a secret value, one bullet per character. */
-const mask = (text: string) => "•".repeat([...text].length);
+const mask = (text: string) => {
+	let length = 0;
+	for (const _ of text) length++;
+	return "•".repeat(length);
+};
 
 export function HookInput(props: HookInputProps): JSXNode {
 	const { head, detail } = splitTitle(props.title);
@@ -99,7 +103,11 @@ export function HookInput(props: HookInputProps): JSXNode {
 	const restart = () => {
 		if (timeout !== undefined) remaining.set(Math.ceil(timeout / 1000));
 	};
-	const submit = () => props.onSubmit(untrack(line).text);
+	const submit = () => {
+		const value = untrack(line).text;
+		if (secret) line.set({ text: "", cursor: 0 });
+		props.onSubmit(value);
+	};
 	const submitKey = getKeybindings().keysFor("tui.input.submit")[0] ?? "enter";
 	const placeholder = props.placeholder?.trim() ? props.placeholder : undefined;
 	return (
