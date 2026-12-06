@@ -97,7 +97,10 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitToolResult,
 		emitReadResult: () => {
 			emitAssistantContent(
-				[{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } }],
+				[
+					{ type: "text", text: "Checking." },
+					{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src/a.ts" } },
+				],
 				"toolUse",
 			);
 			fake.emit({
@@ -263,23 +266,29 @@ describe("runSubprocess result acceptance", () => {
 		expect(settled?.createdAt).toBe(ref!.createdAt);
 	});
 
-	it("fails a first run that ends after a tool result with no assistant reply", async () => {
-		const harness = createHarness();
-		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
-			harness.emitReadResult();
-			harness.emitAgentEnd();
-			return true;
-		});
-		mockCreateAgentSession(() => {
-			registerRunning(harness.session);
-			return harness.session;
-		});
+	it.each(["no assistant message", "a reasoning-only stop"])(
+		"fails a first run that ends after a tool result with %s",
+		async ending => {
+			const harness = createHarness();
+			vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+				harness.emitReadResult();
+				if (ending === "a reasoning-only stop") {
+					harness.emitAssistantContent([{ type: "thinking", thinking: "I read the file." }]);
+				}
+				harness.emitAgentEnd();
+				return true;
+			});
+			mockCreateAgentSession(() => {
+				registerRunning(harness.session);
+				return harness.session;
+			});
 
-		expect(await runOnce()).toMatchObject({
-			exitCode: 1,
-			error: expect.stringContaining("ended after a tool result without answering"),
-		});
-	});
+			expect(await runOnce()).toMatchObject({
+				exitCode: 1,
+				error: expect.stringContaining("ended after a tool result without answering"),
+			});
+		},
+	);
 
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
 		const harness = createHarness({ hangPrompt: true });
@@ -599,6 +608,7 @@ describe("runSubprocess result acceptance", () => {
 			const harness = createHarness({ asyncJobManager: jobs });
 			const finish = idleChild(harness)([ircRecord(waker, "check the file")]);
 			harness.emitReadResult();
+			if (waker === "Parent") harness.emitAssistantContent([]);
 			harness.emitAgentEnd();
 			await finish?.(undefined);
 			await jobs.drainDeliveries({ timeoutMs: 1000 });

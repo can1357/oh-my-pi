@@ -2591,7 +2591,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
-					awaitingToolReply = false;
 					loopAnswered = true;
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
@@ -2622,16 +2621,18 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							turnText.length = 0;
 						}
 						const text = turnText.join("\n");
+						const hasText = text.trim().length > 0;
 						// A reminder reply's failed attempt is retried: its calls never
 						// ran, so only server work it completed counts.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
+						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
 						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
 						if (answeringTodoReminder && !didWork) {
 							// A reminder reply that does no work stands by the report it
 							// follows; its latest prose after its last `todo` call closes it.
-							if (!failedAttempt && (reconciledTodos || text.trim())) {
-								reminderClosingText = text.trim() ? text : undefined;
+							if (!failedAttempt && (reconciledTodos || hasText)) {
+								reminderClosingText = hasText ? text : undefined;
 							}
 						} else {
 							// Work ends a reminder reply: the report it followed predates it.
@@ -2644,7 +2645,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							// text after the last one is a report; without such text, prior
 							// prose predates that work and is invalidated.
 							if (startedMoreWork) lastReportTurnText = undefined;
-							else if (text.trim()) lastReportTurnText = text;
+							else if (hasText) lastReportTurnText = text;
 							else if (completedServerWork) lastReportTurnText = undefined;
 						}
 					}
@@ -2899,6 +2900,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldFailed = false;
 			yieldAcceptedAt = undefined;
 			yieldInvalidatedByAsync = false;
+			awaitingToolReply = false;
 		},
 		// A soft stop that never escalated still identifies as a budget abort so
 		// the lifecycle can park the agent as resumable instead of killing it.
@@ -3374,7 +3376,9 @@ async function driveSessionToResult(
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
 		// instead of a generic missing-result failure.
-		const delivered = structured ? monitor.yieldCalled() : lastAssistant?.stopReason === "stop";
+		const delivered = structured
+			? monitor.yieldCalled()
+			: lastAssistant?.stopReason === "stop" && !monitor.hasUnansweredToolResult();
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
