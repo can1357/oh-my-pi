@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+
 ### Changed
 
 - Mermaid flowcharts and state diagrams route and composite their edges faster; the output is unchanged ([#21520](https://github.com/can1357/oh-my-pi/pull/21520) by [@loishi](https://github.com/loishi)).
