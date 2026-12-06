@@ -5,16 +5,14 @@
 ### Added
 
 - Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+- Added `OpenedApplication.inFrontOf` on macOS: the application that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns ([#21929](https://github.com/can1357/oh-my-pi/pull/21929) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - Fixed macOS `computer.focusedWindow()` and the `focused` flag of `windows()` following the app that was in front earlier in the omp session instead of the one in front now: after you switched apps they returned that app's window, or `null` when it had no listed window. They now follow the app in front, as do `display("active")` and the `foreground` takeover mode ([#21919](https://github.com/can1357/oh-my-pi/pull/21919) by [@will-bogusz](https://github.com/will-bogusz))
-### Fixed
-
 - Fixed Windows takeover refusals reporting `Timeout` when you released a held mouse button or modifier just after the admission deadline; they now report `UserIntervened`, with nothing sent, even if the final poll sees it released ([#21896](https://github.com/can1357/oh-my-pi/pull/21896) by [@will-bogusz](https://github.com/will-bogusz))
-- Added `OpenedApplication.inFrontOf` on macOS: the application that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns ([#21929](https://github.com/can1357/oh-my-pi/pull/21929) by [@will-bogusz](https://github.com/will-bogusz))
-### Fixed
-
 - Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 
 ## [19.4.5] - 2026-12-05
 
