@@ -270,12 +270,10 @@ export class ToolCall {
 				: undefined;
 		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
 		const nativeFrame = scoped(() =>
-			computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(previous => {
+			computed<ShellVizPresentation | undefined>(previous => {
 				const frame = this.#shellFrame();
-				const trace = this.#shellTrace();
 				// While the next frame renders (a replay seek, a view toggle, a job's fresh trace snapshot), keep the last one.
-				if (frame === null && previous?.frame) return previous;
-				return { trace, frame: frame ?? undefined };
+				return frame === null ? previous : frame;
 			}),
 		);
 		const shellOutput = scoped(() =>
@@ -286,7 +284,7 @@ export class ToolCall {
 		);
 		this.#shellPresentation = scoped(() =>
 			computed(() => {
-				const { frame } = nativeFrame();
+				const frame = nativeFrame();
 				if (!frame || frame.preferences.cursor !== undefined) return frame;
 				const output = shellOutput();
 				return output === undefined ? frame : { ...frame, output };
