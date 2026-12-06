@@ -65,6 +65,7 @@
 
 ### Added
 
+- Added `task.agentCatalogDescriptionBudgetChars` to bound how many characters of agent descriptions reach the task tool prompt ([#10115](https://github.com/can1357/oh-my-pi/pull/10115) by [@listellm](https://github.com/listellm)).
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
 
 ### Changed
