@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `retry.fallbackRevertPolicy: cache-expiry`, which returns to the primary model only once the prompt cache the fallback's last turn left has gone cold, so the primary does not re-read the whole conversation uncached ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
