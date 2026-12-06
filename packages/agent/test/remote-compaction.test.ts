@@ -2002,6 +2002,35 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
+	test("falls back from V2 to V1 when the host cannot build the live context", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		let calls = 0;
+		const buildProviderContext: SummaryOptions["buildProviderContext"] = async summarized => {
+			if (++calls === 1) throw new Error("live context unavailable");
+			return { systemPrompt: ["LIVE SYSTEM"], messages: defaultConvertToLlm(summarized), tools: [] };
+		};
+
+		await runCompact(preparation, model, { fetch, buildProviderContext });
+
+		expect(pathnames(requests)).toEqual(["/v1/responses/compact"]);
+	});
+
+	test("reports a live context failure as a native compaction failure", async () => {
+		const { model, preparation } = protocolCase("v1");
+		const { fetch, requests } = recordFetch();
+
+		const result = runCompact(preparation, model, {
+			fetch,
+			buildProviderContext: async () => {
+				throw new Error("live context unavailable");
+			},
+		});
+
+		await expect(result).rejects.toBeInstanceOf(NativeCompactionError);
+		expect(requests).toHaveLength(0);
+	});
+
 	test.each(["v1", "v2"])("does not dispatch a native request that cannot fit the window (%s)", async protocol => {
 		const { model, preparation } = protocolCase(
 			protocol,

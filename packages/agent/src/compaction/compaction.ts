@@ -18,6 +18,7 @@ import {
 	type MessageAttribution,
 	type Model,
 	type OneshotRetryOptions,
+	type ProviderPayload,
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 	type Tool,
@@ -1983,6 +1984,27 @@ export async function compact(
 	];
 	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
 	/**
+	 * The previous summary as the live context renders it, `providerPayload`
+	 * replaying it natively. Like the live context, it keeps its commit time
+	 * (the host swaps in its own copy by that timestamp) and predates its
+	 * rewrite marker before all replayed messages, so retained thinking stays
+	 * bound to the original prefix. A prior snapcompact archive is already
+	 * merged into the summary text.
+	 */
+	const createPreviousSummaryMessage = (providerPayload: ProviderPayload | undefined) => {
+		if (previousSummaryForCompaction === undefined) return undefined;
+		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
+		return createCompactionSummaryMessage(
+			previousSummaryForCompaction,
+			tokensBefore,
+			preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+			{
+				historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
+				providerPayload,
+			},
+		);
+	};
+	/**
 	 * The history a live turn sends, request-time transforms included (the
 	 * date/cwd reminder rides on its first user turn), so the remote request
 	 * shares the main loop's cached prefix. The previous summary leads as the
@@ -1995,21 +2017,11 @@ export async function compact(
 		replacementHistory: Array<Record<string, unknown>> | undefined,
 	): Promise<Context | undefined> => {
 		if (!summaryOptions.buildProviderContext) return undefined;
-		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage =
-			previousSummaryForCompaction !== undefined
-				? createCompactionSummaryMessage(
-						previousSummaryForCompaction,
-						tokensBefore,
-						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-						{
-							historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
-							providerPayload: replacementHistory
-								? { type: "openaiResponsesHistory", provider: model.provider, items: replacementHistory }
-								: undefined,
-						},
-					)
-				: undefined;
+		const previousSummaryMessage = createPreviousSummaryMessage(
+			replacementHistory
+				? { type: "openaiResponsesHistory", provider: model.provider, items: replacementHistory }
+				: undefined,
+		);
 		const summarized = [
 			...(previousSummaryMessage ? [previousSummaryMessage] : []),
 			...messagesToSummarize,
@@ -2228,9 +2240,10 @@ export async function compact(
 			reportRemoteUsage(remote.usage, startedAt);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
-		const whole = await buildV2Input(true);
-		if (whole.remoteHistory.length > 0) {
-			try {
+		// The input build awaits the host's live context: a failure there falls back too.
+		try {
+			const whole = await buildV2Input(true);
+			if (whole.remoteHistory.length > 0) {
 				await sendRemoteCompaction(
 					() => sendV2(whole, !canCompactBeforeTail),
 					async () => {
@@ -2241,28 +2254,28 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
-				// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
-				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-					error: err,
-					transportRetried: true,
-				});
-				// Claim the V1 fallback only when the V1 block below will run.
-				logger.warn(
-					shouldUseOpenAiRemoteCompaction(model)
-						? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
-						: "OpenAI V2 remote compaction failed",
-					{
-						error: err instanceof Error ? err.message : String(err),
-						model: model.id,
-						provider: model.provider,
-					},
-				);
 			}
+		} catch (err) {
+			// A user/session abort is a cancellation, not a remote failure —
+			// swallowing it here would downgrade Esc into "fall back to local
+			// summarization" and keep compaction running on an aborted signal.
+			if (signal?.aborted) throw err;
+			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: true,
+			});
+			// Claim the V1 fallback only when the V1 block below will run.
+			logger.warn(
+				shouldUseOpenAiRemoteCompaction(model)
+					? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
+					: "OpenAI V2 remote compaction failed",
+				{
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				},
+			);
 		}
 	}
 
@@ -2315,9 +2328,10 @@ export async function compact(
 			const systemPrompt = live?.systemPrompt ?? summaryOptions.remoteSystemPrompt;
 			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
 		};
-		const whole = await buildV1Input(true);
-		if (whole.history.length > 0) {
-			try {
+		// The input build awaits the host's live context: a failure there falls back too.
+		try {
+			const whole = await buildV1Input(true);
+			if (whole.history.length > 0) {
 				await sendRemoteCompaction(
 					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
 					async () => {
@@ -2328,22 +2342,22 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
-			} catch (err) {
-				// A user/session abort is a cancellation, not a remote failure —
-				// swallowing it here would downgrade Esc into "fall back to local
-				// summarization" and keep compaction running on an aborted signal.
-				if (signal?.aborted) throw err;
-				// V1 `/responses/compact` is a single fetch with no retry of its own.
-				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-					error: err,
-					transportRetried: false,
-				});
-				logger.warn("OpenAI remote compaction failed", {
-					error: err instanceof Error ? err.message : String(err),
-					model: model.id,
-					provider: model.provider,
-				});
 			}
+		} catch (err) {
+			// A user/session abort is a cancellation, not a remote failure —
+			// swallowing it here would downgrade Esc into "fall back to local
+			// summarization" and keep compaction running on an aborted signal.
+			if (signal?.aborted) throw err;
+			// V1 `/responses/compact` is a single fetch with no retry of its own.
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: false,
+			});
+			logger.warn("OpenAI remote compaction failed", {
+				error: err instanceof Error ? err.message : String(err),
+				model: model.id,
+				provider: model.provider,
+			});
 		}
 	}
 
@@ -2357,39 +2371,22 @@ export async function compact(
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
 	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
-		// Lead with the previous summary as the live context renders it:
-		// natively when this provider wrote it, as text otherwise.
-		// A prior snapcompact archive is already merged into that summary
-		// text. Like the live context, the summary keeps its commit time and
-		// predates its rewrite marker before all replayed messages, so
-		// retained thinking stays bound to the original prefix.
-		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage = previousSummaryForCompaction
-			? createCompactionSummaryMessage(
-					previousSummaryForCompaction,
-					tokensBefore,
-					preparation.previousSummaryTimestamp ?? new Date().toISOString(),
-					{
-						historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
-						providerPayload:
-							previousNative?.provider === model.provider
-								? {
-										type: "anthropicCompaction",
-										provider: previousNative.provider,
-										content: previousNative.content,
-										...(previousNative.signature ? { signature: previousNative.signature } : {}),
-										...(previousNative.encryptedContent
-											? { encryptedContent: previousNative.encryptedContent }
-											: {}),
-										...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
-										...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
-										...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
-										...(previousNative.exactTail ? { exactTail: true as const } : {}),
-									}
-								: undefined,
-					},
-				)
-			: undefined;
+		// Natively when this provider wrote the previous summary, as text otherwise.
+		const previousSummaryMessage = createPreviousSummaryMessage(
+			previousNative?.provider === model.provider
+				? {
+						type: "anthropicCompaction",
+						provider: previousNative.provider,
+						content: previousNative.content,
+						...(previousNative.signature ? { signature: previousNative.signature } : {}),
+						...(previousNative.encryptedContent ? { encryptedContent: previousNative.encryptedContent } : {}),
+						...(previousNative.filesText ? { filesText: previousNative.filesText } : {}),
+						...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
+						...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
+						...(previousNative.exactTail ? { exactTail: true as const } : {}),
+					}
+				: undefined,
+		);
 		const allMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
 		const originalCut = messagesToSummarize.length + turnPrefixMessages.length;
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
