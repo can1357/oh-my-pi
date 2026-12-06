@@ -275,7 +275,7 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 				display: false,
 				attribution: "agent",
 			},
-			{ deliverAs: "nextTurn", triggerTurn: true },
+			{ deliverAs: "nextTurn", triggerTurn: true, role: "developer" },
 		);
 	});
 

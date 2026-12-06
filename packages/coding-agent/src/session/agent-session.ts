@@ -1974,6 +1974,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				row.attribution,
 				row.timestamp,
 				true,
+				row.llmRole,
 			);
 		}
 	}
@@ -3311,7 +3312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						display: false,
 						attribution: "agent",
 					},
-					{ deliverAs: message.deliverAs },
+					{ deliverAs: message.deliverAs, role: "developer" },
 				);
 			},
 		});
@@ -3348,7 +3349,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			clientBridge: () => this.#clientBridge,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
+			sendCustomMessage: (message, options) => this.sendCustomMessage(message, { ...options, role: "developer" }),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
@@ -4456,7 +4457,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #deliverTanResult(jobId: string, job: AsyncJob, request: string): Promise<void> {
 		const { breadcrumb, record } = buildTanResultMessages(jobId, job, request);
 		await this.sendCustomMessage(breadcrumb);
-		await this.sendCustomMessage(record, { deliverAs: "nextTurn" });
+		await this.sendCustomMessage(record, { deliverAs: "nextTurn", role: "developer" });
 	}
 
 	/**
@@ -4510,7 +4511,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#isDisposed) return;
 		await this.sendCustomMessage(
 			{ customType: "ttsr-injection", content, display: false, details: { rules: ruleNames }, attribution: "agent" },
-			{ deliverAs: "aside" },
+			{ deliverAs: "aside", role: "developer" },
 		);
 	}
 
@@ -5218,6 +5219,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
+					message.role === "custom" ? message.llmRole : undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -5736,7 +5738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 									(attemptedArgs && stringProperty(attemptedArgs, "op")),
 							},
 						},
-						{ deliverAs: "nextTurn" },
+						{ deliverAs: "nextTurn", role: "developer" },
 					);
 				}
 				if (semanticResult?.toolName === "checkpoint") {
@@ -9410,7 +9412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				display: message.display,
 				details: message.details,
 			},
-			options ? { deliverAs: options.deliverAs } : undefined,
+			{ deliverAs: options?.deliverAs, role: "developer" },
 		);
 	}
 
@@ -9436,7 +9438,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				details: message.details,
 				attribution: message.attribution,
 			},
-			options ? { deliverAs: options.deliverAs } : undefined,
+			{ deliverAs: options?.deliverAs, role: "developer" },
 		);
 	}
 
@@ -12251,6 +12253,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: {
+			role?: "user" | "developer";
 			triggerTurn?: boolean;
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
@@ -12273,12 +12276,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// queued matches the entry to them by it.
 			message.timestamp,
 			message.excludeFromContext,
+			message.llmRole,
 		);
 	}
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
 		options?: {
+			role?: "user" | "developer";
 			triggerTurn?: boolean;
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
@@ -12305,6 +12310,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessagePayload<T>,
 		options:
 			| {
+					role?: "user" | "developer";
 					triggerTurn?: boolean;
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
@@ -12352,6 +12358,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: normalizedPayload.details;
 		const appMessage: CustomMessage<T> = {
 			role: "custom",
+			...(options?.role === "developer" ? {} : { llmRole: "user" as const }),
 			customType: normalizedPayload.customType,
 			content: normalizedPayload.content,
 			display: normalizedPayload.display,
@@ -14538,7 +14545,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						content: prompt.render(skillfulNoticePrompt, { skills: renderedSkills }),
 						display: false,
 					},
-					{ deliverAs: "nextTurn" },
+					{ deliverAs: "nextTurn", role: "developer" },
 				);
 			}
 		}

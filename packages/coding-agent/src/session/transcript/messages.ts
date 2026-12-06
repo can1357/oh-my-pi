@@ -284,6 +284,7 @@ export interface PythonExecutionMessage {
  */
 export interface CustomMessage<T = unknown> {
 	role: "custom";
+	llmRole?: "user";
 	customType: string;
 	content: CustomMessageContent;
 	display: boolean;

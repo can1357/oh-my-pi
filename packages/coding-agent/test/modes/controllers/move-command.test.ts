@@ -247,6 +247,7 @@ describe("CommandController /wt", () => {
 					display: true,
 					details: { fromCwd: sourceDir, cwd: targetDir },
 				}),
+				{ role: "developer" },
 			);
 		});
 	});
@@ -268,12 +269,15 @@ describe("CommandController /move", () => {
 			expect(ctx.present).toHaveBeenCalled();
 			expect(ctx.showError).not.toHaveBeenCalled();
 			// The move is recorded for the model: the entry type persists, the text names both directories.
-			expect(sendCustomMessage).toHaveBeenCalledWith({
-				customType: "session-move",
-				content: expect.any(String),
-				display: true,
-				details: { fromCwd: sourceDir, cwd: targetDir },
-			});
+			expect(sendCustomMessage).toHaveBeenCalledWith(
+				{
+					customType: "session-move",
+					content: expect.any(String),
+					display: true,
+					details: { fromCwd: sourceDir, cwd: targetDir },
+				},
+				{ role: "developer" },
+			);
 			const notice = sendCustomMessage.mock.calls[0]?.[0];
 			expect(notice?.content).toContain(sourceDir);
 			expect(notice?.content).toContain(targetDir);

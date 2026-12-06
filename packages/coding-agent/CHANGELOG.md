@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `pi.sendMessage()` and `AgentSession.sendCustomMessage()` now default to user-role content, matching Pi. Pass `{ role: "developer" }` for instruction context. The selected role survives queues, session reload, and compaction; legacy session entries retain their prior behavior ([#21771](https://github.com/can1357/oh-my-pi/pull/21771) by [@mrexodia](https://github.com/mrexodia)).
+
 ### Added
 
 - Added a `skills` allowlist to agent definitions: subagents receive only the parent skills whose names match its entries (exact names or globs); `skills: []` passes none ([#21665](https://github.com/can1357/oh-my-pi/pull/21665) by [@alphastorm](https://github.com/alphastorm))

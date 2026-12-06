@@ -662,7 +662,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 				content: expect.stringContaining("Body of version 2.0.0."),
 				details: expect.objectContaining({ path: expect.stringContaining(pluginDir("2.0.0")) }),
 			}),
-			{ triggerTurn: false },
+			{ triggerTurn: false, role: "developer" },
 		);
 	});
 });

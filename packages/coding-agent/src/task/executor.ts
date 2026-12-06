@@ -6116,7 +6116,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							display: false,
 							details: { name: details.name, path: details.path },
 						},
-						{ triggerTurn: false },
+						{ triggerTurn: false, role: "developer" },
 					);
 				}
 			}

@@ -65,6 +65,7 @@ export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
 
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	type: "custom_message";
+	llmRole?: "user";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];
 	details?: T;

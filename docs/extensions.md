@@ -385,11 +385,31 @@ export default function (pi: ExtensionAPI) {
 
 `pi.sendMessage(message, options)` supports:
 
+- `role: "user"` (default) — sends custom content as a user message, matching Pi's `sendMessage()` default
+- `role: "developer"` — opts into OMP's instruction-context role (subject to the provider's normal role mapping)
 - `deliverAs: "steer"` (default while streaming) — steers the current run
 - `deliverAs: "followUp"` — queued behind the current run while streaming
 - `deliverAs: "nextTurn"` — kept out of the editable pending-message UI; while streaming it waits for the next turn, and when idle without `triggerTurn` it is appended to context/history without starting a turn
 - `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn regardless of `triggerTurn`. Plan mode or user-interrupt auto-resume suppression folds it into context instead
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
+
+The role option selects the model-facing role independently of `attribution`
+(authorship/billing) and `display` (UI visibility), and survives queued
+delivery, session reload, and compaction input conversion. User-role text and
+images stay together; developer-role images travel in a separate user turn where
+required. The transcript/event discriminator stays `role: "custom"`; user-role
+messages are persisted with `llmRole: "user"`, while `{ role: "developer" }` and
+legacy entries without `llmRole` keep the existing developer-role conversion.
+Existing extensions that intentionally supplied instruction context should pass
+`{ role: "developer" }` explicitly:
+
+```ts
+pi.sendMessage({ customType: "note", content: "Some context", display: true }); // user
+pi.sendMessage(
+	{ customType: "reminder", content: "Follow the active workflow rules.", display: false },
+	{ role: "developer", deliverAs: "nextTurn" },
+);
+```
 
 When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
 message without starting a turn. A `display: true` message is rendered

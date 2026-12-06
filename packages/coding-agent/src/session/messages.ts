@@ -437,6 +437,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 			return {
 				role: message.role,
 				customType: message.customType,
+				llmRole: message.role === "custom" ? message.llmRole : undefined,
 				content: normalizeProviderReplayValue(message.content),
 				excludeFromContext: message.role === "custom" ? message.excludeFromContext : undefined,
 			};
@@ -1265,6 +1266,10 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			if (m.llmRole === "user") {
+				const converted = convertMessageToLlm(m);
+				return converted ? [converted] : [];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
