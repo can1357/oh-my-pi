@@ -53,7 +53,7 @@ export function statusFacts(values: readonly (string | undefined)[]): TspSpan[] 
 /** Status rows hidden with tool activity. */
 function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boolean> }): JSXNode {
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<StatusBlock rows={props.rows} />
 		</ToolActivity>
 	);
@@ -193,7 +193,7 @@ function AsyncResultBlock(props: {
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
 	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
+		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
 			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
@@ -429,7 +429,7 @@ export function IrcMessageBlock(props: {
 		timestamp,
 	};
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
 		</ToolActivity>
 	);
