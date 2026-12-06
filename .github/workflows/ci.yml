@@ -97,9 +97,6 @@ env:
    # (model-registry refresh, session fork, credential bridge) over the 30 s
    # default on shared hosts; 120 s still catches a real hang.
    OMP_TEST_TIMEOUT: "120"
-   # SHA-256 of the Stencil Labs, Inc. code signing certificate scripts/esigner.ts
-   # must sign with (it stops before spending a credit otherwise). Rotate at renewal.
-   ES_CERTIFICATE_SHA256: 6acb30d3cf5d7212e04c6f497797180943616a4f987a5da1ac2591acf9d75ae1
 
 permissions:
    contents: read
@@ -761,7 +758,7 @@ jobs:
    # whose artifacts supply their addons. bun cross-compiles every target;
    # macOS binaries are Developer ID signed and notarized here too
    # (rcodesign). Windows legs Authenticode-sign their addon before embedding
-   # it, then the executable (scripts/esigner.ts); that addon is also
+   # it, then the executable (scripts/codesign.ts); that addon is also
    # what the npm leaf ships. Windows signing is best-effort: a file it cannot
    # sign ships unsigned. release_smoke then runs each binary on its own
    # platform.
@@ -832,6 +829,8 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
+         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -853,19 +852,14 @@ jobs:
          # The standalone binary writes its embedded addon to disk and loads it,
          # where Windows judges the DLL on its own signature. Signed after the
          # version stamp, which leaves an already stamped addon untouched.
-         # Every eSigner step follows the release's signing mode: best-effort
-         # (the default) leaves a file unsigned when missing credentials, spent
-         # credits or an outage stop it, required fails the release, skip signs
-         # nothing. esigner.ts replaces a file only after checking its signature.
+         # Every signing step follows the release's signing mode: best-effort
+         # (the default) leaves a file unsigned when Cloud KMS or the
+         # timestamp authority fails it, required fails the release, skip signs
+         # nothing. codesign.ts replaces a file only after checking its signature.
          - name: Sign Windows native addon
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
-           env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
-           run: bun scripts/esigner.ts sign --malware-block "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+           run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
          - name: Upload embedded Windows native addon
            if: matrix.platform == 'win32'
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -881,12 +875,8 @@ jobs:
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
            env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
               BINARY: ${{ matrix.binary_path }}
-           run: bun scripts/esigner.ts sign --malware-block "$BINARY"
+           run: bun scripts/codesign.ts sign "$BINARY"
          - name: Sign macOS binary
            # Replaces bun's signature with a Developer ID + hardened-runtime one
            # carrying the required JIT, Apple Events, and library-validation
@@ -1216,12 +1206,7 @@ jobs:
          - name: Sign checksum manifest
            if: needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
-           env:
-              ES_USERNAME: ${{ secrets.ES_USERNAME }}
-              ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
-              ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
-              ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
-           run: bun scripts/esigner.ts sign-detached SHA256SUMS.txt
+           run: bun scripts/codesign.ts sign-detached SHA256SUMS.txt
          - name: Attest checksum manifest
            uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
            with:

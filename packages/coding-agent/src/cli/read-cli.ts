@@ -26,7 +26,7 @@ import { renderError } from "../tools/tool-errors";
 import { parseXUrl } from "../web/x";
 
 import { cfgDisabledExtensions, cfgExtensions, cfgSkills } from "../extensibility/settings";
-import { cfgMcpEnableProjectConfig } from "../mcp/settings";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../mcp/settings";
 
 export interface ReadCommandArgs {
 	path: string;
@@ -86,6 +86,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 				filterExa: true,
 				// `omp read` has no Eval prelude, so browser MCP remains available.
 				filterBrowser: false,
+				allowedServers: cfgMcpAllowedServers.get(settings),
 				authStorage,
 			});
 			mcpManager = result.manager;

@@ -417,6 +417,48 @@ return {
 		});
 	}, 40_000);
 
+	test("refuses typing into an inert field while another field already holds focus", async () => {
+		// Focus another field held before the target was focused is no picker handoff: the target never took it.
+		const html = `<!doctype html><input id="other"><div inert><input id="name"></div>
+<script>document.querySelector("#other").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), other: await tab.value("#other") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			name: "",
+			other: "",
+		});
+	}, 40_000);
+
+	test("refuses typing when a field's focus handler opens a modal dialog in its shadow root", async () => {
+		// The page-level modal check cannot see into a shadow root; a modal's field is still no picker handoff.
+		const html = `<!doctype html><div id="host"></div>
+<script>
+const root = document.querySelector("#host").attachShadow({ mode: "open" });
+root.innerHTML = '<input id="name"><dialog id="modal"><input id="code"></dialog>';
+root.querySelector("#name").addEventListener("focus", () => { root.querySelector("#modal").showModal(); root.querySelector("#code").focus(); });
+</script>`;
+		const code = `const refused = await tab.type("#host >>> #name", "abc").then(() => "", error => error.message);
+return { refused, code: await tab.evaluate(() => document.querySelector("#host").shadowRoot.querySelector("#code").value) };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			code: "",
+		});
+	}, 40_000);
+
+	test("refuses typing into a field behind a modal dialog whose own field holds focus", async () => {
+		// Focus leaving for another text field is a picker handing it on only when no modal dialog covers the target.
+		const html = `<!doctype html><input id="name"><dialog id="modal"><input id="code"></dialog>
+<script>document.querySelector("#modal").showModal(); document.querySelector("#code").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), code: await tab.value("#code") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("covered by <dialog#modal>"),
+			name: "",
+			code: "",
+		});
+	}, 40_000);
+
 	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and Tern", async () => {
 		// The dialog's button takes focus when it opens; a key meant for the field behind it activated that button.
 		// Without a modal dialog keys keep going where focus goes: a field under a banner, a board under a HUD, a
@@ -1980,6 +2022,54 @@ return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(c
 			`await tab.fill('input[name="projectName"], label/Project name', "omp");`,
 			20,
 			["is not a valid selector", "a label/ prefix applies to the whole selector and cannot join a CSS list"],
+			"timed out",
+		],
+		[
+			"a wait given a timeout fails at once on a selector the page cannot parse, even one spanning lines",
+			"<p>page</p>",
+			`await tab.waitFor("window.app &&\\n window.app.ready === true", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed wait on an empty selector fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("", { timeout: 60000 });`,
+			20,
+			["The provided selector is empty"],
+			"timed out",
+		],
+		[
+			"a timed wait on a slash prefix no query handler owns fails at once",
+			"<p>page</p>",
+			`await tab.waitFor("foo/bar", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed waitForSelector fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a wait for hidden fails at once on a selector the page cannot parse",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { hidden: true });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a timed frame wait fails at once on a selector the page cannot parse",
+			'<iframe id="f" srcdoc="<p>inner</p>"></iframe>',
+			`await (await tab.frame("#f")).waitForSelector("div[", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
 			"timed out",
 		],
 	])(

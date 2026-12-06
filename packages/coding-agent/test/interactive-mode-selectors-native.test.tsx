@@ -150,6 +150,23 @@ describe("inline selectors in a Tern terminal", () => {
 		).toBe("org-b");
 	});
 
+	it("/session unpin releases the pinned account so selection is automatic again", async () => {
+		await signInTwoAccounts();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const runtime = { ctx: h.mode, draftDetached: true };
+		const pinned = h.authStorage.oauth.accounts("anthropic", h.session.sessionId).find(a => a.orgId === "org-b");
+		expect(h.session.pinCurrentProviderOAuthAccount(pinned!.credentialId)).toBe(true);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe(
+			"Unpinned org-b@example.test (org-b); Anthropic (Claude Pro/Max) account selection is automatic again.",
+		);
+		expect(h.authStorage.oauth.accounts("anthropic", h.session.sessionId).some(a => a.active)).toBe(false);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe("No Anthropic (Claude Pro/Max) account is pinned to this session.");
+	});
+
 	it("/effort is a hoisted picker whose row click highlights and whose confirm applies the level", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		h.mode.showThinkingSelector();
