@@ -26,8 +26,7 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
-import { sessionConversationTree } from "../../../session/conversation-tree";
-import { movesConversation } from "../../../session/session-listing";
+import { isConversationBranchEntry, sessionConversationTree } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
@@ -303,13 +302,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	}
 	const activePath = new Set<string>();
 	for (let id: string | null | undefined = leafId; id; id = parentOf.get(id)) activePath.add(id);
-	// A subtree carries a branch if it moves the conversation or contains the current leaf.
+	// A subtree carries a branch if it contains a structural entry or the current leaf.
 	// Walk children before parents so a hidden entry can still be the head of a real branch.
 	const carries = new Set<string>();
 	for (let at = order.length - 1; at >= 0; at--) {
 		const node = order[at]!;
 		if (
-			movesConversation(node.entry) ||
+			isConversationBranchEntry(node.entry.type) ||
 			node.entry.id === leafId ||
 			node.children.some(child => carries.has(child.entry.id))
 		)

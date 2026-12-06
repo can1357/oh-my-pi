@@ -253,14 +253,13 @@ describe("selector navigation keybindings", () => {
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		const tree = mountTree(
-			[node("root", [node("active-branch"), node("tool-branch", [], toolResult("file"))])],
+			[node("root", [node("active-branch"), node("model-branch", [], "model")])],
 			"active-branch",
 		);
-		// Alt+T hides the tool-result branch; Alt+D reveals it again.
-		tree.layer.handleInput("\x1bt");
 		tree.press(SHIFT_RIGHT);
-		tree.layer.handleInput("\x1bd");
-		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "tool-branch"]);
+		// All reveals the model-change branch hidden by Default.
+		tree.layer.handleInput("\x1ba");
+		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "model-branch"]);
 	});
 
 	it("keeps an inactive cleared-context branch in the tree and reaches it under All", () => {
@@ -276,6 +275,26 @@ describe("selector navigation keybindings", () => {
 		expect(tree.layer.text()).not.toContain("[reset boundary]");
 		tree.layer.handleInput("\x1ba");
 		expect(tree.press(SHIFT_RIGHT, SHIFT_LEFT)).toEqual(["cleared", "active-branch"]);
+	});
+
+	it("shows an inactive compaction as a separate branch and lets branch navigation select it", () => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		const compacted: SessionTreeNode = {
+			entry: {
+				id: "compacted",
+				type: "compaction",
+				parentId: "root",
+				timestamp: "2024-01-01T00:00:00Z",
+				summary: "Earlier context",
+				firstKeptEntryId: "root",
+				tokensBefore: 12000,
+			},
+			children: [],
+		};
+		const tree = mountTree([node("root", [node("active-branch"), compacted])], "active-branch");
+
+		expect(tree.layer.text()).toMatch(/└─\s+\[compaction:/);
+		expect(tree.press(SHIFT_RIGHT, SHIFT_LEFT)).toEqual(["compacted", "active-branch"]);
 	});
 
 	it("uses PageUp and PageDown to move by a visible page in the session tree", () => {
