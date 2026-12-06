@@ -1454,14 +1454,42 @@ mod tests {
 		(comparisons, none_verdicts)
 	}
 
-	/// Repository `.ts` / `.py` / `.rs` sources, sorted for determinism. With a
-	/// budget, files are taken on a stride so the sample spans the whole tree
-	/// instead of one directory, skipping anything over 64 KiB.
-	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
-		let root = Path::new("../..").canonicalize().expect("repository root");
+	/// The corpus sample's languages, each the index of its candidate queue.
+	const RUST: usize = 0;
+	const TYPESCRIPT: usize = 1;
+	const PYTHON: usize = 2;
+	const LANGUAGES: usize = 3;
+
+	/// The language turns of the corpus sample, over and over: two `.rs`, one
+	/// `.ts` and one `.py`. In path order the `.rs` candidates under `crates/`,
+	/// which sorts first, nearly fill the budget alone; in turns, every language
+	/// is in the sample, and the second `.rs` turn makes `.rs` its largest part.
+	const SAMPLE_TURNS: [usize; 4] = [RUST, RUST, TYPESCRIPT, PYTHON];
+
+	/// Sources whose path hash ([`path_hash`]) is a multiple of this are the
+	/// corpus sample's candidates: one in 38 or so, more small files than the
+	/// byte budget holds.
+	const SAMPLE_MODULUS: u64 = 38;
+
+	/// The repository the corpus tests read, two levels above the crate.
+	fn repo_root() -> PathBuf {
+		Path::new("../..").canonicalize().expect("repository root")
+	}
+
+	/// The `.ts` / `.py` / `.rs` sources under `root`: how many the walk finds,
+	/// and the files. Without a budget the files are all of them, in path
+	/// order. With one they are the sample, whose candidates are the files with
+	/// a path hash that is a multiple of [`SAMPLE_MODULUS`]. They are taken by
+	/// language in [`SAMPLE_TURNS`], each language in hash order, and those up
+	/// to 64 KiB are kept while they still fit, so no one language takes the
+	/// budget first. The sample is in that hash and language-turn order, which
+	/// is deterministic but not path order. Non-candidate additions do not
+	/// change the sample. An added candidate can consume budget and displace
+	/// later picks, especially near 64 KiB.
+	async fn repo_files(root: &Path, byte_budget: Option<usize>) -> (usize, Vec<PathBuf>) {
 		let opts = omp_xfs::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
 		let walked =
-			omp_xfs::walk::collect(&omp_xfs::Fs::native(), &root, &opts, false, |_, entry| {
+			omp_xfs::walk::collect(&omp_xfs::Fs::native(), root, &opts, false, |_, entry| {
 				let wanted = entry.file_type == omp_xfs::FileType::File
 					&& matches!(
 						entry
@@ -1483,27 +1511,67 @@ mod tests {
 			.map(|entry| root.join(entry.rel_path()))
 			.collect();
 		files.sort();
+		let sources = files.len();
 		let Some(budget) = byte_budget else {
-			return files;
+			return (sources, files);
 		};
-		let stride = (files.len() / 240).max(1);
+		let mut by_language: [Vec<(u64, PathBuf)>; LANGUAGES] = Default::default();
+		for path in files {
+			let hash = path_hash(path.strip_prefix(root).expect("walked under the root"));
+			if !hash.is_multiple_of(SAMPLE_MODULUS) {
+				continue;
+			}
+			let language = match path.extension().and_then(std::ffi::OsStr::to_str) {
+				Some("rs") => RUST,
+				Some("ts") => TYPESCRIPT,
+				_ => PYTHON,
+			};
+			by_language[language].push((hash, path));
+		}
+		let mut queues = by_language.map(|mut candidates| {
+			candidates.sort(); // hash order; two paths with one hash in path order
+			candidates.into_iter()
+		});
 		let mut picked = Vec::new();
 		let mut used = 0;
-		for path in files.iter().step_by(stride) {
-			let Ok(meta) = std::fs::metadata(path) else {
-				continue;
-			};
-			let len = meta.len() as usize;
-			if len == 0 || len > 64 * 1024 {
-				continue;
+		loop {
+			let mut took = false;
+			for language in SAMPLE_TURNS {
+				let Some((_, path)) = queues[language].next() else {
+					continue;
+				};
+				took = true;
+				let Ok(meta) = std::fs::metadata(&path) else {
+					continue;
+				};
+				let len = meta.len() as usize;
+				if len == 0 || len > 64 * 1024 || used + len > budget {
+					continue;
+				}
+				used += len;
+				picked.push(path);
 			}
-			if used + len > budget {
+			if !took {
 				break;
 			}
-			used += len;
-			picked.push(path.clone());
 		}
-		picked
+		(sources, picked)
+	}
+
+	/// FNV-1a 64 of a repository-relative path, its components joined by `/`,
+	/// so a file hashes the same on every platform and in every run.
+	fn path_hash(rel: &Path) -> u64 {
+		const PRIME: u64 = 0x0100_0000_01b3;
+		let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+		for (i, part) in rel.components().enumerate() {
+			if i > 0 {
+				hash = (hash ^ u64::from(b'/')).wrapping_mul(PRIME);
+			}
+			for &byte in part.as_os_str().as_encoded_bytes() {
+				hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+			}
+		}
+		hash
 	}
 
 	fn sweep_corpus(files: &[PathBuf]) -> (usize, usize) {
@@ -1522,18 +1590,22 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn pruned_walk_matches_unpruned_on_repo_corpus_sample() {
+		sweep_corpus_sample(&repo_root()).await;
+	}
+
+	/// The corpus sample test over the repository at `root`.
+	async fn sweep_corpus_sample(root: &Path) {
 		// Sandboxed runners (bazel test) stage only this crate's declared inputs,
 		// so the repository corpus this sweep samples is absent (or a symlink
 		// farm the walker cannot see through). Both surface as an empty scan —
 		// skip then. Whenever the scan finds anything, the evidence assert below
 		// still guards against a broken/undersized sample.
-		let root = Path::new("../..").canonicalize().expect("repository root");
 		if !root.join("packages").is_dir() {
 			eprintln!("skipping: repository corpus unavailable at {}", root.display());
 			return;
 		}
-		let files = repo_files(Some(768 * 1024)).await;
-		if files.is_empty() {
+		let (sources, files) = repo_files(root, Some(768 * 1024)).await;
+		if sources == 0 {
 			eprintln!("skipping: repository corpus scan found no sources at {}", root.display());
 			return;
 		}
@@ -1542,11 +1614,29 @@ mod tests {
 		assert!(comparisons > 300, "expected a broad sweep, got {comparisons} comparisons");
 	}
 
+	/// A walk that finds sources, none of them a sample candidate, gives a
+	/// sample too small to be evidence: the sample test fails, and it skips
+	/// only where the walk finds no source. Regressed: it skipped, saying the
+	/// scan found no sources.
+	#[tokio::test(flavor = "multi_thread")]
+	#[should_panic(expected = "corpus sample too small to be evidence: 0")]
+	async fn corpus_sample_fails_on_a_walk_without_candidates() {
+		let source = Path::new("src/f00000.rs");
+		let candidate = path_hash(source).is_multiple_of(SAMPLE_MODULUS);
+		assert!(!candidate, "{} is a candidate", source.display());
+		let corpus = tempfile::tempdir().expect("temp dir");
+		for dir in ["packages", "src"] {
+			std::fs::create_dir_all(corpus.path().join(dir)).expect("corpus directory");
+		}
+		std::fs::write(corpus.path().join(source), "fn fixture() {}\n").expect("corpus source");
+		sweep_corpus_sample(corpus.path()).await;
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	#[ignore = "full repository sweep; run with `cargo nextest run --release -p omp-ast \
 	            --run-ignored ignored-only`"]
 	async fn pruned_walk_matches_unpruned_on_full_repo_corpus() {
-		let files = repo_files(None).await;
+		let (_, files) = repo_files(&repo_root(), None).await;
 		assert!(files.len() > 3000, "expected the whole corpus, got {}", files.len());
 		let (comparisons, _) = sweep_corpus(&files);
 		println!("full corpus: {} files, {comparisons} comparisons", files.len());

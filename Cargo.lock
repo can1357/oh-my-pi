@@ -5727,6 +5727,7 @@ dependencies = [
  "parking_lot",
  "phf",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tree-sitter",
