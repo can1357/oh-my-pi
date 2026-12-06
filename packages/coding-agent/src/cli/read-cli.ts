@@ -39,6 +39,32 @@ export interface ReadCommandArgs {
  */
 const SKILL_URL_RE = /skill:\/\//i;
 
+/**
+ * Whether `readPath`, or any entry of a `;` list `read` would split it into, asks a media question or
+ * reads an X URL: those resolve models and credentials through a model registry. Over-splitting is
+ * harmless here (it only loads the registry), so every `;` part is checked as well as the whole path.
+ * URL questions and X reads need the network; with URL reads off the read tool refuses them, so
+ * loading the registry (which may refresh provider catalogs) would only make requests.
+ */
+export function readNeedsModelRegistry(readPath: string, fetchEnabled: boolean): boolean {
+	const entries = readPath.includes(";")
+		? [
+				readPath,
+				...readPath
+					.split(";")
+					.map(entry => entry.trim())
+					.filter(Boolean),
+			]
+		: [readPath];
+	return entries.some(entry => {
+		if (splitImageQuestionTarget(expandFileUrlTarget(entry)).question) return true;
+		if (!fetchEnabled) return false;
+		const urlTarget = parseReadUrlTarget(entry);
+		if (splitVideoUrlQuestionTarget(entry) !== null) return true;
+		return urlTarget !== null && parseXUrl(urlTarget.path) !== null;
+	});
+}
+
 export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 	if (!cmd.path) {
 		process.stderr.write(chalk.red("error: path is required\n"));
@@ -100,14 +126,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 		// reads never touch a model), so build one on demand. Without it, media questions abort
 		// with "Model registry is unavailable for image questions." before resolving anything
 		// (issue #11338), and X reads report missing xAI credentials.
-		const urlTarget = parseReadUrlTarget(cmd.path);
-		if (
-			splitImageQuestionTarget(expandFileUrlTarget(cmd.path)).question ||
-			// URL questions and X reads need the network; with URL reads off the read tool refuses them,
-			// so loading the registry (which may refresh provider catalogs) would only make requests.
-			(cfgFetchEnabled.get(settings) &&
-				(splitVideoUrlQuestionTarget(cmd.path) || (urlTarget && parseXUrl(urlTarget.path))))
-		) {
+		if (readNeedsModelRegistry(cmd.path, cfgFetchEnabled.get(settings))) {
 			authStorage ??= await discoverAuthStorage(undefined, { settings });
 			const modelRegistry = new ModelRegistry(authStorage);
 			await modelRegistry.hydrateCredentialScopedModelCaches();
