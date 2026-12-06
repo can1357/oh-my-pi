@@ -11,6 +11,7 @@ import {
 import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { fixtureModel } from "./helpers/ucatalog1";
 
 const ORIGINAL_LITELLM_BASE_URL = Bun.env.LITELLM_BASE_URL;
 const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
@@ -911,6 +912,16 @@ describe("LiteLLM provider discovery", () => {
 		expect(calls).toEqual([GROUP, V2, INFO]);
 		expect(models?.[0]).toMatchObject({ id: "legacy-gpt", contextWindow: 96_000 });
 	});
+});
+
+// Claude groups ride chat completions, where Anthropic caches nothing without explicit
+// `cache_control` breakpoints; other groups keep the plain wire (#19927).
+test.each([
+	["claude-sonnet-5-5", "anthropic"],
+	["qwen3-coder", undefined],
+] as const)("LiteLLM %s requests cache_control format %s", (id, format) => {
+	const model = buildModel(fixtureModel(id, "openai-completions", "litellm", { baseUrl: "http://localhost:4000/v1" }));
+	expect(model.compat.cacheControlFormat).toBe(format);
 });
 
 describe("LiteLLM declared model capabilities", () => {
