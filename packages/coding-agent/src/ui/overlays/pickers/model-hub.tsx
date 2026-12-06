@@ -222,6 +222,8 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		switch (row?.kind) {
 			case "role": {
 				const assigned = hub.roles[row.role];
+				// Task models has no role names or presets: n adds a task model, and only while the list is editable.
+				const taskView = hub.taskView();
 				actions.push(
 					action("pick", "Pick model", "enter", true),
 					action("fallback", "Add fallback", "f"),
@@ -229,9 +231,13 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 					hub.roleThinkingTarget(row.role) ? action("thinking", "Thinking", "t") : undefined,
 					compaction,
 					action("cycle", hub.cycleOrder().includes(row.role) ? "Leave cycle" : "Add to cycle", "c"),
-					action("new", "New role", "n"),
-					hub.callbacks.onSavePreset ? action("save", "Save preset", "s") : undefined,
-					hub.presets().names.length > 0 ? action("nextPreset", "Next preset", "p") : undefined,
+					taskView
+						? hub.taskAllowEditable()
+							? action("new", "Add task model", "n")
+							: undefined
+						: action("new", "New role", "n"),
+					!taskView && hub.callbacks.onSavePreset ? action("save", "Save preset", "s") : undefined,
+					!taskView && hub.presets().names.length > 0 ? action("nextPreset", "Next preset", "p") : undefined,
 				);
 				break;
 			}

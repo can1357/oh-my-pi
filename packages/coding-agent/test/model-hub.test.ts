@@ -1366,6 +1366,67 @@ describe("ModelHub", () => {
 			expect(screen(hub)).not.toContain("Add task model");
 		});
 
+		test("the task role row offers only what Task models runs: n adds a task model, no role or preset commands", () => {
+			const settings = globalSettings();
+			cfgModelPresets.setEntry(settings, "alpha", { modelRoles: { default: "openai/gpt-5.5" } });
+			const onSavePreset = vi.fn();
+			const onSwitchPreset = vi.fn();
+			const { hub } = createHub([GPT_55, GPT_56, MODEL_A], {
+				scoped: true,
+				settings,
+				callbacks: { onSavePreset, onSwitchPreset },
+			});
+			press(hub, ...OPEN_TASK_MODELS);
+			expectText(footer(hub), ["n add"], ["n new", "save preset", "preset"]);
+			press(hub, "s", "p", "P");
+			expect(footer(hub)).not.toContain("Preset name:");
+			expect(onSwitchPreset).not.toHaveBeenCalled();
+			press(hub, "n");
+			expect(screen(hub)).toContain("Adding a task model");
+
+			cfgTaskPerCallModelAllow.override(settings, ["openai/gpt-5.6"]);
+			const { hub: readOnly } = createHub([GPT_55, GPT_56, MODEL_A], {
+				scoped: true,
+				settings,
+				callbacks: { onSavePreset, onSwitchPreset },
+			});
+			press(readOnly, ...OPEN_TASK_MODELS);
+			expect(footer(readOnly)).not.toMatch(/n (add|new)/);
+		});
+
+		test("the native task role row lists Add task model and no role or preset actions", async () => {
+			await using ui = await nativeShell();
+			const settings = globalSettings();
+			cfgModelPresets.setEntry(settings, "alpha", { modelRoles: { default: "openai/gpt-5.5" } });
+			const ctx = {
+				shell: ui.shell,
+				session: {
+					model: GPT_55,
+					modelRegistry: makeRegistry(() => [GPT_55, GPT_56]),
+					scopedModels: [{ model: GPT_55 }],
+					effectiveServiceTier: () => undefined,
+					refreshScopedModels: async () => {},
+				},
+				settings,
+				showStatus: () => {},
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			// The controller wires preset saving and switching, so the Roles view would offer both here.
+			new SelectorController(ctx).showModelSelector();
+			const picker = ui.node("picker");
+			const shown = (): TspPickerProps => ui.node("picker").p;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "task" });
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "role:task" });
+			const labels = shown().actions!.map(action => action.label);
+			expect(labels).toContain("Add task model");
+			for (const label of ["New role", "Save preset", "Next preset"]) expect(labels).not.toContain(label);
+			const add = shown().actions!.find(action => action.label === "Add task model")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: add.id });
+			expect(shown().subtitle).toBe("Adding a task model — pick the model");
+		});
+
 		test("f edits the task role's chain; a per-call model has no chain to edit", () => {
 			const { hub, onFallbackChainChange } = taskHub();
 			press(hub, DOWN, DOWN, "f");
@@ -1447,7 +1508,7 @@ describe("ModelHub", () => {
 			);
 			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
 			const { hub } = taskHub(settings, [GPT_55, GPT_56]);
-			// From the first per-call row down: the task role row above keeps the Roles view's own hint.
+			// From the first per-call row down: the task role row above shares the Roles view's role-row hint.
 			for (let row = 0; row <= global.length; row++) {
 				press(hub, DOWN);
 				const cut = lines(hub, 80).filter(line => line.replace(/[│\s]+$/, "").endsWith("…"));
