@@ -27,6 +27,22 @@ fn for_loop_prints_one_two() {
 
 #[cfg(unix)]
 #[test]
+fn exported_function_reaches_children_once_in_nested_shell() {
+	let out = output(obash().args([
+		"-c",
+		r#"f() { echo exported; }
+export -f f
+env | grep -c '^BASH_FUNC_f'
+bash -c 'declare -F | grep -c " f$"; f'"#,
+	]));
+	// Both spellings reach the child env; the nested shell defines `f` once.
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n1\nexported\n");
+	assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert!(out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
 fn background_commands_keep_fork_environment_and_cwd() {
 	let dir = tempfile::tempdir().unwrap();
 	let out = output(obash().current_dir(dir.path()).args([
