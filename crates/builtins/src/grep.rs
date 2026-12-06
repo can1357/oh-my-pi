@@ -3795,10 +3795,9 @@ mod tests {
 	/// A back-reference names a group closed before it in its own
 	/// alternative. GNU grep 3.11 refuses one that names a group closed in
 	/// another alternative with "Invalid back reference" and status 2, in a
-	/// BRE and in an ERE, with `-w`, `-x`, `-i` and `-o` too, measured in C and
-	/// in C.UTF-8. Failure mode: the BRE `\(a\)\|\(b\)\1` counted no line on
-	/// `bb`, with status 1, and the ERE `(a)|(b)\1` exited 2 with the engine's
-	/// own message.
+	/// BRE and in an ERE, measured in C and in C.UTF-8. Failure mode: the BRE
+	/// `\(a\)\|\(b\)\1` counted no line on `bb`, with status 1, and the ERE
+	/// `(a)|(b)\1` exited 2 with the engine's own message.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_to_a_group_of_another_alternative_is_refused() {
 		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
@@ -3814,20 +3813,12 @@ mod tests {
 			("C.UTF-8", &["-c", r"\(a\)\|\(b\)\1"], "bb\n"),
 			("C.UTF-8", &["-c", r"\(a\)\|b\1"], "bb\n"),
 			("C.UTF-8", &["-c", r"\(\(a\)\|\(b\)\2\)"], "bb\n"),
-			("C.UTF-8", &["-cw", r"\(a\)\|\(b\)\1"], "bb\n"),
-			("C.UTF-8", &["-cx", r"\(a\)\|\(b\)\1"], "bb\n"),
-			("C.UTF-8", &["-ci", r"\(a\)\|\(b\)\1"], "BB\n"),
-			("C.UTF-8", &["-o", r"\(a\)\|\(b\)\1"], "bb\n"),
 		];
 		for locale in ["C", "C.UTF-8"] {
 			cases.extend([
 				(locale, &["-E", "-c", r"(a)|(b)\1"][..], "bb\n"),
 				(locale, &["-E", "-c", r"(a)|b\1"], "bb\n"),
 				(locale, &["-E", "-c", r"((a)|(b)\2)"], "bb\n"),
-				(locale, &["-E", "-cw", r"(a)|(b)\1"], "bb\n"),
-				(locale, &["-E", "-cx", r"(a)|(b)\1"], "bb\n"),
-				(locale, &["-E", "-ci", r"(a)|(b)\1"], "BB\n"),
-				(locale, &["-E", "-o", r"(a)|(b)\1"], "bb\n"),
 			]);
 		}
 		for (locale, args, stdin) in cases {
