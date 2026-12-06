@@ -102,6 +102,9 @@ const fastWorkspacePackages = [
 	"packages/snapcompact",
 	"packages/agent",
 	"packages/mnemopi",
+	"packages/browser-relay",
+	"packages/metaharness",
+	"packages/stats",
 ];
 
 // These suites cover the native package, TUI/browser-ish behavior, local servers,
@@ -113,6 +116,23 @@ const nativeAndIntegrationPackages = [
 	"packages/collab-web",
 	"packages/typescript-edit-benchmark",
 ];
+
+/** Suites under `scripts/`, including this runner's own; no package bucket owns them. */
+async function scriptsTestCommands(): Promise<TestCommand[]> {
+	const files = (await fs.readdir(path.join(repoRoot, "scripts")))
+		.filter(name => name.endsWith(".test.ts"))
+		.sort()
+		.map(name => `scripts/${name}`);
+	if (files.length === 0) return [];
+	return [
+		{
+			label: `scripts (${files.length} files)`,
+			cwd: ".",
+			command: ["bun", "test", ...onlyFailuresArgs, ...files],
+			parallel: 1,
+		},
+	];
+}
 
 const projectToolTestCommand: TestCommand = {
 	label: ".omp/tests (project-local TUI debug tool)",
@@ -321,7 +341,15 @@ function classifyCodingAgentTest(testFile: string, content: string): CodingAgent
 async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> {
 	codingAgentTestPartitionPromise ??= (async () => {
 		const codingAgentDir = path.join(repoRoot, "packages/coding-agent");
-		const testFiles = (await collectTestsUnder(path.join(codingAgentDir, "test"), codingAgentDir)).sort();
+		// `test/` holds most suites, but a suite may live next to the module it covers: collect both roots so
+		// moving a file into `src/` cannot silently stop it running.
+		const testFiles = (
+			await Promise.all(
+				["test", "src"].map(root => collectTestsUnder(path.join(codingAgentDir, root), codingAgentDir)),
+			)
+		)
+			.flat()
+			.sort();
 		const partition: CodingAgentTestPartition = {
 			singleton: [],
 			ui: [],
@@ -559,7 +587,7 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 	switch (mode) {
 		case "workspace":
-			return fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8));
+			return [...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8)), ...(await scriptsTestCommands())];
 		case "native":
 			return [...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4)), projectToolTestCommand];
 		case "coding-agent-singleton":
@@ -593,6 +621,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				projectToolTestCommand,
+				...(await scriptsTestCommands()),
 				...localOnlyWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
 				...(await commandsForMode("coding-agent-heavy")),
 			];
