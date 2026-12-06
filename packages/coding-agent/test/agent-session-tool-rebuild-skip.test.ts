@@ -851,10 +851,25 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[2]).toEqual(systemPrompts[0]);
 	});
 
-	it.each([true, false])("withdraws a judge-gated find (prefixBound: %p)", async prefixBound => {
+	it.each([
+		{ prefixBound: true, inFlight: false },
+		{ prefixBound: true, inFlight: true },
+		{ prefixBound: false, inFlight: false },
+	])("withdraws a judge-gated find (%o)", async ({ prefixBound, inFlight }) => {
 		let findAllowed = true;
+		const reject = async () => {
+			findAllowed = false;
+			await session.reconcileBuiltinTools({ refreshPrompt: false });
+		};
 		const { session, systemPrompts, toolRegistry, isToolActive } = newSession({
-			responses: 2,
+			// In flight: the rejection lands after the first request captured its prompt, before its reply.
+			responses: [
+				async () => {
+					if (inFlight) await reject();
+					return { content: ["ok"] };
+				},
+				{ content: ["ok"] },
+			],
 			prefixBound,
 			extraTools: [basicTool("find", "Find"), basicTool("glob", "Glob")],
 			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
@@ -875,12 +890,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		} as ToolSession);
 		toolRegistry.set("glob", glob as AgentTool);
 		await session.setActiveToolsByName(session.getActiveToolNames());
-		await session.prompt("hi");
 		const boundDescription = glob.description;
 		expect(boundDescription).toContain(FIND_HINT);
+		await session.prompt("hi");
 
-		findAllowed = false;
-		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		if (!inFlight) await reject();
 		await session.prompt("again");
 
 		expect(session.getActiveToolNames()).not.toContain("find");
@@ -892,6 +906,29 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			expect(systemPrompts[1]?.join("\n")).not.toContain("find");
 			expect(glob.description).not.toContain(FIND_HINT);
 		}
+	});
+
+	it("rebuilds the prompt after a first request a model-call gate refused before sending", async () => {
+		const { session, systemPrompts, toolRegistry } = newSession({
+			responses: 1,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => ({
+				added: [],
+				removed: toolRegistry.delete("find") ? ["find"] : [],
+				toolCommands: undefined,
+			}),
+		});
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		session.agent.setBeforeModelCall(() => ({ stop: true }));
+		await session.prompt("hi");
+		session.agent.setBeforeModelCall(undefined);
+
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		await session.prompt("again");
+
+		// Nothing was sent, so no signed thinking is bound to the prompt that listed `find`.
+		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
 	});
 
 	it.each([false, true])(
