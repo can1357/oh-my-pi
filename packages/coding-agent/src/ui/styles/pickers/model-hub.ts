@@ -441,12 +441,15 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		if (row?.kind === "newFallback")
 			return `${upDown} rows · ${enter} new model/provider fallback chain · ${left} providers`;
 		const thinking = row?.kind === "role" && hub.roleThinkingTarget(row.role) ? " · t thinking" : "";
-		const head = `${upDown} rows · ${enter} pick · f fallback · x clear${thinking}${compaction} · c cycle · [/] reorder`;
 		// Task models has no role names or presets: n adds a task model, and only while the list is editable.
-		if (hub.taskView()) return `${head}${hub.taskAllowEditable() ? " · n add" : ""}`;
+		// Its one role row leaves out the cycle and reorder keys so the hint, n add included, fits 80 columns.
+		if (hub.taskView()) {
+			const add = hub.taskAllowEditable() ? " · n add" : "";
+			return `${upDown} rows · ${enter} pick${add} · f fallback · x clear${thinking}${compaction ? " · k compaction" : ""}`;
+		}
 		const save = hub.callbacks.onSavePreset ? " · s save preset" : "";
 		const switchPreset = presets ? ` · ${keyLabels(theme, ["p", "shift+p"])} preset` : "";
-		return `${head} · n new${save}${switchPreset}`;
+		return `${upDown} rows · ${enter} pick · f fallback · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
 	}
 	if (entry.kind === "provider" && entry.locked)
 		return entry.oauth

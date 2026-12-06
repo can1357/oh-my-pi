@@ -1500,7 +1500,8 @@ describe("ModelHub", () => {
 			const list = global.map(entry => `\n    - "${entry}"`).join("");
 			await Bun.write(
 				root.join("agent", "config.yml"),
-				`task:\n  perCallModel: on${list ? `\n  perCallModelAllow:${list}` : ""}\n`,
+				// A task role model brings the compaction hint to its row, as in a real session.
+				`modelRoles:\n  task: openai/gpt-5.6\ntask:\n  perCallModel: on${list ? `\n  perCallModelAllow:${list}` : ""}\n`,
 			);
 			await Bun.write(
 				root.join("project", ".omp", "config.yml"),
@@ -1508,11 +1509,11 @@ describe("ModelHub", () => {
 			);
 			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
 			const { hub } = taskHub(settings, [GPT_55, GPT_56]);
-			// From the first per-call row down: the task role row above shares the Roles view's role-row hint.
-			for (let row = 0; row <= global.length; row++) {
-				press(hub, DOWN);
+			// Every row from the task role down to the add row.
+			for (let row = 0; row <= global.length + 1; row++) {
 				const cut = lines(hub, 80).filter(line => line.replace(/[│\s]+$/, "").endsWith("…"));
 				expect(cut.filter(line => !line.includes("Add task model…"))).toEqual([]);
+				press(hub, DOWN);
 			}
 		});
 
