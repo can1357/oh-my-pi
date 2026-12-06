@@ -4,12 +4,9 @@
 
 ### Added
 
+- Added the `openrouter.webEngine` setting to pick the engine of OpenRouter's web plugin for grounded search (for example `parallel`); the default `auto` keeps OpenRouter's own choice ([#22058](https://github.com/can1357/oh-my-pi/pull/22058) by [@Xytronix](https://github.com/Xytronix))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-
-### Changed
-
-- OpenRouter grounded search asks the web plugin for Parallel's `fast` engine instead of leaving the engine to the model's native search or Exa, which answers faster and costs less per search ([#22058](https://github.com/can1357/oh-my-pi/pull/22058) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
