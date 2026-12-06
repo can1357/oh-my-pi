@@ -93,6 +93,21 @@ pub fn standalone_block_at(code: &str, path: &str, line: u32) -> Result<Option<R
 	Ok(Some(start..end))
 }
 
+/// Whether the block beginning on `line` is one node wholly on that line.
+///
+/// [`block_range_at`] reports an outer attribute that opens no block of its
+/// own on its first line whatever its height; this tells such an attribute
+/// apart from a one-line statement.
+pub fn is_one_line_block_at(code: &str, path: &str, line: u32) -> Result<bool> {
+	Ok(resolve_block(code, None, Some(path), line)?.is_some_and(|(lines, bytes)| {
+		lines.start_line == line
+			&& lines.end_line == line
+			&& code
+				.get(bytes)
+				.is_some_and(|node| !node.trim_end().contains('\n'))
+	}))
+}
+
 fn resolve_block(
 	code: &str,
 	lang: Option<&str>,
@@ -951,6 +966,25 @@ mod tests {
 				"{code:?}"
 			);
 		}
+	}
+
+	/// A one-line statement is one line; a later outer attribute clamped to
+	/// its first line is not when it spans more, so replacing only that line
+	/// would split it.
+	#[test]
+	fn one_line_block_check_tells_statements_from_clamped_attributes() {
+		let tall_attribute = "#[derive(Debug)]\n#[cfg_attr(\n    feature = \"serde\",\n    \
+		                      derive(Serialize)\n)]\nstruct S {\n    x: u32,\n}\n";
+		let tall_doc = "#[derive(Debug)]\n/**\n * Docs.\n */\nstruct S {\n    x: u32,\n}\n";
+		let short_attribute = "#[derive(Debug)]\n#[serde(default)]\nstruct S {\n    x: u32,\n}\n";
+		let statement = "fn f() {\n    work();\n    rest();\n}\n";
+		let one_line = |code: &str, line| is_one_line_block_at(code, "x.rs", line).expect("parses");
+		assert!(!one_line(tall_attribute, 2));
+		assert!(!one_line(tall_doc, 2));
+		assert!(one_line(short_attribute, 2));
+		assert!(one_line(statement, 2));
+		assert!(!one_line(statement, 1), "a multi-line block is not one line");
+		assert!(!one_line(statement, 4), "a closer begins no block");
 	}
 
 	/// Grammars other than Rust keep a doc comment beside the declaration it
