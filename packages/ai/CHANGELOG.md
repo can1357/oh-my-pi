@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AuthAccountPolicy` takes `autoRedeem5h`, `autoRedeemWeekly` and `autoRedeemFable` (`yes` or `no`), and auth-broker gateway configs accept them ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- A saved-reset spend planned for one account no longer lands on another account that a replaced credential store keeps under the same row id ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

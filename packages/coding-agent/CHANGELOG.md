@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `auth.accountPolicies` entries take `autoRedeem5h`, `autoRedeemWeekly` and `autoRedeemFable` (`yes` or `no`), deciding that one account's saved-reset spending over `codexResets.*`/`claudeResets.*`; `omp usage` shows them on the account's policy line and in the expiring-reset banner ([#19701](https://github.com/can1357/oh-my-pi/pull/19701) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
