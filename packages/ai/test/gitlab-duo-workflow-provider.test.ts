@@ -1226,6 +1226,33 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(textOf(output)).toBe("Working");
 	});
 
+	it("does not duplicate an unchanged entry that moves to an earlier turn when a snapshot shrinks", async () => {
+		// The full snapshot shrinks by dropping a request boundary, so the same
+		// unchanged agent text now replays at an EARLIER turn; a later frame then
+		// renames the message id. The per-key lookup misses on the rename, so the
+		// content signature on that turn is the only guard — if the identically
+		// replayed entry signed the new turn with a placeholder hash, the rename
+		// hashes the text, misses, and the full content is appended a second time.
+		const { output, run } = runSocket([
+			// Full snapshot: the agent delta follows a request boundary, so it sits at
+			// turn 1 and signs turn 1 with the real content hash.
+			checkpoint("CREATED", [
+				{ message_type: "user", content: "Question" },
+				{ message_type: "request", content: "Read src/index.ts" },
+				agent("Working", "agent-a"),
+			]),
+			// Shrunk snapshot: the request boundary is gone, so the same unchanged entry
+			// now replays at turn 0 (identically → empty delta) and must still sign
+			// turn 0 with the real content hash.
+			checkpoint("CREATED", [agent("Working", "agent-a")]),
+			// Renamed message id at that same new turn: the per-key lookup misses, so
+			// only the turn-0 signature can suppress the replayed text.
+			checkpoint("INPUT_REQUIRED", [agent("Working", "agent-z")]),
+		]);
+		await run;
+		expect(textOf(output)).toBe("Working");
+	});
+
 	it("emits a later agent message whose text equals an earlier turn (no global content dedupe)", async () => {
 		// Two genuine agent turns separated by a tool boundary both say "Done"; dedupe is scoped
 		// to turn position, not global text equality.
