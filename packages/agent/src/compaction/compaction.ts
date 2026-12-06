@@ -1818,15 +1818,24 @@ function buildCompactionV2Reasoning(
 	return { effort: reasoning.wireEffort ?? reasoning.requestedEffort, summary: "auto" };
 }
 
+/** One native protocol's failure, and whether its transport already retried transient errors. */
+interface NativeCompactionFailure {
+	error: unknown;
+	transportRetried: boolean;
+}
+
 /**
  * Keep any non-auth native protocol failure ahead of authentication failures.
  * Downstream may retry compaction with another provider only when every native
  * protocol failed authentication, so a later auth error must not hide an
  * earlier transport or protocol failure.
  */
-function selectNativeCompactionError(previousError: unknown, nextError: unknown): unknown {
-	if (previousError === undefined) return nextError;
-	return AIError.is(AIError.classify(previousError), AIError.Flag.AuthFailed) ? nextError : previousError;
+function selectNativeCompactionFailure(
+	previous: NativeCompactionFailure | undefined,
+	next: NativeCompactionFailure,
+): NativeCompactionFailure {
+	if (previous === undefined) return next;
+	return AIError.is(AIError.classify(previous.error), AIError.Flag.AuthFailed) ? next : previous;
 }
 
 /**
@@ -1978,7 +1987,7 @@ export async function compact(
 	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
 	let usedRemoteCompaction = false;
 	let remoteReplayThroughEntryId: string | undefined;
-	let nativeCompactionError: unknown;
+	let nativeCompactionFailure: NativeCompactionFailure | undefined;
 	/**
 	 * Remote compaction replaces the whole history, so its request carries the
 	 * kept tail too. A turn can leave that history over the window (a large
@@ -2192,7 +2201,11 @@ export async function compact(
 				// swallowing it here would downgrade Esc into "fall back to local
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
-				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
+				// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: true,
+				});
 				// Claim the V1 fallback only when the V1 block below will run.
 				logger.warn(
 					shouldUseOpenAiRemoteCompaction(model)
@@ -2272,7 +2285,11 @@ export async function compact(
 				// swallowing it here would downgrade Esc into "fall back to local
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
-				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
+				// V1 `/responses/compact` is a single fetch with no retry of its own.
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: false,
+				});
 				logger.warn("OpenAI remote compaction failed", {
 					error: err instanceof Error ? err.message : String(err),
 					model: model.id,
@@ -2424,7 +2441,12 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
+			// The Anthropic Messages provider loop retries pre-response transport
+			// failures itself; other hosts declaring the protocol are not assumed to.
+			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+				error: err,
+				transportRetried: model.api === "anthropic-messages",
+			});
 			logger.warn("Anthropic server-side compaction failed", {
 				error: err instanceof Error ? err.message : String(err),
 				model: model.id,
@@ -2433,8 +2455,8 @@ export async function compact(
 		}
 	}
 
-	if (!usedRemoteCompaction && nativeCompactionError !== undefined && !summaryOptions.remoteEndpoint) {
-		throw new NativeCompactionError(nativeCompactionError);
+	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
+		throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
 	}
 	if (!usedRemoteCompaction && nativeSummary === undefined) await ensureExtraContext();
 

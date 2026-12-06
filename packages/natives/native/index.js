@@ -24,6 +24,7 @@ const nativeBindings = loadNative();
 // classes
 export const AudioCapture = nativeBindings.AudioCapture ?? missingNativeClass("AudioCapture");
 export const AudioPlayback = nativeBindings.AudioPlayback ?? missingNativeClass("AudioPlayback");
+export const ConsoleInputReader = nativeBindings.ConsoleInputReader ?? missingNativeClass("ConsoleInputReader");
 export const DesktopSession = adaptDesktopSession(nativeBindings.DesktopSession);
 export const DiffStream = nativeBindings.DiffStream ?? missingNativeClass("DiffStream");
 export const DirectoryWatcher = nativeBindings.DirectoryWatcher ?? missingNativeClass("DirectoryWatcher");
@@ -168,6 +169,7 @@ export const shellReservedCommandNames = nativeBindings.shellReservedCommandName
 export const sliceWithWidth = nativeBindings.sliceWithWidth ?? missingNativeExport("sliceWithWidth");
 export const spawnBreakaway = nativeBindings.spawnBreakaway ?? missingNativeExport("spawnBreakaway");
 export const spawnRaw = nativeBindings.spawnRaw ?? missingNativeExport("spawnRaw");
+export const startConsoleInputReader = nativeBindings.startConsoleInputReader ?? missingNativeExport("startConsoleInputReader");
 export const structuredPatchHunks = nativeBindings.structuredPatchHunks ?? missingNativeExport("structuredPatchHunks");
 export const summarizeCode = nativeBindings.summarizeCode ?? missingNativeExport("summarizeCode");
 export const summarizeCodeAsync = nativeBindings.summarizeCodeAsync ?? missingNativeExport("summarizeCodeAsync");

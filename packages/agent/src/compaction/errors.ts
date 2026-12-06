@@ -34,7 +34,16 @@ export class NativeCompactionError extends Error {
 	override readonly name = "NativeCompactionError" as const;
 	readonly errorClassificationMessage: string | undefined;
 
-	constructor(cause: unknown) {
+	/**
+	 * @param transportRetried The failing protocol's transport already retried
+	 * transient failures (Anthropic Messages provider loop, V2 stream), so
+	 * replaying the request multiplies that budget; a single-shot transport (V1
+	 * `/responses/compact`) leaves retrying to the caller.
+	 */
+	constructor(
+		cause: unknown,
+		readonly transportRetried = false,
+	) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 		const classification = cause instanceof Error ? errorClassificationText(cause) : undefined;
 		this.errorClassificationMessage = classification === this.message ? undefined : classification;
