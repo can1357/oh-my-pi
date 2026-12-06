@@ -1,10 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as touchClient from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { applyDirenvPreflight, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { clearDirenvCachesForTests, findEnvrc, loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import * as bashInteractive from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import type { BashInteractiveResult } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const savedEnv = new Map<string, string | undefined>();
@@ -34,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+	mock.restore();
 	for (const [key, value] of savedEnv) {
 		if (value === undefined) delete Bun.env[key];
 		else Bun.env[key] = value;
@@ -68,7 +76,12 @@ async function deny(file: string): Promise<string> {
 }
 
 const configPath = (...parts: string[]) => path.join(Bun.env.XDG_CONFIG_HOME!, "direnv", ...parts);
-const loaded = async (dir: string, key: string) => (await loadDirenvEnv(dir))?.set[key];
+/** The loaded diff, or null for any load that merged nothing. */
+async function diffOf(dir: string, opts?: { timeoutMs?: number; signal?: AbortSignal }) {
+	const result = await loadDirenvEnv(dir, opts);
+	return result.type === "loaded" ? result.diff : null;
+}
+const loaded = async (dir: string, key: string) => (await diffOf(dir))?.set[key];
 const exists = (dir: string, name: string) => Bun.file(path.join(dir, name)).exists();
 const text = (dir: string, name: string) => Bun.file(path.join(dir, name)).text();
 
@@ -81,7 +94,7 @@ it("findEnvrc walks up to the nearest .envrc, or returns null", async () => {
 	await Bun.write(path.join(root, "a", ".envrc"), "export B=2\n");
 	expect(await findEnvrc(nested)).toBe(path.join(root, "a", ".envrc"));
 	expect(await findEnvrc(tmp())).toBeNull();
-	expect(await loadDirenvEnv(tmp())).toBeNull();
+	expect(await diffOf(tmp())).toBeNull();
 });
 
 describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
@@ -93,14 +106,14 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 
 		expect(await loaded(root, "PI_DIRENV_SNAPSHOT")).toBe("./.envrc");
 		expect(await text(root, ".envrc")).toContain("=changed");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await exists(root, "ran")).toBe(false);
 	});
 
 	it("never executes an .envrc the user has not allowed", async () => {
 		const root = tmp();
 		await Bun.write(path.join(root, ".envrc"), "printf leaked > ran\nexport DIRENV_BLOCKED_TEST=leaked\n");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await exists(root, "ran")).toBe(false);
 	});
 
@@ -111,7 +124,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		// A deletion only appears in the diff if the value starts in the env.
 		setEnv("PI_DIRENV_UNSET_TEST", "present");
 
-		const diff = await loadDirenvEnv(root);
+		const diff = await diffOf(root);
 		expect(diff?.set.DIRENV_FEATURE_TEST).toBe("loaded");
 		expect(diff?.set.PATH).toContain(path.join(root, "bin"));
 		expect(diff?.set.PI_DIRENV_UNSET_TEST).toBeUndefined();
@@ -127,7 +140,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 			root,
 			`export PI_DIRENV_MULTILINE='line 1\nline 2' PI_DIRENV_GATE=$PI_DISABLE_UUTILS_BUILTINS\n`,
 		);
-		const diff = await loadDirenvEnv(root);
+		const diff = await diffOf(root);
 		expect(diff?.set.PI_DIRENV_MULTILINE).toBe("line 1\nline 2");
 		expect(diff?.set.PI_DIRENV_GATE).toBe("1");
 	});
@@ -138,12 +151,12 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowedEnvrc(root, "printf x >> runs\nexport DIRENV_DENY_TEST=allowed\n");
 		expect(await loaded(root, "DIRENV_DENY_TEST")).toBe("allowed");
 		const marker = await deny(rc);
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await text(root, "runs")).toBe("x");
 		await fs.unlink(marker);
 		expect(await loaded(root, "DIRENV_DENY_TEST")).toBe("allowed");
 		await fs.unlink(await trustMarker(rc, true));
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await text(root, "runs")).toBe("xx");
 	});
 
@@ -155,12 +168,12 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		expect(await loaded(root, "PI_DIRENV_WHITELIST")).toBe("loaded");
 
 		const marker = await deny(rc);
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		await fs.unlink(marker);
 		expect(await loaded(root, "PI_DIRENV_WHITELIST")).toBe("loaded");
 
 		await Bun.write(configPath("direnv.toml"), "[whitelist]\nexact = []\n");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 	});
 
 	it("restarts from a clean baseline when the OMP process environment changes", async () => {
@@ -177,7 +190,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowedEnvrc(root, "export DIRENV_CACHE_TEST=one\n");
 		expect(await loaded(root, "DIRENV_CACHE_TEST")).toBe("one");
 		await Bun.write(path.join(root, ".envrc"), "export DIRENV_CACHE_TEST=two\n");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		await allowEnvrc(root);
 		expect(await loaded(root, "DIRENV_CACHE_TEST")).toBe("two");
 	});
@@ -189,7 +202,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowedEnvrc(root, "export PI_DIRENV_PARENT_TEST=approved\n");
 		expect(await loaded(child, "PI_DIRENV_PARENT_TEST")).toBe("approved");
 		await Bun.write(path.join(child, ".envrc"), "printf unapproved > ran\n");
-		expect(await loadDirenvEnv(child)).toBeNull();
+		expect(await diffOf(child)).toBeNull();
 		expect(await exists(child, "ran")).toBe(false);
 	});
 
@@ -212,7 +225,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		const input = path.join(root, "manifest");
 		await allowedEnvrc(root, "require_allowed manifest\nprintf x >> ran\nexport PI_DIRENV_REQUIRED=ok\n");
 		await Bun.write(input, "one");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await exists(root, "ran")).toBe(false);
 		const rcHash = createHash("sha256").update(`${rc}\n`).digest("hex");
 		const inputHash = createHash("sha256").update(`${input}\none`).digest("hex");
@@ -220,10 +233,10 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await Bun.write(marker, `${input}\n`);
 		expect(await loaded(root, "PI_DIRENV_REQUIRED")).toBe("ok");
 		await fs.unlink(marker);
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		await Bun.write(marker, `${input}\n`);
 		await Bun.write(input, "two");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await text(root, "ran")).toBe("x");
 	});
 
@@ -248,14 +261,14 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		expect(await text(root, "runs")).toBe("x");
 
 		await Bun.write(configPath("direnv.toml"), "[global]\nload_dotenv = true\n");
-		expect(await loadDirenvEnv(sub)).toBeNull();
+		expect(await diffOf(sub)).toBeNull();
 	});
 
 	it("requires approval for config-enabled .env files and loads them as data", async () => {
 		const root = tmp();
 		await Bun.write(configPath("direnv.toml"), "[global]\nload_dotenv = true\n");
 		await Bun.write(path.join(root, ".env"), "PI_DIRENV_AUTO_DOTENV=approved\n");
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		await allowEnvrc(root, ".env");
 		expect(await loaded(root, "PI_DIRENV_AUTO_DOTENV")).toBe("approved");
 	});
@@ -272,7 +285,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowEnvrc(root, ".env");
 
 		expect(await loaded(root, "PI_DIRENV_DOTENV_SNAPSHOT")).toBe(`approved:${root}`);
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 	});
 
 	it("sources an integrity-pinned URL and never executes content with a mismatched digest", async () => {
@@ -282,7 +295,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		let response = "printf unapproved > ran\n";
 		await using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(response) });
 		await allowedEnvrc(root, `source_url '${server.url}' '${integrity}' || exit 1\n`);
-		expect(await loadDirenvEnv(root)).toBeNull();
+		expect(await diffOf(root)).toBeNull();
 		expect(await exists(root, "ran")).toBe(false);
 		response = script;
 		expect(await loaded(root, "PI_DIRENV_URL")).toBe("approved");
@@ -301,9 +314,37 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 	it("enforces the evaluation time limit and caller cancellation", async () => {
 		const root = tmp();
 		await allowedEnvrc(root, "sleep 5\nprintf x > ran\n");
-		expect(await loadDirenvEnv(root, { timeoutMs: 40 })).toBeNull();
-		expect(await loadDirenvEnv(root, { signal: AbortSignal.timeout(60) })).toBeNull();
+		const envrc = path.join(root, ".envrc");
+		// Running out of budget is a load failure; the caller cancelling is not.
+		expect(await loadDirenvEnv(root, { timeoutMs: 40 })).toEqual({ type: "timeout", envrc, timeoutMs: 40 });
+		expect(await loadDirenvEnv(root, { signal: AbortSignal.timeout(60) })).toEqual({ type: "skipped" });
 		expect(await exists(root, "ran")).toBe(false);
+	});
+
+	it("never reports a timeout for an .envrc whose approval was not established", async () => {
+		const blocked = tmp();
+		await Bun.write(path.join(blocked, ".envrc"), "export PI_PROBE=blocked\n");
+		const denied = tmp();
+		await Bun.write(path.join(denied, ".envrc"), "export PI_PROBE=denied\n");
+		await deny(path.join(denied, ".envrc"));
+		// Budgets that expire at every stage of the load, up to the builtin's own run.
+		for (const timeoutMs of [1, 2, 3, 5, 8, 12, 20, 30, 50, 80]) {
+			for (const root of [blocked, denied]) {
+				clearDirenvCachesForTests();
+				expect(await loadDirenvEnv(root, { timeoutMs })).toEqual({ type: "skipped" });
+			}
+		}
+	});
+
+	it("reports an allowed .envrc that exits non-zero, but keeps a blocked one quiet", async () => {
+		const failing = tmp();
+		await allowedEnvrc(failing, "echo probe-failed >&2\nexit 3\n");
+		expect(await loadDirenvEnv(failing)).toEqual({ type: "failed", envrc: path.join(failing, ".envrc") });
+		const blocked = tmp();
+		await Bun.write(path.join(blocked, ".envrc"), "exit 3\n");
+		expect(await loadDirenvEnv(blocked)).toEqual({ type: "skipped" });
+		await deny(path.join(blocked, ".envrc"));
+		expect(await loadDirenvEnv(blocked)).toEqual({ type: "skipped" });
 	});
 
 	it("reuses a warm export but refreshes after a same-second watched file change", async () => {
@@ -361,7 +402,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		await allowedEnvrc(a, 'export PI_CACHE_PROJECT=a PI_CACHE_ONLY_A=present\nprintf "x" >> runs\n');
 		await allowedEnvrc(b, 'export PI_CACHE_PROJECT=b\nprintf "x" >> runs\n');
 		expect(await loaded(a, "PI_CACHE_PROJECT")).toBe("a");
-		const second = await loadDirenvEnv(b);
+		const second = await diffOf(b);
 		expect(second?.set.PI_CACHE_PROJECT).toBe("b");
 		expect(second?.set.PI_CACHE_ONLY_A).toBeUndefined();
 		expect(await loaded(a, "PI_CACHE_PROJECT")).toBe("a");
@@ -381,7 +422,7 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		);
 		expect(await loaded(root, "PI_CACHE_RESTORED")).toBe("override");
 		await Bun.write(mode, "second\n");
-		for (const diff of [await loadDirenvEnv(root), await loadDirenvEnv(root)]) {
+		for (const diff of [await diffOf(root), await diffOf(root)]) {
 			expect(diff).not.toBeNull();
 			expect(diff?.set.PI_CACHE_RESTORED).toBeUndefined();
 			expect(diff?.unset).not.toContain("PI_CACHE_RESTORED");
@@ -412,6 +453,91 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		});
 		expect(result.output).toContain("rc=1");
 		expect(result.output).not.toContain("leaked");
+	});
+
+	it("tells the model when an allowed .envrc failed, and stays quiet for a blocked one", async () => {
+		const session = {
+			cwd: tmp(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings: Settings.isolated({
+				"async.enabled": false,
+				"bash.autoBackground.enabled": false,
+				"bashInterceptor.enabled": false,
+			}),
+			getClientBridge: () => undefined,
+		} as unknown as ToolSession;
+		// The temp HOME has no daemon: skip its touch route rather than wait out the connect.
+		spyOn(touchClient, "openDaemonTouch").mockResolvedValue(undefined);
+		const tool = new BashTool(session);
+		const run = async (cwd: string) => {
+			// A leading `cd` becomes the call's working directory, where the preflight looks for `.envrc`.
+			const result = await tool.execute("call-direnv", {
+				command: `cd ${cwd} && printf "probe=%s" "\${PI_PROBE:-unset}"`,
+			});
+			return result.content.find(part => part.type === "text")?.text ?? "";
+		};
+		const failing = tmp();
+		await allowedEnvrc(failing, "export PI_PROBE=loaded\nexit 1\n");
+		const failed = await run(failing);
+		expect(failed).toContain("probe=unset");
+		expect(failed).toContain(path.join(failing, ".envrc"));
+		expect(failed).toMatch(/failed to load/);
+		expect(failed).toMatch(/without its environment/);
+
+		const blocked = tmp();
+		await Bun.write(path.join(blocked, ".envrc"), "export PI_PROBE=loaded\n");
+		const quiet = await run(blocked);
+		expect(quiet).toContain("probe=unset");
+		expect(quiet).not.toContain("direnv");
+	});
+
+	it("tells the model when a pty command's allowed .envrc failed, and stays quiet once it loads", async () => {
+		const session = {
+			cwd: tmp(),
+			hasUI: true,
+			skills: [],
+			getSessionFile: () => null,
+			settings: Settings.isolated({
+				"async.enabled": false,
+				"bash.autoBackground.enabled": false,
+				"bashInterceptor.enabled": false,
+			}),
+			getClientBridge: () => undefined,
+		} as unknown as ToolSession;
+		// The terminal itself is out of scope: record the env the pty would start with.
+		const ptyEnvs: Record<string, string>[] = [];
+		spyOn(bashInteractive, "runInteractiveBashPty").mockImplementation(async (_ui, options) => {
+			ptyEnvs.push(options.env ?? {});
+			return { output: "ran\n", exitCode: 0, cancelled: false, timedOut: false } as BashInteractiveResult;
+		});
+		const tool = new BashTool(session);
+		const run = async (cwd: string) => {
+			// A leading `cd` becomes the host directory the pty's shell is seeded from.
+			const ctx = { hasUI: true, ui: { custom: async () => undefined } } as unknown as AgentToolContext;
+			const result = await tool.execute(
+				"call-direnv-pty",
+				{ command: `cd ${cwd} && true`, pty: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			return result.content.find(part => part.type === "text")?.text ?? "";
+		};
+		const failing = tmp();
+		await allowedEnvrc(failing, "export PI_PROBE=loaded\nexit 1\n");
+		const failed = await run(failing);
+		expect(ptyEnvs.at(-1)?.PI_PROBE).toBeUndefined();
+		expect(failed).toContain(path.join(failing, ".envrc"));
+		expect(failed).toMatch(/failed to load/);
+		expect(failed).toMatch(/without its environment/);
+
+		const loading = tmp();
+		await allowedEnvrc(loading, "export PI_PROBE=loaded\n");
+		const quiet = await run(loading);
+		expect(ptyEnvs.at(-1)?.PI_PROBE).toBe("loaded");
+		expect(quiet).not.toContain("direnv");
 	});
 });
 

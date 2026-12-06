@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -104,6 +105,40 @@ describe("BashTool ACP terminal routing", () => {
 		// Completed tool updates must not refer clients to the released terminal.
 		expect(result.details?.terminalId).toBeUndefined();
 		expect(releaseSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("tells the model a timed-out direnv load ran the client terminal command without its environment", async () => {
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({
+			type: "timeout",
+			envrc: "/repo/.envrc",
+			timeoutMs: 30_000,
+		});
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const result = await tool.execute("call-direnv", { command: "echo ran" });
+		const text = textOf(result);
+		expect(text).toContain("/repo/.envrc");
+		expect(text).toContain("30s");
+		expect(text).toMatch(/timed out/);
+		expect(text).toMatch(/without its environment/);
+	});
+
+	it("shows an .envrc under the home directory with a tilde, not the absolute home", async () => {
+		const envrc = path.join(os.homedir(), "proj", ".envrc");
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "failed", envrc });
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const text = textOf(await tool.execute("call-direnv-home", { command: "echo ran" }));
+		expect(text).toContain(path.join("~", "proj", ".envrc").replaceAll("\\", "/"));
+		expect(text).not.toContain(os.homedir());
+	});
+
+	it("strips terminal control bytes from the .envrc path in the direnv notice", async () => {
+		const envrc = "/repo\r\x1b[2Kevil/.envrc";
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "failed", envrc });
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const text = textOf(await tool.execute("call-direnv-ctrl", { command: "echo ran" }));
+		expect(text).not.toContain("\r");
+		expect(text).not.toContain("\x1b");
+		expect(text).toContain("evil/.envrc");
 	});
 
 	it("passes the live session identity on every run and blanks the file once unpersisted", async () => {
