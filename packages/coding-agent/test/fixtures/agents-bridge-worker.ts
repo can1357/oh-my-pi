@@ -281,7 +281,7 @@ const probe: AgentsProbe = {
 		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	},
 	holdIrcReply: async id => {
-		local(id).trackIrcReply(new Promise<void>(() => {}));
+		local(id).trackIrcReply(Promise.withResolvers<void>().promise);
 	},
 };
 

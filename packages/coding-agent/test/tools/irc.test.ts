@@ -406,7 +406,9 @@ describe("IRC", () => {
 
 		it("takes back a send whose delivery throws", async () => {
 			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
-			AgentLifecycleManager.global().adopt("0-Parked", { idleTtlMs: 0, revive: () => new Promise(() => {}) });
+			// A revival that never settles.
+			const revival = Promise.withResolvers<AgentSession>();
+			AgentLifecycleManager.global().adopt("0-Parked", { idleTtlMs: 0, revive: () => revival.promise });
 			// An unguarded throw inside the delivery, before any receipt (the failing paths above return one).
 			vi.spyOn(AgentLifecycleManager.global(), "manages").mockImplementation(() => {
 				throw new Error("lifecycle broke");
@@ -674,7 +676,9 @@ describe("IRC", () => {
 			relay.resolve();
 			await relay.promise;
 			// Let the continuations queued on the relay run.
-			await new Promise<void>(resolve => setImmediate(resolve));
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
 			expect(reads).not.toHaveBeenCalled();
 		});
 
