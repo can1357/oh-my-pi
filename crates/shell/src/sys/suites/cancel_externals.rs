@@ -6,8 +6,8 @@
 //!
 //! With the default [`SpawnConfig`] ([`Sessions::Detach`]) every external
 //! leads its own session, so:
-//! - TERM reaches the whole group (child and grandchildren) at once: a group
-//!   that does not ignore TERM is gone well inside the grace;
+//! - TERM reaches the whole group (child and grandchildren): a group that does
+//!   not ignore TERM is gone before KILL is due;
 //! - a group that ignores TERM is killed once the grace
 //!   ([`SpawnConfig::DEFAULT_GRACE`], 2 s) is over, including a grandchild that
 //!   outlived its leader (the session sweep);
@@ -17,11 +17,23 @@
 //!
 //! Under [`Sessions::Inherit`] (`obash`, a standalone shell) externals stay
 //! in the host's process group, so the same cancel reaches only the
-//! external's own pid: TERM at once, KILL after the grace; its children are
+//! external's own pid: TERM, then KILL after the grace; its children are
 //! outside the engine's reach, as they are outside bash's.
 //!
+//! The cases assert on what the escalation recorded
+//! ([`NativeSpawner::escalations`]): when its KILL step was due and when it
+//! ran, against the drop, by the spawner's own clock; which processes (pid
+//! and start) were still alive then; whether KILL went to the scope; how
+//! many processes the sweep after it killed. A group that honours TERM is
+//! seen gone, by the test, while its escalation has not begun its KILL step
+//! (`Escalation::kill_step`, marked before any KILL), under a grace of a
+//! minute: so TERM, not KILL, ended it, and only a test thread held up for
+//! that minute could see otherwise. No case asserts how long a process took
+//! to go, which a loaded host stretches past any fixed bound. Each wait still
+//! has a deadline ([`LONG`]), one that only catches a hang.
+//!
 //! Run: `cango test -p omp-shell --lib sys::suites::cancel_externals --
-//! --nocapture --test-threads 1`. Each test prints its measured times.
+//! --nocapture --test-threads 1`. Each test prints what the escalation took.
 
 #![cfg(unix)]
 
@@ -47,8 +59,9 @@ use crate::{
 
 const LONG: Duration = Duration::from_secs(20);
 
-/// Well inside the grace: what "at once" must beat.
-const PROMPT: Duration = Duration::from_secs(1);
+/// The grace of the case that TERM ends: far past [`LONG`], so its KILL step
+/// cannot begin before the test has seen the group gone.
+const TERM_GRACE: Duration = Duration::from_secs(60);
 
 /// Poll `cond` until it holds; the elapsed time.
 fn until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
@@ -102,7 +115,18 @@ impl Case {
 	/// shell is blocked on the external and the spawner's scopes hold
 	/// `procs` processes, `sleeps` of them already `sleep`.
 	fn start(sessions: Sessions, src: &str, procs: usize, sleeps: usize) -> Self {
-		let spawner = NativeSpawner::new(SpawnConfig { sessions, ..SpawnConfig::default() });
+		Self::start_with_grace(sessions, SpawnConfig::DEFAULT_GRACE, src, procs, sleeps)
+	}
+
+	/// [`Case::start`] with the abandon escalation's `grace`.
+	fn start_with_grace(
+		sessions: Sessions,
+		grace: Duration,
+		src: &str,
+		procs: usize,
+		sleeps: usize,
+	) -> Self {
+		let spawner = NativeSpawner::new(SpawnConfig { sessions, grace, ..SpawnConfig::default() });
 		let hook = spawner.clone();
 		let mut host =
 			FakeHost::new().with_spawner(Box::new(move |spec: SpawnSpec<'_>| hook.spawn(spec)));
@@ -137,10 +161,10 @@ impl Case {
 			.expect("the external leads its scope")
 	}
 
-	/// `cancel(TERM)` and step to the run's end: its status, the time from
-	/// the cancel to `Done`, and the instant of the cancel. The shell is
-	/// then checked for leaked vprocs and external handles.
-	fn cancel(&mut self) -> (i32, Duration, Instant) {
+	/// `cancel(TERM)` and step to the run's end: its status and the time
+	/// from the cancel to `Done` (for the log). The shell is then checked
+	/// for leaked vprocs and external handles.
+	fn cancel(&mut self) -> (i32, Duration) {
 		let t0 = Instant::now();
 		self.shell.control().cancel(Signal::Term);
 		let status = loop {
@@ -153,7 +177,7 @@ impl Case {
 		};
 		let done = t0.elapsed();
 		self.host.assert_no_leaks(&mut self.shell, &mut self.store);
-		(status, done, t0)
+		(status, done)
 	}
 
 	fn stdout(&self) -> String {
@@ -167,33 +191,44 @@ impl Case {
 	}
 }
 
-/// Check the TERM-ignoring group of `case` (`procs` processes in session
-/// `sid`) survives half the grace and is gone after it.
-fn assert_killed_after_the_grace(case: &Case, sid: i32, procs: usize, t0: Instant) -> Duration {
-	let grace = SpawnConfig::DEFAULT_GRACE;
-	thread::sleep((grace / 2).saturating_sub(t0.elapsed()));
-	assert_eq!(live_session(sid).len(), procs, "TERM is ignored and KILL waits for the grace");
-	until("the group killed", || live_session(sid).is_empty());
-	let killed = t0.elapsed();
-	assert!(killed >= grace, "KILL before the grace: {killed:?}");
-	assert!(killed < grace + PROMPT, "KILL late: {killed:?}");
+/// The TERM-ignoring processes `group` of `case`'s external (session `sid`)
+/// all still ran when KILL was due, a grace after the cancel; KILL went to
+/// the session, and then nothing was left. How long after the drop the KILL
+/// step ran.
+fn assert_killed_after_the_grace(case: &Case, sid: i32, group: &[ProcInfo]) -> Duration {
+	let e = case.cleanup.spawner.settled_escalation(LONG);
+	assert!(e.running, "the external ran when the cancel dropped it: {e:?}");
+	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(group), Some(true), None);
 	case.assert_clean(sid);
-	killed
+	after
 }
 
 #[test]
-fn cancel_term_reaches_the_externals_whole_group_at_once() {
+fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	// `sh` does not forward TERM to its children: they die only if the
 	// signal goes to the group.
-	let mut case =
-		Case::start(Sessions::Detach, "/bin/sh -c '/bin/sleep 30 & /bin/sleep 30; wait'", 3, 2);
+	let mut case = Case::start_with_grace(
+		Sessions::Detach,
+		TERM_GRACE,
+		"/bin/sh -c '/bin/sleep 30 & /bin/sleep 30; wait'",
+		3,
+		2,
+	);
 	let sid = case.leader();
-	let (status, done, t0) = case.cancel();
+	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
 	until("the group terminated", || live_session(sid).is_empty());
-	let term = t0.elapsed();
-	eprintln!("detach, TERM honoured: cancel→Done {done:?}, cancel→group gone {term:?}");
-	assert!(term < PROMPT, "TERM did not reach the group at once: {term:?}");
+	// TERM left nothing for KILL: the escalation, due a minute after the
+	// drop, had not begun its KILL step when the group was gone. It marks
+	// that step begun before it signals, so this holds however late the
+	// scan above saw the session empty, short of that minute.
+	// Whether the external still ran when the cancel dropped it is not
+	// asserted: the leader may already have exited from TERM before the
+	// drop (without the engine collecting it), so `abandon` takes the
+	// orphaned path and the escalation only sweeps, after the same grace.
+	let all = case.cleanup.spawner.escalations();
+	assert!(all.len() == 1 && all[0].scope == sid && all[0].kill_step.is_none(), "{all:?}");
+	eprintln!("detach, TERM honoured: cancel→Done {done:?}, group gone before the KILL step");
 	case.assert_clean(sid);
 }
 
@@ -206,14 +241,16 @@ fn cancel_term_kills_a_group_ignoring_term_after_the_default_grace() {
 		2,
 	);
 	let sid = case.leader();
-	let (status, done, t0) = case.cancel();
+	let group = live_session(sid);
+	assert_eq!(group.len(), 3, "{group:?}");
+	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
-	let killed = assert_killed_after_the_grace(&case, sid, 3, t0);
-	eprintln!("detach, TERM ignored: cancel→Done {done:?}, cancel→group killed {killed:?}");
+	let after = assert_killed_after_the_grace(&case, sid, &group);
+	eprintln!("detach, TERM ignored: cancel→Done {done:?}, KILL step {after:?} after the drop");
 }
 
-/// The shell's own TERM trap runs once; the external still gets TERM at
-/// once (it ignores it) and KILL after the grace.
+/// The shell's own TERM trap runs once; the external still gets TERM (it
+/// ignores it) and KILL after the grace.
 #[test]
 fn cancel_term_with_a_shell_trap_runs_it_and_still_kills_the_external_group() {
 	let mut case = Case::start(
@@ -223,15 +260,17 @@ fn cancel_term_with_a_shell_trap_runs_it_and_still_kills_the_external_group() {
 		2,
 	);
 	let sid = case.leader();
-	let (status, done, t0) = case.cancel();
+	let group = live_session(sid);
+	assert_eq!(group.len(), 3, "{group:?}");
+	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
 	assert_eq!(case.stdout(), "trapped\n", "the trap runs exactly once");
-	let killed = assert_killed_after_the_grace(&case, sid, 3, t0);
-	eprintln!("detach, shell trap: cancel→Done {done:?}, cancel→group killed {killed:?}");
+	let after = assert_killed_after_the_grace(&case, sid, &group);
+	eprintln!("detach, shell trap: cancel→Done {done:?}, KILL step {after:?} after the drop");
 }
 
-/// The leader dies of TERM at once; its grandchild ignores TERM, outlives
-/// it, and is swept from the session when the grace is over.
+/// The leader dies of TERM; its grandchild ignores TERM, outlives it, and
+/// is swept from the session when the grace is over.
 #[test]
 fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
 	let mut case = Case::start(
@@ -241,20 +280,34 @@ fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
 		1,
 	);
 	let sid = case.leader();
-	let (status, done, t0) = case.cancel();
+	let grandchild: Vec<ProcInfo> = live_session(sid)
+		.into_iter()
+		.filter(|p| p.pid != sid)
+		.collect();
+	assert_eq!(grandchild.len(), 1, "{grandchild:?}");
+	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
-	let leader = until("the leader terminated", || gone(sid));
-	assert!(t0.elapsed() < PROMPT, "TERM did not reach the leader at once: {leader:?}");
-	let killed = assert_killed_after_the_grace(&case, sid, 1, t0);
+	// When KILL was due only the grandchild was alive: TERM had ended the
+	// leader. If the waiter already recorded the leader's exit before the
+	// deadline, scope KILL did not run and the sweep's identity-pinned KILL
+	// reached the grandchild alone; if the waiter raced the deadline on a
+	// loaded host, scope KILL ran and `assert_clean` still proves it died.
+	let e = case.cleanup.spawner.settled_escalation(LONG);
+	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(&grandchild), None, None);
+	let fired = e.fired.as_ref().expect("the KILL step ran");
+	if !fired.killed {
+		assert_eq!(fired.swept, Some(1), "the sweep's KILL: {e:?}");
+	}
+	assert!(gone(sid), "the leader is gone");
+	case.assert_clean(sid);
 	eprintln!(
-		"detach, orphaned grandchild: cancel→Done {done:?}, leader gone {leader:?}, grandchild \
-		 killed {killed:?}"
+		"detach, orphaned grandchild: cancel→Done {done:?}, KILL step {after:?} after the drop"
 	);
 }
 
 /// `obash`'s layout: the external shares the host's group, so cancel reaches
-/// its pid only (TERM at once, KILL after the grace) and its children
-/// survive it.
+/// its pid only (TERM, then KILL after the grace) and its children survive
+/// it.
 #[test]
 fn inherit_cancel_reaches_only_the_external_itself() {
 	let mut case = Case::start(
@@ -264,6 +317,7 @@ fn inherit_cancel_reaches_only_the_external_itself() {
 		0,
 	);
 	let pid = case.leader();
+	let external = proc::info(pid).expect("the external runs");
 	let mut children = Vec::new();
 	until("both sleeps started", || {
 		children = proc::list()
@@ -274,14 +328,20 @@ fn inherit_cancel_reaches_only_the_external_itself() {
 		children.len() == 2
 	});
 	case.cleanup.strays.clone_from(&children);
-	let (status, done, t0) = case.cancel();
+	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
-	let grace = SpawnConfig::DEFAULT_GRACE;
-	thread::sleep((grace / 2).saturating_sub(t0.elapsed()));
-	assert!(!gone(pid), "TERM is ignored and KILL waits for the grace");
+	// TERM is ignored: the external alone still ran when KILL was due, and
+	// KILL went to its pid (a process scope sweeps nothing).
+	let e = case.cleanup.spawner.settled_escalation(LONG);
+	assert!(e.running, "the external ran when the cancel dropped it: {e:?}");
+	let after = e.assert_fired(
+		SpawnConfig::DEFAULT_GRACE,
+		Some(pid),
+		Some(std::slice::from_ref(&external)),
+		Some(true),
+		Some(0),
+	);
 	until("the external killed", || gone(pid));
-	let killed = t0.elapsed();
-	assert!(killed >= grace && killed < grace + PROMPT, "KILL at {killed:?}");
 	until("no leftovers", || case.cleanup.spawner.leftovers().unwrap().is_empty());
 	for child in &children {
 		assert!(!gone(child.pid), "the external's children are outside the cancel's reach");
@@ -290,5 +350,5 @@ fn inherit_cancel_reaches_only_the_external_itself() {
 		assert!(proc::signal_pinned(child, Signal::Kill).unwrap());
 	}
 	until("the children gone", || children.iter().all(|c| gone(c.pid)));
-	eprintln!("inherit: cancel→Done {done:?}, cancel→external killed {killed:?}");
+	eprintln!("inherit: cancel→Done {done:?}, KILL step {after:?} after the drop");
 }
