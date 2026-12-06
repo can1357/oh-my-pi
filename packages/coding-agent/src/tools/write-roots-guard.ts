@@ -6,7 +6,7 @@ import type { ToolSession } from ".";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { expandPath, normalizeWindowsDriveAliasPath, resolveToCwd } from "./path-utils";
 import { cfgToolsWriteRoots } from "./settings";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 /**
  * Opt-in write confinement (`tools.writeRoots`).
