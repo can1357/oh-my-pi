@@ -1347,13 +1347,20 @@ export function transformMessages<TApi extends Api>(
 					// cross-API Claude target can verify. Replaying it as `signature: ""`
 					// on an unflagged custom Claude proxy 400s upstream, while demoting
 					// Claude's own unsigned trace to text risks `reasoning_extraction`
-					// refusals (#21933). Unclassified agent/proxy turns without any
-					// signature may also be Claude and drop for the same reason.
+					// refusals (#21933). Unclassified selectors on agent-proxy wires
+					// (`DIRECT_REPLAY_APIS[api] === false`, e.g. `cursor/default`) may
+					// also serve Claude without Anthropic signatures and drop for the
+					// same reason, while unclassified direct-API models (`models.yml`,
+					// Ollama, llama.cpp) keep text demotion. User-addressed `narration`
+					// blocks convert to plain text so cross-wire switches preserve prose.
+					const isAgentProxySource =
+						(DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[assistantMsg.api] === false;
 					if (
 						isClaudeTarget &&
-						(sourceClass === "anthropic" || (sourceClass === "unknown" && !sanitized.thinkingSignature?.trim()))
+						(sourceClass === "anthropic" ||
+							(isAgentProxySource && sourceClass === "unknown" && !sanitized.thinkingSignature?.trim()))
 					) {
-						return [];
+						return sanitized.narration ? { type: "text" as const, text: sanitized.thinking } : [];
 					}
 					// Cross-model + cross-API: preserve native thinking only for
 					// targets proven to read unsigned foreign reasoning (Z.AI-format

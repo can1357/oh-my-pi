@@ -962,8 +962,8 @@ function resolveAnthropicPolicy(
 		requiresToolResultId: false,
 		requiresThinkingEnabled,
 		requiresThinkingPresence: false,
-		replayUnsignedThinking:
-			!signingEndpoint && (compatReasoning(spec, axes) || modelMatchesHost(spec, "deepseekFamily")),
+		// Placeholder so wire axes and user compat overrides see the key; derived below once signingEndpoint is final.
+		replayUnsignedThinking: false,
 		escapeBuiltinToolNames: false,
 		injectClaudeCodeInstruction: true,
 		stripImageInput: false,
