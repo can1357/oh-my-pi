@@ -110,7 +110,7 @@ import type {
 	StreamFn,
 	ToolApprovalDecision,
 } from "./types";
-import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement } from "./types";
+import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement, kRequestTag } from "./types";
 
 /**
  * What one call does, as later calls of its batch see it ({@link EarlierToolCall.effect}): the tool's declared
@@ -2070,7 +2070,12 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** What {@link AgentLoopConfig.onRequestModel} returned when this call's model was fixed. */
+	tag?: unknown;
 }
+
+/** An answer carrying what {@link AgentLoopConfig.onRequestModel} returned for its request. */
+type TaggedAnswer = AssistantMessage & { [kRequestTag]?: unknown };
 
 /**
  * Classify the first `count` steering messages for a tool-batch interrupt:
@@ -2143,6 +2148,7 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
+	const tag = config.onRequestModel?.(model);
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
 	let messages = context.messages;
@@ -2204,7 +2210,7 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, tag };
 }
 
 /**
@@ -2283,6 +2289,9 @@ async function streamAssistantResponse(
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
 	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
 	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
+	if (providerCall.tag !== undefined) {
+		config.onRequestReasoning?.(providerCall.tag, effectiveReasoning, effectiveDisableReasoning);
+	}
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2523,6 +2532,7 @@ async function streamAssistantResponse(
 							}
 						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
+						if (providerCall.tag !== undefined) (finalMessage as TaggedAnswer)[kRequestTag] = providerCall.tag;
 						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
@@ -2793,6 +2803,7 @@ async function streamAssistantResponse(
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
 				trailing = snapshotAssistantMessage(trailing);
+				if (providerCall.tag !== undefined) (trailing as TaggedAnswer)[kRequestTag] = providerCall.tag;
 				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&

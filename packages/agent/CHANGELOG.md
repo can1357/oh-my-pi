@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Optional `AgentLoopConfig.onRequestModel` and `onRequestReasoning` hooks (also on `Agent`) let a host tag each provider request and read the tag back from its answer ([#22082](https://github.com/can1357/oh-my-pi/pull/22082) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))

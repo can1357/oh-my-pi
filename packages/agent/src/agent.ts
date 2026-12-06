@@ -532,6 +532,16 @@ export class Agent {
 	 */
 	afterToolCall?: AgentLoopConfig["afterToolCall"];
 	/**
+	 * Optional hook invoked while a provider request is prepared, right after its model is fixed; see
+	 * {@link AgentLoopConfig.onRequestModel}. Reassign at any time to swap the implementation.
+	 */
+	onRequestModel?: AgentLoopConfig["onRequestModel"];
+	/**
+	 * Optional hook invoked with a request's tag once its reasoning is resolved; see
+	 * {@link AgentLoopConfig.onRequestReasoning}. Reassign at any time to swap the implementation.
+	 */
+	onRequestReasoning?: AgentLoopConfig["onRequestReasoning"];
+	/**
 	 * Hook invoked once an assistant message is finalized, before context append,
 	 * UI emission, and tool dispatch. Reassign at any time to swap the implementation.
 	 */
@@ -2170,6 +2180,9 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
+			onRequestModel: requested => this.onRequestModel?.(requested),
+			onRequestReasoning: (tag, requestReasoning, requestDisableReasoning) =>
+				this.onRequestReasoning?.(tag, requestReasoning, requestDisableReasoning),
 			getReasoning: () => this.#state.thinkingLevel,
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
