@@ -145,6 +145,8 @@ interface WorkerHandle {
 	envIdentity: string;
 	/** This handle's idle-deadline timer while it sits in the warm pool; `null` while it is checked out. */
 	idleTimer: NodeJS.Timeout | null;
+	/** Set by the spawn-time `close` listener: the thread is gone, so `terminate()` would be a no-op. */
+	closed: boolean;
 }
 
 /**
@@ -178,7 +180,16 @@ function spawnWorker(parentEnv: PooledWorkerEnv): WorkerHandle {
 		dead: false,
 		envIdentity: parentEnv.identity,
 		idleTimer: null,
+		closed: false,
 	};
+	// `terminate()` returns before the thread is gone, so a disposal that must
+	// outlive the thread (a caller about to remove its spawn-time cwd) cannot
+	// rely on the `terminate()` return. The flag below lets that path skip the
+	// wait when the thread already ended on its own (a runtime error ends it
+	// without disposal ever running).
+	worker.addEventListener("close", () => {
+		handle.closed = true;
+	}, { once: true });
 	worker.onmessage = (event: MessageEvent<SyncWorkerResponse>) => {
 		const { resolve, reject } = handle;
 		handle.resolve = null;
@@ -375,7 +386,25 @@ function releaseWorker(handle: WorkerHandle, discard: boolean): void {
 }
 
 /**
- * Terminate every idle pooled worker and cancel its idle eviction.
+ * Terminate one pooled worker and wait for its thread to close.
+ *
+ * `terminate()` returns before the thread is gone, and the thread keeps its
+ * spawn-time cwd until `close` — so awaiting the `close` event (not the
+ * `terminate()` return) is what lets a caller remove that directory next. A
+ * handle whose thread already ended on its own ({@link WorkerHandle.closed})
+ * resolves without touching the worker.
+ */
+function terminateWorker(handle: WorkerHandle): Promise<void> {
+	cancelIdleEviction(handle);
+	if (handle.closed) return Promise.resolve();
+	const { promise, resolve } = Promise.withResolvers<void>();
+	handle.worker.addEventListener("close", () => resolve(), { once: true });
+	handle.worker.terminate();
+	return promise;
+}
+
+/**
+ * Terminate every idle pooled worker and wait for each thread to close.
  *
  * The pool is bounded and self-evicting, so most callers never need this. It
  * exists for the two cases the idle deadline cannot cover: a test process,
@@ -383,14 +412,12 @@ function releaseWorker(handle: WorkerHandle, discard: boolean): void {
  * next (Bun shares module state across files in a run), and a caller about to
  * remove the directory its workers were spawned under. A pooled handle keeps
  * its spawn-time cwd, and Windows refuses to remove a directory a live worker
- * still holds as its cwd, so such a caller disposes first instead of waiting
- * for {@link STATS_SYNC_WORKER_IDLE_MS}.
+ * still holds as its cwd, so such a caller must `await` this instead of just
+ * calling it: `terminate()` returns before the thread releases the directory.
  */
-export function disposeStatsSyncWorkerPool(): void {
-	for (const handle of warmPool.splice(0)) {
-		cancelIdleEviction(handle);
-		handle.worker.terminate();
-	}
+export function disposeStatsSyncWorkerPool(): Promise<void> {
+	const handles = warmPool.splice(0);
+	return Promise.all(handles.map(terminateWorker)).then(() => undefined);
 }
 
 /**
