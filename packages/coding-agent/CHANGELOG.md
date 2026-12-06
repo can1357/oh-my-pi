@@ -7,6 +7,10 @@
 - `--mode json` `tool_execution_update` events now carry only the new output in `outputDelta` instead of repeating the whole output on every progress tick ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
 - Large streamed bash/eval output now keeps the first third and the last two thirds of the inline budget, so build headers and the final summary both survive ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added
