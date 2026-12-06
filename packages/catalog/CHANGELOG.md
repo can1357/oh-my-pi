@@ -5,6 +5,12 @@
 ### Fixed
 
 - GitHub Copilot now accounts for reported AI credits on Chat Completions replies and counts a missing billing frame as unknown spend for Gemini ([#21875](https://github.com/can1357/oh-my-pi/issues/21875), [#21944](https://github.com/can1357/oh-my-pi/pull/21944) by [@Bensonluo](https://github.com/Bensonluo))
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- QwenCloud Token Plan's `qwen4-max` now shows its context window, max output, image input and thinking levels, and `glm-5.3`, `glm-5.4` and `deepseek-v4.1-flash` show their limits ([#21899](https://github.com/can1357/oh-my-pi/pull/21899) by [@qazz92](https://github.com/qazz92))
+- Fixed `compat.signingEndpoint: true` in `models.yml` still sending another model's thinking to the endpoint as unsigned `thinking` blocks ([#21933](https://github.com/can1357/oh-my-pi/issues/21933))
 
 ## [19.4.5] - 2026-12-05
 
