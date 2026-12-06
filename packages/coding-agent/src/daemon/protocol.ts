@@ -124,7 +124,19 @@ export type DaemonOp =
 			cursor?: number;
 			timeoutMs: number;
 	  }
-	| { op: "wait"; unit: UnitRef; for: "ready" | "exit"; pattern?: string; timeoutMs: number }
+	| {
+			op: "wait";
+			unit: UnitRef;
+			for: "ready" | "exit";
+			pattern?: string;
+			timeoutMs: number;
+			/**
+			 * End the wait this long after the unit's latest launch, on the daemon's clock, instead of
+			 * `timeoutMs` after this request: the time a reply and the next request spend between the
+			 * processes counts too. An older daemon ignores it and waits `timeoutMs`.
+			 */
+			launchTimeoutMs?: number;
+	  }
 	| { op: "send"; unit: UnitRef; data?: string; signal?: DaemonSignal }
 	/** Abort this connection's in-flight `wait`/follow-`logs` request. */
 	| { op: "cancel"; requestId: string }
@@ -256,7 +268,15 @@ export interface DaemonCompletionUnregisterOptions {
  */
 export interface DaemonClient {
 	readonly welcome: DaemonWelcome;
-	request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>>;
+	/**
+	 * `prepare` builds the request that is written, from `operation`, once the link is connected: after any reconnect,
+	 * start or upgrade of the daemon, and again if the request is retried against a restarted one.
+	 */
+	request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		prepare?: (operation: O) => O,
+	): Promise<DaemonResult<O["op"]>>;
 	/** Find-or-start; the returned lease dies with this client's connection. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult>;
 	release(lease: string): Promise<void>;

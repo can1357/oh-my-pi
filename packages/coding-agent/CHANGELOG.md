@@ -75,6 +75,7 @@
 
 ### Fixed
 
+- Fixed the daemon's timeouts and retry delays (service ready timeouts, idle grace periods, crash backoff, daemon start) running long or ending early when the system clock jumps ([#21371](https://github.com/can1357/oh-my-pi/pull/21371) by [@sjawhar](https://github.com/sjawhar))
 - Fixed hashline edits that repeat a file's `[path]` header writing the second section's first rows into the first section's last edit (follow-up to [#21606](https://github.com/can1357/oh-my-pi/pull/21606))
 - Fixed the hashline "never displayed" rejection not saying when to re-read with `:raw` (follow-up to [#21606](https://github.com/can1357/oh-my-pi/pull/21606))
 - Bash and eval no longer wait for daemon startup when the operating system denies access to the daemon socket ([#21720](https://github.com/can1357/oh-my-pi/pull/21720) by [@mrcfps](https://github.com/mrcfps)).
