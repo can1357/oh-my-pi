@@ -45,7 +45,7 @@
 - `git://diff` and `git://commit` now preserve patches for large files and save patches larger than 64 KiB to `local://<N>.log` ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
 ### Added
 
-- Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public
+- Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
 
 ### Fixed
 
