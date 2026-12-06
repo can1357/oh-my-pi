@@ -6,6 +6,7 @@ import {
 	encodeTsp,
 	parseTspApc,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 } from "@oh-my-pi/pi-tui/native/apc";
 
@@ -140,5 +141,22 @@ describe("TSP framing", () => {
 			kinds: ["col"],
 			x: 2,
 		} as never);
+	});
+});
+
+describe("stringifyTspJson", () => {
+	const lone = (s: string) => /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(s);
+
+	it("replaces lone surrogates with U+FFFD and keeps pairs and literal escape text", () => {
+		const text = `a${String.fromCharCode(0xd800)}b${String.fromCharCode(0xdc00)}c😀d\\ud800e\\${String.fromCharCode(0xdbff)}`;
+		const json = stringifyTspJson({ text });
+		const parsed = JSON.parse(json) as { text: string };
+		expect(lone(parsed.text)).toBe(false);
+		expect(parsed.text).toBe("a\ufffdb\ufffdc😀d\\ud800e\\\ufffd");
+	});
+
+	it("leaves well-formed values unchanged", () => {
+		const value = { text: "plain 😀 \\u0041" };
+		expect(stringifyTspJson(value)).toBe(JSON.stringify(value));
 	});
 });

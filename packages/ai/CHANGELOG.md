@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed Mistral's `model_length` finish reason surfacing as a provider error instead of a length stop ([#18486](https://github.com/can1357/oh-my-pi/pull/18486) by [@its-benjamin](https://github.com/its-benjamin))
+- Fixed tool calls whose arguments were one complete JSON object followed by stray closing braces or brackets (e.g. `{"a":1}}`) being rejected as unparseable ([#16644](https://github.com/can1357/oh-my-pi/pull/16644) by [@Komzpa](https://github.com/Komzpa))
+- GitHub Copilot Chat Completions replies now record their server-reported AI credits, and a finished Gemini reply that arrives without its billing frame counts as unknown spend ([#21875](https://github.com/can1357/oh-my-pi/issues/21875), [#21944](https://github.com/can1357/oh-my-pi/pull/21944) by [@Bensonluo](https://github.com/Bensonluo))
+- Fixed a deterministic 5xx chat-template failure ("got multiple values for keyword argument 'reasoning_effort'") exhausting the whole retry budget; the request now falls back to top-level `reasoning_effort` on the first failure ([#21672](https://github.com/can1357/oh-my-pi/issues/21672))
+- Fixed `omitThinking` not hiding thinking for Cursor models; Kimi K3 keeps its thinking because its history is rebuilt from it ([#21999](https://github.com/can1357/oh-my-pi/issues/21999), [#22002](https://github.com/can1357/oh-my-pi/pull/22002) by [@Orbsynated](https://github.com/Orbsynated))
+
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
 	bash::{
-		PipeMirror, PipeTap, TapSite,
+		PipeMirror, PipeTap, TapSite, exported_function_name,
 		trace::{RunTrace, SegmentSource, viz::model::NodeKey},
 	},
 	cancel::{AbortReason, AbortToken, CancelToken},
@@ -1225,7 +1225,7 @@ fn is_macos_malloc_stack_logging_var(key: &str) -> bool {
 }
 
 fn should_skip_env_var(key: &str) -> bool {
-	if key.starts_with("BASH_FUNC_") && key.ends_with("%%") {
+	if exported_function_name(key.as_bytes()).is_some() {
 		return true;
 	}
 	if is_macos_malloc_stack_logging_var(key) {

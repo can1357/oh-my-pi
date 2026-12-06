@@ -268,6 +268,11 @@ describe("colors and appearance", () => {
 			colors: 256,
 		});
 		expect(capabilitiesFromEnv({ TERM: "xterm" }, { id: "base", ...direct }).colors).toBe(16);
+		// A console Windows Terminal adopted from Win+R or a shortcut: no WT_SESSION, TERM, or COLORTERM.
+		expect(capabilitiesFromEnv({}, { id: "base", ...direct, platform: "win32" }).colors).toBe(16_777_216);
+		expect(
+			capabilitiesFromEnv({ SSH_CONNECTION: "a 1 b 22" }, { id: "base", ...direct, platform: "win32" }).colors,
+		).toBe(16);
 		expect(capabilitiesFromEnv({ TMUX: "s" }, { id: "base", ...direct }).multiplexer).toBe("tmux");
 		expect(capabilitiesFromEnv({ HERDR_ENV: "1" }, { id: "base", ...direct }).multiplexer).toBeNull();
 	});

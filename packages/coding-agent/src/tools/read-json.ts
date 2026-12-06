@@ -457,6 +457,7 @@ export async function readJson(
 	resolvedJsonPath: ResolvedJsonReadPath | ResolvedJsonReadResource,
 	lineSelector?: string,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 
@@ -487,6 +488,7 @@ export async function readJson(
 				sourcePath: file?.absolutePath,
 				sourceInternal: resource?.url,
 				entityLabel: "JSON query output",
+				programmatic,
 				immutable: true,
 			});
 		}
