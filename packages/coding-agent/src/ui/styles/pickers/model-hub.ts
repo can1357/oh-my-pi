@@ -25,7 +25,6 @@ import {
 	ROLE_TABS,
 	type SidebarEntry,
 	type StripState,
-	TASK_CAP_LAYER_LABELS,
 	TASK_MODEL_STATUS_NOTES,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
@@ -429,13 +428,12 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		if (row?.kind === "taskModel") {
 			const info = hub.taskModelInfo(row.entry);
 			const exact = info.model !== undefined;
-			const cap = info.capShadowedBy
-				? `cap set by ${TASK_CAP_LAYER_LABELS[info.capShadowedBy]} · `
-				: "t effort cap · ";
+			// The preview names the layer that sets a read-only cap; the hint stays short enough for 80 columns.
+			const cap = info.capShadowedBy ? "cap read-only · " : "t effort cap · ";
 			const edits = exact ? `${enter} task default · ${cap}` : "";
-			const list = hub.taskAllowEditable() ? "x remove · n add" : "list is read-only";
-			// The tab keys already show on the tabs line above, so the hint leaves them out to fit 80 columns.
-			return `${upDown} rows · ${edits}${list}${compaction}`;
+			const list = hub.taskAllowEditable() ? "x remove · n add" : "list read-only";
+			const compact = compaction ? " · k compaction" : "";
+			return `${upDown} rows · ${edits}${list}${compact}`;
 		}
 		if (row?.kind === "newTaskModel") return `${upDown} rows · ${enter} add a task model · ${left} providers`;
 		if (row?.kind === "chainKey")

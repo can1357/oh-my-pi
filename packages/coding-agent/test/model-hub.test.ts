@@ -1180,7 +1180,8 @@ describe("ModelHub", () => {
 			const created = createHub(models, {
 				scoped: true,
 				settings,
-				callbacks: { onTaskModelChange, onTaskEffortCeilingChange },
+				// The controller always wires the compaction limit, so its hint shows as in a real session.
+				callbacks: { onTaskModelChange, onTaskEffortCeilingChange, onCompactionPointChange: vi.fn() },
 			});
 			press(created.hub, ...OPEN_TASK_MODELS);
 			return { ...created, settings, onTaskModelChange, onTaskEffortCeilingChange };
