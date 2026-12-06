@@ -362,9 +362,12 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 
 	it("reads only what the root appended when a finished subagent's refresh rescans it", async () => {
 		const r = await scannedRoot();
-		// JSON may spell the tag with escapes; the session loader reads it as the same tag.
-		const escaped = vibeSpawn("LateVibe").replace("vibe-session-lifecycle", "vibe\\u002dsession-lifecycle");
-		await fsp.appendFile(r.at("main.jsonl"), `${escaped}\n`);
+		// The session loader reads a record spread over several lines, with its tag spelled through escapes.
+		const late = JSON.stringify(JSON.parse(vibeSpawn("LateVibe")), null, 2);
+		await fsp.appendFile(
+			r.at("main.jsonl"),
+			`${late.replace("vibe-session-lifecycle", "vibe\\u002dsession-lifecycle")}\n`,
+		);
 		const reads = watchReads(r.at("main.jsonl"));
 		// The one-shot worker finishes: the next refresh rescans the root's tree to park its transcript.
 		r.registry.unregister("Worker");
