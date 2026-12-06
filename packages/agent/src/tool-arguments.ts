@@ -1,4 +1,4 @@
-import { type ToolCall, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { repairToolArgumentsLosslessly, type ToolCall, validateToolArguments } from "@oh-my-pi/pi-ai";
 import type { AgentTool } from "./types";
 
 /**
@@ -15,8 +15,10 @@ export type ToolArgumentSource = "parsed" | "payload";
  * Validate a call's arguments against `tool`'s schema, honoring
  * {@link AgentTool.lenientArgValidation}: a lenient tool keeps unknown root
  * keys its closed schema would heal away, and on a schema mismatch receives its
- * raw arguments minus the internal `__parseError`/`__rawJson` sentinels.
- * Malformed JSON from a provider stream is never lenient.
+ * arguments with only the lossless repairs applied (alias names, JSON-encoded
+ * containers: {@link repairToolArgumentsLosslessly}) and the internal
+ * `__parseError`/`__rawJson` sentinels removed. Malformed JSON from a provider
+ * stream is never lenient.
  *
  * @throws the validation error when the tool is strict or the arguments failed to parse.
  */
@@ -34,7 +36,7 @@ export function validateAgentToolArguments(
 		if (!tool.lenientArgValidation) throw error;
 		if (args === null || typeof args !== "object" || Array.isArray(args)) return args as ToolCall["arguments"];
 		if (source === "parsed" && "__parseError" in args) throw error;
-		const fallback = { ...(args as Record<string, unknown>) };
+		const fallback = { ...repairToolArgumentsLosslessly(tool, toolCall) };
 		delete fallback.__parseError;
 		delete fallback.__rawJson;
 		return fallback;

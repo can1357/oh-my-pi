@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `validateToolArguments` now renames common argument names from other harnesses (`file_path`, `filePath`, `filename`, `file`, `absolute_path` → `path`; `cmd` → `command`; `old_text`, `original` → `old_string`; `new_text` → `new_string`) when the tool's schema declares the canonical name, and missing-argument errors list the tool's expected parameters ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

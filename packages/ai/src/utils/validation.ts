@@ -13,7 +13,7 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
-import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Tool, ToolCall } from "../types";
 import { upgradeJsonSchemaTo202012 } from "./schema/draft";
@@ -22,6 +22,7 @@ import {
 	isJsonSchemaValueValid,
 	type JsonSchemaValidationIssue,
 	matchesJsonSchemaTypes,
+	schemaDefinesProperty,
 	validateJsonSchemaValue,
 } from "./schema/json-schema-validator";
 import { stamp } from "./schema/stamps";
@@ -1384,6 +1385,65 @@ function normalizeSingleStringField(schema: unknown, value: unknown): { value: u
 }
 
 // ============================================================================
+// Cross-harness argument-name aliases (LLM quirk).
+// ============================================================================
+//
+// Models trained on other agent harnesses emit those harnesses' parameter
+// names: `file_path` for `path`, `cmd` for `command`, `old_text` for
+// `old_string`. The schema declares no such key, so the call fails as a
+// missing required argument and costs the model a turn. A known alias root
+// key is renamed to its canonical parameter, but only when
+//   - the tool's schema declares the canonical parameter and does not itself
+//     declare the alias (a tool whose own schema uses the name keeps it);
+//   - the call carries no canonical value, so a supplied one is never
+//     overwritten and the alias stays an unknown key, handled as before;
+//   - exactly one non-null alias of that parameter is present: picking one of
+//     several would depend on JSON key order.
+// ============================================================================
+
+/** Canonical parameter, then the names other harnesses use for it. The one place tool-argument aliases live. */
+const ARGUMENT_ALIASES: ReadonlyArray<readonly [canonical: string, aliases: readonly string[]]> = [
+	["path", ["file_path", "filePath", "filename", "file", "absolute_path"]],
+	["command", ["cmd"]],
+	["old_string", ["old_text", "original"]],
+	["new_string", ["new_text"]],
+];
+
+/**
+ * Rename alias keys of a call's root arguments to the canonical parameters
+ * `schema` declares, under the rules above. Each rename is logged at debug
+ * level so a provider's naming habits stay visible.
+ */
+function normalizeArgumentAliases(
+	schema: Record<string, unknown>,
+	value: unknown,
+	toolName: string,
+): { value: unknown; changed: boolean } {
+	if (!isRecord(value)) return { value, changed: false };
+	let next: Record<string, unknown> | undefined;
+	for (const [canonical, aliases] of ARGUMENT_ALIASES) {
+		if (value[canonical] !== undefined) continue;
+		let alias: string | undefined;
+		let ambiguous = false;
+		for (const candidate of aliases) {
+			const entry = value[candidate];
+			if (entry === undefined || entry === null || schemaDefinesProperty(schema, candidate)) continue;
+			if (alias !== undefined) {
+				ambiguous = true;
+				break;
+			}
+			alias = candidate;
+		}
+		if (alias === undefined || ambiguous || !schemaDefinesProperty(schema, canonical)) continue;
+		next ??= { ...value };
+		next[canonical] = value[alias];
+		delete next[alias];
+		logger.debug("Renamed tool argument alias", { tool: toolName, alias, canonical });
+	}
+	return next === undefined ? { value, changed: false } : { value: next, changed: true };
+}
+
+// ============================================================================
 // Flattened array-property normalization (LLM quirk).
 // ============================================================================
 //
@@ -1564,7 +1624,7 @@ function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; ch
 // Validation issue → coercion bridge
 
 interface FlatIssue {
-	keyword: "type" | "unrecognized" | "other";
+	keyword: "type" | "unrecognized" | "required" | "other";
 	instancePath: string;
 	expectedTypes: string[];
 	unionBranch: boolean;
@@ -1724,7 +1784,7 @@ function flattenJsonSchemaIssues(
 			};
 		}
 		return {
-			keyword: issue.keyword === "type" ? "type" : "other",
+			keyword: issue.keyword === "type" || issue.keyword === "required" ? issue.keyword : "other",
 			instancePath: pathToPointer(issue.path),
 			expectedTypes: issue.expectedTypes ?? [],
 			unionBranch,
@@ -1953,6 +2013,19 @@ function truncateArgsForError(value: unknown): unknown {
 	return value;
 }
 
+/**
+ * The parameters a root object schema declares, in schema order, each marked
+ * required or optional; undefined when the root declares none (e.g. a union).
+ */
+function formatToolParameters(schema: Record<string, unknown>): string | undefined {
+	const { properties, required } = schema;
+	if (!isRecord(properties)) return undefined;
+	const names = Object.keys(properties);
+	if (names.length === 0) return undefined;
+	const requiredNames: unknown[] = Array.isArray(required) ? required : [];
+	return names.map(name => `${name} (${requiredNames.includes(name) ? "required" : "optional"})`).join(", ");
+}
+
 /** Options for {@link validateToolArguments}. */
 export interface ValidateToolArgumentsOptions {
 	/**
@@ -2020,6 +2093,14 @@ export function validateToolArguments(
 		changed = true;
 	}
 
+	// Rename other harnesses' argument names (`file_path` → `path`) once null
+	// placeholders are stripped, before the passes below look properties up by name.
+	const aliasNormalization = normalizeArgumentAliases(json, normalizedArgs, toolCall.name);
+	if (aliasNormalization.changed) {
+		normalizedArgs = aliasNormalization.value;
+		changed = true;
+	}
+
 	const enumStringNormalization = normalizeEnumStringWhitespace(json, normalizedArgs);
 	if (enumStringNormalization.changed) {
 		normalizedArgs = enumStringNormalization.value;
@@ -2065,7 +2146,7 @@ export function validateToolArguments(
 	if (result.success) return result.value as ToolCall["arguments"];
 
 	const droppedRootKeys = options.keepUnknownRootKeys ? new Map<string, unknown>() : undefined;
-	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+	const coercionOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys, toolCall.name);
 	normalizedArgs = coercionOutcome.args;
 	changed ||= coercionOutcome.changed;
 	result = coercionOutcome.result;
@@ -2081,7 +2162,15 @@ export function validateToolArguments(
 		changed = true;
 		result = validateContext(ctx, normalizedArgs);
 		if (!result.success) {
-			const healedOutcome = runCoercionPasses(ctx, normalizedArgs, result, true, false, droppedRootKeys);
+			const healedOutcome = runCoercionPasses(
+				ctx,
+				normalizedArgs,
+				result,
+				true,
+				false,
+				droppedRootKeys,
+				toolCall.name,
+			);
 			normalizedArgs = healedOutcome.args;
 			result = healedOutcome.result;
 		}
@@ -2102,11 +2191,49 @@ export function validateToolArguments(
 			}
 		: truncateArgsForError(originalArgs);
 
+	// A missing or unknown root argument usually means the model used another
+	// harness's name for it: list every parameter so one retry can fix them all.
+	const argumentNameIssue = result.flatIssues.some(
+		issue =>
+			(issue.keyword === "required" || issue.keyword === "unrecognized") &&
+			decodeJsonPointer(issue.instancePath).length === 1,
+	);
+	const parameters = argumentNameIssue ? formatToolParameters(json) : undefined;
+	const expected = parameters === undefined ? "" : `\n\nExpected parameters: ${parameters}`;
 	const errorMessage = `Validation failed for tool "${
 		toolCall.name
-	}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
+	}":\n${errors}${expected}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
 
 	throw new AIError.ValidationError(errorMessage);
+}
+
+/**
+ * The lossless subset of {@link validateToolArguments}' repairs, for arguments
+ * that reach a tool without passing validation (`lenientArgValidation`): alias
+ * keys renamed to the tool's own parameter names, and JSON strings decoded
+ * where the schema expects an array or object and the string holds one.
+ * Neither changes what the model meant; every other value stays as sent.
+ */
+export function repairToolArgumentsLosslessly(tool: Tool, toolCall: ToolCall): ToolCall["arguments"] {
+	const ctx = getValidationContext(tool);
+	const args = normalizeArgumentAliases(ctx.json, toolCall.arguments, toolCall.name).value;
+	const result = validateContext(ctx, args);
+	if (result.success) return args as ToolCall["arguments"];
+	let repaired = args;
+	let owned = false;
+	for (const issue of result.flatIssues) {
+		if (issue.keyword !== "type") continue;
+		const current = getValueAtPointer(repaired, issue.instancePath);
+		if (typeof current !== "string") continue;
+		const decoded = tryParseJsonForTypes(current, issue.expectedTypes);
+		if (!decoded.changed || !(Array.isArray(decoded.value) || isRecord(decoded.value))) continue;
+		if (!owned) {
+			repaired = structuredCloneJSON(repaired);
+			owned = true;
+		}
+		repaired = setValueAtPointer(repaired, issue.instancePath, decoded.value);
+	}
+	return repaired as ToolCall["arguments"];
 }
 
 /**
@@ -2114,6 +2241,7 @@ export function validateToolArguments(
  * normalizations even when issue-driven coercion cannot change the value.
  * Later passes (such as identifier trimming) can make an earlier branch-local
  * repair viable. Stop once neither coercion nor normalization makes progress.
+ * `toolName` marks `args` as a call's root arguments, enabling the alias pass.
  */
 function runCoercionPasses(
 	ctx: ValidationContext,
@@ -2122,6 +2250,7 @@ function runCoercionPasses(
 	isRoot = true,
 	insideContent = false,
 	droppedRootKeys?: Map<string, unknown>,
+	toolName?: string,
 ): { args: unknown; result: ContextValidationResult; changed: boolean } {
 	const { json } = ctx;
 	const root = ctx.kind === "json" ? (ctx.root ?? json) : json;
@@ -2159,6 +2288,17 @@ function runCoercionPasses(
 		if (nullNormalization.changed) {
 			normalizedArgs = nullNormalization.value;
 			passChanged = true;
+		}
+
+		// `coerceArgsFromIssues` may have just parsed a JSON-stringified root
+		// object, exposing alias keys the pre-validation pass could not see.
+		// Rename them before the next validation drops them as unknown.
+		if (toolName !== undefined) {
+			const aliasNormalizationPass = normalizeArgumentAliases(json, normalizedArgs, toolName);
+			if (aliasNormalizationPass.changed) {
+				normalizedArgs = aliasNormalizationPass.value;
+				passChanged = true;
+			}
 		}
 
 		const enumStringNormalizationPass = normalizeEnumStringWhitespace(json, normalizedArgs, root);

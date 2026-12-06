@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Tools with `lenientArgValidation` now receive the call's arguments with lossless repairs applied (renamed aliases, JSON-encoded containers decoded) after a failed validation, instead of the raw arguments ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
