@@ -6,6 +6,7 @@ import {
 	compact,
 	createCustomMessage,
 	DEFAULT_COMPACTION_SETTINGS,
+	defaultConvertToLlm,
 	NativeCompactionError,
 	prepareCompaction,
 	type SessionEntry,
@@ -1961,6 +1962,43 @@ describe("compact() remote compaction", () => {
 			expect(secondInput.match(/history-1/g)).toHaveLength(1);
 			expect(secondInput).not.toContain(first.summary);
 			expect(secondInput).not.toContain(preparation.previousSummary);
+		},
+	);
+
+	test.each(["v1", "v2", "codex-v2"])(
+		"sends the live turn's transformed history and system prompt (%s)",
+		async protocol => {
+			const { streaming, model, preparation } = protocolCase(protocol);
+			const { fetch, requests } = recordFetch((_url, attempt) => {
+				const item = `history-${attempt}`;
+				return streaming ? compactionSse(item) : v1Response(item);
+			});
+			const reminder = "Today: 2026-12-06; current working directory: '/repo'.";
+			// Mirrors the host: request-time transforms add a reminder to the first plain user turn.
+			const buildProviderContext: SummaryOptions["buildProviderContext"] = async (summarized, retained) => {
+				const messages = defaultConvertToLlm(summarized);
+				const first = messages.findIndex(message => message.role === "user" && !message.providerPayload);
+				const target = messages[first] as UserMessage;
+				messages[first] = { ...target, content: `${reminder}\n${String(target.content)}` };
+				expect(retained).toHaveLength(0);
+				return { systemPrompt: ["LIVE SYSTEM"], messages, tools: [] };
+			};
+
+			const first = await runCompact(preparation, model, { fetch, buildProviderContext });
+			await runCompact(
+				{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+				model,
+				{ fetch, buildProviderContext },
+			);
+
+			for (const request of requests) {
+				// V2 carries the instructions in `input`; V1 in `instructions`.
+				const body = JSON.stringify(request.body);
+				expect(body).toContain("LIVE SYSTEM");
+				expect(body.match(/current working directory/g)).toHaveLength(1);
+			}
+			// The replacement history rides in the live summary, never twice.
+			expect(JSON.stringify(requests[1]?.body.input).match(/history-1/g)).toHaveLength(1);
 		},
 	);
 

@@ -746,9 +746,10 @@ export interface SummaryOptions {
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * The provider context a live turn sends for `summarized` + `retained`, cut to
-	 * `summarized`, as read by the summarizer `model`. Anthropic on-demand
-	 * compaction sends it so retained signed thinking keeps its prefix; without
-	 * it the request uses `remoteSystemPrompt`, `tools` and `convertToLlm`.
+	 * `summarized`, as read by the summarizer `model`. Native compaction sends it:
+	 * Anthropic so retained signed thinking keeps its prefix, OpenAI so the request
+	 * shares the live turn's cached prefix, request-time reminders included.
+	 * Without it the request uses `remoteSystemPrompt`, `tools` and `convertToLlm`.
 	 */
 	buildProviderContext?: (
 		summarized: AgentMessage[],
@@ -1851,6 +1852,9 @@ interface RemoteCompactionV2Input {
 	codexBody: OpenAICodexCompactionBody | undefined;
 	remoteHistory: Array<Record<string, unknown>>;
 	retainedUserItems: unknown[];
+	/** System prompt for a non-Codex request (Codex carries its own in `codexBody`). */
+	instructions: string[];
+	tools: Tool[] | undefined;
 }
 
 /**
@@ -1978,6 +1982,43 @@ export async function compact(
 		...turnPrefixMessages,
 	];
 	const remoteMessages: AgentMessage[] = [...remotePrefixMessages, ...recentMessages];
+	/**
+	 * The history a live turn sends, request-time transforms included (the
+	 * date/cwd reminder rides on its first user turn), so the remote request
+	 * shares the main loop's cached prefix. The previous summary leads as the
+	 * live context renders it, its replacement history in its payload.
+	 * Undefined when the host cannot build it: the request then converts
+	 * `remoteMessages` itself.
+	 */
+	const buildLiveRemoteContext = async (
+		includeTail: boolean,
+		replacementHistory: Array<Record<string, unknown>> | undefined,
+	): Promise<Context | undefined> => {
+		if (!summaryOptions.buildProviderContext) return undefined;
+		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
+		const previousSummaryMessage =
+			previousSummaryForCompaction !== undefined
+				? createCompactionSummaryMessage(
+						previousSummaryForCompaction,
+						tokensBefore,
+						preparation.previousSummaryTimestamp ?? new Date().toISOString(),
+						{
+							historyRewriteAt: firstReplayed !== undefined ? firstReplayed.timestamp - 1 : undefined,
+							providerPayload: replacementHistory
+								? { type: "openaiResponsesHistory", provider: model.provider, items: replacementHistory }
+								: undefined,
+						},
+					)
+				: undefined;
+		const summarized = [
+			...(previousSummaryMessage ? [previousSummaryMessage] : []),
+			...messagesToSummarize,
+			...turnPrefixMessages,
+		];
+		return includeTail
+			? await summaryOptions.buildProviderContext([...summarized, ...recentMessages], [], signal, model)
+			: await summaryOptions.buildProviderContext(summarized, recentMessages, signal, model);
+	};
 	let usedRemoteCompaction = false;
 	let remoteReplayThroughEntryId: string | undefined;
 	let nativeCompactionFailure: NativeCompactionFailure | undefined;
@@ -2038,7 +2079,12 @@ export async function compact(
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
 		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
-			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
+			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			const messages = live?.messages ?? convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
+			const systemPrompt = live?.systemPrompt ?? remoteSystemPrompt;
+			const requestTools = live ? live.tools : summaryOptions.tools;
+			// The live history carries the replacement history in its summary.
+			const historyBase = live ? undefined : previousReplacementHistory;
 			const userMessages = convertToLlm(
 				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
 					isUserAuthored,
@@ -2052,7 +2098,7 @@ export async function compact(
 				const { buildTransformedCodexRequestBody } =
 					await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 				const previousCodexInput: CodexInputItem[] = [];
-				for (const item of previousReplacementHistory ?? []) {
+				for (const item of historyBase ?? []) {
 					if (!isCodexInputItem(item)) {
 						throw new Error("Stored Codex V2 compaction history contains an invalid input item");
 					}
@@ -2060,7 +2106,7 @@ export async function compact(
 				}
 				codexBody = await buildTransformedCodexRequestBody(
 					model,
-					{ systemPrompt: remoteSystemPrompt, messages, tools: summaryOptions.tools },
+					{ systemPrompt, messages, tools: requestTools },
 					{
 						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
 						forceReasoningOff: summaryOptions.thinkingLevel === ThinkingLevel.Off,
@@ -2099,31 +2145,37 @@ export async function compact(
 				}
 			} else {
 				remoteHistory = degradeUnresolvedBlobHistoryItems(
-					buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory),
+					buildOpenAiResponsesCompactionInput(messages, model, historyBase),
 				);
 				for (const message of userMessages) {
 					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
 				}
 			}
-			return { codexBody, remoteHistory, retainedUserItems };
+			return { codexBody, remoteHistory, retainedUserItems, instructions: systemPrompt, tools: requestTools };
 		};
 		const sendV2 = async (
-			{ codexBody, remoteHistory, retainedUserItems }: RemoteCompactionV2Input,
+			{
+				codexBody,
+				remoteHistory,
+				retainedUserItems,
+				instructions: systemPrompt,
+				tools: requestTools,
+			}: RemoteCompactionV2Input,
 			rewriteOutputs: boolean,
 		): Promise<void> => {
 			const instructions = codexBody
 				? typeof codexBody.instructions === "string"
 					? codexBody.instructions
 					: ""
-				: remoteSystemPrompt.join("\n\n");
+				: systemPrompt.join("\n\n");
 			// Responses serialization is needed only for this native compaction request.
 			const tools = codexBody
 				? Array.isArray(codexBody.tools)
 					? codexBody.tools
 					: undefined
-				: summaryOptions.tools
+				: requestTools
 					? (await import("@oh-my-pi/pi-ai/providers/openai-responses")).convertTools(
-							summaryOptions.tools,
+							requestTools,
 							model.compat.supportsStrictMode,
 							model,
 						)
@@ -2225,50 +2277,53 @@ export async function compact(
 					: undefined;
 		const convertToLlm = summaryOptions.convertToLlm ?? defaultConvertToLlm;
 		const supportsOriginalDetail = openAiCompatSupportsImageDetailOriginal(model);
-		const sendV1 = async (remoteHistory: Array<Record<string, unknown>>, rewriteOutputs: boolean): Promise<void> => {
+		const sendV1 = async (
+			remoteHistory: Array<Record<string, unknown>>,
+			instructions: string,
+			rewriteOutputs: boolean,
+		): Promise<void> => {
 			const startedAt = Date.now();
 			const { usage, ...remote } = await withAuth(
 				apiKey,
 				key =>
-					requestOpenAiRemoteCompaction(
-						model,
-						key,
-						remoteHistory,
-						summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
-						signal,
-						{
-							fetch: summaryOptions.fetch,
-							sessionId: summaryOptions.sessionId,
-							promptCacheKey: summaryOptions.remotePromptCacheKey,
-							providerSessionState: summaryOptions.providerSessionState,
-							codexCompaction: summaryOptions.codexCompaction,
-							rewriteOutputs,
-						},
-					),
+					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
+						fetch: summaryOptions.fetch,
+						sessionId: summaryOptions.sessionId,
+						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						providerSessionState: summaryOptions.providerSessionState,
+						codexCompaction: summaryOptions.codexCompaction,
+						rewriteOutputs,
+					}),
 				{ signal },
 			);
 			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
-		const whole = buildOpenAiNativeHistory(
-			convertToLlm(remoteMessages),
-			model,
-			previousReplacementHistory,
-			supportsOriginalDetail,
-		);
-		if (whole.length > 0) {
+		const buildV1Input = async (
+			includeTail: boolean,
+		): Promise<{ history: Array<Record<string, unknown>>; instructions: string }> => {
+			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
+			// The live history carries the replacement history in its summary.
+			const history = live
+				? buildOpenAiNativeHistory(live.messages, model, undefined, supportsOriginalDetail)
+				: buildOpenAiNativeHistory(
+						convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
+						model,
+						previousReplacementHistory,
+						supportsOriginalDetail,
+					);
+			const systemPrompt = live?.systemPrompt ?? summaryOptions.remoteSystemPrompt;
+			return { history, instructions: systemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT };
+		};
+		const whole = await buildV1Input(true);
+		if (whole.history.length > 0) {
 			try {
 				await sendRemoteCompaction(
-					() => sendV1(whole, !canCompactBeforeTail),
+					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
 					async () => {
-						const prefix = buildOpenAiNativeHistory(
-							convertToLlm(remotePrefixMessages),
-							model,
-							previousReplacementHistory,
-							supportsOriginalDetail,
-						);
-						if (prefix.length === 0) return false;
-						await sendV1(prefix, true);
+						const prefix = await buildV1Input(false);
+						if (prefix.history.length === 0) return false;
+						await sendV1(prefix.history, prefix.instructions, true);
 						return true;
 					},
 				);
