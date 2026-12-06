@@ -48,6 +48,8 @@ const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
  */
 export const AGENTIC_MIN_DURATION_SEC = 600;
 const INTERACTION_POLL_MS = 5_000;
+/** Deadline of each best-effort cleanup (cancel, deletes) after a question ends; a stalled endpoint never holds it. */
+const CLEANUP_TIMEOUT_MS = 5_000;
 /** Interactions API revision whose response carries `steps` and `usage` as parsed below. */
 const INTERACTIONS_API_REVISION = "2026-05-20";
 
@@ -100,6 +102,8 @@ export interface VideoQuestionDeps {
 	filePollIntervalMs?: number;
 	/** Interaction status poll interval. */
 	interactionPollMs?: number;
+	/** Deadline of each best-effort cleanup request; defaults to {@link CLEANUP_TIMEOUT_MS}. */
+	cleanupTimeoutMs?: number;
 	/** Duration probe for local videos; defaults to ffprobe. */
 	probeVideo?: typeof probeVideo;
 }
@@ -466,7 +470,11 @@ export async function askVideoQuestion(
 		}
 		throw error;
 	} finally {
-		for (const release of cleanup) await release().catch(() => undefined);
+		// Best effort, each bounded: a stalled delete must not hold the answer, timeout or cancellation.
+		const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
+		for (const release of cleanup) {
+			await Promise.race([release().catch(() => undefined), Bun.sleep(cleanupTimeoutMs)]);
+		}
 	}
 }
 
@@ -612,7 +620,11 @@ async function askAgentic(
 	const id = interaction.id;
 	if (!id) throw new ToolError("Gemini Interactions API returned no interaction id.");
 	cleanup.push(async () => {
-		await fetchImpl(`${base}/interactions/${id}`, { method: "DELETE", headers });
+		await fetchImpl(`${base}/interactions/${id}`, {
+			method: "DELETE",
+			headers,
+			signal: AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS),
+		});
 	});
 	try {
 		while (interaction.status === "in_progress" || interaction.status === "requires_action") {
@@ -636,7 +648,12 @@ async function askAgentic(
 			);
 		}
 		if (signal?.aborted) {
-			await fetchImpl(`${base}/interactions/${id}/cancel`, { method: "POST", headers }).catch(() => undefined);
+			// The question's own signal has already fired, so the cancel gets a short deadline of its own.
+			await fetchImpl(`${base}/interactions/${id}/cancel`, {
+				method: "POST",
+				headers,
+				signal: AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS),
+			}).catch(() => undefined);
 			throw signal.reason;
 		}
 		throw error;

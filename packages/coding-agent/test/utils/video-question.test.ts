@@ -455,6 +455,40 @@ describe("askVideoQuestion", () => {
 		expect(result).toMatchObject({ mode: "static", model: "google-vertex/gemini-3.8-flash" });
 	});
 
+	it("returns an aborted agentic question even when its cancel and delete requests stall", async () => {
+		const controller = new AbortController();
+		const stalled: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				// Cancelled while the first poll waits.
+				controller.abort();
+				return Response.json({ id: "int-5", status: "in_progress" });
+			}
+			// The endpoint never answers cleanup; only the request's own signal ends it.
+			stalled.push(`${init.method} ${url}`);
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+			return promise;
+		};
+		const startedAt = performance.now();
+		await expect(
+			askVideoQuestion(
+				session([aiStudio]),
+				{ model: aiStudio, selectedPattern: undefined },
+				youtube(),
+				"?",
+				controller.signal,
+				{ completeImpl: completion(geminiPayload).fn, fetchImpl, interactionPollMs: 3_000, cleanupTimeoutMs: 20 },
+			),
+		).rejects.toThrow();
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+		expect(stalled).toEqual([
+			"POST https://generativelanguage.googleapis.com/v1beta/interactions/int-5/cancel",
+			"DELETE https://generativelanguage.googleapis.com/v1beta/interactions/int-5",
+		]);
+	});
+
 	it("records the billed usage and cancels promptly when a question is aborted mid-poll", async () => {
 		const controller = new AbortController();
 		const requests: string[] = [];
