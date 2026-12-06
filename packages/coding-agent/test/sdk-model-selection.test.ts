@@ -414,6 +414,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			anthropicAuthOnly: true,
 			model: SONNET,
 		},
+		{
+			name: "starts a held deferred list on its first entry with working credentials",
+			pattern: [RUNTIME, RUNTIME_FALLBACK] as string[],
+			heldCredentialIds: ["runtime-fallback-model"] as string[],
+			model: RUNTIME_FALLBACK,
+		},
+		{
+			name: "starts a held deferred list with no model, naming its entries, when none has working credentials",
+			pattern: [RUNTIME, RUNTIME_FALLBACK] as string[],
+			heldCredentialIds: [] as string[],
+			message: `No working credentials for named subagent models: ${RUNTIME}, ${RUNTIME_FALLBACK}`,
+		},
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);
@@ -423,6 +435,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				requested.provider === "anthropic" ? "test-key" : undefined,
 			);
 		}
+		const { heldCredentialIds } = row;
+		if (heldCredentialIds) {
+			// A held subagent's deferred list, with working credentials for `heldCredentialIds` only.
+			vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
+				requested.provider === "runtime-provider" && heldCredentialIds.includes(requested.id)
+					? "test-key"
+					: undefined,
+			);
+		}
 		const { session, modelFallbackMessage } = await start({
 			...env,
 			extensions: [providerExtension],
@@ -430,6 +451,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			modelPattern: pattern,
 			modelPatternParentFallback: parent,
 			...(saved ? { sessionManager: await openSaved([saved], { smol }) } : {}),
+			...(heldCredentialIds
+				? {
+						modelPatternFallbackRole: "subagent:held",
+						modelPatternDefaultFallbackChain: [],
+						modelPatternRequireCredential: true,
+					}
+				: {}),
 		});
 		expect(modelKey(session.model)).toBe(model);
 		if (row.messageParts) for (const part of row.messageParts) expect(modelFallbackMessage).toContain(part);

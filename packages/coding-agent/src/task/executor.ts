@@ -40,6 +40,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
 	formatModelStringWithRouting,
+	formatUnauthenticatedNamedModelsError,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -181,6 +182,7 @@ import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	cfgTaskNamedModelFallback,
 	taskEffortCeiling,
 } from "./settings";
 import {
@@ -368,7 +370,8 @@ function resolveSubagentRetryFallbackCandidates(
  * otherwise the pin silently re-routes the child onto the `default` role's
  * chain. Explicit model selectors keep inheriting `default`: they carry no role
  * identity, and a role that happens to be assigned the same model must not
- * capture the child's fallback routing.
+ * capture the child's fallback routing. With `task.namedModelFallback` off they
+ * inherit nothing instead (see `namedModelsOnly` in the spawn).
  *
  * Spawn paths preserve the pre-expansion alias as `modelRole` because their
  * model patterns are already expanded. Direct callers may still supply an
@@ -527,6 +530,8 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
+	modelInherited?: true;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -5326,6 +5331,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+	// `task.namedModelFallback` off: a model a selector named walks only the later entries of its own
+	// list. A role alias keeps its role's chain, an inherited parent model keeps the parent's routing,
+	// and a per-call `model` never falls back at all.
+	const namedModelsOnly =
+		!cfgTaskNamedModelFallback.get(settings) &&
+		modelPatterns.length > 0 &&
+		!options.perCallModelGrants &&
+		!options.modelInherited &&
+		(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined;
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -5460,8 +5474,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					null)
 				: undefined;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain =
-				configuredModelPatterns.length === 1
+			const inheritedRetryFallbackChain = namedModelsOnly
+				? []
+				: configuredModelPatterns.length === 1
 					? resolveSubagentInheritedRetryFallbackChain(
 							subagentSettings,
 							modelRegistry,
@@ -5473,6 +5488,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				thinkingLevel: resolvedThinkingLevel,
 				explicitThinkingLevel,
 				authFallbackUsed,
+				unauthenticatedModels,
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
 				resolveModelOverrideWithAuthFallback(
@@ -5481,9 +5497,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelRegistry,
 					settings,
 					id,
-					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+					{ exactOnly: !!options.perCallModelGrants, allowedProvider, allowParentFallback: !namedModelsOnly },
 				),
 			);
+			if (unauthenticatedModels && unauthenticatedModels.length > 0) {
+				throw new Error(formatUnauthenticatedNamedModelsError(unauthenticatedModels));
+			}
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5651,7 +5670,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session-level --prewalk. The bundled generic `task` agent has no
 			// frontmatter default; the `task.prewalk` toggle (default off) arms it.
 			// Resolution failures skip prewalk instead of failing the spawn. A per-call
-			// worker never switches models, so it never prewalks.
+			// worker never switches models, so it never prewalks; nor does a named model
+			// held to its own list (`namedModelsOnly`).
 			// `task.agentPrewalkAuto` (same "on"/"off"/pattern grammar; "on" targets
 			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
 			// unconditionally. The judgment runs only after the target is known to be
@@ -5659,9 +5679,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// A tool list without any hand-off tool (a read-only agent, a plan-mode
 			// spawn) never reaches the hand-off, so it never prewalks either.
 			const perCallModelGrants = options.perCallModelGrants;
+			const prewalkBarred = perCallModelGrants !== undefined || namedModelsOnly;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk = !prewalkBarred && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -5732,6 +5753,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 
 			const { normalized: normalizedOutputSchema } = normalizeSchema(outputSchema);
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly);
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
@@ -5749,13 +5771,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
-					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
+					modelPattern: deferModelPatterns ? modelPatterns : undefined,
 					modelPatternParentFallback:
-						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
-					modelPatternFallbackRole:
-						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
-					modelPatternDefaultFallbackChain:
-						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
+						deferModelPatterns && !namedModelsOnly ? options.parentActiveModelPattern : undefined,
+					modelPatternFallbackRole: deferModelPatterns ? subagentRetryFallbackRole(id) : undefined,
+					modelPatternDefaultFallbackChain: deferModelPatterns ? inheritedRetryFallbackChain : undefined,
+					modelPatternRequireCredential: deferModelPatterns && namedModelsOnly ? true : undefined,
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
@@ -5768,6 +5789,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
+						: {}),
+					// Held to its own list: no configured chain, promotion target or server-side chain.
+					...(namedModelsOnly
+						? { exclusiveRetryFallbackRole: subagentRetryFallbackRole(id), disableServerSideFallback: true }
 						: {}),
 					thinkingLevelCeiling: spawnEffortCeiling,
 					// Bridge long tool waits (a third of them happen in subagents), but never
@@ -6003,6 +6028,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					? enabledSubagentTools.filter(name => name !== "write")
 					: enabledSubagentTools;
 
+			// Deferred model resolution installs this role inside createAgentSession,
+			// so read it back from the settings both install paths write.
+			const retryFallback = getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id));
+
 			session.sessionManager.appendSessionInit({
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
 				systemPrompt: session.agent.state.systemPrompt,
@@ -6020,9 +6049,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
-				// Deferred model resolution installs this role inside createAgentSession,
-				// so read it back from the settings both install paths write.
-				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
+				retryFallback: retryFallback && namedModelsOnly ? { ...retryFallback, exclusive: true } : retryFallback,
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
