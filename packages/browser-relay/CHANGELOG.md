@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Routed overlay Open and Stop by the tab's current session owner ([#21820](https://github.com/can1357/oh-my-pi/pull/21820) by [@jchanghong023](https://github.com/jchanghong023)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Fixed

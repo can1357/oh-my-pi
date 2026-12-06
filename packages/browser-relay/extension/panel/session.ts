@@ -84,7 +84,7 @@ export interface PanelSession {
 	 * once the host acknowledged, rejects when it can't reach the host. A collab host keeps its queue (it may hold the
 	 * host's own messages), so collab sessions resolve with none.
 	 */
-	abort(): Promise<readonly QueuedDraft[]>;
+	abort(overlayStopToken?: string): Promise<readonly QueuedDraft[]>;
 	/** Answer the pending `uiRequest`; `undefined` cancels it. */
 	answer(reqId: number, value: CollabUiResponseValue): void;
 	/**
