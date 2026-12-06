@@ -6,6 +6,7 @@
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
+- `tab.uploadFile` on Linux and Windows no longer copies files into the temp folder when the browser can read them, so a large upload needs no room there; the page then reads the file itself, so it must stay unchanged until the site has read it ([#20360](https://github.com/can1357/oh-my-pi/pull/20360) by [@xiaolikt](https://github.com/xiaolikt))
 
 
 ### Fixed
