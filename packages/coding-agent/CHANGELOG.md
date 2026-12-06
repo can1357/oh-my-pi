@@ -9,7 +9,7 @@
 
 ### Changed
 
-- The native Jina reader accepts Jina's cached copy of a page up to an hour old (`X-Cache-Tolerance: 3600`) instead of forcing a fresh scrape with `X-No-Cache` on every read
+- The native Jina reader accepts Jina's cached copy of a page up to an hour old (`X-Cache-Tolerance: 3600`) instead of forcing a fresh scrape with `X-No-Cache` on every read ([#22059](https://github.com/can1357/oh-my-pi/pull/22059) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
