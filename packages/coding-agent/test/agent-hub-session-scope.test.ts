@@ -43,7 +43,9 @@ const BASE: [string, string | undefined, boolean, Status, string | undefined][] 
  * `copied`: running/idle/aborted refs' transcripts were forked into the new root. `collision`: the new
  * root holds separately created transcripts under the same agent ids.
  */
-async function renderHub(options: { remote?: AgentHubRemote; old?: "copied" | "collision" } = {}): Promise<string> {
+async function renderHub(
+	options: { remote?: AgentHubRemote; old?: "copied" | "collision"; scans?: boolean } = {},
+): Promise<string> {
 	dir = TempDir.createSync("@omp-hub-scope-");
 	const at = (file: string) => dir!.join(file);
 	const newRoot = at("new.jsonl");
@@ -62,6 +64,23 @@ async function renderHub(options: { remote?: AgentHubRemote; old?: "copied" | "c
 			sessionFile: file && at(file),
 		});
 	}
+	if (options.scans) {
+		// A security scan's tree lives in the security store, outside both roots; its records name their root session.
+		const scan = (id: string, rootSessionId: string, file: string, parentId?: string) =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: parentId ? "sub" : "main",
+				parentId,
+				session: live,
+				status: "running",
+				sessionFile: at(file),
+				history: { rootSessionId },
+			});
+		scan("NewScan", "new-id", "security/new.jsonl");
+		scan("NewReviewer", "new-id", "security/new/NewReviewer.jsonl", "NewScan");
+		scan("OldScan", "old-id", "security/old.jsonl");
+	}
 	if (options.old) {
 		// A fork copy keeps the session header id; a separately created transcript gets its own.
 		const header = (id: string) =>
@@ -76,6 +95,7 @@ async function renderHub(options: { remote?: AgentHubRemote; old?: "copied" | "c
 		registry,
 		remote: options.remote,
 		sessionFile: newRoot,
+		sessionId: "new-id",
 	});
 	inSession = runtime.inSession;
 	const hub = mountAgentHub({
@@ -96,6 +116,10 @@ function expectRoster(text: string, shown: string[], hidden: string[]): void {
 
 it("hides subagents persisted under a previous session's root", async () => {
 	expectRoster(await renderHub(), ["NewLive", "Memory"], ["OldParked", "OldNested"]);
+});
+
+it("lists a security scan's tree that names the current session, wherever its transcripts live", async () => {
+	expectRoster(await renderHub({ scans: true }), ["NewScan", "NewReviewer"], ["OldScan"]);
 });
 
 it("keeps the host's full roster for a collab guest", async () => {

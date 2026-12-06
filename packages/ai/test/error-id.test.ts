@@ -107,6 +107,7 @@ describe("error-id classification", () => {
 
 	it.each([
 		"ETIMEDOUT",
+		"EPROTO",
 		"ECONNRESET",
 		"ECONNREFUSED",
 		"ECONNABORTED",
@@ -134,11 +135,19 @@ describe("error-id classification", () => {
 		"Upstream response stream was interrupted",
 		"Upstream stream ended before terminal chunk",
 		"Client network socket disconnected before secure TLS connection was established",
+		"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
 		expect(AIError.retriable(id)).toBe(true);
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
+	});
+
+	it("does not retry a TLS handshake that completed without negotiating HTTP/2", () => {
+		const errorMessage =
+			'Cursor run transport could not negotiate HTTP/2 with https://api2.cursor.sh: "h2 is not supported". The TLS handshake did not negotiate h2 via ALPN, typically because a TLS-intercepting proxy stripped ALPN.';
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
 	});
 
 	it("retries a statusless gateway stream interruption but not a 400 rejection with the same wording", () => {
