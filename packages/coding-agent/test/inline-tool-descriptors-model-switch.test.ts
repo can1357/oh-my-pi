@@ -120,4 +120,26 @@ describe("inline tool descriptors across model switches", () => {
 			[glm.id, false],
 		]);
 	});
+
+	it.each<[string, Partial<CreateAgentSessionOptions>, boolean]>([
+		["custom systemPromptTemplate omitting toolInventory", { systemPromptTemplate: "Minimal system prompt." }, false],
+		[
+			"custom systemPromptTemplate rendering toolInventory",
+			{ systemPromptTemplate: "Minimal prompt.\n{{toolInventory}}" },
+			true,
+		],
+		["customSystemPrompt (SYSTEM.md)", { customSystemPrompt: "Custom SYSTEM.md prompt." }, false],
+		["systemPrompt callback replacing block 0", { systemPrompt: () => ["Replaced without catalog."] }, false],
+		[
+			"systemPrompt callback editing block 0 while keeping toolInventory",
+			{ systemPrompt: blocks => [blocks[0]!.replace("Workstation", "Host"), ...blocks.slice(1)] },
+			true,
+		],
+	])("gates wire description pruning on rendered inventory for %s", async (_label, extra, expectedPruned) => {
+		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto" }), extra);
+		const view = await providerView(session);
+		expect(view.catalog).toBe(expectedPruned);
+		expect(view.readDescription === "").toBe(expectedPruned);
+		expect(session.agent.pruneToolDescriptions).toBe(expectedPruned);
+	});
 });

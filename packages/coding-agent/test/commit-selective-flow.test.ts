@@ -972,6 +972,28 @@ describe("selective commit flow", () => {
 		await expect(repo.commit(await repo.draft(), "fix: a")).rejects.toThrow("Nothing selected; use take() first.");
 	});
 
+	it("commits an empty selection only when allowEmpty is set, leaving other staged work staged", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" });
+		// Another contributor's staged edit must stay staged and stay out of the new commit.
+		await Bun.write(repo.at("b.ts"), "export const b = 2;\n");
+		await repo.git("add", "b.ts");
+		const parent = await repo.head();
+
+		await expect(repo.commit(await repo.draft(), "ci: rerun pipeline")).rejects.toThrow(
+			"Nothing selected; use take() first.",
+		);
+		expect(await repo.head()).toBe(parent);
+
+		const outcome = await repo.commit(await repo.draft(), { subject: "ci: rerun pipeline", allowEmpty: true });
+		expect(outcome.sha).not.toBe(parent);
+		expect((await repo.git("rev-parse", `${outcome.sha}^`)).trim()).toBe(parent);
+		expect((await repo.git("rev-parse", `${outcome.sha}^{tree}`)).trim()).toBe(
+			(await repo.git("rev-parse", `${parent}^{tree}`)).trim(),
+		);
+		expect(await repo.git("diff", "--cached", "--name-only")).toBe("b.ts\n");
+	});
+
 	it("rejects an unknown hunk unit id without changing the selection", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" });

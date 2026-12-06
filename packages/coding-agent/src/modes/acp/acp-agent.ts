@@ -69,12 +69,13 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -1161,7 +1162,10 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await this.#listStoredSessions(params.cwd ?? undefined);
+		// An unprompted session/new stub is not history; load by id still finds it.
+		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
+			session => !isEmptySession(session),
+		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
 		const nextOffset = offset + paged.length;
@@ -1201,6 +1205,9 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		// The client discarded this thread: a never-prompted stub goes with it. Connection
+		// teardown keeps it, since clients restore their last open thread id on restart.
+		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
@@ -3361,6 +3368,7 @@ export class AcpAgent implements Agent {
 				getSystemPrompt: () => record.session.systemPrompt,
 				getSkills: () => record.session.skills,
 				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
+				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},

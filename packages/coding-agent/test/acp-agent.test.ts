@@ -746,6 +746,39 @@ describe("ACP agent", () => {
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
 	});
 
+	it("keeps an unprompted session/new out of session/list and deletes it on close", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+		expect(fs.existsSync(sessionFile)).toBe(true);
+
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).not.toContain(sessionId);
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(false);
+	});
+
+	it("keeps an unprompted session/new loadable after the connection ends", async () => {
+		const { harness, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.dispose();
+		expect(fs.existsSync(sessionFile)).toBe(true);
+	});
+
+	it("lists and keeps a session/new once it holds a conversation", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.sessionManager.appendMessage(userMessage("hi"));
+		session.sessionManager.appendMessage(makeAssistantMessage("hello"));
+		await session.sessionManager.flush();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(true);
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
+	});
+
 	it("supports multiple live ACP sessions with model and lifecycle handlers", async () => {
 		const harness = await createHarness();
 		const first = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
