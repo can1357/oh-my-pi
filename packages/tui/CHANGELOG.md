@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Subagent rows expose their resolved model and fallback through `resolvedModelDisplay()` in the TUI task tools ([#16135](https://github.com/can1357/oh-my-pi/pull/16135) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
