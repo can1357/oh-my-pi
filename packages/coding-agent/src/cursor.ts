@@ -261,9 +261,12 @@ function createToolResultMessage(
  * Also sets `rawImages`: both read frames compose `:raw` for gutter-free text,
  * and `read` must still answer an image file with the image. The flag rides on
  * the caller's context only, because a missing context is what lets the
- * extension wrapper fall back to the session's approval settings.
+ * extension wrapper fall back to the session's approval settings. `flags` ride on it the same way.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	flags?: BridgeContextFlags,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -273,6 +276,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 		context: base && {
 			...base,
 			rawImages: true,
+			...flags,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
 			},
@@ -286,6 +290,15 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 		},
 	};
 }
+
+/** Per-frame facts a bridge tool reads from its context. */
+type BridgeContextFlags = Pick<AgentToolContext, "derivedTimeout">;
+
+/**
+ * Shell frames: the `timeout` the bridge derives is Cursor's kill deadline (`hard_timeout`, else a long
+ * `block_until_ms`), not the model asking to wait for the result, so the command may still auto-background.
+ */
+const SHELL_FRAME_FLAGS: BridgeContextFlags = { derivedTimeout: true };
 
 function buildToolErrorResult(message: string): AgentToolResult<unknown> {
 	return {
@@ -351,6 +364,7 @@ async function executeTool(
 	toolCallId: string,
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
+	contextFlags?: BridgeContextFlags,
 ): Promise<ToolResultMessage> {
 	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
 	if (!tool) {
@@ -379,7 +393,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
+	const bridgeContext = createBridgeToolContext(options, contextFlags);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -809,11 +823,14 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	async shell(args: Parameters<NonNullable<ICursorExecHandlers["shell"]>>[0]) {
 		const toolCallId = decodeToolCallId(args.toolCallId);
 		const timeoutSeconds = shellDeadlineSeconds(args);
-		const toolResultMessage = await executeTool(this.options, "bash", toolCallId, {
-			command: args.command,
-			cwd: args.workingDirectory || undefined,
-			timeout: timeoutSeconds,
-		});
+		const toolResultMessage = await executeTool(
+			this.options,
+			"bash",
+			toolCallId,
+			{ command: args.command, cwd: args.workingDirectory || undefined, timeout: timeoutSeconds },
+			undefined,
+			SHELL_FRAME_FLAGS,
+		);
 		return toolResultMessage;
 	}
 
@@ -876,7 +893,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
+		const bridgeContext = createBridgeToolContext(this.options, SHELL_FRAME_FLAGS);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 

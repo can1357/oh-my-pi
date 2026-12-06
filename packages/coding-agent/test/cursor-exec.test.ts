@@ -27,6 +27,7 @@ import {
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import {
@@ -655,6 +656,38 @@ describe("bash deadline translation", () => {
 		["shell unset budget keeps the default", "shell", { timeout: 0 }, 300, undefined],
 	])("%s", async (_, frame, args, seconds, disabled) => {
 		expect(await deadline(frame, args)).toEqual({ seconds, disabled });
+	});
+
+	// Cursor's native Shell sends a 24 h `hard_timeout` on every call: the deadline the bridge derives from it is no
+	// request to wait for the result, unlike the `timeout` a model puts on a pi_bash frame.
+	it.each<[string, "piBash" | "shell", Record<string, number>, boolean]>([
+		[
+			"a shell frame's deadline lets a long command background",
+			"shell",
+			{ timeout: 5_000, hardTimeout: 86_400_000 },
+			true,
+		],
+		["a pi_bash timeout keeps a long command in the foreground", "piBash", { timeout: 60 }, false],
+	])("%s", async (_, frame, args, backgrounded) => {
+		const manager = new AsyncJobManager({});
+		const bash = new BashTool(
+			testSession({
+				asyncJobManager: manager,
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 10 }),
+			}),
+		);
+		const h = bridge({ tools: { bash }, getToolContext: yolo });
+		const command = "printf 'start\\n'; sleep 0.1; printf 'done\\n'";
+		try {
+			const result =
+				frame === "piBash"
+					? await h.piBash({ toolCallId: "b", args: { command, ...args } } as never)
+					: await h.shell({ command, workingDirectory: "", toolCallId: "s", ...args } as never);
+			expect((result.details as { async?: unknown } | undefined)?.async !== undefined).toBe(backgrounded);
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose();
+		}
 	});
 });
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A `bash` call that sets `timeout` now stays in the foreground until it finishes or times out; only calls without `timeout` auto-background after `bash.autoBackground.thresholdMs` ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed
