@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { type Env, polyphonicRecallEnabled } from "../config";
+import { denseMinCosine, type Env, polyphonicRecallEnabled } from "../config";
 import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { backfillConsolidatedFacts, ensureVeracityConsolidator } from "./beam/consolidate";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabel } from "./beam/types";
@@ -124,9 +124,10 @@ const NEAR_DUPLICATE_JACCARD = 0.8;
 /**
  * Cosine a memory needs to count as a vector-voice hit: the bar linear recall applies
  * to candidates with no keyword match. Without it the voice's nearest neighbours pad
- * every result list with unrelated memories.
+ * every result list with unrelated memories. Configurable via `MNEMOPI_DENSE_MIN_COSINE`
+ * because cosine scales differ per embedding model; defaults to the historical 0.65.
+ * Resolved once per call by the vector voice.
  */
-const VECTOR_VOICE_MIN_COSINE = 0.65;
 /**
  * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
  * entity links to every other), so an unbounded walk grows with the cube of the bank.
@@ -344,6 +345,7 @@ export class PolyphonicRecallEngine {
 		if (queryUnit === null) return [];
 		const now = new Date().toISOString();
 		const model = currentEmbeddingModel();
+		const minCosine = denseMinCosine();
 		const working = this.#visibility("wm", options.channelId);
 		const episodic = this.#visibility("em", options.channelId);
 		let rows: EmbeddingRow[] = [];
@@ -381,7 +383,7 @@ export class PolyphonicRecallEngine {
 				continue;
 			}
 			const cosine = cosineAgainstUnit(queryUnit, parsed);
-			if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
+			if (cosine === null || cosine < minCosine) continue;
 			const similarity = (cosine + 1) / 2;
 			const existing = byId.get(row.memory_id);
 			if (existing === undefined || similarity > existing.score) {

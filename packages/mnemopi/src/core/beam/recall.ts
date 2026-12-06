@@ -1,5 +1,6 @@
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import {
+	denseMinCosine,
 	importedWeight,
 	inferredWeight,
 	normalizedRecallWeights,
@@ -814,12 +815,15 @@ function scoreCandidate(
 	weights: readonly [number, number, number],
 	trust: TrustWeights,
 	options: RecallOptionsInternal,
+	denseFloor: number,
 ): RecallResult | null {
 	const content = asString(candidate.row.content);
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	// `!(dense >= floor)` also rejects a missing/NaN dense signal, which must never pass
+	// the floor regardless of the configured value.
+	if (lexical < minRel && !(candidate.signals.dense >= denseFloor)) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
@@ -1081,9 +1085,10 @@ export async function recall(
 		const tokenGroups = expandedTokenGroups(query, useSynonyms);
 		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
+		const denseFloor = denseMinCosine();
 		const scored: RecallResult[] = [];
 		for (const candidate of candidates) {
-			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
+			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions, denseFloor);
 			if (result !== null) scored.push(result);
 		}
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
@@ -1361,6 +1366,9 @@ function enhancedRecallCacheScope(
 		sessionId: beam.sessionId,
 		polyphonic,
 		topK,
+		// The effective dense floor gates linear recall and the vector voice; a change
+		// must not serve rankings cached under a different floor.
+		denseMinCosine: denseMinCosine(),
 	};
 	const record = options as Record<string, unknown>;
 	for (const key of Object.keys(record).sort()) {
