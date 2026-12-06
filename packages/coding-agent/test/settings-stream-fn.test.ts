@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { type Context, type Model, type ModelSpec, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -94,6 +95,46 @@ function replayedReasoningContext(producer: Model): Context {
 			},
 		],
 	} as unknown as Context;
+}
+
+/** A hosted OpenAI-compatible endpoint's coder: a 1M window and a 384k default output cap. */
+const hostedCoder: ModelSpec<"openai-completions"> = {
+	id: "hosted-coder",
+	name: "Hosted coder",
+	api: "openai-completions",
+	provider: "example-inference",
+	baseUrl: "https://inference.example.com/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 384_000,
+};
+
+const greeting: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+
+/**
+ * Fetch for that endpoint: it rejects the first request for prompt plus output cap with an error
+ * that names no counts, then answers. `caps` holds the output cap each request body carried.
+ */
+function overflowingEndpoint(): { caps: unknown[]; fetch: FetchImpl } {
+	const completion = [
+		{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
+		{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+	]
+		.map(chunk => `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", ...chunk })}\n\n`)
+		.join("");
+	const caps: unknown[] = [];
+	const fetch = (async (_url: unknown, init?: RequestInit) => {
+		const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		caps.push(body.max_completion_tokens ?? body.max_tokens);
+		if (caps.length === 1) {
+			const error = { message: "Input plus max_tokens exceeds the context window of this model." };
+			return Response.json({ error }, { status: 400 });
+		}
+		return new Response(`${completion}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+	}) as FetchImpl;
+	return { caps, fetch };
 }
 
 describe("createSettingsAwareStreamFn", () => {
@@ -300,43 +341,39 @@ describe("createSettingsAwareStreamFn", () => {
 		// A hosted OpenAI-compatible endpoint sends the 384k model default clamped to its 64k
 		// ceiling (loopback and local backends clamp to the model's cap instead): a replay
 		// halving the 384k option would resend that same 64k request.
-		const model = buildModel({
-			id: "hosted-coder",
-			name: "Hosted coder",
-			api: "openai-completions",
-			provider: "example-inference",
-			baseUrl: "https://inference.example.com/v1",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 384_000,
-		});
-		const completion = [
-			{ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
-			{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
-		]
-			.map(chunk => `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", ...chunk })}\n\n`)
-			.join("");
-		const caps: unknown[] = [];
-		const fetch = (async (_url: unknown, init?: RequestInit) => {
-			const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-			caps.push(body.max_completion_tokens ?? body.max_tokens);
-			if (caps.length === 1) {
-				const error = { message: "Input plus max_tokens exceeds the context window of this model." };
-				return Response.json({ error }, { status: 400 });
-			}
-			return new Response(`${completion}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
-		}) as FetchImpl;
+		const endpoint = overflowingEndpoint();
 
-		const stream = await createSettingsAwareStreamFn(Settings.isolated())(
-			model,
-			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-			{ apiKey: "k", fetch },
-		);
+		const stream = await createSettingsAwareStreamFn(Settings.isolated())(buildModel(hostedCoder), greeting, {
+			apiKey: "k",
+			fetch: endpoint.fetch,
+		});
 
 		expect((await stream.result()).stopReason).toBe("stop");
-		expect(caps).toEqual([64_000, 32_000]);
+		expect(endpoint.caps).toEqual([64_000, 32_000]);
+	});
+
+	it("halves the least cap an auth gateway could have sent when its host's overflow names no counts", async () => {
+		// Over `transport: "pi-native"` the client sends only the option; the gateway builds the
+		// request out of the client's sight and clamps it to its hosted model's 64k ceiling. The
+		// client's loopback gateway URL reads as a local backend that takes the full 384k cap, so
+		// halving that, or the option, would resend the same 64k request.
+		const endpoint = overflowingEndpoint();
+		const upstream = buildModel(hostedCoder);
+		const gateway = (async (_url: unknown, init?: RequestInit) => {
+			const request = parseRequest(JSON.parse(String(init?.body)));
+			const options = { ...request.options, apiKey: "k", fetch: endpoint.fetch };
+			const events = encodeStream(streamSimple(upstream, request.context, options));
+			return new Response(events, { headers: { "content-type": "text/event-stream" } });
+		}) as FetchImpl;
+		const client = buildModel({ ...hostedCoder, baseUrl: "http://127.0.0.1:8787", transport: "pi-native" });
+
+		const stream = await createSettingsAwareStreamFn(Settings.isolated())(client, greeting, {
+			apiKey: "gateway-token",
+			fetch: gateway,
+		});
+
+		expect((await stream.result()).stopReason).toBe("stop");
+		expect(endpoint.caps).toEqual([64_000, 32_000]);
 	});
 
 	// #13059: fallback targets must be among the model's allowed_fallback_models.

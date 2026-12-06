@@ -438,10 +438,39 @@ describe("refitOutputTokensAfterOverflow", () => {
 	});
 
 	// Transports clamp the cap they are handed to the model's own and, OpenAI-compatible ones, a
-	// 64k ceiling: halving the larger option would resend the clamped cap unchanged.
+	// 64k ceiling unless the endpoint takes the model's full cap: halving the larger option would
+	// resend the clamped cap unchanged. A body the caller never saw, such as one an auth gateway
+	// built, may carry as little as that 64k ceiling.
+	const messagesWire = buildModel({
+		id: "large-output",
+		name: "Large output",
+		api: "anthropic-messages",
+		provider: "example-messages",
+		baseUrl: "https://messages.example.com",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+	});
 	test.each<[string, Model, number | undefined, number | undefined, number]>([
 		["the model's cap, not a larger caller cap", { ...host, maxTokens: 4_096 }, 16_384, undefined, 2_048],
 		["the cap the request body carried, not the model default", deepseek, undefined, 64_000, 32_000],
+		[
+			"a carried cap above the default ceiling, from an endpoint taking the full cap",
+			deepseek,
+			undefined,
+			384_000,
+			192_000,
+		],
+		[
+			"the default ceiling for an OpenAI-compatible body the caller never saw",
+			deepseek,
+			undefined,
+			undefined,
+			32_000,
+		],
+		["the model's cap for an unseen body on a wire without that ceiling", messagesWire, undefined, undefined, 64_000],
 	])("halves %s", (_name, model, maxTokens, sentCap, expected) => {
 		expect(refitOutputTokensAfterOverflow(model, maxTokens, rejected(unparseable), sentCap)).toBe(expected);
 	});

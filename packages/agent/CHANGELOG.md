@@ -8,7 +8,7 @@
 
 ### Added
 
-- Added `outputFitReserveTokens()`, `MIN_OUTPUT_FIT_RESERVE_TOKENS` and `refitOutputTokensAfterOverflow()`, which sizes the one resend of a request a server rejected for prompt plus output cap: from the server's own prompt count, or by halving the cap the request actually carried ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+- Added `outputFitReserveTokens()`, `MIN_OUTPUT_FIT_RESERVE_TOKENS` and `refitOutputTokensAfterOverflow()`, which sizes the one resend of a request a server rejected for prompt plus output cap: from the server's own prompt count, or by halving the cap the request carried, or the least it could have carried when an auth gateway built it out of sight ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
 

@@ -189,7 +189,9 @@ export function createSettingsAwareStreamFn(
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
 		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
-		// The cap the request body carried: transports clamp `maxTokens` to the model's and their own limits.
+		// The cap the request body carried: transports clamp `maxTokens` to the model's and their own
+		// limits. Unset when an auth gateway builds the body (`transport: "pi-native"`); the refit
+		// then halves the least that body could have carried.
 		let sentOutputCap: number | undefined;
 		const onPayload = streamOptions?.onPayload;
 		const merged: SimpleStreamOptions = {

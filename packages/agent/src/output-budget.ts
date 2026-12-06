@@ -1,4 +1,4 @@
-import type { AssistantMessage, Context, Model, Tool } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Context, type Model, OPENAI_MAX_OUTPUT_TOKENS, type Tool } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stopsOutputAtContextWindow } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
@@ -125,8 +125,12 @@ export function fitOutputTokensToContextWindow(
  * When the host reported its prompt count, the room it leaves is exact: the cap is that room
  * minus {@link outputFitReserveTokens}, never below {@link MIN_FITTED_OUTPUT_TOKENS} and never
  * above the room, so a prompt that leaves the host less than the floor is still replayed with
- * all of it. Otherwise the cap is half the failed one, never below the floor. Undefined when the
- * failure is anything else, the transport sent no cap, the host's own prompt count leaves no
+ * all of it. Otherwise the cap is half the failed one, never below the floor. A body the caller
+ * never saw, such as one an auth gateway builds (`transport: "pi-native"`) under its own model's
+ * endpoint policy, is halved at the least it could have carried: the OpenAI-compatible ceiling
+ * at its default, {@link OPENAI_MAX_OUTPUT_TOKENS}, since endpoint policy can only swap that for
+ * the model's own cap; the replay is then smaller than whatever the gateway sent. Undefined when
+ * the failure is anything else, the transport sent no cap, the host's own prompt count leaves no
  * output room at all (a real overflow, compaction's job), or the new cap would not be smaller.
  */
 export function refitOutputTokensAfterOverflow(
@@ -145,15 +149,25 @@ export function refitOutputTokensAfterOverflow(
 		overflow.contextWindow ?? Number.POSITIVE_INFINITY,
 		model.contextWindow || Number.POSITIVE_INFINITY,
 	);
-	let cap: number;
 	if (overflow.inputTokens !== undefined && Number.isFinite(contextWindow)) {
 		const room = contextWindow - overflow.inputTokens;
 		if (room <= 0) return undefined;
-		cap = Math.min(room, Math.max(MIN_FITTED_OUTPUT_TOKENS, room - outputFitReserveTokens(contextWindow)));
-	} else {
-		cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, Math.floor(sent / 2));
+		const cap = Math.min(room, Math.max(MIN_FITTED_OUTPUT_TOKENS, room - outputFitReserveTokens(contextWindow)));
+		return cap < sent ? cap : undefined;
 	}
-	return cap < sent ? cap : undefined;
+	const carried = sentCap === undefined ? Math.min(sent, defaultOutputCeiling(model.compat)) : sent;
+	const cap = Math.max(MIN_FITTED_OUTPUT_TOKENS, Math.floor(carried / 2));
+	return cap < carried ? cap : undefined;
+}
+
+/**
+ * Ceiling an OpenAI-compatible transport clamps every output cap to unless the endpoint accepts
+ * the model's full cap (`clampOutputToModelMax`); other transports clamp to the model's cap alone.
+ */
+function defaultOutputCeiling(compat: Model["compat"] | undefined): number {
+	return compat !== undefined && "clampOutputToModelMax" in compat
+		? OPENAI_MAX_OUTPUT_TOKENS
+		: Number.POSITIVE_INFINITY;
 }
 
 /** OpenRouter hosts drop the catalog default cap unless the endpoint always needs one. */
