@@ -42,6 +42,7 @@
 - The connection line counts SSE keep-alive comments as pings, so a stream that is connected but quiet reads `ping Ns ago`
 
 ### Fixed
+- Routed overlay Open and Stop by the tab's current session owner ([#21820](https://github.com/can1357/oh-my-pi/pull/21820) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Daemons that escaped a running background job's tree, such as Chrome's double-forked crashpad handler, are no longer listed as leftovers while that job runs; they are reported once the job ends
 - CPU profiles from `/debug` and `omp debug profile`, and `.cpuprofile` summaries in `read`, show regular expressions as `(regexp)` instead of their source, which could contain secret values from the secrets redaction pattern
