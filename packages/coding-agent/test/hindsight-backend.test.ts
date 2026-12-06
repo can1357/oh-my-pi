@@ -159,27 +159,6 @@ describe("hindsightBackend.start", () => {
 		expect(orphan.getHindsightSessionState()).toBeUndefined();
 	});
 
-	it("retains every Nth user turn on agent_end and skips intermediate turns", async () => {
-		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
-		const entries: NonNullable<FakeSessionDeps["entries"]> = [];
-		const session = await startSession(hsSettings({ "hindsight.retainEveryNTurns": 2 }), {
-			sessionId: "s3",
-			entries,
-		});
-
-		for (const [turn, calls] of [
-			["first", 0],
-			["second", 1],
-		] as const) {
-			entries.push({ role: "user", text: `${turn} user message that is long enough` });
-			entries.push({ role: "assistant", text: `${turn} assistant reply that is long enough` });
-			session.emit({ type: "agent_end", messages: [] });
-			await Bun.sleep(0);
-			expect(retainSpy).toHaveBeenCalledTimes(calls);
-		}
-		expect(retainSpy.mock.calls[0]?.[2]?.timestamp).toBeInstanceOf(Date);
-	});
-
 	it("aliases parent state on subagent runs, whose mental-model reloads no-op", async () => {
 		vi.spyOn(HindsightApi.prototype, "listMentalModels").mockResolvedValue({ items: [] } as never);
 		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
@@ -457,7 +436,11 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 	);
 
 	it("coalesces synchronous routing edits so rebuilt states do not leak agent listeners", async () => {
-		const retainSpy = vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
+		const delivered = Promise.withResolvers<string>();
+		vi.spyOn(HindsightApi.prototype, "retainBatch").mockImplementation(async bankId => {
+			delivered.resolve(bankId);
+			return {};
+		});
 		const settings = hsSettings({ "hindsight.retainEveryNTurns": 1 });
 		cfgHindsightBankId.set(settings, "omp");
 		cfgHindsightScoping.set(settings, "global");
@@ -483,9 +466,8 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		expect(session.listenerCount()).toBe(1);
 
 		session.emit({ type: "agent_end", messages: [] });
-		await Bun.sleep(0);
-		expect(retainSpy).toHaveBeenCalledTimes(1);
-		expect(retainSpy.mock.calls[0][0]).toBe("live-Minigames-proj");
+		expect(await delivered.promise).toBe("live-Minigames-proj");
+		await state(session).flushRetainQueue();
 	});
 
 	it("creates the bank before mental-model bootstrap even when bankMission is blank", async () => {
@@ -555,12 +537,15 @@ describe("hindsightBackend cwd rebind", () => {
 			await retainAndFlush(session, "destination fact");
 
 			expect(createBank).toHaveBeenCalledTimes(2);
-			expect(createBank).toHaveBeenLastCalledWith(bankId, {
-				reflectMission:
-					missionSetting === cfgHindsightBankMission ? "destination mission" : "original reflect mission",
-				retainMission:
-					missionSetting === cfgHindsightRetainMission ? "destination mission" : "original retain mission",
-			});
+			expect(createBank).toHaveBeenLastCalledWith(
+				bankId,
+				expect.objectContaining({
+					reflectMission:
+						missionSetting === cfgHindsightBankMission ? "destination mission" : "original reflect mission",
+					retainMission:
+						missionSetting === cfgHindsightRetainMission ? "destination mission" : "original retain mission",
+				}),
+			);
 		} finally {
 			session.getHindsightSessionState()?.dispose();
 		}

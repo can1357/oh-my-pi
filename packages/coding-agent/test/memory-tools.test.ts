@@ -123,7 +123,6 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 			getHindsightSessionState: () => registeredState,
 		} as never,
 		banksSet: new Set(),
-		lastRetainedTurn: 0,
 		hasRecalledForFirstTurn: false,
 	});
 	registeredState = state;

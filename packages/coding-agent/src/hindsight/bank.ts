@@ -138,6 +138,7 @@ export async function ensureBankExists(
 	bankId: string,
 	config: HindsightConfig,
 	banksSet: HindsightBankSet,
+	signal?: AbortSignal,
 ): Promise<void> {
 	if (banksSet.has(bankId)) return;
 
@@ -148,6 +149,7 @@ export async function ensureBankExists(
 		await client.createBank(bankId, {
 			reflectMission: mission || undefined,
 			retainMission: retainMission || undefined,
+			signal,
 		});
 		banksSet.add(bankId);
 		if (banksSet.size > MISSION_SET_CAP) {
@@ -160,6 +162,7 @@ export async function ensureBankExists(
 			logger.debug("Hindsight: ensured bank", { bankId, mission: Boolean(mission) });
 		}
 	} catch (err) {
+		signal?.throwIfAborted();
 		// Bank creation is best-effort; the server may already have it, or the
 		// API may reject the call. Either way, downstream retain/recall calls
 		// will surface a clearer error if the bank really is missing.

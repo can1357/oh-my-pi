@@ -9,9 +9,11 @@ import { loadHindsightConfig } from "../src/hindsight/config";
 import type { OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
+import { SessionManager } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
 import { MemoryRetainTool } from "../src/tools/memory-retain";
 import * as atomicFile from "../src/utils/atomic-file";
+import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 interface WireItem {
 	document_id: string;
@@ -46,9 +48,9 @@ beforeEach(() => {
 			if (request.method === "PUT") return Response.json({});
 			const body = (await request.json()) as { items: WireItem[] };
 			requests.push(body.items);
+			const code = typeof status === "function" ? status(body.items) : status;
 			onRequest?.();
 			if (gate) await gate;
-			const code = typeof status === "function" ? status(body.items) : status;
 			if (code < 300) accepted.push(...body.items);
 			return Response.json({ operation_id: "op" }, { status: code });
 		},
@@ -119,7 +121,7 @@ async function eventFiles(): Promise<string[]> {
 	try {
 		const names = await fs.readdir(outboxDir(), { recursive: true });
 		return names
-			.filter(name => /omp-retain-[a-f0-9]{32}\.json$/.test(name) && !name.startsWith("quarantine"))
+			.filter(name => /omp-(?:retain|transcript)-[a-f0-9]{32}\.json$/.test(name) && !name.startsWith("quarantine"))
 			.map(name => path.join(outboxDir(), name));
 	} catch {
 		return [];
@@ -166,6 +168,101 @@ async function refusals(...contents: string[]) {
 	status = 202;
 	return { ...host, files: contents.map(content => quarantined(eventWithContent(pending, content))) };
 }
+
+describe("Hindsight transcript recovery", () => {
+	const harness = useSessionHarness();
+
+	async function start(sessionManager?: SessionManager) {
+		const { session, settings } = harness.create({
+			sessionManager,
+			settings: {
+				"hindsight.apiUrl": server.url.origin,
+				"hindsight.bankId": "test",
+				"hindsight.scoping": "global",
+				"hindsight.autoRecall": false,
+				"hindsight.retainEveryNTurns": 5,
+				"hindsight.mentalModelsEnabled": false,
+			},
+		});
+		vi.spyOn(settings, "getAgentDir").mockReturnValue(temp.path());
+		await hindsightBackend.start({
+			session,
+			settings,
+			modelRegistry: harness.modelRegistry,
+			agentDir: temp.path(),
+			taskDepth: 0,
+		});
+		return session;
+	}
+
+	it("delivers a final transcript from a new session after the shutdown deadline", async () => {
+		const first = await start();
+		first.sessionManager.appendMessage(userMessage("question before shutdown"));
+		first.sessionManager.appendMessage(assistantMessage("answer before shutdown"));
+		const documentId = first.sessionId;
+		const held = Promise.withResolvers<void>();
+		gate = held.promise;
+		// The unfinished request cannot deliver even if the server responds after dispose.
+		status = () => 503;
+		try {
+			await first.dispose({ mnemopiConsolidateTimeoutMs: 500 });
+			expect(accepted).toHaveLength(0);
+			expect(requests.flat()[0]?.content).toContain("answer before shutdown");
+			expect((await events()).some(event => event.content.includes("answer before shutdown"))).toBe(true);
+		} finally {
+			held.resolve();
+			gate = undefined;
+		}
+
+		status = 202;
+		const next = await start();
+		await next.getHindsightSessionState()!.flushRetainQueue();
+		expect(accepted).toEqual([
+			expect.objectContaining({
+				document_id: documentId,
+				content: expect.stringContaining("answer before shutdown"),
+			}),
+		]);
+	});
+
+	it("delivers older and newer queued snapshots to the same document in order", async () => {
+		const first = await start();
+		const documentId = first.sessionId;
+		status = 503;
+		first.sessionManager.appendMessage(userMessage("question on the first turn"));
+		first.sessionManager.appendMessage(assistantMessage("answer on the first turn"));
+		await first.getHindsightSessionState()!.forceRetainCurrentSession();
+		first.sessionManager.appendMessage(userMessage("question on the last turn"));
+		first.sessionManager.appendMessage(assistantMessage("answer on the last turn"));
+		await first.dispose();
+
+		status = 202;
+		const next = await start();
+		await next.getHindsightSessionState()!.flushRetainQueue();
+		expect(accepted.map(item => item.document_id)).toEqual([documentId, documentId]);
+		expect(accepted[0]?.content).not.toContain("answer on the last turn");
+		expect(accepted[1]?.content).toMatch(/answer on the first turn[\s\S]*answer on the last turn/);
+	});
+
+	it("retains a short pre-upgrade transcript on resume without a new turn", async () => {
+		const prior = SessionManager.create(harness.cwd, temp.path());
+		prior.appendMessage(userMessage("question before upgrade"));
+		prior.appendMessage(assistantMessage("answer before upgrade"));
+		const file = prior.getSessionFile()!;
+		await prior.close();
+
+		const resumed = await start(await SessionManager.open(file, temp.path()));
+		await resumed.dispose();
+		expect(accepted).toEqual([
+			expect.objectContaining({ content: expect.stringContaining("answer before upgrade") }),
+		]);
+
+		// Once the checkpoint is persisted, reopening the same transcript does not resend it.
+		const reopened = await start(await SessionManager.open(file, temp.path()));
+		await reopened.dispose();
+		expect(accepted).toHaveLength(1);
+	});
+});
 
 describe("Hindsight retain outbox", () => {
 	it("persists a sanitized private event before acknowledging, without contacting the API", async () => {

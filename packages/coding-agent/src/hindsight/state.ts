@@ -24,7 +24,7 @@ import {
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
 import { countUserTurns, extractMessages, retentionStart } from "./transcript";
-import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
+import { type DrainResult, HindsightOutbox, type RetainInput, type TranscriptRetain } from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
 export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
@@ -33,6 +33,7 @@ const RETAIN_FLUSH_BATCH_SIZE = 16;
 const RETAIN_FLUSH_INTERVAL_MS = 5_000;
 const RETAIN_RETRY_MAX_MS = 30 * 60 * 1000;
 const MENTAL_MODEL_LOAD_TIMED_OUT = Symbol("mental-model-load-timed-out");
+const RETAIN_CHECKPOINT_ENTRY = "hindsight_retain_checkpoint";
 
 /**
  * Transcript retain requests: `auto` after a turn once `retainEveryNTurns` new turns
@@ -76,7 +77,6 @@ export interface HindsightSessionStateOptions {
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
-	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/**
 	 * When set, this entry is a subagent alias that reuses the parent's bank,
@@ -88,14 +88,8 @@ export interface HindsightSessionStateOptions {
 }
 
 /**
- * Debounced delivery of tool-initiated `retain` calls owned by one Hindsight
- * session state. Items are persisted in the {@link HindsightOutbox} before
- * `enqueue` resolves; flushes deliver every pending event for this destination,
- * including ones earlier processes left behind.
- *
- * Auto-retain (`HindsightSessionState.retainSession`) is intentionally not
- * routed through this queue — it submits a full transcript as one large item
- * and already runs `async: true` server-side.
+ * Delivers retains owned by one Hindsight session state. Tool writes and transcript
+ * snapshots share the outbox so older snapshots are submitted before newer ones.
  */
 export class HindsightRetainQueue {
 	readonly #state: HindsightSessionState;
@@ -103,6 +97,7 @@ export class HindsightRetainQueue {
 	#outbox?: HindsightOutbox;
 	#timer?: NodeJS.Timeout;
 	#flushing?: Promise<void>;
+	#delivery?: AbortController;
 	#closed = false;
 	/** Events this queue published since its last drain started. */
 	#pending = 0;
@@ -123,7 +118,7 @@ export class HindsightRetainQueue {
 			bankId: state.bankId,
 			apiToken: state.config.hindsightApiToken,
 			client: state.client,
-			ensureBank: () => ensureBankExists(state.client, state.bankId, state.config, state.banksSet),
+			ensureBank: signal => ensureBankExists(state.client, state.bankId, state.config, state.banksSet, signal),
 		});
 		return this.#outbox;
 	}
@@ -144,6 +139,18 @@ export class HindsightRetainQueue {
 			return;
 		}
 		this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
+	}
+
+	/** Publishes a transcript locally, including during teardown after tool writes stop. */
+	async enqueueTranscript(snapshot: TranscriptRetain): Promise<void> {
+		await this.#getOutbox().enqueueTranscript(snapshot);
+		this.#pending++;
+	}
+
+	/** Stops a shutdown drain without discarding undelivered writes. */
+	cancelDelivery(): void {
+		this.#pending = 0;
+		this.#delivery?.abort();
 	}
 
 	#schedule(delay: number): void {
@@ -172,22 +179,25 @@ export class HindsightRetainQueue {
 		}
 
 		this.#pending = 0;
-		this.#flushing = this.#drain();
+		this.#delivery = new AbortController();
+		this.#flushing = this.#drain(this.#delivery.signal);
 		try {
 			await this.#flushing;
 		} finally {
 			this.#flushing = undefined;
+			this.#delivery = undefined;
 		}
 	}
 
-	async #drain(): Promise<void> {
+	async #drain(signal: AbortSignal): Promise<void> {
 		const notice = (message: string) => this.#state.session.emitNotice("warning", message, HINDSIGHT_NOTICE_SOURCE);
 		let outbox: HindsightOutbox;
 		let result: DrainResult;
 		try {
 			outbox = this.#getOutbox();
-			result = await outbox.drain();
+			result = await outbox.drain(signal);
 		} catch (err) {
+			if (signal.aborted) return;
 			const errorText = err instanceof Error ? err.message : String(err);
 			logger.warn("Hindsight outbox drain failed", { bankId: this.#state.bankId, error: errorText });
 			notice(
@@ -196,6 +206,7 @@ export class HindsightRetainQueue {
 			this.#schedule(RETAIN_FLUSH_INTERVAL_MS);
 			return;
 		}
+		if (signal.aborted) return;
 		if (result.quarantined > 0) {
 			notice(
 				`${result.quarantined} Hindsight ${result.quarantined === 1 ? "memory" : "memories"} moved to ${shortenPath(outbox.quarantineDir)} (refused by the server, malformed, or undelivered for 7 days); review within 30 days.`,
@@ -260,6 +271,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
+	/** Number of user turns already published to the current destination's outbox. */
 	lastRetainedTurn: number;
 	#lastRetainedMessageIndex: number = 0;
 	#cachedTranscript: string = "";
@@ -276,13 +288,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#retainRun?: Promise<void>;
 	/** Retain requested while {@link #retainRun} is in flight; the strongest request wins. */
 	#pendingRetain?: RetainKind;
-	/** Cancels the pending `remaining` retain; see {@link retainRemainingTurns}. */
-	#remainingSignal?: AbortSignal;
-	/**
-	 * User turns the transcript already held when tracking started (a resumed or branched
-	 * session). A `remaining` retain does not count them as new: this process did not add them.
-	 */
-	#turnsAtTrackingStart = 0;
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
 	#recallGeneration = 0;
@@ -312,27 +317,63 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.config = options.config;
 		this.session = options.session;
 		this.banksSet = options.banksSet;
-		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
+		this.lastRetainedTurn = this.#readRetainCheckpoint();
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		this.aliasOf = options.aliasOf;
 		this.retainQueue = new HindsightRetainQueue(this, options.agentDir ?? getAgentDir());
-		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
-	/** User turns in the retention span of the current transcript. */
-	#currentUserTurns(): number {
+	#retainScope(): string {
+		return Bun.hash(
+			JSON.stringify([
+				this.sessionId,
+				this.config.hindsightApiUrl,
+				this.config.hindsightApiToken,
+				this.bankId,
+				this.retainTags ?? [],
+				this.config.retainMode,
+			]),
+		).toString(16);
+	}
+
+	#readRetainCheckpoint(): number {
 		const manager = this.session.sessionManager;
 		const entries = manager?.getEntries?.();
 		if (!entries) return 0;
-		return countUserTurns(entries, retentionStart(entries, manager.getHeader?.()));
+		const scope = this.#retainScope();
+		for (let i = entries.length - 1, start = retentionStart(entries, manager.getHeader?.()); i >= start; i--) {
+			const entry = entries[i];
+			if (entry?.type !== "custom" || entry.customType !== RETAIN_CHECKPOINT_ENTRY) continue;
+			const data: unknown = entry.data;
+			if (
+				data &&
+				typeof data === "object" &&
+				"scope" in data &&
+				data.scope === scope &&
+				"userTurns" in data &&
+				typeof data.userTurns === "number" &&
+				Number.isSafeInteger(data.userTurns) &&
+				data.userTurns >= 0
+			) {
+				return data.userTurns;
+			}
+		}
+		return 0;
+	}
+
+	#recordRetainCheckpoint(scope: string, userTurns: number): void {
+		if (scope !== this.#retainScope()) return;
+		this.session.sessionManager.appendCustomEntry(RETAIN_CHECKPOINT_ENTRY, { scope, userTurns });
+		this.lastRetainedTurn = userTurns;
 	}
 
 	setSessionId(sessionId: string): void {
 		if (this.sessionId !== sessionId) this.#recallGeneration++;
 		this.sessionId = sessionId;
+		this.lastRetainedTurn = this.#readRetainCheckpoint();
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
@@ -340,13 +381,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	resetConversationTracking(): void {
 		this.#recallGeneration++;
-		this.lastRetainedTurn = 0;
+		this.lastRetainedTurn = this.#readRetainCheckpoint();
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
-		this.#turnsAtTrackingStart = this.#currentUserTurns();
 	}
 
 	/**
@@ -374,6 +414,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await this.retainQueue.enqueue(toolCallId, items);
 	}
 
+	/** Delivers queued tool memories and transcripts to this state's Hindsight bank. */
 	async flushRetainQueue(): Promise<void> {
 		await this.retainQueue.flush();
 	}
@@ -423,14 +464,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Sends the transcript. `windowTurns` sizes the chunk in `last-turn` mode (default
-	 * `retainEveryNTurns + retainOverlapTurns`); `signal` cancels a retain that has not
-	 * been sent yet.
+	 * Publishes a transcript to the outbox. `windowTurns` sizes the chunk in `last-turn`
+	 * mode (default `retainEveryNTurns + retainOverlapTurns`).
 	 */
-	async retainSession(
-		messages: HindsightMessage[],
-		options: { windowTurns?: number; signal?: AbortSignal } = {},
-	): Promise<void> {
+	async retainSession(messages: HindsightMessage[], options: { windowTurns?: number } = {}): Promise<void> {
 		const retainedAt = new Date();
 		const sourceTimestamp = this.#sessionSourceTimestamp() ?? retainedAt;
 		const retainFullWindow = this.config.retainMode === "full-session";
@@ -459,25 +496,23 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} else {
 			const windowTurns = options.windowTurns ?? this.config.retainEveryNTurns + this.config.retainOverlapTurns;
 			const target = sliceLastTurnsByUserBoundary(messages, windowTurns);
-			documentId = `${this.sessionId}-${retainedAt.getTime()}`;
 			this.#lastRetainedMessageIndex = 0;
 			this.#cachedTranscript = "";
 			this.#lastRetainedPrefixKey = "";
 			const { transcript: windowTranscript } = prepareRetentionTranscript(target, true, { includeTimestamps: true });
 			if (!windowTranscript) return;
 			transcript = windowTranscript;
+			// A crash between publishing and checkpointing must not create another document on resume.
+			documentId = `${this.sessionId}-${Bun.hash(transcript).toString(16)}`;
 		}
 
-		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		options.signal?.throwIfAborted();
-		await this.client.retain(this.bankId, transcript, {
+		await this.retainQueue.enqueueTranscript({
+			sessionId: this.sessionId,
+			content: transcript,
 			documentId,
 			context: this.config.retainContext,
-			metadata: { session_id: this.sessionId },
 			tags: this.retainTags,
 			timestamp: sourceTimestamp,
-			async: true,
-			signal: options.signal,
 		});
 		if (nextCachedTranscript !== undefined) {
 			this.#cachedTranscript = nextCachedTranscript;
@@ -488,10 +523,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Single-flight entry for transcript retains. At most one retain runs per session;
-	 * requests arriving meanwhile coalesce into one follow-up that re-reads the session
-	 * when it starts, so it carries the latest turns. A stronger request (forced over
-	 * remaining over auto) wins over a pending weaker one. Resolves once the queue drains.
+	 * Single-flight publication. Requests arriving during an outbox write coalesce
+	 * into one follow-up carrying the latest turns. A stronger request (forced over
+	 * remaining over auto) wins over a pending weaker one.
 	 */
 	#requestRetain(kind: RetainKind): Promise<void> {
 		if (!this.#pendingRetain || RETAIN_KIND_RANK[kind] > RETAIN_KIND_RANK[this.#pendingRetain]) {
@@ -516,36 +550,26 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 	}
 
-	/**
-	 * `auto`: retains once `retainEveryNTurns` user turns arrived since the last retain.
-	 * `remaining`: retains any turns this process added since then, in `last-turn` mode
-	 * only those plus the configured overlap.
-	 */
+	/** Publishes once the interval is due, or at shutdown whenever any turns remain. */
 	async #retainIfDue(kind: "auto" | "remaining"): Promise<void> {
 		if (!this.config.autoRetain) return;
-		const signal = kind === "remaining" ? this.#remainingSignal : undefined;
-		if (signal?.aborted) return;
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		const manager = this.session.sessionManager;
 		const entries = manager.getEntries();
 		const start = retentionStart(entries, manager.getHeader?.());
 		const userTurns = countUserTurns(entries, start);
-		const newTurns =
-			kind === "remaining"
-				? userTurns - Math.max(this.lastRetainedTurn, this.#turnsAtTrackingStart)
-				: userTurns - this.lastRetainedTurn;
+		const newTurns = userTurns - this.lastRetainedTurn;
 		if (newTurns < (kind === "remaining" ? 1 : this.config.retainEveryNTurns)) return;
 		const messages = extractMessages(entries, start);
 		if (messages.length === 0) return;
+		const scope = this.#retainScope();
 
 		try {
-			await this.retainSession(
-				messages,
-				kind === "remaining" ? { windowTurns: newTurns + this.config.retainOverlapTurns, signal } : undefined,
-			);
-			this.lastRetainedTurn = userTurns;
+			await this.retainSession(messages, { windowTurns: newTurns + this.config.retainOverlapTurns });
+			this.#recordRetainCheckpoint(scope, userTurns);
+			if (kind === "auto") void this.flushRetainQueue();
 			if (this.config.debug) {
-				logger.debug("Hindsight: auto-retain succeeded", {
+				logger.debug("Hindsight: auto-retain queued", {
 					providerSessionId: this.sessionId,
 					bankId: this.bankId,
 					kind,
@@ -554,7 +578,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				});
 			}
 		} catch (err) {
-			if (signal?.aborted) return;
 			logger.warn("Hindsight: auto-retain failed", {
 				providerSessionId: this.sessionId,
 				bankId: this.bankId,
@@ -564,20 +587,18 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/** `/memory enqueue`: rebuild retention for the current session, after any in-flight retain settles. */
-	forceRetainCurrentSession(): Promise<void> {
-		return this.#requestRetain("forced");
+	async forceRetainCurrentSession(): Promise<void> {
+		await this.#requestRetain("forced");
+		await this.flushRetainQueue();
 	}
 
 	/**
-	 * Session end: retains the user turns added since the last auto-retain. Auto-retain waits
-	 * for `retainEveryNTurns` new turns, so without this a session shorter than that never
-	 * reaches the bank and a longer one loses its last turns. Honors `autoRetain`; subagent
-	 * aliases, which never auto-retain, do nothing. Aborting `signal` cancels the retain,
-	 * also mid-request.
+	 * Publishes unsaved turns before shutdown. A persisted checkpoint also lets resumed
+	 * transcripts pick up turns earlier processes never queued. Subagent aliases and
+	 * sessions with auto-retain disabled do not publish.
 	 */
-	retainRemainingTurns(signal?: AbortSignal): Promise<void> {
+	retainRemainingTurns(): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
-		this.#remainingSignal = signal;
 		return this.#requestRetain("remaining");
 	}
 
@@ -592,11 +613,17 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// rebuild could never recover an upstream document that was deleted or a
 		// previous async retain that never materialized.
 		this.#lastRetainedMessageIndex = 0;
+		const scope = this.#retainScope();
+		const userTurns = messages.filter(m => m.role === "user").length;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
 		try {
-			await this.retainSession(messages);
-			this.lastRetainedTurn = messages.filter(m => m.role === "user").length;
+			await this.retainSession(messages, {
+				windowTurns:
+					Math.max(this.config.retainEveryNTurns, userTurns - this.lastRetainedTurn) +
+					this.config.retainOverlapTurns,
+			});
+			this.#recordRetainCheckpoint(scope, userTurns);
 		} catch (err) {
 			logger.warn("Hindsight: forced retain failed", {
 				providerSessionId: this.sessionId,

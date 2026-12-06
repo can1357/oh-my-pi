@@ -4,11 +4,14 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 
 function retainHarness(timestamp: string) {
+	const temp = TempDir.createSync("@hindsight-timestamps-");
+	tempDirs.push(temp);
 	const items: { content: string; timestamp: string }[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (_url, init) => {
@@ -20,6 +23,7 @@ function retainHarness(timestamp: string) {
 	const sessionId = "sess-ts";
 	const entries = conversationEntries();
 	const state = new HindsightSessionState({
+		agentDir: temp.path(),
 		sessionId,
 		client: new HindsightApi({ baseUrl: "http://hindsight.local" }),
 		bankId: "personal",
@@ -34,7 +38,14 @@ function retainHarness(timestamp: string) {
 		} as object as AgentSession,
 		banksSet: new Set(["personal"]),
 	});
-	return { items, entries, retain: () => state.retainSession(extractMessages(entries)) };
+	return {
+		items,
+		entries,
+		async retain() {
+			await state.retainSession(extractMessages(entries));
+			await state.flushRetainQueue();
+		},
+	};
 }
 
 function expectSameInstant(actual: unknown, isoUtc: string): void {
@@ -104,9 +115,12 @@ function conversationEntries(): SessionEntry[] {
 	] as SessionEntry[];
 }
 
+const tempDirs: TempDir[] = [];
+
 describe("Hindsight conversation source timestamps", () => {
-	afterEach(() => {
+	afterEach(async () => {
 		vi.restoreAllMocks();
+		await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 	});
 
 	it("keeps user/assistant SessionEntry timestamps and drops thinking/tool entries", () => {

@@ -55,7 +55,6 @@ export const hindsightBackend: MemoryBackend = {
 					config: parent.config,
 					session,
 					banksSet: parent.banksSet,
-					lastRetainedTurn: 0,
 					hasRecalledForFirstTurn: true,
 					aliasOf: parent,
 				}),
@@ -130,7 +129,6 @@ export const hindsightBackend: MemoryBackend = {
 		const state = session?.getHindsightSessionState();
 		const primary = state?.aliasOf ? undefined : state;
 		if (!primary) return;
-		await primary.flushRetainQueue();
 		await primary.forceRetainCurrentSession();
 	},
 
@@ -339,7 +337,6 @@ async function installPrimaryState(
 		config,
 		session,
 		banksSet,
-		lastRetainedTurn: 0,
 		hasRecalledForFirstTurn: false,
 	});
 

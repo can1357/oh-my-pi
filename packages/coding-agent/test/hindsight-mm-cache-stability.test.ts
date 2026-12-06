@@ -57,7 +57,6 @@ describe("HindsightSessionState mental-model freeze", () => {
 				sessionManager: { getEntries: () => [] },
 			} as never,
 			banksSet: new Set(),
-			lastRetainedTurn: 0,
 			hasRecalledForFirstTurn: false,
 		});
 		return { state, listeners, listMentalModels };
@@ -103,7 +102,6 @@ describe("SessionMemory mental-model boundary reload", () => {
 			config: makeConfig(),
 			session: stateSession as never,
 			banksSet: new Set(),
-			lastRetainedTurn: 0,
 			hasRecalledForFirstTurn: false,
 		});
 		const publishBoundary = async (commitIf?: () => boolean) => {
@@ -208,7 +206,6 @@ describe("SessionMemory mental-model boundary reload", () => {
 			config: makeConfig(),
 			session: stateSession as never,
 			banksSet: new Set(["b"]),
-			lastRetainedTurn: 0,
 			hasRecalledForFirstTurn: false,
 		});
 

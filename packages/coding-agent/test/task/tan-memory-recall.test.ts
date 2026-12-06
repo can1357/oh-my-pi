@@ -125,16 +125,21 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 		await realStart.call(hindsightBackend, options);
 		(options.session.sessionId.includes(":tan:") ? cloneStarted : parentStarted).resolve();
 	});
-	const settings = Settings.isolated({
-		"async.enabled": true,
-		"marketplace.autoUpdate": "off",
-		"compaction.enabled": false,
-		"task.enableLsp": false,
-		"memory.backend": "hindsight",
-		"hindsight.apiUrl": apiUrl,
-		"hindsight.autoRecall": false,
-		"hindsight.mentalModelsEnabled": false,
-		"hindsight.retainEveryNTurns": 1,
+	const settings = await Settings.loadIsolated({
+		inMemory: true,
+		cwd: dir.path(),
+		agentDir: dir.path(),
+		overrides: {
+			"async.enabled": true,
+			"marketplace.autoUpdate": "off",
+			"compaction.enabled": false,
+			"task.enableLsp": false,
+			"memory.backend": "hindsight",
+			"hindsight.apiUrl": apiUrl,
+			"hindsight.autoRecall": false,
+			"hindsight.mentalModelsEnabled": false,
+			"hindsight.retainEveryNTurns": 1,
+		},
 	});
 	try {
 		const parent = await createParent(dir, auth, settings);

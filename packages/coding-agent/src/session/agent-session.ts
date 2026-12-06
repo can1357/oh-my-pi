@@ -7721,27 +7721,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/**
-	 * Retains the turns Hindsight's auto-retain left behind (it waits for `retainEveryNTurns`
-	 * new turns). Bounded like Mnemopi's consolidation, by default the interactive shutdown
-	 * budget, so an unreachable server cannot hold the exit; a retain past the deadline is
-	 * cancelled rather than sent late.
-	 */
-	async #retainHindsightRemainder(
+	/** Delivers the outbox within the shutdown budget, after the last turns are durable. */
+	async #finishHindsight(
 		state: HindsightSessionState | undefined,
 		timeoutMs = SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 	): Promise<void> {
 		if (!state) return;
-		const cancel = new AbortController();
+		await state.retainRemainingTurns();
 		try {
 			await withTimeout(
-				state.retainRemainingTurns(cancel.signal),
+				state.flushRetainQueue(),
 				timeoutMs,
-				"Timed out retaining the last Hindsight turns during dispose",
+				"Timed out delivering the Hindsight outbox during dispose",
 			);
 		} catch (error) {
-			cancel.abort();
-			logger.warn("Session dispose: Hindsight final retain did not finish", { error: String(error) });
+			state.retainQueue.cancelDelivery();
+			logger.warn("Session dispose: Hindsight outbox delivery deferred", { error: String(error) });
 		}
 	}
 
@@ -7823,7 +7818,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
-			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
 		]);
@@ -7840,10 +7834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#movedFromEmptySessionFile = undefined;
 		this.#closeAllProviderSessions("dispose");
 		this.#maintenance.cancelSpeculation();
-		// Detach before the drain so a late agent_end starts no auto-retain and the tool-retain
-		// queue takes no more items. The final retain below still runs on this disposed state:
-		// the transcript retain path must not require the session to own the state or the queue
-		// to be open (hindsight-auto-retain.test.ts pins this).
+		// Stop new auto-retains and tool writes before draining the last turn.
 		this.setHindsightSessionState(undefined);
 		hindsightState?.dispose();
 
@@ -7876,8 +7867,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Keep that wave alive through this session's process teardown, including
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
-		// After the drain, so a turn the dispose cut off is retained with its last message.
-		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
+		// Capture any turn that finished unwinding; the deadline only limits delivery.
+		await this.#finishHindsight(hindsightState, options.mnemopiConsolidateTimeoutMs);
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.

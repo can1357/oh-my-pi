@@ -105,7 +105,7 @@ describe("memory thread service", () => {
 		expect(retainBatch).toHaveBeenCalledTimes(1);
 		const [bankId, items, options] = retainBatch.mock.calls[0] ?? [];
 		expect(bankId).toBe("main-bank");
-		expect(options).toEqual({ async: true });
+		expect(options?.async).toBe(true);
 		expect(items).toHaveLength(1);
 		expect(items?.[0]).toMatchObject({
 			content: "worker fact",

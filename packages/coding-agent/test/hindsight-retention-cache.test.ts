@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
@@ -10,11 +10,11 @@ const bankId = "test-bank";
 
 function sessionState(stored: HindsightMessage[] = []) {
 	const client = new HindsightApi({ baseUrl: "http://localhost" });
-	spyOn(client, "createBank").mockResolvedValue({});
-	const retain = spyOn(client, "retain").mockResolvedValue({});
+	const retain = vi.fn<(content: string) => void>();
 	const session = {
 		sessionId,
 		sessionManager: {
+			appendCustomEntry: () => "",
 			getEntries: () =>
 				stored.map(({ role, content }) => ({
 					type: "message",
@@ -30,6 +30,10 @@ function sessionState(stored: HindsightMessage[] = []) {
 		config: hindsightConfig(),
 		banksSet: new Set(),
 	});
+	vi.spyOn(state.retainQueue, "enqueueTranscript").mockImplementation(async snapshot => {
+		retain(snapshot.content);
+	});
+	vi.spyOn(state, "flushRetainQueue").mockResolvedValue();
 	return { state, retain };
 }
 
@@ -77,10 +81,10 @@ describe("Hindsight incremental full-session retention cache", () => {
 		expect(retain).toHaveBeenCalledTimes(1);
 		await state.retainSession(after);
 		expect(retain).toHaveBeenCalledTimes(2);
-		expect(retain.mock.calls[1]?.slice(0, 2)).toEqual([bankId, blocks.join("\n\n")]);
+		expect(retain.mock.calls[1]?.[0]).toBe(blocks.join("\n\n"));
 		if (after.length < before.length) {
 			await state.retainSession([...after, ...messages("new branch")]);
-			expect(retain.mock.calls[2]?.[1]).toBe([...blocks, u("new branch")].join("\n\n"));
+			expect(retain.mock.calls[2]?.[0]).toBe([...blocks, u("new branch")].join("\n\n"));
 		}
 	});
 
@@ -88,10 +92,7 @@ describe("Hindsight incremental full-session retention cache", () => {
 		const { state, retain } = sessionState(first);
 		await state.retainSession(first);
 		await state.forceRetainCurrentSession();
-		expect(retain.mock.calls.map(([id, transcript]) => [id, transcript])).toEqual([
-			[bankId, firstBlocks.join("\n\n")],
-			[bankId, firstBlocks.join("\n\n")],
-		]);
+		expect(retain.mock.calls.flat()).toEqual([firstBlocks.join("\n\n"), firstBlocks.join("\n\n")]);
 	});
 
 	it("rebuilds when only the retained prefix timestamp changes", async () => {
@@ -102,8 +103,8 @@ describe("Hindsight incremental full-session retention cache", () => {
 		await state.retainSession([{ ...question, timestamp: original }, answer]);
 		await state.retainSession([{ ...question, timestamp: revised }, answer, ...messages("next")]);
 		expect(retain).toHaveBeenCalledTimes(2);
-		expect(retain.mock.calls[0]?.[1]).toContain(`[timestamp: ${original}]`);
-		const transcript = retain.mock.calls[1]?.[1];
+		expect(retain.mock.calls[0]?.[0]).toContain(`[timestamp: ${original}]`);
+		const transcript = retain.mock.calls[1]?.[0];
 		expect(transcript).toContain(`[timestamp: ${revised}]`);
 		expect(transcript).not.toContain(original);
 		expect(transcript).toEndWith(u("next"));

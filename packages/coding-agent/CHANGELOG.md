@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed Hindsight losing the last turns when a session closes before the server responds or resumes without a new prompt. Unsaved turns are queued on disk and delivery retries from the next session using the same Hindsight destination ([#22024](https://github.com/can1357/oh-my-pi/issues/22024))
 - Fixed `/tree` indenting an unbranched conversation as if it had branches when the only other branches hold entries the current filter hides (such as model-usage records)
 - Fixed memory growing with every tool call in a long session: tool cards removed from the transcript (compaction, session switch, fork, resume, a closed subagent view) are now released ([#22013](https://github.com/can1357/oh-my-pi/pull/22013) by [@H4vC](https://github.com/H4vC))
 - Fixed finished bash runs staying in memory for the whole session through their transcript results ([#22014](https://github.com/can1357/oh-my-pi/pull/22014) by [@H4vC](https://github.com/H4vC))

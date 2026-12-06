@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type {
-	BankProfileResponse,
-	CreateBankOptions,
-	RetainOptions,
-	RetainResponse,
-} from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import type { TranscriptRetain } from "@oh-my-pi/pi-coding-agent/hindsight/outbox";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -13,24 +8,16 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 
-/** Retain stub whose calls block until the test releases them, tracking overlap. */
-class GatedHindsightApi extends HindsightApi {
-	calls: { transcript: string; options?: RetainOptions }[] = [];
+/** Local outbox publisher whose writes block until released, tracking overlap. */
+class GatedPublisher {
+	calls: TranscriptRetain[] = [];
 	inFlight = 0;
 	maxInFlight = 0;
 	#gates: PromiseWithResolvers<void>[] = [];
 	blocking = false;
 
-	constructor() {
-		super({ baseUrl: "http://localhost" });
-	}
-
-	override async createBank(_bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
-		return {};
-	}
-
-	override async retain(_bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
-		this.calls.push({ transcript, options });
+	async publish(snapshot: TranscriptRetain): Promise<void> {
+		this.calls.push(snapshot);
 		this.inFlight++;
 		this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
 		try {
@@ -39,7 +26,6 @@ class GatedHindsightApi extends HindsightApi {
 				this.#gates.push(gate);
 				await gate.promise;
 			}
-			return {};
 		} finally {
 			this.inFlight--;
 		}
@@ -50,8 +36,7 @@ class GatedHindsightApi extends HindsightApi {
 	}
 }
 
-/** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
-function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
+function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState) {
 	const entries: unknown[] = [];
 	let turn = 0;
 	const addTurn = () => {
@@ -62,11 +47,10 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
 		});
 	};
-	for (let i = 0; i < priorTurns; i++) addTurn();
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	let owner: HindsightSessionState | undefined;
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager: { getEntries: () => entries, appendCustomEntry: () => "" },
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -74,10 +58,10 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		getHindsightSessionState: () => owner,
 		emitNotice: () => {},
 	} as object as AgentSession;
-	const client = new GatedHindsightApi();
+	const publisher = new GatedPublisher();
 	const state = new HindsightSessionState({
 		sessionId: "sess",
-		client,
+		client: new HindsightApi({ baseUrl: "http://localhost" }),
 		bankId: "bank",
 		config: hindsightConfig({ bankId: null, scoping: "global", ...overrides }),
 		aliasOf,
@@ -85,10 +69,11 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 		banksSet: new Set<string>(),
 	});
 	owner = state;
+	vi.spyOn(state.retainQueue, "enqueueTranscript").mockImplementation(snapshot => publisher.publish(snapshot));
 	const flush = vi.spyOn(state.retainQueue, "flush").mockResolvedValue();
 	state.attachSessionListeners();
 	return {
-		client,
+		publisher,
 		state,
 		flush,
 		addTurn,
@@ -106,11 +91,7 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 const yieldedPause: AgentSessionEvent = { type: "agent_pause", messages: [], yielded: true, awaiting: true };
 const agentEnd: AgentSessionEvent = { type: "agent_end", messages: [] };
 
-/**
- * Listeners fire retains without exposing a promise; one macrotask turn drains every
- * microtask they chain (the stub resolves immediately unless gated), so this waits on
- * no wall-clock duration.
- */
+// Listener publication is fire-and-forget; the gated publisher never waits on disk or a server.
 const settle = () => Bun.sleep(0);
 
 afterEach(() => {
@@ -123,23 +104,22 @@ describe("Hindsight auto-retain triggers", () => {
 		h.addTurn();
 		h.emit({ type: "agent_pause", messages: [], yielded: false, awaiting: false });
 		await settle();
-		expect(h.client.calls).toHaveLength(0);
+		expect(h.publisher.calls).toHaveLength(0);
 		expect(h.flush).not.toHaveBeenCalled();
 
 		h.emit(yieldedPause);
 		await settle();
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).toContain("question 1");
-		expect(h.flush).toHaveBeenCalledTimes(1);
+		expect(h.publisher.calls).toHaveLength(1);
+		expect(h.publisher.calls[0].content).toContain("question 1");
 
 		h.emit(agentEnd);
 		await settle();
-		expect(h.client.calls).toHaveLength(1);
+		expect(h.publisher.calls).toHaveLength(1);
 	});
 
 	it("coalesces triggers during an in-flight retain into one follow-up carrying the latest turn", async () => {
 		const h = makeHarness();
-		h.client.blocking = true;
+		h.publisher.blocking = true;
 		h.addTurn();
 		h.emit(yieldedPause);
 		await settle();
@@ -151,35 +131,35 @@ describe("Hindsight auto-retain triggers", () => {
 		h.emit(agentEnd);
 		await settle();
 
-		h.client.blocking = false;
-		h.client.release();
+		h.publisher.blocking = false;
+		h.publisher.release();
 		await settle();
 
-		expect(h.client.maxInFlight).toBe(1);
-		expect(h.client.calls).toHaveLength(2);
-		expect(h.client.calls[1].transcript).toContain("question 3");
+		expect(h.publisher.maxInFlight).toBe(1);
+		expect(h.publisher.calls).toHaveLength(2);
+		expect(h.publisher.calls[1].content).toContain("question 3");
 	});
 
 	it("serializes /memory enqueue behind an in-flight auto-retain and resends the full transcript", async () => {
 		const h = makeHarness();
-		h.client.blocking = true;
+		h.publisher.blocking = true;
 		h.addTurn();
 		h.emit(yieldedPause);
 		await settle();
 
 		const forced = h.state.forceRetainCurrentSession();
 		await settle();
-		expect(h.client.calls).toHaveLength(1);
+		expect(h.publisher.calls).toHaveLength(1);
 
-		h.client.blocking = false;
-		h.client.release();
+		h.publisher.blocking = false;
+		h.publisher.release();
 		await forced;
 
-		expect(h.client.maxInFlight).toBe(1);
-		expect(h.client.calls).toHaveLength(2);
-		// No new messages since the auto-retain: the forced run still rebuilds from scratch.
-		expect(h.client.calls[1].transcript).toBe(h.client.calls[0].transcript);
-		expect(h.state.lastRetainedTurn).toBe(1);
+		expect(h.publisher.maxInFlight).toBe(1);
+		expect(h.publisher.calls.map(call => call.content)).toEqual([
+			expect.stringContaining("question 1"),
+			expect.stringContaining("question 1"),
+		]);
 	});
 });
 
@@ -191,18 +171,18 @@ describe("Hindsight retain at session end", () => {
 		h.addTurn();
 		h.emit(agentEnd);
 		await settle();
-		expect(h.client.calls).toHaveLength(0);
+		expect(h.publisher.calls).toHaveLength(0);
 
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).toContain("question 1");
-		expect(h.client.calls[0].transcript).toContain("question 2");
-		expect(h.client.calls[0].options?.documentId).toBe("sess");
-		expect(h.state.lastRetainedTurn).toBe(2);
+		expect(h.publisher.calls).toHaveLength(1);
+		expect(h.publisher.calls[0]).toMatchObject({
+			content: expect.stringMatching(/question 1[\s\S]*question 2/),
+			documentId: "sess",
+		});
 
 		// Nothing new since: a second request sends nothing.
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(1);
+		expect(h.publisher.calls).toHaveLength(1);
 	});
 
 	it("still retains after the session detached and disposed the state", async () => {
@@ -212,11 +192,10 @@ describe("Hindsight retain at session end", () => {
 		h.detach();
 		h.emit(agentEnd);
 		await settle();
-		expect(h.client.calls).toHaveLength(0);
+		expect(h.publisher.calls).toHaveLength(0);
 
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).toContain("question 1");
+		expect(h.publisher.calls[0]?.content).toContain("question 1");
 	});
 
 	it("retains the turns after the last auto-retain into the same document", async () => {
@@ -226,20 +205,19 @@ describe("Hindsight retain at session end", () => {
 			h.emit(agentEnd);
 			await settle();
 		}
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).not.toContain("question 4");
+		expect(h.publisher.calls[0]?.content).not.toContain("question 4");
 
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(2);
-		expect(h.client.calls[1].transcript).toContain("question 1");
-		expect(h.client.calls[1].transcript).toContain("question 4");
-		expect(h.client.calls[1].options?.documentId).toBe("sess");
-		expect(h.state.lastRetainedTurn).toBe(4);
+		expect(h.publisher.calls).toHaveLength(2);
+		expect(h.publisher.calls[1]).toMatchObject({
+			content: expect.stringMatching(/question 1[\s\S]*question 4/),
+			documentId: "sess",
+		});
 	});
 
 	it("waits for an in-flight auto-retain and then sends the turns it missed", async () => {
 		const h = makeHarness({ retainEveryNTurns: 1 });
-		h.client.blocking = true;
+		h.publisher.blocking = true;
 		h.addTurn();
 		h.emit(agentEnd);
 		await settle();
@@ -247,22 +225,22 @@ describe("Hindsight retain at session end", () => {
 
 		const remaining = h.state.retainRemainingTurns();
 		await settle();
-		expect(h.client.calls).toHaveLength(1);
+		expect(h.publisher.calls).toHaveLength(1);
 
-		h.client.blocking = false;
-		h.client.release();
+		h.publisher.blocking = false;
+		h.publisher.release();
 		await remaining;
 
-		expect(h.client.maxInFlight).toBe(1);
-		expect(h.client.calls).toHaveLength(2);
-		expect(h.client.calls[1].transcript).toContain("question 2");
+		expect(h.publisher.maxInFlight).toBe(1);
+		expect(h.publisher.calls).toHaveLength(2);
+		expect(h.publisher.calls[1].content).toContain("question 2");
 	});
 
 	it("does nothing with autoRetain off", async () => {
 		const h = makeHarness({ retainEveryNTurns: 3, autoRetain: false });
 		h.addTurn();
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(0);
+		expect(h.publisher.calls).toHaveLength(0);
 	});
 
 	it("does nothing for a subagent alias", async () => {
@@ -270,7 +248,7 @@ describe("Hindsight retain at session end", () => {
 		const h = makeHarness({ retainEveryNTurns: 3 }, parent.state);
 		h.addTurn();
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(0);
+		expect(h.publisher.calls).toHaveLength(0);
 	});
 
 	it("in last-turn mode sends only the turns after the last auto-retain, plus the overlap", async () => {
@@ -280,43 +258,11 @@ describe("Hindsight retain at session end", () => {
 			h.emit(agentEnd);
 			await settle();
 		}
-		expect(h.client.calls).toHaveLength(1);
+		expect(h.publisher.calls).toHaveLength(1);
 
 		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(2);
-		expect(h.client.calls[1].transcript).toContain("question 4");
-		expect(h.client.calls[1].transcript).not.toContain("question 3");
-	});
-
-	it("does not resend a resumed transcript that gained no turns", async () => {
-		const h = makeHarness({ retainEveryNTurns: 3 }, undefined, 2);
-		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(0);
-
-		// One new turn: the whole transcript goes, since the earlier turns may never have.
-		h.addTurn();
-		await h.state.retainRemainingTurns();
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.client.calls[0].transcript).toContain("question 1");
-		expect(h.client.calls[0].transcript).toContain("question 3");
-	});
-
-	it("drops a final retain whose signal aborted while it waited", async () => {
-		const h = makeHarness({ retainEveryNTurns: 1 });
-		h.client.blocking = true;
-		h.addTurn();
-		h.emit(agentEnd);
-		await settle();
-		h.addTurn();
-
-		const cancel = new AbortController();
-		const remaining = h.state.retainRemainingTurns(cancel.signal);
-		cancel.abort();
-		h.client.blocking = false;
-		h.client.release();
-		await remaining;
-
-		expect(h.client.calls).toHaveLength(1);
-		expect(h.state.lastRetainedTurn).toBe(1);
+		expect(h.publisher.calls).toHaveLength(2);
+		expect(h.publisher.calls[1].content).toContain("question 4");
+		expect(h.publisher.calls[1].content).not.toContain("question 3");
 	});
 });
