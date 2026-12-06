@@ -369,7 +369,8 @@ function userTurnParts(payload: unknown): unknown[] | undefined {
 
 /**
  * The source as Gemini can receive it: a social post's video is downloaded to a
- * temp file (removed through `cleanup`) and probed like a local video.
+ * temp file (removed through `cleanup`) and then handled like a local video,
+ * its duration probed only when it decides agentic processing.
  */
 async function attachableSource(
 	source: VideoQuestionSource,
@@ -382,15 +383,7 @@ async function attachableSource(
 	cleanup.push(() => dir.remove());
 	const absolutePath = await resolveSocialVideo(source.post, dir.path(), FILES_API_MAX_BYTES, signal, deps.social);
 	const { size } = await fs.stat(absolutePath);
-	// Duration only steers long videos to agentic processing; a missing ffprobe just keeps them static.
-	const durationSec = await probeVideo(absolutePath, signal).then(
-		meta => meta.durationSec,
-		error => {
-			if (error instanceof VideoError) return undefined;
-			throw error;
-		},
-	);
-	return { kind: "file", absolutePath, sizeBytes: size, durationSec };
+	return { kind: "file", absolutePath, sizeBytes: size };
 }
 
 /**
