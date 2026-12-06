@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added UncensoredLabs (`uncensoredlabs`) with abliterated and standard open-weight models, live model discovery from `https://uncensoredlabs.dev/v1/models`, and `/login uncensoredlabs` (`UNCENSOREDLABS_API_KEY`) ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
