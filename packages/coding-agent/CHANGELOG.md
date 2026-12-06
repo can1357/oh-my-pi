@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `--no-web-search` to turn off the `web_search` tool for a run ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
