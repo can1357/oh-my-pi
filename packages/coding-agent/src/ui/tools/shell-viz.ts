@@ -58,9 +58,15 @@ export function presentShellScript(
 /**
  * Present a live run or a stored trace. Output is attached by the caller so an
  * output-only result need not reduce the journal or re-render its source.
+ * `live` is the run the caller holds for `trace`: the trace's own binding is
+ * weak, so a caller that must keep presenting the run keeps it.
  */
-export function presentShellTrace(trace: ShellTrace, preferences: ShellVizPreferences, partial: boolean): ShellFrame {
-	const live = attachedShellVisualization(trace);
+export function presentShellTrace(
+	trace: ShellTrace,
+	preferences: ShellVizPreferences,
+	partial: boolean,
+	live: RunTrace | undefined = attachedShellVisualization(trace),
+): ShellFrame {
 	const owner: FrameOwner = live ?? trace;
 	const revision = live?.version();
 	const options = shellPresentationOptions(preferences, trace, true);
