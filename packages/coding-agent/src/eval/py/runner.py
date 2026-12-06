@@ -1995,50 +1995,144 @@ async def _exec_source_async(
 
 
 _STDLIB_ASYNCIO_RUN = asyncio.run
-# A blocking lock wait wakes for SIGINT on POSIX but not on Windows, where the
+# From Python 3.14 the stdlib takes any awaitable, before only coroutines.
+_ASYNCIO_RUN_TAKES_AWAITABLES = sys.version_info >= (3, 14)
+# A blocking wait wakes for SIGINT on POSIX but not on Windows, where the
 # interrupt handler runs only once the main thread executes bytecode again.
 _ASYNCIO_RUN_POLL_SECONDS = 0.1 if os.name == "nt" else None
+# How long an interrupted call may go on before KeyboardInterrupt is raised in
+# its worker, and again after each further such wait. The host ends the kernel
+# when a cell has not settled 5 s after its interrupt.
+_ASYNCIO_RUN_STOP_SECONDS = 1.0
+
+
+def _raise_keyboard_interrupt_in(thread: int) -> None:
+    """Raise ``KeyboardInterrupt`` in ``thread`` when it next runs bytecode."""
+    try:
+        import ctypes
+
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    except (ImportError, AttributeError):
+        return  # not CPython: the host ends the kernel if the call never stops
+    set_async_exc(ctypes.c_ulong(thread), ctypes.py_object(KeyboardInterrupt))
+
+
+def _call_soon_in(loop: asyncio.AbstractEventLoop, callback: Callable[[], Any]) -> None:
+    try:
+        loop.call_soon_threadsafe(callback)
+    except RuntimeError:
+        pass  # the worker loop already closed
 
 
 class _OffloadedAsyncioRun:
-    """One ``asyncio.run`` call a cell made, running on a worker thread."""
+    """One ``asyncio.run`` call a cell made, run by a worker thread.
 
-    __slots__ = ("lock", "done", "task", "cancelled", "result", "error")
+    The cell waits on ``done``, not on the thread: an interrupted
+    ``Thread.join`` can mark a live thread stopped (CPython before 3.13).
+    """
 
-    def __init__(self) -> None:
+    __slots__ = (
+        "main",
+        "kwargs",
+        "tracked",
+        "lock",
+        "done",
+        "started",
+        "cancelled",
+        "thread",
+        "task",
+        "result",
+        "error",
+    )
+
+    def __init__(self, main: Any, kwargs: dict) -> None:
+        self.main = main
+        self.kwargs = kwargs
+        # ``track`` awaits whatever the stdlib accepts, so an interrupt can
+        # cancel it; anything else meets the stdlib's own validation.
+        self.tracked = asyncio.iscoroutine(main) or (_ASYNCIO_RUN_TAKES_AWAITABLES and inspect.isawaitable(main))
         self.lock = threading.Lock()
         self.done = threading.Event()
-        self.task: asyncio.Task | None = None
-        self.cancelled = False
+        self.started = False  # the worker took the call: an interrupted cell waits for ``done``
+        self.cancelled = False  # the cell was interrupted
+        self.thread: int | None = None  # the worker, while inside the stdlib call
+        self.task: asyncio.Task | None = None  # the worker loop's main task
         self.result: Any = None
         self.error: BaseException | None = None
 
-    async def track(self, main: Any) -> Any:
-        """Await coroutine ``main`` in the worker loop's main task, recorded for ``cancel``."""
-        with self.lock:
-            if self.cancelled:
-                main.close()
-                raise asyncio.CancelledError
-            self.task = asyncio.current_task()
-        return await main
-
-    def run(self, context: contextvars.Context, main: Any, kwargs: dict) -> None:
+    def run(self, context: contextvars.Context) -> None:
+        """Worker thread body: the stdlib ``asyncio.run`` in the cell's context."""
         try:
-            self.result = context.run(_STDLIB_ASYNCIO_RUN, main, **kwargs)
+            with self.lock:
+                if self.cancelled:
+                    return  # interrupted before the worker started: ``stop`` closed ``main``
+                self.started = True
+                self.thread = threading.get_ident()
+            try:
+                target = self.track() if self.tracked else self.main
+                self.result = context.run(_STDLIB_ASYNCIO_RUN, target, **self.kwargs)
+            finally:
+                with self.lock:
+                    self.thread = None
         except BaseException as exc:  # noqa: BLE001 - re-raised in the waiting cell
+            # Includes a KeyboardInterrupt from ``interrupt`` that lands as the call returns.
             self.error = exc
         finally:
+            # No KeyboardInterrupt from ``interrupt`` is pending past the ``try``.
             self.done.set()
 
-    def cancel(self) -> None:
+    async def track(self) -> Any:
+        """Await ``main`` as the worker loop's main task, recorded for ``stop``."""
+        with self.lock:
+            if self.cancelled:
+                self.close_main()
+                raise asyncio.CancelledError
+            self.task = asyncio.current_task()
+        return await self.main
+
+    def close_main(self) -> None:
+        """Close ``main`` once it can no longer run, sparing a never-awaited warning."""
+        if asyncio.iscoroutine(self.main):
+            self.main.close()
+
+    def stop(self) -> None:
+        """Stop the call for an interrupt of the cell; returns once none of it runs.
+
+        Cancels the coroutine, then, while the worker still runs, raises
+        ``KeyboardInterrupt`` in it every ``_ASYNCIO_RUN_STOP_SECONDS`` and at
+        once on each further interrupt, as repeated Ctrl+C would in a script:
+        a cancellation never reaches code that does not yield to the loop.
+        """
         with self.lock:
             self.cancelled = True
+            started = self.started
+            task = self.task
+        if not started:
+            self.close_main()  # the worker, if it ever runs, now leaves it alone
+            return
+        if task is not None:  # else ``track`` sees ``cancelled`` before awaiting
+            _call_soon_in(task.get_loop(), task.cancel)
+        deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+        while True:
+            try:
+                while not self.done.wait(deadline - time.monotonic()):
+                    self.interrupt()
+                    deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+                return
+            except BaseException:  # noqa: BLE001 - interrupted again: no more grace
+                deadline = 0.0
+
+    def interrupt(self) -> None:
+        """Raise ``KeyboardInterrupt`` in the worker while it runs the stdlib call."""
+        with self.lock:
+            if self.thread is None:
+                return
+            # Raised under the lock, so it cannot land after ``run`` cleared ``thread`` and left its ``try``.
+            _raise_keyboard_interrupt_in(self.thread)
             task = self.task
         if task is not None:
-            try:
-                task.get_loop().call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass  # the worker loop already closed
+            # It lands only once the worker runs bytecode: wake the loop from a long select().
+            _call_soon_in(task.get_loop(), lambda: None)
 
 
 @functools.wraps(_STDLIB_ASYNCIO_RUN)
@@ -2050,9 +2144,9 @@ def _asyncio_run(main: Any, **kwargs: Any) -> Any:
     fresh loop; async generators and the default executor shut down after) on
     a worker thread in a copy of the caller's context, blocks until it
     returns, and hands back its result or exception. An interrupt of the cell
-    cancels the coroutine and propagates at once, without awaiting its
-    cleanup. Anywhere else (no running loop, or another loop, as in a nested
-    call) it is the stdlib function, errors included.
+    propagates once the call has stopped (see ``_OffloadedAsyncioRun.stop``).
+    Anywhere else (no running loop, or another loop, as in a nested call) it
+    is the stdlib function, errors included.
     """
     try:
         running = asyncio.get_running_loop()
@@ -2060,20 +2154,21 @@ def _asyncio_run(main: Any, **kwargs: Any) -> Any:
         running = None
     if running is None or running is not _STATE.loop:
         return _STDLIB_ASYNCIO_RUN(main, **kwargs)
-    call = _OffloadedAsyncioRun()
-    # Only coroutines are wrapped; anything else meets the stdlib's own validation.
-    target = call.track(main) if asyncio.iscoroutine(main) else main
-    threading.Thread(
+    call = _OffloadedAsyncioRun(main, kwargs)
+    worker = threading.Thread(
         target=call.run,
-        args=(contextvars.copy_context(), target, kwargs),
+        args=(contextvars.copy_context(),),
         name="omp-asyncio-run",
         daemon=True,
-    ).start()
+    )
     try:
+        # Guarded too: an interrupt can land while start() waits for the new
+        # thread, which may already be running the call.
+        worker.start()
         while not call.done.wait(_ASYNCIO_RUN_POLL_SECONDS):
             pass
     except BaseException:
-        call.cancel()
+        call.stop()
         raise
     if call.error is not None:
         raise call.error

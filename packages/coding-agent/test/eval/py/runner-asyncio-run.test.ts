@@ -1,9 +1,43 @@
 import { describe, expect, it } from "bun:test";
-import { type RunnerFrame, spawnRunner, stdoutOf } from "../../helpers/codingagen-18";
-
-type ErrorFrame = RunnerFrame & { traceback?: string[] };
+import { type PyRunner, pythonPath, type RunnerFrame, spawnRunner, stdoutOf } from "../../helpers/codingagen-18";
 
 const lines = (...source: string[]) => source.join("\n");
+
+// The runner reads interrupt requests mid-cell only on POSIX; Windows interrupts arrive through a host event.
+const posix = process.platform !== "win32";
+// From Python 3.14 the stdlib asyncio.run takes any awaitable, before only coroutines.
+const runTakesAwaitables = (() => {
+	try {
+		return (
+			Bun.spawnSync([pythonPath, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], {
+				stdio: ["ignore", "ignore", "ignore"],
+			}).exitCode === 0
+		);
+	} catch {
+		return false;
+	}
+})();
+
+/** Sends cell `id`, interrupts it once its stdout shows `marker`, and returns its frames from then on. */
+async function interruptAt(runner: PyRunner, id: string, marker: string, code: string): Promise<RunnerFrame[]> {
+	runner.send({ id, code });
+	while (true) {
+		const frame = await runner.nextFrame();
+		if (frame.id !== id) continue;
+		if (frame.type === "done") throw new Error(`cell ${id} settled before printing ${marker}`);
+		if (frame.type === "stdout" && frame.data?.includes(marker)) break;
+	}
+	runner.send({ id, type: "interrupt" });
+	return await runner.framesOf(id);
+}
+
+function expectInterrupted(frames: RunnerFrame[]): void {
+	expect(frames.find(frame => frame.type === "error")).toMatchObject({
+		ename: "KeyboardInterrupt",
+		evalue: "Execution interrupted",
+	});
+	expect(frames.at(-1)).toMatchObject({ type: "done", status: "error", cancelled: true });
+}
 
 // Cells run on the kernel's event loop; scripts written for plain Python call `asyncio.run(main())`.
 describe("Python runner asyncio.run", () => {
@@ -36,7 +70,7 @@ describe("Python runner asyncio.run", () => {
 				"asyncio.run(explode())",
 			),
 		);
-		const error = frames.find(frame => frame.type === "error") as ErrorFrame | undefined;
+		const error = frames.find(frame => frame.type === "error");
 		expect(error).toMatchObject({ ename: "ValueError", evalue: "boom" });
 		expect(error?.traceback?.join("\n")).toContain("in explode");
 		expect(frames.at(-1)).toMatchObject({ type: "done", status: "error", cancelled: false });
@@ -90,13 +124,35 @@ describe("Python runner asyncio.run", () => {
 		expect(stdoutOf(frames)).toContain("cannot be called from a running event loop");
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"interrupts a cell blocked in asyncio.run and cancels its coroutine",
+	it("accepts a non-coroutine awaitable only where the stdlib does (Python 3.14+)", async () => {
+		await using runner = spawnRunner();
+		const frames = await runner.cell(
+			"ready",
+			lines(
+				"import asyncio",
+				"class Ready:",
+				"    def __await__(self):",
+				"        return asyncio.sleep(0, 'ready').__await__()",
+				"try:",
+				"    print(asyncio.run(Ready()))",
+				"except ValueError as exc:",
+				"    print(exc)",
+			),
+		);
+		expect(stdoutOf(frames)).toMatch(
+			runTakesAwaitables ? /^ready\n$/ : /^a coroutine was expected, got <__main__\.Ready object at /,
+		);
+	});
+
+	it.skipIf(!posix)(
+		"interrupts a cell blocked in asyncio.run, settling it once the coroutine is cancelled",
 		async () => {
 			await using runner = spawnRunner();
-			runner.send({
-				id: "parked",
-				code: lines(
+			const frames = await interruptAt(
+				runner,
+				"parked",
+				"parked",
+				lines(
 					"import asyncio, threading",
 					"cancelled = threading.Event()",
 					"async def park():",
@@ -108,21 +164,140 @@ describe("Python runner asyncio.run", () => {
 					"        raise",
 					"asyncio.run(park())",
 				),
-			});
-			while (true) {
-				const frame = await runner.nextFrame();
-				if (frame.type === "stdout" && frame.id === "parked" && frame.data?.includes("parked")) break;
-			}
-			runner.send({ id: "parked", type: "interrupt" });
-			const frames = await runner.framesOf("parked");
-			expect(frames.find(frame => frame.type === "error")).toMatchObject({
-				ename: "KeyboardInterrupt",
-				evalue: "Execution interrupted",
-			});
-			expect(frames.at(-1)).toMatchObject({ type: "done", status: "error", cancelled: true });
+			);
+			expectInterrupted(frames);
+			// Read without waiting: the cell settles only after the coroutine handled its cancellation.
+			expect(stdoutOf(await runner.cell("verify", "print(cancelled.is_set())"))).toBe("True\n");
+		},
+		15_000,
+	);
 
-			const verify = await runner.cell("verify", "print(cancelled.wait(5))");
-			expect(stdoutOf(verify)).toBe("True\n");
+	it.skipIf(!posix || !runTakesAwaitables)(
+		"cancels an interrupted non-coroutine awaitable (Python 3.14+)",
+		async () => {
+			await using runner = spawnRunner();
+			const frames = await interruptAt(
+				runner,
+				"parked",
+				"parked",
+				lines(
+					"import asyncio, threading",
+					"cancelled = threading.Event()",
+					"class Park:",
+					"    def __await__(self):",
+					"        print('parked', flush=True)",
+					"        try:",
+					"            yield from asyncio.sleep(30).__await__()",
+					"        except asyncio.CancelledError:",
+					"            cancelled.set()",
+					"            raise",
+					"asyncio.run(Park())",
+				),
+			);
+			expectInterrupted(frames);
+			expect(stdoutOf(await runner.cell("verify", "print(cancelled.is_set())"))).toBe("True\n");
+		},
+		15_000,
+	);
+
+	it.skipIf(!posix)(
+		"cancels the coroutine when the interrupt lands while the worker thread starts",
+		async () => {
+			await using runner = spawnRunner();
+			// Thread.start() waits on the new thread; a slow handshake holds the interrupt inside it,
+			// after the worker already runs the coroutine.
+			const frames = await interruptAt(
+				runner,
+				"launched",
+				"started",
+				lines(
+					"import asyncio, threading, time",
+					"running = threading.Event()",
+					"cancelled = threading.Event()",
+					"start = threading.Thread.start",
+					"def slow_start(self):",
+					"    start(self)",
+					"    running.wait(5)",
+					"    print('started', flush=True)",
+					"    time.sleep(30)",
+					"async def park():",
+					"    running.set()",
+					"    try:",
+					"        await asyncio.sleep(30)",
+					"    except asyncio.CancelledError:",
+					"        cancelled.set()",
+					"        raise",
+					"threading.Thread.start = slow_start",
+					"try:",
+					"    asyncio.run(park())",
+					"finally:",
+					"    threading.Thread.start = start",
+				),
+			);
+			expectInterrupted(frames);
+			expect(stdoutOf(await runner.cell("verify", "print(cancelled.is_set())"))).toBe("True\n");
+		},
+		15_000,
+	);
+
+	it.skipIf(!posix)(
+		"settles without running the coroutine when the interrupt lands before the worker thread starts",
+		async () => {
+			await using runner = spawnRunner();
+			const frames = await interruptAt(
+				runner,
+				"unlaunched",
+				"starting",
+				lines(
+					"import asyncio, threading, time",
+					"start = threading.Thread.start",
+					"def slow_start(self):",
+					"    print('starting', flush=True)",
+					"    time.sleep(30)",
+					"    start(self)",
+					"async def main():",
+					"    pass",
+					"threading.Thread.start = slow_start",
+					"try:",
+					"    asyncio.run(main())",
+					"finally:",
+					"    threading.Thread.start = start",
+				),
+			);
+			expectInterrupted(frames);
+			// The coroutine never ran: it is closed instead of warning that it was never awaited.
+			const stderr = frames.filter(frame => frame.type === "stderr").map(frame => frame.data ?? "");
+			expect(stderr.join("")).not.toContain("never awaited");
+		},
+		15_000,
+	);
+
+	it.skipIf(!posix)(
+		"raises KeyboardInterrupt in a coroutine that never yields, settling the cell once it stops",
+		async () => {
+			await using runner = spawnRunner();
+			// A cancellation reaches a coroutine only when it yields to its loop.
+			const frames = await interruptAt(
+				runner,
+				"spin",
+				"spinning",
+				lines(
+					"import asyncio",
+					"stopped_by = None",
+					"async def spin():",
+					"    global stopped_by",
+					"    print('spinning', flush=True)",
+					"    try:",
+					"        while True:",
+					"            pass",
+					"    except BaseException as exc:",
+					"        stopped_by = type(exc).__name__",
+					"        raise",
+					"asyncio.run(spin())",
+				),
+			);
+			expectInterrupted(frames);
+			expect(stdoutOf(await runner.cell("verify", "print(stopped_by)"))).toBe("KeyboardInterrupt\n");
 		},
 		15_000,
 	);
