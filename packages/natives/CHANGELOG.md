@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in `sed` reading `\u` and `\U` in a regex, and `\b` in a bracket expression, as escapes where GNU sed reads the letters, and matching bracket ranges under `I` in the C locale differently from GNU sed
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

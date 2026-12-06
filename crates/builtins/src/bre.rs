@@ -46,20 +46,14 @@ pub(crate) enum RangeCase {
 	/// GNU grep's `-i` in the C locale, and GNU sed's `I` there on an address
 	/// with `M`, where GNU's dfa alone reads a range, as written, in a bracket
 	/// that holds no equivalence class and no collating symbol: `[A-z]` holds
-	/// `_`, and `[a-Z]` holds nothing.
+	/// `_`, and `[a-Z]` holds nothing. Elsewhere in the C locale the `I` flag
+	/// of GNU sed reads a pattern both as `Written` and as `FoldedAscii`
+	/// (`sed`'s `compile_regex`).
 	Written,
-	/// GNU sed's `I` in the C locale. A range reads as written, as under
-	/// `Written`, unless its list holds one that runs backwards. Such a list
-	/// reads whole, by GNU's dfa as written with both cases of each letter,
-	/// and by glibc with each range read by its upper-cased ends: a plain
-	/// list holds what both readings hold, so `[@-aa-Z]` holds no `_`, and a
-	/// negated one leaves out what either holds, so `[^a-Z]` holds no letter.
-	/// A list that holds such a range and a member outside ASCII is refused.
-	Filtered,
 	/// glibc's reading in the C locale: as `Folded`, in ASCII's case rules.
 	/// GNU's dfa leaves a bracket that holds an equivalence class or a
-	/// collating symbol to glibc, so under `Written` and `Filtered` such a
-	/// bracket reads so: `[[=a=]a-Z]` holds `b`, and `[[=a=]A-z]` no `_`.
+	/// collating symbol to glibc, so under `Written` such a bracket reads so:
+	/// `[[=a=]a-Z]` holds `b`, and `[[=a=]A-z]` no `_`.
 	FoldedAscii,
 }
 
@@ -511,20 +505,14 @@ fn push_bracket_expression(
 	// GNU's dfa leaves a bracket that holds an equivalence class or a
 	// collating symbol to glibc.
 	let case = match case {
-		RangeCase::Written | RangeCase::Filtered if holds_collating_element(probe.clone()) => {
-			RangeCase::FoldedAscii
-		},
+		RangeCase::Written if holds_collating_element(probe.clone()) => RangeCase::FoldedAscii,
 		_ => case,
 	};
-	let mut filtered = (case == RangeCase::Filtered).then(FilteredList::default);
 	// Where the members start.
 	let members = result.len();
 	let leading_close = probe.next_if_eq(&']').is_some();
 	if leading_close {
 		result.push_str(r"\]");
-		if let Some(list) = &mut filtered {
-			list.member(']');
-		}
 	}
 
 	let mut first = !leading_close;
@@ -538,17 +526,6 @@ fn push_bracket_expression(
 	while let Some(c) = probe.next() {
 		any = true;
 		if c == ']' {
-			// Under `Filtered`, a list that holds a range that runs backwards
-			// is written whole as its ASCII members, so one that also holds a
-			// member outside ASCII is refused.
-			if let Some(list) = filtered && list.backward {
-				if list.outside_ascii {
-					return Err(BreError::InvalidCharacterRange);
-				}
-				let held = list.held(negated);
-				result.truncate(members);
-				push_ascii_members(result, |c| held & (1 << c) != 0);
-			}
 			if result.len() == members {
 				// The list holds no character: a list of none, or a negated
 				// one of every character.
@@ -591,9 +568,6 @@ fn push_bracket_expression(
 				) {
 					return Err(BreError::InvalidClassName);
 				}
-				if let Some(list) = &mut filtered {
-					list.class(&result[body_start + 2..]);
-				}
 				result.push_str(":]");
 				None
 			} else {
@@ -617,17 +591,10 @@ fn push_bracket_expression(
 		};
 		if in_range {
 			match (range_from, range_eligible) {
-				(Some(from), Some(to)) => {
-					case.write_range(result, from_at, from, to)?;
-					if let Some(list) = &mut filtered {
-						list.range(from, to);
-					}
-				},
+				(Some(from), Some(to)) => case.write_range(result, from_at, from, to)?,
 				(_, None) => return Err(BreError::InvalidCharacterRange),
 				(None, Some(_)) => {},
 			}
-		} else if let (Some(list), Some(c)) = (&mut filtered, range_eligible) {
-			list.member(c);
 		}
 		endpoint = range_eligible.is_some() && !in_range;
 		range_from = range_eligible;
@@ -679,9 +646,8 @@ impl RangeCase {
 			// would refuse it.
 			Self::Folded if from > to => return Err(BreError::InvalidCharacterRange),
 			// Any other range in the C locale reads as written, where one that
-			// runs backwards holds nothing; under `Filtered` its list is then
-			// written whole at its `]`.
-			Self::Written | Self::Filtered | Self::FoldedAscii if from > to => result.truncate(at),
+			// runs backwards holds nothing.
+			Self::Written | Self::FoldedAscii if from > to => result.truncate(at),
 			_ => {},
 		}
 		Ok(())
@@ -741,87 +707,6 @@ fn holds_collating_element(mut chars: Peekable<Chars<'_>>) -> bool {
 		}
 	}
 	false
-}
-
-/// What a list holds of ASCII under `RangeCase::Filtered`, one bit per
-/// character, by the two readings GNU sed's `I` joins in the C locale: GNU's
-/// dfa reads a range as written, with both cases of each letter in it, and
-/// glibc by its upper-cased ends.
-#[derive(Clone, Copy, Default)]
-struct FilteredList {
-	/// The characters and classes, which both readings hold.
-	members: u128,
-	/// The last character, a member unless a range starts at it.
-	last: u128,
-	/// The ranges as the dfa reads them, and as glibc does.
-	written: u128,
-	ends: u128,
-	/// Whether a range runs backwards as written.
-	backward: bool,
-	/// Whether a member is outside ASCII.
-	outside_ascii: bool,
-}
-
-impl FilteredList {
-	fn member(&mut self, c: char) {
-		self.members |= self.last;
-		self.last = with_both_cases(|x| char::from(x) == c);
-		self.outside_ascii |= !c.is_ascii();
-	}
-
-	fn class(&mut self, name: &str) {
-		self.members |= self.last | with_both_cases(|x| class_holds(name, x));
-		self.last = 0;
-	}
-
-	fn range(&mut self, from: char, to: char) {
-		self.last = 0;
-		self.written |= with_both_cases(|x| (from..=to).contains(&char::from(x)));
-		let (low, high) = (from.to_ascii_uppercase(), to.to_ascii_uppercase());
-		self.ends |= ascii_set(|x| (low..=high).contains(&char::from(x.to_ascii_uppercase())));
-		self.backward |= from > to;
-		self.outside_ascii |= !from.is_ascii() || !to.is_ascii();
-	}
-
-	/// The ASCII characters the list holds: in a plain list what both readings
-	/// hold, and in a negated one what either holds.
-	fn held(self, negated: bool) -> u128 {
-		let members = self.members | self.last;
-		if negated {
-			members | self.written | self.ends
-		} else {
-			members | (self.written & self.ends)
-		}
-	}
-}
-
-/// The ASCII characters that `held` holds, one bit each.
-fn ascii_set(held: impl Fn(u8) -> bool) -> u128 {
-	(0..0x80u8).filter(|&c| held(c)).fold(0, |set, c| set | (1 << c))
-}
-
-/// The ASCII characters that `held` holds in either case.
-fn with_both_cases(held: impl Fn(u8) -> bool) -> u128 {
-	ascii_set(|c| held(c) || (c.is_ascii_alphabetic() && held(c ^ 0x20)))
-}
-
-/// Whether the C locale's class `name` holds the ASCII character `c`.
-fn class_holds(name: &str, c: u8) -> bool {
-	match name {
-		"alnum" => c.is_ascii_alphanumeric(),
-		"alpha" => c.is_ascii_alphabetic(),
-		"blank" => matches!(c, b' ' | b'\t'),
-		"cntrl" => c.is_ascii_control(),
-		"digit" => c.is_ascii_digit(),
-		"graph" => c.is_ascii_graphic(),
-		"lower" => c.is_ascii_lowercase(),
-		"print" => c == b' ' || c.is_ascii_graphic(),
-		"punct" => c.is_ascii_punctuation(),
-		"space" => matches!(c, b'\t'..=b'\r' | b' '),
-		"upper" => c.is_ascii_uppercase(),
-		"xdigit" => c.is_ascii_hexdigit(),
-		_ => false,
-	}
 }
 
 /// Rewrites `pattern`, a translation of this module or an escaped `-F`
