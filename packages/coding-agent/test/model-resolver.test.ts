@@ -243,6 +243,15 @@ describe("parseModelPattern", () => {
 		expect(result.warning).toContain(`"${pattern.slice(pattern.lastIndexOf(":") + 1)}"`);
 	});
 
+	test("an unlisted region pin on a literal-colon host never falls back to the unpinned Router", () => {
+		const auto = mk("stav", "auto", { api: "openai-completions" });
+		const eea = mk("stav", "auto:eea", { api: "openai-completions" });
+		expect(route(parseModelPattern("stav/auto:eea", [auto, eea]).model)).toBe("stav/auto:eea");
+		expect(parseModelPattern("stav/auto:eea", [auto])).toMatchObject({ model: undefined, warning: undefined });
+		// A real thinking level still applies to the Router.
+		expect(parseModelPattern("stav/auto:high", [auto])).toMatchObject({ model: auto, thinkingLevel: Effort.High });
+	});
+
 	test.each<[string[], string]>([
 		[[], "kimi-code/kimi-k2.5"],
 		[["openrouter/moonshotai/kimi-k2.5"], "openrouter/moonshotai/kimi-k2.5"],

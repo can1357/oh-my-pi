@@ -17,4 +17,15 @@ provider "stav" {
 	// states the smallest limit that holds wherever the request is routed.
 	skip-cross-provider-reference-fills #true
 	discovery label="Stav"
+	// `auto:eea` is a different route from `auto`, not a thinking level: an
+	// unlisted pin must not fall back to the unpinned Router.
+	selector-colon-literal #true
+
+	// A Router picks its model per request, so `/v1/models` states no limits
+	// for it. A limit the gateway does state still wins. Thinking is left to
+	// the gateway's own `stav_supports_thinking` flag: the routed model decides.
+	models "auto" "auto:*" "@*" {
+		context-window-fallback 128000
+		max-tokens-fallback 32000
+	}
 }

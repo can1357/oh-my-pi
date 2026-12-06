@@ -5671,15 +5671,11 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
-/** Limits assumed for a Router row, which `/v1/models` leaves null. */
-const STAV_ROUTER_CONTEXT_WINDOW = 128_000;
-const STAV_ROUTER_MAX_TOKENS = 32_000;
-
 /**
  * Stav: the key's `/v1/models` roster, with the workspace's own Routers, is the
  * whole catalog. Prices are left at zero: Stav quotes them per token in the
- * workspace's own currency, not in dollars, and `usage.cost` on each response is
- * the charge.
+ * workspace's own currency, not in dollars, so omp does not track Stav spend;
+ * the Stav portal shows it.
  */
 export function stavModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("stav")!;
@@ -5702,26 +5698,16 @@ export function stavModelManagerOptions(config?: SimpleProviderConfig): ModelMan
 			if (Array.isArray(entry.stav_surfaces) && !entry.stav_surfaces.includes("chat")) return false;
 			return !isExcludedModel("stav", model.id);
 		},
-		mapModel: (entry, defaults) => {
-			// A Router (`auto`, `auto:<place>`, `@<workspace>/<router>`) states no
-			// limits of its own: the model it picks varies per request.
-			const id = defaults.id;
-			const router = id === "auto" || id.startsWith("auto:") || id.startsWith("@");
-			return {
-				...defaults,
-				name: toModelName(entry.name, defaults.name),
-				reasoning: router || entry.stav_supports_thinking === true,
-				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
-				contextWindow: toPositiveNumber(
-					entry.context_length,
-					router ? STAV_ROUTER_CONTEXT_WINDOW : defaults.contextWindow,
-				),
-				maxTokens: toPositiveNumber(
-					entry.max_completion_tokens,
-					router ? STAV_ROUTER_MAX_TOKENS : defaults.maxTokens,
-				),
-			};
-		},
+		// Router rows (`auto`, `auto:<place>`, `@<workspace>/<router>`) state no
+		// limits; `providers/stav.kdl` supplies their fallbacks and thinking.
+		mapModel: (entry, defaults) => ({
+			...defaults,
+			name: toModelName(entry.name, defaults.name),
+			reasoning: entry.stav_supports_thinking === true,
+			input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+			contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
+			maxTokens: toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens),
+		}),
 	});
 }
 

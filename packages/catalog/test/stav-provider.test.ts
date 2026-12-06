@@ -23,6 +23,15 @@ const AUTO = {
 	stav_surfaces: ["chat", "messages", "responses"],
 };
 const AUTO_EEA = { ...AUTO, id: "auto:eea", name: "Smart Router (EEA)" };
+const NAMED_ROUTER = { ...AUTO, id: "@acme/support", name: "Router @acme/support" };
+// A Router whose limits the gateway does state keeps them.
+const STATED_ROUTER = {
+	...AUTO,
+	id: "@acme/small",
+	name: "Router @acme/small",
+	context_length: 64000,
+	max_completion_tokens: 8000,
+};
 const CHAT = {
 	id: "zai-org/glm-5-3",
 	object: "model",
@@ -52,14 +61,19 @@ const EMBEDDING = {
 };
 
 function rosterFetch(rows: object[], calls?: Array<{ url: string; authorization: string | null }>): FetchImpl {
-	return (async (input: string | URL | Request, init?: RequestInit) => {
+	return async (input, init) => {
 		calls?.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
 		return new Response(JSON.stringify({ object: "list", data: rows }), {
 			status: 200,
 			headers: { "Content-Type": "application/json" },
 		});
-	}) as FetchImpl;
+	};
 }
+
+/** Fails the test if discovery reaches the network. */
+const noFetch: FetchImpl = async () => {
+	throw new Error("unexpected fetch");
+};
 
 let tempDir: string | undefined;
 
@@ -76,7 +90,7 @@ describe("Stav provider support", () => {
 			{
 				...stavModelManagerOptions({
 					apiKey: "stav-key",
-					fetch: rosterFetch([AUTO, AUTO_EEA, CHAT, EMBEDDING], calls),
+					fetch: rosterFetch([AUTO, AUTO_EEA, NAMED_ROUTER, STATED_ROUTER, CHAT, EMBEDDING], calls),
 				}),
 				cacheDbPath: path.join(tempDir, "models.db"),
 			},
@@ -84,7 +98,13 @@ describe("Stav provider support", () => {
 		);
 
 		expect(calls).toEqual([{ url: `${BASE_URL}/models`, authorization: "Bearer stav-key" }]);
-		expect(models.map(model => model.id).sort()).toEqual(["auto", "auto:eea", "zai-org/glm-5-3"]);
+		expect(models.map(model => model.id).sort()).toEqual([
+			"@acme/small",
+			"@acme/support",
+			"auto",
+			"auto:eea",
+			"zai-org/glm-5-3",
+		]);
 
 		const glm = models.find(model => model.id === "zai-org/glm-5-3");
 		expect(glm?.name).toBe("GLM 5.3");
@@ -93,13 +113,17 @@ describe("Stav provider support", () => {
 		expect(glm?.input).toEqual(["text", "image"]);
 		expect(glm?.reasoning).toBe(true);
 
-		// Routers state no limits; the rows get the assumed floor and thinking on.
-		for (const id of ["auto", "auto:eea"]) {
+		// Routers state no limits; the KDL fallbacks fill them. Thinking follows the
+		// gateway's `stav_supports_thinking`, which these rows leave unset.
+		for (const id of ["auto", "auto:eea", "@acme/support"]) {
 			const router = models.find(model => model.id === id);
 			expect(router?.contextWindow).toBe(128_000);
 			expect(router?.maxTokens).toBe(32_000);
-			expect(router?.reasoning).toBe(true);
+			expect(router?.reasoning).toBe(false);
 		}
+		const stated = models.find(model => model.id === "@acme/small");
+		expect(stated?.contextWindow).toBe(64000);
+		expect(stated?.maxTokens).toBe(8000);
 	});
 
 	test("prices stay zero: Stav quotes per token in the workspace's currency", async () => {
@@ -124,6 +148,13 @@ describe("Stav provider support", () => {
 			"online",
 		);
 		expect(first.models.map(model => model.id)).toEqual(["zai-org/glm-5-3"]);
+
+		// Key A's roster is cached: an offline read with no network returns it.
+		const cached = await resolveProviderModels(
+			{ ...stavModelManagerOptions({ apiKey: "key-a", fetch: noFetch }), cacheDbPath },
+			"offline",
+		);
+		expect(cached.models.map(model => model.id)).toEqual(["zai-org/glm-5-3"]);
 
 		const calls: Array<{ url: string; authorization: string | null }> = [];
 		const second = await resolveProviderModels(
