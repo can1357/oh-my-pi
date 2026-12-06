@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a row truncated inside a terminal hyperlink leaving its ellipsis and the cells after it opening that link
+- Fixed a row truncated inside a terminal hyperlink leaving its ellipsis and the cells after it opening that link ([#21985](https://github.com/can1357/oh-my-pi/pull/21985) by [@yyydddkkk](https://github.com/yyydddkkk))
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
 
