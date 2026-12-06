@@ -151,6 +151,7 @@
 - Fixed Auto-Learn capture running indefinitely in the background: each capture stops after `autolearn.maxTurns` model requests (default 10), or earlier when it keeps repeating a tool call, and shows a notice saying why ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
 - Fixed Node and Bun programs run from the bash tool in an interactive Windows session reporting `process.connected` as `true`, because they inherited omp's restart-supervisor IPC channel ([#21748](https://github.com/can1357/oh-my-pi/issues/21748))
 - Fixed hashline edits under a tag from earlier in the session being rejected as "not from this session" once the file had four or more later edits; the reply now says the file changed since the read ([#21848](https://github.com/can1357/oh-my-pi/pull/21848) by [@tuschla](https://github.com/tuschla))
+- Fixed an RPC prompt whose own run an `abort` ended, while a follow-up stayed queued, never getting its `prompt_result` or getting a later run's; and a prompt queued with `streamingBehavior` now reports `aborted` when `remove_queued_message` or `abort_and_restore_queue` takes its message back ([#21801](https://github.com/can1357/oh-my-pi/pull/21801) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
