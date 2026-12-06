@@ -11021,8 +11021,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
-			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			// The per-turn before_agent_start override outlives this turn: per the
+			// extensions contract it governs subsequent requests (wakes, retries)
+			// until another prompt or user-containing batch prepares policy, which
+			// commits or clears it in #prepareAgentStart. Clearing it here would let
+			// an inter-run base refresh drop the extension's text and bust the
+			// prompt cache (see #21872).
 			this.#usagePreflightReadyForNextModelCall = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -12106,8 +12110,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			turnError = error;
 			throw error;
 		} finally {
-			// The per-turn before_agent_start override lives only for this turn.
-			this.#tools.clearTurnSystemPromptOverride();
+			// The per-turn before_agent_start override outlives this turn: per the
+			// extensions contract it governs subsequent requests (wakes, retries)
+			// until another prompt or user-containing batch prepares policy, which
+			// commits or clears it in #prepareAgentStart. Clearing it here would let
+			// an inter-run base refresh drop the extension's text and bust the
+			// prompt cache (see #21872).
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);

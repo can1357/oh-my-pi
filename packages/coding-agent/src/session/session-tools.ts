@@ -725,8 +725,10 @@ export class SessionTools {
 
 	/**
 	 * Registers the per-turn `before_agent_start` system-prompt override and
-	 * applies it to the agent. Base rebuilds during the turn preserve it until
-	 * {@link clearTurnSystemPromptOverride}.
+	 * applies it to the agent. Base rebuilds preserve it until the override is
+	 * replaced or {@link clearTurnSystemPromptOverride} drops it, which happens
+	 * when the next prompt or user-containing batch prepares policy; between
+	 * runs (wakes, retries) it stays active.
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
@@ -742,7 +744,11 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
+	/**
+	 * Drops the active per-turn override; later rebuilds fall back to the base
+	 * prompt. Called when a new prompt or user-containing batch prepares policy
+	 * and the extension did not return a new override (#prepareAgentStart).
+	 */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
 	}

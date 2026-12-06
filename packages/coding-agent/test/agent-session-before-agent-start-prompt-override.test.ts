@@ -1,7 +1,7 @@
 // A per-turn system prompt from `before_agent_start` must reach the provider for the turn it
-// prepares and not leak past it: even when a base-prompt rebuild (compaction, memory promotion,
-// tool refresh, MM-TTL refresh) lands in the prompt window (#7755), and for a turn an idle
-// `sendCustomMessage(..., { triggerTurn: true })` starts.
+// prepares, survive base-prompt rebuilds inside the prompt window (#7755) and between runs
+// (#21872), and end only when the next prompt or user-containing batch prepares policy —
+// including for a turn an idle `sendCustomMessage(..., { triggerTurn: true })` starts.
 import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -75,12 +75,32 @@ it.each([
 				{ triggerTurn: true },
 			),
 	},
-])("applies the override to the turn $label starts, then falls back to the rebuilt base", async ({ start }) => {
+])("applies the override to the turn $label starts and keeps it across a between-run rebuild", async ({ start }) => {
 	const { session, systemPrompts } = createSession(REBUILT_BASE);
 	await start(session);
 	await session.waitForIdle();
 
 	expect(systemPrompts).toEqual([[OVERRIDE]]);
+	// The override governs requests until another prompt or user-containing batch prepares
+	// policy (#21872): a base refresh between runs re-applies it instead of the bare base.
+	await session.refreshBaseSystemPrompt();
+	expect(session.systemPrompt).toEqual([OVERRIDE]);
+});
+
+it("ends the override when the next prompt prepares policy without one", async () => {
+	let calls = 0;
+	const { session, systemPrompts } = createSession(REBUILT_BASE, async () => {
+		calls++;
+		return calls === 1 ? { systemPrompt: [OVERRIDE] } : ({} as { systemPrompt: string[] });
+	});
+	await session.prompt("hello");
+	await session.waitForIdle();
+	expect(systemPrompts).toEqual([[OVERRIDE]]);
+
+	await session.prompt("again");
+	await session.waitForIdle();
+	// The second prompt prepared policy without an override, so the base governs it again.
+	expect(systemPrompts).toEqual([[OVERRIDE], ["base"]]);
 	await session.refreshBaseSystemPrompt();
 	expect(session.systemPrompt).toEqual([REBUILT_BASE]);
 });
