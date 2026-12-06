@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `AgentTool.onArgumentsRejected` hook: a tool can observe calls the loop answers with an argument error instead of running (schema mismatch or malformed JSON) and append text to that error ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added

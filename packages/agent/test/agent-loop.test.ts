@@ -736,6 +736,39 @@ describe("agentLoop with AgentMessage", () => {
 		expect(textOf(result)).toContain("Expected ',' or '}' in object");
 		expect(textOf(result)).toContain('{"value":"ok" nope}');
 	});
+
+	it("lets a tool append to the error for arguments the model got wrong, not for a hook's revision", async () => {
+		const rejected: Array<number | undefined> = [];
+		const echo = echoTool([], {
+			async onArgumentsRejected(_signal, ctx) {
+				const index = (ctx as { toolCall?: ToolCallContext } | undefined)?.toolCall?.index;
+				rejected.push(index);
+				if (index === 2) throw new Error("hook failed");
+				return `noticed call ${index}`;
+			},
+		});
+		const { messages } = await runLoop({
+			tools: [echo],
+			responses: [
+				{
+					content: [
+						call("echo", {}, "model-bad"),
+						call("echo", { value: "revise me" }, "hook-bad"),
+						call("echo", {}, "hook-throws"),
+					],
+				},
+				DONE,
+			],
+			getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
+			beforeToolCall: async ({ args }) => (args.value === "revise me" ? { args: {} } : undefined),
+		});
+
+		expect(rejected).toEqual([0, 2]);
+		const results = toolResults(messages);
+		expect(results.map(result => result.isError)).toEqual([true, true, true]);
+		expect(results.map(result => result.content.length)).toEqual([2, 1, 1]);
+		expect(results[0].content[1]).toEqual({ type: "text", text: "noticed call 0" });
+	});
 	describe("stream error recovery", () => {
 		const echoCall = call("echo", { value: "hello" }, "tool-1");
 

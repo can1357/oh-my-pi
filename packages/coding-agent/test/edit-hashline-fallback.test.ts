@@ -3,6 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext, EarlierToolCall, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, getEditStore, replaceEditSchema } from "@oh-my-pi/pi-coding-agent/edit";
 import { HashlineFallback, isHashlineRejection } from "@oh-my-pi/pi-coding-agent/edit/hashline-fallback";
@@ -217,6 +220,49 @@ describe("EditTool hashline fallback", () => {
 		// A switch that rolls back leaves the conversation as it was.
 		state.superseded = false;
 		expect(tool.mode).toBe("replace");
+	});
+
+	test("edit calls the loop rejects for their arguments count, and the next call validates as replace", async () => {
+		const { tool, file } = await setup();
+		// pi-style arguments miss the hashline schema's `input`, so the loop answers them without running the tool.
+		const piStyle = { path: "a.ts", edits: JSON.stringify([{ oldText: "a", newText: "b" }]) };
+		const call = (id: string, args: Record<string, unknown>) => ({
+			content: [{ type: "toolCall" as const, id, name: "edit", arguments: args }],
+		});
+		const mock = createMockModel({
+			responses: [
+				call("first", piStyle),
+				call("second", piStyle),
+				call("third", piStyle),
+				call("fourth", { path: "a.ts", old_string: "a", new_string: "b" }),
+				{ content: ["done"] },
+			],
+		});
+		const agentTool: Tool = tool;
+		const loop = agentLoop(
+			[{ role: "user", content: "edit a.ts", timestamp: Date.now() }],
+			{ systemPrompt: [""], messages: [], tools: [agentTool] },
+			{
+				model: mock.model,
+				convertToLlm: messages => messages.filter(message => message.role !== "custom") as Message[],
+				getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
+			},
+			undefined,
+			mock.stream,
+		);
+		const results = (await loop.result()).filter(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+
+		expect(results.map(result => result.isError)).toEqual([true, true, true, false]);
+		expect(results.map(result => result.content.length)).toEqual([1, 1, 2, 1]);
+		expect(results[2].content[1]).toMatchObject({
+			text: expect.stringContaining("switches from hashline to the replace format"),
+		});
+		// The request after the switch describes `edit` in the replace format, and its call applies as one.
+		const advertised = mock.calls[3].context.tools?.find(entry => entry.name === "edit");
+		expect(JSON.stringify(advertised?.parameters)).toContain("old_string");
+		expect(await Bun.file(file).text()).toBe("b\n");
 	});
 
 	test("PI_EDIT_VARIANT keeps hashline however many edits are rejected", async () => {

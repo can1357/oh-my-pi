@@ -1170,6 +1170,14 @@ export interface AgentTool<
 	/** If true, schema validation errors are non-fatal: raw args are passed to execute() instead of returning an error to the LLM, and unknown root keys a closed schema would drop stay on the args. Malformed argument JSON still returns the parse error. */
 	lenientArgValidation?: boolean;
 	/**
+	 * Called when the loop answers a call with its argument error instead of running it: the
+	 * model's own arguments failed the schema or were not valid JSON (an argument revision from
+	 * `beforeToolCall` that fails is not the model's and is not reported). It runs at the call's slot
+	 * in its batch, with the batch context `execute` would have had. Text it returns is appended to
+	 * the error; a hook that throws leaves the error as it is.
+	 */
+	onArgumentsRejected?(signal?: AbortSignal, context?: AgentToolContext): Promise<string | undefined>;
+	/**
 	 * Whether the agent loop may abort this tool mid-execution — or skip it
 	 * before it starts — to deliver a queued steering message. A function
 	 * resolves this per call from the raw, pre-validation arguments.

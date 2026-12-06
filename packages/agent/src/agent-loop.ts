@@ -98,6 +98,7 @@ import type {
 	AgentTool,
 	AgentToolArgStream,
 	AgentToolCall,
+	AgentToolContext,
 	AgentToolResult,
 	AgentTurnEndContext,
 	AsideMessage,
@@ -3035,6 +3036,8 @@ interface PreparedToolCall {
 	/** Transform failure retained for execution's scheduled error result. */
 	transformError?: { error: unknown };
 	validationErrorMessage?: string;
+	/** The validation failure is the model's own arguments', not a `beforeToolCall` revision's. */
+	argumentsRejected?: boolean;
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
@@ -3323,7 +3326,10 @@ async function prepareToolCallDispatch(
 			}
 		};
 		const observableArgs = validate(argsForExecution);
-		if (observableArgs === undefined) continue;
+		if (observableArgs === undefined) {
+			entry.argumentsRejected = true;
+			continue;
+		}
 		entry.args = observableArgs;
 		if (!beforeToolCall || !tool) continue;
 		let beforeResult: BeforeToolCallResult | undefined;
@@ -3530,6 +3536,7 @@ async function executeToolCalls(
 			toolResultMessage: undefined as ToolResultMessage | undefined,
 			resultEmitted: false,
 			validationErrorMessage: prepared.validationErrorMessage,
+			argumentsRejected: prepared.argumentsRejected === true,
 			blocked: prepared.blocked === true,
 			blockReason: prepared.blockReason,
 			prepareError: prepared.prepareError,
@@ -3559,6 +3566,27 @@ async function executeToolCalls(
 		}
 		return waits.length === 0 ? undefined : Promise.all(waits).then(() => undefined);
 	};
+
+	// The cooperative steering signal and the passive-context sink
+	// ride the loop-owned ToolCallContext (surfacing as
+	// `ctx.toolCall.*`); the host surfaces the sink on the context it
+	// builds, and the loop hands that object to the tool untouched.
+	// Wrapper-dispatched nested calls (for example a `bash` call
+	// running a mounted tool command) inherit the context, so their
+	// passive hook context joins this root call at the batch boundary.
+	const toolContextOf = (record: (typeof records)[number], index: number): AgentToolContext | undefined =>
+		getToolContext?.({
+			batchId,
+			index,
+			total: toolCalls.length,
+			toolCalls: toolCallInfos,
+			earlierSettled: matches => earlierSettled(index, matches),
+			steeringSignal: steeringSoftController.signal,
+			providerMetadata: record.toolCall.providerMetadata,
+			addAdditionalContext: context => {
+				if (isNonBlankContext(context)) record.reportedContext.push(context);
+			},
+		});
 
 	// Derive batch readiness from existing dispatch records, not extra participants.
 	const refreshPauseState = (): void => {
@@ -3742,12 +3770,18 @@ async function executeToolCalls(
 		// failure recorded there surfaces here at the record's scheduled slot so
 		// result emission keeps batch order.
 		if (record.validationErrorMessage !== undefined) {
+			const content: AgentToolResult<unknown>["content"] = [{ type: "text", text: record.validationErrorMessage }];
+			if (record.argumentsRejected && tool?.onArgumentsRejected) {
+				try {
+					const notice = await tool.onArgumentsRejected(record.signal, toolContextOf(record, index));
+					if (notice) content.push({ type: "text", text: notice });
+				} catch (error) {
+					logger.debug("A tool's rejected-arguments hook failed", { tool: toolCall.name, error: String(error) });
+				}
+			}
 			emitToolResult(
 				record,
-				transformResult({
-					content: [{ type: "text", text: record.validationErrorMessage }],
-					details: { isError: true, error: record.validationErrorMessage },
-				}),
+				transformResult({ content, details: { isError: true, error: record.validationErrorMessage } }),
 				true,
 			);
 			return;
@@ -3821,25 +3855,7 @@ async function executeToolCalls(
 				// a queued wake already fixed the combined signal's reason.
 				if (abortBeforeToolExecution()) return;
 
-				// The cooperative steering signal and the passive-context sink
-				// ride the loop-owned ToolCallContext (surfacing as
-				// `ctx.toolCall.*`); the host surfaces the sink on the context it
-				// builds, and the loop hands that object to the tool untouched.
-				// Wrapper-dispatched nested calls (for example a `bash` call
-				// running a mounted tool command) inherit the context, so their
-				// passive hook context joins this root call at the batch boundary.
-				const toolContext = getToolContext?.({
-					batchId,
-					index,
-					total: toolCalls.length,
-					toolCalls: toolCallInfos,
-					earlierSettled: matches => earlierSettled(index, matches),
-					steeringSignal: steeringSoftController.signal,
-					providerMetadata: toolCall.providerMetadata,
-					addAdditionalContext: context => {
-						if (isNonBlankContext(context)) record.reportedContext.push(context);
-					},
-				});
+				const toolContext = toolContextOf(record, index);
 				// The tool adopts its stream session's work through its own
 				// bookkeeping; whatever it left uncommitted is discarded below.
 				const streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);

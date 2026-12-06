@@ -621,6 +621,19 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return trigger;
 	}
 
+	/**
+	 * Counts a call whose arguments the loop rejected (they failed the hashline schema or were not
+	 * JSON) as a rejected hashline edit: the model missed the grammar as surely as when the engine
+	 * refuses its payload. Returns the switch notice when this rejection switched the session to `replace`.
+	 */
+	async onArgumentsRejected(signal?: AbortSignal, context?: AgentToolContext): Promise<string | undefined> {
+		if (this.mode !== "hashline" || this.#editMode !== undefined || !hashlineFallbackApplies(this.session)) {
+			return undefined;
+		}
+		const trigger = await this.#recordOutcome(true, context, signal);
+		return trigger && prompt.render(hashlineFallbackPrompt, { ...trigger });
+	}
+
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
 		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
