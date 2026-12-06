@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed pasting a Windows path with backslashes and no leading drive letter (Explorer's quoted "Copy as path", `~\…`, `notes\mem\…`) opening the "Secret detected" dialog ([#21949](https://github.com/can1357/oh-my-pi/issues/21949))
 
 ## [19.4.5] - 2026-12-05
 
