@@ -1,12 +1,9 @@
 #!/usr/bin/env bun
 /**
  * Test fixture: a stdio MCP server of both eras that pins each connection to
- * the era of its first request, as the TypeScript SDK v2's `serveStdio` does.
- * Opened with `initialize`, it is handshake-era and refuses `server/discover`
- * as an unknown method; opened with `server/discover`, it is 2026-07-28.
- *
- * Used by `upstream-probe.test.ts` to prove such a server is classified
- * modern (#21673).
+ * the era of its first request, as the TypeScript and Python SDKs do.
+ * The first command-line argument selects the JSON-RPC error code returned
+ * to late `server/discover`; as the first request, discovery advertises 2026-07-28.
  *
  * Speaks newline-delimited JSON-RPC 2.0. Notifications are dropped.
  */
@@ -20,11 +17,12 @@ function reply(id: Id, result: unknown): void {
 	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
 }
 
-function fail(id: Id, message: string): void {
-	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } })}\n`);
+function fail(id: Id, code: number): void {
+	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message: "Request rejected" } })}\n`);
 }
 
 if (import.meta.main) {
+	const refusalCode = Number(process.argv[2]);
 	let era: "legacy" | "modern" | undefined;
 	const line = readline.createInterface({ input: process.stdin });
 	line.on("line", raw => {
@@ -53,6 +51,6 @@ if (import.meta.main) {
 			});
 			return;
 		}
-		fail(message.id, "Method not found");
+		fail(message.id, refusalCode);
 	});
 }

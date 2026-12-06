@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed dual-era stdio MCP servers built on the Python SDK 2.x starting one process per session instead of sharing a process ([#22041](https://github.com/can1357/oh-my-pi/issues/22041))
 
 ## [19.4.7] - 2026-12-06
 

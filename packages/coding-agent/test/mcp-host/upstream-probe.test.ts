@@ -48,16 +48,20 @@ describe("era probe of a subprocess server", () => {
 		expect(deps.pids.some(isAlive)).toBe(false);
 	});
 
-	it("classifies a server that pins its era to the first request as modern, from a discover-first process", async () => {
-		const deps = realDeps();
-		const result = await mcpUpstreams.probe(stdioSpec(path.join(FIXTURES, "dual-era-mcp.ts")), deps);
+	it.each([-32601, -32600])(
+		"classifies an era-pinned server as modern after late discovery returns %i",
+		async code => {
+			const deps = realDeps();
+			const spec = stdioSpec(path.join(FIXTURES, "dual-era-mcp.ts"), [String(code)]);
+			const result = await mcpUpstreams.probe(spec, deps);
 
-		expect(result.era).toBe("modern");
-		expect(result.discover?.supportedVersions).toEqual([PROTOCOL_VERSION]);
-		expect(result.discover?.instructions).toBe(DUAL_ERA_INSTRUCTIONS);
-		expect(deps.pids).toHaveLength(2);
-		expect(deps.pids.some(isAlive)).toBe(false);
-	});
+			expect(result.era).toBe("modern");
+			expect(result.discover?.supportedVersions).toEqual([PROTOCOL_VERSION]);
+			expect(result.discover?.instructions).toBe(DUAL_ERA_INSTRUCTIONS);
+			expect(deps.pids).toHaveLength(2);
+			expect(deps.pids.some(isAlive)).toBe(false);
+		},
+	);
 
 	it("treats an ordinary method-not-found answer to server/discover as legacy", async () => {
 		const deps = realDeps();

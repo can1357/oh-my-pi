@@ -43,9 +43,9 @@ const PROBE_TIMEOUT_MS = 30_000;
 /**
  * How long a server that answered `initialize` may still answer the
  * `server/discover` written after it. A server of both eras that answers both
- * on one connection is modern. One that refuses the method may pin its era to
- * the first request, so a fresh process is asked `server/discover` first; one
- * that ignores it is classified from the `initialize` session.
+ * on one connection is modern. A JSON-RPC rejection may mean the first
+ * request pinned the era, so a fresh process is asked `server/discover` first;
+ * a silent server is classified from the `initialize` session.
  */
 const PROBE_DISCOVER_GRACE_MS = 250;
 
@@ -899,10 +899,10 @@ function eraOfDiscoverError(error: unknown): McpEra | undefined {
  * Probe a subprocess with `initialize` first: the handshake era requires it as
  * the very first request — strict servers such as rmcp exit on anything else —
  * and `server/discover`, asked only once the handshake is done, names the
- * modern ones. A server that refuses that late `server/discover` as an unknown
- * method may still be of both eras with the era pinned by the first request,
- * as the TypeScript SDK v2's `serveStdio` does; a second process asked
- * `server/discover` first settles it.
+ * modern ones. A JSON-RPC error from that late request does not rule out
+ * either era: dual-era servers can pin the connection to the era of the
+ * first request and reject discovery with different error codes. A second
+ * process asked `server/discover` first settles it.
  */
 async function probeStdio(
 	spec: McpStdioSpec,
@@ -933,9 +933,7 @@ async function probeStdio(
 	]);
 	if (!discovered) return { era: "legacy", discover: legacyDiscover(initialized.value) };
 	if ("error" in discovered) {
-		const refused =
-			discovered.error instanceof MCPTransportError && discovered.error.rpc?.code === MCPErrorCode.MethodNotFound;
-		if (refused) {
+		if (discovered.error instanceof MCPTransportError && discovered.error.rpc !== undefined) {
 			await upstream.close();
 			const result = await discoverFirst(spec, deps, signal, 2 * startupMs + PROBE_DISCOVER_GRACE_MS);
 			if (result) return { era: "modern", discover: result };
