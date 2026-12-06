@@ -74,7 +74,6 @@ export class MCPTransportError extends Error {
 	/** Safe server trace or request identifier. */
 	readonly traceId: string | undefined;
 	/**
-	/**
 	 * The server's JSON-RPC error as received, for {@link createMCPJsonRpcError}
 	 * failures. The MCP host forwards it to sessions unchanged: `data` drives
 	 * protocol decisions (`supported` versions, required capabilities) that the
@@ -386,7 +385,9 @@ export function normalizeMCPTransportError(
  */
 export function isTransientMCPInitialFailure(error: unknown): boolean {
 	if (error instanceof MCPTransportError) {
-		return error.retryable && error.failure === "http_status" && error.code === 429 && error.retryAfterMs !== undefined;
+		return (
+			error.retryable && error.failure === "http_status" && error.code === 429 && error.retryAfterMs !== undefined
+		);
 	}
 	if (error instanceof Error && /^HTTP 429:/i.test(error.message)) {
 		return parseMCPRetryAfterMsFromError(error) !== undefined;
