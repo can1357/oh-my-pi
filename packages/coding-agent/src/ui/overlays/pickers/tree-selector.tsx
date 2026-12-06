@@ -431,11 +431,18 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const settle = (): void => {
 		if (visible().length > 0) anchor.set(nearestVisible(anchor()));
 	};
-	const branchIds = new Set(branches.map(row => row.node.entry.id));
-	/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
+	// Each entry's graph row: the first row (top to bottom) at or under it. A split precedes its branches, so the
+	// entries above a split take it and those below take the end of their branch.
+	const branchRowOf = new Map<string, string>();
+	for (const row of branches)
+		for (let id: string | null | undefined = row.node.entry.id; id && !branchRowOf.has(id); id = parentOf.get(id))
+			branchRowOf.set(id, row.node.entry.id);
+	/** The graph row of `id`'s branch, or of the nearest entry above it on one (bookkeeping no branch carries). */
 	const rowOf = (id: string | null): string | undefined => {
-		for (let at = id === null ? undefined : nodeById.get(id); at; at = orderedChildren(at)[0])
-			if (branchIds.has(at.entry.id)) return at.entry.id;
+		for (let at: string | null | undefined = id; at; at = parentOf.get(at)) {
+			const row = branchRowOf.get(at);
+			if (row) return row;
+		}
 		return undefined;
 	};
 	const setFilter = (mode: TreeFilterMode): void => {
