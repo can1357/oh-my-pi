@@ -170,10 +170,12 @@ import {
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
+	loadSkillPath,
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
@@ -928,6 +930,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
+	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -971,6 +975,11 @@ export interface CreateAgentSessionOptions {
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
+	/**
+	 * Whether this session may expose `todo` (still gated by `todo.enabled`). `false` drops it from this
+	 * session's tools only; subagents apply their own rule. Default: true
+	 */
+	enableTodo?: boolean;
 	/** Skip subprocess-kernel availability checks and prelude warmup */
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
@@ -2629,6 +2638,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skills = discovered.skills;
 		skillWarnings = discovered.warnings;
 	}
+	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath, cwd)));
+	const explicitSkills = explicitLoads.flatMap(load => load.skills);
+	if (explicitLoads.length > 0) {
+		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
+		skills = withExplicitSkills(skills, explicitSkills);
+	}
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {
@@ -2838,6 +2853,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			enableLsp,
 			lspReadOnly,
 			enableIrc: restrictToolNames ? false : options.enableIrc,
+			enableTodo: options.enableTodo,
 			/**
 			 * Frozen at the last system-prompt rebuild: a mid-session `/skillful`
 			 * toggle rides the next turn's notice, never the tool prefix. The
@@ -4577,6 +4593,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+		// Wire descriptions are pruned only when the prompt actually carries the tool inventory;
+		// the initial build sets it before the agent exists, later rebuilds re-sync the agent.
+		let pruneToolDescriptions = false;
+		const setPruneToolDescriptions = (prune: boolean): void => {
+			pruneToolDescriptions = prune;
+			if (agent) agent.pruneToolDescriptions = prune;
+		};
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
@@ -4714,12 +4737,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
-			// Unset only during the initial build; the agent is constructed with it.
-			if (agent) agent.pruneToolDescriptions = inlineToolDescriptors;
 			// A fixed string or array in systemPrompt replaces all generated blocks.
 			// Preserve the bookkeeping above, but skip discovering or rendering a
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
 				};
@@ -4902,11 +4924,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			const inventory = defaultPrompt.inlinedToolInventory;
+			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
 			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
+				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 			};
@@ -5530,7 +5556,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
-			pruneToolDescriptions: resolveInlineToolDescriptors(),
+			pruneToolDescriptions,
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call.
 			dialectResolver: dialectModel => resolveDialect(cfgToolsFormat.get(settings), dialectModel),
@@ -5630,6 +5656,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
 			state: new ToolConversationState(),
+			// Not the primary's: its callbacks would hold every retired slate's tools until the
+			// session ends. A slate registers its own cleanup (see `create`); the roster probe has none.
+			registerDisposeCallback: undefined,
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
 			get cwd() {
@@ -5704,6 +5733,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// unavailable built-in (lsp with language servers off) is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
+				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
+				const releaseCallbacks = new Set<() => void>();
+				advisorSession.registerDisposeCallback = callback => {
+					releaseCallbacks.add(callback);
+					return () => releaseCallbacks.delete(callback);
+				};
 				const tools: Tool[] = [];
 				for (const name of advisorBuiltinNames) {
 					if (!granted.has(name)) continue;
@@ -5739,6 +5774,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						advisorSession.state = new ToolConversationState();
 					},
 					release: () => {
+						for (const callback of [...releaseCallbacks]) callback();
+						releaseCallbacks.clear();
 						// Through the getter: a store no call created yet is created closed, so a
 						// late call cannot create an open one.
 						getEditStore(advisorSession).close();
@@ -5853,6 +5890,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,

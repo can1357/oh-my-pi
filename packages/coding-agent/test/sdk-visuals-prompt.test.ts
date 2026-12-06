@@ -19,23 +19,32 @@ describe("visuals guidance in the system prompt", () => {
 		}
 	});
 
-	it("leaves every TUI-only section out of a print run's prompt, keeping them in the TUI and RPC", async () => {
+	it("renders a print run's prompt without the TUI-only template branches; the TUI and RPC keep theirs", async () => {
 		await using kit = new LeanSessionKit("@omp-sdk-print-chrome-");
-		const promptFor = async (options: Partial<CreateAgentSessionOptions>) =>
-			(await kit.start({ agentDir: kit.dir.join("agent"), ...options })).systemPrompt.join("\n");
-		const chrome = [...VISUALS_MARKERS, "paint a background", "\\textcolor", "react to the user", "# Personality"];
-		const tui = await promptFor({ hasUI: true, tuiTranscript: true });
-		for (const marker of chrome) expect(tui).toContain(marker);
-
-		const print = await promptFor({ printMode: true });
-		for (const marker of chrome) expect(print).not.toContain(marker);
-		// Engineering, tool policy, workflow and delivery rules stay.
-		for (const section of ["# Engineering", "⁂ Tool Policy", "⁂ Workflow", "⁂ Delivery"]) {
-			expect(print).toContain(section);
-		}
+		// One marker per TUI-only branch the default template gates, so its wording can change freely.
+		const systemPromptTemplate = [
+			"Branches:",
+			"{% if interactiveChrome %}branch:chrome{% endif %}",
+			"{% if personality %}branch:personality{% endif %}",
+			"{% if renderMermaid or renderSvg or renderEmbeds or autoGraph %}branch:visuals{% endif %}",
+			"{% if reactions %}branch:reactions{% endif %}",
+		].join("\n");
+		const branchesFor = async (options: Partial<CreateAgentSessionOptions>) => {
+			const session = await kit.start({ agentDir: kit.dir.join("agent"), systemPromptTemplate, ...options });
+			const prompt = session.systemPrompt.join("\n");
+			return ["chrome", "personality", "visuals", "reactions"].filter(branch => prompt.includes(`branch:${branch}`));
+		};
+		expect(await branchesFor({ hasUI: true, tuiTranscript: true })).toEqual([
+			"chrome",
+			"personality",
+			"visuals",
+			"reactions",
+		]);
+		expect(await branchesFor({ printMode: true })).toEqual([]);
 
 		// An RPC client renders replies itself: it keeps the formatting line and personality.
-		const rpc = await promptFor({ hasUI: true });
-		for (const marker of ["\\textcolor", "# Personality"]) expect(rpc).toContain(marker);
+		const rpc = await branchesFor({ hasUI: true });
+		expect(rpc).toContain("chrome");
+		expect(rpc).toContain("personality");
 	});
 });
