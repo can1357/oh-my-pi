@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Once a `web_search` call finds every backend unreachable over the network (DNS failure, connection refused or unreachable), later calls in that session return an offline notice without contacting any backend, re-probing after 5 minutes ([#21989](https://github.com/can1357/oh-my-pi/pull/21989) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

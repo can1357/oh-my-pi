@@ -8,6 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
+import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -20,11 +21,13 @@ import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
+import webSearchOfflinePrompt from "../../prompts/tools/web-search-offline.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
+import { getToolConversationState, type ToolConversationState } from "../../tools/tool-state";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -152,6 +155,27 @@ const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
  */
 const rateLimitedUntil = new Map<string, number>();
 
+/**
+ * How long a session skips web search after a call in which every backend failed to
+ * reach the network; the first call after it probes again, so a transient outage recovers.
+ */
+const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
+
+/** Tool error a session's searches return while the network is considered offline. */
+const offlineMessage = prompt.render(webSearchOfflinePrompt).trim();
+
+/**
+ * Whether `error` says the request never reached its server: a DNS failure, or a refused or
+ * unroutable connect. A provider error counts only through its transport `cause`; one built
+ * from an HTTP response (4xx/5xx, auth, rate limit) means the server answered.
+ */
+function isNetworkUnreachable(error: unknown): boolean {
+	const transport = error instanceof SearchProviderError ? error.cause : error;
+	if (transport === undefined) return false;
+	const failure = classifyNetworkCause(transport);
+	return failure !== undefined && failure.kind !== "tls";
+}
+
 function hasRenderableSearchContent(response: SearchResponse): boolean {
 	if (response.answer?.trim()) return true;
 	if (response.sources.length > 0) return true;
@@ -171,6 +195,8 @@ interface ExecuteSearchOptions {
 	signal?: AbortSignal;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** Session record the offline circuit breaker reads and trips; absent for one-shot searches. */
+	offlineState?: Pick<ToolConversationState, "webSearchOfflineAt">;
 }
 
 /**
@@ -265,7 +291,16 @@ async function executeSearch(
 	params: SearchQueryParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
-	const { authStorage, sessionId, signal } = options;
+	const { authStorage, sessionId, signal, offlineState } = options;
+	if (offlineState?.webSearchOfflineAt !== undefined) {
+		if (Date.now() - offlineState.webSearchOfflineAt < OFFLINE_RECHECK_MS) {
+			return {
+				content: [{ type: "text" as const, text: `Error: ${offlineMessage}` }],
+				details: { response: { provider: "none", sources: [] }, error: offlineMessage },
+			};
+		}
+		offlineState.webSearchOfflineAt = undefined;
+	}
 	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
 	const activeSettings = options.settings ?? settings;
 	const modelRegistry =
@@ -517,6 +552,12 @@ async function executeSearch(
 		};
 	}
 
+	// Every attempted backend failed before reaching its server: the network is down, and each
+	// later call would wait through the same DNS/connect failures, so the session stops trying.
+	if (offlineState && failures.length > 0 && failures.every(failure => isNetworkUnreachable(failure.error))) {
+		offlineState.webSearchOfflineAt = Date.now();
+	}
+
 	const lastFailure = failures[failures.length - 1];
 	const baseMessage = lastFailure
 		? formatSearchProviderFailure(lastFailure.error, lastFailure.provider)
@@ -632,6 +673,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			settings: this.#session.settings,
 			signal,
 			usageLedger: this.#session.sessionManager,
+			offlineState: getToolConversationState(this.#session),
 		});
 	}
 }
