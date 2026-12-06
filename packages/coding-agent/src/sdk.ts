@@ -4570,6 +4570,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
 		const resolveInlineToolDescriptors = (): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+		// Wire descriptions are pruned only when the prompt actually carries the tool inventory;
+		// the initial build sets it before the agent exists, later rebuilds re-sync the agent.
+		let pruneToolDescriptions = false;
+		const setPruneToolDescriptions = (prune: boolean): void => {
+			pruneToolDescriptions = prune;
+			if (agent) agent.pruneToolDescriptions = prune;
+		};
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
@@ -4707,12 +4714,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
-			// Unset only during the initial build; the agent is constructed with it.
-			if (agent) agent.pruneToolDescriptions = inlineToolDescriptors;
 			// A fixed string or array in systemPrompt replaces all generated blocks.
 			// Preserve the bookkeeping above, but skip discovering or rendering a
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(inlineToolDescriptors);
 				return {
 					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
 				};
@@ -4894,11 +4900,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
+				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			const inventory = defaultPrompt.inlinedToolInventory;
+			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
 			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
+				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 			};
@@ -5522,7 +5532,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
-			pruneToolDescriptions: resolveInlineToolDescriptors(),
+			pruneToolDescriptions,
 			// Per request against the model actually requested, so `tools.format`
 			// changes and model switches reach the next provider call.
 			dialectResolver: dialectModel => resolveDialect(cfgToolsFormat.get(settings), dialectModel),
