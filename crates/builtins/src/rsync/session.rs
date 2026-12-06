@@ -2103,6 +2103,9 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		match io.fs.metadata(&path) {
 			Ok(m) if m.is_dir() => parts.cwd = path,
 			res => {
+				if io.host_cancel.load(Ordering::Relaxed) {
+					return cancelled_exit(&ctx_logger, &Stats::default());
+				}
 				let err = res.err().unwrap_or_else(|| io::Error::from_raw_os_error(20));
 				let what = if am_sender { "change_dir#3" } else { "change_dir#4" };
 				let name = String::from_utf8_lossy_owned(paths::full_fname(&io.cwd, &os_bytes_lossy(dir)));
