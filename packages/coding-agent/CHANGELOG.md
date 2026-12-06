@@ -10,7 +10,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
-- Fixed Esc not cancelling a `!` command while an extension's `user_bash` hook was still running; the command no longer runs after the hook returns
+- Fixed Esc not cancelling a `!` command while an extension's `user_bash` hook was still running; the command no longer runs after the hook returns ([#22049](https://github.com/can1357/oh-my-pi/pull/22049) by [@jorgoose](https://github.com/jorgoose))
 
 ## [19.4.7] - 2026-12-06
 
