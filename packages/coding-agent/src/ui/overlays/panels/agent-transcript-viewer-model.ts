@@ -304,6 +304,8 @@ export class AgentTranscriptViewerModel {
 		this.#disposed = true;
 		this.#stopPolling();
 		this.#remoteToken++;
+		for (const call of this.#tools.values()) call.dispose();
+		this.#tools.clear();
 	}
 
 	#stopPolling(): void {
@@ -497,6 +499,8 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#rebuild(entries: readonly SessionMessageEntryLike[]): void {
+		// The replaced cards' calls own what their presenters built; nothing else retires them.
+		for (const call of this.#tools.values()) call.dispose();
 		this.#tools.clear();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
