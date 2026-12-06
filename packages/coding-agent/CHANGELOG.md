@@ -4,7 +4,11 @@
 
 ### Added
 
-- Added `--no-web-search` to turn off the `web_search` tool for a run; the tool now tells the model to check the repo and installed docs before searching the web ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
+- Added `--no-web-search` to turn off the `web_search` tool for a run ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Changed
+
+- The `web_search` tool now tells the model to check repo files, installed docs and package sources before searching the web ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
