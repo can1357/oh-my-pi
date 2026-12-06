@@ -436,7 +436,7 @@ export async function buildInMemoryTextResult(
 				? `The ${options.entityLabel} is empty.`
 				: `Use :1- to read from the start, or :${totalLines} to read the last line.`;
 		const notice = `Line ${requestedStart + 1} is beyond end of ${options.entityLabel} (${totalLines} lines total). ${suggestion}`;
-		return resultBuilder.text(appendReadNotice("", notice, details)).done();
+		return resultBuilder.text(text ? notice : appendReadNotice("", notice, details)).done();
 	}
 
 	// Measure the range as a substring of `text` (equal to joining it) so a large range isn't
@@ -697,7 +697,11 @@ export async function buildInMemoryMultiRangeResult(
 		const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`;
 		notices.push(`[Range ${bound} is beyond end of ${options.entityLabel} (${totalLines} lines total); skipped]`);
 	}
-	const finalText = notices.length > 0 ? appendReadNotice(outputText, notices.join("\n"), details) : outputText;
+	if (notices.length > 0) {
+		const notice = notices.join("\n");
+		const allRangesSkipped = outOfBounds.length === ranges.length;
+		outputText = allRangesSkipped && text ? notice : appendReadNotice(outputText, notice, details);
+	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
@@ -710,7 +714,7 @@ export async function buildInMemoryMultiRangeResult(
 			options.sourceStartLine,
 		);
 	}
-	resultBuilder.text(finalText);
+	resultBuilder.text(outputText);
 	return resultBuilder.done();
 }
 export function decodeUtf8Text(bytes: Uint8Array): string | null {

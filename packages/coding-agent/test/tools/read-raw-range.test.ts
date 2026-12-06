@@ -53,6 +53,23 @@ describe("read tool raw range exactness", () => {
 	});
 
 	describe.each(["disk", "located", "in-memory"])("%s raw reads", source => {
+		let target: string;
+		const entity = source === "in-memory" ? "resource" : "file";
+
+		beforeEach(async () => {
+			const body = "A\nB\nC\nD\n";
+			if (source === "located") {
+				await Bun.write(path.join(testDir, "session", "local", "0.log"), body);
+				target = "local://0.log";
+			} else if (source === "in-memory") {
+				registerBody(body);
+				target = "verbatim://fixture";
+			} else {
+				await Bun.write(filePath, body);
+				target = filePath;
+			}
+		});
+
 		it.each([
 			["raw:2", "B\n"],
 			["2:raw", "B\n"],
@@ -66,27 +83,29 @@ describe("read tool raw range exactness", () => {
 			["raw:1,3-", "A\nC\nD\n"],
 			["raw:1,3-99", "A\nC\nD\n"],
 			["raw:1,99", "A\n"],
-			["raw:99,101", ""],
-			["raw:99", ""],
 		])("returns only selected source lines for %s", async (selector, expected) => {
-			const body = "A\nB\nC\nD\n";
-			let target: string;
-			if (source === "located") {
-				await Bun.write(path.join(testDir, "session", "local", "0.log"), body);
-				target = "local://0.log";
-			} else if (source === "in-memory") {
-				registerBody(body);
-				target = "verbatim://fixture";
-			} else {
-				await Bun.write(filePath, body);
-				target = filePath;
-			}
 			const result = await wrappedRead(selector, target);
 			expect(getTextOutput(result)).toBe(expected);
 			expect(result.details?.meta?.truncation).toBeUndefined();
-			if (["raw:1,99", "raw:99,101", "raw:99"].includes(selector)) {
+			if (selector === "raw:1,99") {
 				expect(result.details?.notes?.join("\n")).toContain("beyond end");
 			}
+		});
+
+		it("explains a raw range past EOF in the body", async () => {
+			const result = await wrappedRead("99-100:raw", target);
+			const text = getTextOutput(result);
+			expect(text).toContain(`Line 99 is beyond end of ${entity} (4 lines total)`);
+			expect(text).toContain(":4 to read the last line");
+			expect(result.details?.raw).toBe(true);
+		});
+
+		it("explains each skipped range in the body when a raw list is entirely past EOF", async () => {
+			const result = await wrappedRead("99-100,201-202:raw", target);
+			const text = getTextOutput(result);
+			expect(text).toContain(`Range 99-100 is beyond end of ${entity} (4 lines total)`);
+			expect(text).toContain(`Range 201-202 is beyond end of ${entity} (4 lines total)`);
+			expect(result.details?.raw).toBe(true);
 		});
 	});
 
