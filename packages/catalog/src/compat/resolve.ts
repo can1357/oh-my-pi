@@ -962,8 +962,8 @@ function resolveAnthropicPolicy(
 		requiresToolResultId: false,
 		requiresThinkingEnabled,
 		requiresThinkingPresence: false,
-		// Placeholder so wire axes and user compat overrides see the key; derived below once signingEndpoint is final.
-		replayUnsignedThinking: false,
+		replayUnsignedThinking:
+			!signingEndpoint && (compatReasoning(spec, axes) || modelMatchesHost(spec, "deepseekFamily")),
 		escapeBuiltinToolNames: false,
 		injectClaudeCodeInstruction: true,
 		stripImageInput: false,
@@ -982,10 +982,6 @@ function resolveAnthropicPolicy(
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");
 	applyCompatOverrides(compat, spec.compat);
-	if (spec.compat?.replayUnsignedThinking === undefined && !("replayUnsignedThinking" in axes.wire)) {
-		compat.replayUnsignedThinking =
-			!compat.signingEndpoint && (compatReasoning(spec, axes) || modelMatchesHost(spec, "deepseekFamily"));
-	}
 	return compat;
 }
 
