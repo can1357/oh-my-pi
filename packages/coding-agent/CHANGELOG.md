@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- Fixed the leftover-process reminder listing what a running async `bash` job (a watcher loop's `sleep`, for example) started while the reminder was being prepared ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism))
+- Fixed the leftover-process reminder listing what a running async `bash` job (a watcher loop's `sleep`, for example) started while the reminder was being prepared ([#21942](https://github.com/can1357/oh-my-pi/pull/21942) by [@itskaism](https://github.com/itskaism))
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
 - Fixed a saved reset the provider applied being recorded and reported as an error when omp then failed to write its reset marker
