@@ -756,7 +756,7 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 
 /// When `PATH` is absent (`unset PATH` or `env -u PATH`), `timeout` and
 /// `nohup` search `execvp`'s default search path (`/bin:/usr/bin` with
-/// glibc) as GNU's do, without adding `PATH` to the child's
+/// glibc 2.24 and later) as GNU's do, without adding `PATH` to the child's
 /// environment and without running a same-named file in the working
 /// directory, also when called from a function or with a prefix assignment.
 /// An explicitly empty `PATH=` still searches the working directory, and a

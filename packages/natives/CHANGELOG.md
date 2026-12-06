@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory for their program when `PATH` is absent from its environment: the program now searches `execvp`'s default search path (`/bin:/usr/bin` with glibc, `/usr/local/bin:/bin:/usr/bin` with musl, bionic's `_PATH_DEFPATH` on Android, `/usr/bin:/bin` on macOS; none on Windows), and on musl and Android builds `env`, `xargs` and `find -exec` use the same default ([#21808](https://github.com/can1357/oh-my-pi/pull/21808) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory for their program when `PATH` is absent from its environment: the program now searches `execvp`'s default search path (`/bin:/usr/bin` with glibc 2.24 and later, `/usr/local/bin:/bin:/usr/bin` with musl, bionic's `_PATH_DEFPATH` on Android, `/usr/bin:/bin` on macOS; none on Windows), and on musl and Android builds `env`, `xargs` and `find -exec` use the same default ([#21808](https://github.com/can1357/oh-my-pi/pull/21808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.4] - 2026-12-04
 

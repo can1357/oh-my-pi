@@ -75,13 +75,15 @@ pub const PATH_MAX: usize = 4096;
 
 /// `execvp`'s search path when a command's environment has no `PATH`, as each
 /// C library named here sets it: musl's (`src/process/execvp.c:21`) on musl
-/// targets; glibc's `CS_PATH` (`posix/execvpe.c:92-94`,
+/// targets; the `CS_PATH` of glibc 2.24 and later (`posix/execvpe.c:92-94`,
 /// `sysdeps/unix/confstr.h:1`) on the other Linux targets; bionic's
 /// `_PATH_DEFPATH` (`libc/bionic/exec.cpp:133-134`, `libc/include/paths.h:48`,
 /// at bionic `731631f3`) on Android; and Apple Libc's `_PATH_DEFPATH`
 /// (`gen/FreeBSD/exec.c:324-325`, `include/paths.h:65`) on macOS and on every
-/// other target, whose own C library may set another. Windows has no `execvp`
-/// default; the wrappers' lookup uses none there.
+/// other target, whose own C library may set another. On glibc 2.17 to 2.23,
+/// an external `execvp` with `PATH` unset also searches the current directory
+/// first, while this shell does not. Windows has no `execvp` default; the
+/// wrappers' lookup uses none there.
 pub(crate) const DEFAULT_PATH: &str = if cfg!(target_env = "musl") {
 	"/usr/local/bin:/bin:/usr/bin"
 } else if cfg!(target_os = "linux") {

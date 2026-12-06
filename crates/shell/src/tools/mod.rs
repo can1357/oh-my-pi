@@ -695,9 +695,9 @@ impl Child {
 			.collect();
 		// GNU's wrappers (`timeout`, `nohup`, `time`) `execvp` their operand,
 		// which searches `execvp`'s default search path
-		// (`crate::sys::DEFAULT_PATH`) when `PATH` is absent from the
-		// operand's environment, also when the shell has it set but not
-		// exported.
+		// (`crate::sys::DEFAULT_PATH`; with glibc, that of 2.24 and later) when
+		// `PATH` is absent from the operand's environment, also when the shell
+		// has it set but not exported.
 		script.default_path = call.env.get(b"PATH").is_none();
 		self.status = None;
 		let lineage = Lineage { label: self.label, detached };

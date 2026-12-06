@@ -2056,12 +2056,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			.assigns
 			.iter()
 			.any(|(n, _)| n.as_slice() == b"PATH" || (windows && n.as_slice() == b"PATHEXT"));
-		// The wrapper's own program, the lookup of its `"$@"`, with `PATH`
-		// absent from the program's environment
-		// ([`super::Script::default_path`]): `execvp`'s default search path,
-		// as GNU's `timeout` and `nohup` search, and no hash table (lookup
-		// and insertion), as for a temporary `PATH`: `execvp` runs in a new
-		// process, which has none. Only the run's direct lookup uses it, once
+		// The wrapper's own program, the lookup of its `"$@"`, with `PATH` absent
+		// from the program's environment ([`super::Script::default_path`]):
+		// `execvp`'s default search path (with glibc, that of 2.24 and later), as
+		// GNU's `timeout` and `nohup` search, and no hash table (lookup and
+		// insertion), as for a temporary `PATH`: `execvp` runs in a new process,
+		// which has none. Only the run's direct lookup uses it, once
 		// ([`default_path_lookup`]): a name that `command`, `builtin` or
 		// `exec` looks up after it, and one in `eval`, `source`, a function
 		// or a trap the wrapper runs, keeps bash's rule. A name with a slash
