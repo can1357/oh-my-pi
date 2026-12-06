@@ -16,6 +16,7 @@
 - Fixed the bash trace view repeating a variable once per run of the same assignment (a command prefix in a loop, a function called in many subshells); each row now shows its latest value ([#22057](https://github.com/can1357/oh-my-pi/pull/22057) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran ([#22055](https://github.com/can1357/oh-my-pi/pull/22055) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed the startup "What's New" notes showing in Tern as monospace terminal rows marked `fallback`; they now show as a card with a foldable section per category
+- Fixed exiting omp right after cancelling an eval `sh()` or `/loop` condition command possibly leaving a process that ignores SIGTERM running
 
 ## [19.4.7] - 2026-12-06
 
