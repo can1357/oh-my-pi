@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed a named service or `pty` command stopped by SIGTERM or SIGHUP leaving behind programs that its sourced script started, or that a TERM or EXIT trap started in the background; its shell process now ends them before it exits, waits at most 3 seconds where it waited 5, and does not wait for a `nohup` program ([#20189](https://github.com/can1357/oh-my-pi/pull/20189) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Shell.settled()` resolves once every program the shell's commands started has ended and been reaped, except programs started with `nohup` ([#20189](https://github.com/can1357/oh-my-pi/pull/20189) by [@sjawhar](https://github.com/sjawhar))
+- `Shell.close()` ends the session and the background jobs it still holds, except programs started with `nohup`; `settled()` resolves once their programs have ended ([#20189](https://github.com/can1357/oh-my-pi/pull/20189) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

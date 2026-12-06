@@ -15,7 +15,6 @@
  */
 import * as fs from "node:fs";
 import { Shell } from "@oh-my-pi/pi-natives";
-import { isPidAlive } from "@oh-my-pi/pi-utils";
 import { parseShellProcessArgs } from "./shell-process-protocol";
 
 /**
@@ -27,24 +26,14 @@ import { parseShellProcessArgs } from "./shell-process-protocol";
 const INTERRUPT_SETTLE_MS = 250;
 
 /**
- * How long a signal that ended the command waits for the programs it ended to
- * be reaped before this process exits anyway. The engine sends them `TERM` at
- * once and `KILL` after its grace (2 s), then reaps them in the background.
+ * How long this process waits, once a signal ended its command, for the
+ * command's programs to end and be reaped. The spawner sends KILL to what TERM
+ * did not end after its grace (1 s); the rest covers reaping on a loaded host.
+ * A program that even KILL does not end in this time (one in uninterruptible
+ * sleep) is left behind, as it was before this process waited at all. Below the
+ * 5 s `omp ps stop` gives a service before it sends KILL.
  */
-const REAP_WAIT_MS = 5_000;
-const REAP_POLL_MS = 10;
-
-/**
- * Wait, at most {@link REAP_WAIT_MS}, until every one of `pids` is reaped (an
- * unreaped zombie still answers {@link isPidAlive}): this process is their
- * parent, so exiting earlier would leave them dying or zombies behind it.
- */
-async function awaitReaped(pids: ReadonlySet<number>): Promise<void> {
-	const deadline = Date.now() + REAP_WAIT_MS;
-	for (const pid of pids) {
-		while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(REAP_POLL_MS);
-	}
-}
+const SETTLE_LIMIT_MS = 3_000;
 
 /** Run the shell process `args` (the argv after the worker selector) describe, then exit with the command's status. */
 export async function runShellProcess(args: readonly string[]): Promise<never> {
@@ -62,11 +51,11 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	const abort = new AbortController();
 	/** The status this process exits with once a signal ended the command. */
 	let signalStatus: number | undefined;
-	/** The programs a signal ended, which must be gone before this process exits. */
-	const ended = new Set<number>();
 	const stop = (status: number): void => {
+		// One stop request can arrive as several signals: the daemon sends TERM to the
+		// process group, then to this process, and a terminal's runner adds HUP. The
+		// first decides the status; the bounded wait below ends this process.
 		signalStatus ??= status;
-		for (const pid of shell.pids()) ended.add(pid);
 		abort.abort();
 	};
 	// The terminal sends its interrupt to the whole foreground group, the externals included.
@@ -97,7 +86,15 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 		process.stderr.write(`omp: ${error instanceof Error ? error.message : String(error)}\n`);
 		status = 1;
 	}
-	// The cancel abandons the running programs; they are reaped after `run` settles.
-	if (ended.size > 0) await awaitReaped(ended);
+	// The cancel ends the command before its programs: they get TERM, then KILL
+	// after a grace, in the background of this process. Exiting first would leave
+	// them running, or unreaped, behind it. Closing the shell also ends the jobs
+	// the cancel spares: those the sourced script or the command's TERM or EXIT
+	// trap started. A program the command detached (`nohup`) runs on, and is not
+	// waited for.
+	if (signalStatus !== undefined) {
+		await shell.close();
+		await Promise.race([shell.settled(), Bun.sleep(SETTLE_LIMIT_MS)]);
+	}
 	process.exit(status);
 }
