@@ -547,7 +547,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, start)?;
 		let full = format!("refs/heads/{name}");
-		if force && branch_is_checked_out(&self.info().common_dir, &full) {
+		if force && self.branch_is_checked_out(&full)? {
 			return Err(Error::backend(
 				"git branch",
 				format!(
@@ -580,7 +580,7 @@ impl GitRepo {
 	pub fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
 		let repo = self.gix()?;
 		let full = format!("refs/heads/{name}");
-		if branch_is_checked_out(&self.info().common_dir, &full) {
+		if self.branch_is_checked_out(&full)? {
 			return Ok(false);
 		}
 		let Ok(mut reference) = repo.find_reference(&full) else {
@@ -858,6 +858,12 @@ impl GitRepo {
 			));
 		}
 		if options.keep_changes {
+			if !self.has_worktree() {
+				return Err(Error::backend(
+					"git worktree add",
+					"keeping uncommitted changes needs a source work tree",
+				));
+			}
 			let source_head = repo
 				.head_id()
 				.map_err(|e| Error::backend("git worktree add", e))?
@@ -877,7 +883,7 @@ impl GitRepo {
 			} else {
 				format!("refs/heads/{ref_name}")
 			};
-			if branch_is_checked_out(&self.info().common_dir, &full) {
+			if self.branch_is_checked_out(&full)? {
 				return Err(Error::backend(
 					"git worktree add",
 					format!("'{full}' is already checked out"),
@@ -901,7 +907,9 @@ impl GitRepo {
 			format!("ref: {full}")
 		};
 
+		// Without a work tree there is no checkout to clone from.
 		let preferred = match options.clone {
+			_ if !self.has_worktree() => None,
 			WorktreeClone::Off => None,
 			WorktreeClone::Auto => Some(None),
 			WorktreeClone::Prefer(kind) => Some(Some(kind)),
@@ -2719,17 +2727,25 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 	name
 }
 
-fn branch_is_checked_out(common: &Path, full_ref: &str) -> bool {
-	let expected = format!("ref: {full_ref}");
-	if fs::read_to_string(common.join("HEAD")).is_ok_and(|head| head.trim() == expected) {
-		return true;
+impl GitRepo {
+	/// Whether a worktree of the repository has `full_ref` checked out. A bare
+	/// repository's own `HEAD` checks nothing out, as git's `is_shared_symref`
+	/// skips a bare main worktree.
+	fn branch_is_checked_out(&self, full_ref: &str) -> Result<bool> {
+		let common = &self.info().common_dir;
+		let expected = format!("ref: {full_ref}");
+		let points_at =
+			|head: &Path| fs::read_to_string(head).is_ok_and(|head| head.trim() == expected);
+		if points_at(&common.join("HEAD")) && !self.is_common_repo_bare()? {
+			return Ok(true);
+		}
+		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+			return Ok(false);
+		};
+		Ok(entries
+			.filter_map(std::result::Result::ok)
+			.any(|entry| points_at(&entry.path().join("HEAD"))))
 	}
-	let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-		return false;
-	};
-	entries.filter_map(std::result::Result::ok).any(|entry| {
-		fs::read_to_string(entry.path().join("HEAD")).is_ok_and(|head| head.trim() == expected)
-	})
 }
 
 fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
@@ -4509,6 +4525,38 @@ mod tests {
 		assert_eq!(git(&linked, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 		assert_eq!(git(&linked, &["status", "--porcelain"]), "");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	// `git -C <bare> worktree add` must use the bare repository even when it is
+	// nested in a checkout, and the bare `HEAD` checks out nothing (git's rule).
+	#[test]
+	fn worktree_add_from_a_bare_repository_nested_in_a_checkout() {
+		let (temp, _) = fixture();
+		let bare = temp.path().join("mirrors").join("bare.git");
+		git(temp.path(), &["clone", "-q", "--bare", ".", &bare.to_string_lossy()]);
+		git(&bare, &["config", "core.autocrlf", "false"]);
+
+		let enclosing = GitRepo::discover(&bare).unwrap().unwrap();
+		assert_eq!(enclosing.root(), temp.path(), "plain discovery climbs to the checkout");
+		let repo = GitRepo::discover_with_git_dirs(&bare.join("refs"))
+			.unwrap()
+			.unwrap();
+		assert_eq!(repo.root(), bare);
+		assert!(!repo.has_worktree());
+
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("wt");
+		let result = repo
+			.worktree_add(&linked, "main", WorktreeAddOptions {
+				detach:       false,
+				clone:        WorktreeClone::Auto,
+				keep_changes: false,
+			})
+			.unwrap();
+		assert_eq!(result.cloned_with, None);
+		assert_eq!(git(&linked, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+		assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "one\n");
+		assert!(git(&bare, &["worktree", "list"]).contains("[main]"));
 	}
 
 	#[test]
