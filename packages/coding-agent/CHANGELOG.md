@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed `--mode json`, RPC and ACP output lines splitting for readers that split lines like Python's `str.splitlines()`: U+0085, U+2028 and U+2029 in tool output are now written as `\u` escapes ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06
