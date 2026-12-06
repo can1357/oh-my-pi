@@ -435,6 +435,7 @@ import {
 	resetWindowsEnabled,
 	SWEEP_MIN_INTERVAL_MS,
 } from "./codex-auto-reset";
+import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
@@ -3127,6 +3128,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			baseSystemPrompt: this.agent.state.systemPrompt,
 			systemPromptSources: config.systemPromptSources,
 			skills: config.skills,
+			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
@@ -3457,11 +3459,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			buildDisplaySessionContext: model => this.buildDisplaySessionContext(model),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
-			persistEvalStateContext: () => {
-				// The rewritten history carries no snapshot yet, so always build one.
-				const message = this.#buildEvalStateContextMessage([]);
-				if (message) this.sessionManager.appendMessage(message);
-			},
+			// The rewritten history carries no snapshot yet, so always build one.
+			evalStateContextMessage: () => this.#buildEvalStateContextMessage([]),
 			convertToLlmForSideRequest: (messages, reader, options) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader, options),
 			imageDescriptionModel: reader => this.#providerBoundary.imageDescriptionModel(reader),
@@ -5526,6 +5525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
 		}
+		if (event.type === "agent_end") this.#tools.releaseCapturedPrompt();
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
@@ -11136,6 +11136,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolveToolApproval: () => false,
 			getPendingToolApprovals: () => [],
 			getContextUsage: () => this.getContextUsage(),
+			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(this),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),
 			waitForIdle: () => this.waitForIdle(),

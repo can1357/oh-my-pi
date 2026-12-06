@@ -31,6 +31,7 @@ import {
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	withExplicitSkills,
 } from "../extensibility/skills";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
@@ -240,6 +241,7 @@ interface SessionToolsOptions {
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
 	skills?: Skill[];
+	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
@@ -605,6 +607,8 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
+	#explicitSkills: Skill[];
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
 	#hiddenSkillNames: ReadonlySet<string> = new Set();
 	/** {@link #hiddenSkillNames} as the last committed system prompt rendered it. */
@@ -669,6 +673,7 @@ export class SessionTools {
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#explicitSkills = options.explicitSkills ?? [];
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
 		// so an early reconcile (think after the startup model resolution)
@@ -865,7 +870,10 @@ export class SessionTools {
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
-		return { discovered, skillsSettings };
+		return {
+			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
+			skillsSettings,
+		};
 	}
 
 	/** Diagnostics produced while loading the current skills. */
@@ -2040,6 +2048,11 @@ export class SessionTools {
 		}
 	}
 
+	/** Called when a run ends: a capture no reply consumed was never sent (a model-call gate refused it) and binds nothing. */
+	releaseCapturedPrompt(): void {
+		this.#capturedPromptDigest = undefined;
+	}
+
 	/**
 	 * Called just before a primary reply is appended to the branch: records the
 	 * digest of the prompt it was produced under when it differs from the
@@ -2065,20 +2078,21 @@ export class SessionTools {
 	/**
 	 * What an implicit prompt rebuild must keep when the model binds signed
 	 * thinking to its prompt prefix. `"free"`: no prompt is committed yet, the
-	 * model does not bind, or the transcript holds no reply. `"frozen"`: the
-	 * transcript may be bound to the current prompt. Otherwise the newest reply is
-	 * the restored one and no primary model call has run: a resumed process builds
-	 * its base prompt before tools that register late (extension tools, MCP
-	 * servers), so a rebuild may commit only when it reproduces the prompt the
-	 * transcript was sent with. A transcript restored without a recorded digest,
-	 * or switched in later, stays frozen.
+	 * model does not bind, or the transcript holds no reply and no primary call
+	 * is in flight. `"frozen"`: the transcript may be bound to the current
+	 * prompt, including while the first primary call that captured it awaits its
+	 * reply. Otherwise the newest reply is the restored one and no primary model
+	 * call has run: a resumed process builds its base prompt before tools that
+	 * register late (extension tools, MCP servers), so a rebuild may commit only
+	 * when it reproduces the prompt the transcript was sent with. A transcript
+	 * restored without a recorded digest, or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
 		if (this.#lastAppliedToolSignature === undefined || this.#host.model()?.thinking?.prefixBinding !== true) {
 			return "free";
 		}
 		const latest = this.#latestReply();
-		if (latest === undefined) return "free";
+		if (latest === undefined) return this.#capturedPromptDigest === undefined ? "free" : "frozen";
 		return latest === this.#restoredTranscript?.reply ? this.#restoredTranscript : "frozen";
 	}
 

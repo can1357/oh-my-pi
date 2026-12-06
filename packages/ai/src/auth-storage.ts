@@ -60,6 +60,7 @@ import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
 export { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "./auth/blocks";
 export {
+	CredentialRekeyError,
 	isSameOAuthAccount,
 	isSqliteBusyError,
 	isSqliteCorruptionError,
