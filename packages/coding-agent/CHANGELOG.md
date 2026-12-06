@@ -10,6 +10,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran
 
 ## [19.4.7] - 2026-12-06
 
