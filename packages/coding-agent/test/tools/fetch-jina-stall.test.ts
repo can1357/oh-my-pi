@@ -104,14 +104,15 @@ describe("read URL: Jina stall does not starve local fallback (#1449)", () => {
 });
 
 describe("read URL: Jina response validation", () => {
-	it("requests fresh markdown, strips the Jina metadata preamble, and sends JINA_API_KEY as optional bearer auth", async () => {
+	it("requests markdown accepting an hour-old Jina cache, strips the Jina metadata preamble, and sends JINA_API_KEY as optional bearer auth", async () => {
 		const anonymous = recordingJina();
 		expect(await read(Settings.isolated(jinaSettings), anonymous.transport)).toEqual({
 			content: MARKDOWN,
 			method: "jina",
 		});
 		expect(anonymous.headers()?.get("accept")).toBe("text/markdown");
-		expect(anonymous.headers()?.get("x-no-cache")).toBe("true");
+		expect(anonymous.headers()?.get("x-cache-tolerance")).toBe("3600");
+		expect(anonymous.headers()?.get("x-no-cache")).toBeNull();
 		expect(anonymous.headers()?.get("authorization")).toBeNull();
 
 		process.env.JINA_API_KEY = "env-jina-key";
