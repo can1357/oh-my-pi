@@ -98,10 +98,20 @@ provider "github-copilot" {
 	}
 	// Terminal usage events carry a separate server-reported AI-credit charge.
 	// Observed on `/v1/messages` (`message_delta`) and `/responses`
-	// (`response.completed`); `/chat/completions` was never captured on this
-	// account, so it stays unmarked and is neither parsed nor counted as missing.
+	// (`response.completed`).
 	on-api "anthropic-messages" "openai-responses" {
 		reports-aiu #true
+	}
+	// Gemini's captured `/chat/completions` frame rides the chunk with
+	// `finish_reason` and final `usage`; earlier frames are placeholders (#21875).
+	// Kimi is named in the report but no frame was captured, so it is not
+	// marked until one is. The rule declares where missing frames count as
+	// unknown; legacy models have different frame availability on Copilot
+	// Business and Enterprise.
+	on-api "openai-completions" {
+		models "gemini-*" {
+			reports-aiu #true
+		}
 	}
 
 	// Replaces the strict-mode provider whitelist entry.
