@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { DEFAULT_PRUNE_CONFIG, pruneToolOutputs } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import {
+	DEFAULT_PRUNE_CONFIG,
+	pruneSupersededToolResults,
+	USELESS_NOTICE,
+} from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { AGGRESSIVE_SHAKE_CONFIG, collectShakeRegions } from "@oh-my-pi/pi-agent-core/compaction/shake";
-import type { TextContent } from "@oh-my-pi/pi-ai";
 import { createAssistantMessage } from "./helpers";
 import { messageEntry, toolResult } from "./helpers/uagent2";
 
@@ -26,22 +29,23 @@ function skillAndFileReads(skillText: string, fileText: string) {
 
 describe("conditional tool-result protection", () => {
 	it("prunes regular read results but keeps skill:// reads", () => {
-		const { skill, file, entries } = skillAndFileReads(
-			"skill read output that must remain intact",
-			"file read output that can be pruned ".repeat(20),
-		);
+		const skillText = "skill read output that must remain intact ".repeat(20);
+		const { skill, file, entries } = skillAndFileReads(skillText, "file read output that can be pruned ".repeat(20));
+		skill.useless = true;
+		file.useless = true;
 
-		const result = pruneToolOutputs(entries, tokenizer, {
+		const result = pruneSupersededToolResults(entries, tokenizer, {
 			...DEFAULT_PRUNE_CONFIG,
-			protectTokens: 0,
-			minimumSavings: 0,
+			pruneUseless: true,
+			// Treat the whole branch as uncached, as a compaction does.
+			cacheColdFromId: entries[0]!.id,
 		});
 
 		expect(result.prunedCount).toBe(1);
 		expect(skill.prunedAt).toBeUndefined();
-		expect(skill.content).toEqual([{ type: "text", text: "skill read output that must remain intact" }]);
+		expect(skill.content).toEqual([{ type: "text", text: skillText }]);
 		expect(typeof file.prunedAt).toBe("number");
-		expect((file.content[0] as TextContent).text).toStartWith("[Output truncated - ");
+		expect(file.content).toEqual([{ type: "text", text: USELESS_NOTICE }]);
 	});
 
 	it("shakes regular read results but excludes skill:// reads", () => {

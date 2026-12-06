@@ -898,9 +898,10 @@ describe("AgentSession auto-compaction progress guard", () => {
 		cfgCompactionSupersedeReads.set(session.settings, true);
 		cfgCompactionKeepRecentTokens.set(session.settings, 10000);
 		cfgCompactionReserveTokens.set(session.settings, 16384);
-		// A large `useless` tool result plus tiny cache-warm follow-ups: maintenance
-		// frees ~40k before compaction runs (the #3174 pruning shape).
-		const now = Date.now();
+		// A day-old session with a large `useless` tool result: its prompt cache is long
+		// cold, so the per-turn pass blanks the sent result and frees most of the billed
+		// prompt before compaction runs (the #3174 pruning shape).
+		const now = Date.now() - 24 * 60 * 60_000;
 		const toolCall = (id: string, name: string, args: Record<string, unknown>, timestamp: number) =>
 			assistant({ content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse", timestamp });
 		sessionManager.appendMessage({ role: "user", content: "Investigate everything.", timestamp: now - 200 });

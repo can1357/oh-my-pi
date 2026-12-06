@@ -640,12 +640,6 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		values: [true, false],
 	},
 	/**
-	 * Prompt-cache lookback in block positions: how far back from a cache
-	 * breakpoint the provider looks for an earlier request's cache entry.
-	 * Unassigned: no known lookback bound.
-	 */
-	"prompt-cache-lookback": { key: "promptCacheLookback", set: "catalog", shape: "scalar" },
-	/**
 	 * The provider's own endpoint keeps prompt-cache entries indefinitely
 	 * (logged-in Codex subscriptions): an idle gap never cools the prefix, so
 	 * rewriting it while idle only discards a warm cache. Read through

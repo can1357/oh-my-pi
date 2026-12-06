@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `pruneToolOutputs` and `PruneConfig`; `DEFAULT_PRUNE_CONFIG` now holds only `protectedTools`. Per-turn pruning is gone: `pruneSupersededToolResults` blanks only results no request has sent yet unless the cache is cold or `cacheColdFromId` (compaction, shake) opens the range ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+- `SupersedePruneConfig` drops `suffixTokenLimit`, `cacheLookbackPositions` and `convertToLlm` and gains `cacheColdFromId`; `SupersedePruneResult` adds `pruned` (index and tokens saved per blanked entry) ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

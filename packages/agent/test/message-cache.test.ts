@@ -3,10 +3,9 @@ import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	applyShakeRegion,
 	collectShakeRegions,
-	DEFAULT_PRUNE_CONFIG,
 	invalidateMessageCache,
 	isEstimateCacheable,
-	pruneToolOutputs,
+	pruneSupersededToolResults,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createAssistantMessage } from "./helpers";
@@ -73,11 +72,11 @@ describe("estimate cache option split", () => {
 });
 
 describe("estimate cache invalidation seams", () => {
-	test("pruneToolOutputs drops the cached estimate of a pruned result", () => {
-		const big = toolResult("read", "x".repeat(20_000));
+	test("pruneSupersededToolResults drops the cached estimate of a blanked result", () => {
+		const big = toolResult("search", "x".repeat(20_000), { useless: true });
 		const before = tokenizer.countMessage(big);
-		const config = { ...DEFAULT_PRUNE_CONFIG, protectTokens: 0, minimumSavings: 0 };
-		expect(pruneToolOutputs([messageEntry(big)], tokenizer, config).prunedCount).toBe(1);
+		const config = { pruneUseless: true, protectedTools: [] };
+		expect(pruneSupersededToolResults([messageEntry(big)], tokenizer, config).prunedCount).toBe(1);
 		expect(tokenizer.countMessage(big)).toBeLessThan(before);
 	});
 

@@ -26,6 +26,7 @@ import {
 	cfgCompactionMethodOrder,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
+	cfgCompactionIdleThresholdTokens,
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
@@ -875,10 +876,12 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
 		});
 
-		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {
+		it("counts pre-shake prune savings on the billed prompt when deciding whether to fall back to context-full", async () => {
 			useShake({ tokens: 76384, percent: -1 });
 			cfgCompactionDropUseless.set(session.settings, true);
-			const now = Date.now();
+			// A day-old session: its prompt cache is long cold, so the per-turn pass blanks the sent useless
+			// result and the 91k-token billed prompt that carried it shrinks by that much.
+			const now = Date.now() - 24 * 60 * 60_000;
 			sessionManager.appendMessage({
 				role: "user",
 				content: "Investigate every module of the project.",
@@ -906,8 +909,74 @@ describe("AgentSession shake", () => {
 			endTurn({ input: 5000, output: 1000, cacheRead: 85000, totalTokens: 91000 }, { timestamp: now });
 			await session.waitForIdle();
 
+			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
 			expect(shakeSpy).toHaveBeenCalledTimes(1);
 			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
+		});
+
+		it("does not count blanking a result the billed prompt never carried toward the shake fallback", async () => {
+			useShake({ tokens: 76384, percent: -1 });
+			cfgCompactionDropUseless.set(session.settings, true);
+			const now = Date.now();
+			sessionManager.appendMessage({
+				role: "user",
+				content: "Investigate every module of the project.",
+				timestamp: now - 200,
+			});
+			syncAgent();
+			const shakeSpy = shakeResult(100);
+
+			// The run ends on a big useless result no request has sent yet: the per-turn pass blanks it, but the
+			// 91k-token prompt billed for the tool call never carried it, so the next prompt is no smaller.
+			const bigCallId = "call-big-useless-for-shake";
+			const call = assistant([{ type: "toolCall", id: bigCallId, name: "grep", arguments: { pattern: "TODO" } }], {
+				stopReason: "toolUse",
+				usage: { ...usage, input: 5000, output: 1000, cacheRead: 85000, totalTokens: 91000 },
+				timestamp: now - 180,
+			});
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: bigCallId,
+				toolName: "grep",
+				content: [{ type: "text", text: "match line\n".repeat(20000) }],
+				isError: false,
+				useless: true,
+				timestamp: now - 170,
+			};
+			session.agent.emitExternalEvent({ type: "message_end", message: call });
+			session.agent.emitExternalEvent({ type: "message_end", message: result });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [call, result] });
+			await session.waitForIdle();
+
+			expect(branchToolResults()[0]!.prunedAt).toBeGreaterThan(0);
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
+		it.each([
+			{ name: "advances past a shake that drops nothing", dropped: 0, tokens: 1_000, advances: true },
+			{ name: "advances while usage stays at the idle threshold", dropped: 1, tokens: 200_000, advances: true },
+			{ name: "stops once usage drops under the idle threshold", dropped: 1, tokens: 199_999, advances: false },
+		])("idle maintenance $name", async ({ dropped, tokens, advances }) => {
+			useShake({});
+			cfgCompactionIdleThresholdTokens.set(session.settings, 200_000);
+			vi.spyOn(session, "getContextUsage").mockReturnValue({
+				tokens,
+				contextWindow: 1_000_000,
+				percent: tokens / 10_000,
+			});
+			const shakeSpy = vi.spyOn(session, "shake").mockResolvedValue({
+				mode: "elide",
+				toolResultsDropped: dropped,
+				blocksDropped: 0,
+				tokensFreed: dropped * 1_000,
+			});
+
+			await session.runIdleCompaction();
+
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(findEvent("auto_compaction_start", "shake")).toMatchObject({ reason: "idle" });
+			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(advances);
 		});
 
 		it("falls back after pre-prompt shake when the floored stored conversation remains over threshold", async () => {

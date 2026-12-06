@@ -119,6 +119,8 @@ describe("real read results through the supersede pass", () => {
 			supersedeComplete: isCompleteReadResult,
 			protectedTools: [],
 			now: Date.now(),
+			// A compaction keeping the whole branch: the older read is reclaimable even though a request sent it.
+			cacheColdFromId: entries[0]!.id,
 		});
 		expect(result.prunedCount).toBe(pruned);
 	});

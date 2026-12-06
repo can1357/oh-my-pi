@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
-import { DEFAULT_PRUNE_CONFIG, pruneToolOutputs } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import { DEFAULT_PRUNE_CONFIG, pruneSupersededToolResults } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { AGGRESSIVE_SHAKE_CONFIG, collectShakeRegions } from "@oh-my-pi/pi-agent-core/compaction/shake";
 import type { ProtectedToolContext } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -79,12 +79,13 @@ function readEntries() {
 describe("plan-read protection in compaction", () => {
 	it("prunes regular reads but keeps the plan read intact", () => {
 		const { entries, planResult, fileResult } = readEntries();
+		for (const result of [planResult, fileResult]) (result.message as ToolResultMessage).useless = true;
 
-		const result = pruneToolOutputs(entries, tokenizer, {
-			...DEFAULT_PRUNE_CONFIG,
-			protectTokens: 0,
-			minimumSavings: 0,
+		const result = pruneSupersededToolResults(entries, tokenizer, {
+			pruneUseless: true,
 			protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools, matcher],
+			// Treat the whole branch as uncached, as a compaction does.
+			cacheColdFromId: entries[0]!.id,
 		});
 
 		expect(result.prunedCount).toBe(1);
