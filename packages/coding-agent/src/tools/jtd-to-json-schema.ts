@@ -65,7 +65,7 @@ function convertSchemaForm(schema: unknown): unknown {
 		});
 		return { oneOf };
 	}
-	if (isJTDRef(schema)) {
+	if (isJTDRef(schema) && typeof schema.ref === "string") {
 		// `$defs` keys keep raw names and the in-repo $ref resolvers only decode
 		// `~0`/`~1` pointer tokens, so the name must not be percent-encoded.
 		const name = schema.ref.replace(/~/g, "~0").replace(/\//g, "~1");
