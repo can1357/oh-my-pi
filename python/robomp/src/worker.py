@@ -19,24 +19,27 @@ import os
 import shutil
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from omp_rpc import (
+    HostTool,
     HostToolCompletedEvent,
+    HostToolContext,
     MessageUpdateEvent,
     RpcClient,
     RpcError,
     RpcProcessExitError,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 
 from robomp import host_tools, persona, pragmas
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import DirtyState, inspect_dirty_state
+from robomp.git_ops import DirtyState, inspect_dirty_state, redact_credentials
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
@@ -551,6 +554,58 @@ def _build_prompt(
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
 
+def _rejection_error(result: Any) -> str:
+    """Error text for a `tool_calls` row of a call omp rejected before `execute()`."""
+    texts = [block["text"] for block in result.get("content", []) if block.get("type") == "text"]
+    return "; ".join(["rejected before execute()", *texts])
+
+
+def _redact_value(value: Any) -> Any:
+    """`value` with credentialed URLs stripped from every string inside it."""
+    if isinstance(value, str):
+        return redact_credentials(value)
+    if isinstance(value, dict):
+        return {key: _redact_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _recording_entry(tools: list[HostTool[Any, Any]], entered: set[str]) -> list[HostTool[Any, Any]]:
+    """Copies of `tools` that add each call's `tool_call_id` to `entered` when `execute()` starts."""
+
+    def wrap(tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
+        execute = tool.execute
+
+        def run(params: Any, context: HostToolContext[Any]) -> Any:
+            entered.add(context.tool_call_id)
+            return execute(params, context)
+
+        return replace(tool, execute=run)
+
+    return [wrap(tool) for tool in tools]
+
+
+def _rejected_tool_commands(result: Any, host_tool_names: set[str]) -> list[str]:
+    """Host tools a `bash` call ran as tool commands that omp rejected before `execute()`.
+
+    A dispatch record carries `args` only once its arguments validated, so a failed record
+    without them never reached `execute()`.
+    """
+    details = result.get("details") if isinstance(result, dict) else None
+    commands = details.get("toolCommands") if isinstance(details, dict) else None
+    if not isinstance(commands, list):
+        return []
+    return [
+        command["tool"]
+        for command in commands
+        if isinstance(command, dict)
+        and command.get("tool") in host_tool_names
+        and command.get("exitCode") != 0
+        and "args" not in command
+    ]
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -564,6 +619,15 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
+    # Tool call ids whose host tool's `execute()` started; omp_rpc sends the call id on the `execute` context.
+    executed_calls: set[str] = set()
+    custom_tools = _recording_entry(host_tools.build(bindings), executed_calls)
+    host_tool_names = {tool.name for tool in custom_tools}
+    # Per tool call: the raw args taken at its start.
+    call_args: dict[str, Any] = {}
+
+    def _on_tool_start(event: ToolExecutionStartEvent) -> None:
+        call_args[event.tool_call_id] = event.args
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
@@ -584,6 +648,30 @@ def _run_rpc_blocking(
                 "ok": ok,
             },
         )
+        # A host tool whose `execute()` started may raise or audit on its own; only a call
+        # omp rejected before `execute()` (no `execute()` entry) gets the rejection row.
+        args = call_args.pop(event.tool_call_id)
+        executed = event.tool_call_id in executed_calls
+        executed_calls.discard(event.tool_call_id)
+        # Both the raw start args and the omp rejection text can carry credentialed URLs.
+        audit_args = _redact_value(args if isinstance(args, dict) else {"raw": args})
+        audit_error = redact_credentials(_rejection_error(event.result))
+        if event.is_error and tool_name in host_tool_names and not executed:
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=tool_name,
+                args=audit_args,
+                error=audit_error,
+            )
+        # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
+        # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
+        for rejected in _rejected_tool_commands(event.result, host_tool_names):
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=rejected,
+                args=audit_args,
+                error=audit_error,
+            )
 
     def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:
         # Fires for every dispatch path (top-level, a tool command run inside a
@@ -673,7 +761,7 @@ def _run_rpc_blocking(
         provider=settings.provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
-        custom_tools=host_tools.build(bindings),
+        custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
         max_event_history=50_000,
@@ -709,6 +797,7 @@ def _run_rpc_blocking(
         register_cancel_hook(_cancel_hook)
         try:
             client.install_headless_ui()
+            client.on_tool_execution_start(_on_tool_start)
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)
