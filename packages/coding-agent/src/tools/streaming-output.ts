@@ -107,8 +107,9 @@ export interface OutputSinkOptions {
 	/**
 	 * When > 0, the sink keeps the first `headBytes` of output in addition to
 	 * the rolling tail window. Output between the two windows is elided
-	 * (middle elision). Clamped to `spillThreshold / 2` so the tail keeps at
-	 * least half the inline budget. Default 0 = tail-only behavior.
+	 * (middle elision). Clamped to a third of `spillThreshold` so the tail keeps
+	 * at least two-thirds of the inline budget: a build's header survives and so
+	 * does its final summary or stack trace. Default 0 = tail-only behavior.
 	 */
 	headBytes?: number;
 	/**
@@ -775,6 +776,36 @@ export async function saveOutputArtifact(session: ToolSession, text: string): Pr
 }
 
 // =============================================================================
+// Rolling-window overlap
+// =============================================================================
+
+/**
+ * Length of the longest end of `previous` that `next` begins with: the part of a rolling output
+ * window's newer copy (a log tail fetched again) that a reader of the older copy already has.
+ * Linear in the shorter text, so a long run of one repeated character costs no more than any window.
+ */
+export function windowOverlap(previous: string, next: string): number {
+	const span = Math.min(previous.length, next.length);
+	if (span === 0) return 0;
+	// Knuth-Morris-Pratt: the fallback table of the first `span` characters of `next`, then a scan of
+	// the last `span` characters of `previous` that ends on the longest prefix of `next` matched there.
+	const fallback = new Int32Array(span);
+	for (let at = 1, prefix = 0; at < span; at++) {
+		const code = next.charCodeAt(at);
+		while (prefix > 0 && next.charCodeAt(prefix) !== code) prefix = fallback[prefix - 1];
+		if (next.charCodeAt(prefix) === code) prefix++;
+		fallback[at] = prefix;
+	}
+	let matched = 0;
+	for (let at = previous.length - span; at < previous.length; at++) {
+		const code = previous.charCodeAt(at);
+		while (matched > 0 && next.charCodeAt(matched) !== code) matched = fallback[matched - 1];
+		if (next.charCodeAt(matched) === code) matched++;
+	}
+	return matched;
+}
+
+// =============================================================================
 // TailBuffer — ring-style tail buffer with lazy joining
 // =============================================================================
 
@@ -790,11 +821,22 @@ export class TailBuffer {
 	#headClean = true;
 	// Every chunk after `#pending[0]` is well-formed (no lone surrogates).
 	#restWellFormed = true;
+	#written = 0;
 
 	constructor(readonly maxBytes: number) {}
 
+	/**
+	 * UTF-16 code units appended so far, counting what the window dropped. For a `mark` read earlier, the
+	 * last `written - mark` code units of {@link text} (as many as it holds) are the output appended since,
+	 * even when the window reads the same as at the mark: a repeated line rolled it.
+	 */
+	get written(): number {
+		return this.#written;
+	}
+
 	append(text: string): void {
 		if (!text) return;
+		this.#written += text.length;
 
 		const max = this.maxBytes;
 		if (max === 0) {
@@ -942,6 +984,10 @@ export class OutputSink {
 	#headRetentionDisabled = false;
 	#totalLines = 0; // newline count
 	#totalBytes = 0;
+	/** Inline characters stored so far (head and tail windows), counting what the windows later dropped. */
+	#storedChars = 0;
+	/** `#storedChars` at the last {@link livePreview}; undefined before the first. */
+	#previewedChars: number | undefined;
 	#sawData = false;
 	#truncated = false;
 	#lastChunkTime = 0;
@@ -1019,7 +1065,7 @@ export class OutputSink {
 		this.#allocateArtifact = allocateArtifact;
 		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
-		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
+		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 3)));
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
@@ -1132,6 +1178,7 @@ export class OutputSink {
 			this.#writeToFile(chunk);
 		}
 		if (cappedBytes === 0) return;
+		this.#storedChars += capped.length;
 
 		// Head retention: drain the (capped) chunk into #head until the budget is
 		// exhausted, then forward any leftover to the tail buffer.
@@ -1514,6 +1561,8 @@ export class OutputSink {
 		this.#truncated = false;
 		this.#pendingChunk = "";
 		this.#pendingCarriageReturn = false;
+		// The view no longer extends what live frames showed: the next one is new whole.
+		this.#previewedChars = undefined;
 	}
 
 	#clearPendingChunkTimer(): void {
@@ -1600,11 +1649,44 @@ export class OutputSink {
 	}
 
 	/**
+	 * {@link preview} for a live frame, with how many characters at its end are output no earlier
+	 * call showed: the whole view the first time and after {@link replace}, then what the stream
+	 * gained since, as far back as the view keeps the stream verbatim (output that passed through
+	 * the rolling tail between two calls never shows). Counted in the sanitized view, where a mask
+	 * changes lengths and a secret split across two calls is masked only once whole.
+	 */
+	livePreview(): { text: string; newChars: number } {
+		const { body, tailChars } = this.#composeBody();
+		const text = this.#sanitizeOutput?.(body) ?? body;
+		const previewed = this.#previewedChars;
+		this.#previewedChars = this.#storedChars;
+		if (previewed === undefined) return { text, newChars: text.length };
+		const rawChars = Math.min(this.#storedChars - previewed, tailChars);
+		return { text, newChars: this.#sanitizedEnd(body, text, rawChars) };
+	}
+
+	/** Length of the end of `text` (`body` sanitized) that shows the last `rawChars` of `body`. */
+	#sanitizedEnd(body: string, text: string, rawChars: number): number {
+		const sanitize = this.#sanitizeOutput;
+		if (!sanitize || rawChars === 0 || text === body) return rawChars;
+		const cut = body.length - rawChars;
+		const end = sanitize(body.slice(cut));
+		if (text.endsWith(end)) return end.length;
+		// A secret spans the cut: the new end starts where the view stops repeating the earlier output, masked.
+		const start = sanitize(body.slice(0, cut));
+		let same = 0;
+		while (same < start.length && start.charCodeAt(same) === text.charCodeAt(same)) same++;
+		return text.length - same;
+	}
+
+	/**
 	 * Compose the visible output. With head retention, splice head + marker +
 	 * tail when content was elided. Otherwise return the rolling buffer.
 	 */
 	#composeBody(): {
 		body: string;
+		/** Length of the end of `body` that is the stream's latest output verbatim. */
+		tailChars: number;
 		outputBytes: number;
 		outputLines: number;
 		elidedBytes?: number;
@@ -1642,6 +1724,7 @@ export class OutputSink {
 			const tailSep = tail.startsWith("\n") ? "" : "\n";
 			return {
 				body: `${head}${headSep}${marker}${tailSep}${tail}`,
+				tailChars: tail.length,
 				outputBytes: keptHeadBytes + markerBytes + keptTailBytes + headSep.length + tailSep.length,
 				outputLines: keptHeadLines + 1 + keptTailLines,
 				elidedBytes,
@@ -1653,11 +1736,12 @@ export class OutputSink {
 			const body = `${this.#head}${tailBuf}`;
 			return {
 				body,
+				tailChars: body.length,
 				outputBytes: headBytes + tailBytes,
 				outputLines: body.length > 0 ? countNewlines(body) + 1 : 0,
 			};
 		}
-		return { body: tailBuf, outputBytes: tailBytes, outputLines: tailLines };
+		return { body: tailBuf, tailChars: tailBuf.length, outputBytes: tailBytes, outputLines: tailLines };
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {

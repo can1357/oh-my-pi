@@ -88,6 +88,12 @@ export interface EvalToolDetails {
 	languages?: EvalLanguage[];
 	/** Optional human-readable notice (e.g. fallback explanation). */
 	notice?: string;
+	/**
+	 * Live output frames only, never a result: how many characters at the end of the frame's text are output no
+	 * earlier frame of the call showed, counted by the cell even where its rolling window reads the same as before.
+	 * `--mode json` prints them as the update's `outputDelta`.
+	 */
+	newOutputChars?: number;
 	/** Present when the cell was auto-backgrounded as an async job; `cancelled`: killed before it finished. */
 	async?: {
 		state: "running" | "completed" | "failed" | "cancelled";

@@ -174,7 +174,8 @@ interface ResolvedEvalCell extends PreparedEvalSource {
 }
 
 type JobFrameState = "running" | "completed" | "failed" | "cancelled";
-type EmitUpdate = (text: string, details: EvalToolDetails) => void;
+/** `newOutputChars`, on live output frames only: output at the end of `text` that no earlier frame showed. */
+type EmitUpdate = (text: string, details: EvalToolDetails, newOutputChars?: number) => void;
 
 /** Settlement handed from a managed eval job to its foreground waiter. */
 type ManagedEvalJobCompletion =
@@ -431,7 +432,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			sessionAbort: sessionAbortController,
 		};
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
-			? (text, details) => onUpdate({ content: [{ type: "text", text }], details })
+			? (text, details, newOutputChars) =>
+					onUpdate({
+						content: [{ type: "text", text }],
+						details: newOutputChars === undefined ? details : { ...details, newOutputChars },
+					})
 			: undefined;
 		const run = (
 			runSignal: AbortSignal | undefined,
@@ -471,18 +476,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			async ({ jobId, signal: runSignal, reportProgress }) => {
 				const asyncState = (state: JobFrameState) => ({ state, jobId, type: "eval" }) as const;
 				// Backgrounded frames carry `details.async` and omit replies (the call already drew them).
-				const showJobFrame = (text: string, details: EvalToolDetails | undefined, state: JobFrameState) => {
-					if (backgrounded) emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) });
+				const showJobFrame = (
+					text: string,
+					details: EvalToolDetails | undefined,
+					state: JobFrameState,
+					newOutputChars?: number,
+				) => {
+					if (!backgrounded) return;
+					emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) }, newOutputChars);
 				};
 				try {
 					const result = await run(
 						runSignal,
-						(text, details) => {
+						(text, details, newOutputChars) => {
 							latestText = text;
 							latestDetails = details;
 							void reportProgress(text, { async: asyncState("running") });
-							if (backgrounded) showJobFrame(text, details, "running");
-							else emitToolUpdate?.(text, details);
+							if (backgrounded) showJobFrame(text, details, "running", newOutputChars);
+							else emitToolUpdate?.(text, details, newOutputChars);
 						},
 						() => !backgrounded,
 					);
@@ -595,6 +606,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 
 		// Chunks and status events can be very frequent: coalesce to one trailing snapshot per interval.
+		// `tailBuffer.written` at the previous snapshot: a window that repeated lines rolled reads the same.
+		let snapshotWritten: number | undefined;
 		const flushUpdate = () => {
 			if (!updateTimer) return;
 			clearTimeout(updateTimer);
@@ -603,7 +616,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (liveChars !== undefined) {
 				cellResult.output = liveChars >= text.length ? text : text.slice(text.length - liveChars);
 			}
-			emitUpdate?.(notice ? `${notice}\n\n${text}` : text, buildDetails(true));
+			const frame = notice ? `${notice}\n\n${text}` : text;
+			// The first snapshot follows the call's notice-only frame, when it has a notice.
+			const newOutputChars =
+				snapshotWritten === undefined
+					? frame.length - (notice?.length ?? 0)
+					: Math.min(tailBuffer.written - snapshotWritten, text.length);
+			snapshotWritten = tailBuffer.written;
+			emitUpdate?.(frame, buildDetails(true), newOutputChars);
 		};
 		const pushUpdate = () => {
 			if (!emitUpdate || updateTimer) return;

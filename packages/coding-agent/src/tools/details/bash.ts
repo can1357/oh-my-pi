@@ -64,6 +64,15 @@ export interface BashToolDetails {
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */
 	terminalId?: string;
+	/**
+	 * Progress frames only, never a result: how many characters at the end of the frame's text are output no
+	 * earlier frame of the call showed (the whole text on the first). A background job's settled frame counts what
+	 * its result adds to the live output, or the whole result when it does not extend that output; frames of a call
+	 * still waiting on its run count only the command's output, since the call's result follows them. A consumer
+	 * that keeps every frame appends just those instead of the repeated window; `--mode json` prints them as the
+	 * update's `outputDelta`.
+	 */
+	newOutputChars?: number;
 	service?: {
 		name: string;
 		state: string;

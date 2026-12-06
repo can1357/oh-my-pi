@@ -53,6 +53,8 @@ interface ProgressSnapshot {
 	runDirectory: string;
 	fullOutputPath: string;
 	tailOutput: string;
+	/** Characters at the end of `tailOutput` the command wrote since the previous snapshot. */
+	newOutputChars: number;
 	truncation?: RunExperimentProgressDetails["truncation"];
 }
 
@@ -134,6 +136,7 @@ export function createRunExperimentTool(
 								phase: "running",
 								elapsed: details.elapsed,
 								truncation: details.truncation,
+								newOutputChars: details.newOutputChars,
 								fullOutputPath: details.fullOutputPath,
 								runDirectory: details.runDirectory,
 							},
@@ -267,16 +270,21 @@ async function executeProcess(opts: {
 	let newlineCount = 0;
 
 	const startedAt = Date.now();
+	// `tailBuffer.written` at the previous snapshot: a window that repeated lines rolled reads the same.
+	let snapshotWritten = 0;
 	const snapshot = (): ProgressSnapshot => {
 		const tail = truncateTail(tailBuffer.text(), {
 			maxBytes: DEFAULT_MAX_BYTES,
 			maxLines: DEFAULT_MAX_LINES,
 		});
+		const newOutputChars = Math.min(tailBuffer.written - snapshotWritten, tail.content.length);
+		snapshotWritten = tailBuffer.written;
 		return {
 			elapsed: formatElapsed(Date.now() - startedAt),
 			runDirectory: path.dirname(opts.logPath),
 			fullOutputPath: opts.logPath,
 			tailOutput: tail.content,
+			newOutputChars,
 			truncation: tail.truncated ? tail : undefined,
 		};
 	};

@@ -19,6 +19,7 @@ import {
 	truncateMiddle,
 	truncateTail,
 	truncateTailBytes,
+	windowOverlap,
 } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { flush } from "./helpers/fake-clock";
@@ -43,6 +44,8 @@ const byteLength = (text: string) => Buffer.byteLength(text, "utf-8");
 const ARTIFACT_NOTICE = /\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g;
 const noticeOf = (summary: OutputSummary) =>
 	formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
+/** The end of a live frame that `livePreview()` counted as output no earlier frame showed. */
+const newPart = ({ text, newChars }: { text: string; newChars: number }) => text.slice(text.length - newChars);
 
 /** A sink spilling to a temp file as artifact `id`; `artifact()` reads the file. */
 async function spillingSink(id: string, options: OutputSinkOptions = {}) {
@@ -196,6 +199,25 @@ describe("TailBuffer", () => {
 		tail.append("ab\uD800x");
 		tail.append("yzw");
 		expect([tail.text(), tail.bytes()]).toEqual(["xyzw", 4]);
+	});
+});
+
+describe("windowOverlap", () => {
+	const lines = (from: number, to: number) =>
+		Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}\n`).join("");
+	test.each([
+		// `omp ps logs --follow` fetches the log's tail again: the reader already printed its start.
+		["a tail window fetched again after it moved", lines(1, 50), lines(20, 60), lines(20, 50).length],
+		["a window that only grew", lines(1, 5), lines(1, 9), lines(1, 5).length],
+		// The longest repeated end wins, so periodic output never prints a repeat twice.
+		["periodic output", "ab".repeat(40), "ab".repeat(60), 80],
+		["an end that is only partly the next start", "xabcab", "abcabz", 5],
+		// A status snapshot whose unchanged part follows a changed header is not a window that moved.
+		["a replaced snapshot with an unchanged end", `Poll 1\n${lines(1, 9)}`, `Poll 2\n${lines(1, 9)}`, 0],
+		["windows with nothing in common", lines(1, 5), lines(6, 9), 0],
+		["no earlier window", "", lines(1, 3), 0],
+	] as const)("%s", (_label, previous, next, overlap) => {
+		expect(windowOverlap(previous, next)).toBe(overlap);
 	});
 });
 
@@ -675,6 +697,58 @@ describe("OutputSink head-retain mode", () => {
 		sink.push("progress 50%\r");
 		expect(sink.preview()).toBe("progress 50%");
 		expect((await sink.dump()).output).toBe("progress 50%\n");
+	});
+
+	test("livePreview() counts only output no earlier call showed, never reaching back past the verbatim tail", () => {
+		const sink = new OutputSink({ spillThreshold: 300, headBytes: 100 });
+		const rows = Array.from({ length: 200 }, (_, i) => `row ${i}\n`);
+		sink.push(rows.slice(0, 5).join(""));
+		const first = sink.livePreview();
+		expect(newPart(first)).toBe(first.text);
+		sink.push(rows.slice(5, 8).join(""));
+		expect(newPart(sink.livePreview())).toBe(rows.slice(5, 8).join(""));
+		// A burst past both windows: the new part is the rolling tail, not the head or the elision marker.
+		sink.push(rows.slice(8).join(""));
+		const burst = sink.livePreview();
+		expect(burst.text).toContain("elided");
+		expect(newPart(burst)).not.toContain("elided");
+		expect(rows.join("").endsWith(newPart(burst))).toBe(true);
+		expect(newPart(burst).length).toBeGreaterThan(100);
+		expect(sink.livePreview().newChars).toBe(0);
+	});
+
+	test.each([
+		["a shorter mask", "@@k@@"],
+		["a longer mask", "@@a-much-longer-placeholder@@"],
+	] as const)("livePreview() counts new output in the masked view when %s changes its length", (_label, mask) => {
+		const sink = new OutputSink({ sanitizeOutput: text => text.replaceAll("private-value", mask) });
+		sink.push("old\n");
+		expect(newPart(sink.livePreview())).toBe("old\n");
+		sink.push("private-value\n");
+		expect(newPart(sink.livePreview())).toBe(`${mask}\n`);
+		sink.push("next\n");
+		expect(newPart(sink.livePreview())).toBe("next\n");
+	});
+
+	test("livePreview() starts new output at a secret masked once the rest of it arrived", () => {
+		const sink = new OutputSink({ sanitizeOutput: text => text.replaceAll("private-value", "@@keyed@@") });
+		sink.push("old\nprivate-");
+		sink.livePreview();
+		sink.push("value\nnext\n");
+		const live = sink.livePreview();
+		expect(live.text).toBe("old\n@@keyed@@\nnext\n");
+		expect(newPart(live)).toBe("@@keyed@@\nnext\n");
+	});
+
+	test("livePreview() counts the whole view as new once replace() swapped the output", () => {
+		const sink = new OutputSink();
+		sink.push("raw 1\nraw 2\n");
+		sink.livePreview();
+		sink.replace("summary\n");
+		sink.push("[summarized]\n");
+		const live = sink.livePreview();
+		expect(live.text).toBe("summary\n[summarized]\n");
+		expect(newPart(live)).toBe(live.text);
 	});
 });
 

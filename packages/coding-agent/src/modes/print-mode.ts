@@ -5,10 +5,10 @@
  * - `omp -p "prompt"` - text output
  * - `omp --mode json "prompt"` - JSON event stream
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { $flag, isRecord, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -35,6 +35,7 @@ import { submitCliPrompt } from "./skill-command";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
+import { windowOverlap } from "../tools/streaming-output";
 
 /**
  * Options for print mode.
@@ -82,24 +83,148 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 }
 
 /**
+ * Shortest overlap of a call's previous update text with the start of its next one that shows the next is
+ * the same rolling output window moved on, rather than a replaced text that happens to begin as the last one ended.
+ */
+const MIN_WINDOW_OVERLAP = 64;
+
+/**
+ * Where the output in `text` that `shown` (the call's previous update text) lacks begins: past `shown`
+ * when `text` extends it; past the end of `shown` that `text` begins with when a rolling window moved
+ * on; else 0, since a replaced text (a status snapshot whose stable part follows a changed header) is new
+ * as a whole.
+ */
+function newOutputStart(shown: string, text: string): number {
+	if (text.startsWith(shown)) return shown.length;
+	const overlap = windowOverlap(shown, text);
+	return overlap >= MIN_WINDOW_OVERLAP ? overlap : 0;
+}
+
+/**
+ * Per-call memory turning each `tool_execution_update`'s view of a call's output into the output the
+ * call added since its previous update, so `--mode json` never prints the same output twice.
+ */
+export class ToolOutputDeltas {
+	/** Text of each running call's latest update. */
+	readonly #shown = new Map<string, string>();
+
+	/**
+	 * The output `text` (an update's text content) adds to what the call showed before. `newChars` is the
+	 * tool's own count of it (`details.newOutputChars`): only the tool can tell a bounded window that a
+	 * repeated line rolled, or that rolled further than it holds, from one that did not move.
+	 */
+	next(toolCallId: string, text: string, newChars: number | undefined): string {
+		const shown = this.#shown.get(toolCallId);
+		this.#shown.set(toolCallId, text);
+		if (shown === undefined) return text;
+		if (newChars !== undefined) return text.slice(Math.max(0, text.length - newChars));
+		return text.slice(newOutputStart(shown, text));
+	}
+
+	/** Drop a call whose output ended: it returned without a running job, or its job settled. */
+	forget(toolCallId: string): void {
+		this.#shown.delete(toolCallId);
+	}
+}
+
+/** A result's background-job state (`details.async.state`), when it reports a job. */
+function backgroundJobState(result: AgentToolResult<unknown>): unknown {
+	const job = isRecord(result.details) ? result.details.async : undefined;
+	return isRecord(job) ? job.state : undefined;
+}
+
+/** The tool's count of new output at the end of an update's text (`details.newOutputChars`), if it keeps one. */
+function newOutputCount(details: unknown): number | undefined {
+	const count = isRecord(details) ? details.newOutputChars : undefined;
+	return typeof count === "number" ? count : undefined;
+}
+
+/** `details` without bash's shell trace: TUI replay data whose history re-sends the run's output. */
+function withoutShellTrace(toolName: string, details: unknown): unknown {
+	if (toolName !== "bash" || !isRecord(details) || details.trace === undefined) return details;
+	const { trace: _trace, ...rest } = details;
+	return rest;
+}
+
+/**
+ * An update's details without what re-sends output `outputDelta` now carries: the new-output count, bash's
+ * live shell trace, and each eval cell's output so far.
+ */
+function withoutStreamedOutput(toolName: string, details: unknown): unknown {
+	if (!isRecord(details)) return details;
+	const { newOutputChars: _newOutputChars, ...rest } = details;
+	if (toolName === "eval" && Array.isArray(rest.cells)) return { ...rest, cells: rest.cells.map(withoutCellOutput) };
+	return withoutShellTrace(toolName, rest);
+}
+
+function withoutCellOutput(cell: unknown): unknown {
+	if (!isRecord(cell)) return cell;
+	const { output: _output, ...rest } = cell;
+	return rest;
+}
+
+/** A message as `--mode json` prints it: no provider replay payload, and a bash result without its shell trace. */
+function printableMessage(message: AgentMessage): AgentMessage {
+	const printable = stripProviderPayload(message);
+	if (printable.role !== "toolResult") return printable;
+	const details = withoutShellTrace(printable.toolName, printable.details);
+	return details === printable.details ? printable : { ...printable, details };
+}
+
+/**
  * Shape an event for `--mode json` output.
  *
- * Removes two classes of bloat so transcripts grow linearly with conversation
- * size instead of quadratically (a single long turn used to re-serialize its
- * whole in-progress message on every streamed delta, producing multi-GB logs):
+ * Removes bloat so transcripts grow linearly with conversation size instead of
+ * quadratically (a single long turn used to re-serialize its whole in-progress
+ * message on every streamed delta, producing multi-GB logs):
  * - `message_update` snapshots (`message`, `assistantMessageEvent.partial`,
  *   and the `done`/`error` payloads) are dropped; only the incremental delta
  *   is printed. The authoritative message follows in `message_end`.
+ * - `tool_execution_update` carries `outputDelta`, the output the call added
+ *   since its previous update, instead of re-sending its output so far (text
+ *   content, eval cells' output). The result follows in `tool_execution_end`,
+ *   or for a call that left a background job running, in the job's settled
+ *   update. `toolOutputs` remembers each call's last update.
+ * - bash's shell trace (`details.trace`) is TUI replay data whose history
+ *   re-sends the run's output: no event prints it, neither updates nor the
+ *   result in `tool_execution_end` and the tool-result messages of
+ *   `message_start`, `message_end`, `turn_end` and `agent_end`.
  * - `providerPayload` is transport-native replay state, opaque and useless
  *   outside this process.
  * - Loop pauses and the run's end keep the JSON stream's per-loop `agent_end`
  *   shape (`isTerminal`, `yielded`, `awaitingAsyncWork`; see `loop-end-wire.ts`).
  */
-export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
+export function printableEvent(sessionEvent: AgentSessionEvent, toolOutputs: ToolOutputDeltas): unknown {
 	const event = toWireEvent(sessionEvent);
 	switch (event.type) {
 		case "tool_stream_update":
 			return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName };
+		case "tool_execution_update": {
+			const partialResult = event.partialResult as AgentToolResult<unknown>;
+			const { content, details, ...result } = partialResult;
+			const text = content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			const outputDelta = toolOutputs.next(event.toolCallId, text, newOutputCount(details));
+			const jobState = backgroundJobState(partialResult);
+			// A background job's settled frame is the call's last update.
+			if (jobState === "completed" || jobState === "failed" || jobState === "cancelled") {
+				toolOutputs.forget(event.toolCallId);
+			}
+			return {
+				...event,
+				partialResult: {
+					...result,
+					content: content.filter(block => block.type !== "text"),
+					...(details === undefined ? {} : { details: withoutStreamedOutput(event.toolName, details) }),
+				},
+				...(outputDelta ? { outputDelta } : {}),
+			};
+		}
+		case "tool_execution_end": {
+			// A call that returned while its background job runs keeps updating under the same id.
+			if (backgroundJobState(event.result) !== "running") toolOutputs.forget(event.toolCallId);
+			const details = withoutShellTrace(event.toolName, event.result.details);
+			return details === event.result.details ? event : { ...event, result: { ...event.result, details } };
+		}
 		case "message_update": {
 			const streamEvent = event.assistantMessageEvent;
 			if (streamEvent.type === "done" || streamEvent.type === "error") {
@@ -113,15 +238,15 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 		}
 		case "message_start":
 		case "message_end":
-			return { ...event, message: stripProviderPayload(event.message) };
+			return { ...event, message: printableMessage(event.message) };
 		case "turn_end":
 			return {
 				...event,
-				message: stripProviderPayload(event.message),
-				toolResults: event.toolResults.map(stripProviderPayload),
+				message: printableMessage(event.message),
+				toolResults: event.toolResults.map(printableMessage),
 			};
 		case "agent_end":
-			return { ...event, messages: event.messages.map(stripProviderPayload) };
+			return { ...event, messages: event.messages.map(printableMessage) };
 		default:
 			return event;
 	}
@@ -384,10 +509,11 @@ async function runPrintModeCore(
 	});
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
+	const toolOutputs = new ToolOutputDeltas();
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			stdout.writeLine(`${JSON.stringify(printableEvent(event, toolOutputs))}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||

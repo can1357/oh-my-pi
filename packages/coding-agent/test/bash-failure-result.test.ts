@@ -5,7 +5,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { formatRawOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+import { formatOutputNotice, formatRawOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -241,6 +242,31 @@ describe("BashTool execution results", () => {
 			expect(rendered).toContain(`${currentTheme().symbols.symbol("icon.minimize")} lint 1.9KB → 27B`);
 		},
 	);
+
+	it("keeps a third of a large output's inline budget as head and two-thirds as tail, naming the full output", async () => {
+		using temp = TempDir.createSync("@bash-head-tail-");
+		const session = makeSession();
+		session.allocateOutputArtifact = async () => ({ id: "1", path: temp.join("1.log") });
+		const lines = Array.from({ length: 20_000 }, (_, i) => `line ${String(i + 1).padStart(5, "0")}`);
+		const lineBytes = Buffer.byteLength(`${lines[0]}\n`);
+		const result = await new BashTool(session).execute("call-head-tail", {
+			command: "printf 'line %05d\\n' {1..20000}",
+		});
+
+		const [head, tail] = output(result).split(/\n\[…\d+ln elided…\]\n/);
+		const headRows = head.split("\n");
+		const tailRows = tail.split("\n").filter(row => /^line \d{5}$/.test(row));
+		expect(headRows).toEqual(lines.slice(0, headRows.length));
+		expect(tailRows).toEqual(lines.slice(-tailRows.length));
+		// Whole lines of each window: the head fills a third of the budget, the tail the other two-thirds.
+		const third = Math.floor(DEFAULT_MAX_BYTES / 3);
+		expect(headRows.length * lineBytes).toBeLessThanOrEqual(third);
+		expect(headRows.length * lineBytes).toBeGreaterThan(third - lineBytes);
+		expect(tailRows.length * lineBytes).toBeLessThanOrEqual(DEFAULT_MAX_BYTES - third);
+		expect(tailRows.length * lineBytes).toBeGreaterThan(DEFAULT_MAX_BYTES - third - 2 * lineBytes);
+		expect(formatOutputNotice(result.details?.meta)).toContain("Read local://1.log for full output");
+		expect(await Bun.file(temp.join("1.log")).text()).toBe(`${lines.join("\n")}\n`);
+	});
 
 	it("preserves final-stage output when a pipeline ends in head or tail", async () => {
 		const tool = new BashTool(makeSession());

@@ -1758,7 +1758,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies.push(text);
 			options.onUpdate?.({
 				content: [{ type: "text", text: latestText }],
-				details: withReplies(latestProgressDetails ?? {}),
+				details: { ...withReplies(latestProgressDetails ?? {}), newOutputChars: 0 },
 			});
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
@@ -1782,17 +1782,32 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// Records the job's progress and shows it on the call's card: plain output
 				// while the call still waits on it, the job frame (`details.async`) once
 				// backgrounded, so the card keeps filling and settles with the job.
-				const report = async (text: string, details: BashProgressDetails): Promise<void> => {
+				// `newOutputChars`: output at the end of `text` that no earlier frame showed. The settled frame leaves
+				// it out: while the call still waits on the run it adds nothing (the call's result follows), and a job's
+				// adds the end of `text` past `frameText`, the previous frame's text, when it extends that text, else
+				// all of it — the result replaced the live output.
+				let frameText = "";
+				const report = async (
+					text: string,
+					details: BashProgressDetails,
+					newOutputChars?: number,
+				): Promise<void> => {
 					text = sanitizeOutput?.(text) ?? text;
 					const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
 					details = (safe?.details ?? details) as BashProgressDetails;
+					newOutputChars ??= !backgrounded
+						? 0
+						: text.startsWith(frameText)
+							? text.length - frameText.length
+							: text.length;
+					frameText = text;
 					latestText = text;
 					const reported = reportProgress(text, { ...details });
 					// `output` feeds job listings; the card already shows `text`.
 					const { output: _output, ...frame } = details;
 					options.onUpdate?.({
 						content: [{ type: "text", text }],
-						details: withReplies(backgrounded ? frame : (latestProgressDetails ?? {})),
+						details: { ...withReplies(backgrounded ? frame : (latestProgressDetails ?? {})), newOutputChars },
 					});
 					await reported;
 				};
@@ -1855,11 +1870,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							signal: runSignal,
 							context: toolContext,
 							recorder: toolCommandRecorder,
+							// The card's text again, with the dispatches so far: nothing new.
 							onChange: () => {
-								void report(latestText, {
-									output: latestText,
-									async: { state: "running", jobId, type: "bash" },
-								});
+								void report(
+									latestText,
+									{ output: latestText, async: { state: "running", jobId, type: "bash" } },
+									0,
+								);
 							},
 						}),
 						allocateArtifact: this.session.allocateOutputArtifact,
@@ -1869,18 +1886,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							if (!sanitizeOutput || notifier) notifyTap.append(chunk);
 							notifier?.poll();
 						},
-						onPreview: text => {
+						onPreview: (text, newChars) => {
 							if (sanitizeOutput) outputTap.updateSnapshot(text);
-							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
+							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } }, newChars);
 						},
 						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
 							? trace => {
 									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
 										trace) as ShellTrace;
-									void report(latestText, {
-										output: latestText,
-										async: { state: "running", jobId, type: "bash" },
-									});
+									void report(
+										latestText,
+										{ output: latestText, async: { state: "running", jobId, type: "bash" } },
+										0,
+									);
 								}
 							: undefined,
 						onMinimizedSave: originalText =>
@@ -2747,9 +2765,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const toolCommandRecorder = new ToolCommandRecorder();
 		const access = new BashRunAccess();
 		let preview = "";
+		// Output at the end of `preview` that no frame has shown yet.
+		let newOutputChars = 0;
 		let trace: ShellTrace | undefined;
 		const emitFrame = onUpdate
-			? () =>
+			? () => {
 					onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
@@ -2757,8 +2777,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							...(trace ? { trace } : {}),
 							...toolCommandRecorder.details(),
 							...access.access(toolCommandRecorder.list()),
+							newOutputChars,
 						},
-					})
+					});
+					newOutputChars = 0;
+				}
 			: undefined;
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
@@ -2811,8 +2834,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sanitizeOutput,
 					// Stream the sink's own inline view rather than re-buffering chunks.
 					onPreview: emitFrame
-						? text => {
+						? (text, newChars) => {
 								preview = text;
+								newOutputChars = newChars;
 								emitFrame();
 							}
 						: undefined,

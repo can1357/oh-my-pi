@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `--mode json` `tool_execution_update` events now carry only the new output in `outputDelta` instead of repeating the whole output on every progress tick ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
+- Large streamed bash/eval output now keeps the first third and the last two thirds of the inline budget, so build headers and the final summary both survive ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

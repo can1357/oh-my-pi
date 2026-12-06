@@ -27,6 +27,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../daemon/client";
 import type { DaemonClient, DaemonSignal, UnitSnapshot } from "../daemon/protocol";
 import { isSharedBrowserUnit, restartSharedBrowser } from "../tools/browser/shared-daemon";
+import { windowOverlap } from "../tools/streaming-output";
 import { collectBoard, KILL_GRACE_MS, resolveUnit } from "./ps-data";
 
 export type PsAction = "list" | "info" | "logs" | "stop" | "kill" | "restart" | "send" | "mode";
@@ -325,17 +326,9 @@ async function runLogs(cmd: PsCommandArgs, client: DaemonClient, unit: UnitSnaps
 			});
 			// The daemon always returns the tail window (cursor is only a wait
 			// watermark), so trim the part we already printed.
-			const fresh = result.text.slice(overlapLength(previous, result.text));
+			const fresh = result.text.slice(windowOverlap(previous, result.text));
 			if (fresh) process.stdout.write(fresh.endsWith("\n") ? fresh : `${fresh}\n`);
 		}
 	}
 	console.log(chalk.dim(`[${unit.key}: ${result.unit.state}]`));
-}
-
-/** Longest suffix of `previous` that is a prefix of `next` — the already-printed portion of a tail window. */
-function overlapLength(previous: string, next: string): number {
-	for (let k = Math.min(previous.length, next.length); k > 0; k--) {
-		if (previous.endsWith(next.slice(0, k))) return k;
-	}
-	return 0;
 }
