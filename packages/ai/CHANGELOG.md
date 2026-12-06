@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.4.6] - 2026-12-06
+
+### Fixed
+
+- Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

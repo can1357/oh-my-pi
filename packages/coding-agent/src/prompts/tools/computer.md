@@ -67,10 +67,13 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - On macOS it launches or reopens only when needed, behind the user's app,
     and returns the app with `window`, its frontmost `ComputerWindow` (null if none appeared within 3 s); other platforms return `window: null`.
   - It requires exec approval and cannot run with `read_only: true`.
-  - Deliberate activation defaults off, and an app may still activate itself.
+  - Deliberate activation defaults off.
   - On macOS `computer.apps.open(fileFolderOrUrl, {app?, reveal?})` opens a document, folder or URL
     in its default app (or `app`) behind the user's app, in one call;
     `reveal: true` instead shows the file or folder selected in Finder, which comes to the front. A relative path resolves against the session's folder.
+  - An app may still activate itself, as some do whenever they show a window. On macOS, when an open without `activate` or `reveal`
+    returns with the opened app in front where another app was when it started, the result's `inFrontOf` is that other app (`{id, name, path, running, pid}`)
+    and the run output names both; a script opening several items stops at the first result with `inFrontOf` unless the user asked for that app in front.
 - `await computer.display(id | "active" | "all")` returns a live display target with screenshot/zoom/input helpers and its own coordinate frame.
   - Full screenshots reselect `"active"`; later input/zoom stay pinned to that delivered frame.
   - Keyboard input refuses a focused window on another monitor.
