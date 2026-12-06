@@ -37,7 +37,7 @@ const GLYPHS: Readonly<Record<string, ProviderGlyph>> = {
 	"google-antigravity": GOOGLE,
 	"google-vertex": GOOGLE,
 	xai: XAI,
-	"xai-grok-build": XAI,
+	"xai-oauth": XAI,
 	devin: { nerd: "\u{f0d70}", unicode: "◉" }, // md-face_agent
 	bifrost: { nerd: "\u{f0618}", unicode: "⋈" }, // md-bridge
 	"factory-droid": { nerd: "\u{f0b46}", unicode: "⊞" }, // md-robot_industrial
@@ -58,7 +58,7 @@ const GLYPHS: Readonly<Record<string, ProviderGlyph>> = {
 	ollama: LOCAL,
 	"lm-studio": LOCAL,
 	"llama.cpp": LOCAL,
-	apple: { nerd: "\u{f0035}", unicode: "⌂" }, // md-apple (brand)
+	apple: { nerd: "\u{f0035}", unicode: "⌘" }, // md-apple (brand)
 	"amazon-bedrock": AWS,
 	"bedrock-mantle": AWS,
 	azure: { nerd: "\u{f0805}", unicode: "◮" }, // md-microsoft_azure (brand)

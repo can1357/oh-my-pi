@@ -373,7 +373,7 @@ describe("ModelBrowser provider glyphs", () => {
 			expect(rowOf("anthropic/claude-x")).toContain("✻ anthropic/claude-x");
 			// A Bifrost row takes its upstream's glyph, else Bifrost's own.
 			expect(rowOf("bifrost/openrouter/z-ai/glm")).toContain("⇄ bifrost/openrouter/z-ai/glm");
-			expect(rowOf("bifrost/Raycast/x")).toContain("⋈ bifrost/Raycast/x");
+			expect(rowOf("bifrost/acme/x")).toContain("⋈ bifrost/acme/x");
 			// Unknown providers keep a blank column so names stay aligned.
 			expect(rowOf("mystery/x")).toContain("❯   mystery/x");
 			// Narrow rows give the glyph's cells back to the name.
