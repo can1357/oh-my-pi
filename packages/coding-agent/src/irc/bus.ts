@@ -11,6 +11,7 @@
 
 import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { orderedNow } from "../registry/agent-awaits";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
@@ -51,6 +52,8 @@ function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
 interface SendMark {
 	ts: number;
 	seq: number;
+	/** When it went out, as {@link orderedNow} orders it against a block's start. */
+	at: number;
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
 	excerpt: string;
 }
@@ -72,6 +75,8 @@ export interface UnansweredSend {
 	to: string;
 	/** When the latest unanswered message to it went out. */
 	sentAt: number;
+	/** The same moment as an {@link orderedNow} value, to compare with a block's start. */
+	sentOrder: number;
 	/** The agent asked sent progress since: it promised a later reply. */
 	promised: boolean;
 	/** Opening text of that message. */
@@ -189,7 +194,12 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
+		const mark: SendMark = {
+			ts: message.ts,
+			seq: ++this.#sendSeq,
+			at: orderedNow(),
+			excerpt: excerptOf(message.body),
+		};
 		const receipt = await this.#deliver(message, { localOnly });
 		// A notice asks nothing and answers nothing: it owes no reply and settles no question. It still ends the
 		// recipient's wait, which lastMessageAt reports.
@@ -211,7 +221,12 @@ export class IrcBus implements IrcBusApi {
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
-		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
+		const mark: SendMark = {
+			ts: message.ts,
+			seq: ++this.#sendSeq,
+			at: orderedNow(),
+			excerpt: excerptOf(message.body),
+		};
 		this.#enqueue(message);
 		if (message.notice) {
 			this.#record(this.#lastNotice, message.from, message.to, mark);
@@ -240,7 +255,12 @@ export class IrcBus implements IrcBusApi {
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
 	recordReply(from: string, to: string): void {
-		this.#record(this.#lastJobReply, from, to, { ts: Date.now(), seq: ++this.#sendSeq, excerpt: "" });
+		this.#record(this.#lastJobReply, from, to, {
+			ts: Date.now(),
+			seq: ++this.#sendSeq,
+			at: orderedNow(),
+			excerpt: "",
+		});
 	}
 
 	/**
@@ -273,7 +293,7 @@ export class IrcBus implements IrcBusApi {
 			const after = (table: Map<string, Map<string, SendMark>>) => (table.get(to)?.get(from)?.seq ?? 0) > sent.seq;
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) continue;
-			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
+			const row: UnansweredSend = { to, sentAt: sent.ts, sentOrder: sent.at, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
 			unanswered.push(row);
@@ -284,12 +304,13 @@ export class IrcBus implements IrcBusApi {
 	/**
 	 * When `from` last sent `to` a message that ends a wait of `to`'s: a
 	 * non-broadcast message that is not progress (wake relays and notices included). A
-	 * block `to` took before then is ending, however long its release takes.
+	 * block `to` took before then is ending, however long its release takes. An {@link orderedNow} value, so a block
+	 * begun in the same millisecond still orders before or after it.
 	 */
 	lastMessageAt(from: string, to: string): number | undefined {
 		const reply = this.#lastReply.get(from)?.get(to);
 		const notice = this.#lastNotice.get(from)?.get(to);
-		return (notice && (!reply || notice.seq > reply.seq) ? notice : reply)?.ts;
+		return (notice && (!reply || notice.seq > reply.seq) ? notice : reply)?.at;
 	}
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {

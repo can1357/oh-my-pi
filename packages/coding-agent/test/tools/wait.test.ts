@@ -918,6 +918,19 @@ describe("wait", () => {
 			expect(await received(waiting, child)).toMatchObject([answered, { from: "Main", body: "vermilion" }]);
 		});
 
+		test("a question sent in the same millisecond as the asked agent's wait began ends that wait: the asker's wait blocks", async () => {
+			const { registry, main } = registerParentAndChild();
+			vi.spyOn(Date, "now").mockReturnValue(1_000);
+			// Child's wait for Main, still held: only the question Main sends next releases it.
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			await send("Main", "Child", "which codeword?");
+			const waiting = waitAs("Main");
+			expect(await stillPending(waiting)).toBe(true);
+			await send("Child", "Main", "heliotrope");
+			expect(await received(waiting, main)).toMatchObject([{ from: "Child", body: "heliotrope" }]);
+			release();
+		});
+
 		test("a wait on the result of a subagent waiting for the caller's reply returns at once, naming it", async () => {
 			const { child } = registerParentAndChild();
 			const manager = quietManager();
@@ -939,7 +952,7 @@ describe("wait", () => {
 			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
 			expect(await idleText(waitAs("Main", manager))).toContain("`Child` is waiting on you");
 			expect(stalledWaiters(registry, "Main").map(waiter => waiter.id)).toEqual(["Child"]);
-			clock.mockReturnValue(2_000);
+			// In the same millisecond as the hold: the notice still comes after it.
 			await send("Main", "Child", "watcher: job ended", { notice: true });
 			clock.mockRestore();
 			// The notice is no answer, but it ends the subagent's wait: neither reader sees it blocked any more.
@@ -1034,7 +1047,14 @@ describe("wait", () => {
 			await send("Child", "Main", "checking", { progress: true });
 			IrcBus.recordReply("Child", "Main");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([
-				{ to: "Child", sentAt: expect.any(Number), promised: true, ask: "which codeword?", promise: "checking" },
+				{
+					to: "Child",
+					sentAt: expect.any(Number),
+					sentOrder: expect.any(Number),
+					promised: true,
+					ask: "which codeword?",
+					promise: "checking",
+				},
 			]);
 		});
 
