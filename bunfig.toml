@@ -13,6 +13,9 @@ saveTextLockfile = true
 ".lark" = "text"
 
 [test]
+# Marks the run as a test run before any test file loads, whatever NODE_ENV it keeps
+# (scripts/test-preload.ts; each package whose tests load @oh-my-pi/pi-utils has the same preload).
+preload = ["./scripts/test-preload.ts"]
 # bun test does NOT honor .gitignore; prune robomp's repo clones and
 # scratch dirs so a root-level `bun test` doesn't walk into them.
 #
