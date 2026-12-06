@@ -3738,6 +3738,12 @@ export interface OpenedApplication {
   running: boolean
   pid?: number
   window?: DesktopWindow
+  /**
+   * On macOS, the application that was in front when an open without
+   * `activate` or `reveal` started, when the opened application is in
+   * front instead once the open returns; absent otherwise.
+   */
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
