@@ -13,6 +13,8 @@ import {
 	dedupeRelayTargets,
 	describeCdpTargets,
 	findRelayForTarget,
+	isCdpWebSocketUrl,
+	listBrowserTargets,
 	listCdpTargetEntries,
 	listCdpTargets,
 } from "./attach";
@@ -881,7 +883,7 @@ async function listTargets(
 	try {
 		const wslRelay = automaticWslRelay(resolved, session);
 		const kind = wslRelay ? await resolveWslRelay(wslRelay, listSignal) : resolved;
-		if (kind.kind === "connected") {
+		if (kind.kind === "connected" && !isCdpWebSocketUrl(kind.cdpUrl)) {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
 			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
 			details.value = targets;
@@ -900,6 +902,10 @@ async function listTargets(
 				({ targets, text } = await untilAborted(listSignal, () =>
 					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
 				));
+			} else if (kind.kind === "connected" && "browser" in browser) {
+				// A browser websocket serves no `/json` list: ask the browser itself.
+				targets = await untilAborted(listSignal, () => listBrowserTargets(browser.browser));
+				text = describeCdpTargets(targets, `Pages at ${redactUrlForLog(kind.cdpUrl)}`);
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -1166,7 +1172,7 @@ function describeBrowser(tab: TabSession): string {
 		case "spawned":
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
-			return `connected ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
+			return `connected ${redactUrlForLog(handle.cdpUrl ?? handle.kind.cdpUrl)}`;
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}
@@ -1210,7 +1216,7 @@ function describeKind(kind: BrowserKind): string {
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":
-			return `connected:${kind.cdpUrl}`;
+			return `connected:${redactUrlForLog(kind.cdpUrl)}`;
 		case "relay":
 			return browserKey(kind);
 		case "cmux":

@@ -35,7 +35,6 @@ import {
 import {
 	acquireBrowser,
 	type BrowserHandle,
-	normalizeConnectedCdpUrl,
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
@@ -446,13 +445,6 @@ describe("pickElectronTarget", () => {
 		const page = fakePage("https://example.com/", "Example");
 		const targets = [makeTarget("B", null, "browser").target, makeTarget("W", null, "service_worker").target];
 		await expect(pickElectronTarget(makeBrowser(targets, async () => [page]))).resolves.toBe(page);
-	});
-
-	test("rejects websocket cdp_url values with an actionable diagnostic", () => {
-		expect(() => normalizeConnectedCdpUrl("ws://127.0.0.1:9222/devtools/browser/id")).toThrow(
-			"browser app CDP URL must be the HTTP CDP discovery endpoint",
-		);
-		expect(normalizeConnectedCdpUrl("http://127.0.0.1:9222/")).toBe("http://127.0.0.1:9222");
 	});
 
 	it.each<{ name: string; args: string[] }>([

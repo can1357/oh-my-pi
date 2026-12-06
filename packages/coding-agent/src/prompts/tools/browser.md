@@ -134,7 +134,7 @@ Browser choice:
   - `"relay"` (the user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed)
   - `"own"` (omp's own browser: WebKit when installed, else Chromium; skips the relay, `browser.cdpUrl`, Tern and cmux)
   - `"auto"` (the choice above without the relay)
-  - a CDP endpoint URL (`http://127.0.0.1:9222`) to attach to; when it is the URL of a running relay (`browser.targets()` lists them), that relay is driven instead
+  - a CDP endpoint URL to attach to: `http://127.0.0.1:9222`, or a browser websocket `ws://…/devtools/browser/<id>` (Chrome/Edge built-in remote debugging); when it is the URL of a running relay (`browser.targets()` lists them), that relay is driven instead
   - or an executable path to launch (Chromium-family browsers use an omp-owned profile unless `argv` supplies `--user-data-dir`)
 - `headed`: visible or hidden tab per open.
   - A WebKit tab gets its own window where the engine ships a viewer (macOS), and an open of a live WebKit tab shows or hides it at once.
