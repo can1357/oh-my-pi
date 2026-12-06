@@ -237,6 +237,8 @@ export interface SessionState {
 	contextUsage?: ContextUsage;
 	participants: Participant[];
 	isAborting?: boolean;
+	/** Texts that, submitted alone, resume the agent instead of prompting; absent from hosts that predate it (`.` and `c`). */
+	continueShortcuts?: string[];
 }
 
 export interface AgentSnapshot {
