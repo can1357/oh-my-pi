@@ -501,7 +501,13 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 						else waiters.push(waiter);
 					}
 				},
-				addDisposer: (dispose: () => void) => disposers.push(dispose),
+			},
+		});
+		const addDisposer = fake.session.addDisposer.bind(fake.session);
+		Object.assign(fake.session, {
+			addDisposer: (dispose: () => void) => {
+				disposers.push(dispose);
+				addDisposer(dispose);
 			},
 		});
 		return { fake, refreshed, disposers };
