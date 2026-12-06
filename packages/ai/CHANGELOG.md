@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- vLLM login asks for the endpoint URL and stores it with the key, so requests use the configured server ([#18263](https://github.com/can1357/oh-my-pi/issues/18263), [#21543](https://github.com/can1357/oh-my-pi/pull/21543) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
