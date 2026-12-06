@@ -7,6 +7,7 @@
 - Agent Hub's `/` filter also matches each agent's task summary ([#23147](https://github.com/can1357/oh-my-pi/pull/23147) by [@Yahiro025](https://github.com/Yahiro025)).
 
 ### Fixed
+- PTY launch failures identify the executable that could not be started. ([#21707](https://github.com/can1357/oh-my-pi/pull/21707) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
