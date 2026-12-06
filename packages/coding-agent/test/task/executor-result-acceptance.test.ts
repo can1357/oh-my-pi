@@ -54,8 +54,10 @@ interface SessionHarness {
 	emitToolResult(toolName: string, text: string): void;
 	/** The session restarting an ended run with a todo reminder. */
 	emitTodoReminder(): void;
-	/** The executor sending the session its next prompt. */
-	emitUserPrompt(text: string): void;
+	/** The session starting a loop on a new prompt; a synthetic prompt is a developer message. */
+	emitPrompt(text: string, role?: "user" | "developer"): void;
+	/** Developer context the agent loop injects mid-turn, such as a tool-call correction. */
+	emitLoopContext(text: string): void;
 	wakeObserver(): WakeObserver | undefined;
 }
 
@@ -93,10 +95,17 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
 		emitTodoReminder: () => fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 }),
-		emitUserPrompt: text =>
+		emitPrompt: (text, role = "user") => {
+			fake.emit({ type: "agent_start" });
 			fake.emit({
 				type: "message_end",
-				message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() },
+				message: { role, content: [{ type: "text", text }], timestamp: Date.now() },
+			});
+		},
+		emitLoopContext: text =>
+			fake.emit({
+				type: "message_end",
+				message: { role: "developer", content: [{ type: "text", text }], timestamp: Date.now() },
 			}),
 		wakeObserver: () => wakeObserver,
 	};
@@ -640,18 +649,24 @@ describe("runSubprocess result acceptance", () => {
 
 	// Regression: a reminder reply's failed, empty or commentary-only first message ended the reply,
 	// so the `todo` call that followed counted as new work and the closing line replaced the report.
-	// The loop re-samples past commentary on a paused turn or a recovered DSML tool call.
+	// The loop corrects a DSML tool call the model wrote as text and re-samples past its commentary.
 	it.each([
-		["a failed attempt", [], "error"],
-		["an empty stop", [], "stop"],
-		["commentary the loop re-samples", [{ type: "text", text: "Marking it done." }], "stop"],
+		["a failed attempt", [], "error", undefined],
+		["an empty stop", [], "stop", undefined],
+		[
+			"commentary the loop re-samples after a correction",
+			[{ type: "text", text: "Marking it done." }],
+			"stop",
+			"The todo call was malformed; call todo again.",
+		],
 	] as const)(
 		"keeps a woken agent's report when its todo-reminder reply continues after %s",
-		async (_label, content, stop) => {
+		async (_label, content, stop, correction) => {
 			const body = await peerWakeRelay(harness => {
 				harness.emitAssistantText("Line 42 is fine.");
 				harness.emitTodoReminder();
 				harness.emitAssistantContent([...content], stop);
+				if (correction) harness.emitLoopContext(correction);
 				harness.emitAssistantContent([
 					{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
 				]);
@@ -668,13 +683,29 @@ describe("runSubprocess result acceptance", () => {
 			harness.emitAssistantText("Line 42 is fine.");
 			harness.emitTodoReminder();
 			harness.emitAssistantContent([{ type: "text", text: "Mark" }], "aborted");
-			harness.emitUserPrompt("Now check line 43.");
+			harness.emitPrompt("Now check line 43.");
 			harness.emitAssistantContent([
 				{ type: "toolCall", id: "todo-2", name: "todo", arguments: { op: "init", items: ["Check line 43"] } },
 			]);
 			harness.emitAssistantText("Line 43 overflows on empty input.");
 		});
 		expect(body).toBe("Line 43 overflows on empty input.");
+	});
+
+	// Regression: a synthetic prompt (the forced wrap-up after a soft budget stop) is a developer
+	// message, so it left the reminder reply open and the wrap-up was appended to the old report.
+	it("relays a synthetic wrap-up prompt's own report after a todo-reminder reply", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked done.");
+			harness.emitPrompt("Wrap up now.", "developer");
+			harness.emitAssistantText("Line 42 is fine; nothing else changed.");
+		});
+		expect(body).toBe("Line 42 is fine; nothing else changed.");
 	});
 
 	// Regression: a failed reminder-reply message was skipped whole, so a Cursor-resolved call it had
