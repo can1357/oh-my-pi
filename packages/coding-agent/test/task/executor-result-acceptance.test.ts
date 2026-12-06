@@ -48,11 +48,7 @@ interface SessionHarness {
 	promptEntered: Promise<void>;
 	emitTerminalYield(data: unknown): void;
 	emitAssistantText(text: string): void;
-	emitAssistantContent(
-		content: AssistantMessage["content"],
-		stopReason?: AssistantMessage["stopReason"],
-		stopDetails?: AssistantMessage["stopDetails"],
-	): void;
+	emitAssistantContent(content: AssistantMessage["content"], stopReason?: AssistantMessage["stopReason"]): void;
 	/** End the agent loop with every assistant message emitted so far. */
 	emitAgentEnd(): void;
 	emitToolResult(toolName: string, text: string): void;
@@ -83,15 +79,8 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 	const emitAssistantContent = (
 		content: AssistantMessage["content"],
 		stopReason: AssistantMessage["stopReason"] = "stop",
-		stopDetails?: AssistantMessage["stopDetails"],
 	) => {
-		const message = {
-			role: "assistant",
-			content,
-			stopReason,
-			stopDetails,
-			timestamp: Date.now(),
-		} as AssistantMessage;
+		const message = { role: "assistant", content, stopReason, timestamp: Date.now() } as AssistantMessage;
 		messages.push(message);
 		fake.say(message);
 	};
@@ -649,19 +638,20 @@ describe("runSubprocess result acceptance", () => {
 		expect(body).toBe("Line 42 is fine.\n\nTodo marked done; the answer above stands.");
 	});
 
-	// Regression: a reminder reply's failed, empty or paused first message ended the reply, so the
-	// `todo` call that followed counted as new work and the closing line replaced the report.
+	// Regression: a reminder reply's failed, empty or commentary-only first message ended the reply,
+	// so the `todo` call that followed counted as new work and the closing line replaced the report.
+	// The loop re-samples past commentary on a paused turn or a recovered DSML tool call.
 	it.each([
-		["a failed attempt", [], "error", undefined],
-		["an empty stop", [], "stop", undefined],
-		["commentary that pauses the turn", [{ type: "text", text: "Marking it done." }], "stop", { type: "pause_turn" }],
+		["a failed attempt", [], "error"],
+		["an empty stop", [], "stop"],
+		["commentary the loop re-samples", [{ type: "text", text: "Marking it done." }], "stop"],
 	] as const)(
 		"keeps a woken agent's report when its todo-reminder reply continues after %s",
-		async (_label, content, stop, stopDetails) => {
+		async (_label, content, stop) => {
 			const body = await peerWakeRelay(harness => {
 				harness.emitAssistantText("Line 42 is fine.");
 				harness.emitTodoReminder();
-				harness.emitAssistantContent([...content], stop, stopDetails);
+				harness.emitAssistantContent([...content], stop);
 				harness.emitAssistantContent([
 					{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
 				]);
