@@ -35,6 +35,13 @@ export interface IrcMessage {
 	 * so the recipient's `wait` keeps waiting for the actual reply.
 	 */
 	progress?: boolean;
+	/**
+	 * An automatic notice (`agent://<id>?notice`), such as a watcher's report
+	 * sent from a tool: it wakes or interrupts the recipient like any message,
+	 * but asks nothing back. It is never a wake-turn relay source, so the
+	 * recipient's turn output is not sent to the sender.
+	 */
+	notice?: boolean;
 }
 
 /** Delivery outcome for one peer recipient. */
