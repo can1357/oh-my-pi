@@ -53,6 +53,8 @@ interface CloneOptions {
 	sessionManager?: { appendSessionInit: (init: unknown) => void };
 	/** The reply the clone's prompt ends on, after {@link CloneOptions.prompt}. */
 	lastAssistantText?: string;
+	/** How that reply stopped; defaults to a normal stop. */
+	lastStopReason?: "stop" | "error";
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
 	mountedToolNames?: string[];
@@ -89,7 +91,12 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		waitForIdle: vi.fn(async () => {}),
 		isRunActive: false,
 		waitForRunEnd: vi.fn(async () => {}),
-		getLastAssistantMessage: vi.fn(() => assistantMessage(overrides.lastAssistantText ?? "done", { timestamp: 0 })),
+		getLastAssistantMessage: vi.fn(() =>
+			assistantMessage(overrides.lastAssistantText ?? "done", {
+				timestamp: 0,
+				stopReason: overrides.lastStopReason ?? "stop",
+			}),
+		),
 		abort: vi.fn(overrides.abort ?? (() => {})),
 		dispose: vi.fn(async () => {}),
 	};
@@ -561,6 +568,16 @@ describe("TanCommandController", () => {
 
 		expect((await tan.run()).agentOutputPublished).toBe(true);
 		expect(await Bun.file(sidecar).exists()).toBe(false);
+	});
+
+	it("publishes nothing when its run ends on a provider error", async () => {
+		const tan = await dispatch("review the delivery queue", {
+			clone: { lastAssistantText: "the report", lastStopReason: "error" },
+		});
+
+		expect((await tan.run()).agentOutputPublished).toBe(false);
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).exists()).toBe(false);
 	});
 
 	// Regression: a cancel landing while the report was written left `<id>.md` behind, so
