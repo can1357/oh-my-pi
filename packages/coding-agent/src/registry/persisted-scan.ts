@@ -437,6 +437,8 @@ const VIBE_INDEX_BOUNDARY_BYTES = 64;
 /** Root transcripts whose Vibe children stay indexed; the least recently scanned are forgotten first. */
 const MAX_VIBE_CHILD_INDEXES = 32;
 const LF = new Uint8Array([0x0a]);
+/** Bytes parsed at once after a malformed record, doubled while the records after it keep parsing. */
+const VIBE_INDEX_RECOVERY_WINDOW = 64 * 1024;
 
 /**
  * Vibe child ids recorded in the first `offset` bytes of one root transcript. Apart from the title
@@ -472,8 +474,16 @@ const vibeChildIndexes = new Map<string, Promise<VibeChildIndex | undefined>>();
  */
 function collectVibeChildIds(bytes: Uint8Array, ids: Set<string>): number {
 	let consumed = 0;
+	// `parseChunk` costs time in its whole input even when it stops at the first bad line, so after a
+	// malformed record each parse gets a newline-cut window, not the rest of the buffer.
+	let window = Number.POSITIVE_INFINITY;
 	while (consumed < bytes.length) {
-		const input = bytes.subarray(consumed);
+		let input = bytes.subarray(consumed);
+		if (window < input.length) {
+			const cut = input.indexOf(0x0a, window - 1);
+			if (cut !== -1) input = input.subarray(0, cut + 1);
+		}
+		const partial = consumed + input.length < bytes.length;
 		const { values, error, read, done } = Bun.JSONL.parseChunk(input);
 		for (const id of persistedVibeChildIds(values)) ids.add(id);
 		if (error) {
@@ -481,11 +491,17 @@ function collectVibeChildIds(bytes: Uint8Array, ids: Set<string>): number {
 			const newline = input.indexOf(0x0a, read);
 			if (newline === -1) break;
 			consumed += newline + 1;
+			window = VIBE_INDEX_RECOVERY_WINDOW;
 			continue;
 		}
-		if (done) return bytes.length;
-		if (read === 0) break;
-		consumed += read;
+		if (read === 0) {
+			// A record longer than the window: widen it. Otherwise the record is unfinished.
+			if (!partial) break;
+			window *= 2;
+			continue;
+		}
+		consumed += done ? input.length : read;
+		if (partial) window *= 2;
 	}
 	return consumed;
 }
