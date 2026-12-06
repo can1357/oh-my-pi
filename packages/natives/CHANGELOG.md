@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app
+- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
