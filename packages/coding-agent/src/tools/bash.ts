@@ -2145,8 +2145,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			command = repaired;
 		}
 
-		if (cfgWorktreeClone.get(this.session.settings)) {
-			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
+		// The rewrite checks its target on disk, so a URL cwd keeps the command as written.
+		if (cfgWorktreeClone.get(this.session.settings) && !(cwd && InternalUrlRouter.instance().canHandle(cwd))) {
+			const shellCwd = cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd;
+			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd(), shellCwd);
 			if (rewritten !== command) {
 				pendingNotices.push("[ran as `omp worktree add`: CoW clone without .git or untracked .env]");
 				command = rewritten;

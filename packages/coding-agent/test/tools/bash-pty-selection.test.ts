@@ -1,7 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { applyPatchShellInput } from "@oh-my-pi/pi-coding-agent/tools/bash-apply-patch";
 import { canUseInteractiveBashPty } from "@oh-my-pi/pi-coding-agent/tools/bash-pty-selection";
 import { rewriteGitWorktreeAdd } from "@oh-my-pi/pi-coding-agent/tools/bash-worktree-rewrite";
+import { $ } from "bun";
 
 const originalPlatform = process.platform;
 const originalNoPty = Bun.env.PI_NO_PTY;
@@ -45,13 +49,29 @@ describe("applyPatchShellInput", () => {
 describe("rewriteGitWorktreeAdd", () => {
 	const OMP = ["bun", "/opt/omp cli.ts"] as const;
 	const CLI = "bun '/opt/omp cli.ts' worktree add";
+	let root: string;
+	let checkout: string;
+
+	beforeAll(async () => {
+		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-wt-rewrite-"));
+		checkout = path.join(root, "checkout");
+		await $`git init -q ${checkout}`.quiet();
+		await fs.mkdir(path.join(checkout, "repo"));
+		await $`git init -q --bare ${path.join(root, "bare.git")}`.quiet();
+		await $`git init -q --bare ${path.join(checkout, "mirrors", "repo.git")}`.quiet();
+		await fs.mkdir(path.join(root, "plain"));
+	});
+
+	afterAll(async () => {
+		await fs.rm(root, { recursive: true, force: true });
+	});
 
 	it.each([
 		["git worktree add -b feat ../wt origin/main", `${CLI} -b feat -- ../wt origin/main`],
 		["git worktree add 'path with spaces'", `${CLI} -- 'path with spaces'`],
 		["cd x && git -C repo worktree add ../wt && ls", `cd x && ${CLI} -C repo -- ../wt && ls`],
 	])("routes %s through omp with an option terminator, keeping shell structure", (command, rewritten) => {
-		expect(rewriteGitWorktreeAdd(command, OMP)).toBe(rewritten);
+		expect(rewriteGitWorktreeAdd(command, OMP, checkout)).toBe(rewritten);
 	});
 
 	it.each([
@@ -62,6 +82,16 @@ describe("rewriteGitWorktreeAdd", () => {
 		"printf x | git worktree add ../wt",
 		"git worktree add ../wt | cat",
 	])("leaves unsupported or unsafe %s unchanged", command => {
-		expect(rewriteGitWorktreeAdd(command, OMP)).toBe(command);
+		expect(rewriteGitWorktreeAdd(command, OMP, checkout)).toBe(command);
+	});
+
+	// A bare repository has no work tree to clone; git must run the command as written.
+	it.each([
+		["checkout", "git -C ../bare.git worktree add --detach ../wt main"],
+		["checkout", "git -C mirrors/repo.git worktree add ../wt main"],
+		["bare.git", "git worktree add ../wt main"],
+		["plain", "git worktree add ../wt main"],
+	])("leaves a target that is not a checkout unchanged (from %s: %s)", (from, command) => {
+		expect(rewriteGitWorktreeAdd(command, OMP, path.join(root, from))).toBe(command);
 	});
 });
