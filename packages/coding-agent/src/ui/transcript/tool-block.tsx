@@ -18,9 +18,12 @@ import {
 	batch,
 	computed,
 	effect,
+	getOwner,
 	isUiNode,
 	type JSXNode,
+	Owner,
 	onCleanup,
+	runWithOwner,
 	type Signal,
 	signal,
 	structural,
@@ -220,6 +223,11 @@ export class ToolCall {
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
 	#presenterThrew = false;
+	/**
+	 * Owns the call's computations, and through them the nodes its presenter builds. A call is made
+	 * outside its block's scope, so nothing else retires them (see {@link dispose}).
+	 */
+	readonly #scope = new Owner(getOwner());
 
 	readonly #shellPending = (): boolean => this.#shellFrame() === null;
 
@@ -244,8 +252,11 @@ export class ToolCall {
 		this.calledAt = options.timestamp ?? this.#now();
 		this.#args = signal(options.args ?? {});
 		this.#obfuscator = options.obfuscator;
-		this.#displayArgs = computed(() =>
-			providerDisplayData(this.#args(), this.#obfuscator?.(), !this.#argsComplete()),
+		// Made under an owner (a screen building its rows), the call goes with it.
+		onCleanup(() => this.dispose());
+		const scoped = <T,>(build: () => Accessor<T>): Accessor<T> => runWithOwner(this.#scope, build);
+		this.#displayArgs = scoped(() =>
+			computed(() => providerDisplayData(this.#args(), this.#obfuscator?.(), !this.#argsComplete())),
 		);
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
@@ -253,72 +264,93 @@ export class ToolCall {
 			options.name === "bash" && (options.shellVisualization ?? true)
 				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
-		this.#shellFrame = computed(() => this.#presentShell());
-		const nativeFrame = computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(
-			previous => {
+		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
+		const nativeFrame = scoped(() =>
+			computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(previous => {
 				const frame = this.#shellFrame();
 				const trace = this.#shellTrace();
 				// While a replay seek or view toggle renders, keep the same run's last frame.
 				if (frame === null && previous && previous.trace === trace) return previous;
 				return { trace, frame: frame ?? undefined };
-			},
+			}),
 		);
-		const shellOutput = computed(() => {
-			const result = this.#result();
-			return result && resultTextOnly(result);
-		});
-		this.#shellPresentation = computed(() => {
-			const { frame } = nativeFrame();
-			if (!frame || frame.preferences.cursor !== undefined) return frame;
-			const output = shellOutput();
-			return output === undefined ? frame : { ...frame, output };
-		});
-		const renderContext = computed(() => this.#buildRenderContext());
-		this.state = computed(() => {
-			const startedAt = this.#startedAt();
-			const settledAt = this.#settledAt();
-			const result = this.#result();
-			const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
-			const cancelled = this.#sealed() && (result === undefined || this.#partial());
-			return {
-				// A native fold wins over the transcript's expand state until it changes.
-				expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
-				isPartial: result === undefined || this.#partial(),
-				argsComplete: this.#argsComplete(),
-				executionStarted: startedAt !== undefined,
-				...(elapsedMs !== undefined ? { elapsedMs } : {}),
-				...(cancelled ? { cancelled } : {}),
-				renderContext: renderContext(),
-			};
-		});
-		this.view = structural(() => {
-			const state = this.state();
-			const args = this.#displayArgs();
-			const result = this.#result();
-			// A call skipped to service steering input never ran: the generic card says so.
-			const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
-			const present = (by: ToolPresenter): ToolView | undefined => {
-				const call = by.call?.(args, state);
-				let view = call;
-				if (result) {
-					// The generic card names hidden images in its output; presenters get the result as it is.
-					const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
-					const outcome = by.result?.(shown, state, args);
-					view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
-				}
-				if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
-				// A presenter's frameless default applies to views that do not say.
-				return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
-			};
-			if (presenter === defaultPresenter) return present(defaultPresenter);
-			try {
-				return present(presenter);
-			} catch (error) {
-				// Args reach presenters before validation: wrong-typed ones get the generic card, not a crash.
-				this.#presenterFailed(error);
-				return present(defaultPresenter);
+		const shellOutput = scoped(() =>
+			computed(() => {
+				const result = this.#result();
+				return result && resultTextOnly(result);
+			}),
+		);
+		this.#shellPresentation = scoped(() =>
+			computed(() => {
+				const { frame } = nativeFrame();
+				if (!frame || frame.preferences.cursor !== undefined) return frame;
+				const output = shellOutput();
+				return output === undefined ? frame : { ...frame, output };
+			}),
+		);
+		const renderContext = scoped(() => computed(() => this.#buildRenderContext()));
+		this.state = scoped(() => computed(() => this.#stateOf(renderContext())));
+		this.view = scoped(() => structural(() => this.#viewOf()));
+	}
+
+	/**
+	 * Retire the call: its computations leave their sources and the nodes its presenter built are
+	 * disposed, which releases their paint caches. Whoever made the call outside an owner calls this
+	 * when its card goes away; `state` and `view` then keep their last values (`view` is undefined when
+	 * nothing drew the call).
+	 */
+	dispose(): void {
+		this.closeShellInspector();
+		// A block still listed somewhere may be drawn once more: it reads `state` unguarded.
+		untrack(this.state);
+		this.#scope.dispose();
+	}
+
+	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
+		const startedAt = this.#startedAt();
+		const settledAt = this.#settledAt();
+		const result = this.#result();
+		const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
+		const cancelled = this.#sealed() && (result === undefined || this.#partial());
+		return {
+			// A native fold wins over the transcript's expand state until it changes.
+			expanded: this.#fold() === undefined ? this.#expanded() : !this.#fold(),
+			isPartial: result === undefined || this.#partial(),
+			argsComplete: this.#argsComplete(),
+			executionStarted: startedAt !== undefined,
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+			...(cancelled ? { cancelled } : {}),
+			renderContext,
+		};
+	}
+
+	#viewOf(): ToolView | undefined {
+		const state = this.state();
+		const args = this.#displayArgs();
+		const result = this.#result();
+		// A call skipped to service steering input never ran: the generic card says so.
+		const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
+		const present = (by: ToolPresenter): ToolView | undefined => {
+			const call = by.call?.(args, state);
+			let view = call;
+			if (result) {
+				// The generic card names hidden images in its output; presenters get the result as it is.
+				const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
+				const outcome = by.result?.(shown, state, args);
+				view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
-		});
+			if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
+			// A presenter's frameless default applies to views that do not say.
+			return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
+		};
+		if (presenter === defaultPresenter) return present(defaultPresenter);
+		try {
+			return present(presenter);
+		} catch (error) {
+			// Args reach presenters before validation: wrong-typed ones get the generic card, not a crash.
+			this.#presenterFailed(error);
+			return present(defaultPresenter);
+		}
 	}
 
 	/** A presenter threw on this call's args or result; the first failure is logged. */
