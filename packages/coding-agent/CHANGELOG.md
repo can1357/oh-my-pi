@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Surfaced an isolated-task capture failure instead of reporting an empty delta when the committed-tree diff cannot be replayed ([#21697](https://github.com/can1357/oh-my-pi/pull/21697) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
