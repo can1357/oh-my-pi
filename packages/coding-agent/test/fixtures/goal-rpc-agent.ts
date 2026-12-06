@@ -5,6 +5,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalContinuationModes } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -19,6 +20,8 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // GOAL_RPC_SCRIPT="slow": the first model call stalls until the host aborts it or runs /goaltest-release.
 // GOAL_RPC_PLAN="1": the session starts in plan mode.
 // GOAL_RPC_RESTRICT="1": a `--no-tools --tools read` session (restricted to `read`).
+// /goaltest-hold-job: a background job of the session runs until /goaltest-release-job, so a run whose model loop ends
+// meanwhile stays open, paused on that job, without streaming.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -27,6 +30,7 @@ const settings = await Settings.init({ inMemory: true, cwd });
 cfgAsyncEnabled.set(settings, false);
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
 const slowTurnRelease = Promise.withResolvers<void>();
+const heldJob = Promise.withResolvers<string>();
 const { session } = await createAgentSession({
 	cwd,
 	agentDir: cwd,
@@ -46,7 +50,8 @@ const { session } = await createAgentSession({
 	enableLsp: false,
 	...(Bun.env.GOAL_RPC_RESTRICT === "1" ? { restrictToolNames: true, toolNames: ["read"] } : {}),
 	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
-	// or end the "slow" script's stalled turn (/goaltest-release).
+	// end the "slow" script's stalled turn (/goaltest-release), hold a run open on a background job (/goaltest-hold-job,
+	// /goaltest-release-job), or start a turn nobody prompted (/goaltest-wake).
 	extensions: [
 		pi => {
 			pi.registerCommand("goaltest-new-session", {
@@ -73,6 +78,27 @@ const { session } = await createAgentSession({
 				handler: async (_args, ctx) => {
 					const leaf = ctx.sessionManager.getLeafId();
 					if (leaf) await ctx.navigateTree(leaf);
+				},
+			});
+			pi.registerCommand("goaltest-hold-job", {
+				description: "start a background job of the session that runs until /goaltest-release-job",
+				handler: async () => {
+					const jobs = session.asyncJobManager;
+					if (!jobs) throw new Error("goaltest: the session has no background job manager");
+					jobs.register("bash", "goaltest held job", () => heldJob.promise, { ownerId: MAIN_AGENT_ID });
+				},
+			});
+			pi.registerCommand("goaltest-release-job", {
+				description: "let the held background job finish",
+				handler: async () => {
+					heldJob.resolve("goaltest held job done");
+				},
+			});
+			pi.registerCommand("goaltest-wake", {
+				description: "start a turn nobody prompted, as a delivery or job wake does",
+				handler: async () => {
+					const wake = { customType: "goaltest-wake", content: "Wake up.", display: false };
+					pi.sendMessage(wake, { triggerTurn: true });
 				},
 			});
 		},
