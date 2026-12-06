@@ -453,6 +453,22 @@ async function runTinyWorker(): Promise<void> {
 /** Resolved top-level command name (never its arguments), for the unsettled-entry report. */
 let runningCommand: string | undefined;
 
+/**
+ * Bun's flags to hand the supervised child: all but `--cwd`. Bun already applied it to this
+ * process and the child inherits the result, so a relative `--cwd` passed on would be resolved a
+ * second time from inside it (`bun --cwd=packages/coding-agent` → ENOENT). Other path-valued
+ * flags (`--preload`, `--env-file`) still pass through as given.
+ */
+function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
+	const flags: string[] = [];
+	for (let i = 0; i < execArgv.length; i++) {
+		const flag = execArgv[i]!;
+		if (flag === "--cwd") i++;
+		else if (!flag.startsWith("--cwd=")) flags.push(flag);
+	}
+	return flags;
+}
+
 /** Whether this CLI route can enter the terminal UI and use `/restart`. */
 function canRestartFromTerminal(argv: string[]): boolean {
 	const routed = resolveCliArgv(argv);
@@ -563,7 +579,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	) {
 		const { resolveCliEntryCmd }: typeof WorkerClient = require("./subprocess/worker-client");
 		const cmd = resolveCliEntryCmd();
-		if (cmd.length > 1) cmd.splice(1, 0, ...process.execArgv);
+		if (cmd.length > 1) cmd.splice(1, 0, ...runtimeFlagsForRespawn(process.execArgv));
 		cmd.push(...argv);
 		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
 		return;

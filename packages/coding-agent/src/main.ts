@@ -91,6 +91,7 @@ import {
 	type MarketplaceAutoUpdateOptions,
 } from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
+import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
@@ -124,6 +125,7 @@ import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } fr
 import {
 	findSessionContinuation,
 	type PickerListing,
+	readFamilyTree,
 	readSessionInfo,
 	resolveExplicitSessionId,
 	resolveResumeTarget,
@@ -247,6 +249,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 						renameSession: (session: SessionInfo, title: string) =>
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
+						loadFamilyTree: paths => readFamilyTree(paths, storage),
 					}),
 			loadAllSessions: () => SessionManager.listAllForPicker(storage),
 		});
@@ -1320,6 +1323,7 @@ export async function createSessionManager(
 		if (!isPath && !match) throw sessionNotFound(forkSource);
 		try {
 			return await SessionManager.forkFrom(match?.session.path ?? forkSource, cwd, sessionDir, undefined, {
+				trigger: "fork",
 				repairInterruptedTail: true,
 				sessionId,
 			});
@@ -1539,6 +1543,8 @@ export async function buildSessionOptions(
 		]);
 
 	if (sessionManager) options.sessionManager = sessionManager;
+	const agentName = parsed.agentName?.trim();
+	if (agentName) options.agentName = agentName;
 	if (parsed.providerSessionId) options.providerSessionId = parsed.providerSessionId;
 	if (parsed.providerPromptCacheKey) {
 		options.providerPromptCacheKey = parsed.providerPromptCacheKey;
@@ -1932,6 +1938,7 @@ export async function runRootCommand(
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
 		}
 		if (parsedArgs.maxFps !== undefined) cfgTuiMaxFps.override(settingsInstance, parsedArgs.maxFps);
+		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
 
 		const symbolPreset = cfgSymbolPreset.get(settingsInstance);

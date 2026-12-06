@@ -463,10 +463,11 @@ export async function transcodeVideoForInline(
 				],
 				signal,
 			);
-			const bytes = await Bun.file(out).bytes();
-			if (bytes.length === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
-			if (bytes.length <= maxBytes) return bytes;
-			smallest = Math.min(smallest, bytes.length);
+			// Size the pass on disk first: an over-limit pass is retried smaller, never read into memory.
+			const size = Bun.file(out).size;
+			if (size === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
+			if (size <= maxBytes) return await Bun.file(out).bytes();
+			smallest = Math.min(smallest, size);
 		}
 		throw new VideoError(
 			`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (${formatByteSize(smallest)} > ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,

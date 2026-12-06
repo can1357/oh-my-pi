@@ -3,10 +3,12 @@ import {
 	formatBackgroundNotice,
 	formatWallTimeNotice,
 	formatExitCodeNotice,
+	formatOutputIncompleteNotice,
 	formatTimeoutClampNotice,
 	formatTimeoutNotice,
 	WALL_TIME_NOTICE_MIN_MS,
 } from "./details/bash";
+import { persistedShellTrace } from "./shell-viz";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1481,6 +1483,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 		}
 		if ("exited" in result && result.exited) notices.push(ENDED_BY_EXIT_NOTICE);
+		const outputIncomplete = "outputIncomplete" in result && result.outputIncomplete === true;
+		if (outputIncomplete) {
+			// executeBash leads its output with this notice; output shaped from the artifact does not carry it.
+			const notice = `[${formatOutputIncompleteNotice(exitCode)}]`;
+			const lead = outputLines[0];
+			if (lead !== notice && !lead.startsWith(`${notice}\n`)) notices.push(notice);
+		}
 		const resetNotice = formatShellResetNotice(result, this.session.cwd);
 		if (resetNotice) notices.push(resetNotice);
 		const fork = "fork" in result ? result.fork : undefined;
@@ -1513,12 +1522,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (failedExit) {
 			details.exitCode = exitCode;
 		}
+		if (outputIncomplete) details.outputIncomplete = true;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
-		if (options.access) Object.assign(details, options.access.details(options.toolCommands));
+		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
-		// Native history is bounded; retain it whole so persisted calls remain replayable.
-		const trace = "trace" in result ? result.trace : undefined;
+		const trace = "trace" in result && result.trace ? persistedShellTrace(result.trace) : undefined;
 		if (trace) details.trace = trace;
 
 		// Final-defense inline cap config, shared by the timeout and normal
@@ -1635,7 +1644,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const details: BashToolDetails = {
 			async: { state: "running", jobId, type: "bash" },
 		};
-		if (options.trace) details.trace = options.trace;
+		const trace = options.trace && persistedShellTrace(options.trace);
+		if (trace) details.trace = trace;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (timeoutSec === undefined) {

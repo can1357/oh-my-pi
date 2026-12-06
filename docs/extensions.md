@@ -461,6 +461,8 @@ Handlers and tool `execute` receive `ctx` with:
    ```
 
 - `getSystemPrompt()`
+- `skills` — the session's skills, read-only and live (reflects skill reloads and re-pointing); skills hidden from the listing are included
+- `hideSkill(name)` / `unhideSkill(name)` — hide a skill (exact name) from the system prompt's `<skills>` listing and from the skill notices, for this session only (never persisted). A hidden skill stays loadable: `/skill:<name>` and `skill://<name>` keep working. Subagents spawned afterwards see it hidden too. Before the first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable (provider cache intact) until its next rebuild, and a skill shown again is announced by the skill notice
 - `isProjectTrusted()` — always `true`; OMP does not ask for per-directory trust before loading project inputs
 - `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
@@ -1123,11 +1125,12 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `classifyMultiplexer(env)` to
+Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
+multiplexer, else Herdr in a Herdr desktop terminal) to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
-optional shell confirmation. Both helpers are exported by
+optional shell confirmation. These helpers are exported by
 `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
 `pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
@@ -1161,6 +1164,15 @@ Targets are provider-native IDs/refs, with different meanings by placement:
 - Herdr pane placement targets a pane ID and defaults to `HERDR_PANE_ID`; tab
   placement targets a workspace ID and defaults to `HERDR_WORKSPACE_ID`. The
   destination must be in an active Herdr pane or workspace.
+- In a Herdr desktop app terminal (herdr-core, `HC_TERMINAL_ID`, no `HERDR_*`
+  pane identity), Herdr launches go through `hc` instead. Pane placement targets a
+  herdr-core terminal address and joins its tab, defaulting to `HC_TERMINAL_ID`;
+  tab placement targets a Herdr space ID and defaults to the calling terminal's
+  space. Both read the `herdr.space`/`herdr.tab` labels with `hc get` and label the
+  new terminal with them; the app chooses its position, so `direction`, `focus`,
+  and `label` are rejected, as are another machine's `machine/id` targets.
+  `detectTerminalLaunchMultiplexer(env)` resolves such a terminal to Herdr, while
+  `classifyMultiplexer(env)` stays null there (the TUI renders it as a direct terminal).
 - Orca pane splits resolve `ORCA_PANE_KEY` to the current terminal handle;
   detection requires both `ORCA_PANE_KEY` and `ORCA_WORKTREE_ID`. Tab creation
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
@@ -1198,7 +1210,10 @@ Herdr `pane run` types text into the destination's interactive shell, so the
 adapter writes the POSIX-quoted argv to a private, self-deleting `/bin/sh` script
 under the temp directory and types only its absolute path. Any interactive shell
 that runs a bare path (POSIX shells, fish, Nushell) launches the exact argv, so
-Herdr requests take no `shellGrammar`. Herdr launches are rejected on Windows.
+Herdr requests take no `shellGrammar`. In a Herdr desktop terminal the same line is
+typed with `hc send` into a new shell started by `hc run --bg --no-parent`, so the
+command gets the user's shell environment rather than the core's; `result.id` is the
+new terminal's address. Herdr launches are rejected on Windows.
 
 CMUX `--command` and Orca `terminal split`/`terminal create`
 submit shell command text to the destination's interactive shell rather than
@@ -1441,6 +1456,19 @@ pi.on("session_start", (_event, ctx) => {
 ```
 
 `addKeyHandler` and `addDecorator` return their removal. There is one submit transform: setting it replaces the previous one, `undefined` removes it.
+
+The composer's Vim state, the same inputs the built-in `vim` status-line segment draws from, is readable too:
+
+```ts
+const composer = ctx.ui.composer;
+const show = (state: ExtensionComposerVimState) =>
+	ctx.ui.setStatus("vim", state.mode === null ? undefined : `${state.mode.toUpperCase()} ${state.pending}`);
+// { mode: "insert" | "normal" | "visual" | "visual-line" | "replace" | null, pending: "2d", selectedLines: 0 }
+if (composer) show(composer.vimState());
+// Called on every change of mode, pending command (`2d`, `"a`) or Visual selection height (not for
+// the current state); mode is null while Vim is off (`tui.vimMode`). Returns its removal.
+const stop = composer?.onVimChange(show);
+```
 
 ## Custom message renderer
 

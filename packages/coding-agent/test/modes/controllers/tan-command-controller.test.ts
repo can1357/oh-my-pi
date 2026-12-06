@@ -263,6 +263,7 @@ describe("TanCommandController", () => {
 			harness.parentArtifactsDir,
 			undefined,
 			{
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile,
