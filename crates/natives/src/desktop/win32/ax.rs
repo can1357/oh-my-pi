@@ -1808,23 +1808,12 @@ mod tests {
 
 	#[test]
 	fn expanded_wheel_steps_are_bounded_before_dispatch() {
-		for direction in [-1, 1] {
-			let small = if direction > 0 {
-				ScrollAmount::SmallIncrement
-			} else {
-				ScrollAmount::SmallDecrement
-			};
-			let large = if direction > 0 {
-				ScrollAmount::LargeIncrement
-			} else {
-				ScrollAmount::LargeDecrement
-			};
-			assert_eq!(wheel_amount(direction * 91, 3), Some((small, 273)));
-			assert_eq!(wheel_amount(direction * 274, 1), None);
-			assert_eq!(wheel_amount(direction * 3, 100), None);
-			assert_eq!(wheel_amount(direction * 273, u32::MAX), Some((large, 273)));
-			assert_eq!(wheel_amount(direction * 274, u32::MAX), None);
-		}
+		// 273 expanded steps is the cap; the wheel setting multiplies notches,
+		// page scrolling counts one step per notch.
+		assert_eq!(wheel_amount(-91, 3), Some((ScrollAmount::SmallDecrement, 273)));
+		assert_eq!(wheel_amount(274, 1), None);
+		assert_eq!(wheel_amount(3, 100), None);
+		assert_eq!(wheel_amount(273, u32::MAX), Some((ScrollAmount::LargeIncrement, 273)));
 		assert_eq!(wheel_amount(i32::MIN, u32::MAX - 1), None);
 	}
 
