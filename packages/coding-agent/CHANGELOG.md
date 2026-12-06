@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Tavily searches use Tavily's `fast` search depth and no longer request a Tavily-written answer: results come back sooner with snippets chosen for the query, and the calling model writes the answer from them
+- Tavily searches use Tavily's `fast` search depth and no longer request a Tavily-written answer: results come back sooner with snippets chosen for the query, and the calling model writes the answer from them ([#22054](https://github.com/can1357/oh-my-pi/pull/22054) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
