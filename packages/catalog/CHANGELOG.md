@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed HTTP 400 after native tool calls on OpenCode Go's SubQ Savant 1.4 Free by using its Responses endpoint ([#22008](https://github.com/can1357/oh-my-pi/issues/22008)).
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

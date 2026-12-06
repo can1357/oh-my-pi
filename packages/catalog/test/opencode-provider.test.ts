@@ -555,6 +555,25 @@ describe("OpenCode provider discovery", () => {
 		};
 	}
 
+	test("refreshes cached Go SubQ Savant models onto the native Responses API (#22008)", async () => {
+		await withTempDir(async dir => {
+			const id = "subq-savant-1.4-free";
+			const cached = modelSpec(id, "openai-completions", "opencode-go", { baseUrl: GO_V1 });
+			const live = gateway("opencode-go", [id], { apiKey: "go-account-key" });
+			const { upgrade } = await upgradeCache(
+				dir,
+				id,
+				[cached],
+				async () => (await live.fetchDynamicModels?.()) ?? [],
+			);
+			const { result } = await upgrade();
+			expect(result.models.find(model => model.id === id)).toMatchObject({
+				api: "openai-responses",
+				baseUrl: GO_V1,
+			});
+		});
+	});
+
 	test("invalidates cached GLM-5.3 Flash effort metadata on upgrade (issue #9960)", async () => {
 		await withTempDir(async dir => {
 			// Multimodal: image input coexists with the effort ladder (`glm.vision` matches only the `…v` shape).
