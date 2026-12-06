@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `persist: true` for named `bash` services: the service keeps running after the omp process that started it exits, until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Changed
 
 - The `bash` tool now tells the model whether named services outlive the session and how to keep a needed server running ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
