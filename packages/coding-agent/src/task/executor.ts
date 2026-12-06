@@ -1758,11 +1758,25 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
-	// Set by a todo reminder until the reply to it does work or closes, or new
-	// input (a prompt or a message) arrives. The reminder restarts a run the
-	// model had ended on its report: `todo` calls in the reply only reconcile
-	// the list with that report.
+	// Set by a todo reminder until the reply to it does work, or new input (a
+	// prompt or a message) arrives. The reminder restarts a run the model had
+	// ended on its report: `todo` calls in the reply only reconcile the list
+	// with that report, and the reply's closing prose adds to it.
 	let answeringTodoReminder = false;
+	// The reminder reply's latest prose after its last `todo` call. The loop
+	// may re-sample past a prose-only message (a paused turn, a recovered tool
+	// call), so only the reply's last prose closes it.
+	let reminderClosingText: string | undefined;
+	const reportTurnText = (): string | undefined => {
+		if (!answeringTodoReminder || reminderClosingText === undefined) return lastReportTurnText;
+		if (lastReportTurnText === undefined) return reminderClosingText;
+		return `${lastReportTurnText}\n\n${reminderClosingText}`;
+	};
+	const endTodoReminderReply = (): void => {
+		lastReportTurnText = reportTurnText();
+		answeringTodoReminder = false;
+		reminderClosingText = undefined;
+	};
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
@@ -2597,40 +2611,31 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							else startedMoreWork = true;
 							turnText.length = 0;
 						}
-						// A failed attempt is retried, and a turn paused on commentary is
-						// re-sampled, so a reminder reply's failed or paused message is still
-						// to come: its prose is not the reply's close and its calls never
-						// ran. Server work it completed did run, and counts as work.
+						const text = turnText.join("\n");
+						// A reminder reply's failed attempt is retried: its calls never
+						// ran, so only server work it completed counts.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
-						const stopDetails = isRecord(event.message) ? event.message.stopDetails : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
-						const pausedTurn =
-							stopReason === "stop" &&
-							isRecord(stopDetails) &&
-							stopDetails.type === "pause_turn" &&
-							!messageContent.some(block => isRecord(block) && block.type === "toolCall");
-						const stillToCome = answeringTodoReminder && (failedAttempt || pausedTurn);
-						const startedWork = startedMoreWork && !stillToCome;
-						const text = stillToCome ? "" : turnText.join("\n");
-						// Locally runnable calls make all prose in or before this turn
-						// mid-work narration. Cursor exec-resolved calls already ran, so
-						// text after the last one is a report; without such text, prior
-						// prose predates that work and is invalidated.
-						if (startedWork) {
-							lastReportTurnText = undefined;
-						} else if (text.trim()) {
-							// A reminder reply that did no work stands by the report it
-							// follows: its closing prose adds to that report.
-							const standingReport =
-								answeringTodoReminder && !completedServerWork ? lastReportTurnText : undefined;
-							lastReportTurnText = standingReport === undefined ? text : `${standingReport}\n\n${text}`;
-						} else if (completedServerWork) {
-							lastReportTurnText = undefined;
-						}
-						// The reply ends at its first work or at its closing prose; an
-						// empty stop is retried like a failed attempt.
-						if (startedWork || completedServerWork || (text.trim() && !reconciledTodos)) {
-							answeringTodoReminder = false;
+						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
+						if (answeringTodoReminder && !didWork) {
+							// A reminder reply that does no work stands by the report it
+							// follows; its latest prose after its last `todo` call closes it.
+							if (!failedAttempt && (reconciledTodos || text.trim())) {
+								reminderClosingText = text.trim() ? text : undefined;
+							}
+						} else {
+							// Work ends a reminder reply: the report it followed predates it.
+							if (answeringTodoReminder) {
+								answeringTodoReminder = false;
+								reminderClosingText = undefined;
+							}
+							// Locally runnable calls make all prose in or before this turn
+							// mid-work narration. Cursor exec-resolved calls already ran, so
+							// text after the last one is a report; without such text, prior
+							// prose predates that work and is invalidated.
+							if (startedMoreWork) lastReportTurnText = undefined;
+							else if (text.trim()) lastReportTurnText = text;
+							else if (completedServerWork) lastReportTurnText = undefined;
 						}
 					}
 					// A yield awaiting validation suppresses the budget check for
@@ -2642,7 +2647,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				} else if (role === "user" || role === "custom") {
 					// A prompt or message ends a reminder reply: the reply's own retries
 					// re-sample without new input, and anything after it is new work.
-					answeringTodoReminder = false;
+					endTodoReminderReply();
 				}
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
@@ -2691,6 +2696,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				break;
 
 			case "todo_reminder":
+				endTodoReminderReply();
 				answeringTodoReminder = true;
 				break;
 
@@ -2925,7 +2931,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		attach,
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
-		lastReportTurnText: () => lastReportTurnText,
+		lastReportTurnText: reportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
