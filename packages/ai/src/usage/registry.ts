@@ -11,6 +11,7 @@ import { factoryDroidRankingStrategy, factoryDroidUsageProvider } from "./factor
 import { githubCopilotUsageProvider } from "./github-copilot";
 import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from "./kimi";
 import { kiroRankingStrategy, kiroUsageProvider } from "./kiro";
+import { mistralUsageProvider } from "./mistral";
 import { museCodeUsageProvider } from "./muse-code";
 import { minimaxCodeUsageProvider } from "./minimax-code";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
@@ -45,6 +46,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	cursorUsageProvider,
 	syntheticUsageProvider,
 	veniceUsageProvider,
+	mistralUsageProvider,
 	xaiOauthUsageProvider,
 	devinUsageProvider,
 	charmHyperUsageProvider,

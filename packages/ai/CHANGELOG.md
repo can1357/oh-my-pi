@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Mistral to `omp usage`: reports the account's plan and monthly Vibe/API budget usage from Mistral's billing endpoints for every stored Mistral API key ([#21962](https://github.com/can1357/oh-my-pi/pull/21962) by [@pbondoer](https://github.com/pbondoer), with plan titles, docs, and test coverage from [#18993](https://github.com/can1357/oh-my-pi/pull/18993) by [@jamesmuking5](https://github.com/jamesmuking5) and [#18723](https://github.com/can1357/oh-my-pi/pull/18723) by [@MikeeI](https://github.com/MikeeI))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
