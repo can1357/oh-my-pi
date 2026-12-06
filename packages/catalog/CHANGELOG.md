@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Setting `compat.signingEndpoint: true` on a custom `anthropic-messages` provider now also turns off `replayUnsignedThinking` unless explicitly overridden ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
-
 ## [19.4.5] - 2026-12-05
 
 ### Added
