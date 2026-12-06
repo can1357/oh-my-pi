@@ -589,12 +589,19 @@ function getLatestSurvivingAssistantIndex(
 	messages: readonly Message[],
 	model: Model,
 	declaredToolNames?: ReadonlySet<string>,
+	dropsForeignClaudeThinking?: (msg: AssistantMessage) => boolean,
 ): number {
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const msg = messages[index]!;
-		if (msg.role === "assistant" && isSurvivingAssistant(msg, model, declaredToolNames)) {
-			return index;
+		if (msg.role !== "assistant" || !isSurvivingAssistant(msg, model, declaredToolNames)) continue;
+		if (
+			dropsForeignClaudeThinking &&
+			msg.content.every(block => block.type === "thinking" || block.type === "redactedThinking") &&
+			dropsForeignClaudeThinking(msg)
+		) {
+			continue;
 		}
+		return index;
 	}
 	return -1;
 }
@@ -1065,7 +1072,20 @@ export function transformMessages<TApi extends Api>(
 	// Completions ids pair by raw equality and must never be canonicalized).
 	const responsesCompositeIdMap = new Map<string, string>();
 
-	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model, declaredToolNames);
+	// Claude thinking from another API has no replayable Anthropic signature.
+	// Unlike reasoning from other model families, it must not fall back to text.
+	const dropsForeignClaudeThinking =
+		isAnthropicMessagesModel(model) && resolveCatalogPolicy(model).classifierCotExtraction === true
+			? (msg: AssistantMessage) =>
+					msg.api !== "anthropic-messages" &&
+					classifyModel(msg.provider, msg.upstreamModel ?? msg.model, { lenient: true }).class === "anthropic"
+			: undefined;
+	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(
+		messages,
+		model,
+		declaredToolNames,
+		dropsForeignClaudeThinking,
+	);
 	const invalidBoundThinkingAssistantIndexes = new Set<number>();
 	if (model.thinking?.prefixBinding) {
 		let latestRewriteAt: number | undefined;
@@ -1199,6 +1219,7 @@ export function transformMessages<TApi extends Api>(
 						.class
 				: undefined;
 			const keepsBoundThinking = thinkingBound && sourceClass !== "anthropic" && sourceClass !== "unknown";
+			const dropsForeignThinking = dropsForeignClaudeThinking?.(assistantMsg) === true;
 			const signingAnthropicInvolved = isOfficialAnthropicSource || isSigningAnthropicTarget;
 			// Compatible Anthropic-messages reasoning targets that accept
 			// unsigned thinking natively (Z.AI, DeepSeek, the generic
@@ -1272,6 +1293,7 @@ export function transformMessages<TApi extends Api>(
 					return [];
 				}
 				if (block.type === "thinking") {
+					if (dropsForeignThinking) return [];
 					// Only an aborted/errored turn's final (mid-stream) block can hold a
 					// partial signature; abandoned tool-use turns strip all. Drop the
 					// untrustworthy signature so the encoder can downgrade the block to text.

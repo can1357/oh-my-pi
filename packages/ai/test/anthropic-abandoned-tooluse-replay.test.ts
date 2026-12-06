@@ -13,6 +13,13 @@ const model = testModel("anthropic-messages", "anthropic", "claude-opus-4-8", {
 const user = (content: string): Message => ({ role: "user", content, timestamp: 1 });
 const turn = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) =>
 	assistantMessage(content, { model: model.id, stopReason });
+const cursorTurn = (content: AssistantMessage["content"]) =>
+	assistantMessage(content, {
+		api: "cursor-agent",
+		provider: "cursor",
+		model: "claude-opus-5-5-1m",
+		stopReason: "stop",
+	});
 
 function weatherTurn(stopReason: AssistantMessage["stopReason"], signature = "sig_valid"): Message[] {
 	return [
@@ -86,6 +93,70 @@ describe("Anthropic abandoned/aborted tool-use replay", () => {
 		);
 		expect(has(unsigned, { type: "thinking" })).toBe(false);
 		expect(JSON.stringify(unsigned)).not.toContain("first, list them");
+	});
+
+	it.each([false, true])("omits Cursor's unsigned Claude thinking with signingEndpoint=%s", signingEndpoint => {
+		const target = testModel("anthropic-messages", "custom-proxy", "claude-opus-5-5", {
+			baseUrl: "https://proxy.example.com",
+			compat: {
+				signingEndpoint,
+				supportsThinkingBindingControls: true,
+				...(signingEndpoint && { replayUnsignedThinking: false }),
+			},
+		});
+		const messages = convertAnthropicMessages(
+			[
+				user("start"),
+				assistantMessage(
+					[
+						{ type: "thinking", thinking: "signed history", thinkingSignature: "sig_history" },
+						{ type: "text", text: "Ready." },
+					],
+					{ provider: target.provider, model: target.id, stopReason: "stop" },
+				),
+				user("check the weather"),
+				cursorTurn([
+					{ type: "thinking", thinking: "unsigned Cursor reasoning" },
+					{ type: "text", text: "I'll check." },
+					{ type: "toolCall", id: "toolu_cursor", name: "get_weather", arguments: {} },
+				]),
+				user("ping"),
+			],
+			target,
+			false,
+		);
+		const [earlier, latest] = messages.filter(message => message.role === "assistant");
+		expect(earlier?.content).toContainEqual({
+			type: "thinking",
+			thinking: "signed history",
+			signature: "sig_history",
+		});
+		expect(latest?.content).toEqual([
+			{ type: "text", text: "I'll check." },
+			{ type: "tool_use", id: "toolu_cursor", name: "get_weather", input: {} },
+		]);
+		expect(messages[messages.indexOf(latest!) + 1]?.content).toContainEqual(
+			expect.objectContaining({ type: "tool_result", tool_use_id: "toolu_cursor" }),
+		);
+	});
+
+	it("keeps the previous signed turn intact when a trailing Cursor turn contains only thinking", () => {
+		const messages = convertAnthropicMessages(
+			[
+				...weatherTurn("stop"),
+				cursorTurn([{ type: "thinking", thinking: "unsigned Cursor reasoning" }]),
+				user("ping"),
+			],
+			model,
+			false,
+		);
+		const turns = messages.filter(message => message.role === "assistant");
+		expect(turns[0]?.content).toContainEqual({
+			type: "thinking",
+			thinking: "deliberating about the forecast",
+			signature: "sig_valid",
+		});
+		expect(JSON.stringify(turns)).not.toContain("unsigned Cursor reasoning");
 	});
 
 	it("drops historical end_turn(stop) tool-use thinking so the continuation stays wire-valid", () => {

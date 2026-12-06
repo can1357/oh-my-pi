@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed unsigned Claude thinking from Cursor being sent to Claude after switching to an Anthropic Messages provider; signed history, visible replies, and tool calls are preserved ([#21933](https://github.com/can1357/oh-my-pi/issues/21933)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
