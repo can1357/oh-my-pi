@@ -280,6 +280,17 @@ describe("read video target routing", () => {
 		});
 	});
 
+	it("answers ?q= on a scheme-less www. YouTube link as a video question", async () => {
+		const stub = recordingCompletion("He talks about elephants' trunks.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: "www.youtube.com/watch?v=jNQXAC9IVRw&q=What does he say?",
+		});
+		expect(textOf(result)).toBe("He talks about elephants' trunks.");
+		expect(stub.calls[0]!.parts[0]).toEqual({
+			fileData: { fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw", mimeType: "video/mp4" },
+		});
+	});
+
 	it("refuses a YouTube question when URL reads are disabled", async () => {
 		const stub = recordingCompletion("He talks about elephants' trunks.");
 		const session = { ...makeQuestionSession(testDir), settings: Settings.isolated({ "fetch.enabled": false }) };

@@ -36,6 +36,7 @@ import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort 
 import type { ToolSession } from "../tools";
 import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
+import { readUrlHref } from "../tools/details/fetch";
 import {
 	formatVideoTimestamp,
 	probeVideo,
@@ -167,10 +168,12 @@ function youTubeSeconds(value: string | null): number | undefined {
 export function splitYouTubeQuestionTarget(
 	readPath: string,
 ): { source: Extract<VideoQuestionSource, { kind: "youtube" }>; question: string } | null {
-	if (!/^https?:\/\//i.test(readPath)) return null;
+	// The same URL forms `read` fetches, scheme-less `www.` hosts included.
+	const href = readUrlHref(readPath);
+	if (href === null) return null;
 	let url: URL;
 	try {
-		url = new URL(readPath);
+		url = new URL(href);
 	} catch {
 		return null;
 	}

@@ -128,6 +128,8 @@ describe("splitYouTubeQuestionTarget", () => {
 			"https://youtu.be/jNQXAC9IVRw?q=what%20animal",
 			"https://youtube.com/shorts/jNQXAC9IVRw?q=what%20animal",
 			"https://m.youtube.com/watch?q=what%20animal&v=jNQXAC9IVRw&list=PL1",
+			// Scheme-less `www.` URLs `read` fetches over https.
+			"www.youtube.com/watch?v=jNQXAC9IVRw&q=what%20animal",
 		]) {
 			expect(splitYouTubeQuestionTarget(target)).toEqual({
 				question: "what animal",
