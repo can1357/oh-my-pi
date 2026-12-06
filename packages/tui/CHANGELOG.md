@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.6] - 2026-12-06
+
 ### Fixed
 
 - Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
