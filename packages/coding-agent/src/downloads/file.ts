@@ -81,7 +81,7 @@ export interface DownloadFileOptions {
 const RETRY_BODY_MAX_BYTES = 64 * 1024;
 
 /** At most `limit` bytes from the start of `body`; the rest is cancelled unread. */
-async function readPrefix(body: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array> {
+export async function readPrefix(body: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array> {
 	const reader = body.getReader();
 	const chunks: Uint8Array[] = [];
 	let size = 0;
