@@ -1,12 +1,11 @@
 import * as fs from "node:fs/promises";
-import { gitlabHostFromEnv } from "../utils/gitlab";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
 import { logger } from "@oh-my-pi/pi-utils";
-import { gitlab } from "../utils/gitlab";
+import { GITLAB_HOST_PATTERN, gitlab, gitlabHostFromEnv, isGitlabHostSegment } from "../utils/gitlab";
 import {
 	appendArtifactReference,
 	normalizeOptionalString,
@@ -15,9 +14,7 @@ import {
 } from "./gh-common";
 import {
 	assertGitlabHostTrustedForEnvToken,
-	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
-	isGitlabHostSegment,
 	resolveDefaultGitlabProjectMemoized,
 } from "./glab-mr";
 import type { GlMrApi, GlUserApi } from "./gl-types";
