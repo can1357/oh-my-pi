@@ -69,9 +69,51 @@ pub(crate) enum RangeCase {
 /// of such a character (`[[.é.]]`, `[[=é=]]`) as several collating elements.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
-pub(crate) enum Encoding {
+pub(crate) enum Encoding<'e> {
 	Utf8,
 	Bytes,
+	/// As `Utf8`, with each of sed's numeric escapes of a byte outside ASCII
+	/// that [`ByteEscapes`] names written as the engines' escape of its byte,
+	/// `\xHH`, for the readings that take the byte.
+	Escaped(&'e ByteEscapes),
+}
+
+impl Encoding<'_> {
+	/// Whether `c`, just read from the pattern, with `rest` left, is a
+	/// numeric escape of a byte.
+	fn escapes(self, c: char, rest: &Peekable<Chars<'_>>) -> bool {
+		let Self::Escaped(escapes) = self else { return false };
+		!c.is_ascii()
+			&& escapes
+				.outside_ascii
+				.checked_sub(rest.clone().filter(|c| !c.is_ascii()).count() + 1)
+				.is_some_and(|place| escapes.places.binary_search(&place).is_ok())
+	}
+}
+
+/// The numeric escapes of bytes outside ASCII (`\xHH`, `\oNNN` and `\dNNN`)
+/// in a pattern for sed, which holds each as the character of the byte's
+/// code point. Each is known by its place among the pattern's characters
+/// outside ASCII, which [`word_anchors_before_repetition`] keeps.
+#[derive(PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed reads numeric escapes"))]
+pub(crate) struct ByteEscapes {
+	/// How many characters outside ASCII the pattern holds.
+	outside_ascii: usize,
+	/// The places of the escapes among them, in order.
+	places:        Box<[usize]>,
+}
+
+impl ByteEscapes {
+	/// The escapes of `pattern` that start at its byte offsets `at`, in order.
+	#[cfg(feature = "util.sed")]
+	pub(crate) fn new(pattern: &str, at: &[usize]) -> Self {
+		let outside_ascii = |text: &str| text.chars().filter(|c| !c.is_ascii()).count();
+		Self {
+			outside_ascii: outside_ascii(pattern),
+			places:        at.iter().map(|&at| outside_ascii(&pattern[..at])).collect(),
+		}
+	}
 }
 
 /// What the engine searches, which decides how glibc's start and end of the
@@ -432,7 +474,7 @@ pub(crate) fn bre_to_ere(
 	backrefs: Backrefs,
 	stacked: StackedRepeats,
 	case: RangeCase,
-	encoding: Encoding,
+	encoding: Encoding<'_>,
 	haystack: Haystack,
 	reading: Reading,
 ) -> Result<String, BreError> {
@@ -594,7 +636,7 @@ pub(crate) fn bre_to_ere(
 				},
 				Some(&next) if reading.converts(next) => {
 					chars.next();
-					token_start = push_literal(&mut result, next, encoding);
+					token_start = push_literal(&mut result, next, encoding, &chars);
 					has_atom = true;
 				},
 				Some(&next) => {
@@ -670,7 +712,7 @@ pub(crate) fn bre_to_ere(
 					not_atom = true;
 				},
 				_ => {
-					token_start = push_literal(&mut result, c, encoding);
+					token_start = push_literal(&mut result, c, encoding, &chars);
 					has_atom = true;
 				},
 			}
@@ -696,12 +738,18 @@ fn group_stacked(result: &mut String, start: usize, stacked: bool) {
 	}
 }
 
-/// Appends the literal `c` and returns where its piece starts. In
-/// `Encoding::Bytes` a character outside ASCII is the `\x` escapes of its
-/// UTF-8 bytes, each a character, so a quantifier, stacked or not, repeats
-/// only the last byte, as GNU grep reads it in the C locale.
-fn push_literal(result: &mut String, c: char, encoding: Encoding) -> usize {
-	if encoding == Encoding::Utf8 || c.is_ascii() {
+/// Appends the literal `c`, just read from the pattern with `rest` left, and
+/// returns where its piece starts. In `Encoding::Bytes` a character outside
+/// ASCII is the `\x` escapes of its UTF-8 bytes, each a character, so a
+/// quantifier, stacked or not, repeats only the last byte, as GNU grep reads
+/// it in the C locale.
+fn push_literal(result: &mut String, c: char, encoding: Encoding<'_>, rest: &Peekable<Chars<'_>>) -> usize {
+	if encoding.escapes(c, rest) {
+		let start = result.len();
+		push_byte_escape(result, c);
+		return start;
+	}
+	if encoding != Encoding::Bytes || c.is_ascii() {
 		let start = result.len();
 		result.push(c);
 		return start;
@@ -712,6 +760,12 @@ fn push_literal(result: &mut String, c: char, encoding: Encoding) -> usize {
 		result.push_str(&format!(r"\x{byte:02X}"));
 	}
 	start
+}
+
+/// Appends the engines' escape of the byte whose code point is `c`, a
+/// numeric escape of a byte outside ASCII ([`Encoding::Escaped`]).
+fn push_byte_escape(result: &mut String, c: char) {
+	result.push_str(&format!(r"\x{:02X}", u32::from(c)));
 }
 
 /// The bounds of a BRE interval: `\{n\}`, or `\{n,m\}` with either bound left
@@ -825,7 +879,7 @@ fn push_bracket_expression(
 	result: &mut String,
 	chars: &mut Peekable<Chars<'_>>,
 	case: RangeCase,
-	encoding: Encoding,
+	encoding: Encoding<'_>,
 ) -> Result<(), BreError> {
 	let mut probe = chars.clone();
 	let start = result.len();
@@ -900,11 +954,14 @@ fn push_bracket_expression(
 			let body_start = result.len();
 			result.push('[');
 			result.push(marker);
+			// Whether the body's first character is a numeric escape of a byte.
+			let mut escaped = false;
 			loop {
 				let next = probe.next().ok_or(BreError::UnmatchedBracket)?;
 				if next == marker && probe.next_if_eq(&']').is_some() {
 					break;
 				}
+				escaped |= result.len() == body_start + 2 && encoding.escapes(next, &probe);
 				result.push(next);
 			}
 			if marker == ':' {
@@ -934,11 +991,11 @@ fn push_bracket_expression(
 					return Err(BreError::InvalidCollation);
 				}
 				result.truncate(body_start);
-				push_class_literal(result, symbol);
+				push_member(result, symbol, escaped);
 				(marker == '.').then_some(symbol)
 			}
 		} else {
-			push_class_literal(result, c);
+			push_member(result, c, encoding.escapes(c, &probe));
 			Some(c)
 		};
 		if in_range {
@@ -966,6 +1023,16 @@ fn push_bracket_expression(
 	// glibc: a `[` or `[^` that ends the pattern is malformed; any other
 	// unclosed bracket is unmatched.
 	Err(if any { BreError::UnmatchedBracket } else { BreError::BracketAtEnd })
+}
+
+/// Appends the member `c` of a bracket expression, as the engines' escape of
+/// its byte where it is a numeric escape of a byte (`escaped`).
+fn push_member(result: &mut String, c: char, escaped: bool) {
+	if escaped {
+		push_byte_escape(result, c);
+	} else {
+		push_class_literal(result, c);
+	}
 }
 
 fn push_class_literal(result: &mut String, c: char) {
@@ -1210,6 +1277,7 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 	// Whether the list holds one of `CASES_OF_I`, which then needs them all.
 	let mut holds_i = false;
 	while let Some(c) = chars.next() {
+		let mut escaped = false;
 		let low = match c {
 			']' => {
 				if !holds_i {
@@ -1239,9 +1307,15 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 				);
 				continue;
 			},
-			'\\' => match chars.next() {
-				Some(escaped) => escaped,
-				None => return false,
+			'\\' => match read_byte_escape(chars) {
+				Some(byte) => {
+					escaped = true;
+					byte
+				},
+				None => match chars.next() {
+					Some(next) => next,
+					None => return false,
+				},
 			},
 			_ => c,
 		};
@@ -1249,23 +1323,41 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 			holds_i |= CASES_OF_I.contains(low);
 			// A list that is not negated gets `ı` outside it.
 			if negated || low != DOTLESS_I {
-				push_class_literal(written, low);
+				push_member(written, low, escaped);
 			}
 			continue;
 		}
-		let high = match chars.next() {
-			Some('\\') => chars.next(),
-			high => high,
+		let (high, high_escaped) = match chars.next() {
+			Some('\\') => match read_byte_escape(chars) {
+				Some(byte) => (Some(byte), true),
+				None => (chars.next(), false),
+			},
+			high => (high, false),
 		};
 		let Some(high) = high else {
 			return false;
 		};
 		holds_i |= CASES_OF_I.chars().any(|c| (low..=high).contains(&c));
-		push_class_literal(written, low);
+		push_member(written, low, escaped);
 		written.push('-');
-		push_class_literal(written, high);
+		push_member(written, high, high_escaped);
 	}
 	false
+}
+
+/// Passes the engines' escape of a byte outside ASCII, `\xHH`
+/// ([`push_byte_escape`]), at the start of `chars`, after its backslash, and
+/// answers the character of the byte's code point; `None`, passing nothing,
+/// where none starts there.
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+fn read_byte_escape(chars: &mut Peekable<Chars<'_>>) -> Option<char> {
+	let mut ahead = chars.clone();
+	let (Some('x'), Some(high), Some(low)) = (ahead.next(), ahead.next(), ahead.next()) else {
+		return None;
+	};
+	let byte = char::from_u32(16 * high.to_digit(16)? + low.to_digit(16)?).filter(|c| !c.is_ascii())?;
+	*chars = ahead;
+	Some(byte)
 }
 
 /// Translate bracket expressions in an ERE, their ranges as `case` reads them
@@ -1273,13 +1365,13 @@ fn push_bracket_folding_dotless_i(written: &mut String, chars: &mut Peekable<Cha
 /// patterns glibc refuses. Both tools read a non-interval `{` as a literal;
 /// grep also reads an unopened `)` as one, where sed rejects it.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-pub(crate) fn ere_to_rust(
-	pattern: &str,
+pub(crate) fn ere_to_rust<'p>(
+	pattern: &'p str,
 	grep: bool,
 	case: RangeCase,
-	encoding: Encoding,
+	encoding: Encoding<'_>,
 	reading: Reading,
-) -> Result<Cow<'_, str>, BreError> {
+) -> Result<Cow<'p, str>, BreError> {
 	let haystack = if grep { Haystack::Lines } else { Haystack::Text };
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
@@ -1310,7 +1402,7 @@ pub(crate) fn ere_to_rust(
 						result.push_str(haystack.earlier_anchor(anchor == '\''));
 					},
 					Some(next) if reading.converts(next) => {
-						piece_start = push_literal(&mut result, next, encoding);
+						piece_start = push_literal(&mut result, next, encoding, &chars);
 						has_atom = true;
 						continue;
 					},
@@ -1395,7 +1487,7 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			_ => {
-				piece_start = push_literal(&mut result, c, encoding);
+				piece_start = push_literal(&mut result, c, encoding, &chars);
 				has_atom = true;
 				continue;
 			},
