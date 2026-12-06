@@ -1614,15 +1614,6 @@ mod tests {
 		assert!(comparisons > 300, "expected a broad sweep, got {comparisons} comparisons");
 	}
 
-	/// A corpus under the temporary directory, removed on drop.
-	struct TempCorpus(PathBuf);
-
-	impl Drop for TempCorpus {
-		fn drop(&mut self) {
-			let _ = std::fs::remove_dir_all(&self.0);
-		}
-	}
-
 	/// A walk that finds sources, none of them a sample candidate, gives a
 	/// sample too small to be evidence: the sample test fails, and it skips
 	/// only where the walk finds no source. Regressed: it skipped, saying the
@@ -1633,14 +1624,12 @@ mod tests {
 		let source = Path::new("src/f00000.rs");
 		let candidate = path_hash(source).is_multiple_of(SAMPLE_MODULUS);
 		assert!(!candidate, "{} is a candidate", source.display());
-		let name = format!("omp-ast-corpus-{}", std::process::id());
-		let corpus = TempCorpus(std::env::temp_dir().join(name));
-		let _ = std::fs::remove_dir_all(&corpus.0);
+		let corpus = tempfile::tempdir().expect("temp dir");
 		for dir in ["packages", "src"] {
-			std::fs::create_dir_all(corpus.0.join(dir)).expect("corpus directory");
+			std::fs::create_dir_all(corpus.path().join(dir)).expect("corpus directory");
 		}
-		std::fs::write(corpus.0.join(source), "fn fixture() {}\n").expect("corpus source");
-		sweep_corpus_sample(&corpus.0).await;
+		std::fs::write(corpus.path().join(source), "fn fixture() {}\n").expect("corpus source");
+		sweep_corpus_sample(corpus.path()).await;
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

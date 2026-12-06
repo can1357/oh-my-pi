@@ -51,6 +51,7 @@ xxhash-rust.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 parking_lot.workspace = true
+tempfile.workspace = true
 # Natively compiled stand-ins for wasm grammars the tests parse (see
 # `language::grammar::WasmGrammar::register`).
 tree-sitter-elisp.workspace = true
