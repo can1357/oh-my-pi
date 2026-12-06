@@ -32,15 +32,18 @@ function search(fetch: FetchImpl, engine?: OpenRouterWebEngine) {
 		contextWindow: 128_000,
 		maxTokens: 16_384,
 	});
-	return searchOpenRouterGrounded({
-		query: "ground this answer",
-		systemPrompt: "Use web search.",
-		numSearchResults: 7,
-		authStorage,
-		modelRegistry,
-		model,
-		fetch,
-	}, engine);
+	return searchOpenRouterGrounded(
+		{
+			query: "ground this answer",
+			systemPrompt: "Use web search.",
+			numSearchResults: 7,
+			authStorage,
+			modelRegistry,
+			model,
+			fetch,
+		},
+		engine,
+	);
 }
 
 describe("OpenRouter grounded search", () => {
@@ -76,7 +79,14 @@ describe("OpenRouter grounded search", () => {
 		const reply = async (_input: unknown, init?: RequestInit) => {
 			plugins.push(JSON.parse(String(init?.body)).plugins);
 			return Response.json({
-				choices: [{ message: { content: "ok", annotations: [{ type: "url_citation", url_citation: { url: "https://example.com/a" } }] } }],
+				choices: [
+					{
+						message: {
+							content: "ok",
+							annotations: [{ type: "url_citation", url_citation: { url: "https://example.com/a" } }],
+						},
+					},
+				],
 			});
 		};
 		await search(reply as FetchImpl, "parallel");

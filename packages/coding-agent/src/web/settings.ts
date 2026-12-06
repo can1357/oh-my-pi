@@ -117,7 +117,11 @@ export const cfgOpenRouterWebEngine = register({
 				label: "Auto",
 				description: "OpenRouter's choice: the model's native search where it has one, else Exa",
 			},
-			{ value: "native", label: "Native", description: "The model provider's own search; none for models without it" },
+			{
+				value: "native",
+				label: "Native",
+				description: "The model provider's own search; none for models without it",
+			},
 			{ value: "exa", label: "Exa", description: "Exa search" },
 			{ value: "parallel", label: "Parallel", description: "Parallel search" },
 			{ value: "firecrawl", label: "Firecrawl", description: "Firecrawl search" },
