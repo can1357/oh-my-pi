@@ -6572,7 +6572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAutoContinuePrompt(generation: number): boolean {
-		// The continuation belongs to the loop whose maintenance scheduled it.
+		// The continuation records the loop that is current when it is scheduled.
 		const loopEpoch = this.#runEpoch;
 		const continuePrompt = async () => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
@@ -7089,7 +7089,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#sessionStopPasses.has(event)) return false;
 		this.#sessionStopPasses.add(event);
 		const refused = continuation === "refused" || superseded;
-		const promptSequence = this.#promptSequence;
 		// A pass that owns the live history reads it, so it sees a compaction during the settle. Once a newer loop or
 		// prompt took over, it reads the history captured for its loop.
 		const stopMessages =
@@ -7113,8 +7112,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (
 			this.#promptGeneration !== generation ||
-			this.#promptSequence !== promptSequence ||
-			this.#runEpoch !== loopEpoch ||
+			!this.#ownsLiveHistory(loopEpoch, options.promptSequence) ||
 			this.#abortInProgress ||
 			this.#isDisposed
 		) {

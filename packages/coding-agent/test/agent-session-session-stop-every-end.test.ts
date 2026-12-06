@@ -22,7 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { type CompactionCheckResult, SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
@@ -676,6 +676,36 @@ const routes: Record<StopRoute, Case> = {
 	},
 };
 
+// The interrupt above never reaches the no-assistant-message pass; this stop does.
+const preStreamStop: Case = {
+	name: "pre-stream stop refuses continuation but notifies",
+	continuation: "refused",
+	async drive(answer) {
+		const f = await setup([reply(NEXT)], answer);
+		const { agent } = f.session;
+		let gated = false;
+		// Stop the first request at the gate, so the loop ends without an assistant reply.
+		cleanups.push(
+			agent.addBeforeModelCall(() => {
+				if (gated) return;
+				gated = true;
+				return { stop: true, reason: "Stop before the first request" };
+			}),
+		);
+		f.arm("");
+		agent.appendMessage({ role: "user", content: "Continue from this request.", timestamp: Date.now() });
+		await agent.continue();
+		await idle(f);
+		await verifyRefused(f, answer, 0, "");
+	},
+};
+
+function ownedJobs(): AsyncJobManager {
+	const jobs = new AsyncJobManager({});
+	cleanups.push(() => jobs.dispose().then(() => undefined));
+	return jobs;
+}
+
 function holdOwnedJob(jobs: AsyncJobManager, suppressDelivery: boolean) {
 	const result = gate("Background result");
 	const id = jobs.register(
@@ -693,12 +723,26 @@ function holdOwnedJob(jobs: AsyncJobManager, suppressDelivery: boolean) {
 	return { job, result };
 }
 
+function holdCompactionCheck(result: CompactionCheckResult) {
+	const entered = Promise.withResolvers<void>();
+	const release = gate<void>(undefined);
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
+		entered.resolve();
+		await release.promise;
+		return result;
+	});
+	return { entered, release };
+}
+
+function replies(messages: AgentMessage[]): string[] {
+	return messages.filter(message => message.role === "assistant").map(assistantText);
+}
+
 const asyncWait: Case = {
 	name: "suppressed job delivery notifies only after the wait ends",
 	continuation: "allowed",
 	async drive(answer) {
-		const jobs = new AsyncJobManager({});
-		cleanups.push(() => jobs.dispose().then(() => undefined));
+		const jobs = ownedJobs();
 		const f = await setup([reply(TARGET), reply(FOLLOW_UP)], answer, { jobs });
 		const { job, result } = holdOwnedJob(jobs, true);
 		await prompt(f);
@@ -723,8 +767,7 @@ const asyncWait: Case = {
 };
 
 it("drops deferred stop feedback when a new prompt is admitted during the hook", async () => {
-	const jobs = new AsyncJobManager({});
-	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const jobs = ownedJobs();
 	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue", { jobs });
 	const { job, result } = holdOwnedJob(jobs, true);
 	await prompt(f);
@@ -774,8 +817,7 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 });
 
 it("runs a late stop pass without waiting for the newer loop's job", async () => {
-	const jobs = new AsyncJobManager({});
-	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const jobs = ownedJobs();
 	const newerRequest = Promise.withResolvers<void>();
 	const f = await setup(
 		[
@@ -788,13 +830,7 @@ it("runs a late stop pass without waiting for the newer loop's job", async () =>
 		"continue",
 		{ jobs },
 	);
-	const checkEntered = Promise.withResolvers<void>();
-	const checkRelease = gate<void>(undefined);
-	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
-		checkEntered.resolve();
-		await checkRelease.promise;
-		return { continuationScheduled: false };
-	});
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck({ continuationScheduled: false });
 
 	const turn = f.session.agent.prompt("Answer this request.");
 	let next: Promise<boolean> | undefined;
@@ -820,15 +856,11 @@ it("runs a late stop pass without waiting for the newer loop's job", async () =>
 it("keeps a late stop pass and end on the older loop's history", async () => {
 	const messagesAtStop: string[][] = [];
 	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
-		onStop: messages =>
-			messagesAtStop.push(messages.filter(message => message.role === "assistant").map(assistantText)),
+		onStop: messages => messagesAtStop.push(replies(messages)),
 	});
-	const checkEntered = Promise.withResolvers<void>();
-	const checkRelease = gate<void>(undefined);
-	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
-		checkEntered.resolve();
-		await checkRelease.promise;
-		return { continuationScheduled: false, automaticContinuationBlocked: true };
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck({
+		continuationScheduled: false,
+		automaticContinuationBlocked: true,
 	});
 	const newerEnd = Promise.withResolvers<void>();
 	cleanups.push(
@@ -858,15 +890,11 @@ it("keeps a late stop pass and end on the older loop's history", async () => {
 it("keeps a late stop pass on the older loop's history when the newer loop starts without a prompt", async () => {
 	const messagesAtStop: string[][] = [];
 	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
-		onStop: messages =>
-			messagesAtStop.push(messages.filter(message => message.role === "assistant").map(assistantText)),
+		onStop: messages => messagesAtStop.push(replies(messages)),
 	});
-	const checkEntered = Promise.withResolvers<void>();
-	const checkRelease = gate<void>(undefined);
-	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
-		checkEntered.resolve();
-		await checkRelease.promise;
-		return { continuationScheduled: false, automaticContinuationBlocked: true };
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck({
+		continuationScheduled: false,
+		automaticContinuationBlocked: true,
 	});
 	const newerEnd = Promise.withResolvers<void>();
 	cleanups.push(
@@ -905,38 +933,10 @@ const bashNote = {
 	outputBytes: 4,
 };
 
-it("keeps a stop pass off the history a newer prompt's setup writes", async () => {
-	const seen: Array<{ roles: string[]; liveRoles: string[]; replies: string[] }> = [];
-	const stopped = Promise.withResolvers<void>();
-	const f = await setup(
-		[
-			() => {
-				// A user's bash result recorded while the loop streams waits for the next prompt's setup.
-				f.session.recordBashResult("echo note", bashNote);
-				return reply(TARGET);
-			},
-			reply(NEXT),
-		],
-		"observe",
-		{
-			onStop: messages => {
-				seen.push({
-					roles: messages.map(message => message.role),
-					liveRoles: f.session.agent.state.messages.map(message => message.role),
-					replies: messages.filter(message => message.role === "assistant").map(assistantText),
-				});
-				stopped.resolve();
-			},
-		},
-	);
-	const checkEntered = Promise.withResolvers<void>();
-	const checkRelease = gate<void>(undefined);
-	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
-		checkEntered.resolve();
-		await checkRelease.promise;
-		return { continuationScheduled: false };
-	});
-	// Hold the newer prompt after its setup flushed the bash result, before its loop starts.
+/** Run the first request's stop pass while a newer prompt waits in its setup, after it took the pending context. */
+async function runPassBehindNewerPrompt(f: Fixture, passed: Promise<void>): Promise<void> {
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck({ continuationScheduled: false });
+	// Hold the newer prompt after its setup flushed recorded results, before its loop starts.
 	const setupEntered = Promise.withResolvers<void>();
 	const setupRelease = gate<void>(undefined);
 	const prePrompt = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
@@ -956,19 +956,79 @@ it("keeps a stop pass off the history a newer prompt's setup writes", async () =
 		next = f.session.prompt("Answer a new user request.");
 		await reached(setupEntered.promise, "the newer prompt's setup");
 		checkRelease.resolve();
-		await reached(stopped.promise, "the older loop's stop pass");
+		await reached(passed, "the older loop's stop pass");
+		// Let the pass act on the handler's answer before the newer prompt goes on.
+		await scheduler.yield();
 	} finally {
 		checkRelease.resolve();
 		setupRelease.resolve();
 		await Promise.all([turn, next]);
 	}
 	await idle(f);
+}
+
+it("keeps a stop pass off the history a newer prompt's setup writes", async () => {
+	const seen: Array<{ roles: string[]; liveRoles: string[]; replies: string[] }> = [];
+	const stopped = Promise.withResolvers<void>();
+	const f = await setup(
+		[
+			() => {
+				// A user's bash result recorded while the loop streams waits for the next prompt's setup.
+				f.session.recordBashResult("echo note", bashNote);
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		"observe",
+		{
+			onStop: messages => {
+				seen.push({
+					roles: messages.map(message => message.role),
+					liveRoles: f.session.agent.state.messages.map(message => message.role),
+					replies: replies(messages),
+				});
+				stopped.resolve();
+			},
+		},
+	);
+	await runPassBehindNewerPrompt(f, stopped.promise);
 
 	expect(seen).toHaveLength(1);
 	// The newer prompt's setup had already written the bash result when the older pass ran.
 	expect(seen[0]?.liveRoles).toContain("bashExecution");
 	expect(seen[0]?.roles).not.toContain("bashExecution");
 	expect(seen[0]?.replies).toEqual([TARGET]);
+});
+
+it("drops a stop hook's continuation when a newer prompt was admitted before the pass", async () => {
+	const f = await setup([reply(TARGET), reply(NEXT), reply(FOLLOW_UP)], "continue");
+	const passed = Promise.withResolvers<void>();
+	const emit = ExtensionRunner.prototype.emitSessionStop;
+	vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementationOnce(async function (
+		this: ExtensionRunner,
+		event,
+		options,
+	) {
+		try {
+			return await emit.call(this, event, options);
+		} finally {
+			passed.resolve();
+		}
+	});
+	await runPassBehindNewerPrompt(f, passed.promise);
+
+	// The handler's context belongs to the older loop: it must ride neither the newer prompt nor a run of its own.
+	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
+	expect(f.mock.calls).toHaveLength(2);
+	expect(requestContains(f, 1, "Answer a new user request.")).toBe(true);
+	expect(
+		f.session.messages.some(
+			message => message.role === "custom" && message.customType === "session-stop-continuation",
+		),
+	).toBe(false);
+	// Nor does it stay queued for a later request.
+	await prompt(f, "Answer a later request.");
+	expect(requestContains(f, 2, HIDDEN)).toBe(false);
 });
 
 function holdSoftCompaction() {
@@ -986,6 +1046,14 @@ function holdSoftCompaction() {
 		};
 	});
 	return { started, finish };
+}
+
+function expectCompactedStopHistory(f: Fixture, messagesAtStop: AgentMessage[][], removed: string): void {
+	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
+	expect(f.session.messages).toContainEqual(summary);
+	expect(messagesAtStop).toHaveLength(1);
+	expect(messagesAtStop[0]).toContainEqual(summary);
+	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 }
 
 const dropped: Case = {
@@ -1051,6 +1119,7 @@ function register(row: Case): void {
 }
 
 for (const row of Object.values(routes)) register(row);
+register(preStreamStop);
 register({
 	name: "anthropic-messages notifies while speculative handoff is pending",
 	continuation: "allowed",
@@ -1124,20 +1193,15 @@ it("passes the compacted history to stop handlers when compaction blocks continu
 		await turn;
 	}
 
-	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
-	expect(f.session.messages).toContainEqual(summary);
+	expectCompactedStopHistory(f, messagesAtStop, removed);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET)]);
 	expect(f.mock.calls).toHaveLength(2);
-	expect(messagesAtStop).toHaveLength(1);
-	expect(messagesAtStop[0]).toContainEqual(summary);
-	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 });
 
 for (const route of ["successful yield", "background wait", "normal stop"] as const) {
 	it(`passes the compacted history to stop handlers after a ${route}`, async () => {
 		const messagesAtStop: AgentMessage[][] = [];
-		const jobs = route === "background wait" ? new AsyncJobManager({}) : undefined;
-		if (jobs) cleanups.push(() => jobs.dispose().then(() => undefined));
+		const jobs = route === "background wait" ? ownedJobs() : undefined;
 		const target = reply(TARGET, GRACE_BAND);
 		const f = await setup(
 			[
@@ -1176,11 +1240,7 @@ for (const route of ["successful yield", "background wait", "normal stop"] as co
 			expect(f.events).toEqual([stop(TARGET), end(TARGET)]);
 		}
 
-		const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
-		expect(f.session.messages).toContainEqual(summary);
-		expect(messagesAtStop).toHaveLength(1);
-		expect(messagesAtStop[0]).toContainEqual(summary);
-		expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+		expectCompactedStopHistory(f, messagesAtStop, removed);
 	});
 }
 
@@ -1212,13 +1272,9 @@ it("passes the compacted history to stop handlers when the compaction's continua
 		await turn;
 	}
 
-	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
-	expect(f.session.messages).toContainEqual(summary);
+	expectCompactedStopHistory(f, messagesAtStop, removed);
 	expect(f.mock.calls).toHaveLength(2);
 	expect(f.events).toEqual([end(TARGET, true), stop(TARGET), end(TARGET)]);
-	expect(messagesAtStop).toHaveLength(1);
-	expect(messagesAtStop[0]).toContainEqual(summary);
-	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 });
 
 register({
@@ -1343,8 +1399,7 @@ it("publishes only the new prompt's terminal end when it overtakes a refused sto
 });
 
 it("refuses a stop-hook continuation after yield while a speculative handoff runs", async () => {
-	const jobs = new AsyncJobManager({});
-	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const jobs = ownedJobs();
 	const f = await setup(
 		[
 			reply(SEED, BAND),
@@ -1383,8 +1438,7 @@ it("refuses a stop-hook continuation after yield while a speculative handoff run
 
 for (const suppressDelivery of [false, true]) {
 	it(`provider-aborted stop with a pending job defers the pass until ${suppressDelivery ? "the wait ends" : "the resumed loop ends"}`, async () => {
-		const jobs = new AsyncJobManager({});
-		cleanups.push(() => jobs.dispose().then(() => undefined));
+		const jobs = ownedJobs();
 		const f = await setup(
 			[
 				{ ...reply(TARGET), stopReason: "aborted", errorMessage: "Provider cancelled the request." },
@@ -1440,8 +1494,7 @@ function registerWaitingChild(registry: AgentRegistry): void {
 for (const route of ["normal", "compaction-blocked"] as const) {
 	it(`a waiter arriving during the ${route} stop pass does not restart the run`, async () => {
 		const registry = setupStallRegistry();
-		const jobs = route === "compaction-blocked" ? new AsyncJobManager({}) : undefined;
-		if (jobs) cleanups.push(() => jobs.dispose().then(() => undefined));
+		const jobs = route === "compaction-blocked" ? ownedJobs() : undefined;
 		const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "observe", {
 			registry,
 			jobs,
@@ -1494,8 +1547,7 @@ for (const route of ["compaction-blocked", "maintenance-failed"] as const) {
 
 it("a waiter arriving during a background pause started by a stop handler gets a notice", async () => {
 	const registry = setupStallRegistry();
-	const jobs = new AsyncJobManager({});
-	cleanups.push(() => jobs.dispose().then(() => undefined));
+	const jobs = ownedJobs();
 	let completeJob: (() => Promise<unknown>) | undefined;
 	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "observe", {
 		registry,
@@ -1547,13 +1599,7 @@ it("user interrupt during the reply runs no stop handler", async () => {
 
 it("disposal during settle runs no stop handler", async () => {
 	const f = await setup([reply(TARGET)], "observe");
-	const entered = Promise.withResolvers<void>();
-	const release = gate<void>(undefined);
-	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
-		entered.resolve();
-		await release.promise;
-		return { continuationScheduled: false };
-	});
+	const { entered, release } = holdCompactionCheck({ continuationScheduled: false });
 	const turn = f.session.prompt("Dispose during settle.");
 	await reached(entered.promise, "the settle's compaction check");
 	const disposed = f.session.dispose();

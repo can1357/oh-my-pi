@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed skipped `session_stop` extension hooks at the end of main-session turns, including when a speculative handoff is still generating. Completed replies in that window do not trigger an automatic retry. If a stop-hook continuation never starts, the turn emits one terminal `agent_end` and its continuation text stays out of later prompts ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
+- Fixed skipped `session_stop` extension hooks at the end of main-session turns, including when a speculative handoff is still generating. Retryable errors and errors with a trailing tool call in that window now take normal recovery and can retry. If a stop-hook continuation never starts, the turn emits one terminal `agent_end` and its continuation text stays out of later prompts ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 
 ## [19.4.5] - 2026-12-05
