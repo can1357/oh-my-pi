@@ -5,9 +5,25 @@ import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { persistedShellTrace } from "../../../src/tools/shell-viz";
+import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { liveAfterGc } from "../../helpers/gc";
+
+/**
+ * Run `command` and give its final result to a card, as a session does: the persisted trace is what
+ * the transcript keeps. Returns that trace, the card, and a weak handle on the run itself.
+ */
+async function settledRun(command: string, cwd: string, id: string) {
+	const run = await executeBash(command, { cwd, timeout: 5000, onTrace: () => {} });
+	const trace = run.trace && persistedShellTrace(run.trace);
+	const live = trace && attachedShellVisualization(trace);
+	if (!trace || !live) throw new Error("Expected a persisted trace bound to its run");
+	const call = new ToolCall({ id, name: "bash", args: { command } });
+	call.setArgsComplete();
+	call.updateResult({ content: [{ type: "text", text: "done\n" }], details: { trace } }, false);
+	return { trace, call, run: new WeakRef<object>(live) };
+}
 
 function presentationOf(call: ToolCall): ShellVizPresentation | undefined {
 	return call.state().renderContext?.shellPresentation as ShellVizPresentation | undefined;
@@ -91,5 +107,29 @@ describe("a bash call's shell presentation", () => {
 		const replay = await nextPresentation(call, frame => frame.preferences.view === "raw");
 		expect(replay.timeline.cursor).toBe(firstOutput);
 		expect(replay.output).toBe("first\n");
+	});
+
+	// A result lives in the transcript for the whole session; the native run it was bound to must not.
+	it("keeps a finished run for the card drawing it, not for the result the transcript keeps", async () => {
+		const cwd = tempDir.path();
+		// Several: the collector may pin the most recently dropped object (see `liveAfterGc`).
+		const settled = await Promise.all([0, 1, 2, 3].map(n => settledRun(`echo run-${n}`, cwd, `run-${n}`)));
+		const runs = settled.map(entry => entry.run);
+		const traces = settled.map(entry => entry.trace);
+		const calls = settled.map(entry => entry.call);
+		settled.length = 0;
+
+		expect(await liveAfterGc(runs)).toBe(runs.length);
+
+		for (const call of calls.splice(0)) call.dispose();
+		expect(await liveAfterGc(runs)).toBeLessThanOrEqual(1);
+
+		// The kept result still replays, from its archive.
+		const rebuilt = new ToolCall({ id: "rebuilt", name: "bash", args: { command: "echo run-0" } });
+		rebuilt.setArgsComplete();
+		rebuilt.updateResult({ content: [{ type: "text", text: "done\n" }], details: { trace: traces[0] } }, false);
+		const replay = await nextPresentation(rebuilt, frame => frame.timeline.length > 0);
+		expect(replay.output).toBe("done\n");
+		rebuilt.dispose();
 	});
 });
