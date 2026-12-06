@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { stableStringifyJson, stringifyJson } from "@oh-my-pi/pi-utils/json";
+import { stableStringifyJson, stringifyJson, stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 
 describe("stableStringifyJson", () => {
 	it("canonicalizes nested object key order while preserving array order", () => {
@@ -53,5 +53,21 @@ describe("stringifyJson", () => {
 		};
 		expect(() => stringifyJson({ x: failing })).toThrow(RangeError);
 		expect(calls).toBe(1);
+	});
+});
+
+describe("stringifyJsonLine", () => {
+	it("keeps an event with U+0085/U+2028/U+2029 whole for splitlines readers and round-trips it", () => {
+		const text = `N:"\u0085" L:\u2028 P:\u2029 escaped:\\\u0085 key`;
+		const event = {
+			type: "tool_execution_end",
+			result: { content: [{ type: "text", text }] },
+			[`k\u2028`]: "v",
+		};
+		const line = stringifyJsonLine(event);
+
+		// Python `str.splitlines()` boundaries, as httpx `iter_lines` uses.
+		expect(`${line}\n`.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/)).toEqual([line, ""]);
+		expect(JSON.parse(line)).toEqual(event);
 	});
 });
