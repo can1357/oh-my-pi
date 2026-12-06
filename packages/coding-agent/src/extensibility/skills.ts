@@ -78,6 +78,20 @@ export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefi
 }
 
 /**
+ * Filters `skills` by an agent definition's `skills` allowlist. Undefined keeps every skill; otherwise a skill is
+ * kept when its name matches any entry as a `Bun.Glob` pattern (the `skills.includeSkills` rule, so an exact name
+ * matches itself). An empty allowlist keeps none.
+ */
+export function filterSkillsByAllowlist<T extends readonly Skill[]>(
+	skills: T,
+	allowlist: readonly string[] | undefined,
+): T | Skill[] {
+	if (allowlist === undefined) return skills;
+	const patterns = allowlist.map(pattern => new Bun.Glob(pattern));
+	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
+}
+
+/**
  * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
  * but never edit the records `skill://` and the provenance checks resolve.
  */
@@ -677,9 +691,9 @@ export interface SkillRediscoverySource {
  * and the discovery file cache still name the old directory, so both are dropped first. A holder
  * that rediscovers its own skills refreshes in place, so its list, its prompt and the process
  * snapshot follow. A fixed list (a subagent given its parent's) keeps every entry whose file still
- * exists; an entry whose file is gone is re-pointed, under the name it already has, at a fresh
- * discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when there
- * is none. The holder stores the result, so the next lookup needs no new pass.
+ * exists; an entry whose file is gone is re-pointed, under the name and listing it already has, at a
+ * fresh discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when
+ * there is none. The holder stores the result, so the next lookup needs no new pass.
  */
 export function rediscoverSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
 	const rediscover = () => rediscoverHostSkills(host);
@@ -714,8 +728,16 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 			continue;
 		}
 		const fresh = findStaleSkillStandIn(skill, discovered.skills);
-		// Under the name this list (and the prompt built from it) already gives it, if a collision renamed it.
-		if (fresh) repointed.push(fresh.name === skill.name ? fresh : { ...fresh, name: skill.name });
+		// Under the name and listing this list (and the prompt built from it) already give it: a collision can rename
+		// the skill, and the list's creator can hide a skill discovery lists (a skill its parent hid, an autoloaded
+		// skill an agent's `skills` allowlist leaves out).
+		if (fresh) {
+			repointed.push(
+				fresh.name === skill.name && fresh.hide === skill.hide
+					? fresh
+					: { ...fresh, name: skill.name, hide: skill.hide },
+			);
+		}
 	}
 	await host.replaceSkills?.(repointed);
 	return repointed;
