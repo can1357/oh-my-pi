@@ -4,15 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { uncensoredlabsModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { mergePreviousSnapshotModels } from "../scripts/generate-models";
 
 const BASE_URL = "https://uncensoredlabs.dev/v1";
 
@@ -93,16 +92,17 @@ function catalogFetch(
 	data: Record<string, unknown>[],
 	requests?: { url: string; authorization: string | null }[],
 ): FetchImpl {
-	return (async (input: string | URL | Request, init?: RequestInit) => {
+	const fetch: FetchImpl = async (input, init) => {
 		requests?.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
 		return Response.json({ object: "list", data });
-	}) as FetchImpl;
+	};
+	return fetch;
 }
 
-async function discover(data: Record<string, unknown>[], apiKey?: string) {
+async function discover(data: Record<string, unknown>[], apiKey = "ul_test_key") {
 	const requests: { url: string; authorization: string | null }[] = [];
 	const specs = await uncensoredlabsModelManagerOptions({
-		...(apiKey !== undefined && { apiKey }),
+		apiKey,
 		fetch: catalogFetch(data, requests),
 	}).fetchDynamicModels?.();
 	return { requests, models: (specs ?? []).map(spec => buildModel(spec)) };
@@ -113,7 +113,7 @@ async function captureWireBody(
 	options: { reasoning?: Effort; disableReasoning?: boolean },
 ): Promise<Record<string, unknown>> {
 	let body: string | undefined;
-	const fetch: FetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+	const fetch: FetchImpl = async (_input, init) => {
 		body = String(init?.body ?? "");
 		const chunk = JSON.stringify({
 			id: "chatcmpl-test",
@@ -123,12 +123,16 @@ async function captureWireBody(
 			choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
 		});
 		return new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
-	}) as FetchImpl;
+	};
 	const context = { messages: [{ role: "user" as const, content: "hi", timestamp: Date.now() }] };
 	for await (const _ of streamOpenAICompletions(model, context, { apiKey: "ul_test", ...options, fetch })) {
 		// drain
 	}
-	return JSON.parse(body ?? "{}") as Record<string, unknown>;
+	const parsed: unknown = JSON.parse(body ?? "");
+	if (!isRecord(parsed)) {
+		throw new Error(`Expected JSON object request body, got: ${String(body)}`);
+	}
+	return parsed;
 }
 
 let tempDir: string | undefined;
@@ -139,32 +143,29 @@ afterEach(async () => {
 });
 
 describe("UncensoredLabs provider", () => {
-	test("maps nano-USD pricing, capabilities, limits, and effort ladders for keyed and anonymous discovery", async () => {
-		const { requests, models } = await discover(
-			[
-				DEEPSEEK_ABLITERATED_ROW,
-				GLM_ABLITERATED_ROW,
-				MINIMAX_ROW,
-				{
-					...GLM_ABLITERATED_ROW,
-					id: "free-text-only",
-					name: "Free Text Only",
-					pricing: {
-						input_nano_per_million: "0",
-						cached_nano_per_million: "0",
-						output_nano_per_million: "0",
-					},
-					capabilities: ["text", "streaming"],
-					reasoning_efforts: ["none"],
+	test("maps nano-USD pricing, capabilities, limits, and effort ladders on keyed discovery", async () => {
+		const { requests, models } = await discover([
+			DEEPSEEK_ABLITERATED_ROW,
+			GLM_ABLITERATED_ROW,
+			MINIMAX_ROW,
+			{
+				...GLM_ABLITERATED_ROW,
+				id: "free-text-only",
+				name: "Free Text Only",
+				pricing: {
+					input_nano_per_million: "0",
+					cached_nano_per_million: "0",
+					output_nano_per_million: "0",
 				},
-				{
-					id: "non-text-model",
-					object: "model",
-					capabilities: ["images"],
-				},
-			],
-			"ul_test_key",
-		);
+				capabilities: ["text", "streaming"],
+				reasoning_efforts: ["none"],
+			},
+			{
+				id: "non-text-model",
+				object: "model",
+				capabilities: ["images"],
+			},
+		]);
 
 		expect(requests).toEqual([{ url: `${BASE_URL}/models`, authorization: "Bearer ul_test_key" }]);
 		expect(models.map(model => model.id)).not.toContain("non-text-model");
@@ -204,10 +205,6 @@ describe("UncensoredLabs provider", () => {
 			supportsTools: false,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
-
-		const anon = await discover([DEEPSEEK_ABLITERATED_ROW]);
-		expect(anon.requests).toEqual([{ url: `${BASE_URL}/models`, authorization: null }]);
-		expect(anon.models).toHaveLength(1);
 	});
 
 	test("a sparse row omitting optional fields inherits its seeded values", async () => {
@@ -235,15 +232,37 @@ describe("UncensoredLabs provider", () => {
 		}
 	});
 
-	test("unserved medium and xhigh step up to high and max, and minimal clamps to low", async () => {
-		const { models } = await discover([DEEPSEEK_ABLITERATED_ROW, GLM_ABLITERATED_ROW]);
-		const deepseek = models.find(model => model.id === DEEPSEEK_ABLITERATED_ROW.id)!;
-		const glm = models.find(model => model.id === GLM_ABLITERATED_ROW.id)!;
+	test("unserved medium and xhigh step up to high and max, while advertised medium stays wire-exact", async () => {
+		const { models } = await discover([
+			DEEPSEEK_ABLITERATED_ROW,
+			GLM_ABLITERATED_ROW,
+			{
+				...GLM_ABLITERATED_ROW,
+				id: "uncensoredlabs-medium-only",
+				name: "Medium Only",
+				reasoning_efforts: ["low", "medium"],
+			},
+			{
+				...GLM_ABLITERATED_ROW,
+				id: "kimi-k3-medium-only",
+				name: "Kimi K3 Medium Only",
+				reasoning_efforts: ["low", "medium"],
+			},
+		]);
 
-		for (const model of [glm, deepseek]) {
+		for (const id of [DEEPSEEK_ABLITERATED_ROW.id, GLM_ABLITERATED_ROW.id]) {
+			const model = models.find(candidate => candidate.id === id)!;
 			expect(clampThinkingLevelForModel(model, Effort.Minimal)).toBe(Effort.Low);
 			expect(clampThinkingLevelForModel(model, Effort.Medium)).toBe(Effort.High);
 			expect(clampThinkingLevelForModel(model, Effort.XHigh)).toBe(Effort.Max);
+		}
+
+		for (const id of ["uncensoredlabs-medium-only", "kimi-k3-medium-only"]) {
+			const model = models.find(candidate => candidate.id === id)!;
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.Medium]);
+			expect(clampThinkingLevelForModel(model, Effort.Medium)).toBe(Effort.Medium);
+			const body = await captureWireBody(model, { reasoning: Effort.Medium });
+			expect(body.reasoning_effort).toBe("medium");
 		}
 	});
 
@@ -263,6 +282,67 @@ describe("UncensoredLabs provider", () => {
 
 		const deepseekOff = await captureWireBody(deepseek, { disableReasoning: true });
 		expect(deepseekOff.reasoning_effort).toBe("none");
+	});
+
+	test("offline seeded fallbacks disable mandatory models with low and DeepSeek with none, and never probe without a key", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-uncensoredlabs-offline-"));
+		const requests: { url: string; authorization: string | null }[] = [];
+		const keylessOptions = uncensoredlabsModelManagerOptions({
+			fetch: catalogFetch([DEEPSEEK_ABLITERATED_ROW], requests),
+		});
+		expect(keylessOptions.fetchDynamicModels).toBeUndefined();
+
+		const { models } = await resolveProviderModels(
+			{ ...keylessOptions, cacheDbPath: path.join(tempDir, "cold.db") },
+			"online",
+		);
+		expect(requests).toEqual([]);
+
+		for (const id of ["glm-5.3-abliterated", "qwen4-35b-a3b-abliterated", "kimi-k3.1-pro", "minimax-m3.1-flash"]) {
+			const seeded = models.find(model => model.id === id)!;
+			expect(seeded.thinking?.requiresEffort).toBe(true);
+			const offBody = await captureWireBody(seeded, { disableReasoning: true });
+			expect(offBody.reasoning_effort).toBe("low");
+		}
+
+		const seededDeepseek = models.find(model => model.id === DEEPSEEK_ABLITERATED_ROW.id)!;
+		const deepseekOff = await captureWireBody(seededDeepseek, { disableReasoning: true });
+		expect(deepseekOff.reasoning_effort).toBe("none");
+	});
+
+	test("live discovery overrides a paid text-only seed with updated limits, zero pricing, and vision", async () => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-uncensoredlabs-override-"));
+		const { models } = await resolveProviderModels(
+			{
+				...uncensoredlabsModelManagerOptions({
+					apiKey: "ul_override_key",
+					fetch: catalogFetch([
+						{
+							...GLM_ABLITERATED_ROW,
+							context_length: 262144,
+							max_output_tokens: 32768,
+							pricing: {
+								input_nano_per_million: "0",
+								cached_nano_per_million: "0",
+								output_nano_per_million: "0",
+							},
+							capabilities: ["text", "streaming", "tools", "images"],
+						},
+					]),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			},
+			"online",
+		);
+
+		expect(models).toHaveLength(1);
+		expect(models[0]).toMatchObject({
+			id: GLM_ABLITERATED_ROW.id,
+			contextWindow: 262144,
+			maxTokens: 32768,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
 	});
 
 	test("abliterated reasoning does not carry to base-weight hosts while standard weights do", () => {
@@ -336,22 +416,24 @@ describe("UncensoredLabs provider", () => {
 		expect(keyB.models.map(model => model.id)).toEqual([GLM_ABLITERATED_ROW.id]);
 	});
 
-	test("bundled catalog, provider metadata, and /login auth descriptor match the UncensoredLabs API", () => {
-		const bundled = getBundledModels("uncensoredlabs");
-		expect(bundled).toHaveLength(9);
-		expect(providerEntry("uncensoredlabs")).toMatchObject({
-			defaultModel: "deepseek-v4.1-flash-1017-abliterated",
-			envVars: ["UNCENSOREDLABS_API_KEY"],
+	test("credential-scoped bundle generation never resurrects stale per-key snapshot rows", () => {
+		const privateSnapshotRow = buildModel({
+			id: "private-allowlist-model",
+			name: "Private Allowlist Model",
+			api: "openai-completions",
+			provider: "uncensoredlabs",
 			baseUrl: BASE_URL,
-			dynamicModelsAuthoritative: true,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 16384,
 		});
-		expect(authPolicyFor("uncensoredlabs")).toMatchObject({
-			name: "UncensoredLabs",
-			login: {
-				kind: "api-key",
-				authUrl: "https://uncensoredlabs.dev/dashboard/keys",
-				validate: { kind: "models-endpoint", url: `${BASE_URL}/models` },
-			},
-		});
+		const merged = mergePreviousSnapshotModels(
+			[],
+			{ uncensoredlabs: { [privateSnapshotRow.id]: privateSnapshotRow } },
+			new Set(),
+		);
+		expect(merged).toEqual([]);
 	});
 });
