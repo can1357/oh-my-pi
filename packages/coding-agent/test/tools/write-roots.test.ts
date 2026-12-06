@@ -34,7 +34,7 @@ function createSession(cwd: string, writeRoots?: string[]): ToolSession {
 	} as unknown as ToolSession;
 }
 
-async function expectRefused(promise: Promise<unknown>, outsideDir: string): Promise<string> {
+async function expectRefused(promise: Promise<unknown> | unknown, outsideDir: string): Promise<string> {
 	const before = fs.readdirSync(outsideDir).sort();
 	let message: string;
 	try {
@@ -258,7 +258,7 @@ describe("tools.writeRoots confinement", () => {
 
 	it("apply cannot rewrite files added after the preview outside the roots", async () => {
 		fs.writeFileSync(path.join(candidate, "inside.ts"), `${SOURCE_TEXT}`);
-		const settings = Settings.isolated({ "tools.writeRoots": [candidate], "tools.xdev": false });
+		const settings = Settings.isolated({ "tools.writeRoots": [candidate] });
 		const queue = new ToolChoiceQueue();
 		const session = {
 			cwd: candidate,
@@ -283,7 +283,7 @@ describe("tools.writeRoots confinement", () => {
 		// A matching file appears outside the roots after the preview: an apply
 		// that re-walked the scope would rewrite it unchecked.
 		fs.writeFileSync(path.join(outside, "late.ts"), `${SOURCE_TEXT}`);
-		expect(queue.hasPendingInvoker).toBe(true);
+		expect(queue.peekPendingInvoker()).toBeDefined();
 		const invoker = queue.peekPendingInvoker()!;
 		const applied = (await invoker({ action: "apply", reason: "apply previewed edit" })) as {
 			isError?: boolean;
@@ -302,7 +302,7 @@ describe("tools.writeRoots confinement", () => {
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "tools.writeRoots": [base], "tools.xdev": false }),
+			settings: Settings.isolated({ "tools.writeRoots": [base] }),
 			getToolChoiceQueue: () => queue,
 			buildToolChoice: () => ({ type: "tool" as const, name: "resolve" }),
 			steer: () => {},
@@ -318,8 +318,8 @@ describe("tools.writeRoots confinement", () => {
 		expect(preview.isError).not.toBe(true);
 		// Roots narrow after the preview: the outside file matched legitimately,
 		// but the apply must refuse the whole batch rather than write it.
-		sessionInit.settings = Settings.isolated({ "tools.writeRoots": [candidate], "tools.xdev": false });
-		expect(queue.hasPendingInvoker).toBe(true);
+		sessionInit.settings = Settings.isolated({ "tools.writeRoots": [candidate] });
+		expect(queue.peekPendingInvoker()).toBeDefined();
 		const invoker = queue.peekPendingInvoker()!;
 		await expectRefused(invoker({ action: "apply", reason: "apply previewed edit" }), outside);
 		expect(fs.readFileSync(path.join(candidate, "inside.ts"), "utf8")).toBe(SOURCE_TEXT);
