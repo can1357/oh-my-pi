@@ -421,10 +421,37 @@ async function attachableSource(
 }
 
 /**
+ * Run one `read …?q=` video question under its `read.videoQuestionTimeoutMs` deadline. `run` gets the single
+ * signal every step must take (frame extraction, probes, transcodes, downloads, uploads and model calls), so
+ * the whole question shares one deadline; a run the deadline stops fails with the timeout error, whatever step
+ * it was in.
+ */
+export async function withVideoQuestionDeadline<T>(
+	session: ToolSession,
+	signal: AbortSignal | undefined,
+	run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+	const timeoutMs = cfgReadVideoQuestionTimeoutMs.get(session.settings);
+	if (timeoutMs <= 0) return await run(signal);
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	try {
+		return await run(signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal);
+	} catch (error) {
+		if (timeoutSignal.aborted && !signal?.aborted) {
+			throw new ToolError(
+				`Video question timed out after ${Math.round(timeoutMs / 1000)}s. Increase read.videoQuestionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or ask about a shorter clip range.`,
+			);
+		}
+		throw error;
+	}
+}
+
+/**
  * Ask a video question and return the model's text answer. Long unclipped
  * videos go agentic on the Interactions API when an AI Studio key can serve
  * them; everything else is one static generateContent call on the resolved
- * model. Throws a `ToolError` whenever the video cannot be attached.
+ * model. Throws a `ToolError` whenever the video cannot be attached. Every step
+ * takes `signal`; callers run it under {@link withVideoQuestionDeadline}.
  */
 export async function askVideoQuestion(
 	session: ToolSession,
@@ -434,15 +461,6 @@ export async function askVideoQuestion(
 	signal: AbortSignal | undefined,
 	deps: VideoQuestionDeps = {},
 ): Promise<VideoQuestionResult> {
-	const timeoutMs = cfgReadVideoQuestionTimeoutMs.get(session.settings);
-	const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-	const effectiveSignal = timeoutSignal ? (signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal) : signal;
-	const timedOut = (): boolean => Boolean(timeoutSignal?.aborted) && !signal?.aborted;
-	const timeoutError = () =>
-		new ToolError(
-			`Video question timed out after ${Math.round(timeoutMs / 1000)}s. Increase read.videoQuestionTimeoutMs (currently ${timeoutMs}ms; 0 disables) or ask about a shorter clip range.`,
-		);
-
 	const { model, selectedPattern } = resolved;
 	const configuredThinking = concreteThinkingLevel(
 		extractExplicitThinkingSelector(selectedPattern, session.settings, {
@@ -457,7 +475,7 @@ export async function askVideoQuestion(
 
 	const cleanup: Cleanup[] = [];
 	try {
-		const source = await attachableSource(requested, cleanup, effectiveSignal, deps);
+		const source = await attachableSource(requested, cleanup, signal, deps);
 		if (!source.range) {
 			const agenticModel = resolveAgenticModel(session, model, selectedPattern !== undefined);
 			if (agenticModel) {
@@ -469,11 +487,11 @@ export async function askVideoQuestion(
 					source.kind === "youtube"
 						? undefined
 						: (source.durationSec ??
-							(await (deps.probeVideo ?? probeVideo)(source.absolutePath, effectiveSignal).then(
+							(await (deps.probeVideo ?? probeVideo)(source.absolutePath, signal).then(
 								meta => meta.durationSec,
 								error => {
 									// An abort (timeout or cancel) ends the question; any other failure only skips the length.
-									if (error instanceof VideoError && !effectiveSignal?.aborted) return undefined;
+									if (error instanceof VideoError && !signal?.aborted) return undefined;
 									throw error;
 								},
 							)));
@@ -483,22 +501,13 @@ export async function askVideoQuestion(
 						? source.sizeBytes > INLINE_VIDEO_MAX_BYTES
 						: durationSec >= AGENTIC_MIN_DURATION_SEC);
 				if (long) {
-					return await askAgentic(
-						session,
-						agenticModel,
-						source,
-						question,
-						reasoning,
-						effectiveSignal,
-						deps,
-						cleanup,
-					);
+					return await askAgentic(session, agenticModel, source, question, reasoning, signal, deps, cleanup);
 				}
 			}
 		}
 
-		const { apiKey, initialKey, bearer } = await resolveApiKey(session, model, effectiveSignal);
-		const videoPart = await staticVideoPart(model, source, bearer, deps, cleanup, effectiveSignal);
+		const { apiKey, initialKey, bearer } = await resolveApiKey(session, model, signal);
+		const videoPart = await staticVideoPart(model, source, bearer, deps, cleanup, signal);
 		let attached = false;
 		session.costGate?.admit();
 		const journal = journalCompletion(session.sessionManager, { purpose: "video-question" });
@@ -510,7 +519,7 @@ export async function askVideoQuestion(
 			},
 			{
 				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
-				signal: effectiveSignal,
+				signal,
 				reasoning,
 				// The context has no video block; the part goes ahead of the question in the only user turn.
 				onPayload: payload => {
@@ -533,8 +542,7 @@ export async function askVideoQuestion(
 		);
 		session.costGate?.record(response.usage.cost.total);
 		journal?.(response, question);
-		if (response.stopReason === "aborted")
-			throw timedOut() ? timeoutError() : new ToolError("Video question request aborted.");
+		if (response.stopReason === "aborted") throw new ToolError("Video question request aborted.");
 		if (response.stopReason === "error") {
 			throw new ToolError(response.errorMessage ?? "Video question request failed.");
 		}
@@ -542,11 +550,6 @@ export async function askVideoQuestion(
 		const text = extractTextContent(response);
 		if (!text) throw new ToolError("Video model returned no text output.");
 		return { text, model: `${model.provider}/${model.id}`, usage: response.usage, mode: "static" };
-	} catch (error) {
-		if (timedOut() && !(error instanceof ToolError && error.message.startsWith("Video question timed out"))) {
-			throw timeoutError();
-		}
-		throw error;
 	} finally {
 		// Every cleanup runs under its own short deadline: a stalled delete must not hold the answer.
 		for (const release of cleanup) await boundedCleanup(release, deps.cleanupTimeoutMs);

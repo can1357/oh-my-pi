@@ -13,6 +13,7 @@ import {
 	resolveVideoQuestionModel,
 	splitYouTubeQuestionTarget,
 	type VideoQuestionSource,
+	withVideoQuestionDeadline,
 } from "@oh-my-pi/pi-coding-agent/utils/video-question";
 import { VideoError } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -231,13 +232,19 @@ describe("askVideoQuestion", () => {
 			signal?.addEventListener("abort", () => reject(new VideoError("Video operation aborted.")));
 			return promise;
 		};
-		const error = await askVideoQuestion(
-			{ ...session([vertex, aiStudio]), settings: Settings.isolated({ "read.videoQuestionTimeoutMs": 20 }) },
-			{ model: vertex, selectedPattern: undefined },
-			{ kind: "file", absolutePath: clip, sizeBytes: 8 },
-			"What happens?",
-			undefined,
-			{ completeImpl: completion(geminiPayload).fn, probeVideo: hangingProbe },
+		const timed = {
+			...session([vertex, aiStudio]),
+			settings: Settings.isolated({ "read.videoQuestionTimeoutMs": 20 }),
+		};
+		const error = await withVideoQuestionDeadline(timed, undefined, signal =>
+			askVideoQuestion(
+				timed,
+				{ model: vertex, selectedPattern: undefined },
+				{ kind: "file", absolutePath: clip, sizeBytes: 8 },
+				"What happens?",
+				signal,
+				{ completeImpl: completion(geminiPayload).fn, probeVideo: hangingProbe },
+			),
 		).catch((e: unknown) => String(e));
 		expect(probed).toBe(true);
 		expect(error).toContain("Video question timed out");
