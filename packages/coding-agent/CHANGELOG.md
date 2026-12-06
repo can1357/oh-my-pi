@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt, and drops the `todo` tool unless `--tools` names it, `todo.enabled` is configured, or the run asks for prewalk ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed
