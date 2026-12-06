@@ -2628,7 +2628,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 - **Provider entry (`subq`)**: `packages/catalog/src/compat/rules/providers/subq.kdl` declares default model `subq-savant-1.4`. Environment keys: `SUBQ_API_KEY`.
 - **Authored seeds**: `subq-savant-1.4`, `subq-savant-latest`, `subq-snap-1.3`, `subq-snap-latest`; bundle policy `always`. Snap rows carry no output budget because decisions return typed answers, not completion tokens.
-- **Discovery**: `GET /v1/models` lists the key-scoped roster. `fetchSubqModels` classifies `subq-snap-*` as `subq-systemone` judges and `subq-savant-*` as chat; a successful keyed fetch is authoritative.
+- **Discovery**: `GET /v1/models` lists the key-scoped roster. `api-routes provider="subq"` in `runtime/behavior.kdl` sends `subq-snap-*` to `subq-systemone`; a successful keyed fetch is authoritative. A configured `providers.subq.baseUrl` moves discovery and every row, with Snap rooted beside the chat endpoint's `/v1`.
 - Runtime manager: `subqModelManagerOptions` in `packages/catalog/src/provider-models/special.ts`.
 
 ## TypeSafe (`typesafe`)

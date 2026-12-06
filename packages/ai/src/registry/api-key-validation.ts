@@ -1,6 +1,11 @@
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import systemOneQuestionsFile from "../prompts/judge/systemone.json" with { type: "json" };
+import { judgeQuestions } from "../judgment/question-file";
 import { OpenAIHttpError, ProviderHttpError } from "../error/classes";
 import type { FetchImpl } from "../types";
+
+const VALIDATION_QUESTIONS = judgeQuestions(systemOneQuestionsFile);
 
 type OpenAICompatibleValidationOptions = {
 	provider: string;
@@ -76,8 +81,8 @@ async function readErrorEnvelope(response: Response): Promise<ErrorEnvelope> {
 	}
 	const { code } = OpenAIHttpError.parseEnvelope(bodyJson, details);
 	if (code) return { details, code };
-	const detail = bodyJson && typeof bodyJson === "object" ? Reflect.get(bodyJson, "detail") : undefined;
-	const systemOneCode = detail && typeof detail === "object" ? Reflect.get(detail, "error_type") : undefined;
+	const detail = isRecord(bodyJson) ? bodyJson.detail : undefined;
+	const systemOneCode = isRecord(detail) ? detail.error_type : undefined;
 	return { details, code: typeof systemOneCode === "string" ? systemOneCode : undefined };
 }
 
@@ -188,12 +193,7 @@ export async function validateSystemOneApiKey(options: SystemOneValidationOption
 		body: JSON.stringify({
 			model: options.model,
 			state: "API key validation.",
-			questions: {
-				valid: {
-					type: "noul",
-					instructions: "Is this a connectivity test?",
-				},
-			},
+			questions: { valid: VALIDATION_QUESTIONS.valid },
 		}),
 		signal,
 	});

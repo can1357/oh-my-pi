@@ -6,7 +6,7 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
-import { fetchSubqModels } from "../discovery/subq";
+import { fetchSubqModels, normalizeSubqBaseUrl, normalizeSubqSystemOneBaseUrl } from "../discovery/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 
 import {
@@ -467,20 +467,27 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 }
 
 /**
- * SubQ serves both chat Savant rows and judge Snap rows. Discovery classifies
- * each id by family; the authored rows keep the picker populated before a key
- * resolves and after `/v1/models` is unreachable.
+ * SubQ serves both chat Savant rows and judge Snap rows. `api-routes` selects
+ * the wire; the authored rows keep the picker populated before a key resolves
+ * and after `/v1/models` is unreachable. A configured base URL moves every row
+ * and the discovery probe to the proxy.
  */
 export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
 	const { apiKey, fetch } = config;
+	const baseUrl = normalizeSubqBaseUrl(config.baseUrl);
+	const systemOneBaseUrl = normalizeSubqSystemOneBaseUrl(baseUrl);
+	const staticModels = seedModels<Api>("subq").map(model => ({
+		...model,
+		baseUrl: model.api === "subq-systemone" ? systemOneBaseUrl : baseUrl,
+	}));
 	return {
 		providerId: "subq",
-		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey }),
-		staticModels: seedModels<Api>("subq"),
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey, baseUrl }),
+		staticModels,
 		...(apiKey
 			? {
 					dynamicModelsAuthoritative: true,
-					fetchDynamicModels: signal => fetchSubqModels({ apiKey, signal, fetch }),
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, baseUrl, signal, fetch }),
 				}
 			: undefined),
 	};
