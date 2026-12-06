@@ -14,8 +14,10 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
+import type { SessionRepository } from "./session-entries";
 import type { SessionStorage } from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
@@ -260,6 +262,41 @@ export function resolveManagedSessionRoot(sessionDir: string, cwd: string): stri
  */
 export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessionsDir()): string {
 	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).encodedDirName);
+}
+
+/** Worktree roots for `cwd`'s Git repository; undefined outside Git or when the roots are not absolute. */
+export function getSessionRepository(cwd: string): SessionRepository | undefined {
+	try {
+		const repository = vcs.git(cwd);
+		if (!repository) return undefined;
+
+		const linked = repository.linkedWorktree();
+		if (linked) {
+			if (
+				typeof linked.root !== "string" ||
+				!linked.root ||
+				!path.isAbsolute(linked.root) ||
+				typeof linked.primaryRoot !== "string" ||
+				!linked.primaryRoot ||
+				!path.isAbsolute(linked.primaryRoot)
+			) {
+				return undefined;
+			}
+			return {
+				sessionWorktreeRoot: linked.root,
+				primaryWorktreeRoot: linked.primaryRoot,
+			};
+		}
+
+		const primaryRoot = repository.primaryRoot();
+		if (typeof primaryRoot !== "string" || !primaryRoot || !path.isAbsolute(primaryRoot)) return undefined;
+		return {
+			sessionWorktreeRoot: primaryRoot,
+			primaryWorktreeRoot: primaryRoot,
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 /** Current and legacy bucket names a project may already have on disk. */

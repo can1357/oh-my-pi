@@ -26,6 +26,8 @@ import {
 	type SessionEntry,
 	type SessionForkTrigger,
 	type SessionOrigin,
+	type SessionRepository,
+	parseSessionRepository,
 	resolveSessionLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
@@ -61,6 +63,7 @@ export interface SessionInfo {
 	id: string;
 	/** Working directory where the session was started. Empty string for old sessions. */
 	cwd: string;
+	repository?: SessionRepository;
 	title?: string;
 	/** Client other than the terminal that started the session (header `origin`); see {@link isForeignSession}. */
 	origin?: SessionOrigin;
@@ -111,6 +114,7 @@ export interface RecentSessionInfo {
 }
 
 const SESSION_LIST_PREFIX_BYTES = 4096;
+const SESSION_LIST_MAX_HEADER_BYTES = 1 << 20;
 /**
  * Tail window read to derive {@link SessionStatus}. Large enough to capture a
  * typical final assistant turn (thinking + text); when the final message exceeds
@@ -539,11 +543,22 @@ interface SessionListHeader {
 	branchOf?: string;
 	continuationOf?: string;
 	timestamp?: string;
+	repository?: SessionRepository;
 }
 
 function normalizeTitleOverride(title: string | undefined): string | null | undefined {
 	if (title === undefined) return undefined;
 	return title.trim() ? title : null;
+}
+
+function parseSessionRepositoryLine(line: string): SessionRepository | undefined {
+	try {
+		const parsed: unknown = JSON.parse(line);
+		if (typeof parsed !== "object" || parsed === null) return undefined;
+		return parseSessionRepository((parsed as Record<string, unknown>).repository);
+	} catch {
+		return undefined;
+	}
 }
 
 function sessionListHeaderFromRecord(
@@ -565,6 +580,7 @@ function sessionListHeaderFromRecord(
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
+		repository: parseSessionRepository(record.repository),
 	};
 }
 
@@ -583,6 +599,7 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
 		timestamp: extractStringProperty(line, "timestamp"),
+		repository: parseSessionRepositoryLine(line),
 	};
 }
 
@@ -610,6 +627,24 @@ function parseSessionListHeader(
 		return parseSessionListHeaderLine(line, slotTitle);
 	}
 	return undefined;
+}
+
+function hasCompleteSessionHeader(content: string): boolean {
+	let nonEmptyLines = 0;
+	let lineStart = 0;
+	while (lineStart < content.length) {
+		const newlineIndex = content.indexOf("\n", lineStart);
+		if (newlineIndex === -1) return false;
+		const line = content.slice(lineStart, newlineIndex).trim();
+		lineStart = newlineIndex + 1;
+		if (!line) continue;
+		if (nonEmptyLines === 0 && extractStringProperty(line, "type") === "title") {
+			nonEmptyLines = 1;
+			continue;
+		}
+		return true;
+	}
+	return false;
 }
 
 function getSessionListWorkerCount(fileCount: number): number {
@@ -658,11 +693,19 @@ async function scanSessionFile(
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
-		const [content, suffix] = await storage.readTextSlices(
+		let prefixBytes = SESSION_LIST_PREFIX_BYTES;
+		const [initialContent, suffix] = await storage.readTextSlices(
 			file,
-			SESSION_LIST_PREFIX_BYTES,
+			prefixBytes,
 			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
 		);
+		let content = initialContent;
+		while (!hasCompleteSessionHeader(content) && prefixBytes < stat.size) {
+			const nextBytes = Math.min(stat.size, prefixBytes * 2, SESSION_LIST_MAX_HEADER_BYTES);
+			if (nextBytes <= prefixBytes) break;
+			prefixBytes = nextBytes;
+			[content] = await storage.readTextSlices(file, prefixBytes, 0);
+		}
 		const { size, mtime } = stat;
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
 		const header = parseSessionListHeader(content, entries);
@@ -777,6 +820,7 @@ async function scanSessionFile(
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
+			repository: header.repository,
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,

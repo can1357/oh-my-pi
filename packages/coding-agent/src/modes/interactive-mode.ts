@@ -708,6 +708,7 @@ export interface InteractiveModeOptions {
 	initialMessage?: string;
 	initialImages?: ImageContent[];
 	initialMessages?: string[];
+	sessionDirOverride?: string;
 }
 
 const SUBAGENT_OBSERVER_UI_COALESCE_MS = 100;
@@ -766,6 +767,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	session: AgentSession;
 	sessionManager: SessionManager;
+	readonly sessionDirOverride?: string;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: Agent;
@@ -1614,9 +1616,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		eventBus?: EventBus,
 		frame?: AppFrame,
 		subagentEventBus?: EventBus,
+		options: InteractiveModeOptions = {},
 	) {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
+		this.sessionDirOverride = options.sessionDirOverride;
 		this.settings = session.settings;
 		this.#ownsStartedUi = frame?.shell.host !== undefined;
 		this.#frame =
