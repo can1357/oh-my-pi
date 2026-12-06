@@ -756,8 +756,14 @@ describe("ACP agent", () => {
 
 		await harness.agent.closeSession({ sessionId });
 		expect(fs.existsSync(sessionFile)).toBe(false);
-		// Unix lock sidecars outlive the session; Windows locks leave no files behind.
-		if (process.platform === "win32") expect(fs.existsSync(path.dirname(sessionFile))).toBe(false);
+	});
+
+	it("keeps an unprompted session/new loadable after the connection ends", async () => {
+		const { harness, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.dispose();
+		expect(fs.existsSync(sessionFile)).toBe(true);
 	});
 
 	it("lists and keeps a session/new once it holds a conversation", async () => {
