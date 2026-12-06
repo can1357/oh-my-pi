@@ -98,12 +98,21 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
 }
 
 /**
- * Publish a finished tan's report as its `<id>.md`, which `agent://<id>` serves as a
- * subagent's output; `false` when the write failed.
+ * Publish a finished tan's report as its `<id>.md` in `dir`, which `agent://<id>` serves as a
+ * subagent's output; `false` when the write failed or the tan was cancelled during it.
  */
-async function publishTanReport(file: string, report: string): Promise<boolean> {
+async function publishTanReport(dir: string, id: string, report: string, signal: AbortSignal): Promise<boolean> {
+	const file = path.join(dir, `${id}.md`);
 	try {
+		// A message output has no sidecar; an orphan `<id>.json` left beside it would
+		// answer `agent://<id>/<field>` with another agent's data.
+		await fs.rm(path.join(dir, `${id}.json`), { force: true });
 		await writeArtifact(file, report);
+		// Cancelled while the report was written: the tan ends aborted and publishes nothing.
+		if (signal.aborted) {
+			await fs.rm(file, { force: true });
+			return false;
+		}
 		return true;
 	} catch (error) {
 		logger.warn("Failed to publish tan report", {
@@ -446,12 +455,11 @@ export class TanCommandController {
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());
 							ended = tanRunEnd(clone.getLastAssistantMessage());
-							// Its final report turn, as a message-result subagent's: a reply
-							// that only marked todos done keeps the report it followed.
+							// Its final report turn, picked as a message-result subagent's result is.
 							const report = observed.report()?.trim();
 							const agentOutputPublished =
 								ended === "completed" && !signal.aborted && report
-									? await publishTanReport(path.join(sessionDir, `${cloneId}.md`), report)
+									? await publishTanReport(sessionDir, cloneId, report, signal)
 									: false;
 							return { text: report || "(no output)", agentOutputPublished };
 						} finally {

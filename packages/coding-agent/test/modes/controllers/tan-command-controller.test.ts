@@ -12,6 +12,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
@@ -549,6 +550,34 @@ describe("TanCommandController", () => {
 		expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
 		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
 		expect(await Bun.file(published).text()).toBe(report);
+	});
+
+	// Regression: id allocation skips `.json` files, so an orphan `<id>.json` paired with the
+	// published `<id>.md` and `agent://<id>/<field>` answered with another agent's data.
+	it("drops a stale structured sidecar when it publishes its report", async () => {
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: "the report" } });
+		const sidecar = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.json`);
+		await Bun.write(sidecar, '{"verdict":"from another agent"}');
+
+		expect((await tan.run()).agentOutputPublished).toBe(true);
+		expect(await Bun.file(sidecar).exists()).toBe(false);
+	});
+
+	// Regression: a cancel landing while the report was written left `<id>.md` behind, so
+	// `agent://<id>` served the output of a tan that ended aborted.
+	it("publishes nothing when it is cancelled while writing its report", async () => {
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: "the report" } });
+		const abort = new AbortController();
+		const write = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await write(file, content);
+			abort.abort();
+			return bytes;
+		});
+
+		expect(await tan.run(abort.signal)).toEqual({ text: "the report", agentOutputPublished: false });
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).exists()).toBe(false);
 	});
 
 	it("copies and persists the full enabled tool set and its mounted tool commands", async () => {
