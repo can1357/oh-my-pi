@@ -253,13 +253,14 @@ describe("selector navigation keybindings", () => {
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		const tree = mountTree(
-			[node("root", [node("active-branch"), node("model-branch", [], "model")])],
+			[node("root", [node("active-branch"), node("tool-branch", [], toolResult("file"))])],
 			"active-branch",
 		);
+		// Alt+T hides the tool-result branch; Alt+D reveals it again.
+		tree.layer.handleInput("\x1bt");
 		tree.press(SHIFT_RIGHT);
-		// Alt+A reveals the model-change branch hidden by the default filter.
-		tree.layer.handleInput("\x1ba");
-		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "model-branch"]);
+		tree.layer.handleInput("\x1bd");
+		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "tool-branch"]);
 	});
 
 	it("uses PageUp and PageDown to move by a visible page in the session tree", () => {

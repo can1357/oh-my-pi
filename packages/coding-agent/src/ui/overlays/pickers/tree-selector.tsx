@@ -100,7 +100,7 @@ const FILTER_KEYS: Readonly<Record<string, TreeFilterMode>> = {
 	"alt+l": "labeled-only",
 	"alt+a": "all",
 };
-/** Bookkeeping entries the default view hides. */
+/** Bookkeeping entries the default view hides; a subtree of only these forks no branch in the entry list. */
 const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	label: true,
 	custom: true,
@@ -242,6 +242,14 @@ interface Row {
 	readonly branch?: ConversationRow;
 }
 
+/** A node's children as the entry list lays them out. */
+interface Children {
+	/** Children carrying the conversation on, the branch holding the current leaf first: more than one is a fork. */
+	readonly branches: readonly TreeSelectorNode[];
+	/** Bookkeeping-only children, rendered in line with their parent. */
+	readonly aside: readonly TreeSelectorNode[];
+}
+
 /**
  * The session's branches as its conversation tree (the Branches tab): every leaf of the session tree, the current
  * branch first, merged (`buildConversationTree`) into splits snapped to their turn and leaves named by why
@@ -281,9 +289,12 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => entryParts(entry, toolCalls);
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
 	const parentOf = new Map<string, string | null>();
+	/** Every node, each before its descendants. */
+	const order: TreeSelectorNode[] = [];
 	for (const root of props.roots) parentOf.set(root.entry.id, null);
 	const unvisited = [...props.roots];
 	for (let node = unvisited.pop(); node; node = unvisited.pop()) {
+		order.push(node);
 		for (const child of node.children) {
 			parentOf.set(child.entry.id, node.entry.id);
 			unvisited.push(child);
@@ -291,34 +302,59 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	}
 	const activePath = new Set<string>();
 	for (let id: string | null | undefined = leafId; id; id = parentOf.get(id)) activePath.add(id);
-	/** `nodes` with the branch holding the current leaf first. */
-	const activeFirst = (nodes: readonly TreeSelectorNode[]): readonly TreeSelectorNode[] =>
-		nodes.length < 2
-			? nodes
-			: [...nodes].sort((a, b) => Number(activePath.has(b.entry.id)) - Number(activePath.has(a.entry.id)));
+	// Descendants before ancestors: an entry carries the conversation on when the default view shows it, it is the
+	// current leaf, or such an entry hangs under it. The rest is bookkeeping journaled beside the conversation (usage
+	// records, extension state): it neither forks nor nests the rows around it, whatever the filter shows.
+	const carries = new Set<string>();
+	for (let at = order.length - 1; at >= 0; at--) {
+		const node = order[at]!;
+		if (
+			!SETTINGS_ENTRIES[node.entry.type] ||
+			node.entry.id === leafId ||
+			node.children.some(child => carries.has(child.entry.id))
+		)
+			carries.add(node.entry.id);
+	}
+	/** `nodes` parted into the branches carrying the conversation on (the current one first) and bookkeeping. */
+	const partChildren = (nodes: readonly TreeSelectorNode[]): Children => {
+		const branches = nodes.filter(node => carries.has(node.entry.id));
+		if (branches.length > 1)
+			branches.sort((a, b) => Number(activePath.has(b.entry.id)) - Number(activePath.has(a.entry.id)));
+		return { branches, aside: nodes.filter(node => !carries.has(node.entry.id)) };
+	};
+	const rootChildren = partChildren(props.roots);
+	const childParts = new Map<TreeSelectorNode, Children>();
+	/** `node`'s children, parted as rendered: the bookkeeping beside it, then the branches it parts into. */
+	const childrenOf = (node: TreeSelectorNode): Children => {
+		let parts = childParts.get(node);
+		if (!parts) childParts.set(node, (parts = partChildren(node.children)));
+		return parts;
+	};
 
-	// Structural rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
+	// Structural rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth,
+	// and bookkeeping follows its entry in line, at that entry's depth.
 	const rows: Row[] = [];
 	const pending: Row[] = [];
-	/** Push `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
-	const pushSiblings = (
-		nodes: readonly TreeSelectorNode[],
-		depth: number,
+	/** Push `children` onto the `pending` stack so they pop in rendered order. */
+	const pushChildren = (
+		{ branches, aside }: Children,
 		parent: string | undefined,
-		guides: readonly boolean[],
+		at: { depth: number; guides: readonly boolean[] },
+		inLine: { depth: number; guides: readonly boolean[] },
 	): void => {
-		const ordered = activeFirst(nodes);
-		for (let index = ordered.length - 1; index >= 0; index--) {
-			const lastSibling = index === ordered.length - 1;
-			pending.push({ node: ordered[index]!, depth, parent, siblings: ordered.length, lastSibling, guides });
+		for (let index = branches.length - 1; index >= 0; index--) {
+			const lastSibling = index === branches.length - 1;
+			pending.push({ node: branches[index]!, parent, siblings: branches.length, lastSibling, ...at });
 		}
+		for (let index = aside.length - 1; index >= 0; index--)
+			pending.push({ node: aside[index]!, parent, siblings: 1, lastSibling: true, ...inLine });
 	};
-	pushSiblings(props.roots, 0, undefined, []);
+	pushChildren(rootChildren, undefined, { depth: 0, guides: [] }, { depth: 0, guides: [] });
 	for (let row = pending.pop(); row; row = pending.pop()) {
 		rows.push(row);
 		const { node, depth, parent, siblings, lastSibling, guides } = row;
-		const childDepth =
-			node.children.length > 1 || (props.roots.length > 1 && parent === undefined) ? depth + 1 : depth;
+		const children = childrenOf(node);
+		const childDepth = children.branches.length > 1 || (parent === undefined && siblings > 1) ? depth + 1 : depth;
 		// A branch head keeps its fork's guide running down its own branch while siblings follow it:
 		// whatever the filter hides, the rows under it show where they hang.
 		const forkGuide = siblings > 1 && depth > 0;
@@ -328,17 +364,11 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			if (forkGuide) fresh[depth - 1] = !lastSibling;
 			below = fresh;
 		}
-		pushSiblings(node.children, childDepth, node.entry.id, below);
+		const inLine = childDepth === depth ? below : below.slice(0, depth);
+		pushChildren(children, node.entry.id, { depth: childDepth, guides: below }, { depth, guides: inLine });
 	}
 	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
 	const branches = branchRows(props.roots, nodeById, leafId);
-	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
-	/** `node`'s children as rendered (the branch holding the current leaf first). */
-	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
-		let ordered = childOrder.get(node);
-		if (!ordered) childOrder.set(node, (ordered = activeFirst(node.children)));
-		return ordered;
-	};
 	const branchPoints = new Set(
 		rows.filter(row => row.parent !== undefined && row.siblings > 1).map(row => row.parent!),
 	);
@@ -507,7 +537,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		for (let at = rows.length - 1; at >= 0; at--) {
 			const node = rows[at]!.node;
 			let target = visibleIndex.has(node.entry.id) ? node : undefined;
-			for (const child of target ? [] : orderedChildren(node)) {
+			const children = childrenOf(node);
+			for (const child of target ? [] : [...children.aside, ...children.branches]) {
 				target = firstVisible.get(child.entry.id);
 				if (target) break;
 			}
@@ -524,8 +555,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				else byTarget.set(target.entry.id, { heads: [branch.entry.id], target });
 			}
 		};
-		addFork(activeFirst(props.roots));
-		for (const row of rows) addFork(orderedChildren(row.node));
+		addFork(rootChildren.branches);
+		for (const row of rows) addFork(childrenOf(row.node).branches);
 		const ordered = [...byTarget.values()].sort(
 			(a, b) => visibleIndex.get(a.target.entry.id)! - visibleIndex.get(b.target.entry.id)!,
 		);
@@ -533,12 +564,12 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		for (let at = 0; at < ordered.length; at++) for (const head of ordered[at]!.heads) indexByHead.set(head, at);
 		return { targets: ordered.map(entry => entry.target.entry.id), indexByHead };
 	});
-	/** The head of the branch holding `id` at its nearest fork. */
+	/** The head of the branch holding `id` at its nearest fork (bookkeeping holds on to the branch it hangs off). */
 	const branchHeadOf = (id: string): string | undefined => {
 		let head = id;
 		for (let parent = parentOf.get(head); parent !== undefined; parent = parentOf.get(head)) {
-			const siblings = parent === null ? props.roots.length : (nodeById.get(parent)?.children.length ?? 0);
-			if (siblings > 1) return head;
+			const fork = parent === null ? rootChildren : childrenOf(nodeById.get(parent)!);
+			if (fork.branches.length > 1 && carries.has(head)) return head;
 			if (parent === null) return undefined;
 			head = parent;
 		}
