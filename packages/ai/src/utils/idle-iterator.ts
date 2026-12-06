@@ -445,6 +445,21 @@ export async function* iterateWithIdleTimeout<T>(
 	}
 }
 
+let backgroundTerminalDrainEnabled = false;
+
+/**
+ * Lets {@link iterateWithTerminalGrace} keep reading a finished source in the
+ * background past its grace window, up to the caller's `drainMs`, so a server
+ * still sending its tail sees it read instead of a disconnect. Off by default:
+ * an open HTTP response keeps the process alive, so a script that awaits its
+ * result and then exits naturally would otherwise wait on a host that never
+ * closes. Enable it only in hosts that outlive their requests or exit
+ * explicitly.
+ */
+export function configureBackgroundTerminalDrain(enabled: boolean): void {
+	backgroundTerminalDrainEnabled = enabled;
+}
+
 export interface TerminalGraceIteratorOptions {
 	/**
 	 * Epoch-ms timestamp at which the consumer observed a logically terminal
@@ -462,8 +477,18 @@ export interface TerminalGraceIteratorOptions {
 	 */
 	graceMs: number;
 	/**
-	 * Invoked when the grace window closes with the source still open. Use it
-	 * to abort the underlying request: the source generator is typically parked
+	 * Post-terminal budget for reading the source in the background once the
+	 * consumer is done with it: it stopped early, or its grace window closed
+	 * mid-read. Until `finishedAtMs() + drainMs` the source keeps draining to
+	 * `[DONE]`/EOF, so a server still sending its tail sees it read rather than
+	 * a disconnect. Applies only once {@link configureBackgroundTerminalDrain}
+	 * enabled background drains, and never with `awaitDrainOnReturn`, since the
+	 * consumer waits for that drain; otherwise the drain ends within `graceMs`.
+	 */
+	drainMs?: number;
+	/**
+	 * Invoked when draining stops with the source still open. Use it to abort
+	 * the underlying request: the source generator is typically parked
 	 * mid-`next()` (not at a yield), so a queued `.return()` alone cannot reach
 	 * the transport until that pending read settles.
 	 */
@@ -486,8 +511,9 @@ export interface TerminalGraceIteratorOptions {
  * already-successful turn into a timeout error. Grace expiry is a clean end
  * of iteration, never an error.
  *
- * A consumer that stops early (`break`) after `finishedAtMs()` is set leaves
- * the source draining until `[DONE]`/EOF or the same grace deadline. Without
+ * Once the consumer is done after `finishedAtMs()` is set — it stopped early
+ * (`break`), or the grace window closed mid-read — the source keeps draining
+ * until `[DONE]`/EOF or the drain deadline (see `drainMs`). Without
  * `awaitDrainOnReturn`, the consumer is not held up; capped requests await
  * the drain before completing and releasing their in-flight permit.
  */
@@ -496,74 +522,114 @@ export async function* iterateWithTerminalGrace<T>(
 	options: TerminalGraceIteratorOptions,
 ): AsyncGenerator<T> {
 	const iterator = iterable[Symbol.asyncIterator]();
-	// Set only while suspended at `yield`: `finally` then runs because the
-	// consumer stopped early, not because the source ended or failed.
-	let consumerStopped = false;
+	const drainWindowMs =
+		backgroundTerminalDrainEnabled && !options.awaitDrainOnReturn
+			? (options.drainMs ?? options.graceMs)
+			: options.graceMs;
+	// Set while suspended at `yield`, where the consumer may stop early, and when
+	// the grace window closes mid-read with drain time left (`pendingRead` is that
+	// read): `finally` then drains the source instead of releasing it outright.
+	let drainOnExit = false;
+	let pendingRead: Promise<IteratorResult<T, unknown>> | undefined;
 	try {
 		while (true) {
-			const result = await nextWithinGrace(iterator, options);
+			const finishedAtMs = options.finishedAtMs();
+			let result: IteratorResult<T, unknown>;
+			if (finishedAtMs === undefined) {
+				result = await iterator.next();
+			} else {
+				const pull = await pullBefore(iterator, finishedAtMs + options.graceMs);
+				if (pull.expired) {
+					if (drainWindowMs > options.graceMs) {
+						drainOnExit = true;
+						pendingRead = pull.pending;
+					} else {
+						abandonRead(pull.pending, options);
+					}
+					return;
+				}
+				result = pull.result;
+			}
 			if (result.done) return;
-			consumerStopped = true;
+			drainOnExit = true;
 			yield result.value;
-			consumerStopped = false;
+			drainOnExit = false;
 		}
 	} finally {
-		if (consumerStopped && options.finishedAtMs() !== undefined) {
-			if (options.awaitDrainOnReturn) await drainWithinGrace(iterator, options);
-			else void drainWithinGrace(iterator, options);
+		const finishedAtMs = options.finishedAtMs();
+		if (drainOnExit && finishedAtMs !== undefined) {
+			const drained = drainUntil(iterator, finishedAtMs + drainWindowMs, options, pendingRead);
+			if (options.awaitDrainOnReturn) await drained;
+			else void drained;
 		} else {
 			releaseIterator(iterator);
 		}
 	}
 }
 
-const GRACE_ENDED: IteratorReturnResult<undefined> = { done: true, value: undefined };
+/** A pull raced against a deadline: the settled read, or expiry with the read it left in flight. */
+type DeadlinePull<T> =
+	| { expired: false; result: IteratorResult<T, unknown> }
+	| { expired: true; pending: Promise<IteratorResult<T, unknown>> | undefined };
 
-/**
- * Pulls the next item, ending with `done` (after `onGraceEnd`) once the
- * post-terminal grace deadline passes. Unbounded while `finishedAtMs()` is unset.
- */
-async function nextWithinGrace<T>(
+/** Settles `pending` (a read already in flight) or pulls the next item, unless `deadlineMs` passes first. */
+async function pullBefore<T>(
 	iterator: AsyncIterator<T>,
-	options: TerminalGraceIteratorOptions,
-): Promise<IteratorResult<T, unknown>> {
-	const finishedAtMs = options.finishedAtMs();
-	if (finishedAtMs === undefined) return iterator.next();
-	const remainingMs = finishedAtMs + options.graceMs - Date.now();
-	if (remainingMs <= 0) {
-		options.onGraceEnd?.();
-		return GRACE_ENDED;
-	}
-	const nextPromise = iterator.next();
+	deadlineMs: number,
+	pending?: Promise<IteratorResult<T, unknown>>,
+): Promise<DeadlinePull<T>> {
+	const remainingMs = deadlineMs - Date.now();
+	if (remainingMs <= 0) return { expired: true, pending };
+	const next = pending ?? iterator.next();
 	const timeout = Promise.withResolvers<"timeout">();
 	const timer = setTimeout(() => timeout.resolve("timeout"), remainingMs);
 	try {
-		const outcome = await Promise.race([nextPromise, timeout.promise]);
-		if (outcome !== "timeout") return outcome;
-		// The abandoned read settles (likely rejects) once onGraceEnd aborts
-		// the transport — mark it handled so it cannot surface as an
-		// unhandled rejection.
-		nextPromise.catch(() => {});
-		options.onGraceEnd?.();
-		return GRACE_ENDED;
+		const outcome = await Promise.race([next, timeout.promise]);
+		return outcome === "timeout" ? { expired: true, pending: next } : { expired: false, result: outcome };
 	} finally {
 		clearTimeout(timer);
 	}
 }
 
 /**
- * Discards the source's trailing items until it ends or the grace window
- * closes, then releases it. Failures are swallowed: the consumer already
- * accepted the response.
+ * Discards the source's trailing items, starting with `pending` when a read is
+ * already in flight, until it ends or `deadlineMs` passes, then releases it.
+ * Failures are swallowed: the consumer already accepted the response.
  */
-async function drainWithinGrace<T>(iterator: AsyncIterator<T>, options: TerminalGraceIteratorOptions): Promise<void> {
+async function drainUntil<T>(
+	iterator: AsyncIterator<T>,
+	deadlineMs: number,
+	options: TerminalGraceIteratorOptions,
+	pending: Promise<IteratorResult<T, unknown>> | undefined,
+): Promise<void> {
 	try {
-		while (!(await nextWithinGrace(iterator, options)).done) {}
+		while (true) {
+			const pull = await pullBefore(iterator, deadlineMs, pending);
+			pending = undefined;
+			if (pull.expired) {
+				abandonRead(pull.pending, options);
+				return;
+			}
+			if (pull.result.done) return;
+		}
 	} catch {
 		// Transport errors after the consumer finished cannot change its result.
 	} finally {
 		releaseIterator(iterator);
 	}
+}
+
+/**
+ * Gives up on a source still open at its deadline: `onGraceEnd` aborts the
+ * transport, and the abandoned read — which then settles, likely rejecting —
+ * is marked handled so it cannot surface as an unhandled rejection.
+ */
+function abandonRead<T>(
+	pending: Promise<IteratorResult<T, unknown>> | undefined,
+	options: TerminalGraceIteratorOptions,
+): void {
+	pending?.catch(() => {});
+	options.onGraceEnd?.();
 }
 
 function releaseIterator<T>(iterator: AsyncIterator<T>): void {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed omp cancelling OpenAI-compatible responses whose usage chunk or `[DONE]` arrives more than 2.5 s after `finish_reason`: while omp keeps running, the rest is read in the background (best effort, up to 30 s) so the server can record the request as completed. Requests capped by `providers.maxInFlightRequests` and the last response before omp exits (such as a print-mode run's final reply) still close at 2.5 s, and the late usage is not added to omp's own records ([#21966](https://github.com/can1357/oh-my-pi/pull/21966) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

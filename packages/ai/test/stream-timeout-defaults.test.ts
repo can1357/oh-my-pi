@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
+	configureBackgroundTerminalDrain,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	getStreamFirstEventTimeoutMs,
@@ -258,4 +259,41 @@ describe("iterateWithTerminalGrace", () => {
 			}
 		},
 	);
+
+	it("aborts and releases a source that stays open past the drain window", async () => {
+		let finishedAt: number | undefined;
+		const transport = new AbortController();
+		const sourceReleased = Promise.withResolvers<void>();
+		async function* source() {
+			try {
+				yield "finish";
+				// Parked mid-read on a host that never closes: only aborting the
+				// transport settles this read.
+				const read = Promise.withResolvers<never>();
+				transport.signal.addEventListener("abort", () => read.reject(transport.signal.reason), { once: true });
+				await read.promise;
+			} finally {
+				sourceReleased.resolve();
+			}
+		}
+		configureBackgroundTerminalDrain(true);
+		try {
+			const seen: string[] = [];
+			for await (const item of iterateWithTerminalGrace(source(), {
+				finishedAtMs: () => finishedAt,
+				graceMs: 20,
+				drainMs: 500,
+				onGraceEnd: () => transport.abort(),
+			})) {
+				seen.push(item);
+				finishedAt = Date.now();
+			}
+			expect(seen).toEqual(["finish"]);
+			// The consumer is released at the grace deadline; the transport only at the drain deadline.
+			expect(transport.signal.aborted).toBe(false);
+			await sourceReleased.promise;
+		} finally {
+			configureBackgroundTerminalDrain(false);
+		}
+	});
 });
