@@ -139,3 +139,40 @@ it("keeps the fork's guide on the rows under a branch head the filter hides", ()
 		expect(rowWith(rendered, needle)[corner]).toBe("│");
 	}
 });
+
+// Composer predictions journal their usage under the prompt they predicted from, beside the reply: a linear
+// conversation must stay one column, in Default (which hides the usage) and in All (which shows it in line).
+it("keeps a linear conversation in one column past usage records journaled beside its replies", () => {
+	let tail: SessionTreeNode | undefined;
+	let root: SessionTreeNode | undefined;
+	for (let turn = 1; turn <= 4; turn++) {
+		const prompt = messageNode("user", `hi ${turn}`, tail);
+		root ??= prompt;
+		tail = messageNode("assistant", `hello ${turn}`, prompt);
+		treeNode({ type: "model_usage", purpose: "composer-prediction" }, prompt);
+	}
+	for (const initialFilterMode of ["default", "all"] as const) {
+		const rendered = treeListRows(
+			{ roots: [root!], currentLeafId: tail!.entry.id, initialFilterMode },
+			{ columns: 120, rows: 60 },
+		);
+		expect(rendered.some(line => /[├└│]/.test(line))).toBe(false);
+		const messages = rendered.filter(line => /(user: hi|assistant: hello) \d/.test(line));
+		expect(messages).toHaveLength(8);
+		const column = messages[0]!.indexOf("•");
+		expect(messages.every(line => line.indexOf("•") === column)).toBe(true);
+		const usage = rendered.filter(line => line.includes("[model usage"));
+		expect(usage).toHaveLength(initialFilterMode === "all" ? 4 : 0);
+		expect(usage.every(line => line.indexOf("[model usage") === column)).toBe(true);
+	}
+});
+
+// A usage record beside a real fork is no third branch: the last real branch closes the fork.
+it("forks only on branches that carry the conversation on", () => {
+	const { root, leaf } = forked();
+	treeNode({ type: "model_usage", purpose: "composer-prediction" }, root.children[0]);
+	const rendered = rows([root], leaf);
+
+	expect(rowWith(rendered, "user: branch2 head")).toMatch(/├─\s+(• )?user: branch2 head/);
+	expect(rowWith(rendered, "user: branch1 head")).toMatch(/└─\s+user: branch1 head/);
+});

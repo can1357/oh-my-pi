@@ -119,8 +119,10 @@ export function sessionConversationTree(
 	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
 }
 
-/** Entry types journaled beside the conversation, never part of it: a subtree of only these is no branch. */
-const BOOKKEEPING_ENTRIES: Readonly<Record<string, true>> = { model_usage: true, custom: true, sampling_change: true };
+/** Whether an entry type can end a conversation branch on its own, rather than only recording bookkeeping. */
+export function isConversationBranchEntry(type: string): boolean {
+	return type !== "model_usage" && type !== "custom" && type !== "sampling_change";
+}
 
 /**
  * An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). A
@@ -153,7 +155,7 @@ function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string 
 	for (let index = order.length - 1; index >= 0; index--) {
 		const node = order[index]!;
 		if (
-			!BOOKKEEPING_ENTRIES[node.entry.type] ||
+			isConversationBranchEntry(node.entry.type) ||
 			node.entry.id === currentLeafId ||
 			node.children.some(child => live.has(child))
 		)
