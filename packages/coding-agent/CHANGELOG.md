@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
