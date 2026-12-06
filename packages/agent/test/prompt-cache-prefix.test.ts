@@ -180,6 +180,30 @@ it("a turn that takes no tool call sends no tool_choice while the provider-run t
 	});
 });
 
+// The host's gate (`beforeModelCall`, as the session cost cap) refuses the request of a turn that takes no tool call.
+// That request was never sent, so the hidden reminder it carried must not stay in the history: the next prompt's
+// request, which takes tools, must not tell the model that tools are disabled.
+it("a turn that takes no tool call leaves no reminder behind when the gate refuses its request", async () => {
+	let refuse = false;
+	const { requests, fetch } = recordingFetch();
+	const agent = new Agent({
+		initialState: { model: umansModel(), systemPrompt: ["Test"], tools: [readTool], messages: [] },
+		streamFn: (streamModel, context, options) => streamSimple(streamModel, context, { ...options, fetch }),
+		getApiKey: () => "test-key",
+	});
+	agent.setBeforeModelCall(() => (refuse ? { stop: true, reason: "cost cap" } : undefined));
+
+	await agent.prompt("first");
+	refuse = true;
+	await agent.prompt("wrap up", { toolChoice: "none" });
+	refuse = false;
+	await agent.prompt("next");
+
+	// Precondition: the refused request was never sent.
+	expect(requests).toHaveLength(2);
+	expect(await requests[1]!.text()).not.toContain("Tools disabled for this reply");
+});
+
 /** A tool declaration a payload hook writes into the request: the gateway's own web search. */
 const WIRE_WEB_SEARCH = { name: "web_search", description: "Searches the web.", input_schema: { type: "object" } };
 

@@ -1488,6 +1488,8 @@ async function runLoopBody(
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
+				// The hidden reminder of a turn that takes no tool call, added for this request.
+				let toolFreeReminder: AgentMessage | undefined;
 				const emitTurnInputs = () => {
 					if (laps) {
 						laps.lap("requestSetupMs");
@@ -1551,10 +1553,10 @@ async function runLoopBody(
 						turnToolChoice = choice;
 						toolFreeContinuation = false;
 						if (toolFreeTurn) {
-							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
-							currentContext.messages.push(reminder);
-							newMessages.push(reminder);
-							turnMessages.push(reminder);
+							toolFreeReminder = createAdditionalContextMessage(toolFreeTurnPrompt);
+							currentContext.messages.push(toolFreeReminder);
+							newMessages.push(toolFreeReminder);
+							turnMessages.push(toolFreeReminder);
 						}
 						directiveResolvedForTurn = true;
 					}
@@ -1581,6 +1583,14 @@ async function runLoopBody(
 				if (gateResult?.stop) {
 					if (gateResult.reason) {
 						logger.debug("Agent loop stopped before the model call", { reason: gateResult.reason });
+					}
+					// The request was not sent: its reminder stays out of the history, where the next request, one with
+					// tools or this turn sent again with a reminder of its own, would carry it.
+					if (toolFreeReminder) {
+						for (const list of [currentContext.messages, newMessages, turnMessages]) {
+							const index = list.lastIndexOf(toolFreeReminder);
+							if (index !== -1) list.splice(index, 1);
+						}
 					}
 					if (!turnOpen && !signal?.aborted) {
 						try {
