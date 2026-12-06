@@ -953,13 +953,20 @@ function getTrailingPartialDeepseekToken(text: string): string {
 }
 const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 	"OpenAI completions stream timed out while waiting for the first event";
-// How long to keep draining the stream after a `finish_reason` chunk arrived.
+// How long the turn keeps reading after a `finish_reason` chunk arrived.
 // Compliant hosts follow it (almost) immediately with an optional usage-only
 // chunk and the `[DONE]` sentinel, so the window only ever elapses on hosts
 // that hold the connection open after the response logically completed —
 // without it the turn parks on `iterator.next()` until the idle watchdog
 // converts the already-successful response into a timeout error.
 const OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS = 2_500;
+// How long the transport keeps reading after `finish_reason` once the turn has
+// its result and its tools may already run. A loaded server can take seconds
+// to send its usage chunk and `[DONE]`; reading them instead of hanging up at
+// the grace deadline lets it finish its own usage accounting rather than record
+// a client disconnect and cancel its upstream. Hosts that never close are
+// still released here.
+const OPENAI_COMPLETIONS_POST_FINISH_DRAIN_MS = 30_000;
 
 const OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
 	SERVICE_UNAVAILABLE: 503,
@@ -1559,9 +1566,10 @@ const streamOpenAICompletionsOnce = (
 			const terminalAwareStream = iterateWithTerminalGrace(timedOpenaiStream, {
 				finishedAtMs: () => streamFinishedAt,
 				graceMs: OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS,
-				// The inner idle-timeout generator is parked mid-`next()` when the
-				// grace window closes, so abort the transport to settle that read
-				// and release the socket immediately (a queued `.return()` alone
+				drainMs: OPENAI_COMPLETIONS_POST_FINISH_DRAIN_MS,
+				// The inner idle-timeout generator is parked mid-`next()` when
+				// draining stops, so abort the transport to settle that read and
+				// release the socket immediately (a queued `.return()` alone
 				// would wait on the never-arriving next chunk).
 				onGraceEnd: () => requestAbortController.abort(),
 				awaitDrainOnReturn: options?.waitForTerminalDrain,

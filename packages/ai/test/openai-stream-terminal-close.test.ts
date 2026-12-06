@@ -85,6 +85,47 @@ describe("terminal frame without connection close", () => {
 		expect(await outcome.promise).toBe("done");
 	}, 10_000);
 
+	it("openai-completions: keeps reading a tail that outlasts the grace window instead of cancelling it", async () => {
+		// A loaded server can send its usage chunk and `[DONE]` seconds after
+		// `finish_reason`. The turn still resolves at the grace deadline, but the
+		// response must stay open and be read through `[DONE]`: cancelling it
+		// makes the server record a client disconnect without the turn's usage.
+		const encoder = new TextEncoder();
+		const frames = [update, stop].map(event => encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+		const releaseTail = Promise.withResolvers<void>();
+		const outcome = Promise.withResolvers<"done" | "cancelled">();
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					const frame = frames.shift();
+					if (frame) {
+						controller.enqueue(frame);
+						return;
+					}
+					await releaseTail.promise;
+					if (cancelled) return;
+					controller.enqueue(encoder.encode(`data: ${JSON.stringify(trailingUsage)}\n\ndata: [DONE]\n\n`));
+					controller.close();
+					outcome.resolve("done");
+				},
+				cancel() {
+					cancelled = true;
+					outcome.resolve("cancelled");
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const result = await runCompletions(
+			mockFetch(() => new Response(body, { headers: { "content-type": "text/event-stream" } })),
+		);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
+
+		releaseTail.resolve();
+		expect(await outcome.promise).toBe("done");
+	}, 10_000);
+
 	it.each([false, true])(
 		"finishes completions with a late positive cache chunk=%s",
 		async positiveCache => {

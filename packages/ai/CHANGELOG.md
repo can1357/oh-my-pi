@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed OpenAI-compatible chat-completions responses whose usage chunk or `[DONE]` arrives more than 2.5 s after `finish_reason` being cancelled; the rest is now read in the background (up to 30 s), so servers record the request as completed with its usage ([#21966](https://github.com/can1357/oh-my-pi/pull/21966) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
