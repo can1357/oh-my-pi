@@ -913,7 +913,8 @@ export class TermBackend {
 			const fit = this.#dockFit.get(node);
 			// A block that is no longer fittable still drops a height remembered from when it was.
 			if (!fittable(block) && fit === undefined) continue;
-			const room = Math.max(1, height - (total - block.rows.length));
+			// 0 when the rest of the dock fills the screen: a painter must draw nothing rather than a clipped row.
+			const room = Math.max(0, height - (total - block.rows.length));
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
 			let next = block;
 			if (fit !== undefined) {

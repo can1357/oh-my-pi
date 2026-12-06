@@ -9,6 +9,7 @@ use crate::{
 	error::EditError,
 	modes::hashline::syntax::exceeds_parse_budget,
 	scan::{digits, keyword, space},
+	text::normalize_to_lf,
 };
 
 const DIFF_GAP_ROW: &str = "";
@@ -258,10 +259,18 @@ pub struct LineDiff<'a> {
 impl<'a> LineDiff<'a> {
 	/// Tokenize both texts and run Myers over their lines.
 	pub fn new(old: &'a str, new: &'a str) -> Self {
+		Self::within(old, new, usize::MAX)
+			.expect("a line diff always finishes within the total number of lines")
+	}
+
+	/// Skip a preview whose diff needs more than `max_edits` added or removed
+	/// lines.
+	pub fn within(old: &'a str, new: &'a str, max_edits: usize) -> Option<Self> {
 		let old_tokens = omp_diff::line_tokens_str(old);
 		let new_tokens = omp_diff::line_tokens_str(new);
-		let runs = omp_diff::diff_line_tokens(&old_tokens, &new_tokens);
-		Self { old, new, old_tokens, new_tokens, runs }
+		let (old_ids, new_ids) = omp_diff::intern(&old_tokens, &new_tokens);
+		let runs = omp_diff::myers_diff_within(&old_ids, &new_ids, max_edits)?;
+		Some(Self { old, new, old_tokens, new_tokens, runs })
 	}
 
 	/// Numbered diff with nearby and enclosing-block context.
@@ -844,6 +853,11 @@ pub fn normalize_diff(diff: &str) -> String {
 
 /// Strip a uniform `+` prefix from create-file content.
 pub fn normalize_create_content(content: &str) -> String {
+	// Authored text reaching any engine is LF-normalized (see `replace`); a
+	// `\r\n`-framed create body must not write carriage returns into the new
+	// file.
+	let normalized = normalize_to_lf(content);
+	let content = normalized.as_ref();
 	let lines = content.split('\n').collect::<Vec<_>>();
 	let non_empty_lines = lines
 		.iter()
@@ -1228,6 +1242,11 @@ pub(crate) fn parse_apply_patch_hunks(diff: &str) -> Result<Vec<DiffHunk>, EditE
 }
 
 fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, EditError> {
+	// A diff written on Windows (or by a model emitting `\r\n`) would otherwise
+	// keep a trailing `\r` on every row: an old line then never matches exactly
+	// and the `\r` is written into the file as content.
+	let diff = normalize_to_lf(diff);
+	let diff = diff.as_ref();
 	let multi_file_count = count_multi_file_markers(diff);
 	if multi_file_count > 1 {
 		return Err(EditError::Apply(format!(

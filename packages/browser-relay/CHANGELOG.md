@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [19.4.5] - 2026-12-05
+
+### Fixed
+
+- Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
+
+## [19.4.2] - 2026-12-03
+
+### Added
+
+- Track Chrome downloads started in popups and new tabs, and wait for a specific file by name. The extension now requests Chrome’s `contentSettings` permission so a site can download multiple files without prompting.
+
+### Fixed
+
+- Tabs that open a PDF or another extension’s page no longer stay hidden until their URL changes. Once the page loads, omp reports the tab’s destination to the agent.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

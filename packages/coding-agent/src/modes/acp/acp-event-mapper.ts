@@ -466,15 +466,20 @@ export function buildToolCallStartUpdate(input: {
 	cwd?: string;
 	status?: "pending" | "completed";
 }): SessionUpdate {
+	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, input.intent),
+		title: buildToolTitle(input.toolName, input.args, intentLabel),
 		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
+	// Titles prefer command/cell text, so the intent rides `_meta` for clients to show beside it.
+	if (intentLabel) {
+		update._meta = { ...update._meta, intent: intentLabel };
+	}
 	const content = buildToolStartContent(input.toolName, input.args);
 	if (content.length > 0) {
 		update.content = content;
@@ -575,7 +580,14 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
+/** The brief intent label omp's TUI shows for a call: the harness intent, else an `i` still in the args. */
+function resolveToolIntentLabel(args: unknown, intent: string | undefined): string | undefined {
+	const trimmedIntent =
+		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
+	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
+}
+
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
@@ -584,11 +596,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
-	const trimmedIntent =
-		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
-	if (trimmedIntent) {
-		return toolIntentLabel(trimmedIntent);
-	}
+	if (intentLabel) return intentLabel;
 
 	const subject =
 		extractStringProperty<PathContainer>(args, "path") ??

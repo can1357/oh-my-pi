@@ -99,7 +99,10 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
  * Per-run handler: resolves the live tool, parses argv with runToolCli, validates,
  * approves, executes, encodes image blocks as kitty graphics on stdout, and reports
  * each dispatch in order. Catalog and schema are resolved on every call, so mounts
- * never go stale.
+ * never go stale. Every dispatch runs `programmatic`: its stdout feeds pipes and
+ * redirects, so it carries the tool's whole result; the caller's own output sink
+ * (bash, eval `sh()`) caps what reaches the display. Without a caller `context`
+ * (an SDK or extension running the tool directly) dispatches run in the session's.
  */
 export function createToolCommandHandler(options: {
 	session: ToolSession;
@@ -111,7 +114,9 @@ export function createToolCommandHandler(options: {
 	/** A running dispatch reported partial details. */
 	onProgress?: (dispatch: ToolCommandDispatch, index: number) => void;
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
-	const { session, toolCallId, signal, context, onDispatch, onProgress } = options;
+	const { session, toolCallId, signal, onDispatch, onProgress } = options;
+	const base = options.context ?? session.getToolContext?.();
+	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
 	return async request => {
 		throwIfAborted(signal);
