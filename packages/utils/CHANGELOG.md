@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed LRU entries exceeding the total cache size limit ([#21629](https://github.com/can1357/oh-my-pi/pull/21629) by [@dogac-fal](https://github.com/dogac-fal)).
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
