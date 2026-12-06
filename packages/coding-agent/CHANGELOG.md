@@ -8,6 +8,8 @@
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
+- Added the `web/serpapi` search engine: Google results through SerpApi with `SERPAPI_API_KEY` or `/login serpapi`. Plain queries use the `google_light` engine; a `recency` filter or more than 10 results switch to `google` with `tbs` and `num`. It stays out of the default `web` chain because every request spends a search of the account's plan
+- Added SerpApi as a `lookup` backend (`provider: "serpapi"`, `SERPAPI_API_KEY`): places through Google Maps (`place_id:<id>` returns that place's reviews), shopping through Google Shopping (`site:amazon.<tld>` searches that Amazon store), flights, hotels, images, and the jobs, events, news and trends kinds. `auto` tries it after Parallel; each lookup spends a search of the account's plan
 
 ### Fixed
 

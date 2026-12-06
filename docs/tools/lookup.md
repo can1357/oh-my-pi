@@ -10,6 +10,7 @@
    - `packages/coding-agent/src/web/lookup/index.ts`: backend registry, per-kind automatic order, selection and fallback.
    - `packages/coding-agent/src/web/lookup/types.ts`: `LookupQuery`, `LookupItem`, `LookupResponse`, `LookupBackend`, `LookupError`.
    - `packages/coding-agent/src/web/lookup/providers/parallel.ts`: Parallel Places, Shopping, Flights, Hotels, Images and FindAll entity search.
+   - `packages/coding-agent/src/web/lookup/providers/serpapi.ts`: SerpApi Google Maps (and Maps reviews), Shopping (and Amazon), Flights, Hotels, Images, Jobs, Events, News and Trends; transport shared with `web/search/providers/serpapi.ts`.
    - `packages/coding-agent/src/web/parallel.ts`: shared Parallel error and JSON parsing.
    - `packages/coding-agent/src/web/settings.ts`: `providers.lookup`.
    - `packages/coding-agent/src/tools/settings.ts`: `lookup.enabled`.
@@ -30,7 +31,7 @@
 | `guests`      | `number`                                                                                                                | No       | Adult travelers (flights, backend default 1) or adult guests (hotels, backend default 2).                                                                                   |
 | `limit`       | `number`                                                                                                                | No       | Maximum results, default 10. Search kinds cap at 20.                                                                                                                        |
 | `entity_type` | `"people" \| "companies"`                                                                                               | No       | Entity kind for `entities`; default `companies`.                                                                                                                            |
-| `provider`    | `"auto" \| "parallel"`                                                                                                  | No       | Backend for this call. A named backend that does not serve the kind or has no key fails instead of substituting.                                                            |
+| `provider`    | `"auto" \| "parallel" \| "serpapi"`                                                                                     | No       | Backend for this call. A named backend that does not serve the kind or has no key fails instead of substituting.                                                            |
 
 ## Outputs
 
@@ -55,9 +56,23 @@
 | `images`   | `POST /v1/images/search`             | `query`                                        |
 | `entities` | `POST /v1beta/findall/entity-search` | `query`                                        |
 
+The SerpApi backend (`SERPAPI_API_KEY` or `/login serpapi`) sends one GET to `https://serpapi.com/search.json` per lookup, with a `json_restrictor` naming the fields it reads. Error messages have the key removed. `auto` tries it after Parallel for places, shopping, flights, hotels and images, and alone for jobs, events, news and trends; it does not serve `entities`.
+
+| Kind       | SerpApi engine                                                     | Required fields                                |
+| ---------- | ------------------------------------------------------------------ | ---------------------------------------------- |
+| `places`   | `google_maps`; `google_maps_reviews` for `place_id:<id>`/`data_id:<id>` | `query`                                   |
+| `shopping` | `google_shopping`; `amazon` for a `site:amazon.<tld>` query        | `query`                                        |
+| `flights`  | `google_flights` (`type` 1 with `return`, else 2; prices in USD)    | `origin`, `destination` (IATA), `depart`       |
+| `hotels`   | `google_hotels` (prices per night in USD)                          | `query` or `location`, `checkin`, `checkout`   |
+| `images`   | `google_images`                                                    | `query`                                        |
+| `jobs`     | `google_jobs` (`location` as SerpApi `location`)                   | `query`                                        |
+| `events`   | `google_events` (`location` appended as "in <location>")           | `query`                                        |
+| `news`     | `google_news` (stories flattened)                                  | `query`                                        |
+| `trends`   | `google_trends` `TIMESERIES`, newest point first; `location` as a country code | `query` (up to five comma-separated terms) |
+
 ## Side Effects
 
-- Network: one request per tried backend. Parallel bills each call against the account of the configured key.
+- Network: one request per tried backend. Parallel bills each call against the account of the configured key; each SerpApi lookup spends one search of the plan.
 
 ## Limits & Caps
 
@@ -67,10 +82,10 @@
 
 ## Errors
 
-- No backend serves the kind (`jobs`, `events`, `news`, `trends` until a backend adds them): `No lookup backend serves kind "<kind>" yet; supported kinds: …`.
-- No configured backend for the kind: `No lookup backend for "<kind>" is configured: set PARALLEL_API_KEY (Parallel).`
+- No backend serves the kind: `No lookup backend serves kind "<kind>" yet; supported kinds: …`.
+- No configured backend for the kind: `No lookup backend for "<kind>" is configured: set PARALLEL_API_KEY (Parallel) or SERPAPI_API_KEY (or /login serpapi) (SerpApi).`
 - Missing or malformed required field: `lookup kind "<kind>" needs \`<field>\` (…)`or`\`<field>\` must be a YYYY-MM-DD date`.
-- Backend HTTP errors surface as `Parallel API error (<status>): <detail>`.
+- Backend HTTP errors surface as `Parallel API error (<status>): <detail>` or `SerpApi error (<status>): <detail>`; an exhausted SerpApi plan reports `serpapi: monthly search quota exhausted`.
 
 ## Notes
 

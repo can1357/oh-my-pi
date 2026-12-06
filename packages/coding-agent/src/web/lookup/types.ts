@@ -17,7 +17,7 @@ export const LOOKUP_KINDS = [
 export type LookupKind = (typeof LOOKUP_KINDS)[number];
 
 /** Backends `providers.lookup` and the tool's `provider` field can name. */
-export const LOOKUP_PROVIDER_IDS = ["parallel"] as const;
+export const LOOKUP_PROVIDER_IDS = ["parallel", "serpapi"] as const;
 
 export type LookupProviderId = (typeof LOOKUP_PROVIDER_IDS)[number];
 

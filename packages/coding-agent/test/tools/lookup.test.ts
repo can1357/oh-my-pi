@@ -323,14 +323,10 @@ describe("lookup backend selection", () => {
 		const http = fixture({ results: [] });
 		await expect(
 			runLookup({ kind: "places", query: "ramen" }, { authStorage: storage(undefined), fetch: http.fetch }),
-		).rejects.toThrow('No lookup backend for "places" is configured: set PARALLEL_API_KEY (Parallel).');
-		expect(http.fetch).not.toHaveBeenCalled();
-	});
-
-	it("rejects a kind no backend serves and lists the served kinds", async () => {
-		await expect(runLookup({ kind: "jobs", query: "rust developer" }, { authStorage: storage("k") })).rejects.toThrow(
-			'No lookup backend serves kind "jobs" yet; supported kinds: places, shopping, flights, hotels, images, entities.',
+		).rejects.toThrow(
+			'No lookup backend for "places" is configured: set PARALLEL_API_KEY (Parallel) or SERPAPI_API_KEY (or /login serpapi) (SerpApi).',
 		);
+		expect(http.fetch).not.toHaveBeenCalled();
 	});
 
 	it("rejects an explicit backend that does not serve the kind", async () => {

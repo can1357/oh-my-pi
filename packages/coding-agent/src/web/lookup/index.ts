@@ -4,6 +4,7 @@
  */
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ParallelLookupBackend } from "./providers/parallel";
+import { SerpApiLookupBackend } from "./providers/serpapi";
 import {
 	type LookupBackend,
 	LookupError,
@@ -17,20 +18,21 @@ export * from "./types";
 
 export const LOOKUP_BACKENDS: Readonly<Record<LookupProviderId, LookupBackend>> = {
 	parallel: new ParallelLookupBackend(),
+	serpapi: new SerpApiLookupBackend(),
 };
 
 /** Backends `auto` tries for each kind, in order. A kind with no entry has no backend yet. */
 export const LOOKUP_DEFAULT_ORDER: Readonly<Record<LookupKind, readonly LookupProviderId[]>> = {
-	places: ["parallel"],
-	shopping: ["parallel"],
-	flights: ["parallel"],
-	hotels: ["parallel"],
-	images: ["parallel"],
+	places: ["parallel", "serpapi"],
+	shopping: ["parallel", "serpapi"],
+	flights: ["parallel", "serpapi"],
+	hotels: ["parallel", "serpapi"],
+	images: ["parallel", "serpapi"],
 	entities: ["parallel"],
-	jobs: [],
-	events: [],
-	news: [],
-	trends: [],
+	jobs: ["serpapi"],
+	events: ["serpapi"],
+	news: ["serpapi"],
+	trends: ["serpapi"],
 };
 
 /** Hard timeout for one backend call. Advanced flight and hotel searches gather live fares. */

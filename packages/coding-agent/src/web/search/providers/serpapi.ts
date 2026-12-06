@@ -6,6 +6,9 @@
  * recency filter switches to the full `google` engine, which honors `tbs`.
  * Each request returns one page of at most ten results. Every request sends a
  * `json_restrictor` so SerpApi returns only the fields omp reads.
+ *
+ * The transport ({@link requestSerpApi}) is shared with the `lookup` backend,
+ * which reaches SerpApi's vertical engines (Maps, Shopping, Flights, Hotels, …).
  */
 import { type AuthStorage, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord, tryParseJson } from "@oh-my-pi/pi-utils";
@@ -48,10 +51,11 @@ const GOOGLE_JSON_RESTRICTOR = [
 ].join(",");
 
 /** Query parameters of one SerpApi request; `undefined` values are dropped. */
-type SerpApiQuery = Record<string, string | number | boolean | undefined>;
+export type SerpApiQuery = Record<string, string | number | boolean | undefined>;
 
-interface SerpApiRequest {
-	engine: "google" | "google_light";
+export interface SerpApiRequest {
+	/** SerpApi `engine` (`google`, `google_maps`, `amazon`, …). */
+	engine: string;
 	query: SerpApiQuery;
 	/** SerpApi `json_restrictor`: comma-separated fields to keep in the reply. */
 	jsonRestrictor?: string;
@@ -61,12 +65,12 @@ interface SerpApiRequest {
 }
 
 /** Whether `authStorage` or the environment holds a SerpApi key. */
-function hasSerpApiKey(authStorage: AuthStorage): boolean {
+export function hasSerpApiKey(authStorage: AuthStorage): boolean {
 	return authStorage.keys.source("serpapi") !== undefined;
 }
 
 /** Run `call` with the session's SerpApi key; fails with setup instructions when none is configured. */
-function withSerpApiKey<T>(
+export function withSerpApiKey<T>(
 	authStorage: AuthStorage,
 	options: { sessionId?: string; signal?: AbortSignal },
 	call: (apiKey: string) => Promise<T>,
@@ -110,7 +114,7 @@ function buildSerpApiUrl(apiKey: string, request: Pick<SerpApiRequest, "engine" 
  * invalid JSON. Every message has the key removed: the request URL carries it,
  * and upstream or intermediary errors may echo that URL.
  */
-async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
+export async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
 	const redact = (text: string) =>
 		text.replaceAll(apiKey, "<redacted>").replace(/api_key=[^&\s"'<>]+/gi, "api_key=<redacted>");
 	let response: Response;
@@ -148,7 +152,7 @@ async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<
 }
 
 /** Records of an array-valued field, skipping non-objects. */
-function serpApiRecords(value: unknown): Record<string, unknown>[] {
+export function serpApiRecords(value: unknown): Record<string, unknown>[] {
 	if (!Array.isArray(value)) return [];
 	const records: Record<string, unknown>[] = [];
 	for (const entry of value) {
