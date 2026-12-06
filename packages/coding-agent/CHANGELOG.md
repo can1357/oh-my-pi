@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed the status line usage segment staying blank for a full refresh interval after switching model or account while a usage fetch was still running
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06

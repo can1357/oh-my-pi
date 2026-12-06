@@ -939,10 +939,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			this.#usageFetchedAt = Date.now();
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
