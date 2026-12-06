@@ -27,12 +27,12 @@ const XDG_KEYS = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
 export interface StatsTestIsolation {
 	/** Active per-test `TempDir`. Null between tests. */
 	current(): TempDir | null;
-	/** Terminate every worker the sync warm pool is holding, as the test boundary does. */
-	resetWarmPool(): void;
+	/** Terminate every pooled worker and wait for each thread to close, as the test boundary does. */
+	resetWarmPool(): Promise<void>;
 }
 
-function resetWarmPool(): void {
-	disposeStatsSyncWorkerPool();
+function resetWarmPool(): Promise<void> {
+	return disposeStatsSyncWorkerPool();
 }
 
 // The sync warm pool is module state, and Bun shares module state across the
@@ -56,9 +56,9 @@ export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 		setAgentDir(path.join(os.homedir(), configDir, "agent"));
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		closeDb();
-		resetWarmPool();
+		await resetWarmPool();
 		if (originalConfigDir === undefined) {
 			delete process.env.PI_CONFIG_DIR;
 		} else {

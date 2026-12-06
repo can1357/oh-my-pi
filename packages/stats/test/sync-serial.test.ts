@@ -477,7 +477,7 @@ describe("stats sync serial mode", () => {
 	it.skipIf(process.platform === "darwin")("drops the warm pool at the shared isolation boundary", async () => {
 		const pooled = await poolOneWorker();
 
-		isolation.resetWarmPool();
+		await isolation.resetWarmPool();
 
 		expect(terminatedWorkers.has(pooled)).toBe(true);
 
@@ -493,6 +493,25 @@ describe("stats sync serial mode", () => {
 		expect(respawn).toHaveBeenCalled();
 		expect(synced).toEqual({ processed: 1, files: 1 });
 		expect(getOverallStats().totalRequests).toBe(2);
+	});
+
+	// `terminate()` returns before the thread releases its spawn-time cwd, so a
+	// disposal the caller does not await still fails the `fs.rm` that follows on
+	// Windows. Pin the fixed ordering portably: when the reset promise resolves,
+	// the pooled thread must already be closed — not merely terminating.
+	// Skipped on darwin, where the serial parser never spawns.
+	it.skipIf(process.platform === "darwin")("waits for the pooled thread to close before disposal resolves", async () => {
+		const pooled = await poolOneWorker();
+
+		let closed = false;
+		pooled.addEventListener("close", () => {
+			closed = true;
+		}, { once: true });
+
+		await isolation.resetWarmPool();
+
+		expect(terminatedWorkers.has(pooled)).toBe(true);
+		expect(closed).toBe(true);
 	});
 
 	// A pooled worker classifies transcripts against the sessions root it was
@@ -548,7 +567,7 @@ describe("stats sync serial mode", () => {
 				// hold that cwd. Drop them before removal: Windows refuses to delete a
 				// directory a live worker was spawned under, and the isolation afterEach
 				// that would reset the pool runs only after this cleanup.
-				isolation.resetWarmPool();
+				await isolation.resetWarmPool();
 				await fs.rm(firstRoot, { recursive: true, force: true });
 				await fs.rm(secondRoot, { recursive: true, force: true });
 				vi.restoreAllMocks();
@@ -601,7 +620,7 @@ describe("stats sync serial mode", () => {
 				process.chdir(originalCwd);
 				// Same on Windows reasoning as the sessions-root case above: the last run
 				// pooled workers spawned under secondDir.
-				isolation.resetWarmPool();
+				await isolation.resetWarmPool();
 				await fs.rm(firstDir, { recursive: true, force: true });
 				await fs.rm(secondDir, { recursive: true, force: true });
 				vi.restoreAllMocks();
