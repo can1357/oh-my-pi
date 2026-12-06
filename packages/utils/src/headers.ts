@@ -130,7 +130,7 @@ export class HeaderGenerator {
 		}
 	}
 
-	/** Generates one header set, applying per-call constraints and request overrides. */
+	/** Generates one header set, applying per-call constraints and case-insensitive request overrides. */
 	getHeaders(options: Partial<HeaderGeneratorOptions> = {}, overrides: Headers = {}): Headers {
 		const resolved = { ...this.#options, ...options };
 		const rng = options.rng ?? this.#rng;
@@ -162,6 +162,14 @@ export class HeaderGenerator {
 						: '"Linux"';
 		}
 
-		return { ...headers, ...overrides };
+		let customNames: Map<string, string> | undefined;
+		for (const [name, value] of Object.entries(overrides)) {
+			const lowerName = name.toLowerCase();
+			// Retain the generated name, or the first spelling supplied for a custom field.
+			const key = customNames?.get(lowerName) ?? (Object.hasOwn(headers, lowerName) ? lowerName : name);
+			if (key !== lowerName) (customNames ??= new Map()).set(lowerName, key);
+			Object.defineProperty(headers, key, { value, enumerable: true, writable: true, configurable: true });
+		}
+		return headers;
 	}
 }
