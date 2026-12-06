@@ -80,8 +80,7 @@ function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown; fetchOrder?: unknown };
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		const fetchOrder = parseUsageCacheOrder(parsed.fetchOrder);
-		return { value: parsed.value as T, expiresAt, ...(fetchOrder ? { fetchOrder } : {}) };
+		return { value: parsed.value as T, expiresAt, fetchOrder: parseUsageCacheOrder(parsed.fetchOrder) };
 	} catch {
 		return undefined;
 	}
@@ -287,7 +286,7 @@ export class UsageCache {
 	lastGoodEntry(key: string): UsageCacheEntry<UsageReport> | undefined {
 		const entry = this.getStale<UsageReport | null>(key);
 		if (!entry?.value || Date.now() >= retentionDeadline(entry.value)) return undefined;
-		return { ...entry, value: entry.value };
+		return entry as UsageCacheEntry<UsageReport>;
 	}
 
 	/** Last successful report under `key` while inside its retention window; the failure-path fallback. */

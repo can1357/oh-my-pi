@@ -51,7 +51,6 @@ export class ResetCredits implements ResetsApi {
 	/** Manual and automatic attempts on one stored account share a mutation. */
 	#resetInFlight = new Map<string, { creditId?: string; promise: Promise<ResetCreditRedeemOutcome> }>();
 	#listInFlight = new Map<string, Promise<ResetCreditAccountStatus[]>>();
-	/** Ambiguous Claude claims retain their idempotency key until reconciled. */
 	#pendingClaudeResets = new Map<string, PendingClaudeReset>();
 
 	constructor(deps: ResetCreditsDeps) {

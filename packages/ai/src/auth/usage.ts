@@ -605,15 +605,16 @@ export class UsageService implements UsageApi {
 				// rejection without resolving the stored reference again for display.
 				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
 			}
+			const fallback = lastGood?.value ?? null;
 			// The fallback is still the report its own fetch produced, so it keeps that fetch's order.
 			if (!invalidated) {
 				this.#deps.cache.set(cacheKey, {
-					value: lastGood?.value ?? null,
+					value: fallback,
 					expiresAt: coolDown,
 					fetchOrder: lastGood?.fetchOrder,
 				});
 			}
-			return lastGood?.value ?? null;
+			return fallback;
 		})().finally(() => {
 			this.#usageRequestInFlight.delete(cacheKey);
 		});
