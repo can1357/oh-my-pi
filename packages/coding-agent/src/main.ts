@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { configureBackgroundTerminalDrain } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
@@ -2249,6 +2250,12 @@ export async function runRootCommand(
 			if (!isInteractive) modelRegistry.refreshInBackground();
 			return result;
 		};
+
+		// Every session mode below ends the process explicitly (postmortem.quit or
+		// process.exit), so a response still open after its turn cannot hold it:
+		// let transports read a finished response's tail to its end in the
+		// background, so servers record the request as completed, not cancelled.
+		configureBackgroundTerminalDrain(true);
 
 		if (mode === "acp") {
 			// Per-session factories settle pending invalid flag values, since any extension may own the flag.

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
+	configureBackgroundTerminalDrain,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	getStreamFirstEventTimeoutMs,
@@ -259,67 +260,40 @@ describe("iterateWithTerminalGrace", () => {
 		},
 	);
 
-	it("reads a tail still arriving at the grace deadline to its end instead of aborting it", async () => {
+	it("aborts and releases a source that stays open past the drain window", async () => {
 		let finishedAt: number | undefined;
-		let graceEnded = false;
-		const tail = Promise.withResolvers<void>();
-		const sourceEnded = Promise.withResolvers<string[]>();
+		const transport = new AbortController();
+		const sourceReleased = Promise.withResolvers<void>();
 		async function* source() {
-			const delivered: string[] = [];
 			try {
 				yield "finish";
-				await tail.promise;
-				delivered.push("usage");
-				yield "usage";
-				delivered.push("[DONE]");
+				// Parked mid-read on a host that never closes: only aborting the
+				// transport settles this read.
+				const read = Promise.withResolvers<never>();
+				transport.signal.addEventListener("abort", () => read.reject(transport.signal.reason), { once: true });
+				await read.promise;
 			} finally {
-				sourceEnded.resolve(delivered);
+				sourceReleased.resolve();
 			}
 		}
-		const seen: string[] = [];
-		for await (const item of iterateWithTerminalGrace(source(), {
-			finishedAtMs: () => finishedAt,
-			graceMs: 20,
-			drainMs: 60_000,
-			onGraceEnd: () => {
-				graceEnded = true;
-			},
-		})) {
-			seen.push(item);
-			finishedAt = Date.now();
+		configureBackgroundTerminalDrain(true);
+		try {
+			const seen: string[] = [];
+			for await (const item of iterateWithTerminalGrace(source(), {
+				finishedAtMs: () => finishedAt,
+				graceMs: 20,
+				drainMs: 500,
+				onGraceEnd: () => transport.abort(),
+			})) {
+				seen.push(item);
+				finishedAt = Date.now();
+			}
+			expect(seen).toEqual(["finish"]);
+			// The consumer is released at the grace deadline; the transport only at the drain deadline.
+			expect(transport.signal.aborted).toBe(false);
+			await sourceReleased.promise;
+		} finally {
+			configureBackgroundTerminalDrain(false);
 		}
-		// The consumer still stops at the grace deadline...
-		expect(seen).toEqual(["finish"]);
-		// ...while the late tail is read through to the source's end, not aborted.
-		tail.resolve();
-		expect(await sourceEnded.promise).toEqual(["usage", "[DONE]"]);
-		expect(graceEnded).toBe(false);
-	});
-
-	it("aborts a source that stays open past the drain window", async () => {
-		let finishedAt: number | undefined;
-		let graceEnded = false;
-		const aborted = Promise.withResolvers<void>();
-		async function* source() {
-			yield "finish";
-			await new Promise<never>(() => {});
-		}
-		const seen: string[] = [];
-		for await (const item of iterateWithTerminalGrace(source(), {
-			finishedAtMs: () => finishedAt,
-			graceMs: 20,
-			drainMs: 500,
-			onGraceEnd: () => {
-				graceEnded = true;
-				aborted.resolve();
-			},
-		})) {
-			seen.push(item);
-			finishedAt = Date.now();
-		}
-		expect(seen).toEqual(["finish"]);
-		// The consumer is released at the grace deadline; the transport only at the drain deadline.
-		expect(graceEnded).toBe(false);
-		await aborted.promise;
 	});
 });

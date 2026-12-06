@@ -445,6 +445,21 @@ export async function* iterateWithIdleTimeout<T>(
 	}
 }
 
+let backgroundTerminalDrainEnabled = false;
+
+/**
+ * Lets {@link iterateWithTerminalGrace} keep reading a finished source in the
+ * background past its grace window, up to the caller's `drainMs`, so a server
+ * still sending its tail sees it read instead of a disconnect. Off by default:
+ * an open HTTP response keeps the process alive, so a script that awaits its
+ * result and then exits naturally would otherwise wait on a host that never
+ * closes. Enable it only in hosts that outlive their requests or exit
+ * explicitly.
+ */
+export function configureBackgroundTerminalDrain(enabled: boolean): void {
+	backgroundTerminalDrainEnabled = enabled;
+}
+
 export interface TerminalGraceIteratorOptions {
 	/**
 	 * Epoch-ms timestamp at which the consumer observed a logically terminal
@@ -466,8 +481,9 @@ export interface TerminalGraceIteratorOptions {
 	 * consumer is done with it: it stopped early, or its grace window closed
 	 * mid-read. Until `finishedAtMs() + drainMs` the source keeps draining to
 	 * `[DONE]`/EOF, so a server still sending its tail sees it read rather than
-	 * a disconnect. Defaults to `graceMs`; with `awaitDrainOnReturn` the drain
-	 * always ends within `graceMs`, since the consumer waits for it.
+	 * a disconnect. Applies only once {@link configureBackgroundTerminalDrain}
+	 * enabled background drains, and never with `awaitDrainOnReturn`, since the
+	 * consumer waits for that drain; otherwise the drain ends within `graceMs`.
 	 */
 	drainMs?: number;
 	/**
@@ -497,16 +513,19 @@ export interface TerminalGraceIteratorOptions {
  *
  * Once the consumer is done after `finishedAtMs()` is set — it stopped early
  * (`break`), or the grace window closed mid-read — the source keeps draining
- * until `[DONE]`/EOF or the `drainMs` deadline. Without `awaitDrainOnReturn`,
- * the consumer is not held up; capped requests await the drain before
- * completing and releasing their in-flight permit.
+ * until `[DONE]`/EOF or the drain deadline (see `drainMs`). Without
+ * `awaitDrainOnReturn`, the consumer is not held up; capped requests await
+ * the drain before completing and releasing their in-flight permit.
  */
 export async function* iterateWithTerminalGrace<T>(
 	iterable: AsyncIterable<T>,
 	options: TerminalGraceIteratorOptions,
 ): AsyncGenerator<T> {
 	const iterator = iterable[Symbol.asyncIterator]();
-	const drainWindowMs = options.awaitDrainOnReturn ? options.graceMs : (options.drainMs ?? options.graceMs);
+	const drainWindowMs =
+		backgroundTerminalDrainEnabled && !options.awaitDrainOnReturn
+			? (options.drainMs ?? options.graceMs)
+			: options.graceMs;
 	// Set while suspended at `yield`, where the consumer may stop early, and when
 	// the grace window closes mid-read with drain time left (`pendingRead` is that
 	// read): `finally` then drains the source instead of releasing it outright.

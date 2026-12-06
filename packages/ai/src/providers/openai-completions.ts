@@ -5,7 +5,14 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	logger,
+	parseStreamingJson,
+	parseStreamingJsonThrottled,
+	type SseEventObserver,
+} from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -961,11 +968,13 @@ const OPENAI_COMPLETIONS_FIRST_EVENT_TIMEOUT_MESSAGE =
 // converts the already-successful response into a timeout error.
 const OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS = 2_500;
 // How long the transport keeps reading after `finish_reason` once the turn has
-// its result and its tools may already run. A loaded server can take seconds
-// to send its usage chunk and `[DONE]`; reading them instead of hanging up at
-// the grace deadline lets it finish its own usage accounting rather than record
-// a client disconnect and cancel its upstream. Hosts that never close are
-// still released here.
+// its result and its tools may already run, in hosts that enabled background
+// drains (`configureBackgroundTerminalDrain`: the open response keeps the
+// process alive meanwhile). A loaded server can take seconds to send its usage
+// chunk and `[DONE]`; reading them instead of hanging up at the grace deadline
+// lets it finish its own usage accounting rather than record a client
+// disconnect and cancel its upstream. Hosts that never close are still
+// released here.
 const OPENAI_COMPLETIONS_POST_FINISH_DRAIN_MS = 30_000;
 
 const OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE: Readonly<Record<string, number>> = {
@@ -1034,7 +1043,23 @@ const streamOpenAICompletionsOnce = (
 		// It arrives through `onDoneSentinel`, so the diagnostic observer below
 		// stays unset (and raw wire-line capture off) when nobody listens.
 		let sawDoneSentinel = false;
-		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
+		// Set by the first chunk that ends the response (`finish_reason`, or a
+		// native or repetition stop); anchors the post-finish grace window.
+		let streamFinishedAt: number | undefined;
+		const observeSseEvent = openAIRawSseObserver(onSseEvent, model);
+		// Frames read past the grace window come from the background drain, which
+		// outlives the turn and can outlive the session that attached the
+		// observer: the transport reads them to the end and reports none.
+		const rawSseObserver: SseEventObserver | undefined =
+			observeSseEvent &&
+			(event => {
+				if (
+					streamFinishedAt === undefined ||
+					Date.now() - streamFinishedAt < OPENAI_COMPLETIONS_POST_FINISH_GRACE_MS
+				) {
+					observeSseEvent(event);
+				}
+			});
 		// Assigned once the block helpers exist (they are scoped to the `try`);
 		// the catch handler uses it to close open blocks before emitting the
 		// terminal error so both exit paths obey the same block lifecycle.
@@ -1531,12 +1556,12 @@ const streamOpenAICompletionsOnce = (
 			};
 
 			// Terminal-chunk bookkeeping for the post-finish grace window below.
-			// `streamFinishedAt` flips when a chunk carries `finish_reason`;
-			// `sawUsagePayload` flips when a usage payload was parsed. Some
-			// OpenAI-compatible servers send basic usage with `finish_reason` and
-			// cache-read details in a trailing usage-only chunk, so only the
-			// no-choice terminal path may break while those details are pending.
-			let streamFinishedAt: number | undefined;
+			// `streamFinishedAt` (declared with the SSE observer) flips when a
+			// chunk carries `finish_reason`; `sawUsagePayload` flips when a usage
+			// payload was parsed. Some OpenAI-compatible servers send basic usage
+			// with `finish_reason` and cache-read details in a trailing usage-only
+			// chunk, so only the no-choice terminal path may break while those
+			// details are pending.
 			let sawUsagePayload = false;
 			let awaitTrailingUsageDetails = false;
 			/** Server-declared repetition stop; classified after the finalization sweep. */
