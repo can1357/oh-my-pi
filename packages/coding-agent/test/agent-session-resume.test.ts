@@ -4,6 +4,8 @@ import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildRuleFromMarkdown, createSourceMeta } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
@@ -15,6 +17,29 @@ const harness = useSessionHarness();
 function createSession() {
 	// Keep only the trailing answer on compaction: a compacted user prompt survives only in the summary.
 	return harness.create({ settings: { "compaction.keepRecentTokens": 1 }, agent: { convertToLlm } });
+}
+
+function probeRule() {
+	return buildRuleFromMarkdown(
+		"probe-check.md",
+		"---\ncondition: '\\bprobe\\b'\nscope: text\n---\nCheck before continuing.\n",
+		"probe-check.md",
+		createSourceMeta("test", "probe-check.md", "project"),
+	);
+}
+
+/** A resume session with one active stream rule, so `/ttsr once` has something to suspend. */
+function createTtsrSession() {
+	const manager = new TtsrManager({ repeatMode: "once" });
+	manager.addRule(probeRule());
+	return {
+		manager,
+		...harness.create({
+			settings: { "compaction.keepRecentTokens": 1 },
+			agent: { convertToLlm },
+			config: { ttsrManager: manager },
+		}),
+	};
 }
 
 /** Runs `run` against a reply that stalls until aborted, and aborts it once in flight. */
@@ -156,5 +181,87 @@ describe("AgentSession.resume", () => {
 		await session.waitForIdle();
 
 		expect(transcript(session)).toEqual([first, ...CONTINUED]);
+	});
+	it("claims an armed /ttsr once when a bare manual continuation starts", async () => {
+		const { session, mock } = createTtsrSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.ttsr.suspendNextRun(["probe-check"]);
+		expect(probeState()).toBe("next-run");
+
+		mock.push({ content: ["done"] });
+		await session.resume();
+		await session.waitForIdle();
+
+		expect(probeState()).toBeUndefined();
+	});
+
+	it("keeps /ttsr once armed when a pre-model gate records input without a turn", async () => {
+		let refused = true;
+		const { session, mock } = createTtsrSession();
+		session.agent.setBeforeModelCall(() => (refused ? { stop: true, reason: "test refusal" } : undefined));
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.ttsr.suspendNextRun(["probe-check"]);
+
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		// The input was recorded, but no turn opened and no reply started: the once-suspension stays armed.
+		expect(probeState()).toBe("next-run");
+
+		refused = false;
+		mock.push({ content: ["done"] });
+		await session.resume();
+		await session.waitForIdle();
+		expect(probeState()).toBeUndefined();
+	});
+
+	it("keeps /ttsr once armed when a gate refuses the first prompt after a new session replaced an open turn", async () => {
+		const { session, mock } = createTtsrSession();
+		const started = Promise.withResolvers<void>();
+		mock.push(() => {
+			started.resolve();
+			return { content: ["too late"], delayMs: 60_000 };
+		});
+		const pending = session.prompt("do the thing");
+		await started.promise;
+		expect(await session.newSession()).toBe(true);
+		await pending;
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.agent.setBeforeModelCall(() => ({ stop: true, reason: "test refusal" }));
+		session.ttsr.suspendNextRun(["probe-check"]);
+
+		await session.prompt("next thing");
+		await session.waitForIdle();
+
+		expect(probeState()).toBe("next-run");
+	});
+
+	it("keeps /ttsr once armed for an agent-started turn after a new session cut off a bare resume", async () => {
+		const { session, mock } = createTtsrSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const parked = Promise.withResolvers<void>();
+		session.agent.setBeforeModelCall(async (_context, signal) => {
+			parked.resolve();
+			const released = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => released.resolve(), { once: true });
+			await released.promise;
+		});
+		await session.resume();
+		await parked.promise;
+		expect(await session.newSession()).toBe(true);
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.agent.setBeforeModelCall(undefined);
+		session.ttsr.suspendNextRun(["probe-check"]);
+
+		mock.push({ content: ["noted"] });
+		await session.sendCustomMessage(
+			{ customType: "wake", content: "job done", display: true },
+			{ triggerTurn: true },
+		);
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(probeState()).toBe("next-run");
 	});
 });
