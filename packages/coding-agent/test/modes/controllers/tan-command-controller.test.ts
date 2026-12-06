@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -25,7 +25,7 @@ interface CapturedJobRunContext {
 	signal: AbortSignal;
 	reportProgress: (text: string, details?: Record<string, unknown>) => Promise<void>;
 }
-type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<string>;
+type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<AsyncJobRunResult>;
 
 interface TanSessionEvent {
 	type: string;
@@ -50,6 +50,7 @@ interface CloneOptions {
 	prompt?: (clone: CloneHandle) => Promise<void>;
 	abort?: () => void;
 	sessionManager?: { appendSessionInit: (init: unknown) => void };
+	/** The reply the clone's prompt ends on, after {@link CloneOptions.prompt}. */
 	lastAssistantText?: string;
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
@@ -80,7 +81,10 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		}),
 		isAdvisorActive: vi.fn(() => false),
 		getToolByName: vi.fn(() => undefined),
-		prompt: vi.fn(async (_text?: string, _options?: unknown) => overrides.prompt?.(handle)),
+		prompt: vi.fn(async (_text?: string, _options?: unknown) => {
+			await overrides.prompt?.(handle);
+			handle.emit({ type: "message_end", message: assistantMessage(overrides.lastAssistantText ?? "done") });
+		}),
 		waitForIdle: vi.fn(async () => {}),
 		isRunActive: false,
 		waitForRunEnd: vi.fn(async () => {}),
@@ -99,6 +103,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		clone,
 		appendMessage,
 		messages,
+		emit: handle.emit,
 		get subscribed() {
 			return listeners.size > 0;
 		},
@@ -359,7 +364,9 @@ describe("TanCommandController", () => {
 
 	describe("while its run awaits descendant work", () => {
 		async function awaitingRun(work: string, signal?: AbortSignal) {
-			const tan = await dispatch(work);
+			const tan = await dispatch(work, {
+				clone: { lastAssistantText: "preliminary answer; descendant work is pending" },
+			});
 			const waiting = Promise.withResolvers<void>();
 			const runEnded = Promise.withResolvers<void>();
 			tan.clone.isRunActive = true;
@@ -372,17 +379,16 @@ describe("TanCommandController", () => {
 
 		it("keeps the tangent alive until its run ends with the final answer", async () => {
 			const tan = await awaitingRun("integrate descendant results");
-			let answer = "preliminary answer; descendant work is pending";
-			tan.clone.getLastAssistantMessage.mockImplementation(() => assistantMessage(answer));
 			try {
 				// Racing the wait against completion makes a premature return fail immediately.
 				expect(
 					await Promise.race([tan.waiting.promise.then(() => "waiting"), tan.result.then(() => "returned")]),
 				).toBe("waiting");
 				expect(tan.clone.dispose).not.toHaveBeenCalled();
-				answer = "final answer incorporating the descendant results";
+				const answer = "final answer incorporating the descendant results";
+				tan.stub.emit({ type: "message_end", message: assistantMessage(answer) });
 				tan.runEnded.resolve();
-				expect(await tan.result).toBe(answer);
+				expect((await tan.result).text).toBe(answer);
 				expect(tan.clone.dispose).toHaveBeenCalledTimes(1);
 			} finally {
 				tan.runEnded.resolve();
@@ -456,7 +462,7 @@ describe("TanCommandController", () => {
 		const result = tan.run(abort.signal);
 		await promptStarted.promise;
 		abort.abort();
-		expect(await result).toBe("finished");
+		expect(await result).toEqual({ text: "finished", agentOutputPublished: false });
 		expect(tan.clone.abort).toHaveBeenCalled();
 		expect(tan.clone.dispose).toHaveBeenCalled();
 		expect(tan.created()).toEqual(
@@ -491,7 +497,7 @@ describe("TanCommandController", () => {
 		const unregister = vi.spyOn(registry, "unregister");
 		const tan = await dispatch("park me", { clone: { sessionManager: { appendSessionInit } } });
 
-		expect(await tan.run()).toBe("done");
+		expect((await tan.run()).text).toBe("done");
 		expect(appendSessionInit).toHaveBeenCalledWith({
 			systemPrompt: ["system prompt"],
 			task: "park me",
@@ -530,8 +536,19 @@ describe("TanCommandController", () => {
 		} finally {
 			release.resolve();
 		}
-		expect(await result).toBe("done");
+		expect((await result).text).toBe("done");
 		expect(observers.getSession(tan.harness.agentId!)?.status).toBe("completed");
+	});
+
+	// Regression: a finished tan never wrote `<id>.md`, so `agent://<id>` showed its progress
+	// and claimed it had no final output yet.
+	it("publishes its final report as the output agent:// serves", async () => {
+		const report = "Findings: the delivery queue drops results on retry.";
+		const tan = await dispatch("review the delivery queue", { clone: { lastAssistantText: report } });
+
+		expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
+		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+		expect(await Bun.file(published).text()).toBe(report);
 	});
 
 	it("copies and persists the full enabled tool set and its mounted tool commands", async () => {
