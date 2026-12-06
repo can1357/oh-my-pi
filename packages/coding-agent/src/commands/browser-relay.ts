@@ -33,6 +33,7 @@ export default class BrowserRelay extends Command {
 	static examples = [
 		"omp browser-relay install    # install the omp extension, register it in Chrome and add its native host",
 		"omp browser-relay sync       # sync every registered extension directory",
+		'omp browser-relay chill      # restart Chrome without the "started debugging this browser" infobar',
 	];
 
 	async run(): Promise<void> {
