@@ -269,13 +269,12 @@ export class ToolCall {
 				? new ShellVizState(this.#shellTrace.peek)
 				: undefined;
 		this.#shellFrame = scoped(() => computed(() => this.#presentShell()));
+		// While a frame renders (a newer trace of the run, a replay seek, a view toggle), keep the
+		// call's last one: dropping it would flash the plain command in between.
 		const nativeFrame = scoped(() =>
-			computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(previous => {
+			computed<ShellVizPresentation | undefined>(previous => {
 				const frame = this.#shellFrame();
-				const trace = this.#shellTrace();
-				// While a replay seek or view toggle renders, keep the same run's last frame.
-				if (frame === null && previous && previous.trace === trace) return previous;
-				return { trace, frame: frame ?? undefined };
+				return frame === null ? previous : frame;
 			}),
 		);
 		const shellOutput = scoped(() =>
@@ -286,7 +285,7 @@ export class ToolCall {
 		);
 		this.#shellPresentation = scoped(() =>
 			computed(() => {
-				const { frame } = nativeFrame();
+				const frame = nativeFrame();
 				if (!frame || frame.preferences.cursor !== undefined) return frame;
 				const output = shellOutput();
 				return output === undefined ? frame : { ...frame, output };
