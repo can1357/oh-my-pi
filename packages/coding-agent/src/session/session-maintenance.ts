@@ -52,6 +52,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
+	type PrunedToolResult,
 	type PruneResult,
 	pruneSupersededToolResults,
 	pruneToolOutputs,
@@ -971,7 +972,7 @@ export class SessionMaintenance {
 		}
 		// The pass already blanked the stored messages. Live copies have the same persistence key, not necessarily the
 		// same identity.
-		const replacements = new Map<string, PruneResult["pruned"][number]>();
+		const replacements = new Map<string, PrunedToolResult>();
 		for (const prune of result.pruned) {
 			const entry = this.#host.sessionManager.getEntry(prune.entryId);
 			if (entry?.type === "message" && entry.message.role === "toolResult") {

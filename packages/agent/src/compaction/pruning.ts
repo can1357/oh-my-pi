@@ -81,7 +81,8 @@ export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	pruneUseless: true,
 };
 
-interface PrunedToolResult {
+/** A tool result a prune pass blanked: the entry that stores it, its new content (the notice) and the prune time. */
+export interface PrunedToolResult {
 	entryId: string;
 	content: ToolResultMessage["content"];
 	prunedAt: number;
