@@ -6,6 +6,8 @@
 
 - Added `configureBackgroundTerminalDrain()` (`@oh-my-pi/pi-ai/utils/idle-iterator`) for hosts that outlive their requests: OpenAI-compatible chat-completions responses whose usage chunk or `[DONE]` arrives after the 2.5 s grace window are then read to the end in the background (up to 30 s after `finish_reason`) instead of being cancelled. It is off by default because an open response keeps the process alive ([#21966](https://github.com/can1357/oh-my-pi/pull/21966) by [@abilliontokens](https://github.com/abilliontokens))
 
+## [19.4.7] - 2026-12-06
+
 ### Fixed
 
 - Fixed Mistral's `model_length` finish reason surfacing as a provider error instead of a length stop ([#18486](https://github.com/can1357/oh-my-pi/pull/18486) by [@its-benjamin](https://github.com/its-benjamin))

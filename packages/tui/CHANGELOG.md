@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.7] - 2026-12-06
+
 ### Fixed
 
 - Fixed old terminal frames, with the transcript rows they rendered, staying in memory after later frames replaced them ([#22011](https://github.com/can1357/oh-my-pi/pull/22011) by [@H4vC](https://github.com/H4vC))
