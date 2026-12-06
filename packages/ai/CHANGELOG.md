@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed account selection skipping a newly reset Claude account because it kept stale exhausted usage. On a spend, reports cached by another or an earlier process now drop the restored limits until the next usage fetch ([#<RACE_PR>](https://github.com/can1357/oh-my-pi/pull/<RACE_PR>) by [@sjawhar](https://github.com/sjawhar))
+- Fixed account selection skipping a newly reset Claude account because it kept stale exhausted usage. On a spend, reports cached by another or an earlier process now drop the restored limits until the next usage fetch ([#22017](https://github.com/can1357/oh-my-pi/pull/22017) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 
