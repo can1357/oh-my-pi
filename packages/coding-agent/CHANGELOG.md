@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed `/guided-goal` acknowledging a confirmed objective without activating goal mode: final confirmation now creates the goal in the same tool call, and unfinished interviews survive session resume ([#22019](https://github.com/can1357/oh-my-pi/issues/22019))
+- Fixed `/guided-goal` acknowledging a confirmed objective without activating goal mode: confirmation now starts the goal, and unfinished interviews survive session resume ([#22022](https://github.com/can1357/oh-my-pi/pull/22022) by [@Yuncheng-255](https://github.com/Yuncheng-255))
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed `yield` answering only "expected object, received string" when `data` is a string of malformed JSON; the error now includes the parse failure and asks for the object or array itself ([#21982](https://github.com/can1357/oh-my-pi/pull/21982) by [@alphastorm](https://github.com/alphastorm))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
