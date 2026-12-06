@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -9,6 +10,8 @@ import {
 	type AgentServerMessage,
 	AgentServerMessageSchema,
 	ConversationStateStructureSchema,
+	ConversationStepSchema,
+	ConversationTurnStructureSchema,
 	ExecServerMessageSchema,
 	GetBlobArgsSchema,
 	type InteractionUpdate,
@@ -335,7 +338,16 @@ async function buildRequest(target: Model<"cursor-agent">, messages: Message[], 
 	if (message.case !== "runRequest") throw new Error("expected a run request");
 	const ids = (message.value.conversationState?.rootPromptMessagesJson ?? []).map(hex);
 	const records = ids.map(id => new TextDecoder().decode(blobStore.get(id)));
-	return { ids, records, run: message.value };
+	return { ids, records, run: message.value, blobStore };
+}
+
+/** The steps of each history turn `buildRequest` sent, decoded from its blob store. */
+function turnSteps({ run, blobStore }: { run: RunRequest; blobStore: Map<string, Uint8Array> }) {
+	return (run.conversationState?.turns ?? []).map(id => {
+		const { turn } = fromBinary(ConversationTurnStructureSchema, blobStore.get(hex(id))!);
+		const steps = turn.case === "agentConversationTurn" ? turn.value.steps : [];
+		return steps.map(stepId => fromBinary(ConversationStepSchema, blobStore.get(hex(stepId))!));
+	});
 }
 
 const roles = (records: string[]) => records.slice(2).map(record => JSON.parse(record).role);
@@ -901,6 +913,88 @@ describe("Cursor server records", () => {
 		expect(assistant.stopReason).toBe("stop");
 		expect(assistant.providerPayload).toBeUndefined();
 		expect(records.filter(record => written.includes(record))).toEqual([]);
+	});
+
+	describe("with hideThinkingSummary", () => {
+		const reasoned = assistantRecord("done", "Plan the answer.");
+		const reasonedTurn = onRun(requestId => [
+			thinkingFrame("Plan the answer."),
+			textFrame("done"),
+			...settle(requestId, [reasoned]),
+		]);
+
+		async function streamReasonedTurn(modelId: string) {
+			const events: string[] = [];
+			const assistant = await withCursorServer([reasonedTurn], async baseUrl => {
+				const response = streamCursor(
+					model(modelId, baseUrl),
+					{ messages: [firstUser] },
+					{ apiKey: "test-token", sessionId: `records-${crypto.randomUUID()}`, hideThinkingSummary: true },
+				);
+				for await (const event of response) events.push(event.type);
+				return await response.result();
+			});
+			return { assistant: structuredClone(assistant), events };
+		}
+
+		it("drops Claude thinking and replays the server's reasoning record in its place", async () => {
+			const { assistant, events } = await streamReasonedTurn("claude-opus-5-5");
+			const next = await buildRequest(model("claude-opus-5-5"), [firstUser, assistant, secondUser]);
+			const steps = turnSteps(next).flat();
+
+			expect(events.filter(type => type.startsWith("thinking"))).toEqual([]);
+			expect(assistant.content).toEqual([{ type: "text", text: "done" }]);
+			expect(next.records.slice(2)).toEqual([reasoned]);
+			expect(steps.map(step => step.message.case)).toEqual(["assistantMessage"]);
+		});
+
+		it("keeps Kimi K3 thinking, which its history replays from content", async () => {
+			const { assistant, events } = await streamReasonedTurn("kimi-k3");
+
+			expect(events).toContain("thinking_delta");
+			expect(assistant.content.filter(block => block.type === "thinking")).toEqual([
+				expect.objectContaining({ thinking: "Plan the answer." }),
+			]);
+		});
+
+		it.each([
+			["first-event", ""],
+			["idle", "Answer: "],
+		])("counts dropped thinking as progress for the %s watchdog", async (_deadline, lead) => {
+			// Thinking for 3x the timeout: dropped deltas must keep the stream alive. A leading text frame moves the
+			// watchdog from its first-event to its idle deadline. Real time: the watchdog reads the clock across real
+			// HTTP/2 I/O, and a dropped delta emits no event a test could await.
+			const slowThinking: FixtureStream = (stream, headers, received) => {
+				if (received.length !== 1 || received[0].message.case !== "runRequest") return;
+				stream.respond(CONNECT);
+				if (lead) stream.write(textFrame(lead));
+				void (async () => {
+					for (let i = 0; i < 15; i++) {
+						stream.write(thinkingFrame("Still planning. "));
+						await Bun.sleep(30);
+					}
+					stream.end(Buffer.concat([textFrame("done"), ...settle(String(headers["x-request-id"]), [reasoned])]));
+				})();
+			};
+
+			const assistant = await withCursorServer([slowThinking], async baseUrl => {
+				const response = streamSimple(
+					model("claude-opus-5-5", baseUrl),
+					{ messages: [firstUser] },
+					{
+						apiKey: "test-token",
+						sessionId: `records-${crypto.randomUUID()}`,
+						hideThinkingSummary: true,
+						streamFirstEventTimeoutMs: 150,
+						streamIdleTimeoutMs: 150,
+					},
+				);
+				return await response.result();
+			});
+
+			expect(assistant.stopReason).toBe("stop");
+			expect(assistant.content).toEqual([{ type: "text", text: `${lead}done` }]);
+		});
 	});
 });
 

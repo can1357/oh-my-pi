@@ -245,6 +245,11 @@ export interface CursorOptions extends StreamOptions {
 	wireModelId?: string;
 	/** Run transport. `auto` starts with HTTP/2 and falls back on failed ALPN negotiation or a TLS reset. */
 	transport?: "auto" | "http2" | "http1";
+	/**
+	 * Drop the thinking text Cursor streams; the server keeps its own records for replay. Kimi K3 keeps it, because
+	 * its turns rebuild their reasoning from content (`canReplayCursorThinking`).
+	 */
+	hideThinkingSummary?: boolean;
 }
 
 type CursorWireMode = "normalized" | "discovered";
@@ -1075,6 +1080,10 @@ function streamCursorWithWireMode(
 				resolvedMcpToolCallIds: previousState?.resolvedMcpToolCallIds ?? new Set<string>(),
 				handedOffToolCallIds,
 				unheldExternalCalls: previousState?.unheldExternalCalls ?? (relay ? new Map() : undefined),
+				// A relayed run takes the options of the request that resumes it.
+				get omitThinking() {
+					return options?.hideThinkingSummary === true && !isKimiK3(model.id);
+				},
 				get firstTokenTime() {
 					return firstTokenTime;
 				},
@@ -1744,6 +1753,8 @@ function streamedBlockIndex(
 export interface BlockState {
 	currentTextBlock: (TextContent & { [kStreamingBlockIndex]: number }) | null;
 	currentThinkingBlock: (ThinkingContent & { [kStreamingBlockIndex]: number }) | null;
+	/** Thinking deltas are dropped instead of becoming thinking blocks (`CursorOptions.hideThinkingSummary`). */
+	readonly omitThinking?: boolean;
 	currentToolCall: ToolCallState | null;
 	/** Open streamed tool-call blocks, keyed by the interaction envelope's `call_id`. */
 	openToolCalls: Map<string, ToolCallState>;
@@ -4012,6 +4023,10 @@ export function processInteractionUpdate(
 		stream.push({ type: "text_delta", contentIndex: streamedBlockIndex(output, block), delta, partial: output });
 	} else if (updateCase === "thinkingDelta") {
 		state.setFirstTokenTime();
+		if (state.omitThinking) {
+			stream.noteSilentProgress();
+			return;
+		}
 		const delta = value.text || "";
 		let block = state.currentThinkingBlock;
 		if (!block) {
