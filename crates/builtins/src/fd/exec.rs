@@ -18,7 +18,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use super::{FdCli, Template, When};
 use crate::{
 	exec_line::ExecLine,
-	host::{Host, ShellCommand},
+	host::{Host, ShellCommand, strip_errno},
 };
 
 /// fd's `-x` and `-X` as given, each occurrence's arguments kept apart.
@@ -406,6 +406,6 @@ impl Runner {
 	/// Reports a command fd could not build or start.
 	fn problem(&mut self, err: &io::Error, host: &mut Host) {
 		self.failed = true;
-		let _ = writeln!(host.stderr, "fd: Problem while executing command: {err}");
+		let _ = writeln!(host.stderr, "fd: Problem while executing command: {}", strip_errno(err));
 	}
 }

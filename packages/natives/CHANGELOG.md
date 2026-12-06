@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `env` and `xargs` to report `Not a directory` when the `PATH` search ends at an entry that is a file and `Too many levels of symbolic links` for a command that is a symlink loop, and on Linux to skip a script whose `#!` interpreter path runs through a file, as GNU `env` does ([#21802](https://github.com/can1357/oh-my-pi/pull/21802) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `env`, `xargs`, `find -exec`, `ifne` and `fd --exec` to report `Not a directory` when the `PATH` search ends at an entry that is a file and `Too many levels of symbolic links` for a command that is a symlink loop, and on Linux to skip a script whose `#!` interpreter path runs through a file, as GNU `env` does ([#21802](https://github.com/can1357/oh-my-pi/pull/21802) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 

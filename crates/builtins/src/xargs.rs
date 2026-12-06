@@ -14,7 +14,7 @@ use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::{
 	exec_line,
-	host::{CommandStatus, Host, RunningCommand, ShellCommand, Utility, matches_parser},
+	host::{CommandStatus, Host, RunningCommand, ShellCommand, Utility, matches_parser, strip_errno},
 };
 
 mod options {
@@ -298,7 +298,7 @@ impl Display for CommandExecutionError {
 			Self::Killed { name, signal } => {
 				write!(f, "{}: terminated by signal {signal}", name.to_string_lossy())
 			},
-			Self::CannotRun(err) => write!(f, "Command could not be run: {err}"),
+			Self::CannotRun(err) => write!(f, "Command could not be run: {}", strip_errno(err)),
 			Self::NotFound(name) => write!(f, "{}: No such file or directory", name.to_string_lossy()),
 		}
 	}

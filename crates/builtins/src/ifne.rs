@@ -16,7 +16,7 @@ use std::{
 use clap::{Arg, ArgAction, ArgMatches, Command as ClapCommand, builder::ValueParser};
 
 use crate::{
-	host::{Host, ShellCommand, Utility, matches_parser},
+	host::{Host, ShellCommand, Utility, matches_parser, strip_errno},
 	openfile::Fd,
 };
 
@@ -152,7 +152,7 @@ fn run_with_input(host: &mut Host, command: Vec<OsString>, first: Option<u8>) ->
 				ErrorKind::Interrupted => return 130,
 				_ => 1,
 			};
-			host.error(format!("{name}: {err}"), code);
+			host.error(format!("{name}: {}", strip_errno(&err)), code);
 			return code;
 		},
 	};

@@ -556,7 +556,7 @@ pub mod matchers {
 		};
 
 		use super::{Matcher, MatcherIO, WalkEntry};
-		use crate::{exec_line::ExecLine, host::ShellCommand};
+		use crate::{exec_line::ExecLine, host::{ShellCommand, strip_errno}};
 
 		/// `{}` replacement for `-execdir`: the entry name relative to its parent.
 		fn execdir_arg(path: &Path) -> PathBuf {
@@ -650,7 +650,7 @@ pub mod matchers {
 				match matcher_io.host().run_command_async(command).await {
 					Ok(status) => status.success(),
 					Err(e) => {
-						let _ = writeln!(&mut matcher_io.host().stderr, "Failed to run {}: {}", self.executable, e);
+						let _ = writeln!(&mut matcher_io.host().stderr, "Failed to run {}: {}", self.executable, strip_errno(&e));
 						false
 					},
 				}
@@ -715,7 +715,7 @@ pub mod matchers {
 						}
 					},
 					Err(e) => {
-						let _ = writeln!(&mut matcher_io.host().stderr, "Failed to run {}: {}", self.executable, e);
+						let _ = writeln!(&mut matcher_io.host().stderr, "Failed to run {}: {}", self.executable, strip_errno(&e));
 						matcher_io.set_exit_code(1);
 					},
 				}

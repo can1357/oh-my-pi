@@ -619,6 +619,38 @@ async fn xargs_does_not_run_functions_and_reports_missing_commands() {
 	assert_eq!(ran.stdout, "status 127\n", "stderr: {:?}", ran.stderr);
 }
 
+/// `command` in a directory that holds one file, `x`, with a `PATH` whose
+/// first entry has `foo` as a symlink loop and whose second has `foo` as
+/// `/bin/echo`, followed by `echo "status $?"`. `execvp` ends its search at
+/// the loop with `ELOOP`, so `foo` does not run.
+async fn with_a_symlink_loop_first_on_path(command: &str) -> Ran {
+	use std::os::unix::fs::symlink;
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	for sub in ["a", "b"] {
+		std::fs::create_dir(root.join(sub)).unwrap();
+	}
+	symlink("foo", root.join("a/foo")).unwrap();
+	symlink("/bin/echo", root.join("b/foo")).unwrap();
+	std::fs::write(root.join("x"), "x\n").unwrap();
+	let line = format!("PATH={r}/a:{r}/b; {command}; echo \"status $?\"", r = root.display());
+	run(&mut session_in(&root, &[]), &line).await
+}
+
+/// `xargs` prints the error that ends a `PATH` search as `strerror` words,
+/// with no ` (os error N)` suffix: a symlink loop is `ELOOP`, and `xargs`
+/// exits 126.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xargs_prints_a_path_search_error_as_strerror_words() {
+	let ran = with_a_symlink_loop_first_on_path("echo x | xargs foo").await;
+	assert!(!ran.stderr.contains(" (os error "), "stderr: {:?}", ran.stderr);
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 126\n", "xargs: Command could not be run: Too many levels of symbolic links\n")
+	);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn find_exec_runs_commands() {
 	let dir = tempfile::tempdir().unwrap();
@@ -626,6 +658,33 @@ async fn find_exec_runs_commands() {
 	let mut s = session_in(dir.path(), &[]);
 	assert_eq!(out(&mut s, "find . -name x -exec echo {} \\;").await, "./x\n");
 	assert_eq!(out(&mut s, "find . -name x -exec cat {} +").await, "hello\n");
+}
+
+/// `find -exec ... ;` prints the error that ends a `PATH` search as
+/// `strerror` words, with no ` (os error N)` suffix: a symlink loop is
+/// `ELOOP`. The command counts as false, and `find` exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_exec_prints_a_path_search_error_as_strerror_words() {
+	let ran = with_a_symlink_loop_first_on_path("find x -exec foo {} \\;").await;
+	assert!(!ran.stderr.contains(" (os error "), "stderr: {:?}", ran.stderr);
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 0\n", "Failed to run foo: Too many levels of symbolic links\n")
+	);
+}
+
+/// `find -exec ... +`, which runs its batch through other code than
+/// `-exec ... ;`, prints the error that ends a `PATH` search as `strerror`
+/// words, with no ` (os error N)` suffix: a symlink loop is `ELOOP`, and
+/// `find` exits 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_exec_plus_prints_a_path_search_error_as_strerror_words() {
+	let ran = with_a_symlink_loop_first_on_path("find x -exec foo {} +").await;
+	assert!(!ran.stderr.contains(" (os error "), "stderr: {:?}", ran.stderr);
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 1\n", "Failed to run foo: Too many levels of symbolic links\n")
+	);
 }
 
 /// A shell a utility starts in another directory (`find -execdir`) has that
@@ -699,6 +758,19 @@ async fn fd_exec_runs_commands() {
 	assert_eq!(out(&mut s, "fd -X cat").await, "hello\n");
 }
 
+/// `fd -x` prints the error that ends a `PATH` search as `strerror` words,
+/// with no ` (os error N)` suffix: a symlink loop is `ELOOP`, and `fd` exits
+/// 1. `-d 1` keeps the loop's directory out of the walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fd_exec_prints_a_path_search_error_as_strerror_words() {
+	let ran = with_a_symlink_loop_first_on_path("fd -d 1 '^x$' -x foo").await;
+	assert!(!ran.stderr.contains(" (os error "), "stderr: {:?}", ran.stderr);
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 1\n", "fd: Problem while executing command: Too many levels of symbolic links\n")
+	);
+}
+
 /// awk's command strings are command lines of the shell itself, so pi's
 /// builtins run in them; a missing command is the shell's 127.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -726,6 +798,18 @@ async fn ifne_runs_its_command_on_input() {
 	let mut s = session();
 	assert_eq!(out(&mut s, "printf 'x\\n' | ifne cat").await, "x\n");
 	assert_eq!(out(&mut s, "printf '' | ifne echo nonempty; echo \"s $?\"").await, "s 0\n");
+}
+
+/// `ifne` prints the error that ends a `PATH` search as `strerror` words, with
+/// no ` (os error N)` suffix: a symlink loop is `ELOOP`, and `ifne` exits 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ifne_prints_a_path_search_error_as_strerror_words() {
+	let ran = with_a_symlink_loop_first_on_path("echo x | ifne foo").await;
+	assert!(!ran.stderr.contains(" (os error "), "stderr: {:?}", ran.stderr);
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 1\n", "ifne: foo: Too many levels of symbolic links\n")
+	);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
