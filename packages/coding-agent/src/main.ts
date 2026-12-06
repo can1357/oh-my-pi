@@ -1020,9 +1020,15 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 			SESSION_ID_HINT,
 		);
 	}
+	let sessionDir = parsed.sessionDir;
+	if (sessionDir === undefined) {
+		// A launch that writes migrates the project's legacy session directory first, so look where that leaves its
+		// sessions; `--no-session` writes nothing and moves nothing.
+		sessionDir = parsed.noSession ? sessionDirForCwd(cwd) : await SessionManager.getDefaultSessionDirAsync(cwd);
+	}
 	try {
 		const action = await resolveExplicitSessionId(sessionId, {
-			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
+			sessionDir,
 			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
 		});
 		if (action === "resume") {

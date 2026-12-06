@@ -621,11 +621,11 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
-/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
-async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionOrigin | undefined> {
+/** Session header from its 4 KB prefix alone; undefined when the prefix holds no session header or cannot be read. */
+async function readSessionListHeader(file: string, storage: SessionStorage): Promise<SessionListHeader | undefined> {
 	try {
 		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
+		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
 	} catch {
 		return undefined;
 	}
@@ -831,12 +831,51 @@ async function collectSessionsFromFiles(
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
-function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
+function compareNewestFirst(
+	a: Pick<SessionInfo, "modified" | "created" | "path">,
+	b: Pick<SessionInfo, "modified" | "created" | "path">,
+): number {
 	return (
 		b.modified.getTime() - a.modified.getTime() ||
 		b.created.getTime() - a.created.getTime() ||
 		b.path.localeCompare(a.path)
 	);
+}
+
+/**
+ * Match headers in listing order without reading unrelated transcripts. Files whose `modified` times are equal (the
+ * millisecond {@link compareNewestFirst} compares) need all their headers before selection: creation time and path
+ * break the tie. Older groups are not read once a match is found.
+ */
+async function findMatchingSessionFile(
+	files: readonly string[],
+	storage: SessionStorage,
+	matches: (session: Pick<SessionInfo, "id" | "path">) => boolean,
+): Promise<{ path: string; stat: SessionStorageStat } | undefined> {
+	const stated = await statNewestFirst(files, storage);
+	for (let start = 0; start < stated.length;) {
+		let end = start + 1;
+		const groupTime = stated[start].stat.mtime.getTime();
+		while (end < stated.length && stated[end].stat.mtime.getTime() === groupTime) end++;
+		const headers = await mapSessionFiles(
+			stated,
+			async ({ file, stat }) => {
+				const header = await readSessionListHeader(file, storage);
+				return header
+					? { path: file, stat, id: header.id, created: new Date(header.timestamp ?? ""), modified: stat.mtime }
+					: undefined;
+			},
+			start,
+			end,
+		);
+		const match = headers
+			.filter(header => header !== undefined)
+			.sort(compareNewestFirst)
+			.find(matches);
+		if (match) return match;
+		start = end;
+	}
+	return undefined;
 }
 
 /**
@@ -1903,7 +1942,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
 		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
-		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
+		if (query.origin !== undefined && (await readSessionListHeader(file, storage))?.origin !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
@@ -2038,6 +2077,17 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
+ * True when a saved session in `dir` carries exactly `sessionId`: a file named for it, else any file whose header
+ * names it, whatever its name (`current.jsonl`, or a generated name recording another id). A longer header id that
+ * only begins with `sessionId` is another session. Headers are read newest first, up to the first match.
+ */
+async function directoryHoldsSessionId(dir: string, sessionId: string, storage: SessionStorage): Promise<boolean> {
+	if (storage.listFilesSync(dir, `*_${sessionId}.jsonl`).length > 0) return true;
+	const files = storage.listFilesSync(dir, "*.jsonl");
+	return (await findMatchingSessionFile(files, storage, session => session.id === sessionId)) !== undefined;
+}
+
+/**
  * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
  * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
@@ -2049,7 +2099,8 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+	const savedLocally = sessionDir !== undefined && (await directoryHoldsSessionId(sessionDir, sessionId, storage));
+	if (savedLocally) {
 		if (resume !== "never") return "resume";
 	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
 		if (resume === "global") return "resume";

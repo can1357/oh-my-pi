@@ -2,7 +2,8 @@
  * Caller-chosen session ids (`--session-id`, RPC `new_session.sessionId`): the id names the new session, and an id
  * that is malformed or that a session already carries is refused before anything changes.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -16,6 +17,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
@@ -46,6 +48,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const manager of opened.splice(0)) await manager.close();
+	vi.restoreAllMocks();
 	temp.removeSync();
 });
 
@@ -62,6 +65,27 @@ async function launch(overrides: Partial<Args>): Promise<SessionManager> {
 	if (!manager) throw new Error("expected a session manager");
 	opened.push(manager);
 	return manager;
+}
+
+/** Writes a saved session `name` in `dir` whose header carries `id`, with `content` as its title and one turn. */
+async function savedSession(dir: string, name: string, id: string, content = name): Promise<string> {
+	const file = path.join(dir, name);
+	await Bun.write(
+		file,
+		`${serializeTitleSlot({ title: content, updatedAt: "2025-02-01T00:00:00Z" })}${[
+			{ type: "session", version: 3, id, timestamp: "2025-02-01T00:00:00Z", cwd },
+			{
+				type: "message",
+				id: "00000001",
+				parentId: null,
+				timestamp: "2025-02-01T00:00:01Z",
+				message: { role: "user", content, timestamp: 1 },
+			},
+		]
+			.map(entry => JSON.stringify(entry))
+			.join("\n")}\n`,
+	);
+	return file;
 }
 
 describe("--session-id", () => {
@@ -117,6 +141,24 @@ describe("--session-id", () => {
 			label: "a --no-session session under an id a saved session carries",
 			arrange: async () => {
 				await saveUnder(ID);
+				return { noSession: true };
+			},
+			sessionId: ID,
+			message: taken,
+		},
+		{
+			label: "a --fork into an id a local current.jsonl carries",
+			arrange: async () => {
+				await savedSession(sessionDir, "current.jsonl", ID);
+				return { fork: await saveUnder(OTHER_ID) };
+			},
+			sessionId: ID,
+			message: taken,
+		},
+		{
+			label: "a --no-session session under an id a local current.jsonl carries",
+			arrange: async () => {
+				await savedSession(sessionDir, "current.jsonl", ID);
 				return { noSession: true };
 			},
 			sessionId: ID,
@@ -182,6 +224,92 @@ describe("--session-id project lookup", () => {
 		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
 		expect(reopened.getSessionFile()).toBe(file);
 	});
+
+	it("--session-id prefers local current.jsonl without listing other projects", async () => {
+		const local = await savedSession(sessionDirForCwd(cwd), "current.jsonl", ID, "local conversation");
+		const other = temp.join("other");
+		await fsp.mkdir(other);
+		await savedSession(sessionDirForCwd(other), `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID, "other copy");
+		const listed = vi.spyOn(fs.promises, "readdir");
+
+		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
+		expect(reopened.getSessionFile()).toBe(local);
+		expect(reopened.getEntries()).toMatchObject([{ message: { content: "local conversation" } }]);
+		expect(
+			listed.mock.calls
+				.filter(([, options]) => typeof options === "object" && options?.withFileTypes === true)
+				.map(([dir]) => String(dir)),
+		).not.toContain(path.dirname(sessionDirForCwd(cwd)));
+	});
+
+	it("reopens an id held only in local current.jsonl instead of creating a duplicate", async () => {
+		const local = await savedSession(sessionDir, "current.jsonl", ID);
+
+		const reopened = await launch({ sessionId: ID });
+		const file = reopened.getSessionFile();
+		const entries = reopened.getEntries();
+		await persistAndClose(reopened);
+		expect((await fsp.readdir(sessionDir)).filter(name => name.endsWith(".jsonl"))).toEqual(["current.jsonl"]);
+		expect(file).toBe(local);
+		expect(entries).toHaveLength(1);
+	});
+
+	it("reopens an id a local generated file named for another id holds instead of creating a duplicate", async () => {
+		const misnamed = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${OTHER_ID}.jsonl`, ID);
+
+		const reopened = await launch({ sessionId: ID });
+		const file = reopened.getSessionFile();
+		const entries = reopened.getEntries();
+		await persistAndClose(reopened);
+		expect((await fsp.readdir(sessionDir)).filter(name => name.endsWith(".jsonl"))).toEqual([
+			path.basename(misnamed),
+		]);
+		expect(file).toBe(misnamed);
+		expect(entries).toHaveLength(1);
+	});
+
+	it("starts a new session when a local header carries a longer id that only begins with the id", async () => {
+		const local = await savedSession(sessionDir, "current.jsonl", `${ID}-copy`);
+		const before = await Bun.file(local).text();
+
+		const created = await launch({ sessionId: ID });
+		expect(created.getSessionId()).toBe(ID);
+		expect(path.basename(created.getSessionFile()!)).toEndWith(`_${ID}.jsonl`);
+		expect(await Bun.file(local).text()).toBe(before);
+	});
+
+	it("reopens an id saved in the project's legacy session directory instead of creating a duplicate", async () => {
+		const bucket = sessionDirForCwd(cwd);
+		const legacyName = `--${path
+			.resolve(cwd)
+			.replace(/^[/\\]/, "")
+			.replace(/[/\\:]/g, "-")}--`;
+		await savedSession(path.join(path.dirname(bucket), legacyName), "current.jsonl", ID);
+
+		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
+		const file = reopened.getSessionFile();
+		const entries = reopened.getEntries();
+		await persistAndClose(reopened);
+		expect((await fsp.readdir(bucket)).filter(name => name.endsWith(".jsonl"))).toEqual(["current.jsonl"]);
+		expect(file).toBe(path.join(bucket, "current.jsonl"));
+		expect(entries).toHaveLength(1);
+	});
+
+	it("--session-id keeps global mtime order and explicit-directory exclusions", async () => {
+		const other = temp.join("other");
+		const newest = temp.join("newest");
+		await fsp.mkdir(other);
+		await fsp.mkdir(newest);
+		const named = await savedSession(sessionDirForCwd(other), `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const current = await savedSession(sessionDirForCwd(newest), "current.jsonl", ID, "newest global copy");
+		await fsp.utimes(named, 1, 1);
+		await fsp.utimes(current, 2, 2);
+
+		await expect(launch({ sessionId: ID })).rejects.toThrow(`Session id ${ID} is already in use.`);
+		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
+		expect(reopened.getSessionFile()).toBe(current);
+		expect(reopened.getEntries()).toMatchObject([{ message: { content: "newest global copy" } }]);
+	});
 });
 
 describe("RPC new_session sessionId", () => {
@@ -236,6 +364,18 @@ describe("RPC new_session sessionId", () => {
 			SessionIdError,
 		);
 		expect(session.sessionId).toBe(ID);
+		expect(session.sessionFile).toBe(sessionFile);
+		expect(session.messages).toHaveLength(1);
+	});
+
+	it("refuses an id a saved current.jsonl in its directory carries, and keeps the current session", async () => {
+		await savedSession(sessionDir, "current.jsonl", ID);
+		const session = liveSession();
+		const sessionId = session.sessionId;
+		const sessionFile = session.sessionFile;
+		const change = handleRpcSessionChange(session, { type: "new_session", sessionId: ID });
+		await expect(change).rejects.toBeInstanceOf(SessionIdError);
+		expect(session.sessionId).toBe(sessionId);
 		expect(session.sessionFile).toBe(sessionFile);
 		expect(session.messages).toHaveLength(1);
 	});
