@@ -2002,6 +2002,35 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
+	test("sends V2 tools without forcing a tool choice an ordinary turn leaves unset", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
+
+		await runCompact(preparation, model, { fetch, tools } as SummaryOptions);
+
+		expect(requests[0]?.body.tools).toHaveLength(1);
+		expect(requests[0]?.body).not.toHaveProperty("tool_choice");
+	});
+
+	test("replays saved V2 history without the compaction item's output id", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			compactionSse({ type: "compaction", id: `cmp_${attempt}`, encrypted_content: `enc-${attempt}` }),
+		);
+
+		const first = await runCompact(preparation, model, { fetch });
+		await runCompact(
+			{ ...preparation, previousSummary: first.summary, previousPreserveData: first.preserveData },
+			model,
+			{ fetch },
+		);
+
+		const replayed = requests[1]?.body.input?.find(item => item.encrypted_content === "enc-1");
+		expect(replayed).toMatchObject({ type: "compaction", encrypted_content: "enc-1" });
+		expect(replayed).not.toHaveProperty("id");
+	});
+
 	test("falls back from V2 to V1 when the host cannot build the live context", async () => {
 		const { model, preparation } = protocolCase("v2");
 		const { fetch, requests } = recordFetch();

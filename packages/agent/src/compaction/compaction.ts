@@ -37,7 +37,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
-	stripOpenAIResponsesInternalMetadataForReplay,
+	sanitizeOpenAIResponsesHistoryItemsForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -1778,18 +1778,22 @@ function buildOpenAiResponsesCompactionInput(
 		includeThinkingSignatures: true,
 		repairOrphanOutputs: true,
 	});
+	// The previous compaction's replacement history holds output items as the API
+	// sent them; replay them as an ordinary turn does (output ids dropped).
+	const previousInput = previousReplacementHistory
+		? sanitizeOpenAIResponsesHistoryItemsForReplay(previousReplacementHistory, {
+				supportsImageDetailOriginal: openAiCompatSupportsImageDetailOriginal(model),
+				supportsComputerUse: model.supportsComputerUse === true,
+			})
+		: [];
 	const nativeInput: Array<Record<string, unknown>> = [];
-	for (const item of input) {
+	for (const item of [...previousInput, ...input]) {
 		if (!isRecord(item)) {
 			throw new Error("OpenAI Responses compaction input contains a non-object item");
 		}
 		nativeInput.push(item);
 	}
-	// The previous compaction's replacement history holds output items as the API sent them.
-	const previousInput = previousReplacementHistory?.map(item => stripOpenAIResponsesInternalMetadataForReplay(item));
-	return stripOpenAIResponsesOutputOnlyStatusesForReplay(
-		previousInput ? [...previousInput, ...nativeInput] : nativeInput,
-	);
+	return stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput);
 }
 
 /**
