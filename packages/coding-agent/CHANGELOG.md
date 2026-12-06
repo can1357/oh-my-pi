@@ -16,6 +16,8 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed the bash trace view repeating a variable once per run of the same assignment (a command prefix in a loop, a function called in many subshells); each row now shows its latest value ([#22057](https://github.com/can1357/oh-my-pi/pull/22057) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran ([#22055](https://github.com/can1357/oh-my-pi/pull/22055) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed the startup "What's New" notes showing in Tern as monospace terminal rows marked `fallback`; they now show as a card with a foldable section per category
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 - `wait` no longer reports a job that finished just before its window ran out as both completed and still running ([#21991](https://github.com/can1357/oh-my-pi/pull/21991) by [@abilliontokens](https://github.com/abilliontokens))
