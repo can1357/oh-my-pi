@@ -5,6 +5,11 @@
 ### Removed
 
 - Removed the `prompt-cache-lookback` catalog rule and `resolvePromptCacheLookback()`; nothing reads them now that normal turns never rewrite sent messages ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+### Fixed
+
+- Fixed Claude models behind a LiteLLM proxy getting no prompt caching: requests now carry Anthropic `cache_control` breakpoints, which the proxy forwards ([#19927](https://github.com/can1357/oh-my-pi/pull/19927) by [@cassfij](https://github.com/cassfij))
+
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

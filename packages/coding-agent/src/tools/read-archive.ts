@@ -82,6 +82,7 @@ export async function readArchive(
 	readPdfPage: (options: PdfPageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	readImage: (options: ArchiveImageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedArchivePath;
@@ -182,6 +183,7 @@ export async function readArchive(
 			details: resultDetails,
 			sourcePath,
 			entityLabel,
+			programmatic,
 			immutable: true,
 		});
 		const firstText = result.content.find((part): part is TextContent => part.type === "text");
@@ -227,7 +229,7 @@ export async function readArchive(
 	}
 	if (jsonSelector) {
 		const target = { absolutePath: memberPath, content: text, selector: jsonSelector, suffixResolution };
-		return readJson(session, target, lineSelector, signal);
+		return readJson(session, target, lineSelector, signal, programmatic);
 	}
 	return readInMemory(text, details, absolutePath, "archive entry");
 }

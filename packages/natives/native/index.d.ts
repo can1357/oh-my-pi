@@ -5695,7 +5695,18 @@ export declare function vcsDiscoverForDisplay(dir: string): VcsRepo | null
 export declare function vcsGitClone(url: string, target: string, options: VcsCloneOptions, signal?: unknown | undefined | null): Promise<void>
 
 /** Discover the Git checkout containing a directory. */
-export declare function vcsGitDiscover(dir: string): VcsGitRepo | null
+export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
+
+/** Git discovery options. */
+export interface VcsGitDiscoverOptions {
+  /**
+   * Stop at a git directory (a bare repository, or a `.git` directory) the
+   * walk reaches, as git does, instead of climbing to an enclosing checkout.
+   * The repository found that way has no work tree: use it only for
+   * operations that need none, such as `worktreeAdd`.
+   */
+  gitDirs?: boolean
+}
 
 /** Discover Git metadata without opening the repository. */
 export declare function vcsGitRepoInfo(dir: string): VcsGitRepoInfo | null

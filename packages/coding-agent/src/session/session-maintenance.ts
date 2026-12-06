@@ -114,6 +114,7 @@ import {
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	stripImagesFromMessage,
+	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
@@ -427,6 +428,8 @@ type CompactionProjectionArgs = {
 	details?: unknown;
 	method?: CompactionMethod;
 	providerReplayThroughEntryId?: string;
+	/** The message the commit appends right after the compaction entry (the eval runtime snapshot), counted as part of the rebuilt context. */
+	followingMessage?: CustomMessage;
 };
 
 /** One background speculative-compaction run and (once resolved) its armed result. */
@@ -585,8 +588,8 @@ export interface SessionMaintenanceHost {
 	buildDisplaySessionContext(model?: Model): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
-	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
-	persistEvalStateContext(): void;
+	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
+	evalStateContextMessage(): CustomMessage | undefined;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
@@ -3105,6 +3108,10 @@ export class SessionMaintenance {
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
 		const reclaimed = this.#reclaimStaleToolResultsAtCompaction(args.firstKeptEntryId, args.preserveData);
+		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
+		// correction of the entry would rewrite the whole session file.
+		const evalStateContext = this.#host.evalStateContextMessage();
+		const projectionArgs = { ...args, followingMessage: evalStateContext };
 		let entryId: string;
 		try {
 			entryId = this.#host.sessionManager.appendCompaction(
@@ -3120,14 +3127,15 @@ export class SessionMaintenance {
 					providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 					tokensAfter:
 						isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-							? this.#projectExperimentalContextRolloverTokens(args)
-							: this.#projectCompactedContextTokens(args),
+							? this.#projectExperimentalContextRolloverTokens(projectionArgs)
+							: this.#projectCompactedContextTokens(projectionArgs),
 				},
 			);
 		} catch (error) {
 			reclaimed?.undo();
 			throw error;
 		}
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		if (reclaimed) {
 			try {
 				await this.#host.sessionManager.rewriteEntries();
@@ -3139,7 +3147,6 @@ export class SessionMaintenance {
 				});
 			}
 		}
-		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
@@ -4894,7 +4901,8 @@ export class SessionMaintenance {
 					blocks,
 				},
 			);
-			return nonMessageTokens + this.#countProjectedMessages([summaryMessage]);
+			const following = args.followingMessage ? [args.followingMessage] : [];
+			return nonMessageTokens + this.#countProjectedMessages([summaryMessage, ...following]);
 		}
 		const pending: CompactionEntry = {
 			type: "compaction",
@@ -4910,7 +4918,16 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
-		const projected = [...branch, pending];
+		const projected: SessionEntry[] = [...branch, pending];
+		if (args.followingMessage) {
+			projected.push({
+				type: "message",
+				id: `${pending.id}:following`,
+				parentId: pending.id,
+				timestamp: pending.timestamp,
+				message: args.followingMessage,
+			});
+		}
 		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
@@ -5510,6 +5527,7 @@ export class SessionMaintenance {
 		let result: snapcompact.CompactionResult | undefined;
 		let rebuilt: snapcompact.Archive | undefined;
 		let tokensAfter = 0;
+		let evalStateContext: CustomMessage | undefined;
 		for (let render = 0; render < 3; render++) {
 			try {
 				result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames, includeThinking);
@@ -5520,6 +5538,9 @@ export class SessionMaintenance {
 				return undefined;
 			}
 			if (signal.aborted) return undefined;
+			// The note appended right after the rebuilt entry, counted below; built after each render, since a
+			// kernel can exit while one runs.
+			evalStateContext = this.#host.evalStateContextMessage();
 			rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 			if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
 			if (band !== undefined) {
@@ -5530,6 +5551,7 @@ export class SessionMaintenance {
 					tokensBefore: result.tokensBefore,
 					firstKeptEntryId: result.firstKeptEntryId,
 					preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+					followingMessage: evalStateContext,
 				});
 				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
 			}
@@ -5539,6 +5561,7 @@ export class SessionMaintenance {
 				tokensBefore: result.tokensBefore,
 				firstKeptEntryId: result.firstKeptEntryId,
 				preserveData: result.preserveData,
+				followingMessage: evalStateContext,
 			});
 			// A reader of the archive's text reads more per frame than the frame's planned price when the middle
 			// foveates into the denser companion shape or the text tokenizes densely (CJK): render again (at most
@@ -5568,7 +5591,7 @@ export class SessionMaintenance {
 				tokensAfter,
 			},
 		);
-		this.#host.persistEvalStateContext();
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		this.#failedRemoteSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -7333,6 +7356,8 @@ export class SessionMaintenance {
 		let noProgressDeadEnd = false;
 		let retryFits = false;
 		let hasHeadroom = false;
+		// The committed entry already counts the context it commits; only a rescue tier changes that context.
+		let rescueRan = false;
 
 		if (willRetry) {
 			if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
@@ -7344,6 +7369,7 @@ export class SessionMaintenance {
 			// so use the looser fit budget.
 			retryFits = this.#compactionCreatedRetryFit();
 			if (!retryFits) {
+				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedRetryFit(),
@@ -7363,6 +7389,7 @@ export class SessionMaintenance {
 			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom) {
+				rescueRan = true;
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					pendingTokens,
@@ -7375,13 +7402,13 @@ export class SessionMaintenance {
 		}
 
 		if (
+			rescueRan &&
 			savedCompactionEntry &&
 			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
 		) {
-			const postRescueTokensAfter =
-				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-					? this.#projectExperimentalContextRolloverTokens(args)
-					: this.#projectCompactedContextTokens(args);
+			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
+			// eval state note appended after the entry when the compaction keeps no tail.
+			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
 				await this.#host.sessionManager.rewriteEntries();
