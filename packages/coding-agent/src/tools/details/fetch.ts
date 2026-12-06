@@ -24,6 +24,16 @@ export function repairCollapsedScheme(value: string): string {
 	return m ? `${m[1]}://${value.slice(m[0].length)}` : value;
 }
 
+/**
+ * The absolute URL `readPath` names when `read` takes it as a URL (an `http(s)` scheme, possibly collapsed, or a
+ * scheme-less `www.` host, which reads over `https`), else null. Read selectors are not peeled: query values stay whole.
+ */
+export function readUrlHref(readPath: string): string | null {
+	const repaired = repairCollapsedScheme(readPath);
+	if (!isReadableUrlPath(repaired)) return null;
+	return /^https?:\/\//i.test(repaired) ? repaired : `https://${repaired}`;
+}
+
 /** Recognize a valid raw, tail, or line-range URL selector token. */
 function isUrlSelectorToken(token: string): boolean {
 	if (token.toLowerCase() === "raw") return true;
