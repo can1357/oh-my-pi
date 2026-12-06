@@ -25,6 +25,8 @@ pub enum NotebookError {
 	MissingCells { display: String },
 	#[error("Invalid notebook cell {index} in {display}")]
 	InvalidCell { index: usize, display: String },
+	#[error("Cannot convert cell {index} to code in {display}: it contains attachments.")]
+	CodeCellAttachments { index: usize, display: String },
 	#[error(
 		"Invalid notebook editable representation for {display}: expected first line to be \"# %% \
 		 [code] cell:0\", \"# %% [markdown] cell:0\", or \"# %% [raw] cell:0\"."
@@ -299,10 +301,12 @@ pub fn apply_notebook_editable_text(
 	for parsed in parsed_cells {
 		let original = parsed
 			.cell_index
-			.filter(|index| *index < original_cells.len() && used_original_cells.insert(*index))
-			.map(|index| &original_cells[index]);
-		if let Some(original) = original {
-			let mut cell = original.as_object().expect("validated cell").clone();
+			.filter(|index| *index < original_cells.len() && used_original_cells.insert(*index));
+		if let Some(index) = original {
+			let mut cell = original_cells[index]
+				.as_object()
+				.expect("validated cell")
+				.clone();
 			cell.insert("cell_type".into(), Value::String(parsed.cell_type.as_str().into()));
 			cell.insert(
 				"source".into(),
@@ -314,6 +318,14 @@ pub fn apply_notebook_editable_text(
 				),
 			);
 			if parsed.cell_type == NotebookCellType::Code {
+				if let Some(attachments) = cell.shift_remove("attachments")
+					&& !attachments.as_object().is_some_and(Map::is_empty)
+				{
+					return Err(NotebookError::CodeCellAttachments {
+						index,
+						display: display.to_owned(),
+					});
+				}
 				if cell.get("execution_count").is_none_or(Value::is_null) {
 					cell.insert("execution_count".into(), Value::Null);
 				}
@@ -621,6 +633,29 @@ mod tests {
 			.parse::<f64>()
 			.unwrap();
 		assert_eq!(coefficient.to_bits(), 1e-23_f64.to_bits());
+	}
+
+	#[test]
+	fn rejects_converting_an_attachment_bearing_cell_to_code() {
+		let original = r#"{"cells":[{"id":"a","cell_type":"markdown","metadata":{},"source":"![sample](attachment:a.txt)","attachments":{"a.txt":{"text/plain":"sample"}}}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+		let code = "# %% [code] cell:0\npass";
+		let result = serialize_edited_notebook_text(Some(original), code, "notes.ipynb");
+		assert!(matches!(result, Err(NotebookError::CodeCellAttachments { index: 0, .. })));
+
+		let raw = "# %% [raw] cell:0\nplain text";
+		let saved = serialize_edited_notebook_text(Some(original), raw, "notes.ipynb").unwrap();
+		let notebook: Value = serde_json::from_str(&saved).unwrap();
+		assert_eq!(notebook["cells"][0]["attachments"]["a.txt"]["text/plain"], "sample");
+	}
+
+	#[test]
+	fn converts_cell_with_empty_attachment_map_without_leaving_it_in_code() {
+		let original = r#"{"cells":[{"id":"a","cell_type":"markdown","metadata":{},"source":"","attachments":{}}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+		let code = "# %% [code] cell:0\npass";
+		let saved = serialize_edited_notebook_text(Some(original), code, "notes.ipynb").unwrap();
+		let notebook: Value = serde_json::from_str(&saved).unwrap();
+		assert_eq!(notebook["cells"][0]["cell_type"], "code");
+		assert!(notebook["cells"][0].get("attachments").is_none());
 	}
 
 	#[test]
