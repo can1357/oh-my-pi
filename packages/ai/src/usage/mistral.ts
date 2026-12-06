@@ -40,7 +40,7 @@ function optionalBoolean(value: unknown): boolean | undefined {
 function planTitle(subscription: unknown): string | undefined {
 	if (!isRecord(subscription)) return undefined;
 	if (subscription.enterprise === true) return "Enterprise";
-	const name = typeof subscription.plan_name === "string" ? subscription.plan_name.trim() : "";
+	const name = sanitizeCode(subscription.plan_name);
 	return name ? (PLAN_TITLES[name.toUpperCase()] ?? name) : undefined;
 }
 
@@ -177,7 +177,9 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const plan = planTitle(subscription);
 	if (plan) metadata.subscriptionPlan = plan;
 	// The billing payloads carry no workspace identity; `whoami.customer_id`
-	// does, so same-workspace keys dedupe into one shared budget.
+	// does, so same-workspace keys dedupe into one shared budget. whoami lives
+	// on the shared console origin: a proxy deployment degrades to an
+	// identity-less report, not an error.
 	const customerId = isRecord(whoami) ? sanitizeCode(whoami.customer_id) : undefined;
 	if (customerId) metadata.accountId = customerId;
 

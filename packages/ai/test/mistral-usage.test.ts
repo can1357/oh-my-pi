@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import type { UsageFetchContext } from "../src/usage";
 import { mistralUsageProvider } from "../src/usage/mistral";
 
 // Live `/v1/billing/*` answer shape for a Mistral Education (EDU) plan key.
