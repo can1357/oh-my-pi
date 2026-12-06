@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- On Windows, GitHub `@` mention lookups now run from the Git workspace root instead of the subdirectory OMP was opened in, so background `gh` queries no longer keep that subdirectory busy when it is deleted or moved. ([#21708](https://github.com/can1357/oh-my-pi/pull/21708) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
