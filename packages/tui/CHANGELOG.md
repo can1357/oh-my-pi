@@ -8,6 +8,7 @@
 
 - Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
 - Fixed the mouse wheel recalling composer history instead of scrolling the terminal in inline sessions on terminals that honor alternate scroll (DEC 1007) on the normal screen, such as Kaku: it is now set only while the alternate screen is up ([#21897](https://github.com/can1357/oh-my-pi/issues/21897))
+- Fixed `/resume` transcripts rendering empty when Tern dropped frames containing lone surrogate escapes; outbound TSP bodies now rewrite unpaired `\udXXX` escapes to `\ufffd` on the wire ([#21891](https://github.com/can1357/oh-my-pi/issues/21891), [#21914](https://github.com/can1357/oh-my-pi/pull/21914) by [@koeria](https://github.com/koeria))
 
 ## [19.4.5] - 2026-12-05
 
