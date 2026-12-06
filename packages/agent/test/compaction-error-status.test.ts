@@ -199,7 +199,7 @@ const compactNatively = (model: Model) =>
 			maxTokens: 1024,
 		},
 		undefined,
-		{},
+		{ telemetry: undefined },
 	).catch((error: unknown) => {
 		throw new NativeCompactionError(error);
 	});
