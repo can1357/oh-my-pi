@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote compaction through Amazon Bedrock keeps retrying a connection dropped before any response, under the new upload-progress error ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
