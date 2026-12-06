@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { extractFlatShellCommandSegments, tokenizeShellSegments } from "./shell-tokenize";
 
 const SHELL_EXPANSION = /[$`~*?[\]{}<>]/;
@@ -7,7 +10,21 @@ function shellQuote(value: string): string {
 	return BARE_SAFE.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-function rewriteSegment(text: string, ompCmd: readonly string[]): string | undefined {
+/**
+ * Whether `dir` is inside a checkout with a work tree to clone. Discovery walks past a git directory
+ * (a bare repository) into an enclosing checkout, so `dir` and its ancestors up to the checkout root
+ * must not be one.
+ */
+function isCheckout(dir: string): boolean {
+	const root = vcs.git(dir)?.info().repoRoot;
+	if (!root) return false;
+	for (let current = dir; ; current = path.dirname(current)) {
+		if (["HEAD", "objects", "refs"].every(entry => fs.existsSync(path.join(current, entry)))) return false;
+		if (current === root || current === path.dirname(current)) return true;
+	}
+}
+
+function rewriteSegment(text: string, ompCmd: readonly string[], shellCwd: string): string | undefined {
 	if (SHELL_EXPANSION.test(text)) return undefined;
 	const tokenLists = tokenizeShellSegments(text);
 	if (tokenLists.length !== 1) return undefined;
@@ -42,6 +59,7 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 		else return undefined;
 	}
 	if (positionals.length < 1 || positionals.length > 2) return undefined;
+	if (!isCheckout(path.resolve(shellCwd, cwd ?? "."))) return undefined;
 
 	const argv = [...ompCmd, "worktree", "add"];
 	if (cwd) argv.push("-C", cwd);
@@ -52,19 +70,18 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 	return argv.map(shellQuote).join(" ");
 }
 
-/** Route supported `git worktree add` segments through omp (clone-first materialization); anything else is left to git. */
-export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]): string {
+/**
+ * Route a supported `git worktree add` run from `shellCwd` through omp (clone-first materialization).
+ * Only the first command qualifies: earlier commands can change the directory or git environment it
+ * runs in. Anything else, including targets that are not checkouts, is left to git.
+ */
+export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[], shellCwd: string): string {
 	const segments = extractFlatShellCommandSegments(command);
 	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) return command;
 
-	let cursor = 0;
-	let result = "";
-	for (const segment of segments) {
-		const start = command.indexOf(segment.text, cursor);
-		if (start < 0) return command;
-		result += command.slice(cursor, start);
-		result += rewriteSegment(segment.text, ompCmd) ?? segment.text;
-		cursor = start + segment.text.length;
-	}
-	return result + command.slice(cursor);
+	const first = segments[0].text;
+	const start = command.indexOf(first);
+	const rewritten = start < 0 ? undefined : rewriteSegment(first, ompCmd, shellCwd);
+	if (rewritten === undefined) return command;
+	return command.slice(0, start) + rewritten + command.slice(start + first.length);
 }
