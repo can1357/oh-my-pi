@@ -722,7 +722,7 @@ type SamplingOptions = Pick<
  * Strip unsupported sampling options before dispatching to an adapter or gateway.
  * The model can reject all sampling overrides, or its route can allow only particular knobs.
  */
-function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
+export function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
 	if (
 		options.temperature === undefined &&
 		options.topP === undefined &&
