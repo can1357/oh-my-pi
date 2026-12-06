@@ -38,12 +38,17 @@ async fn pkill_accepts_platform_signal_names() {
 	let signal = "WINCH";
 	let dir = tempfile::tempdir().expect("signal test directory");
 	let ready = dir.path().join("ready");
-	let script = format!("trap '' {signal}; : > \"$1\"; while :; do sleep 0.05; done");
+	// The child reads its stdin to end of file, whose write end only the test
+	// holds: it ends when the test lets it go, or with the test process,
+	// however that ends (a loop of sleeps would outlive a killed test).
+	let script = format!("trap '' {signal}; : > \"$1\"; while read -r _; do :; done");
 	let mut command = Command::new("sh");
 	command
 		.args(["-c", &script, "sh", ready.to_str().expect("utf8 ready path")])
+		.stdin(std::process::Stdio::piped())
 		.kill_on_drop(true);
 	let mut child = command.spawn().expect("signal test process");
+	let gate = child.stdin.take().expect("the child's stdin");
 	let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
 	time::timeout(Duration::from_secs(2), async {
 		while !ready.exists() {
@@ -55,7 +60,7 @@ async fn pkill_accepts_platform_signal_names() {
 
 	let (result, _) = execute_captured(format!("pkill -{signal} -p {pid}")).await;
 	let still_running = child.try_wait().expect("signal child status").is_none();
-	let _ = child.start_kill();
+	drop(gate);
 	let _ = child.wait().await;
 	assert_eq!(result.exit_code, Some(0));
 	assert!(still_running, "{signal} should be ignored by the test process");
@@ -155,18 +160,23 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	let pidfile = files.path().join("service.pid");
 	let ready = files.path().join("locked");
 	let pid_arg = pid.to_string();
+	// The locker holds the lock until end of file on its stdin, whose write
+	// end only the test holds: closed after the locked `pgrep`, however long
+	// that takes, or by the kernel when the test process ends.
 	let mut locker = Command::new("python3")
 		.args([
 			"-c",
-			"import fcntl,pathlib,sys,time; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
+			"import fcntl,pathlib,sys; f=open(sys.argv[1],'w'); f.write(sys.argv[2]+'\\n'); \
 			 f.flush(); fcntl.lockf(f,fcntl.LOCK_EX); pathlib.Path(sys.argv[3]).touch(); \
-			 time.sleep(30)",
+			 sys.stdin.buffer.read()",
 			pidfile.to_str().expect("utf8 pidfile"),
 			&pid_arg,
 			ready.to_str().expect("utf8 ready path"),
 		])
+		.stdin(std::process::Stdio::piped())
 		.spawn()
 		.expect("pidfile locker");
+	let gate = locker.stdin.take().expect("the locker's stdin");
 	let ready_result = time::timeout(Duration::from_secs(2), async {
 		while !ready.exists() {
 			time::sleep(Duration::from_millis(10)).await;
@@ -184,14 +194,15 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 	let command =
 		format!("pgrep -L -F {} -x {name}", quote_arg(pidfile.to_str().expect("utf8 pidfile")));
 	let (locked_result, locked_output) = execute_captured(command.clone()).await;
-	let _ = locker.start_kill();
-	let _ = locker.wait().await;
+	drop(gate);
+	let locker_status = locker.wait().await.expect("the locker's exit");
 	let (unlocked_result, unlocked_output) = execute_captured(command).await;
 	let _ = child.start_kill();
 	let _ = child.wait().await;
 
-	assert_eq!(locked_result.exit_code, Some(0));
+	assert_eq!(locked_result.exit_code, Some(0), "{locked_output:?}");
 	assert_eq!(locked_output, format!("{pid}\n"));
+	assert!(locker_status.success(), "the locker ends at its stdin's end: {locker_status:?}");
 	assert_eq!(unlocked_result.exit_code, Some(3));
 	assert!(unlocked_output.contains("is not locked"), "{unlocked_output:?}");
 }
@@ -212,6 +223,9 @@ async fn pkill_signals_every_matching_process() {
 	wait_for_process_name(second_pid, &name).await;
 
 	let (result, output) = execute_captured(format!("pkill -TERM -x {name}")).await;
+	// `wait` closes a child's stdin, and a sleeper ends at its stdin's end:
+	// the test holds both, so only pkill's TERM can end the children here.
+	let _stdins = (first.stdin.take(), second.stdin.take());
 	let statuses =
 		time::timeout(Duration::from_secs(2), async { tokio::join!(first.wait(), second.wait()) })
 			.await;
@@ -622,14 +636,18 @@ async fn builtins_upstream_of_closed_pipe_are_silent_and_exit_141() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
-	let mut first = Command::new("sleep")
-		.arg("30")
+	// Each `cat` reads its stdin to end of file, whose write end only the test
+	// holds: it ends at the kill, or with the test process, however that
+	// ends. The test holds both stdins, as `wait` would close them.
+	let mut first = Command::new("cat")
+		.stdin(std::process::Stdio::piped())
 		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
+		.expect("first cat");
+	let mut second = Command::new("cat")
+		.stdin(std::process::Stdio::piped())
 		.spawn()
-		.expect("second sleep");
+		.expect("second cat");
+	let _stdins = (first.stdin.take(), second.stdin.take());
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
 	let (mut session, stdio) = kill_test_context().await;
@@ -669,15 +687,21 @@ async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 async fn kill_builtin_defaults_to_sigterm() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let ready = dir.path().join("ready");
+	// The child reads its stdin to end of file, whose write end only the test
+	// holds, so it ends with the test process however that ends; `sh` runs
+	// the TERM trap during the read. The test holds the stdin, as `wait`
+	// would close it.
 	let mut child = Command::new("sh")
 		.args([
 			"-c",
-			"trap 'exit 42' TERM; : > \"$1\"; while :; do :; done",
+			"trap 'exit 42' TERM; : > \"$1\"; while read -r _; do :; done",
 			"sh",
 			ready.to_str().expect("utf8 path"),
 		])
+		.stdin(std::process::Stdio::piped())
 		.spawn()
 		.expect("trapping child");
+	let _stdin = child.stdin.take();
 	let pid = child.id().expect("child pid");
 	let ready_result = time::timeout(Duration::from_secs(5), async {
 		while !ready.exists() {
@@ -717,14 +741,19 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let group_ready = dir.path().join("group-ready");
 	let plain_ready = dir.path().join("plain-ready");
+	// Each child reads its stdin to end of file, whose write end only the
+	// test holds, so it ends with the test process however that ends; `sh`
+	// runs the TERM trap during the read. The test holds both stdins, as
+	// `wait` would close them.
 	let spawn_trapping = |ready: &std::path::Path, own_group: bool| {
 		let mut cmd = Command::new("sh");
 		cmd.args([
 			"-c",
-			"trap 'exit 42' TERM; : > \"$1\"; while :; do sleep 0.05; done",
+			"trap 'exit 42' TERM; : > \"$1\"; while read -r _; do :; done",
 			"sh",
 			ready.to_str().expect("utf8 path"),
 		]);
+		cmd.stdin(std::process::Stdio::piped());
 		if own_group {
 			// pgid becomes this child's own pid, so `-pid` addresses the group.
 			cmd.process_group(0);
@@ -734,6 +763,7 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 
 	let mut group_child = spawn_trapping(&group_ready, true);
 	let mut plain_child = spawn_trapping(&plain_ready, false);
+	let _stdins = (group_child.stdin.take(), plain_child.stdin.take());
 	let group_pid = group_child.id().expect("group pid");
 	let plain_pid = plain_child.id().expect("plain pid");
 
@@ -784,21 +814,25 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let default_ready = dir.path().join("default-ready");
 	let named_ready = dir.path().join("named-ready");
+	// As in the test above: each leader ends at its TERM trap or at the end of
+	// its stdin, whose write end only the test holds.
 	let spawn_group_leader = |ready: &std::path::Path| {
 		Command::new("sh")
 			.args([
 				"-c",
-				"trap 'exit 42' TERM; : > \"$1\"; while :; do sleep 0.05; done",
+				"trap 'exit 42' TERM; : > \"$1\"; while read -r _; do :; done",
 				"sh",
 				ready.to_str().expect("utf8 path"),
 			])
 			.process_group(0)
+			.stdin(std::process::Stdio::piped())
 			.spawn()
 			.expect("group leader")
 	};
 
 	let mut default_child = spawn_group_leader(&default_ready);
 	let mut named_child = spawn_group_leader(&named_ready);
+	let _stdins = (default_child.stdin.take(), named_child.stdin.take());
 	let default_pid = default_child.id().expect("default pid");
 	let named_pid = named_child.id().expect("named pid");
 
@@ -1326,14 +1360,17 @@ async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_continues_after_target_failure() {
-	let mut first = Command::new("sleep")
-		.arg("30")
+	// As in kill_builtin_accepts_numeric_signal_for_multiple_processes: each
+	// `cat` ends at the kill or at the end of its stdin, which the test holds.
+	let mut first = Command::new("cat")
+		.stdin(std::process::Stdio::piped())
 		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
+		.expect("first cat");
+	let mut second = Command::new("cat")
+		.stdin(std::process::Stdio::piped())
 		.spawn()
-		.expect("second sleep");
+		.expect("second cat");
+	let _stdins = (first.stdin.take(), second.stdin.take());
 	let mut stale = Command::new("true").spawn().expect("stale process");
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
