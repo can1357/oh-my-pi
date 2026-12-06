@@ -58,7 +58,7 @@ function patchTool(format = false) {
 }
 
 function stubFormatter(ext: string, format: (name: string, text: string) => Promise<string>): void {
-	vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+	vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["formatter", createFormatter([ext], format)]]);
 	vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
 }

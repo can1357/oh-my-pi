@@ -180,6 +180,7 @@ import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
+import { hasLspConfigProvider } from "./lsp/config";
 import { holdSharedMcp } from "./mcp/host/access";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
@@ -6554,28 +6555,35 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cfgLspLazy.get(settings) ? "available" : "connecting",
 			);
 			lspServers = startupLspServers;
+			const lspWarmupAbort = new AbortController();
+			disposeCallbacks.add(() => lspWarmupAbort.abort());
 			let lspWarmupStarted = false;
 			const startLspWarmup = () => {
-				if (lspWarmupStarted || startupLspServers.length === 0) return;
+				if (
+					lspWarmupStarted ||
+					lspWarmupAbort.signal.aborted ||
+					(startupLspServers.length === 0 && !hasLspConfigProvider())
+				) {
+					return;
+				}
 				lspWarmupStarted = true;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, lspSourcePolicy);
-						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
-						for (const server of startupLspServers) {
-							const next = serversByName.get(server.name);
-							if (!next) continue;
-							server.status = next.status;
-							server.fileTypes = next.fileTypes;
-							server.error = next.error;
-						}
+						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, lspSourcePolicy, {
+							signal: lspWarmupAbort.signal,
+						});
+						if (lspWarmupAbort.signal.aborted) return;
+						// A provider can add or drop servers after provider-less startup discovery,
+						// so reconcile the shared list's membership, not just shared names' statuses.
+						startupLspServers.splice(0, startupLspServers.length, ...result.servers);
 						const event: LspStartupEvent = {
 							type: "completed",
 							servers: result.servers,
 						};
 						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
 					} catch (error) {
+						if (lspWarmupAbort.signal.aborted) return;
 						const errorMessage = error instanceof Error ? error.message : String(error);
 						logger.warn("LSP server warmup failed", { cwd, error: errorMessage });
 						for (const server of startupLspServers) {

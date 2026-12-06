@@ -94,6 +94,7 @@ const ServerParams = type({
 	cwd: "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
+	"fingerprint?": "string",
 });
 const UnitParams = type({
 	command: "string",
@@ -101,6 +102,7 @@ const UnitParams = type({
 	cwd: "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
+	"fingerprint?": "string",
 	spawnEnv: "Record<string, string>",
 });
 const UnreserveParams = type({ scope: { kind: "'project'", dir: "string" }, key: "string", token: "string" });

@@ -1,8 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, pathIsWithinLexical, type WhichOptions } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	isRecord,
+	logger,
+	pathIsWithin,
+	pathIsWithinLexical,
+	ptree,
+	untilAborted,
+	type WhichOptions,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
+import { truncateTailBytes } from "../tools/streaming-output";
+import { throwIfAborted } from "../tools/tool-errors";
 import {
 	type ConfigFileAdapter,
 	type ConfigFileSource,
@@ -12,7 +23,7 @@ import {
 import { BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
-import type { ServerConfig } from "./types";
+import type { ServerCapabilities, ServerConfig } from "./types";
 
 export interface LspConfig {
 	servers: Record<string, ServerConfig>;
@@ -41,6 +52,14 @@ interface NestedServers {
 	candidates: Readonly<Record<string, ServerConfig>>;
 	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
 	external: Map<string, ProjectServers>;
+	/** Names the provider configured, whose command, args or fingerprint must win over defaults. */
+	providerOwned?: ReadonlySet<string>;
+	/** False when a user/provider TypeScript server pair must not be auto-pruned. */
+	skipDefaultTypescriptSelection?: boolean;
+	/** Marker directory each TypeScript definition was activated in. */
+	typescriptServerRoots?: Map<string, string>;
+	/** TypeScript servers each marker directory selected, so another scope's choice cannot leak in. */
+	typescriptSelections?: Map<string, ReadonlySet<string>>;
 }
 
 /** The nested servers a project outside the session cwd has a root marker for, split by whether the binary resolves. */
@@ -63,6 +82,7 @@ interface RawServerConfig extends Partial<ServerConfig> {
 interface NormalizedConfig {
 	servers: Record<string, RawServerConfig>;
 	idleTimeoutMs?: number;
+	disabled?: boolean;
 }
 
 /** Parse a config file as YAML (`.yaml`/`.yml`) or JSON. */
@@ -78,18 +98,15 @@ function normalizeConfig(value: unknown): NormalizedConfig | null {
 	if (!isRecord(value)) return null;
 
 	const idleTimeoutMs = typeof value.idleTimeoutMs === "number" ? value.idleTimeoutMs : undefined;
+	const disabled = value.disabled === true ? true : undefined;
 	const rawServers = value.servers;
 
-	if (isRecord(rawServers)) {
-		return { servers: rawServers as Record<string, RawServerConfig>, idleTimeoutMs };
-	}
-
-	const servers = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "idleTimeoutMs")) as Record<
-		string,
-		RawServerConfig
-	>;
-
-	return { servers, idleTimeoutMs };
+	const servers = (
+		isRecord(rawServers)
+			? rawServers
+			: Object.fromEntries(Object.entries(value).filter(([key]) => key !== "idleTimeoutMs" && key !== "disabled"))
+	) as Record<string, RawServerConfig>;
+	return { servers, idleTimeoutMs, disabled };
 }
 
 function normalizeStringArray(value: unknown): string[] | null {
@@ -103,16 +120,45 @@ function normalizeExtensionToFileTypes(value: unknown): string[] | null {
 	return extensions.length > 0 ? extensions : null;
 }
 
-function normalizeServerConfig(name: string, config: RawServerConfig): ServerConfig | null {
+function normalizeCapabilities(value: unknown): ServerCapabilities | undefined {
+	if (!isRecord(value)) return undefined;
+	const capabilities: ServerCapabilities = {};
+	if (typeof value.flycheck === "boolean") capabilities.flycheck = value.flycheck;
+	if (typeof value.ssr === "boolean") capabilities.ssr = value.ssr;
+	if (typeof value.expandMacro === "boolean") capabilities.expandMacro = value.expandMacro;
+	if (typeof value.runnables === "boolean") capabilities.runnables = value.runnables;
+	if (typeof value.relatedTests === "boolean") capabilities.relatedTests = value.relatedTests;
+	return Object.keys(capabilities).length > 0 ? capabilities : undefined;
+}
+
+function normalizeWorkspaceReadyTimings(value: unknown): ServerConfig["workspaceReadyTimings"] | undefined {
+	if (!isRecord(value)) return undefined;
+	const timings: NonNullable<ServerConfig["workspaceReadyTimings"]> = {};
+	if (typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs)) timings.timeoutMs = value.timeoutMs;
+	if (typeof value.pollMs === "number" && Number.isFinite(value.pollMs)) timings.pollMs = value.pollMs;
+	if (typeof value.settleMs === "number" && Number.isFinite(value.settleMs)) timings.settleMs = value.settleMs;
+	if (typeof value.statusRequestTimeoutMs === "number" && Number.isFinite(value.statusRequestTimeoutMs)) {
+		timings.statusRequestTimeoutMs = value.statusRequestTimeoutMs;
+	}
+	return Object.keys(timings).length > 0 ? timings : undefined;
+}
+
+function normalizeServerConfig(
+	name: string,
+	config: RawServerConfig,
+	options?: { silent?: boolean },
+): ServerConfig | null {
 	const command = typeof config.command === "string" && config.command.length > 0 ? config.command : null;
 	const fileTypes =
 		normalizeStringArray(config.fileTypes) ?? normalizeExtensionToFileTypes(config.extensionToLanguage);
 	const rootMarkers = normalizeStringArray(config.rootMarkers) ?? (config.extensionToLanguage ? ["."] : null);
 	const languageId =
 		typeof config.languageId === "string" && config.languageId.length > 0 ? config.languageId : undefined;
+	const fingerprint =
+		typeof config.fingerprint === "string" && config.fingerprint.length > 0 ? config.fingerprint : undefined;
 
 	if (!command || !fileTypes || !rootMarkers) {
-		logger.warn("Ignoring invalid LSP server config (missing required fields).", { name });
+		if (!options?.silent) logger.warn("Ignoring invalid LSP server config (missing required fields).", { name });
 		return null;
 	}
 
@@ -124,15 +170,32 @@ function normalizeServerConfig(name: string, config: RawServerConfig): ServerCon
 		: isRecord(config.initializationOptions)
 			? config.initializationOptions
 			: undefined;
+	const settings = isRecord(config.settings) ? config.settings : undefined;
+	const disabled = typeof config.disabled === "boolean" ? config.disabled : undefined;
+	const warmupTimeoutMs =
+		typeof config.warmupTimeoutMs === "number" && Number.isFinite(config.warmupTimeoutMs)
+			? config.warmupTimeoutMs
+			: undefined;
+	const workspaceReadyTimings = normalizeWorkspaceReadyTimings(config.workspaceReadyTimings);
+	const capabilities = normalizeCapabilities(config.capabilities);
+	const isLinter = typeof config.isLinter === "boolean" ? config.isLinter : undefined;
+	const watchFiles = typeof config.watchFiles === "boolean" ? config.watchFiles : undefined;
 
 	return {
-		...config,
 		command,
-		args,
+		...(args !== undefined ? { args } : {}),
 		fileTypes,
+		...(languageId !== undefined ? { languageId } : {}),
 		rootMarkers,
-		languageId,
-		...(initOptions ? { initOptions } : {}),
+		...(initOptions !== undefined ? { initOptions } : {}),
+		...(settings !== undefined ? { settings } : {}),
+		...(fingerprint !== undefined ? { fingerprint } : {}),
+		...(disabled !== undefined ? { disabled } : {}),
+		...(warmupTimeoutMs !== undefined ? { warmupTimeoutMs } : {}),
+		...(workspaceReadyTimings !== undefined ? { workspaceReadyTimings } : {}),
+		...(capabilities !== undefined ? { capabilities } : {}),
+		...(isLinter !== undefined ? { isLinter } : {}),
+		...(watchFiles !== undefined ? { watchFiles } : {}),
 	};
 }
 
@@ -153,35 +216,49 @@ function coerceServerConfigs(servers: Record<string, RawServerConfig>): Record<s
 function mergeServers(
 	base: Record<string, ServerConfig>,
 	overrides: Record<string, RawServerConfig>,
-): Record<string, ServerConfig> {
-	const merged: Record<string, ServerConfig> = { ...base };
+	providerOwned: Set<string>,
+	isProvider: boolean,
+): void {
 	for (const [name, config] of Object.entries(overrides)) {
-		if (merged[name]) {
-			const candidate = { ...merged[name], ...config };
-			const normalized = normalizeServerConfig(name, candidate);
-			if (normalized) {
-				merged[name] = normalized;
-			} else {
-				logger.warn("Ignoring invalid LSP overrides (keeping previous config).", { name });
+		if (!isRecord(config)) {
+			logger.warn("Ignoring invalid LSP server config (expected an object).", { name });
+			continue;
+		}
+		const previous = base[name];
+		const normalized = previous
+			? normalizeServerConfig(name, { ...previous, ...config })
+			: normalizeServerConfig(name, config, { silent: config.disabled === true });
+		if (!normalized) {
+			if (previous) logger.warn("Ignoring invalid LSP overrides (keeping previous config).", { name });
+			continue;
+		}
+		base[name] = normalized;
+		if (isProvider) {
+			const hasFingerprint = typeof config.fingerprint === "string" && config.fingerprint.length > 0;
+			if (
+				(typeof config.command === "string" && config.command.length > 0) ||
+				hasFingerprint ||
+				Array.isArray(config.args)
+			) {
+				providerOwned.add(name);
 			}
-		} else {
-			const normalized = normalizeServerConfig(name, config);
-			if (normalized) {
-				merged[name] = normalized;
-			}
+		} else if (config.command !== undefined) {
+			providerOwned.delete(name);
 		}
 	}
-	return merged;
 }
 
-function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<string, ServerConfig> {
+function applyRuntimeDefaults(
+	servers: Record<string, ServerConfig>,
+	providerOwned: ReadonlySet<string>,
+): Record<string, ServerConfig> {
 	const updated: Record<string, ServerConfig> = { ...servers };
 
-	if (updated.biome) {
+	if (updated.biome && !providerOwned.has("biome")) {
 		updated.biome = { ...updated.biome, createClient: BiomeClient.create };
 	}
 
-	if (updated.swiftlint) {
+	if (updated.swiftlint && !providerOwned.has("swiftlint")) {
 		updated.swiftlint = { ...updated.swiftlint, createClient: SwiftLintClient.create };
 	}
 
@@ -323,12 +400,14 @@ export interface ResolveCommandOptions extends Pick<WhichOptions, "cache" | "PAT
  */
 export function resolveCommand(command: string, cwd: string, options?: ResolveCommandOptions): string | null {
 	// A path-like command names one file; joining it onto a project bin dir would turn
-	// `/usr/bin/x` into `<root>/node_modules/.bin/usr/bin/x`.
-	if (!command.includes("/") && !command.includes("\\")) {
-		for (const root of options?.localRoots ?? [cwd]) {
-			const resolved = resolveCommandFromLocalRoot(command, root);
-			if (resolved) return resolved;
-		}
+	// `/usr/bin/x` into `<root>/node_modules/.bin/usr/bin/x`. Resolve it from `cwd`,
+	// which is what a provider emitting relative paths means.
+	if (command.includes("/") || command.includes("\\")) {
+		return $which(path.resolve(cwd, command), { cache: options?.cache });
+	}
+	for (const root of options?.localRoots ?? [cwd]) {
+		const resolved = resolveCommandFromLocalRoot(command, root);
+		if (resolved) return resolved;
 	}
 
 	if (!options) return $which(command);
@@ -382,37 +461,119 @@ function typescriptSpeaksLsp(tscPath: string, cwd: string): boolean {
 	}
 }
 
-/**
- * Keep exactly one TypeScript server. `typescript-language-server` needs
- * `lib/tsserver.js`, which a TypeScript 7 workspace no longer ships, so it fails
- * at initialize there; `tsc --lsp` exits on older TypeScript.
- */
-function selectTypescriptServer(servers: Record<string, ServerConfig>, cwd: string): void {
-	const native = servers["typescript-native"];
-	if (!native?.resolvedCommand) return;
-	if (typescriptSpeaksLsp(native.resolvedCommand, cwd)) {
-		delete servers["typescript-language-server"];
-		return;
-	}
-	delete servers["typescript-native"];
+function preferredProviderTypescriptServer(
+	servers: Record<string, ServerConfig>,
+	providerOwned?: ReadonlySet<string>,
+): ServerConfig | undefined {
+	if (!providerOwned?.has("typescript-language-server") || providerOwned.has("typescript-native")) return;
 	const server = servers["typescript-language-server"];
-	const packageDir = typescriptPackageDir(native.resolvedCommand);
-	if (!server || packageDir === null) return;
-	// The choice above inspected the package behind `tsc`, but typescript-language-server
-	// loads `node_modules/typescript`. Alias layouts split the two (`typescript` →
-	// `@typescript/typescript6`, an API-only package without tsserver.js, while `.bin/tsc`
-	// links `@typescript/old`), and the server then exits at initialize. `fallbackPath`
-	// applies only when the workspace TypeScript is unusable, so regular layouts keep it.
+	return server?.resolvedCommand ? server : undefined;
+}
+
+function fileTypeKey(fileType: string): string {
+	const normalized = fileType.toLowerCase();
+	return normalized.startsWith(".") ? normalized.slice(1) : normalized;
+}
+
+/** Whether `provider` claims every extension `target` claims. */
+function serverCoversServer(provider: ServerConfig, target: ServerConfig): boolean {
+	const covered = new Set(provider.fileTypes.map(fileTypeKey));
+	return target.fileTypes.every(fileType => covered.has(fileTypeKey(fileType)));
+}
+
+/** The untouched built-in wrapper, which a provider-owned native server supersedes. */
+function isDefaultLegacyTypescriptServer(server: ServerConfig | undefined): boolean {
+	return server !== undefined && !server.fingerprint && isDefaultLegacyTypescriptCommand(server);
+}
+
+/** Whether the server still runs OMP's default wrapper command, whatever its provider fingerprint. */
+function isDefaultLegacyTypescriptCommand(server: ServerConfig | undefined): boolean {
+	const defaults = DEFAULTS["typescript-language-server"];
+	return (
+		server !== undefined &&
+		server.command === defaults.command &&
+		(server.args ?? []).join("\0") === defaults.args.join("\0")
+	);
+}
+
+/**
+ * Point the wrapper at the package behind `tsc` when the workspace TypeScript lacks
+ * `lib/tsserver.js`. typescript-language-server loads `node_modules/typescript`; alias
+ * layouts split the two (`typescript` → `@typescript/typescript6`, an API-only package
+ * without tsserver.js, while `.bin/tsc` links `@typescript/old`), and the server then
+ * exits at initialize. `fallbackPath` applies only when the workspace TypeScript is
+ * unusable, so regular layouts keep the default resolution.
+ */
+function withTsserverFallback(server: ServerConfig, tscPath: string): ServerConfig | undefined {
+	const packageDir = typescriptPackageDir(tscPath);
+	if (packageDir === null) return;
 	const tsserver = server.initOptions?.tsserver;
 	const tsserverOptions = isRecord(tsserver) ? tsserver : {};
 	if (tsserverOptions.fallbackPath !== undefined) return;
-	servers["typescript-language-server"] = {
+	return {
 		...server,
 		initOptions: {
 			...server.initOptions,
 			tsserver: { ...tsserverOptions, fallbackPath: path.join(packageDir, "lib", "tsserver.js") },
 		},
 	};
+}
+
+/**
+ * Keep exactly one of OMP's default TypeScript servers. `typescript-language-server`
+ * needs `lib/tsserver.js`, which TypeScript 7 no longer ships; `tsc --lsp` exits
+ * on older TypeScript.
+ */
+function selectTypescriptServer(
+	servers: Record<string, ServerConfig>,
+	cwd: string,
+	providerOwned?: ReadonlySet<string>,
+): void {
+	const native = servers["typescript-native"];
+	if (!native?.resolvedCommand) return;
+
+	const providerLegacy = providerOwned?.has("typescript-language-server") === true;
+	const providerNative = providerOwned?.has("typescript-native") === true;
+	if (providerLegacy && providerNative) return;
+	if (providerLegacy) {
+		const legacy = servers["typescript-language-server"];
+		if (legacy) {
+			const nativeSpeaksLsp = typescriptSpeaksLsp(native.resolvedCommand, cwd);
+			// A provider wrapper that misses extensions keeps the native server for them only
+			// when that server can serve LSP; TS 6 has no `--lsp` and nothing else covers them.
+			if (serverCoversServer(legacy, native) || !nativeSpeaksLsp) {
+				delete servers["typescript-native"];
+			}
+			// A fingerprint-only provider still runs the default wrapper; keep the alias fallback.
+			if (isDefaultLegacyTypescriptCommand(legacy) && !nativeSpeaksLsp) {
+				const fallback = withTsserverFallback(legacy, native.resolvedCommand);
+				if (fallback) servers["typescript-language-server"] = fallback;
+			}
+			return;
+		}
+		// No provider server in this project scope: fall back to the built-in choice below.
+	}
+	if (providerNative) {
+		// Keep the built-in legacy wrapper for extensions the provider-native server does not claim.
+		const legacy = servers["typescript-language-server"];
+		if (legacy && isDefaultLegacyTypescriptServer(legacy) && serverCoversServer(native, legacy)) {
+			delete servers["typescript-language-server"];
+		}
+		return;
+	}
+
+	if (typescriptSpeaksLsp(native.resolvedCommand, cwd)) {
+		const legacy = servers["typescript-language-server"];
+		// Keep a wrapper that covers extensions the native server cannot serve.
+		if (!legacy || serverCoversServer(native, legacy)) delete servers["typescript-language-server"];
+		return;
+	}
+	delete servers["typescript-native"];
+	const server = servers["typescript-language-server"];
+	if (server) {
+		const fallback = withTsserverFallback(server, native.resolvedCommand);
+		if (fallback) servers["typescript-language-server"] = fallback;
+	}
 }
 
 function readMarketplaceLspConfig(root: ClaudePluginRoot): NormalizedConfig | null {
@@ -452,17 +613,142 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
 	};
 }
 
+const PROVIDER_TIMEOUT_MS = 10 * 60 * 1000;
+const PROVIDER_PIPE_DRAIN_MS = 1_000;
+const MAX_PROVIDER_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_PROVIDER_STDERR_BYTES = 16 * 1024;
+
+export function hasLspConfigProvider(): boolean {
+	return Boolean(process.env.PI_LSP_CONFIG_COMMAND?.trim());
+}
+
+async function readProviderStdout(
+	proc: ptree.ChildProcess,
+	onOverflow: () => void,
+	signal?: AbortSignal,
+	stopSignal?: AbortSignal,
+): Promise<string> {
+	const body = await proc.stdoutBounded(MAX_PROVIDER_STDOUT_BYTES, { signal, stopSignal });
+	if (!body) return "";
+	if (body.truncated) {
+		onOverflow();
+		return "";
+	}
+	return new TextDecoder().decode(body.bytes);
+}
+
+async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Promise<NormalizedConfig | null> {
+	const command = process.env.PI_LSP_CONFIG_COMMAND?.trim();
+	if (!command) return null;
+	throwIfAborted(signal);
+
+	try {
+		const proc = ptree.spawn([command, cwd], {
+			cwd,
+			detached: process.platform !== "win32",
+		});
+		// Prevent unhandled rejection when proc.kill() aborts the child.
+		proc.exited.catch(() => {});
+		const drain = new AbortController();
+		const stopped = Promise.withResolvers<"abort" | "timeout" | "overflow">();
+		const onAbort = () => stopped.resolve("abort");
+		const onTimeout = () => stopped.resolve("timeout");
+		const onOverflow = () => stopped.resolve("overflow");
+		const timer = setTimeout(onTimeout, PROVIDER_TIMEOUT_MS);
+		let running = true;
+		let drainTimer: NodeJS.Timeout | undefined;
+		const exited = proc.proc.exited.then(exitCode => {
+			if (!running) return exitCode;
+			running = false;
+			clearTimeout(timer);
+			// A detached descendant may keep the inherited pipes open after exit.
+			drainTimer = setTimeout(() => drain.abort(), PROVIDER_PIPE_DRAIN_MS);
+			return exitCode;
+		});
+		signal?.addEventListener("abort", onAbort, { once: true });
+		let killReason: ptree.Exception | undefined;
+		try {
+			const stdout = readProviderStdout(proc, onOverflow, signal, drain.signal).catch(error => {
+				if (signal?.aborted) return "";
+				throw error;
+			});
+			const result = await Promise.race([Promise.all([exited, stdout]), stopped.promise]);
+			throwIfAborted(signal);
+			if (result === "overflow") {
+				killReason = new ptree.AbortError("LSP config provider output exceeded size limit.", proc.peekStderr());
+				logger.warn("LSP config provider output exceeded size limit.", { command, cwd });
+				return null;
+			}
+			if (result === "timeout") {
+				killReason = new ptree.TimeoutError(PROVIDER_TIMEOUT_MS, proc.peekStderr());
+				logger.warn("LSP config provider timed out.", { command, cwd });
+				return null;
+			}
+			if (result === "abort") {
+				killReason = new ptree.AbortError(signal?.reason, proc.peekStderr());
+				throwIfAborted(signal);
+				return null;
+			}
+			const [exitCode, output] = result;
+			if (exitCode !== 0 || proc.proc.signalCode != null) {
+				await Promise.race([proc.exited.catch(() => null), stopped.promise, Bun.sleep(PROVIDER_PIPE_DRAIN_MS)]);
+				throwIfAborted(signal);
+				logger.warn("LSP config provider failed.", {
+					command,
+					cwd,
+					exitCode,
+					signalCode: proc.proc.signalCode,
+					stderr: truncateTailBytes(proc.peekStderr(), MAX_PROVIDER_STDERR_BYTES).text.trim(),
+				});
+				return null;
+			}
+			return parseProviderConfig(output.trim(), command, cwd);
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			if (running || killReason !== undefined || signal?.aborted) {
+				running = false;
+				proc.kill(killReason ?? new ptree.AbortError(signal?.reason, proc.peekStderr()));
+			}
+			clearTimeout(drainTimer);
+			drain.abort();
+		}
+	} catch (error) {
+		throwIfAborted(signal);
+		logger.warn("Could not run LSP config provider.", { command, cwd, error: String(error) });
+		return null;
+	}
+}
+
+function parseProviderConfig(output: string, command: string, cwd: string): NormalizedConfig | null {
+	if (!output) return null;
+	try {
+		const config = normalizeConfig(JSON.parse(output));
+		if (config) return config;
+	} catch {
+		// Invalid JSON is handled the same way as a non-object result.
+	}
+	logger.warn("LSP config provider did not return a JSON config object.", { command, cwd });
+	return null;
+}
+
+/** Default idle shutdown for language servers; `idleTimeoutMs: 0` (or negative) disables it. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+
 /**
- * Load LSP configuration.
+ * Load local LSP configuration without invoking the provider.
  *
  * Priority (highest to lowest):
- * 1. Project root: lsp.json/.lsp.json/lsp.yml/.lsp.yml/lsp.yaml/.lsp.yaml
- * 2. Project config dirs: .omp/lsp.*, .pi/lsp.*, .claude/lsp.* (+ hidden variants)
- * 3. User config dirs: ~/.omp/agent/lsp.*, ~/.pi/agent/lsp.*, ~/.claude/lsp.* (+ hidden variants)
- * 4. User home root: ~/lsp.*, ~/.lsp.*
- * 5. Auto-detect from project markers + available binaries
+ * 1. Project root: `<cwd>/lsp.*` (including hidden variants)
+ * 2. Project config dir: `<cwd>/.omp/lsp.*`
+ * 3. User config dir: `~/.omp/agent/lsp.*` (or the active agent directory)
+ * 4. `PI_LSP_CONFIG_COMMAND` (async loads only)
+ * 5. Plugin roots
+ * 6. User home root: `~/lsp.*`
+ * 7. Built-in defaults
  *
- * Config files are merged from lowest to highest priority; later files override earlier settings.
+ * Config files are merged from lowest to highest priority; later files override earlier settings,
+ * then the result is filtered by project markers and binaries.
  * `policy.projectConfig: false` drops sources 1-2 (and project-scoped plugins);
  * `policy.localBinaries: false` resolves server binaries from PATH only.
  *
@@ -486,9 +772,6 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * }
  * ```
  */
-/** Default idle shutdown for language servers; `idleTimeoutMs: 0` (or negative) disables it. */
-export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-
 /** Which project-controlled sources LSP config loading may use (`lsp.projectConfig`, `lsp.localBinaries`). */
 export interface LspSourcePolicy {
 	/** Load server definitions from project files and project-scoped plugins. */
@@ -509,9 +792,29 @@ function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): Resol
 }
 
 export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
+	return buildLspConfig(cwd, policy);
+}
+
+export async function loadConfigAsync(
+	cwd: string,
+	signal?: AbortSignal,
+	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+): Promise<LspConfig> {
+	const providerConfig = await readProviderLspConfigAsync(cwd, signal);
+	throwIfAborted(signal);
+	return buildLspConfig(cwd, policy, providerConfig ? { read: () => providerConfig } : undefined);
+}
+
+function buildLspConfig(
+	cwd: string,
+	policy: LspSourcePolicy,
+	providerSource?: ConfigFileSource<NormalizedConfig>,
+): LspConfig {
 	let mergedServers = coerceServerConfigs(DEFAULTS);
+	const providerOwned = new Set<string>();
 
 	const configSources = configFileSources("lsp", cwd, adaptConfig, {
+		providerSource,
 		pluginRootSource: marketplaceConfigSource,
 		project: policy.projectConfig,
 	}).reverse();
@@ -520,17 +823,26 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	for (const source of configSources) {
 		const parsed = source.read();
 		if (!parsed) continue;
-		mergedServers = mergeServers(mergedServers, parsed.servers);
+		if (parsed.disabled) {
+			mergedServers = {};
+			providerOwned.clear();
+		}
+		mergeServers(mergedServers, parsed.servers, providerOwned, source === providerSource);
 		if (parsed.idleTimeoutMs !== undefined) {
 			idleTimeoutMs = parsed.idleTimeoutMs;
 		}
 	}
 
+	const native = mergedServers["typescript-native"];
+	// Only an explicit different `tsc` command opts out of the built-in choice; a
+	// fingerprint (provider or file) still runs the default binary and needs selection.
+	const selectDefaultTypescript = native?.command === DEFAULTS["typescript-native"].command;
+
 	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
-	const candidates = applyRuntimeDefaults(mergedServers);
+	const candidates = applyRuntimeDefaults(mergedServers, providerOwned);
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
@@ -545,12 +857,19 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 		}
 		servers[name] = { ...config, resolvedCommand: resolved };
 	}
-	selectTypescriptServer(servers, cwd);
+	if (selectDefaultTypescript) selectTypescriptServer(servers, cwd, providerOwned);
 
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map() },
+		nested: {
+			cwd,
+			servers: nested,
+			candidates: { ...nested },
+			external: new Map(),
+			providerOwned,
+			skipDefaultTypescriptSelection: !selectDefaultTypescript,
+		},
 		unresolved,
 		policy,
 	};
@@ -578,35 +897,237 @@ function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): 
 	return null;
 }
 
+/** The nearest marker directory of the default TypeScript pair above `filePath`. */
+function typescriptScopeDir(nested: NestedServers, filePath: string): string | null {
+	const markers = new Set<string>();
+	for (const name of ["typescript-language-server", "typescript-native"] as const) {
+		for (const marker of nested.candidates[name]?.rootMarkers ?? []) markers.add(marker);
+	}
+	return markers.size === 0 ? null : nestedRootMarkerDir(filePath, nested.cwd, [...markers]);
+}
+
+const knownNestedMarkerDirs = new Map<string, Set<string>>();
+
+function recordNestedMarkerDir(cwd: string, markerDir: string): void {
+	const key = path.resolve(cwd);
+	let dirs = knownNestedMarkerDirs.get(key);
+	if (!dirs) {
+		dirs = new Set();
+		knownNestedMarkerDirs.set(key, dirs);
+	}
+	dirs.add(markerDir);
+}
+
+function resolveNestedServer(
+	config: LspConfig,
+	name: string,
+	server: ServerConfig,
+	cwd: string,
+	markerDir: string,
+): ServerConfig | undefined {
+	recordNestedMarkerDir(cwd, markerDir);
+	const resolvedCommand = resolveCommand(
+		server.command,
+		cwd,
+		localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, cwd]),
+	);
+	if (resolvedCommand) return { ...server, resolvedCommand };
+	(config.unresolved ??= {})[name] = server;
+}
+
+/**
+ * Resolve valid nested server candidates for `reload *` without mutating `config`.
+ * Preserves unchanged nested server identities across `shutdownStaleClients()` so
+ * workspace reload never tombstones still-valid nested servers.
+ */
+export function getReloadNestedServers(config: LspConfig): Array<[string, ServerConfig]> {
+	const nested = config.nested;
+	if (!nested) return [];
+	const rootKey = path.resolve(nested.cwd);
+	const knownDirs = knownNestedMarkerDirs.get(rootKey);
+	const rootProviderTs = !nested.skipDefaultTypescriptSelection
+		? preferredProviderTypescriptServer(config.servers, nested.providerOwned)
+		: undefined;
+	const shadowedByRootProvider = (name: string, server: ServerConfig): boolean =>
+		name === "typescript-native" &&
+		rootProviderTs !== undefined &&
+		!nested.providerOwned?.has(name) &&
+		server.fileTypes.every(fileType => serverHandlesFile(rootProviderTs, fileType));
+
+	const results: Array<[string, ServerConfig]> = [];
+	if (knownDirs) {
+		for (const markerDir of knownDirs) {
+			// Retire a scope whose directory or markers disappeared instead of
+			// keeping its client alive on a bare PATH resolution.
+			if (!fs.existsSync(markerDir)) {
+				knownDirs.delete(markerDir);
+				continue;
+			}
+			const activated: Record<string, ServerConfig> = {};
+			for (const [name, server] of Object.entries(nested.candidates)) {
+				if (server.createClient || shadowedByRootProvider(name, server)) continue;
+				if (!hasRootMarkers(markerDir, server.rootMarkers)) continue;
+				const resolvedCommand = resolveCommand(
+					server.command,
+					nested.cwd,
+					localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
+				);
+				if (resolvedCommand) activated[name] = { ...server, resolvedCommand };
+			}
+			if (Object.keys(activated).length === 0) continue;
+			if (!nested.skipDefaultTypescriptSelection) {
+				selectTypescriptServer(activated, markerDir, nested.providerOwned);
+			}
+			for (const entry of Object.entries(activated)) {
+				results.push(entry);
+			}
+		}
+		if (knownDirs.size === 0) knownNestedMarkerDirs.delete(rootKey);
+	}
+	return results;
+}
+
 /**
  * Enable the nested servers that claim `filePath`, a file inside the session cwd, and have a
  * root marker between it and the cwd, resolving their binary from that project first.
+ * Returns the provider TypeScript servers whose marker scope excludes this file.
  */
-function activateNestedServers(config: LspConfig, filePath: string): void {
+function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet<string> {
 	const nested = config.nested;
-	if (!nested || !isInside(filePath, nested.cwd)) return;
+	const outOfScope = new Set<string>();
+	if (!nested) return outOfScope;
+	if (!isInside(filePath, nested.cwd)) {
+		// External files resolve provider servers from their own project, never from the
+		// cached copy a workspace subproject activated.
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (nested.providerOwned?.has(name) && nested.servers[name]) outOfScope.add(name);
+		}
+		return outOfScope;
+	}
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
+	// Each provider TypeScript definition keeps its own marker scope; the other one must
+	// still serve files outside it.
+	for (const name of ["typescript-language-server", "typescript-native"] as const) {
+		if (nested.providerOwned?.has(name) !== true) continue;
+		const scoped = nested.servers[name];
+		// Root markers place it in `config.servers`, or an earlier lookup activated it.
+		if (!scoped) continue;
+		if (!serverHandlesFile(scoped, filePath)) {
+			outOfScope.add(name);
+			continue;
+		}
+		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, scoped.rootMarkers);
+		if (!markerDir) {
+			outOfScope.add(name);
+			continue;
+		}
+		// A provider server can resolve differently in each marked subproject.
+		if (markerDir === nested.typescriptServerRoots?.get(name)) continue;
+		const server = resolveNestedServer(config, name, scoped, nested.cwd, markerDir);
+		if (!server) {
+			outOfScope.add(name);
+			continue;
+		}
+		activated[name] = server;
+		(nested.typescriptServerRoots ??= new Map()).set(name, markerDir);
+		projectDir = markerDir;
+	}
+
+	const resolvedInScope: string[] = [];
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
+		// Provider TypeScript servers joined `config.servers` above when they claim this file.
+		if (nested.providerOwned?.has(name) && (name === "typescript-language-server" || name === "typescript-native"))
+			continue;
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
-		delete nested.servers[name];
-		const resolved = resolveCommand(
-			serverConfig.command,
-			nested.cwd,
-			localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
-		);
-		if (!resolved) {
-			(config.unresolved ??= {})[name] = serverConfig;
+		const server = resolveNestedServer(config, name, serverConfig, nested.cwd, markerDir);
+		if (!server) {
+			// Recorded in `config.unresolved`; do not look it up again for every file.
+			delete nested.servers[name];
 			continue;
 		}
-		activated[name] = { ...serverConfig, resolvedCommand: resolved };
+		activated[name] = server;
+		resolvedInScope.push(name);
 		projectDir ??= markerDir;
 	}
-	if (projectDir === undefined) return;
-	selectTypescriptServer(activated, projectDir);
-	Object.assign(config.servers, activated);
+	const tsScope = nested.skipDefaultTypescriptSelection ? null : typescriptScopeDir(nested, filePath);
+	const tsRoute = (["typescript-language-server", "typescript-native"] as const).some(
+		name =>
+			(nested.candidates[name] !== undefined && serverHandlesFile(nested.candidates[name], filePath)) ||
+			(config.servers[name] !== undefined && serverHandlesFile(config.servers[name], filePath)) ||
+			(activated[name] !== undefined && serverHandlesFile(activated[name], filePath)),
+	);
+	if (tsScope !== null && tsRoute && !nested.typescriptSelections?.has(tsScope)) {
+		// Both candidates decide which TypeScript server serves a marker scope. Servers
+		// activated there earlier or at the workspace root still take part; a sibling
+		// scope's selection never does. This also covers a scope whose names all
+		// activated elsewhere, so no pending candidate remains for it here.
+		const selection: Record<string, ServerConfig> = { ...activated };
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (selection[name]) continue;
+			const candidate = nested.candidates[name];
+			const markerDir =
+				candidate && !nested.providerOwned?.has(name)
+					? nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers)
+					: null;
+			// A containing package's marker scope still supplies the server for a deeper scope.
+			if (candidate && markerDir !== null && isInside(tsScope, markerDir)) {
+				const resolvedCommand = resolveCommand(
+					candidate.command,
+					nested.cwd,
+					localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
+				);
+				if (resolvedCommand) {
+					selection[name] = { ...candidate, resolvedCommand };
+					continue;
+				}
+			}
+			const root = nested.typescriptServerRoots?.get(name);
+			const active = config.servers[name];
+			if (active && (root === undefined || isInside(tsScope, root))) selection[name] = active;
+		}
+		selectTypescriptServer(selection, tsScope, nested.providerOwned);
+		for (const name of Object.keys(activated)) {
+			if (selection[name] === undefined) delete activated[name];
+			else activated[name] = selection[name];
+		}
+		const chosen = new Set<string>();
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (selection[name] && !nested.providerOwned?.has(name)) chosen.add(name);
+		}
+		// A probe can win for a scope whose candidates never activated there; install it
+		// so the scope filter does not leave the scope without its selected server.
+		for (const name of chosen) {
+			const server = selection[name];
+			if (!server || config.servers[name] || activated[name]) continue;
+			config.servers[name] = server;
+			(nested.typescriptServerRoots ??= new Map()).set(name, tsScope);
+			delete nested.servers[name];
+		}
+		(nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
+	} else if (tsScope !== null) {
+		// Reuse the cached choice; a pruned candidate that resolved again stays pending
+		// instead of activating until a lookup in a scope that still needs it.
+		const chosen = nested.typescriptSelections?.get(tsScope);
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (!nested.providerOwned?.has(name) && !chosen?.has(name)) delete activated[name];
+		}
+	}
+	if (projectDir !== undefined) {
+		// A server this scope pruned (a provider-native server covers it here) stays pending
+		// for the sibling scopes it still serves.
+		for (const name of resolvedInScope) {
+			if (activated[name] === undefined) continue;
+			if (name === "typescript-language-server" || name === "typescript-native") {
+				(nested.typescriptServerRoots ??= new Map()).set(name, projectDir);
+			}
+			delete nested.servers[name];
+		}
+		Object.assign(config.servers, activated);
+	}
+	return outOfScope;
 }
 
 /** The servers of the project at `markerDir`, outside the session cwd, resolved from PATH on first use. */
@@ -618,11 +1139,14 @@ function projectServers(nested: NestedServers, markerDir: string): ProjectServer
 		const serverConfig = nested.candidates[name];
 		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
 		// No local roots: `.venv/bin` or `node_modules/.bin` of an arbitrary directory never runs.
-		const resolved = resolveCommand(serverConfig.command, markerDir, { localRoots: [] });
+		// A relative provider command still means the session cwd, never the external project.
+		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [] });
 		if (resolved) project.servers[name] = { ...serverConfig, resolvedCommand: resolved };
 		else project.unresolved[name] = serverConfig;
 	}
-	selectTypescriptServer(project.servers, markerDir);
+	if (!nested.skipDefaultTypescriptSelection) {
+		selectTypescriptServer(project.servers, markerDir, nested.providerOwned);
+	}
 	nested.external.set(markerDir, project);
 	return project;
 }
@@ -664,26 +1188,130 @@ function policyKey(policy: LspSourcePolicy): string {
 	return `${policy.projectConfig ? 1 : 0}${policy.localBinaries ? 1 : 0}`;
 }
 
+function cacheKey(cwd: string, policy: LspSourcePolicy): string {
+	return `${cwd}\0${policyKey(policy)}`;
+}
+
 /**
  * Config per cwd, then per source policy, to avoid repeated file I/O. Sessions with different
  * operator policies share a cwd without seeing each other's configs; `delete(cwd)` drops every policy's.
  */
 export const configCache = new Map<string, Map<string, LspConfig>>();
 
+const configGenerations = new Map<string, number>();
+const inFlightConfigs = new Map<string, InFlightConfigLoad>();
+
+interface InFlightConfigLoad {
+	cwd: string;
+	controller: AbortController;
+	promise: Promise<LspConfig>;
+	superseded: boolean;
+	shutdown: boolean;
+}
+
+export function invalidateConfigCache(cwd: string): void {
+	configCache.delete(cwd);
+	configGenerations.set(cwd, (configGenerations.get(cwd) ?? 0) + 1);
+	for (const [key, load] of inFlightConfigs) {
+		if (load.cwd !== cwd) continue;
+		inFlightConfigs.delete(key);
+		load.superseded = true;
+		load.controller.abort();
+	}
+}
+
+/** Abort every in-flight config discovery (e.g. during process shutdown). */
+export function abortInFlightConfigLoads(): void {
+	for (const [key, load] of inFlightConfigs) {
+		inFlightConfigs.delete(key);
+		configGenerations.set(load.cwd, (configGenerations.get(load.cwd) ?? 0) + 1);
+		load.shutdown = true;
+		load.superseded = true;
+		load.controller.abort();
+	}
+}
+
+/** The already loaded config for `cwd` under `policy`, without reading files or running the provider. */
+export function getCachedConfig(
+	cwd: string,
+	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+): LspConfig | undefined {
+	return configCache.get(cwd)?.get(policyKey(policy));
+}
+
 /** The cached config for `cwd` under `policy` (the calling session's `cfgOperatorLspSources`). */
 export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
 	let byPolicy = configCache.get(cwd);
-	if (!byPolicy) {
-		byPolicy = new Map();
-		configCache.set(cwd, byPolicy);
-	}
 	const key = policyKey(policy);
-	let config = byPolicy.get(key);
+	let config = byPolicy?.get(key);
 	if (!config) {
 		config = loadConfig(cwd, policy);
-		byPolicy.set(key, config);
+		// A local read must not cache a provider-less result for async discovery.
+		if (!hasLspConfigProvider()) {
+			if (!byPolicy) {
+				byPolicy = new Map();
+				configCache.set(cwd, byPolicy);
+			}
+			byPolicy.set(key, config);
+		}
 	}
 	return config;
+}
+
+export async function getConfigAsync(
+	cwd: string,
+	signal?: AbortSignal,
+	policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY,
+): Promise<LspConfig> {
+	const key = cacheKey(cwd, policy);
+	for (;;) {
+		throwIfAborted(signal);
+		const cached = configCache.get(cwd)?.get(policyKey(policy));
+		if (cached) return cached;
+
+		const generation = configGenerations.get(cwd) ?? 0;
+		let load = inFlightConfigs.get(key);
+		if (!load) {
+			const controller = new AbortController();
+			const entry: InFlightConfigLoad = {
+				cwd,
+				controller,
+				superseded: false,
+				shutdown: false,
+				promise: loadConfigAsync(cwd, controller.signal, policy)
+					.then(config => {
+						if ((configGenerations.get(cwd) ?? 0) === generation && !controller.signal.aborted) {
+							let byPolicy = configCache.get(cwd);
+							if (!byPolicy) {
+								byPolicy = new Map();
+								configCache.set(cwd, byPolicy);
+							}
+							byPolicy.set(policyKey(policy), config);
+						}
+						return config;
+					})
+					.finally(() => {
+						if (inFlightConfigs.get(key) === entry) inFlightConfigs.delete(key);
+					}),
+			};
+			// Discovery outlives individual caller deadlines so later calls reuse the cached result.
+			void entry.promise.catch(() => {});
+			inFlightConfigs.set(key, entry);
+			load = entry;
+		}
+
+		try {
+			const config = await untilAborted(signal, load.promise);
+			throwIfAborted(signal);
+			// A shutdown must reject its waiters; a reload supersession may retry against fresh config.
+			if (load.shutdown) throwIfAborted(load.controller.signal);
+			if (!load.superseded && (configGenerations.get(cwd) ?? 0) === generation) return config;
+		} catch (error) {
+			throwIfAborted(signal);
+			if (load.shutdown) throw error;
+			if (!load.superseded) throw error;
+		}
+	}
 }
 
 /**
@@ -715,15 +1343,60 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
  * Returns servers sorted with primary (non-linter) servers first.
  */
 export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
-	activateNestedServers(config, filePath);
+	const nested = config.nested;
+	const ownsLegacy = nested?.providerOwned?.has("typescript-language-server") === true;
+	const ownsNative = nested?.providerOwned?.has("typescript-native") === true;
+	const outOfScopeTs = activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
+		// A provider TS server stays inside its marker scope; the other one covers the rest.
+		if (outOfScopeTs.has(name)) continue;
 		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
 	for (const [name, , project] of externalProjects(config, filePath)) {
-		const server = project?.servers[name];
+		if (!project) continue;
+		const server = project.servers[name];
 		if (server) matches.set(name, server);
+		// The external project's own TypeScript choice replaces the workspace's cached one.
+		else if (name === "typescript-language-server" || name === "typescript-native") matches.delete(name);
+	}
+
+	// A nested TypeScript choice stays in the project that made it: another project's
+	// selection must not leak in and start the wrong wrapper (or native) there.
+	if (nested && isInside(filePath, nested.cwd)) {
+		const scope = typescriptScopeDir(nested, filePath);
+		const chosen = scope === null ? undefined : nested.typescriptSelections?.get(scope);
+		if (chosen) {
+			for (const name of ["typescript-language-server", "typescript-native"] as const) {
+				if (!nested.providerOwned?.has(name) && !chosen.has(name)) matches.delete(name);
+			}
+		}
+	}
+
+	// A provider TypeScript server wins on files it claims; a partially covering one
+	// leaves the other TypeScript server available for the remaining extensions.
+	if (nested && !nested.skipDefaultTypescriptSelection && ownsLegacy !== ownsNative) {
+		const providerName = ownsLegacy ? "typescript-language-server" : "typescript-native";
+		const providerTs = matches.get(providerName);
+		if (providerTs && serverHandlesFile(providerTs, filePath)) {
+			matches.delete(ownsLegacy ? "typescript-native" : "typescript-language-server");
+		}
+	}
+	// A file-sourced narrowed native server keeps the wrapper for extensions it drops;
+	// on files it claims, the native server still wins. A native server cached from
+	// another nested scope must not displace the wrapper for a workspace file.
+	if (nested && !nested.skipDefaultTypescriptSelection && !ownsLegacy && !ownsNative) {
+		const nativeTs = matches.get("typescript-native");
+		const nativeRoot = nested.typescriptServerRoots?.get("typescript-native");
+		const inside = isInside(filePath, nested.cwd);
+		if (
+			nativeTs &&
+			serverHandlesFile(nativeTs, filePath) &&
+			(!inside || nativeRoot === undefined || isInside(filePath, nativeRoot))
+		) {
+			matches.delete("typescript-language-server");
+		}
 	}
 
 	// Sort: primary servers (non-linters) first, then linters
