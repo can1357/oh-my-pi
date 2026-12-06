@@ -1375,7 +1375,10 @@ fn compile_regex(
 	let translated = if context.regex_extended {
 		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
 	} else {
-		crate::bre::bre_to_ere(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, case, crate::bre::Encoding::Utf8)
+		// Under --posix GNU sed reads `\|` as an ordinary `|`; the check of a
+		// back-reference's group follows it (`crate::bre::EscapedBar`).
+		let bar = if context.posix { crate::bre::EscapedBar::Ordinary } else { crate::bre::EscapedBar::Alternation };
+		crate::bre::bre_to_ere_with_bar(pattern, crate::bre::Backrefs::Supported, crate::bre::StackedRepeats::Refused, bar, case, crate::bre::Encoding::Utf8)
 			.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
@@ -11155,6 +11158,37 @@ mod tests {
 					(status, capture.stdout().as_slice(), capture.err().as_str()),
 					(0, expected.as_bytes(), ""),
 					"LC_ALL={locale} sed --posix on {stdin:?}"
+				);
+			}
+		}
+	}
+
+	/// A group closed before the alternation that holds a back-reference is
+	/// named from each of its alternatives: GNU sed 4.9 turns `aa` into `X`
+	/// with `s/\(a\)\(b\|\1\)/X/` and with `-E 's/(a)(b|\1)/X/'`, measured in
+	/// C and in C.UTF-8.
+	#[test]
+	fn a_back_reference_to_a_group_closed_before_its_alternation_is_taken() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for args in [&[r"s/\(a\)\(b\|\1\)/X/"][..], &["-E", r"s/(a)(b|\1)/X/"]] {
+				let (mut host, capture) = Host::for_test("sed", "aa\n", "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				assert_eq!(
+					(status, capture.stdout().as_slice(), capture.err().as_str()),
+					(0, &b"X\n"[..], ""),
+					"LC_ALL={locale} sed {args:?}"
 				);
 			}
 		}

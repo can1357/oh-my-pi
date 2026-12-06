@@ -29,6 +29,20 @@ pub(crate) enum StackedRepeats {
 	Refused,
 }
 
+/// What a BRE `\|` is to the check of a back-reference's group ([`Groups`]).
+///
+/// GNU grep, sed and nl read `\|` as alternation, so a group closed before it
+/// cannot be named after it: `\(a\)\|\(b\)\1` is refused. Under `sed --posix`
+/// GNU sed reads `\|` as an ordinary `|`, which starts no alternative, and
+/// takes that pattern. Only the check reads it so: the translation writes
+/// `\|` as alternation under both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum EscapedBar {
+	Alternation,
+	Ordinary,
+}
+
 /// How a bracket range reads where case does not matter. glibc checks the
 /// range against the upper case of its ends, in the locale's rules, and
 /// refuses one whose upper-cased ends run backwards: `[Z-a]`, and in a UTF-8
@@ -172,6 +186,19 @@ pub(crate) fn bre_to_ere(
 	case: RangeCase,
 	encoding: Encoding,
 ) -> Result<String, BreError> {
+	bre_to_ere_with_bar(pattern, backrefs, stacked, EscapedBar::Alternation, case, encoding)
+}
+
+/// [`bre_to_ere`], where `bar` says whether `\|` starts an alternative for
+/// the check of a back-reference's group: it does not under `sed --posix`.
+pub(crate) fn bre_to_ere_with_bar(
+	pattern: &str,
+	backrefs: Backrefs,
+	stacked: StackedRepeats,
+	bar: EscapedBar,
+	case: RangeCase,
+	encoding: Encoding,
+) -> Result<String, BreError> {
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	// The groups opened so far, and which of them `\1`-`\9` may name.
@@ -245,7 +272,9 @@ pub(crate) fn bre_to_ere(
 				Some('|') => {
 					chars.next();
 					result.push('|'); // Alternation operator
-					groups.alternative();
+					if bar == EscapedBar::Alternation {
+						groups.alternative();
+					}
 					has_atom = false;
 					anchored = false;
 				},
@@ -1523,13 +1552,22 @@ mod tests {
 	/// A back-reference names a group closed before it in its own
 	/// alternative, and every group that a closed group holds; GNU grep 3.11
 	/// refuses the others with "Invalid back reference", measured. Regressed:
-	/// a group closed in another alternative was taken.
+	/// a group closed in another alternative was taken. A group closed before
+	/// the alternation that holds the reference is named from each of its
+	/// alternatives, so `\(a\)\(b\|\1\)` is taken, as GNU takes it.
 	#[test]
 	fn a_back_reference_names_a_group_closed_in_its_own_alternative() {
 		for pattern in [r"\(a\)\|\(b\)\1", r"\(a\)\|b\1", r"\(\(a\)\|\(b\)\2\)", r"\(a\1\)", r"a\1"] {
 			assert_eq!(ere_err(pattern), Some(BreError::InvalidBackReference), "{pattern}");
 		}
-		for pattern in [r"\(\(a\)\|b\)\2", r"\(\(a\)\|b\)\1", r"\(a\)x\|\(b\)\2", r"\(a\)\|\(b\)\2", r"\(b\)\1"] {
+		for pattern in [
+			r"\(\(a\)\|b\)\2",
+			r"\(\(a\)\|b\)\1",
+			r"\(a\)x\|\(b\)\2",
+			r"\(a\)\|\(b\)\2",
+			r"\(b\)\1",
+			r"\(a\)\(b\|\1\)",
+		] {
 			assert_eq!(ere_err(pattern), None, "{pattern}");
 		}
 	}
@@ -1554,6 +1592,7 @@ mod tests {
 				r"(b)\1",
 				r"(a)*\1",
 				r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\9",
+				r"(a)(b|\1)",
 			] {
 				assert!(ere_to_rust(pattern, grep, RangeCase::Exact, Encoding::Utf8).is_ok(), "{pattern}");
 			}
