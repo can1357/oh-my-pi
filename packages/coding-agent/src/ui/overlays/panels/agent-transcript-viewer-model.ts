@@ -304,6 +304,15 @@ export class AgentTranscriptViewerModel {
 		this.#disposed = true;
 		this.#stopPolling();
 		this.#remoteToken++;
+		this.#retireCalls();
+	}
+
+	/** Unlist the shown rows, then dispose their calls: they own what their presenters built, and nothing else retires them. */
+	#retireCalls(): void {
+		const calls = [...this.#tools.values()];
+		this.#tools.clear();
+		this.blocks.set([]);
+		for (const call of calls) call.dispose();
 	}
 
 	#stopPolling(): void {
@@ -497,10 +506,9 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#rebuild(entries: readonly SessionMessageEntryLike[]): void {
-		this.#tools.clear();
+		this.#retireCalls();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
-		this.blocks.set([]);
 		this.#append(entries);
 	}
 

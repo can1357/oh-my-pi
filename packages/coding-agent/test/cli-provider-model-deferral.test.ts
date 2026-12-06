@@ -48,6 +48,43 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 });
 
+// A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix, so an
+// extension-registered id that has one defers too. A real thinking suffix still fails here.
+describe("--model with a colon in a model id the startup catalog lacks", () => {
+	const tempDir = TempDir.createSync("@pi-cli-colon-deferral-");
+	const authStorage = createInMemoryAuthStorage();
+	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	afterAll(() => {
+		authStorage.close();
+		tempDir.removeSync();
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	function build(args: string[]) {
+		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+			throw new Error(`buildSessionOptions exited with ${code}`);
+		});
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		return buildSessionOptions(parseArgs(args), [], SessionManager.inMemory(), modelRegistry, Settings.isolated());
+	}
+
+	test("defers an extension provider's id with a colon", async () => {
+		const options = await build(["--model", "ext-gateway/auto:eea"]);
+		expect(options.modelPattern).toBe("ext-gateway/auto:eea");
+	});
+
+	test("defers a --provider id with a colon", async () => {
+		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
+		const options = await build(["--provider", "proxy", "--model", "auto:eea"]);
+		expect(options.modelPattern).toBe("proxy/auto:eea");
+	});
+
+	test("still fails at once on an unknown id with a thinking suffix", async () => {
+		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
+	});
+});
+
 test("print-mode suggestions for a provider-qualified miss never list other providers' models", async () => {
 	using home = TempDir.createSync("@pi-cli-qualified-hint-");
 	const proc = spawnPrintCli(home.path(), ["--provider", "anthropic", "--model", "gpt-4o", "hi"], {

@@ -289,7 +289,7 @@ export async function discoverSystemPromptOverride(cwd?: string): Promise<System
 	});
 	for (const level of ["project", "user"] as const) {
 		const text = result.items.find(item => item.level === level && (item.kind ?? "text") === "text");
-		if (text) return { kind: "text", path: text.path, content: text.content };
+		if (text) return { kind: "text", path: text.path, content: await expandAtImports(text.content, text.path) };
 		const template = result.items.find(item => item.level === level && (item.kind ?? "text") === "template");
 		if (template) {
 			if (!template.content.trim()) {
@@ -311,8 +311,17 @@ export async function loadSystemPromptTemplateFile(filePath: string): Promise<st
 	return text;
 }
 
+export interface ResolvePromptInputOptions {
+	/** Expand `@path` imports when the input is read from a file. Literal strings are never expanded. */
+	expandAtImports?: boolean;
+}
+
 /** Resolve input as file path or literal string */
-export async function resolvePromptInput(input: string | undefined, description: string): Promise<string | undefined> {
+export async function resolvePromptInput(
+	input: string | undefined,
+	description: string,
+	options: ResolvePromptInputOptions = {},
+): Promise<string | undefined> {
 	if (!input) {
 		return input;
 	} else if (input.includes("\n")) {
@@ -320,7 +329,8 @@ export async function resolvePromptInput(input: string | undefined, description:
 	}
 
 	try {
-		return await Bun.file(input).text();
+		const text = await Bun.file(input).text();
+		return options.expandAtImports ? await expandAtImports(text, input) : text;
 	} catch (error) {
 		if (!hasFsCode(error, "ENAMETOOLONG") && !isEnoent(error)) {
 			logger.warn(`Could not read ${description} file`, { path: input, error: String(error) });
@@ -664,6 +674,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/** Rendered `toolInventory` text when block 0 carries it; undefined when omitted. */
+	inlinedToolInventory?: string;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -960,7 +972,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			"appendSystemPrompt",
 			providedResolvedAppendPrompt !== undefined
 				? Promise.resolve(providedResolvedAppendPrompt)
-				: resolvePromptInput(appendSystemPrompt, "append system prompt"),
+				: resolvePromptInput(appendSystemPrompt, "append system prompt", { expandAtImports: true }),
 			prepDefaults.resolvedAppendPrompt,
 		),
 		withDeadline("loadSystemPromptFiles", systemPromptCustomizationPromise, prepDefaults.systemPromptCustomization),
@@ -1212,5 +1224,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	const inlinedToolInventory =
+		inlineToolDescriptors &&
+		!resolvedCustomPrompt &&
+		toolInventory.length > 0 &&
+		rendered.text.includes(toolInventory)
+			? toolInventory
+			: undefined;
+	return {
+		systemPrompt,
+		toolCommandCatalogNames,
+		inlinedToolInventory,
+		sources: { blocks: systemPrompt.slice(), sources },
+	};
 }
