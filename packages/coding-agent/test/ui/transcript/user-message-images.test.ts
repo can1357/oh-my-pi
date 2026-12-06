@@ -4,6 +4,7 @@ import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/messages/user";
 import { UserMessage, type UserMessageModel } from "../../../src/ui/transcript/messages/user-message";
@@ -24,6 +25,10 @@ const caps: TerminalCapabilities = {
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 };
 
 let dispose: (() => void) | undefined;
