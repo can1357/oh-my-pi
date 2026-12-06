@@ -1758,9 +1758,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
-	// Set by a todo reminder until the reply to it does work or closes. The
-	// reminder restarts a run the model had ended on its report: `todo` calls
-	// in the reply only reconcile the list with that report.
+	// Set by a todo reminder until the reply to it does work or closes, or new
+	// input (a prompt or a message) arrives. The reminder restarts a run the
+	// model had ended on its report: `todo` calls in the reply only reconcile
+	// the list with that report.
 	let answeringTodoReminder = false;
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
@@ -2596,11 +2597,18 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							else startedMoreWork = true;
 							turnText.length = 0;
 						}
-						// A failed attempt is retried, so a reminder reply that failed is
-						// still to come: it neither touches the report nor ends the reply.
+						// A failed attempt is retried, and a turn paused on commentary is
+						// re-sampled, so a reminder reply that failed or paused is still to
+						// come: it neither touches the report nor ends the reply.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+						const stopDetails = isRecord(event.message) ? event.message.stopDetails : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
-						if (!(answeringTodoReminder && failedAttempt)) {
+						const pausedTurn =
+							stopReason === "stop" &&
+							isRecord(stopDetails) &&
+							stopDetails.type === "pause_turn" &&
+							!messageContent.some(block => isRecord(block) && block.type === "toolCall");
+						if (!(answeringTodoReminder && (failedAttempt || pausedTurn))) {
 							// Locally runnable calls make all prose in or before this turn
 							// mid-work narration. Cursor exec-resolved calls already ran, so
 							// text after the last one is a report; without such text, prior
@@ -2628,6 +2636,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// lets a run of yield-only turns never account for a request.
 					if (yieldCallPending) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();
+				} else if (role === "user" || role === "custom") {
+					// A prompt or message ends a reminder reply: the reply's own retries
+					// re-sample without new input, and anything after it is new work.
+					answeringTodoReminder = false;
 				}
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
