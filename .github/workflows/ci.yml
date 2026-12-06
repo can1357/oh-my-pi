@@ -23,6 +23,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          # A root dependency change (lockfile/catalog/patches) affects every
          # job; without these a lockfile-only push shipped untested — and a
          # release retagged onto such a commit never triggered its run.
@@ -53,6 +57,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          - "bun.lock"
          - "bunfig.toml"
          - "package.json"
