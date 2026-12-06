@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed `/tree` Branches and `/rewind` fork counts showing labels and other bookkeeping as extra branches ([#21998](https://github.com/can1357/oh-my-pi/issues/21998))
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
 - Fixed the daemon staying on an old build after an upgrade when tool steps were open at session start: a newer session now keeps retrying the upgrade with backoff while its connection lives, and deferred upgrades are logged ([#21943](https://github.com/can1357/oh-my-pi/issues/21943))

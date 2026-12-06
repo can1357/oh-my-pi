@@ -104,6 +104,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import { movesConversation } from "./conversation-tree";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -115,7 +116,6 @@ import {
 	listAllSessionsForPicker,
 	listSessions,
 	listSessionsForPicker,
-	movesConversation,
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,

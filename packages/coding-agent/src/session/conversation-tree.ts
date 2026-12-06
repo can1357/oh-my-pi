@@ -1,4 +1,5 @@
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 
 /** Characters of a prompt or reply the conversation tree keeps: enough to tell sibling branches apart. */
@@ -33,16 +34,16 @@ export interface ConversationStep {
 }
 
 /** A persisted entry, as far as the conversation tree reads it. */
-export type ConversationEntry = {
+export interface ConversationEntry {
 	readonly id: string;
 	readonly parentId: string | null;
 	readonly type: string;
 	/** Set on an entry journaled off the branch: the leaf the session stayed on. */
 	readonly activeLeafId?: string | null;
-} & (
-	| { readonly type: "message"; readonly message: { readonly role: string; readonly stopReason?: string } }
-	| { readonly content?: unknown }
-);
+	readonly content?: unknown;
+	readonly customType?: unknown;
+	readonly message?: { readonly role: string; readonly stopReason?: string; readonly customType?: unknown };
+}
 
 function excerpt(text: string): string | undefined {
 	return singleLine(stripControl(text)).trim().slice(0, CONVERSATION_EXCERPT_CHARS) || undefined;
@@ -50,7 +51,7 @@ function excerpt(text: string): string | undefined {
 
 /** What the conversation tree keeps of `entry`: whether it is a prompt or a reply, and whether it is mid-turn. */
 export function conversationStep(entry: ConversationEntry): ConversationStep {
-	const message = entry.type === "message" && "message" in entry ? entry.message : undefined;
+	const message = entry.type === "message" ? entry.message : undefined;
 	const content = (holder: object): unknown => ("content" in holder ? holder.content : undefined);
 	const prompt = isUserRequestEntry(entry) ? excerpt(recordText(content(message ?? entry))) : undefined;
 	const reply = message?.role === "assistant" ? excerpt(recordText(content(message))) : undefined;
@@ -119,8 +120,24 @@ export function sessionConversationTree(
 	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
 }
 
-/** Entry types journaled beside the conversation, never part of it: a subtree of only these is no branch. */
-const BOOKKEEPING_ENTRIES: Readonly<Record<string, true>> = { model_usage: true, custom: true, sampling_change: true };
+const CONVERSATION_ENTRY_TYPES: Readonly<Record<string, true>> = {
+	message: true,
+	custom_message: true,
+	branch_summary: true,
+	reset_boundary: true,
+};
+
+/** Whether an entry advances the conversation for branch counting and resume, excluding eval snapshots and compaction. */
+export function movesConversation(entry: { type?: unknown; customType?: unknown; message?: object }): boolean {
+	if (typeof entry.type !== "string" || !Object.hasOwn(CONVERSATION_ENTRY_TYPES, entry.type)) return false;
+	const customType =
+		entry.type === "custom_message"
+			? entry.customType
+			: entry.message && "customType" in entry.message
+				? entry.message.customType
+				: undefined;
+	return customType !== EVAL_STATE_CONTEXT_TYPE;
+}
 
 /**
  * An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). A
@@ -146,14 +163,12 @@ function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string 
 		for (let index = node.children.length - 1; index >= 0; index--)
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
 	}
-	// Children before parents: an entry carries the conversation on when it is not bookkeeping, is the current
-	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, extension state)
-	// ends no branch of its own.
+	// Children before parents: keep paths that reach a conversation entry or the current leaf.
 	const live = new Set<SessionTreeLike>();
 	for (let index = order.length - 1; index >= 0; index--) {
 		const node = order[index]!;
 		if (
-			!BOOKKEEPING_ENTRIES[node.entry.type] ||
+			movesConversation(node.entry) ||
 			node.entry.id === currentLeafId ||
 			node.children.some(child => live.has(child))
 		)

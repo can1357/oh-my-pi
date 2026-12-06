@@ -11,6 +11,7 @@ import {
 	type ConversationPath,
 	type ConversationStep,
 	conversationStep,
+	movesConversation,
 	recordText,
 } from "./conversation-tree";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
@@ -19,7 +20,6 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
 	parseSessionForkTrigger,
 	parseSessionOrigin,
@@ -1218,37 +1218,6 @@ export interface SessionContinuation {
 
 /** First tail window {@link lastActivity} reads; it grows when one large entry fills it. */
 const ACTIVITY_TAIL_BYTES = 65_536;
-
-/**
- * Entry types that move the conversation: its turns, and the reset boundary
- * `/clear` leaves, after which a resume rebuilds no earlier turn. Everything
- * else a process appends can land long after the last turn without moving it:
- * the `session_exit` record every exiting process writes, the usage of cache
- * refreshes sent while idle, an idle compaction (it only summarizes entries
- * every copy already holds), settings changes, labels and extension state.
- */
-const CONVERSATION_ENTRY_TYPES: Record<string, true> = {
-	message: true,
-	custom_message: true,
-	branch_summary: true,
-	reset_boundary: true,
-};
-
-/**
- * True for an entry whose type is in {@link CONVERSATION_ENTRY_TYPES}, other than
- * an eval-state snapshot (a `custom_message` at startup, a `message` after a
- * compaction): an entry that marks when the conversation last moved.
- */
-export function movesConversation(entry: { type?: unknown; customType?: unknown; message?: object }): boolean {
-	if (typeof entry.type !== "string" || !Object.hasOwn(CONVERSATION_ENTRY_TYPES, entry.type)) return false;
-	const customType =
-		entry.type === "custom_message"
-			? entry.customType
-			: entry.message && "customType" in entry.message
-				? entry.message.customType
-				: undefined;
-	return customType !== EVAL_STATE_CONTEXT_TYPE;
-}
 
 /** The newest conversation entry of a session file. */
 interface SessionActivity {
