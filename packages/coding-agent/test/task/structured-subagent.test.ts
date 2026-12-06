@@ -778,6 +778,8 @@ describe("per-call model preflight", () => {
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 	// A custom provider named like the legacy role prefix, with a literal colon-bearing id.
 	const colonLiteral = createMockModel({ provider: "pi", id: "default:preview" });
+	// Same provider, an id that only case-folds to the legacy `default` role name.
+	const upperLiteral = createMockModel({ provider: "pi", id: "DEFAULT" });
 	interface PerCallCase {
 		config?: Config;
 		agent?: AgentDefinition;
@@ -792,9 +794,13 @@ describe("per-call model preflight", () => {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
 			modelRegistry: {
-				getAll: () => [target, colonLiteral, painter],
+				getAll: () => [target, colonLiteral, upperLiteral, painter],
 				getAvailable: (kind?: string) =>
-					cold ? [] : kind === "chat" ? [target, colonLiteral] : [target, colonLiteral, painter],
+					cold
+						? []
+						: kind === "chat"
+							? [target, colonLiteral, upperLiteral]
+							: [target, colonLiteral, upperLiteral, painter],
 				isBackgroundRefreshPending: () => refreshing === true,
 			},
 		});
@@ -834,6 +840,11 @@ describe("per-call model preflight", () => {
 			"routes a literal id whose colon is not a thinking level",
 			pick("pi/default:preview", { config: { modelRoles: { review: "pi/default:preview" } } }),
 			{ modelOverride: ["pi/default:preview"], modelSelectionTier: "request" },
+		],
+		[
+			"routes a literal id that only case-folds to the legacy role alias",
+			pick("pi/DEFAULT:high", { config: { modelRoles: { review: "pi/DEFAULT" } } }),
+			{ modelOverride: ["pi/DEFAULT:high"], modelSelectionTier: "request" },
 		],
 		[
 			"defers an unloaded model while discovery runs",

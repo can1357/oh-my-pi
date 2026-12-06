@@ -396,10 +396,11 @@ export function invalidModelSelectorReason(
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
 	if (disabled) return disabled;
 	// Only a supported `:level` is split off: a literal id such as `pi/default:preview` names a model.
-	const selectorBase =
-		typeof model === "string"
-			? splitThinkingSuffix(model.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS).base.toLowerCase()
-			: undefined;
+	// Provider-less spellings never name a model, so any casing reads as inherit intent; `pi/default`
+	// matches as exactly as the legacy role alias does, leaving `pi/DEFAULT` to a custom `pi` provider.
+	const splitBase =
+		typeof model === "string" ? splitThinkingSuffix(model.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS).base : undefined;
+	const selectorBase = splitBase?.includes("/") ? splitBase : splitBase?.toLowerCase();
 	if (selectorBase !== undefined && Object.hasOwn(INHERIT_INTENT_SELECTORS, selectorBase)) {
 		return `${label} has an ambiguous \`model\` value ${JSON.stringify(model)}: it names no model. Omit \`model\` to run the agent's configured model, which follows the parent session's model when the agent sets none, or name the parent's model exactly.`;
 	}
