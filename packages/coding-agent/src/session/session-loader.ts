@@ -11,6 +11,7 @@ import {
 	isRecord,
 	parseJsonlLenient,
 } from "@oh-my-pi/pi-utils";
+import { isWhitespace } from "@oh-my-pi/pi-utils/json-lexer";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
 import {
@@ -26,7 +27,14 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, type SessionStorage } from "./session-storage";
+import {
+	FileSessionStorage,
+	retryRacedRead,
+	SESSION_FIRST_READ_BYTES,
+	SESSION_READ_BYTES,
+	SessionReadConflictError,
+	type SessionStorage,
+} from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import { readSessionHeaderPrefix } from "./session-header-id";
 import {
@@ -41,13 +49,6 @@ const LF = new Uint8Array([0x0a]);
 const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
-/**
- * Bytes per read of the streaming loader: the first read is small so a scan
- * that stops after a few records parses little, and each later read doubles up
- * to the full size.
- */
-const STREAM_FIRST_READ_BYTES = 64 * 1024;
-const STREAM_READ_BYTES = 1 * 1024 * 1024;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
@@ -126,6 +127,12 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * callers derive the exact snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
+	/**
+	 * Storage holding the transcript, read through {@link transcriptByteChunks}:
+	 * its own chunks where it has `readChunks`, else its whole text. Without it
+	 * the file at `filePath` is streamed.
+	 */
+	storage?: SessionStorage;
 }
 
 /** Controls how a missing session file is handled. */
@@ -199,53 +206,120 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 	}
 }
 
-/** Parse session JSONL and visit each entry without retaining prior entries. */
-export async function visitEntriesFromFileStream(
+/**
+ * The storage's own chunks, or its whole text when it cannot stream. Without
+ * storage, read the opened file's prefix through one reused buffer. The parser
+ * copies each chunk before requesting the next, so reusing it is safe here.
+ */
+async function* transcriptByteChunks(
 	filePath: string,
-	visit: (entry: FileEntry) => void | boolean,
-	options: VisitEntriesFromFileStreamOptions = {},
-): Promise<SessionTitleUpdate | undefined> {
-	let titleSlot: SessionTitleUpdate | undefined;
-	let sawFirstLine = false;
-	let sawFirstEntry = false;
-	let bytesSinceYield = 0;
-	let entriesSinceYield = 0;
-	let recordsSeen = 0;
-	const maxRecords = Math.max(0, options.maxRecords ?? Number.POSITIVE_INFINITY);
-	let stopped = false;
-	let visitorThrew = false;
-	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
-	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
-	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
-	// Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
-	// stays intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only
-	// the unconsumed remainder is held (≤ one record + a chunk), so the ≥8MiB
-	// memory guard holds — the file is never fully loaded.
-	const sink = new ConcatSink();
-	const decoder = new TextDecoder();
-
-	const yieldToMacrotask = async (): Promise<void> => {
-		if (yieldEveryBytes === 0 && yieldEveryEntries === 0) return;
-		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
-		const entriesReady = yieldEveryEntries === 0 || entriesSinceYield < yieldEveryEntries;
-		if (bytesReady && entriesReady) {
-			return;
+	storage: SessionStorage | undefined,
+	maxBytes: number,
+): AsyncGenerator<Uint8Array> {
+	if (storage) {
+		if (storage.readChunks) yield* storage.readChunks(filePath);
+		else yield new TextEncoder().encode(await storage.readText(filePath));
+		return;
+	}
+	const handle = await fs.open(filePath, "r");
+	try {
+		// Stop at the size observed on this descriptor, not a later append or a
+		// replacement at the same path, and never read past the byte budget.
+		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const readBuffer = Buffer.allocUnsafe(Math.min(SESSION_READ_BYTES, unread));
+		/**
+		 * Bytes per read of the streaming loader: the first read is small so a scan
+		 * that stops after a few records parses little, and each later read doubles up
+		 * to the full size.
+		 */
+		let readSize = SESSION_FIRST_READ_BYTES;
+		while (unread > 0) {
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+			if (bytesRead === 0) break;
+			readSize = Math.min(readSize * 2, SESSION_READ_BYTES);
+			unread -= bytesRead;
+			yield readBuffer.subarray(0, bytesRead);
 		}
-		bytesSinceYield = 0;
-		entriesSinceYield = 0;
-		await setImmediate();
-	};
+	} finally {
+		await handle.close();
+	}
+}
 
-	const hasPayload = (bytes: Uint8Array, start: number, end: number): boolean => {
-		for (let index = start; index < end; index++) {
-			const byte = bytes[index];
-			if (byte !== 0x09 && byte !== 0x0a && byte !== 0x0d && byte !== 0x20) return true;
-		}
-		return false;
-	};
+function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
+	for (let index = start; index < end; index++) {
+		if (!isWhitespace(bytes[index]!)) return true;
+	}
+	return false;
+}
 
-	const drain = async (endOfInput = false): Promise<void> => {
-		const view = sink.flush();
+/**
+ * The lenient JSONL parse of a transcript's bytes behind
+ * {@link visitEntriesFromFileStream}. Bytes, not text: a multibyte UTF-8
+ * sequence straddling a chunk boundary stays intact, and Bun.JSONL.parseChunk
+ * takes typed arrays directly. Only the pending record and current chunk are buffered.
+ */
+class TranscriptRecordParser {
+	titleSlot: SessionTitleUpdate | undefined;
+	/** Set to stop the parse: the visitor declined an entry, or the record cap was reached. */
+	stopped = false;
+	readonly #maxRecords: number;
+	readonly #onMalformedRecord: (() => void) | undefined;
+	readonly #sink = new ConcatSink();
+	readonly #decoder = new TextDecoder();
+	#sawFirstLine = false;
+	#sawFirstEntry = false;
+	/** Valid and malformed records consumed, counted when accepted or skipped. */
+	#recordsSeen = 0;
+
+	constructor(maxRecords: number | undefined, onMalformedRecord: (() => void) | undefined) {
+		this.#maxRecords = Math.max(0, maxRecords ?? Number.POSITIVE_INFINITY);
+		this.#onMalformedRecord = onMalformedRecord;
+		this.stopped = this.capReached;
+	}
+
+	get capReached(): boolean {
+		return this.#recordsSeen >= this.#maxRecords;
+	}
+
+	/** Count one consumed record and stop at the record cap. */
+	accepted(): void {
+		this.#recordsSeen++;
+		if (this.capReached) this.stopped = true;
+	}
+
+	append(chunk: Uint8Array): void {
+		this.#sink.append(chunk);
+	}
+
+	/**
+	 * Peel the optional fixed-width title slot before parsing entries. It is
+	 * JSON metadata, not the session header. The first line ends at a '\n'
+	 * byte, so it is a complete UTF-8 sequence and safe to decode. Leave the
+	 * first line for the parser if it is blank or does not hold a title slot.
+	 */
+	peelTitleSlot(): void {
+		if (this.#sawFirstLine) return;
+		const buffered = this.#sink.flush()!;
+		const newline = buffered.indexOf(0x0a);
+		if (newline === -1) return;
+		this.#sawFirstLine = true;
+		const firstLine = this.#decoder.decode(buffered.subarray(0, newline)).trim();
+		if (!firstLine) return;
+		const slot = parseTitleSlotLine(firstLine);
+		if (!slot) return;
+		this.titleSlot = titleUpdateFromSlot(slot);
+		this.#sink.consume(newline + 1);
+	}
+
+	/**
+	 * Yield each entry the held newline-terminated bytes complete, the parse
+	 * waiting at each until the visitor took it (or set {@link stopped}).
+	 * parseChunk can leave a value unfinished even after a newline; the
+	 * remainder stays held for the next chunk, unless `endOfInput`, when it is
+	 * a truncated record.
+	 */
+	*drain(endOfInput = false): Generator<FileEntry> {
+		const view = this.#sink.flush();
 		if (!view) return;
 		// Only newline-terminated bytes may reach the parser: a trailing fragment
 		// in the same call turns an end-of-input `done` into a syntax error at the
@@ -263,155 +337,146 @@ export async function visitEntriesFromFileStream(
 		// quadratic. After a malformed record, parse a newline-cut window that grows
 		// while the input keeps parsing and resets on the next error.
 		let window = Number.POSITIVE_INFINITY;
-		while (buffer.length > 0 && !stopped) {
-			if (recordsSeen >= maxRecords) {
-				stopped = true;
-				break;
-			}
-			let input = buffer;
-			if (window < buffer.length) {
-				const cut = buffer.indexOf(0x0a, window - 1);
-				if (cut !== -1) input = buffer.subarray(0, cut + 1);
-			}
-			const partial = input.length < buffer.length;
-			const { values, error, read, done } = Bun.JSONL.parseChunk(input);
-			for (const value of values) {
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
+		try {
+			while (buffer.length > 0 && !this.stopped) {
+				let input = buffer;
+				if (window < buffer.length) {
+					const cut = buffer.indexOf(0x0a, window - 1);
+					if (cut !== -1) input = buffer.subarray(0, cut + 1);
 				}
-				if (options.shouldContinue && !options.shouldContinue()) {
-					stopped = true;
-					break;
-				}
-				const entry = value as FileEntry;
-				if (!sawFirstEntry) {
-					sawFirstEntry = true;
-					applyTitleSlot(entry, titleSlot);
-				}
-				try {
-					if (visit(entry) === false) {
-						stopped = true;
-						break;
+				const partial = input.length < buffer.length;
+				const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+				for (const value of values) {
+					const entry = value as FileEntry;
+					if (!this.#sawFirstEntry) {
+						this.#sawFirstEntry = true;
+						applyTitleSlot(entry, this.titleSlot);
 					}
-					recordsSeen++;
-					entriesSinceYield++;
-					if (recordsSeen >= maxRecords) {
-						stopped = true;
-						break;
-					}
-				} catch (err) {
-					visitorThrew = true;
-					throw err;
+					yield entry;
 				}
-				await yieldToMacrotask();
-			}
-			if (stopped) break;
-			if (error) {
-				// Malformed record: skip past the next newline and continue.
-				const nextNewline = buffer.indexOf(0x0a, read);
-				if (nextNewline === -1) break; // rest of the bad line not yet received
-				if (hasPayload(buffer, read, nextNewline)) options.onMalformedRecord?.();
-				recordsSeen++;
-				advance(nextNewline + 1);
-				window = RECOVERY_PARSE_WINDOW;
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
-				continue;
-			}
-			if (read === 0) {
-				if (partial) {
-					// The record runs past the window, not past the buffered input.
-					window *= 2;
+				if (this.stopped) break;
+				if (error) {
+					// Malformed record: skip past the next newline and continue.
+					const nextNewline = buffer.indexOf(0x0a, read);
+					if (nextNewline === -1) break; // rest of the bad line not yet received
+					if (hasPayload(buffer, read, nextNewline)) this.#onMalformedRecord?.();
+					this.accepted();
+					advance(nextNewline + 1);
+					window = RECOVERY_PARSE_WINDOW;
 					continue;
 				}
-				// Incomplete value awaiting more bytes. Once the input has ended nothing more
-				// is coming, so it is a truncated record (parseJsonlLenient counts it too).
-				if (endOfInput) {
-					if (hasPayload(buffer, 0, buffer.length)) options.onMalformedRecord?.();
-					recordsSeen++;
-					advance(buffer.length);
+				if (read === 0) {
+					if (partial) {
+						// The record runs past the window, not past the buffered input.
+						window *= 2;
+						continue;
+					}
+					// Incomplete value awaiting more bytes. Once the input has ended nothing more
+					// is coming, so it is a truncated record (parseJsonlLenient counts it too).
+					if (endOfInput) {
+						if (hasPayload(buffer, 0, buffer.length)) this.#onMalformedRecord?.();
+						this.accepted();
+						advance(buffer.length);
+					}
+					break;
 				}
-				break;
+				advance(read);
+				if (done) {
+					// The parser reached the end of its input; whatever trails the last value is whitespace.
+					advance(input.length - read);
+					if (!partial) break;
+				}
+				if (partial) window *= 2;
 			}
-			advance(read);
-			if (done) {
-				// The parser reached the end of its input; whatever trails the last value is whitespace.
-				advance(input.length - read);
-				if (!partial) break;
-			}
-			if (partial) window *= 2;
+		} finally {
+			this.#sink.consume(consumed);
 		}
-		sink.consume(consumed);
+	}
+
+	/**
+	 * A trailing record without a final newline: terminate it so the parser
+	 * can complete it (readline yielded it; parseChunk needs the delimiter).
+	 */
+	*finish(): Generator<FileEntry> {
+		if (this.stopped || this.#sink.isEmpty) return;
+		this.#sink.append(LF);
+		yield* this.drain(true);
+	}
+}
+
+/** Parse session JSONL and visit each entry without retaining prior entries. */
+export async function visitEntriesFromFileStream(
+	filePath: string,
+	visit: (entry: FileEntry) => void | boolean,
+	options: VisitEntriesFromFileStreamOptions = {},
+): Promise<SessionTitleUpdate | undefined> {
+	let bytesSinceYield = 0;
+	let entriesSinceYield = 0;
+	let visitorThrew = false;
+	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
+	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
+	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
+	const parser = new TranscriptRecordParser(options.maxRecords, options.onMalformedRecord);
+
+	const yieldToMacrotask = async (): Promise<void> => {
+		if (yieldEveryBytes === 0 && yieldEveryEntries === 0) return;
+		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
+		const entriesReady = yieldEveryEntries === 0 || entriesSinceYield < yieldEveryEntries;
+		if (bytesReady && entriesReady) {
+			return;
+		}
+		bytesSinceYield = 0;
+		entriesSinceYield = 0;
+		await setImmediate();
 	};
 
-	let handle: fs.FileHandle | undefined;
+	const visitParsed = async (entries: Iterable<FileEntry>): Promise<void> => {
+		for (const entry of entries) {
+			if (options.shouldContinue && !options.shouldContinue()) {
+				parser.stopped = true;
+				break;
+			}
+			try {
+				if (visit(entry) === false) {
+					parser.stopped = true;
+					break;
+				}
+				parser.accepted();
+				entriesSinceYield++;
+				if (parser.stopped) break;
+			} catch (err) {
+				visitorThrew = true;
+				throw err;
+			}
+			await yieldToMacrotask();
+		}
+	};
+
 	try {
-		// One reused buffer read through the file handle, not Bun.file().stream(),
-		// whose chunk size depends on the platform. sink.append copies each chunk,
-		// so the next read may overwrite it. Reading stops at the size the file had
-		// when opened: records appended while the visitor runs are left for the next
-		// load, as are bytes past the byte budget.
-		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
-		let readSize = STREAM_FIRST_READ_BYTES;
-		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
-			if (bytesRead === 0) break;
-			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
-			unread -= bytesRead;
-			bytesSinceYield += bytesRead;
-			options.onBytesConsumed?.(bytesRead);
+		// Storage chunks may exceed the byte budget; only their bounded prefix
+		// reaches the parser, and exhaustion stops before another chunk is pulled.
+		let unread = maxBytes;
+		for await (const streamed of transcriptByteChunks(filePath, options.storage, maxBytes)) {
+			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
+			unread -= chunk.byteLength;
+			bytesSinceYield += chunk.byteLength;
+			options.onBytesConsumed?.(chunk.byteLength);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
-				// Skipping drain() also skips the only enforcement of the record cap,
-				// so re-check it here: a delimiter-free file would otherwise be read
-				// and buffered in full despite an exhausted budget.
-				if (recordsSeen >= maxRecords) {
-					stopped = true;
-					break;
-				}
-				sink.append(chunk);
-				await yieldToMacrotask();
-				continue;
+				// Even without a record boundary, stop before buffering an exhausted record budget.
+				if (parser.stopped) break;
+				parser.append(chunk);
+			} else {
+				parser.append(chunk);
+				parser.peelTitleSlot();
+				await visitParsed(parser.drain());
 			}
-			sink.append(chunk);
-			// The optional fixed-width title slot is a physical first line that is
-			// NOT JSON; peel it before the parser would (correctly) reject it. The
-			// first line ends at a '\n' byte, so it is a complete UTF-8 sequence and
-			// safe to decode. A non-slot first line is a real entry and is left for
-			// the parser; a blank first line is left for the parser to skip.
-			if (!sawFirstLine) {
-				const buffered = sink.flush()!;
-				const newline = buffered.indexOf(0x0a);
-				if (newline !== -1) {
-					sawFirstLine = true;
-					const firstLine = decoder.decode(buffered.subarray(0, newline)).trim();
-					if (firstLine) {
-						const slot = parseTitleSlotLine(firstLine);
-						if (slot) {
-							titleSlot = titleUpdateFromSlot(slot);
-							sink.consume(newline + 1);
-						}
-					}
-				}
-			}
-			// parseChunk can leave a value unfinished even after a newline; the
-			// sink keeps that remainder for the next chunk.
-			await drain();
+			// Stop before the loop pulls another chunk: a stopped visitor reads no further.
+			if (parser.stopped || unread <= 0) break;
 			await yieldToMacrotask();
 		}
-		// A trailing record without a final newline: terminate it so the parser
-		// can complete it (readline yielded it; parseChunk needs the delimiter).
-		if (!stopped && !sink.isEmpty) {
-			sink.append(LF);
-			await drain(true);
-		}
+		await visitParsed(parser.finish());
 	} catch (err) {
 		if (visitorThrew) throw err;
 		if (options.throwIfMissing && (isEnoent(err) || isEnotdir(err))) {
@@ -421,35 +486,45 @@ export async function visitEntriesFromFileStream(
 			return undefined;
 		}
 		throw err;
-	} finally {
-		await handle?.close();
 	}
 
-	return titleSlot;
+	return parser.titleSlot;
 }
-/** Exported for testing — the ≥8MiB streaming path (works on any file size). */
+/**
+ * The ≥8MiB streaming load (works on any size), of `filePath` or of `options.storage`.
+ * ENOENT after bytes were read raises `SessionReadConflictError` (see
+ * {@link throwIfReadCutShort}), which {@link loadSessionFile} answers by
+ * reading again from the start, never returning the prefix read.
+ */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing" | "storage">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
-	const titleSlot = await visitEntriesFromFileStream(
-		filePath,
-		entry => {
-			entries.push(entry);
-		},
-		{
-			onMalformedRecord: () => {
-				malformedRecords++;
+	let titleSlot: SessionTitleUpdate | undefined;
+	try {
+		titleSlot = await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				entries.push(entry);
 			},
-			throwIfMissing: options?.throwIfMissing,
-			onBytesConsumed: bytes => {
-				bytesConsumed += bytes;
+			{
+				onMalformedRecord: () => {
+					malformedRecords++;
+				},
+				throwIfMissing: true,
+				onBytesConsumed: bytes => {
+					bytesConsumed += bytes;
+				},
+				storage: options?.storage,
 			},
-		},
-	);
+		);
+	} catch (err) {
+		throwIfReadCutShort(err, filePath, bytesConsumed);
+		if (options?.throwIfMissing || !isEnoent(err)) throw err;
+	}
 	return {
 		entries,
 		titleSlot,
@@ -458,22 +533,34 @@ export async function loadEntriesFromFileStream(
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
+/**
+ * ENOENT from a streamed read that had already read `bytesRead` bytes means a
+ * delete or replacement cut it short: throw `SessionReadConflictError`, so the
+ * caller reads again from the start instead of keeping the prefix or reading
+ * the path as missing.
+ */
+function throwIfReadCutShort(err: unknown, filePath: string, bytesRead: number): void {
+	if (bytesRead > 0 && isEnoent(err)) throw new SessionReadConflictError(filePath);
+}
 /** Exported for compaction.test.ts */
 export function parseSessionEntries(content: string): FileEntry[] {
 	return parseSessionContent(content).entries;
 }
+/** A transcript of {@link STREAM_LOAD_THRESHOLD_BYTES} or more is streamed from any storage that can stream it. */
 function shouldStreamEntries(storage: SessionStorage, size: number): boolean {
-	return storage instanceof FileSessionStorage && size >= STREAM_LOAD_THRESHOLD_BYTES;
+	return storage.readChunks !== undefined && size >= STREAM_LOAD_THRESHOLD_BYTES;
 }
 
 async function loadWithKnownSize(
 	filePath: string,
 	storage: SessionStorage,
 	size: number,
-	options?: { throwIfMissing?: boolean },
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
 	if (shouldStreamEntries(storage, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+		// A full rewrite or delete raced the stream (another process, or this one's queued writes, which
+		// reads do not wait for): stream it again from its start, never as one whole-text read. A path an
+		// attempt finds missing throws ENOENT, so loadSessionFile applies the caller's missing-file policy.
+		const loaded = await retryRacedRead(() => loadEntriesFromFileStream(filePath, { throwIfMissing: true, storage }));
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}
@@ -511,35 +598,194 @@ export async function loadSessionFile(
 	storage: SessionStorage = new FileSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
+	let size: number;
 	try {
-		const statSize = storage.statSync(filePath).size;
-		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
+		size = storage.statSync(filePath).size;
+	} catch (caught) {
+		return { entries: [], ...(await missingSessionVisit(caught, filePath, storage, options)) };
+	}
+	return loadSessionFileOfSize(filePath, storage, size, options);
+}
+
+/** {@link loadSessionFile} after its stat, which found the session `size` bytes long. */
+async function loadSessionFileOfSize(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+	options: LoadSessionOptions,
+): Promise<SessionLoadResult> {
+	try {
+		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, size);
 		return { ...loaded, sourceSize };
 	} catch (caught) {
-		// Windows reports ENOENT where POSIX reports ENOTDIR for a path running
-		// through a regular file; restore ENOTDIR so that path error is never
-		// masked as a missing session.
-		const err =
-			isEnoent(caught) &&
-			process.platform === "win32" &&
-			storage instanceof FileSessionStorage &&
-			(await hasFileAsPathComponent(filePath))
-				? enotdir(filePath)
-				: caught;
-		if (options?.throwIfMissing && (isEnoent(err) || isEnotdir(err))) {
-			throw err;
-		}
-		if (isEnoent(err)) {
-			return {
-				entries: [],
-				titleSlot: undefined,
-				malformedRecords: 0,
-				sourceSize: null,
-				invalidHeader: false,
-			};
-		}
-		throw err;
+		return { entries: [], ...(await missingSessionVisit(caught, filePath, storage, options)) };
 	}
+}
+
+/**
+ * Windows reports ENOENT where POSIX reports ENOTDIR for a path running
+ * through a regular file; restore ENOTDIR so that path error is never masked
+ * as a missing session.
+ */
+async function restorePathComponentError(caught: unknown, filePath: string, storage: SessionStorage): Promise<unknown> {
+	return isEnoent(caught) &&
+		process.platform === "win32" &&
+		storage instanceof FileSessionStorage &&
+		(await hasFileAsPathComponent(filePath))
+		? enotdir(filePath)
+		: caught;
+}
+
+/**
+ * What {@link visitSessionFile} read besides the entries it visited, its
+ * `sourceSize` always set. With `invalidHeader` set, nothing was visited.
+ */
+export type SessionFileVisit = Required<Omit<SessionLoadResult, "entries">>;
+
+/**
+ * The visit of a session whose path could not be read, for
+ * {@link loadSessionFile} and {@link visitSessionFile}: none for a missing
+ * path, unless `throwIfMissing` asks for its error; any other error is thrown.
+ */
+async function missingSessionVisit(
+	caught: unknown,
+	filePath: string,
+	storage: SessionStorage,
+	options: LoadSessionOptions,
+): Promise<SessionFileVisit> {
+	const err = await restorePathComponentError(caught, filePath, storage);
+	if (options.throwIfMissing && (isEnoent(err) || isEnotdir(err))) throw err;
+	if (isEnoent(err)) return { titleSlot: undefined, malformedRecords: 0, sourceSize: null, invalidHeader: false };
+	throw err;
+}
+
+/** Visit the entries of a session read whole, as {@link visitSessionFile} visits a streamed one. */
+export function visitLoadedSession(
+	loaded: SessionLoadResult,
+	visit: (entry: FileEntry) => void | boolean,
+): SessionFileVisit {
+	for (const entry of loaded.invalidHeader ? [] : loaded.entries) {
+		if (visit(entry) === false) break;
+	}
+	return {
+		titleSlot: loaded.titleSlot,
+		malformedRecords: loaded.malformedRecords,
+		sourceSize: loaded.sourceSize ?? null,
+		invalidHeader: loaded.invalidHeader,
+	};
+}
+
+/**
+ * Visit a session's entries in file order, the header first, from any
+ * storage. A transcript of 8 MiB or more streams from file storage or a
+ * storage with `readChunks`, so it is never held whole; a smaller one is read
+ * whole, as {@link loadSessionFile} reads it. Missing files and headers follow
+ * {@link loadSessionFile}: a missing path visits nothing (or throws with
+ * `throwIfMissing`), and a file whose first record is not a valid header
+ * visits nothing. `visit` returning `false` stops the visit.
+ */
+export async function visitSessionFile(
+	filePath: string,
+	storage: SessionStorage,
+	visit: (entry: FileEntry) => void | boolean,
+	options: LoadSessionOptions = {},
+): Promise<SessionFileVisit> {
+	let size: number;
+	try {
+		size = storage.statSync(filePath).size;
+	} catch (caught) {
+		return missingSessionVisit(caught, filePath, storage, options);
+	}
+	if (!shouldStreamEntries(storage, size))
+		return visitLoadedSession(await loadSessionFileOfSize(filePath, storage, size, options), visit);
+
+	let malformedRecords = 0;
+	let sourceSize = 0;
+	let sawEntry = false;
+	let invalidHeader = false;
+	let visitorError: { error: unknown } | undefined;
+	try {
+		const titleSlot = await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				if (!sawEntry) {
+					sawEntry = true;
+					if (!isValidSessionHeader(entry)) {
+						invalidHeader = true;
+						return false;
+					}
+				}
+				try {
+					return visit(entry);
+				} catch (error) {
+					visitorError = { error };
+					throw error;
+				}
+			},
+			{
+				storage,
+				throwIfMissing: true,
+				onMalformedRecord: () => {
+					malformedRecords++;
+				},
+				onBytesConsumed: bytes => {
+					sourceSize += bytes;
+				},
+			},
+		);
+		return {
+			titleSlot,
+			malformedRecords,
+			sourceSize,
+			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
+		};
+	} catch (caught) {
+		if (visitorError) throw visitorError.error;
+		throwIfReadCutShort(caught, filePath, sourceSize);
+		return missingSessionVisit(caught, filePath, storage, options);
+	}
+}
+
+/**
+ * The header of the session at `filePath`, read the cheapest way: a
+ * transcript {@link visitSessionFile} would read whole is loaded and returned
+ * too, so a caller need not read it twice; a streamed one yields its header
+ * alone, read again from its start when a full rewrite or delete raced it
+ * (`SessionReadConflictError`). Missing files follow {@link loadSessionFile}.
+ */
+export async function probeSessionFile(
+	filePath: string,
+	storage: SessionStorage,
+	options: LoadSessionOptions = {},
+): Promise<{ header: SessionHeader | undefined; loaded: SessionLoadResult | undefined }> {
+	let size: number | undefined;
+	try {
+		size = storage.statSync(filePath).size;
+	} catch {
+		// A missing or unreadable path: the read below applies loadSessionFile's rules.
+	}
+	if (size === undefined || !shouldStreamEntries(storage, size)) {
+		const loaded =
+			size === undefined
+				? await loadSessionFile(filePath, storage, options)
+				: await loadSessionFileOfSize(filePath, storage, size, options);
+		const first = loaded.entries[0];
+		return { header: isValidSessionHeader(first) ? first : undefined, loaded };
+	}
+	// A full rewrite or delete can race the stream between its chunks.
+	return retryRacedRead(async () => {
+		const probe: { header?: SessionHeader } = {};
+		await visitSessionFile(
+			filePath,
+			storage,
+			entry => {
+				probe.header = entry as SessionHeader;
+				return false;
+			},
+			options,
+		);
+		return { header: probe.header, loaded: undefined };
+	});
 }
 
 /**
@@ -555,30 +801,15 @@ export async function loadEntriesFromFile(
 }
 
 /**
- * Visit session entries, using bounded streaming for large file-backed journals.
- * Small files and non-file backends keep the existing full-load path.
+ * Visit session entries, streaming large journals from any storage that has
+ * `readChunks`: a {@link visitSessionFile} whose missing path throws.
  */
 export async function visitEntriesFromFile(
 	filePath: string,
 	visit: (entry: FileEntry) => void | boolean,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<void> {
-	const size = storage.statSync(filePath).size;
-	if (shouldStreamEntries(storage, size)) {
-		let sawFirstEntry = false;
-		await visitEntriesFromFileStream(filePath, entry => {
-			if (!sawFirstEntry) {
-				sawFirstEntry = true;
-				if (!isValidSessionHeader(entry)) return false;
-			}
-			return visit(entry);
-		});
-		return;
-	}
-
-	for (const entry of (await loadWithKnownSize(filePath, storage, size)).loaded.entries) {
-		if (visit(entry) === false) return;
-	}
+	await visitSessionFile(filePath, storage, visit, { throwIfMissing: true });
 }
 
 function hasImageUrl(value: unknown): value is { image_url: string } {

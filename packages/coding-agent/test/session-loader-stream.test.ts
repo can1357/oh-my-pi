@@ -2,8 +2,10 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
@@ -218,6 +220,169 @@ describe("visitEntriesFromFileStream", () => {
 		expect(visited).toEqual([]);
 		expect(reads).toBe(1);
 		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
+	});
+
+	it("pulls no further chunk once the visitor stops", async () => {
+		// A storage iterator is strictly pull-driven, without platform stream read-ahead.
+		const lines = [HEADER_LINE, msg("m1", "s1", "one"), msg("m2", "m1", "two")].map(line => Buffer.from(`${line}\n`));
+		let pulls = 0;
+		const storage: SessionStorage = new MemorySessionStorage();
+		storage.readChunks = async function* () {
+			for (const line of lines) {
+				pulls++;
+				yield line;
+			}
+		};
+		const visited: string[] = [];
+		await sessionLoader.visitEntriesFromFileStream(
+			path.join(dir, "chunk-only.jsonl"),
+			entry => {
+				visited.push(entry.id);
+				return false;
+			},
+			{ storage },
+		);
+		expect(visited).toEqual(["s1"]);
+		expect(pulls).toBe(1);
+	});
+
+	it("reads a configured storage's chunks instead of its text or a nonexistent local file", async () => {
+		const file = path.join(dir, "stored-chunks.jsonl");
+		const content = `${slot("Chunk title")}${HEADER_LINE}\n${msg("m1", "s1", "café 🚀")}\n{ bad\n`;
+		const bytes = Buffer.from(content);
+		const storage: SessionStorage = new MemorySessionStorage();
+		storage.readChunks = async function* () {
+			// Split the emoji's bytes as well as the title slot.
+			const split = bytes.indexOf("🚀") + 1;
+			yield bytes.subarray(0, 100);
+			yield bytes.subarray(100, split);
+			yield bytes.subarray(split);
+		};
+		storage.readText = async () => {
+			throw new Error("This storage only supports chunked reads");
+		};
+
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file, { storage });
+		expect(loaded).toEqual(sessionLoader.parseSessionContent(content));
+		expect(ids(loaded.entries)).toEqual(["s1", "m1"]);
+		expect(loaded.entries[0]).toMatchObject({ title: "Chunk title", titleSource: "user" });
+		expect(loaded.malformedRecords).toBe(1);
+	});
+
+	it("reads a configured storage's text when it has no chunks or local file", async () => {
+		const file = path.join(dir, "stored-text.jsonl");
+		const content = `${slot("Text title")}${HEADER_LINE}\n${msg("m1", "s1", "text fallback")}\n{ bad\n`;
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(file, content);
+
+		const loaded = await sessionLoader.loadEntriesFromFileStream(file, { storage });
+		expect(loaded).toEqual(sessionLoader.parseSessionContent(content));
+		expect(ids(loaded.entries)).toEqual(["s1", "m1"]);
+		expect(loaded.entries[0]).toMatchObject({ title: "Text title", titleSource: "user" });
+		expect(loaded.malformedRecords).toBe(1);
+	});
+
+	it("leaves appended records outside an opened multi-chunk snapshot", async () => {
+		const content = [
+			HEADER_LINE,
+			msg("large", "s1", "x".repeat(2 * 1024 * 1024)),
+			msg("tail", "large", "last at open"),
+			"",
+		].join("\n");
+		const file = writeTemp(content);
+		const visited: FileEntry[] = [];
+		const reads: number[] = [];
+		await sessionLoader.visitEntriesFromFileStream(
+			file,
+			entry => {
+				visited.push(entry);
+				if (entry.id === "s1") fs.appendFileSync(file, `${msg("appended", "tail", "next load")}\n`);
+			},
+			{ onBytesConsumed: bytes => void reads.push(bytes) },
+		);
+
+		expect(ids(visited)).toEqual(["s1", "large", "tail"]);
+		expect(reads.length).toBeGreaterThan(1);
+		expect(reads.reduce((total, bytes) => total + bytes, 0)).toBe(Buffer.byteLength(content));
+		expect(ids((await sessionLoader.loadEntriesFromFileStream(file)).entries)).toEqual([
+			"s1",
+			"large",
+			"tail",
+			"appended",
+		]);
+	});
+
+	it("grows no-storage reads from 64 KiB to 1 MiB without reading past the byte budget", async () => {
+		const expectedReads = [64, 128, 256, 512, 1024, 1024].map(kib => kib * 1024);
+		expectedReads.push(7);
+		const maxBytes = expectedReads.reduce((total, bytes) => total + bytes, 0);
+		const reads: number[] = [];
+		const { visited, malformed } = await visit(
+			`${HEADER_LINE}\n${msg("large", "s1", "x".repeat(4 * 1024 * 1024))}\n`,
+			{ maxBytes, onBytesConsumed: bytes => void reads.push(bytes) },
+		);
+
+		expect(reads).toEqual(expectedReads);
+		expect(ids(visited)).toEqual(["s1"]);
+		expect(malformed).toBe(1);
+	});
+
+	it.each([
+		["at a record boundary", `${HEADER_LINE}\n`, ["s1"], 0],
+		["inside a delimiter-free record", '{"type":"session","id":"cut', [], 1],
+	] as const)("stops pulling storage chunks at the byte limit %s", async (_name, prefix, expectedIds, malformed) => {
+		const storage: SessionStorage = new MemorySessionStorage();
+		let pulls = 0;
+		storage.readChunks = async function* () {
+			pulls++;
+			yield Buffer.from(`${prefix}${msg("outside", "s1", "not in the prefix")}\n`);
+			pulls++;
+			yield Buffer.from(`${msg("later", "outside", "not pulled")}\n`);
+		};
+		const visited: FileEntry[] = [];
+		let malformedRecords = 0;
+		let bytesConsumed = 0;
+		await sessionLoader.visitEntriesFromFileStream(
+			path.join(dir, "bounded-storage.jsonl"),
+			entry => void visited.push(entry),
+			{
+				storage,
+				maxBytes: Buffer.byteLength(prefix),
+				onMalformedRecord: () => malformedRecords++,
+				onBytesConsumed: bytes => {
+					bytesConsumed += bytes;
+				},
+			},
+		);
+
+		expect(ids(visited)).toEqual([...expectedIds]);
+		expect(malformedRecords).toBe(malformed);
+		expect(bytesConsumed).toBe(Buffer.byteLength(prefix));
+		expect(pulls).toBe(1);
+	});
+
+	it("lets a queued macrotask stop the scan before the next entry", async () => {
+		const file = path.join(dir, "interruptible-storage.jsonl");
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(file, `${HEADER_LINE}\n${msg("m1", "s1", "one")}\n${msg("m2", "m1", "two")}\n`);
+		let keepGoing = true;
+		let stop: Promise<void> | undefined;
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(
+			file,
+			entry => {
+				visited.push(entry);
+				if (entry.id === "s1") {
+					stop = setImmediate().then(() => {
+						keepGoing = false;
+					});
+				}
+			},
+			{ storage, yieldEveryEntries: 1, yieldEveryBytes: 0, shouldContinue: () => keepGoing },
+		);
+		await stop;
+
+		expect(ids(visited)).toEqual(["s1"]);
 	});
 });
 

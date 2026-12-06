@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `readChunks` lets custom session storages and indexed backends resume and fork sessions of 8 MiB or more without whole-text reads. Reads interrupted by rewrites or deletions retry from the beginning ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

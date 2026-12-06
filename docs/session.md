@@ -579,7 +579,9 @@ Applied when header `version < 3`:
 `loadEntriesFromFile(path)` behavior:
 
 - Missing file (`ENOENT`) -> returns `[]`, unless `throwIfMissing: true` requests an error.
-- Current files at least 8 MiB use a streaming JSONL loader; smaller or non-file storage uses a full text read.
+- Transcripts of at least 8 MiB stream through the JSONL loader when their storage supports `readChunks`. This includes file storage and indexed storage whose backend reads in chunks. Smaller transcripts and storages without `readChunks` use a full text read.
+- A supplied storage is always the source. The stream visitor uses its `readChunks`, or its `readText` when chunked reads are unavailable. It never substitutes the local path. Without storage, it follows the [file read schedule](#storage-abstractions), but reuses one buffer and respects the requested byte limit. Records appended during a read are left for the next load.
+- A full rewrite or deletion can interrupt a streamed read. `SessionReadConflictError`, or `ENOENT` after bytes were read, causes up to three retries from the beginning. The loader never returns a partial transcript. A missing path on retry follows the missing-file rule above. The conflict is thrown after the last retry.
 - Malformed records are skipped and counted by the lenient JSONL parser.
 - The optional fixed-width title slot is removed and folded into the header.
 - If the first logical entry is not a valid session header (`type !== "session"` or missing string `id`) -> returns `[]`.
@@ -587,8 +589,8 @@ Applied when header `version < 3`:
 `SessionManager.setSessionFile()` behavior:
 
 - Missing or genuinely empty files initialize a new session at that exact path and materialize its header immediately. `SessionManager.open(..., { throwIfMissing: true })` instead rejects missing/empty input.
-- Non-empty data without a valid leading session header is rejected without modifying the file. An array-only `loadEntriesFromFile()` result of `[]` therefore does not distinguish empty from corrupt input; the manager uses `loadSessionFile()` diagnostics.
-- Valid files are loaded, migrated if needed, blob refs resolved, then indexed. Migrations, skipped malformed records, and loaded OpenAI replay sanitization mark the next persistence operation for a full rewrite.
+- Non-empty data without a valid leading session header is rejected without modifying the file. An empty `loadEntriesFromFile()` array cannot distinguish empty data from corrupt input. The manager checks `invalidHeader` in the `SessionFileVisit` result.
+- As each entry arrives, the manager migrates it if needed, repairs incomplete usage data, and indexes it. It then strips stale OpenAI replay metadata and resolves blob references. Migrations, skipped malformed records, and replay sanitization mark the next persistence operation for a full rewrite.
 - A recorded cwd is adopted only when it is enterable. Otherwise runtime cwd stays at the launch/current directory while the transcript remains in its original location; workspace-root edits stay runtime-only until relocation.
 
 ## Tree and Leaf Semantics
@@ -684,7 +686,13 @@ These projections leave the live entries unchanged. On load, ordinary persisted 
 
 ## Storage Abstractions
 
-`SessionStorage` owns filesystem-like operations used by `SessionManager`: synchronous directory/existence/write/stat/list operations; async read, sliced read, write, guarded atomic write, rename, unlink, artifact-aware deletion, title update, writer creation, and backend drain. Optional capabilities include synchronous reads, confirmed remote writes, assistant-turn scans, file locking, session ownership claims, and conditional artifact-aware deletion.
+`SessionStorage` owns filesystem-like operations used by `SessionManager`: synchronous directory/existence/write/stat/list operations; async read, sliced read, write, guarded atomic write, rename, unlink, artifact-aware deletion, title update, writer creation, and backend drain. Optional capabilities include synchronous reads, chunked reads (`readChunks`), confirmed remote writes, assistant-turn scans, file locking, session ownership claims, and conditional artifact-aware deletion.
+
+An SDK store that uses `IndexedSessionStorage` implements `SessionStorageBackend`. Its required methods are `init`, `loadIndex`, `readFull`, `readSlices`, `writeFull`, `append`, `updateSessionTitle`, `truncate`, `remove`, and `move`.
+
+The backend can also implement `readChunks(path, fromByte)` to return stored bytes in order. Each chunk must own its bytes and remain unchanged as iteration advances. Each iterator reads one consistent snapshot. It throws `SessionReadConflictError` before yielding replacement bytes, or if deletion interrupts the read. `ENOENT` means the path was missing when the read began.
+
+`FileSessionStorage.readChunks` reads from `fromByte` through one opened descriptor. Its reads start at 64 KiB and double to a 1 MiB cap, and stop at the size observed on that descriptor. Each yielded chunk owns its bytes, so retaining chunks is safe. The descriptor closes at EOF, when iteration stops early, or when reading fails.
 
 Implementations and adapters:
 
