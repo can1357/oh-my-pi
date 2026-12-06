@@ -463,6 +463,29 @@ function distinctJobIds(jobIds: string[]): string[] {
 	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 }
 
+/** Holders a job-limit refusal names before counting the rest as "N more". */
+const MAX_LISTED_JOB_HOLDERS = 8;
+
+/**
+ * `"Main" 20, "Scout" 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by id. Ownerless jobs
+ * get their own clause so no owner id can pass for them.
+ */
+function formatJobHolders(jobs: Iterable<AsyncJob>): string {
+	const holders = new Map<string, number>();
+	let ownerless = 0;
+	for (const job of jobs) {
+		if (job.status !== "running" || job.queued) continue;
+		if (job.ownerId === undefined) ownerless++;
+		else holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
+	}
+	const sorted = [...holders].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
+	const parts = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${JSON.stringify(holder)} ${count}`);
+	if (sorted.length > parts.length) parts.push(`${sorted.length - parts.length} more`);
+	const listed = parts.join(", ");
+	if (ownerless === 0) return listed;
+	return listed ? `${listed}; ${ownerless} without an owner` : `${ownerless} without an owner`;
+}
+
 export class AsyncJobManager implements AsyncJobManagerApi {
 	static #instance: AsyncJobManager | undefined;
 
@@ -613,8 +636,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
 		if (activeCount >= maxRunningJobs) {
+			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
-				`Background job limit reached (${maxRunningJobs}). Wait for running jobs to finish or cancel one.`,
+				`Background job limit reached (${maxRunningJobs}). Running: ${formatJobHolders(this.#jobs.values())}. Wait for running jobs to finish or cancel one.`,
 			);
 		}
 
