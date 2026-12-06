@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Daemon startup now binds the client's resolved runtime directory, so a background daemon with a different working directory or home cannot listen on a different endpoint and stall the client with a startup timeout ([#21706](https://github.com/can1357/oh-my-pi/pull/21706) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
