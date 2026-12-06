@@ -398,7 +398,7 @@ describe("spotlight access denial", () => {
 	});
 });
 
-/** A source file well past `plain`'s read page (300 lines), which shaping outlines. */
+/** A source file well past `plain`'s read page (`read.defaultLimit`, 400 lines), which shaping outlines. */
 const BIG_SOURCE = Array.from(
 	{ length: 120 },
 	(_, i) =>

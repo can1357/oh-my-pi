@@ -20,6 +20,23 @@ export function beta(): number {
 `;
 const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`;
 
+/** Newline-terminated TypeScript of exactly `lines` lines: five-line functions a summary folds, then constants. */
+function codeLines(lines: number): string {
+	const rows: string[] = [];
+	for (let i = 0; rows.length + 6 <= lines; i++) {
+		rows.push(
+			`export function fn${i}(): number {`,
+			`\tconst one = ${i};`,
+			"\tconst two = 2;",
+			"\treturn one + two;",
+			"}",
+			"",
+		);
+	}
+	while (rows.length < lines) rows.push(`export const pad${rows.length} = ${rows.length};`);
+	return `${rows.join("\n")}\n`;
+}
+
 describe("read summary", () => {
 	let temp: TempDir;
 	beforeEach(() => {
@@ -37,6 +54,10 @@ describe("read summary", () => {
 			"read.summarize.unfoldLimit": 0,
 			...overrides,
 		});
+		return readWith(settings, target);
+	}
+
+	async function readWith(settings: Settings, target: string) {
 		const { content, details } = await new ReadTool(fileToolSession(temp.path(), settings)).execute("read", {
 			path: target,
 		});
@@ -48,6 +69,75 @@ describe("read summary", () => {
 				.join("\n"),
 		};
 	}
+
+	it.each([101, 400])("returns a bare %i-line code file whole and verbatim under default settings", async lines => {
+		const source = codeLines(lines);
+		await Bun.write(temp.join("small.ts"), source);
+		const { text, details } = await readWith(Settings.isolated(), "small.ts");
+		const [header, ...rows] = text.split("\n");
+		expect(header).toMatch(/^\[small\.ts#[0-9A-F]{4}\]$/);
+		expect(rows).toEqual(
+			source
+				.trimEnd()
+				.split("\n")
+				.map((line, i) => `${i + 1}:${line}`),
+		);
+		expect(details?.summary).toBeUndefined();
+	});
+
+	it("outlines a bare read of a code file over 400 lines and names the ranges to re-read", async () => {
+		await Bun.write(temp.join("large.ts"), codeLines(401));
+		const { text, details } = await readWith(Settings.isolated(), "large.ts");
+		expect(text).toContain("1-5:export function fn0(): number { … }");
+		expect(text).not.toContain("const two = 2;");
+		expect(details?.summary?.elidedSpans).toBeGreaterThan(0);
+		expect(text.trimEnd()).toMatch(/\[…\d+ln elided; re-read needed ranges, e\.g\. large\.ts:\d+-\d+,\d+-\d+\]$/);
+	});
+
+	it("returns an explicit range of a large code file verbatim under default settings", async () => {
+		const source = codeLines(1_000);
+		await Bun.write(temp.join("large.ts"), source);
+		const { text, details } = await readWith(Settings.isolated(), "large.ts:600-660");
+		const shown = new Map<number, string>();
+		for (const row of text.split("\n")) {
+			const match = /^(\d+):(.*)$/.exec(row);
+			if (match) shown.set(Number(match[1]), match[2]!);
+		}
+		const lines = source.split("\n");
+		for (let line = 600; line <= 660; line++) expect(shown.get(line)).toBe(lines[line - 1]);
+		expect(text).not.toContain("{ … }");
+		expect(text).not.toContain("ln elided");
+		expect(details?.summary).toBeUndefined();
+	});
+
+	it.each([
+		["9-9", [8, 9, 10, 11]],
+		["2-3,10-11", [2, 3, undefined, 10, 11]],
+	] as const)(
+		"returns plain-display range %s as contiguous verbatim lines, without block-context rows",
+		async (selector, shown) => {
+			const lines = [
+				"export function outer(): number {",
+				...Array.from({ length: 8 }, (_, i) => `\tconst v${i} = ${i};`),
+				"\treturn v0 + v7;",
+				"}",
+			];
+			await Bun.write(temp.join("block.ts"), `${lines.join("\n")}\n`);
+			const plain = await readWith(
+				Settings.isolated({ "edit.mode": "replace", readLineNumbers: false }),
+				`block.ts:${selector}`,
+			);
+			expect(plain.text.split("\n\n[")[0]).toBe(
+				shown.map(line => (line === undefined ? "…" : lines[line - 1])).join("\n"),
+			);
+			// Numbered rows of the same read still show the off-window opener of the block the window cuts.
+			const numbered = await readWith(
+				Settings.isolated({ "edit.mode": "replace", readLineNumbers: true }),
+				`block.ts:${selector}`,
+			);
+			expect(numbered.text).toContain(`1|${lines[0]}`);
+		},
+	);
 
 	it("compacts brace pairs into numbered summaries and gives resolved recovery ranges after suffix matching (#1046)", async () => {
 		const target = "project/src/fixture.ts";

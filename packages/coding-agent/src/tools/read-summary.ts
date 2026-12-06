@@ -5,7 +5,7 @@ import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar } from "../utils/grammars";
-import { countTextLines } from "./read-format";
+import { countSplitLines } from "./read-format";
 import { formatReadSummary } from "./details/read";
 import { throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
@@ -38,8 +38,9 @@ export function routeReadThroughBridge(
 	return bridge.readTextFile({ path: absolutePath, ...options });
 }
 /**
- * Structural summary of `absolutePath`, or `null` when too large, too short, or unparseable. `diskText` spares
- * a caller that already read the file a second read; an ACP bridge still wins (the editor buffer is the truth).
+ * Structural summary of `absolutePath`, or `null` when too large, at most `read.summarize.minTotalLines` lines long,
+ * or unparseable. `diskText` spares a caller that already read the file a second read; an ACP bridge still wins (the
+ * editor buffer is the truth).
  */
 export async function trySummarize(
 	session: ToolSession,
@@ -56,9 +57,11 @@ export async function trySummarize(
 		const readDisk = async () => diskText ?? (await Bun.file(absolutePath).text());
 		const code = bridgePromise !== undefined ? await bridgePromise.catch(readDisk) : await readDisk();
 		throwIfAborted(signal);
-		const lineCount = countTextLines(code);
+		// Counted as read pages count lines (a terminal LF closes the last one), so a file of exactly
+		// `minTotalLines` lines comes back verbatim like any shorter one.
+		const lineCount = countSplitLines(code);
 		if (lineCount > MAX_SUMMARY_LINES) return null;
-		if (lineCount < cfgReadSummarizeMinTotalLines.get(session.settings)) return null;
+		if (lineCount <= cfgReadSummarizeMinTotalLines.get(session.settings)) return null;
 
 		const folds = {
 			minBodyLines: cfgReadSummarizeMinBodyLines.get(session.settings),

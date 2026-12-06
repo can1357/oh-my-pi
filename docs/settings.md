@@ -876,11 +876,12 @@ edit:
       enabled: false
 
 read:
-   defaultLimit: 300
+   defaultLimit: 400
    toolResultPreview: false
    summarize:
       enabled: true
       prose: false
+      minTotalLines: 400
 ```
 
 | Key                       | Type    | Default    | Notes                                                                                                                                                                                           |
@@ -896,8 +897,8 @@ read:
 | `edit.recoverInlineEdits` | boolean | `true`     | Recover recognized edit snippets from assistant text.                                                                                                                                           |
 | `edit.autoRepair.enabled` | boolean | `false`    | Ask the `smol` model to repair an introduced AST parse regression; accept only a reparsed repair, otherwise warn.                                                                               |
 | `edit.blackbox.enabled`   | boolean | `false`    | Append full source for AST parse regressions.                                                                                                                                                   |
-| `read.defaultLimit`       | number  | `300`      | Default line count for `read` without a selector.                                                                                                                                               |
-| `read.summarize.enabled`  | boolean | `true`     | Structural summaries for code reads.                                                                                                                                                            |
+| `read.defaultLimit`       | number  | `400`      | Default line count for `read` without a selector.                                                                                                                                               |
+| `read.summarize.enabled`  | boolean | `true`     | Structural summaries for bare reads of code files over `read.summarize.minTotalLines` lines (default `400`).                                                                                    |
 | `read.summarize.prose`    | boolean | `false`    | Summarize prose files too.                                                                                                                                                                      |
 | `read.toolResultPreview`  | boolean | `false`    | Inline preview of tool results.                                                                                                                                                                 |
 | `read.renderMarkdown`     | boolean | `false`    | Render Markdown document reads in the TUI.                                                                                                                                                      |

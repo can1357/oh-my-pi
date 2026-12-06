@@ -298,15 +298,16 @@ export const cfgReadLineNumbers = register({
 export const cfgReadDefaultLimit = register({
 	id: "read.defaultLimit",
 	type: "number",
-	default: 300,
+	default: 400,
 	ui: {
 		tab: "files",
 		group: "Reading",
 		label: "Default Read Limit",
-		description: "Default number of lines returned when agent calls read without a limit",
+		description: "Default number of lines returned when the agent reads a file without a line selector",
 		options: [
 			{ value: "200", label: "200 lines" },
 			{ value: "300", label: "300 lines" },
+			{ value: "400", label: "400 lines" },
 			{ value: "500", label: "500 lines" },
 			{ value: "1000", label: "1000 lines" },
 			{ value: "5000", label: "5000 lines" },
@@ -377,12 +378,13 @@ export const cfgReadSummarizeMinCommentLines = register({
 export const cfgReadSummarizeMinTotalLines = register({
 	id: "read.summarize.minTotalLines",
 	type: "number",
-	default: 100,
+	default: 400,
 	ui: {
 		tab: "files",
 		group: "Read Summaries",
-		label: "Read Summary Minimum File Length",
-		description: "Files with fewer total lines are read verbatim instead of structurally summarized",
+		label: "Read Summary File Lines",
+		description:
+			"Files of at most this many lines are read verbatim; longer code files read without a selector are structurally summarized",
 	},
 });
 

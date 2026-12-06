@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `read` now returns code files of up to 400 lines verbatim instead of as an outline, and a bare read pages 400 lines (`read.summarize.minTotalLines` and `read.defaultLimit` now default to 400); ranged reads without line numbers no longer add a cut block's off-window lines ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

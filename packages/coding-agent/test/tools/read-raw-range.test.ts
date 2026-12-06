@@ -9,6 +9,7 @@ import { getConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-det
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { formatTruncationMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
+import { cfgReadDefaultLimit } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 
@@ -200,15 +201,16 @@ describe("read tool raw range exactness", () => {
 	});
 
 	it("still reports a real line ceiling for an open-ended raw read", async () => {
-		await Bun.write(filePath, Array.from({ length: 320 }, (_, i) => `line ${i + 1}`).join("\n"));
+		const limit = cfgReadDefaultLimit.get(Settings.isolated());
+		await Bun.write(filePath, Array.from({ length: limit + 20 }, (_, i) => `line ${i + 1}`).join("\n"));
 		const result = await wrappedRead("raw");
 		const truncation = result.details?.meta?.truncation;
 		if (!truncation) throw new Error("expected line-limit metadata");
 
 		expect(truncation).toMatchObject({
 			truncatedBy: "lines",
-			shownRange: { start: 1, end: 300 },
-			nextOffset: 301,
+			shownRange: { start: 1, end: limit },
+			nextOffset: limit + 1,
 		});
 		expect(getTextOutput(result)).toEndWith(`\n\n[${formatTruncationMetaNotice(truncation)}]`);
 	});
