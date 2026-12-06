@@ -156,6 +156,31 @@ it.each([
 	expect(result.exitCode).toBeUndefined();
 });
 
+it("keeps an external abort deferred until every overlapping deferred phase resumes", async () => {
+	// Regression: the first resume released the abort while a concurrent `agent()` was still mid-merge.
+	const abortController = new AbortController();
+	const signalAfterFirstResume = Promise.withResolvers<boolean>();
+	const signalAfterSecondResume = Promise.withResolvers<boolean>();
+	const resultPromise = runKernel(
+		async (_code, options) => {
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			emitTimeout(options, EVAL_TIMEOUT_PAUSE_OP);
+			abortController.abort(new Error("external interrupt"));
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterFirstResume.resolve(options.signal?.aborted ?? false);
+			emitTimeout(options, EVAL_TIMEOUT_RESUME_OP);
+			signalAfterSecondResume.resolve(options.signal?.aborted ?? false);
+			return { status: "ok", cancelled: false, timedOut: false };
+		},
+		{ signal: abortController.signal },
+		"await asyncio.gather(agent('a'), agent('b'))",
+	);
+
+	expect(await signalAfterFirstResume.promise).toBe(false);
+	expect(await signalAfterSecondResume.promise).toBe(true);
+	expect((await resultPromise).cancelled).toBe(true);
+});
+
 it("hands the tool bridge the unshielded signal so a deferred phase still cancels subagents", async () => {
 	// Regression: the bridge received the kernel shield, so `agent()` fan-outs survived a turn cancel.
 	const abortController = new AbortController();

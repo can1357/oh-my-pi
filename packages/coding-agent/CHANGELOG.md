@@ -10,6 +10,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed Esc or the cell timeout interrupting a Python cell that runs several `agent()` calls concurrently while one of them was still merging its isolated changes
 
 ## [19.4.7] - 2026-12-06
 
