@@ -10,6 +10,7 @@
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
+- Fixed reading an image with the `read` tool failing with `422 Provider returned error` on OpenRouter Responses models; the image now follows the tool results as a user message instead of inside the tool output ([#13486](https://github.com/can1357/oh-my-pi/issues/13486), [#19966](https://github.com/can1357/oh-my-pi/pull/19966) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
 
