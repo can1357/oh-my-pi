@@ -118,6 +118,29 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		expect(diff?.unset).toContain("PI_DIRENV_UNSET_TEST");
 	});
 
+	it.skipIf(process.platform !== "win32")("keeps Windows drive-letter paths as separate entries", async () => {
+		const root = tmp();
+		await allowedEnvrc(
+			root,
+			"export PATH='E:\\keep one;F:\\drop;G:\\keep two' MANPATH='F:\\man'\n" +
+				"PATH_add bin 'D:/tools/../tools/bin'\n" +
+				"PATH_rm 'F:*drop'\n" +
+				"export EXTRA_PATH='D:\\old;G:\\drop;G:\\other'\n" +
+				"path_add EXTRA_PATH 'E:\\new'\n" +
+				"path_rm EXTRA_PATH '*drop'\n" +
+				"MANPATH_add 'D:/man'\n",
+		);
+		const diff = await loadDirenvEnv(root);
+		expect(diff?.set.PATH?.split(path.delimiter)).toEqual([
+			path.join(root, "bin"),
+			"D:\\tools\\bin",
+			"E:\\keep one",
+			"G:\\keep two",
+		]);
+		expect(diff?.set.EXTRA_PATH?.split(path.delimiter)).toEqual(["E:\\new", "D:\\old", "G:\\other"]);
+		expect(diff?.set.MANPATH?.split(path.delimiter)).toEqual(["D:\\man", "F:\\man"]);
+	});
+
 	it("uses embedded direnv even with utilities disabled and no binary on PATH", async () => {
 		const root = tmp();
 		setEnv("PATH", root);

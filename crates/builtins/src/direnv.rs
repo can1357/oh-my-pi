@@ -53,6 +53,15 @@ const STDLIB: &str = include_str!("direnv-stdlib.txt");
 /// What the stdlib's `direnv=` line holds until the caller names direnv.
 const STDLIB_SELF: &str = "\"$(command -v direnv)\"";
 
+/// Render the same stdlib for `.envrc` evaluation and `direnv stdlib`.
+fn append_stdlib(script: &mut String, direnv: &str) {
+	let (head, tail) = STDLIB.split_once(STDLIB_SELF).expect("stdlib names direnv");
+	let separator = if cfg!(windows) { ';' } else { ':' };
+	script.push_str(head);
+	let _ = write!(script, "{direnv}\n__direnv_path_sep='{separator}'");
+	script.push_str(tail);
+}
+
 const ERROR_COLOR: &str = "\x1b[31m";
 const CLEAR_COLOR: &str = "\x1b[0m";
 
@@ -844,7 +853,8 @@ impl Run<'_> {
 			"status" => self.status(args),
 			"stdlib" => {
 				let cfg = self.config()?;
-				let stdlib = STDLIB.replacen(STDLIB_SELF, &bash_escape(&cfg.self_path), 1);
+				let mut stdlib = String::with_capacity(STDLIB.len());
+				append_stdlib(&mut stdlib, &bash_escape(&cfg.self_path));
 				self.print(&stdlib);
 				self.print("\n");
 				Ok(())
@@ -1269,10 +1279,7 @@ impl Run<'_> {
 		if cfg.strict_env {
 			script.push_str("set -euo pipefail\n");
 		}
-		let (head, tail) = STDLIB.split_once(STDLIB_SELF).expect("stdlib names direnv");
-		script.push_str(head);
-		script.push_str("direnv");
-		script.push_str(tail);
+		append_stdlib(&mut script, "direnv");
 		// The explicit `exit` is what fires the stdlib's dump-at-exit trap.
 		let _ = writeln!(
 			script,
