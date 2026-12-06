@@ -62,7 +62,12 @@ import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode } from "../tools/details/edit";
-import { hashlineFallbackApplies, resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
+import {
+	hashlineFallbackApplies,
+	hashlineFallbackEngaged,
+	resolveEditMode,
+	resolveEditToolMode,
+} from "../utils/edit-mode";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
@@ -566,7 +571,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const mode = this.mode;
 		return mode === "replace" &&
 			this.#editMode === undefined &&
-			this.session.state?.hashlineFallback?.engaged === true &&
+			hashlineFallbackEngaged(this.session) &&
 			isRecord(args) &&
 			typeof args.input === "string"
 			? "hashline"
@@ -574,16 +579,37 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	}
 
 	/**
-	 * The session just switched from hashline to `replace`: rebuild its base prompt, which may carry
-	 * the edit and read tools' hashline descriptions (inline tool descriptors).
+	 * Records a tracked hashline call's outcome once the batch's earlier `edit` calls have recorded
+	 * theirs: calls on different files apply side by side and finish in any order, but their outcomes
+	 * count in the order the model made them (an abort while waiting throws its reason, recording
+	 * nothing). Returns the trigger when this outcome switched the session to `replace`. The switch
+	 * commits with the rebuilt base prompt, which may carry the edit and read tools' hashline
+	 * descriptions (inline tool descriptors), so a request sees both switched or neither; a rebuild
+	 * that fails leaves the session on hashline.
 	 */
-	#onHashlineFallback(trigger: HashlineFallbackTrigger): void {
-		logger.info("Edit tool switched from hashline to replace for the rest of the session", { ...trigger });
+	async #recordOutcome(
+		rejected: boolean,
+		context: AgentToolContext | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<HashlineFallbackTrigger | undefined> {
+		const earlier = earlierCalls(context, signal, call => call.name === this.name);
+		if (earlier) await earlier;
+		const fallback = getHashlineFallback(this.session);
+		const trigger = fallback.record(rejected);
+		if (!trigger) return undefined;
 		const agentSession = this.session.getAgentSession?.();
-		if (!agentSession || !isLocalAgentSession(agentSession)) return;
-		agentSession.refreshBaseSystemPrompt().catch(error => {
-			logger.warn("System prompt rebuild after the hashline edit fallback failed", { error: String(error) });
-		});
+		const local = agentSession && isLocalAgentSession(agentSession) ? agentSession : undefined;
+		const rebuild = local ? (commit: () => boolean) => local.refreshBaseSystemPrompt(commit) : undefined;
+		try {
+			if (!(await fallback.engage(rebuild))) return undefined;
+		} catch (error) {
+			logger.warn("The system prompt rebuild for the hashline edit fallback failed; the session keeps hashline", {
+				error: String(error),
+			});
+			return undefined;
+		}
+		logger.info("Edit tool switched from hashline to replace for the rest of the session", { ...trigger });
+		return trigger;
 	}
 
 	get description(): string {
@@ -861,15 +887,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 			const trigger =
 				tracked && isHashlineRejection(outcome.errorKind)
-					? getHashlineFallback(this.session).record(true)
+					? await this.#recordOutcome(true, context, signal)
 					: undefined;
-			if (trigger) {
+			if (trigger)
 				failed.content.push({ type: "text", text: prompt.render(hashlineFallbackPrompt, { ...trigger }) });
-				this.#onHashlineFallback(trigger);
-			}
 			return failed;
 		}
-		if (tracked) getHashlineFallback(this.session).record(false);
 
 		const details = aggregateDetails(outcome.files, mode, checkoutNotices);
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -922,6 +945,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			);
 		}
 		if (notes.length > 0) result.content.push({ type: "text", text: notes.join("\n\n") });
+		if (tracked) await this.#recordOutcome(false, context, signal);
 		return result;
 	}
 

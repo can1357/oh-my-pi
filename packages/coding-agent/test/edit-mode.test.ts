@@ -41,11 +41,13 @@ function resolve(activeModel: string, options: SessionOptions = {}) {
 	return resolveEditMode(editSession(activeModel, options));
 }
 
-/** Conversation state whose hashline edits were rejected three times in a row. */
-function fellBack(): ToolConversationState {
+/** Conversation state whose hashline edits were rejected three times in a row, switching it to `replace`. */
+async function fellBack(): Promise<ToolConversationState> {
 	const state = new ToolConversationState();
-	state.hashlineFallback = new HashlineFallback();
-	for (let call = 0; call < 3; call++) state.hashlineFallback.record(true);
+	const fallback = new HashlineFallback();
+	for (let call = 0; call < 3; call++) fallback.record(true);
+	await fallback.engage();
+	state.hashlineFallback = fallback;
 	return state;
 }
 
@@ -121,27 +123,27 @@ describe("resolveEditMode for provider-prefixed model ids", () => {
 });
 
 describe("hashline session fallback", () => {
-	test("a session whose hashline edits kept being rejected takes replace", () => {
+	test("a session whose hashline edits kept being rejected takes replace", async () => {
 		expect(hashlineFallbackApplies(editSession("openai/gpt-5.5"))).toBe(true);
-		const session = editSession("openai/gpt-5.5", { state: fellBack() });
+		const session = editSession("openai/gpt-5.5", { state: await fellBack() });
 		expect(resolveEditMode(session)).toBe("replace");
 		expect(hashlineFallbackApplies(session)).toBe(false);
 	});
 
-	test("PI_EDIT_VARIANT, PI_STRICT_EDIT_MODE and edit.modelVariants keep hashline and stop tracking", () => {
+	test("PI_EDIT_VARIANT, PI_STRICT_EDIT_MODE and edit.modelVariants keep hashline and stop tracking", async () => {
 		Bun.env.PI_EDIT_VARIANT = "hashline";
-		const envPinned = editSession("openai/gpt-5.5", { state: fellBack() });
+		const envPinned = editSession("openai/gpt-5.5", { state: await fellBack() });
 		expect(resolveEditMode(envPinned)).toBe("hashline");
 		expect(hashlineFallbackApplies(envPinned)).toBe(false);
 		delete Bun.env.PI_EDIT_VARIANT;
 
 		Bun.env.PI_STRICT_EDIT_MODE = "1";
-		const strict = editSession("openai/gpt-5.5", { state: fellBack() });
+		const strict = editSession("openai/gpt-5.5", { state: await fellBack() });
 		expect(resolveEditMode(strict)).toBe("hashline");
 		expect(hashlineFallbackApplies(strict)).toBe(false);
 		delete Bun.env.PI_STRICT_EDIT_MODE;
 
-		const variantPinned = editSession("openai/gpt-5.5", { modelVariant: "hashline", state: fellBack() });
+		const variantPinned = editSession("openai/gpt-5.5", { modelVariant: "hashline", state: await fellBack() });
 		expect(resolveEditMode(variantPinned)).toBe("hashline");
 		expect(hashlineFallbackApplies(variantPinned)).toBe(false);
 	});

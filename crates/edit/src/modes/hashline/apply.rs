@@ -1,8 +1,10 @@
 //! Edit application (`packages/hashline/src/apply.ts`).
 //!
 //! Body rows are applied verbatim, with one exception: an edge row that
-//! unambiguously restates the unchanged line just outside its range is
-//! dropped, with a warning (`echo_drops`). The boundary, echo and landing
+//! restates the unchanged line just outside its range is dropped, with a
+//! warning, when the patch needs it gone: as written the file would not parse
+//! (or, with no parse to go by, the body would not balance its delimiters) and
+//! without the row it does (`echo_drops`). The boundary, echo and landing
 //! checks below never rewrite a patch: each either lets it apply as written or
 //! rejects it with the change that would make it read as intended.
 
@@ -1160,16 +1162,19 @@ enum Slot {
 	Delete,
 }
 
-fn materialize(original: &[&str], edits: &[Edit]) -> (String, Option<u32>) {
+fn materialize<'e>(
+	original: &[&'e str],
+	edits: impl IntoIterator<Item = &'e Edit>,
+) -> (String, Option<u32>) {
 	render(original, edits, None)
 }
 
 /// Applies `edits` to `original`. With `spans`, also collects the 1-indexed
 /// inclusive result line spans the edits wrote; a pure deletion yields the two
 /// lines that now meet at its position.
-fn render(
-	original: &[&str],
-	edits: &[Edit],
+fn render<'e>(
+	original: &[&'e str],
+	edits: impl IntoIterator<Item = &'e Edit>,
 	mut spans: Option<&mut Vec<(u32, u32)>>,
 ) -> (String, Option<u32>) {
 	let touched = |before: usize, after: usize| {
@@ -1360,47 +1365,38 @@ fn delimiter_balance<S: AsRef<str>>(rows: &[S]) -> i64 {
 		.sum()
 }
 
-/// Whether a body without its echo rows (`kept`) balances delimiters no worse
-/// against the range it replaces than the whole `payload` does: the rows
-/// dropped are not closers (or openers) the body's own content needs.
-fn drop_keeps_balance(payload: &[String], kept: &[String], range: &[&str]) -> bool {
-	let drift = delimiter_balance(kept) - delimiter_balance(range);
-	let echoed = delimiter_balance(payload) - delimiter_balance(kept);
-	drift.abs() <= (drift + echoed).abs()
-}
-
-/// One replacement group's edge rows dropped as echoes of its neighbours.
+/// A replacement group's edge rows that restate the unchanged lines just
+/// outside its range (see `echo_candidates`).
 struct EchoDrop {
-	start:    u32,
-	end:      u32,
-	/// Batch index of the dropped first body row.
-	leading:  Option<usize>,
-	/// Batch index of the dropped last body row.
-	trailing: Option<usize>,
+	start:            u32,
+	end:              u32,
+	/// Batch index of the first body row, when it restates the line above.
+	leading:          Option<usize>,
+	/// Batch index of the last body row, when it restates the line below.
+	trailing:         Option<usize>,
+	/// The body balances its delimiters against the range it replaces without
+	/// those rows, and not with them.
+	restores_balance: bool,
 }
 
-/// Replacement bodies that open or end by restating the unchanged line just
-/// outside their range, where dropping that row is the only reading that
+/// Batch indices of the body rows `drops` set aside.
+fn dropped_rows<'a>(drops: impl IntoIterator<Item = &'a EchoDrop>) -> HashSet<usize> {
+	drops
+		.into_iter()
+		.flat_map(|echo| echo.leading.into_iter().chain(echo.trailing))
+		.collect()
+}
+
+/// Replacement groups whose first or last body row restates the unchanged line
+/// just outside the range, where dropping the row is the only reading that
 /// neither writes the line twice nor loses range content: the row matches the
 /// line once trailing whitespace is set aside, nothing else on its side
-/// restates a neighbour, the row is not also the range's own edge line, and the
-/// body still covers the range without it. The row stays when dropping it
-/// would leave the range as it is (the body adds a copy of the line), in a
-/// paste (`pasted` holds the op lines of pastes, whose rows are captured
-/// lines), and when the file speaks against the drop: with a parser, the file
-/// must parse without the row unless it parsed neither before the edit nor as
-/// written; with no parse to go by, the drop must not unbalance the body's
-/// delimiters.
-fn echo_drops(
-	edits: &[Edit],
-	lines: &[&str],
-	path: Option<&str>,
-	baseline: bool,
-	authored_parses: bool,
-	pasted: &HashSet<u32>,
-) -> Vec<EchoDrop> {
-	let oracle = path.is_some_and(has_syntax_oracle);
-	let mut drops = Vec::new();
+/// restates a neighbour, the row is not also the range's own edge line, the
+/// body still covers the range without it, and dropping it does not leave the
+/// range as it is (the body would add a copy of the line). Pastes keep their
+/// rows: `pasted` holds their op lines, and their rows are captured lines.
+fn echo_candidates(edits: &[Edit], lines: &[&str], pasted: &HashSet<u32>) -> Vec<EchoDrop> {
+	let mut candidates = Vec::new();
 	let mut i = 0;
 	while i < edits.len() {
 		let Some(group) = replacement_group(edits, i) else {
@@ -1431,27 +1427,87 @@ fn echo_drops(
 		{
 			continue;
 		}
-		let parses = oracle
-			&& parses_cleanly(
-				path,
-				&materialize(lines, &without_echo(edits, &group, drop_l, drop_t)).0,
-			);
-		if parses
-			|| (!baseline && !authored_parses && drop_keeps_balance(&group.payload, kept, range))
-		{
-			drops.push(EchoDrop {
-				start:    group.start,
-				end:      group.end,
-				leading:  group
-					.insert_indices
-					.first()
-					.copied()
-					.filter(|_| drop_l == 1),
-				trailing: group.insert_indices.last().copied().filter(|_| drop_t == 1),
-			});
+		let range_balance = delimiter_balance(range);
+		candidates.push(EchoDrop {
+			start:            group.start,
+			end:              group.end,
+			leading:          group
+				.insert_indices
+				.first()
+				.copied()
+				.filter(|_| drop_l == 1),
+			trailing:         group.insert_indices.last().copied().filter(|_| drop_t == 1),
+			restores_balance: delimiter_balance(group.payload.as_slice()) != range_balance
+				&& delimiter_balance(kept) == range_balance,
+		});
+	}
+	candidates
+}
+
+/// The echo candidates (`echo_candidates`) the patch needs dropped, never a
+/// row it can keep. A patch whose result parses as written keeps every row: a
+/// parse cannot tell a restated line from an intended repeat. For a file that
+/// parsed before the edit the parse decides, and the candidates are checked
+/// together against the final file, since one hunk's echo alone can leave
+/// another's in place: when the file parses once they are all dropped, those
+/// it also parses without stay. With no parse to go by (no parser for the
+/// language, a file past the parse budget, or one that did not parse before
+/// the edit), nothing is materialized: a candidate is dropped only when its
+/// body balances its delimiters against the range without the restated rows
+/// and not with them.
+fn echo_drops(
+	edits: &[Edit],
+	lines: &[&str],
+	path: Option<&str>,
+	baseline: bool,
+	authored_parses: bool,
+	pasted: &HashSet<u32>,
+) -> Vec<EchoDrop> {
+	if authored_parses {
+		return Vec::new();
+	}
+	let candidates = echo_candidates(edits, lines, pasted);
+	if candidates.is_empty() {
+		return candidates;
+	}
+	let Some(path) = path.filter(|_| baseline) else {
+		return candidates
+			.into_iter()
+			.filter(|echo| echo.restores_balance)
+			.collect();
+	};
+	let parses_without = |chosen: &[usize]| {
+		let dropped = dropped_rows(chosen.iter().map(|&index| &candidates[index]));
+		let kept = edits
+			.iter()
+			.enumerate()
+			.filter(|(index, _)| !dropped.contains(index))
+			.map(|(_, edit)| edit);
+		parses_cleanly(Some(path), &materialize(lines, kept).0)
+	};
+	let mut chosen: Vec<usize> = (0..candidates.len()).collect();
+	if !parses_without(&chosen) {
+		return Vec::new();
+	}
+	// A candidate the others already make parse is a row the patch keeps.
+	let mut at = 0;
+	while chosen.len() > 1 && at < chosen.len() {
+		let rest: Vec<usize> = chosen
+			.iter()
+			.copied()
+			.filter(|&index| index != chosen[at])
+			.collect();
+		if parses_without(&rest) {
+			chosen = rest;
+		} else {
+			at += 1;
 		}
 	}
-	drops
+	candidates
+		.into_iter()
+		.enumerate()
+		.filter_map(|(index, echo)| chosen.contains(&index).then_some(echo))
+		.collect()
 }
 
 /// Apply parsed edits to LF-normalized text.
@@ -1511,10 +1567,7 @@ pub fn apply_edits(
 		.collect();
 	let drops = echo_drops(&target, &lines, options.path, baseline, authored_parses, &pasted);
 	if !drops.is_empty() {
-		let dropped: HashSet<usize> = drops
-			.iter()
-			.flat_map(|echo| echo.leading.into_iter().chain(echo.trailing))
-			.collect();
+		let dropped = dropped_rows(&drops);
 		target = target
 			.into_iter()
 			.enumerate()

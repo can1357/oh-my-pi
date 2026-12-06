@@ -3,10 +3,13 @@
  *
  * Hashline is the default grammar, but some models cannot keep its line ranges straight and loop on
  * rejected edits. The edit tool records every hashline call's outcome on the conversation's tool
- * state; once the model keeps failing ({@link CONSECUTIVE_REJECTIONS} rejections in a row, or more
- * than a quarter of the last {@link WINDOW} calls), the conversation's edit tool takes `replace`
- * for the rest of the session (`resolveEditMode`).
+ * state, in the order the model made the calls; once the model keeps failing
+ * ({@link CONSECUTIVE_REJECTIONS} rejections in a row, or more than a quarter of the last
+ * {@link WINDOW} calls), the conversation's edit tool takes `replace` for the rest of the session
+ * (`resolveEditMode`). The switch commits together with the system prompt rebuild that describes
+ * it, so no request pairs one grammar's schema with the other's prompt.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolSession } from "../tools";
 import { getToolConversationState } from "../tools/tool-state";
 
@@ -51,6 +54,13 @@ export interface HashlineFallbackTrigger {
 	readonly consecutive: boolean;
 }
 
+/**
+ * The record whose switch a system prompt rebuild renders before the rebuild commits (see
+ * {@link HashlineFallback.engage}). Render-scoped: everything outside the rebuild keeps the
+ * committed grammar, and an abandoned rebuild leaves nothing to roll back.
+ */
+const rendering = new AsyncLocalStorage<HashlineFallback>();
+
 /** One conversation's hashline edit outcomes, and whether they switched it to `replace`. */
 export class HashlineFallback {
 	#consecutive = 0;
@@ -58,14 +68,17 @@ export class HashlineFallback {
 	readonly #recent: boolean[] = [];
 	#engaged = false;
 
-	/** Whether the conversation's edit tool switched to `replace`. */
+	/**
+	 * Whether the conversation's edit tool takes `replace`: the switch committed, or a system prompt
+	 * rebuild for it is rendering.
+	 */
 	get engaged(): boolean {
-		return this.#engaged;
+		return this.#engaged || rendering.getStore() === this;
 	}
 
 	/**
-	 * Records one hashline edit's outcome. Returns the trigger when this rejection switches the
-	 * session to `replace`; a success ends a run of rejections.
+	 * Records one hashline edit's outcome. Returns the trigger when this rejection calls for the switch
+	 * to `replace`, which {@link engage} applies; a success ends a run of rejections.
 	 */
 	record(rejected: boolean): HashlineFallbackTrigger | undefined {
 		if (this.#engaged) return undefined;
@@ -73,15 +86,34 @@ export class HashlineFallback {
 		this.#recent.push(rejected);
 		if (this.#recent.length > WINDOW) this.#recent.shift();
 		if (!rejected) return undefined;
-		let trigger: HashlineFallbackTrigger | undefined;
 		if (this.#consecutive >= CONSECUTIVE_REJECTIONS) {
-			trigger = { rejected: this.#consecutive, calls: this.#consecutive, consecutive: true };
-		} else if (this.#recent.length === WINDOW) {
-			const count = this.#recent.filter(Boolean).length;
-			if (count / WINDOW > WINDOW_REJECTED_SHARE) trigger = { rejected: count, calls: WINDOW, consecutive: false };
+			return { rejected: this.#consecutive, calls: this.#consecutive, consecutive: true };
 		}
-		this.#engaged = trigger !== undefined;
-		return trigger;
+		if (this.#recent.length < WINDOW) return undefined;
+		const count = this.#recent.filter(Boolean).length;
+		return count / WINDOW > WINDOW_REJECTED_SHARE
+			? { rejected: count, calls: WINDOW, consecutive: false }
+			: undefined;
+	}
+
+	/**
+	 * Switches the conversation to `replace` together with `rebuild`, the system prompt rebuild that
+	 * describes the switch: the rebuild renders with the switch in effect, and the switch applies when
+	 * the rebuild calls `commit` as it publishes the prompt. Without a prompt to rebuild it applies at
+	 * once. Resolves whether the switch applied; a rebuild that throws rejects and leaves hashline.
+	 */
+	async engage(rebuild?: (commit: () => boolean) => Promise<void>): Promise<boolean> {
+		if (!rebuild) {
+			this.#engaged = true;
+			return true;
+		}
+		await rendering.run(this, () =>
+			rebuild(() => {
+				this.#engaged = true;
+				return true;
+			}),
+		);
+		return this.#engaged;
 	}
 }
 

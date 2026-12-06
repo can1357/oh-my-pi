@@ -23,6 +23,15 @@ export interface EditModeSessionLike {
 	state?: unknown;
 }
 
+/**
+ * Whether `session`'s conversation switched its edit tool from hashline to `replace`. A conversation a
+ * session switch is replacing (`ToolConversationState.superseded`) no longer speaks for the session.
+ */
+export function hashlineFallbackEngaged(session: EditModeSessionLike): boolean {
+	const state = session.state instanceof ToolConversationState ? session.state : undefined;
+	return state?.superseded !== true && state?.hashlineFallback?.engaged === true;
+}
+
 interface SessionEditMode {
 	mode: EditModeSetting;
 	/** Hashline that the session's own edit outcomes may still switch to `replace`. */
@@ -41,9 +50,7 @@ function resolveSessionEditMode(session: EditModeSessionLike): SessionEditMode {
 	if (mode !== "hashline" || cfgEditMode.provenance(session.settings) === "env" || $flag("PI_STRICT_EDIT_MODE")) {
 		return { mode, adaptive: false };
 	}
-	if (session.state instanceof ToolConversationState && session.state.hashlineFallback?.engaged) {
-		return { mode: "replace", adaptive: false };
-	}
+	if (hashlineFallbackEngaged(session)) return { mode: "replace", adaptive: false };
 	if (activeModel && startsOnReplace(activeModel)) return { mode: "replace", adaptive: false };
 	return { mode, adaptive: true };
 }

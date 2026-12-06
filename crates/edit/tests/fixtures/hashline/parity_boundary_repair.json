@@ -206,7 +206,7 @@
 			]
 		},
 		{
-			"name": "drops the body rows that repeat the lines just above and below its range",
+			"name": "rejects a body that repeats the lines just above and below its range",
 			"parse": [
 				{
 					"input": "PUT 2-3:\n+func _cmd_travel_homeworld():\n+\tvar destination = find_homeworld()\n+\ttravel_to(destination)\n+\tprint_status()",
@@ -221,13 +221,7 @@
 					"text": "func _cmd_travel_homeworld():\n\tvar destination = get_homeworld()\n\ttravel_to(destination)\n\tprint_status()",
 					"input": "PUT 2-3:\n+func _cmd_travel_homeworld():\n+\tvar destination = find_homeworld()\n+\ttravel_to(destination)\n+\tprint_status()",
 					"path": "fixture.ts",
-					"expect": {
-						"text": "func _cmd_travel_homeworld():\n\tvar destination = find_homeworld()\n\ttravel_to(destination)\n\tprint_status()",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=3:` dropped its first and last body rows, which restated line 1 just above and line 4 just below the range, instead of writing those lines twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=3:` rejected: the body restates lines next to the range, and as written the result would write line 1 (just above the range) a second time and write line 4 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 1.=4:` and write both copies."
 				}
 			]
 		},
@@ -301,7 +295,7 @@
 			]
 		},
 		{
-			"name": "drops a balance-neutral wrapper echo",
+			"name": "rejects a balance-neutral wrapper echo",
 			"parse": [
 				{
 					"input": "PUT 2-2:\n+function f() {\n+fresh();\n+}",
@@ -316,13 +310,7 @@
 					"text": "function f() {\nold();\n}",
 					"input": "PUT 2-2:\n+function f() {\n+fresh();\n+}",
 					"path": "fixture.ts",
-					"expect": {
-						"text": "function f() {\nfresh();\n}",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=2:` dropped its first and last body rows, which restated line 1 just above and line 3 just below the range, instead of writing those lines twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=2:` rejected: the body restates lines next to the range, and as written the result would write line 1 (just above the range) a second time and write line 3 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 1.=3:` and write both copies."
 				}
 			]
 		},
@@ -396,7 +384,7 @@
 			]
 		},
 		{
-			"name": "drops a one-sided trailing keeper echo in a multi-line rewrite",
+			"name": "rejects a one-sided trailing keeper echo in a multi-line rewrite",
 			"parse": [
 				{
 					"input": "PUT 2-3:\n+  a2();\n+  b2();\n+  const out = [];",
@@ -411,13 +399,7 @@
 					"text": "function f() {\n  a();\n  b();\n  const out = [];\n  return out;\n}",
 					"input": "PUT 2-3:\n+  a2();\n+  b2();\n+  const out = [];",
 					"path": "fixture.ts",
-					"expect": {
-						"text": "function f() {\n  a2();\n  b2();\n  const out = [];\n  return out;\n}",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=3:` dropped its last body row, which restated line 4 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=3:` rejected: the body restates lines next to the range, and as written the result would write line 4 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 2.=4:` and write both copies."
 				}
 			]
 		},
@@ -520,7 +502,7 @@
 			]
 		},
 		{
-			"name": "drops a one-sided leading keeper echo in a multi-line rewrite",
+			"name": "rejects a one-sided leading keeper echo in a multi-line rewrite",
 			"parse": [
 				{
 					"input": "PUT 3-4:\n+a();\n+B();\n+C();",
@@ -535,13 +517,7 @@
 					"text": "setup();\na();\nb();\nc();",
 					"input": "PUT 3-4:\n+a();\n+B();\n+C();",
 					"path": "fixture.ts",
-					"expect": {
-						"text": "setup();\na();\nB();\nC();",
-						"firstChangedLine": 3,
-						"warnings": [
-							"`PUT 3.=4:` dropped its first body row, which restated line 2 just above the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 3.=4:` rejected: the body restates lines next to the range, and as written the result would write line 2 (just above the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 2.=4:` and write both copies."
 				}
 			]
 		},
@@ -1541,7 +1517,7 @@
 			]
 		},
 		{
-			"name": "drops a trailing attribute echo in a single-line replacement",
+			"name": "rejects a trailing attribute echo in a single-line replacement",
 			"parse": [
 				{
 					"input": "PUT 2.=2:\n+/// semantics. `context` defaults to 4 like jsdiff.\n+#[napi]",
@@ -1556,18 +1532,12 @@
 					"text": "/// Unified-diff hunks with jsdiff\n/// `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`\n#[napi]\npub fn structured_patch_hunks() {}",
 					"input": "PUT 2.=2:\n+/// semantics. `context` defaults to 4 like jsdiff.\n+#[napi]",
 					"path": "fixture.rs",
-					"expect": {
-						"text": "/// Unified-diff hunks with jsdiff\n/// semantics. `context` defaults to 4 like jsdiff.\n#[napi]\npub fn structured_patch_hunks() {}",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=2:` dropped its last body row, which restated line 3 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=2:` rejected: the body restates lines next to the range, and as written the result would write line 3 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 2.=3:` and write both copies."
 				}
 			]
 		},
 		{
-			"name": "drops the echo when the body carries several new doc rows",
+			"name": "rejects the echo when the body carries several new doc rows",
 			"parse": [
 				{
 					"input": "PUT 2.=2:\n+///\n+/// Returns UTF-16 lines with active SGR codes carried across line boundaries.\n+#[napi]",
@@ -1582,18 +1552,12 @@
 					"text": "/// Wrap text to a visible width, preserving ANSI escape codes across line\n/// breaks.\n#[napi]\npub fn wrap_text_with_ansi() {}",
 					"input": "PUT 2.=2:\n+///\n+/// Returns UTF-16 lines with active SGR codes carried across line boundaries.\n+#[napi]",
 					"path": "fixture.rs",
-					"expect": {
-						"text": "/// Wrap text to a visible width, preserving ANSI escape codes across line\n///\n/// Returns UTF-16 lines with active SGR codes carried across line boundaries.\n#[napi]\npub fn wrap_text_with_ansi() {}",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=2:` dropped its last body row, which restated line 3 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=2:` rejected: the body restates lines next to the range, and as written the result would write line 3 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 2.=3:` and write both copies."
 				}
 			]
 		},
 		{
-			"name": "drops a leading attribute echo in a single-line replacement",
+			"name": "rejects a leading attribute echo in a single-line replacement",
 			"parse": [
 				{
 					"input": "PUT 2.=2:\n+#[napi]\n+/// New summary.",
@@ -1608,13 +1572,7 @@
 					"text": "#[napi]\n/// Old summary.\npub fn f() {}",
 					"input": "PUT 2.=2:\n+#[napi]\n+/// New summary.",
 					"path": "fixture.rs",
-					"expect": {
-						"text": "#[napi]\n/// New summary.\npub fn f() {}",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=2:` dropped its first body row, which restated line 1 just above the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 2.=2:` rejected: the body restates lines next to the range, and as written the result would write line 1 (just above the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 1.=2:` and write both copies."
 				}
 			]
 		},
@@ -1639,7 +1597,7 @@
 			]
 		},
 		{
-			"name": "drops a trailing decorator echo in a single-line replacement",
+			"name": "rejects a trailing decorator echo in a single-line replacement",
 			"parse": [
 				{
 					"input": "PUT 1.=1:\n+/** Creates request-scoped services. */\n+@Injectable()",
@@ -1654,18 +1612,12 @@
 					"text": "/** Old summary. */\n@Injectable()\nclass Service {}",
 					"input": "PUT 1.=1:\n+/** Creates request-scoped services. */\n+@Injectable()",
 					"path": "fixture.ts",
-					"expect": {
-						"text": "/** Creates request-scoped services. */\n@Injectable()\nclass Service {}",
-						"firstChangedLine": 1,
-						"warnings": [
-							"`PUT 1.=1:` dropped its last body row, which restated line 2 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
-					}
+					"error": "`PUT 1.=1:` rejected: the body restates lines next to the range, and as written the result would write line 2 (just below the range) a second time. Nothing was applied. Re-issue with the range covering exactly the lines that change and the body as their complete final content; if the repeated line is meant to appear twice, use `PUT 1.=2:` and write both copies."
 				}
 			]
 		},
 		{
-			"name": "drops a trailing statement echo on a single-line range",
+			"name": "keeps a trailing statement echo literal on a single-line range",
 			"parse": [
 				{
 					"input": "PUT 2.=2:\n+fresh();\n+bar();",
@@ -1681,11 +1633,8 @@
 					"input": "PUT 2.=2:\n+fresh();\n+bar();",
 					"path": "fixture.ts",
 					"expect": {
-						"text": "foo();\nfresh();\nbar();",
-						"firstChangedLine": 2,
-						"warnings": [
-							"`PUT 2.=2:` dropped its last body row, which restated line 3 just below the range, instead of writing that line twice. Body rows are only the range's final content; to repeat a neighbouring line, include it in the range."
-						]
+						"text": "foo();\nfresh();\nbar();\nbar();",
+						"firstChangedLine": 2
 					}
 				}
 			]
