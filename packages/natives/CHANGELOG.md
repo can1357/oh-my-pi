@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text
+
 ## [19.4.7] - 2026-12-06
 
 ### Fixed
