@@ -12,7 +12,7 @@ import {
 	sanitizeSchemaForStrictMode,
 	tryEnforceStrictSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
@@ -109,12 +109,32 @@ function parseYieldType(value: unknown): string | string[] | undefined {
  * so decoded `null`/`false` stay distinguishable from a parse error.
  * Runs only after raw validation already failed, and the caller adopts the
  * value only if it revalidates. */
-function parseJsonEncodedValue(value: string): { parsed: true; value: unknown } | { parsed: false } {
+function parseJsonEncodedValue(value: string): { parsed: true; value: unknown } | { parsed: false; error: unknown } {
 	try {
 		return { parsed: true, value: JSON.parse(value) };
-	} catch {
-		return { parsed: false };
+	} catch (error) {
+		return { parsed: false, error };
 	}
+}
+
+function formatMalformedJsonHint(value: string, error: unknown, expectedTypes: readonly string[]): string {
+	const start = value.search(/\S/);
+	const first = value[start];
+	if (first !== "{" && first !== "[") return "";
+
+	const end = jsonContainerEnd(value, start);
+	let reason: string;
+	// The balanced prefix is only checked to diagnose trailing input, never adopted.
+	if (end !== -1 && end < value.length && tryParseJson(value.slice(0, end)) !== null) {
+		const previewEnd = end + 32;
+		const preview = `${JSON.stringify(value.slice(end, previewEnd))}${previewEnd < value.length ? "…" : ""}`;
+		reason = `a complete JSON value ends at character ${end}, and extra characters follow: ${preview}`;
+	} else {
+		reason = errorMessage(error);
+	}
+	const shape = first === "{" ? "object" : "array";
+	const expectedShape = expectedTypes.includes(shape) ? shape : shape === "object" ? "array" : "object";
+	return ` \`data\` arrived as a JSON string that does not parse (${reason}). Send \`data\` as the ${expectedShape} itself, not a JSON string.`;
 }
 
 /**
@@ -588,7 +608,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 							? this.#validate(value)
 							: undefined;
 			let sectionFailure = validateData(data);
-			let decodedFailureHint = "";
+			let jsonStringHint = "";
+			let jsonParseFailure: { error: unknown } | undefined;
 			if (sectionFailure && !sectionFailure.success && typeof data === "string") {
 				// Lossless recovery: a JSON-encoded payload string parses to exactly
 				// the intended value (executor finalization already parses terminal
@@ -599,7 +620,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				// (`resolveYieldPayload`), so accepting it here would report success
 				// and then warn post-mortem instead of giving a retryable error.
 				const decoded = parseJsonEncodedValue(data);
-				if (decoded.parsed && decoded.value !== null) {
+				if (!decoded.parsed) {
+					jsonParseFailure = decoded;
+				} else if (decoded.value !== null) {
 					const normalized = normalizeData(decoded.value);
 					const revalidated = validateData(normalized);
 					if (revalidated === undefined || revalidated.success) {
@@ -609,7 +632,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						// Only a string the schema rejects outright was meant as the decoded
 						// value; a string it accepts keeps its own violations (`maxLength`, …).
 						sectionFailure = revalidated;
-						decodedFailureHint = " Send `data` as the decoded value, not a JSON string.";
+						jsonStringHint = " Send `data` as the decoded value, not a JSON string.";
 					}
 				}
 			}
@@ -630,8 +653,18 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						data.every(element => validateData(element)?.success !== false)
 							? " Send one element per call."
 							: "";
+					if (jsonParseFailure && typeof data === "string") {
+						const expectedTypes = sectionFailure.issues.find(
+							({ path, keyword, expectedTypes }) =>
+								path.length === 0 &&
+								keyword === "type" &&
+								(expectedTypes?.includes("object") || expectedTypes?.includes("array")),
+						)?.expectedTypes;
+						if (expectedTypes)
+							jsonStringHint = formatMalformedJsonHint(data, jsonParseFailure.error, expectedTypes);
+					}
 					throw new Error(
-						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${decodedFailureHint}${elementsHint}${retryHint}`,
+						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
 					);
 				}
 				// Budget exhausted: capture the count for the message, accept, and
