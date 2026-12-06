@@ -86,11 +86,14 @@ let linuxAgentLocale: Readonly<Record<string, string>> | undefined;
 
 function localeLoads(locale: string, name: string): boolean {
 	try {
-		return Bun.spawnSync([locale], {
+		const result = Bun.spawnSync([locale], {
 			env: { ...Bun.env, LC_ALL: name },
-			stderr: "ignore",
+			stderr: "pipe",
 			timeout: 1_000,
-		}).success;
+		});
+		// GNU locale exits 0 even when LC_ALL names an unavailable locale; the
+		// failure is reported only on stderr. Treat any warning as not loadable.
+		return result.success && result.stderr.toString().trim() === "";
 	} catch {
 		return false;
 	}
