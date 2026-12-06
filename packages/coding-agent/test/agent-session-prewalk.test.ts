@@ -160,6 +160,8 @@ describe("AgentSession prewalk", () => {
 			registry?: AgentTool[];
 			settings?: Record<string, unknown>;
 			toolChoice?: boolean;
+			/** Defaults to the suite's registry. */
+			modelRegistry?: ModelRegistry;
 		} = {},
 	) {
 		const primary = options.primary ?? modelOrThrow("claude-sonnet-4-5");
@@ -209,7 +211,7 @@ describe("AgentSession prewalk", () => {
 			agent,
 			sessionManager: options.sessionManager ?? SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry,
+			modelRegistry: options.modelRegistry ?? modelRegistry,
 			toolRegistry: new Map(registry.map(tool => [tool.name, tool])),
 			thinkingLevel: effort,
 			prewalk:
@@ -234,7 +236,7 @@ describe("AgentSession prewalk", () => {
 			settings: created.settings,
 			collabGuest: false,
 			showStatus,
-			composer: { setText: vi.fn() },
+			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
@@ -300,16 +302,32 @@ describe("AgentSession prewalk", () => {
 	});
 
 	it("journals a session-fitted prewalk target and restores its source and effort on /new", async () => {
-		const row = modelRegistry.find("openai", "gpt-5.6-terra");
-		if (!row) throw new Error("Expected bundled gpt-5.6-terra");
+		// A custom row with its own window tiers, on a registry whose settings keep it standard: neither
+		// bundled catalog windows nor process-global settings decide the fit.
+		const modelsPath = path.join(tempDir.path(), "prewalk-fit-models.yml");
+		const proxy = {
+			baseUrl: "https://proxy.example/v1",
+			api: "openai-completions",
+			auth: "none",
+			models: [{ id: "terra", contextWindow: 128_000, maxContextWindow: 512_000, maxTokens: 64_000 }],
+		};
+		await Bun.write(modelsPath, Bun.YAML.stringify({ providers: { "prewalk-proxy": proxy } }));
+		const registry = new ModelRegistry(authStorage, modelsPath, {
+			settings: Settings.isolated({ extendedContext: false }),
+		});
+		const row = registry.find("prewalk-proxy", "terra");
+		if (!row) throw new Error("Expected the custom prewalk-proxy/terra row");
 		const target = { ...row, baseUrl: "https://prewalk.example/v1", requestModelId: "routed-terra" };
-		authStorage.keys.setRuntime("openai", "test-key");
-		const created = createSession(run("t", "todo", "write"), { target, extendedContext: true });
+		const created = createSession(run("t", "todo", "write"), {
+			target,
+			extendedContext: true,
+			modelRegistry: registry,
+		});
 		// Match the SDK's adoption path rather than mocking or copying a fitted model.
-		created.session.agent.setModelResolver(model => modelRegistry.fitContextWindow(model, created.settings));
-		const fitted = modelRegistry.fitContextWindow(target, created.settings);
-		expect(fitted).not.toBe(target);
-		expect(fitted.contextWindow).toBeGreaterThan(target.contextWindow ?? 0);
+		created.session.agent.setModelResolver(model => registry.fitContextWindow(model, created.settings));
+		const fitted = registry.fitContextWindow(target, created.settings);
+		expect(target.contextWindow).toBe(128_000);
+		expect(fitted.contextWindow).toBe(512_000);
 
 		await created.session.prompt("task");
 

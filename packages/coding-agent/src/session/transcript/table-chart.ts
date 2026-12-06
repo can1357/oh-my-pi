@@ -76,11 +76,6 @@ export function setTableCharts(mode: TableChartMode, planner?: TableChartPlanner
 	charts.clear();
 }
 
-/** How assistant tables currently become charts. */
-export function tableChartMode(): TableChartMode {
-	return chartMode;
-}
-
 /** Whether `markdown` may hold a table {@link splitTableCharts} would chart. */
 export function hasChartTable(markdown: string): boolean {
 	return chartMode !== "off" && markdown.includes("|") && DELIMITER_ROW.test(markdown);
@@ -96,7 +91,7 @@ export function splitTableCharts(markdown: string, streaming: boolean): ChartSeg
 	if (chartMode === "off") return [{ kind: "markdown", text: markdown }];
 	if (!streaming) {
 		const tokens = lexMarkdown(markdown);
-		const whole = walk(tokens, false, [], "");
+		const whole = walk(tokens, [], "");
 		const segments = whole.segments.slice();
 		if (whole.prose.trim() || segments.length === 0) segments.push({ kind: "markdown", text: whole.prose });
 		const definitions = segments.length > 1 ? linkDefinitions(tokens) : "";
@@ -120,7 +115,7 @@ export function splitTableCharts(markdown: string, streaming: boolean): ChartSeg
 	let head = kept ? { segments: kept.segments, prose: kept.prose } : { segments: [] as ChartSegment[], prose: "" };
 	if (end >= 0) {
 		const done = tail.slice(0, end + 1);
-		head = walk(done, false, head.segments, head.prose);
+		head = walk(done, head.segments, head.prose);
 		settled = {
 			mode: chartMode,
 			source: (kept?.source ?? "") + done.map(token => token.raw).join(""),
@@ -128,10 +123,11 @@ export function splitTableCharts(markdown: string, streaming: boolean): ChartSeg
 			prose: head.prose,
 		};
 	}
-	const rest = end >= 0 ? tail.slice(end + 1) : tail;
-	const open = walk(rest, true, head.segments, head.prose);
-	const segments = open.segments.slice();
-	if (open.prose.trim() || segments.length === 0) segments.push({ kind: "markdown", text: open.prose });
+	// No table after `end` has a following block yet; leave that tail as markdown.
+	let prose = head.prose;
+	for (let i = end + 1; i < tail.length; i++) prose += tail[i]!.raw;
+	const segments = head.segments.slice();
+	if (prose.trim() || segments.length === 0) segments.push({ kind: "markdown", text: prose });
 	return segments;
 }
 
@@ -145,26 +141,18 @@ let settled:
 	  }
 	| undefined;
 
-/** `tokens` appended to `segments` and the pending `prose`; a table at the streaming tail stays prose. */
+/** Append finished tokens to the chart segments and pending prose. */
 function walk(
 	tokens: readonly Token[],
-	streaming: boolean,
 	segments: readonly ChartSegment[],
 	prose: string,
 ): { segments: readonly ChartSegment[]; prose: string } {
 	let out: ChartSegment[] | undefined;
-	// Whether a block follows each token, found in one backward pass.
-	let followed = false;
-	const closedAt: boolean[] = new Array(tokens.length);
-	for (let i = tokens.length - 1; i >= 0; i--) {
-		closedAt[i] = followed;
-		if (tokens[i]!.type !== "space") followed = true;
-	}
-	for (const [index, token] of tokens.entries()) {
+	for (const token of tokens) {
 		prose += token.raw;
 		if (!isTable(token)) continue;
-		const entry = !streaming || closedAt[index] ? chartEntry(token) : undefined;
-		if (!entry?.guess || entry.chart === null) continue;
+		const entry = chartEntry(token);
+		if (!entry.guess || entry.chart === null) continue;
 		(out ??= segments.slice()).push({ kind: "markdown", text: prose }, { kind: "chart", table: token });
 		prose = "";
 	}

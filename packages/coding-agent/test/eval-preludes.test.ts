@@ -3,7 +3,9 @@ import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { rejectionOf } from "./helpers/rejection";
 
 function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSession {
@@ -68,6 +70,75 @@ describe("eval prelude host invocation", () => {
 		const session = makeSession(() => [definition]);
 		await expect(invokeEvalPrelude("probe", {}, { session, toolCallId: "guarded", context })).rejects.toThrow(error);
 		expect(invoke).not.toHaveBeenCalled();
+	});
+
+	it("reports a prompted call through the session's broker, as events and journal records, and lets an extension answer it", async () => {
+		const { definition, invoke } = prelude({ approval: "exec" });
+		const journal = SessionManager.inMemory();
+		const events: Array<{ type: string; by?: string; answerable?: boolean }> = [];
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				events.push(event);
+			},
+			records: () => journal,
+		});
+		let opened = Promise.withResolvers<void>();
+		const notify = vi.fn();
+		const select = vi.fn(async (_title: string, _options: string[], dialog?: { signal?: AbortSignal }) => {
+			opened.resolve();
+			const closed = Promise.withResolvers<void>();
+			dialog?.signal?.addEventListener("abort", () => closed.resolve());
+			await closed.promise;
+			return undefined;
+		});
+		const context = {
+			settings: Settings.isolated({ "tools.approvalMode": "always-ask" }),
+			hasUI: true,
+			ui: { select, notify },
+			approvalBroker: broker,
+		} as unknown as AgentToolContext;
+		const result = invokeEvalPrelude(
+			"probe",
+			{},
+			{ session: makeSession(() => [definition]), toolCallId: "call", parentToolCallId: "eval-call", context },
+		);
+		await opened.promise;
+		const [pending] = broker.list();
+		expect(pending).toMatchObject({ toolCallId: "call", toolName: "probe", answerable: true });
+		expect(broker.resolve(pending?.approvalId ?? "missing", "once")).toBe(true);
+		expect(await result).toEqual(ran("ran"));
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
+		expect(broker.list()).toEqual([]);
+		// An event-driven client sees the prompt without polling; the journal keeps who answered.
+		expect(events).toMatchObject([
+			{ type: "tool_approval_requested", toolCallId: "call", answerable: true },
+			{ type: "tool_approval_resolved", toolCallId: "call", approved: true, by: "extension" },
+		]);
+		const records = journal
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" ? [{ type: entry.customType, data: entry.data }] : []));
+		expect(records).toMatchObject([
+			// The prelude's own id is synthetic: no tool result ever closes it, the eval call's result does.
+			{
+				type: "tool_approval_requested",
+				data: { toolCallId: "call", parentToolCallId: "eval-call", toolName: "probe" },
+			},
+			{ type: "tool_approval_resolved", data: { toolCallId: "call", approved: true, by: "extension" } },
+		]);
+
+		// An extension's deny is reported as the extension's.
+		opened = Promise.withResolvers<void>();
+		const denied = invokeEvalPrelude(
+			"probe",
+			{},
+			{ session: makeSession(() => [definition]), toolCallId: "call-deny", context },
+		);
+		await opened.promise;
+		const [open] = broker.list();
+		expect(broker.resolve(open?.approvalId ?? "missing", "deny")).toBe(true);
+		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe");
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

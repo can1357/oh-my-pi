@@ -579,7 +579,7 @@ describe("issue:// / pr:// listing", () => {
 
 		const args = spy.mock.calls[0]?.[1] as string[];
 		expect(args).toEqual(expect.arrayContaining(["--state", "merged"]));
-		expect(args).toEqual(expect.arrayContaining(["--limit", "5"]));
+		expect(args).toEqual(expect.arrayContaining(["--limit", "6"]));
 		expect(args).toEqual(expect.arrayContaining(["--author", "alice"]));
 		expect(args).toEqual(expect.arrayContaining(["--label", "bug"]));
 	});
@@ -593,6 +593,44 @@ describe("issue:// / pr:// listing", () => {
 		);
 		await expect(router.resolve("pr://owner/example?limit=abc")).rejects.toThrow(/Invalid pr:\/\/ list limit 'abc'/);
 		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("rejects page/offset instead of returning the first page again (regression #17536)", async () => {
+		const spy = vi.spyOn(github, "json").mockResolvedValue([] as never);
+
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("pr://owner/example?limit=100&page=2")).rejects.toThrow(
+			/Unsupported pr:\/\/ list parameter 'page'.*do not paginate/,
+		);
+		await expect(router.resolve("issue://owner/example?offset=100")).rejects.toThrow(
+			/Unsupported issue:\/\/ list parameter 'offset'/,
+		);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("says the list is truncated only when more matches exist than the limit", async () => {
+		const item = (number: number) => ({
+			number,
+			title: `PR ${number}`,
+			state: "OPEN",
+			author: { login: "alice" },
+			labels: [],
+			createdAt: "2026-04-01T08:00:00Z",
+			updatedAt: "2026-04-01T09:00:00Z",
+			url: `https://github.com/owner/example/pull/${number}`,
+		});
+		const spy = vi.spyOn(github, "json").mockResolvedValueOnce([item(1), item(2), item(3)] as never);
+
+		const router = InternalUrlRouter.instance();
+		const truncated = await router.resolve("pr://owner/example?limit=2");
+		expect(truncated.content).toContain("pr://owner/example/2");
+		expect(truncated.content).not.toContain("pr://owner/example/3");
+		expect(truncated.content).toContain("More than 2 matches; list truncated.");
+
+		spy.mockResolvedValueOnce([item(1), item(2)] as never);
+		const complete = await router.resolve("pr://owner/example?limit=2");
+		expect(complete.content).toContain("pr://owner/example/2");
+		expect(complete.content).not.toContain("truncated");
 	});
 
 	it("treats `diff` as a repository name in repo-scoped listing URLs", async () => {

@@ -163,6 +163,8 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	getSessionSettingsRevision(session: TSession): number;
 	goalStatusInFooter(session: TSession): boolean;
 	activeAccount(session: TSession, provider: string): StatusAccountIdentity | undefined;
+	/** Usage refresh interval in milliseconds (`usage.refreshInterval`); `null` when polling is off. */
+	usageRefreshIntervalMs(): number | null;
 	canFetchUsageReports(session: TSession): boolean;
 	fetchUsageReports(session: TSession, signal: AbortSignal): Promise<unknown>;
 	resolveActiveRepo(cwd: string): ActiveRepoContext | null;

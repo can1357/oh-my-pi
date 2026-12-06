@@ -116,14 +116,14 @@ describe("Xiaomi Token Plan provider", () => {
 describe("Xiaomi MiMo standard provider discovery", () => {
 	it("uses the standard host for sk- keys and filters ASR/TTS-only models", async () => {
 		const { fetch, calls } = listFetch([
-			{ id: "mimo-v2.5-asr" },
-			{ id: "mimo-v2.5-tts" },
-			{ id: "mimo-v2.5", name: "MiMo-V2.5" },
+			{ id: "mimo-v2.6-asr" },
+			{ id: "mimo-v2.6-tts" },
+			{ id: "mimo-v2.6-flash", name: "MiMo-V2.6-Flash" },
 		]);
 		const models = await xiaomiModelManagerOptions({ apiKey: "sk-test-key", fetch }).fetchDynamicModels?.();
 		expect(calls[0]?.url).toContain("api.xiaomimimo.com");
 		expect(calls[0]?.url).not.toContain("token-plan-sgp.xiaomimimo.com");
-		expect(models?.map(model => model.id)).toEqual(["mimo-v2.5"]);
+		expect(models?.map(model => model.id)).toEqual(["mimo-v2.6-flash"]);
 		expect(getBundledModels("xiaomi").map(model => model.id)).not.toContain("mimo-v2.5-asr");
 	});
 });

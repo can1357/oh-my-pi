@@ -66,7 +66,7 @@ omp auth-broker status    [--json]
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
 - `import <file|dir>` imports CLIProxyAPI-style JSON credentials into the local SQLite store. Maps `type` field → omp provider (`claude → anthropic`, `codex → openai-codex`).
 - `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. Re-runs are idempotent against the broker snapshot.
-- `status` health-pings the configured remote broker.
+- `status` health-pings the configured remote broker and flags a broker version that differs from the local omp; `--json` adds `clientVersion`.
 
 ### Endpoints
 
@@ -126,6 +126,10 @@ Every `200`, `304`, and `499` snapshot response carries a quoted generation
 `ETag`, plus `Cache-Control: no-store` and
 `Vary: OMP-Auth-Broker-Capabilities`. A disconnect response uses the generation
 captured before waiting.
+
+### Version skew
+
+Every client request carries `x-omp-version`, and every broker response carries `OMP-Auth-Broker-Version`. A client logs one warning each time the broker version it sees changes to one unlike its own; nothing is refused. The broker logs the client version on `snapshot served` and `stream opened`, and stores it on the install's `clients` row when a client posts its own `/v1/usage/observed` report. An auth-gateway relays its callers' reports without the header, so they leave the row's version untouched. The row is per install, which every app sharing a config root shares (`omp`, `robomp`), so its version is the last one any of them reported.
 
 ### Codex block-scope compatibility
 
@@ -373,7 +377,7 @@ That ranking picks the account for a **new** session. A running session remember
 
 - Anthropic pins go cold after an hour without a request; other providers' pins stay warm indefinitely. A cold or blocked pin re-ranks.
 - A warm automatic pin moves away from a bad account: when the pinned account enters its reserve and another account is measured outside its own reserve, or when its allowance is spent and an unblocked sibling still has allowance.
-- A warm automatic pin moves back to a recovered account only through `reclaimAbovePct`: when the sibling the ranking would pick next has a higher `priority` than the pinned account and has at least its `reclaimAbovePct` left. This is checked on every request, against the quota the provider counts for the requested model (for Anthropic, the shared windows plus that model family's own), from a usage report refreshed about every five minutes; while a usage fetch fails, the last good report stands in. Without `reclaimAbovePct`, new sessions use the recovered account and running ones stay where they are until one of the cases above applies.
+- A warm automatic pin moves back to a recovered account only through `reclaimAbovePct`: when the sibling the ranking would pick next has a higher `priority` than the pinned account and has at least its `reclaimAbovePct` left. This is checked on every request, against the quota the provider counts for the requested model (for Anthropic, the shared windows plus that model family's own; an account whose plan includes no usage, such as a usage-billed Enterprise seat, is measured by its Extra Usage spend limit instead), from a usage report refreshed about every five minutes; while a usage fetch fails, the last good report stands in. Without `reclaimAbovePct`, new sessions use the recovered account and running ones stay where they are until one of the cases above applies.
 - An account the user chose explicitly for a session is never moved by ranking, reserve or reclaim. It is still skipped while blocked, after a failed token refresh, or when it fails a required plan check; the session then falls through to a sibling.
 - Pins are saved with the session. A resumed session restores its pin with its original last-use time, and subagents start on their parent's pins. When a parked subagent is revived in the same session, its saved pin wins over the parent's automatic affinity; an explicit parent pin still wins, subject to the child's account pool.
 

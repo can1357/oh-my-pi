@@ -665,21 +665,29 @@ impl HighlightStream {
 	/// Highlight the next chunk and advance parser state.
 	#[napi]
 	pub fn push(&mut self, chunk: JsString) -> Result<String> {
-		let chunk = js::utf8(chunk)?;
-		let Some((parse_state, scope_stack)) = self.state.as_mut() else {
-			return Ok(chunk.to_owned());
-		};
-		let mut result = String::with_capacity(chunk.len() * 2);
-		highlight_into(
-			&chunk,
-			&SYNTAX_SET,
-			parse_state,
-			scope_stack,
-			&palette(&self.colors),
-			&mut result,
-		);
-		Ok(result)
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state, &self.colors))
 	}
+
+	/// Highlight a provisional tail without consuming it. The next push still
+	/// starts at the last committed line, even if the provisional line opened a
+	/// string or comment.
+	#[napi]
+	pub fn preview(&self, chunk: JsString) -> Result<String> {
+		Ok(highlight_chunk(&js::utf8(chunk)?, &mut self.state.clone(), &self.colors))
+	}
+}
+
+fn highlight_chunk(
+	chunk: &str,
+	state: &mut Option<(ParseState, ScopeStack)>,
+	colors: &HighlightColors,
+) -> String {
+	let Some((parse_state, scope_stack)) = state else {
+		return chunk.to_owned();
+	};
+	let mut result = String::with_capacity(chunk.len() * 2);
+	highlight_into(chunk, &SYNTAX_SET, parse_state, scope_stack, &palette(colors), &mut result);
+	result
 }
 
 /// Check if a language resolves to a grammar (by name, extension or alias),

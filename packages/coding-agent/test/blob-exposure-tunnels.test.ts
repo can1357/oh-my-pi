@@ -123,6 +123,7 @@ describe("tunnel URL parsers", () => {
 			"https://quiet-owl.localhost.run",
 		],
 		[parseLocalhostRunUrl, '{"type":"registered","domain":17}', null],
+		[parseLocalhostRunUrl, "To set up and manage custom domains go to https://admin.localhost.run/", null],
 		[
 			parseDevtunnelUrl,
 			"Hosting port 43127 at https://blue-43127.use2.devtunnels.ms/",
@@ -134,6 +135,18 @@ describe("tunnel URL parsers", () => {
 		[parseBoreUrl, "INFO bore_cli::client: listening at bore.pub:38912", "http://bore.pub:38912"],
 		[parseBoreUrl, "listening at bore.pub:not-a-port", null],
 	] as const)("parses banner %s %s", (parse, banner, expected) => expect(parse(banner)).toBe(expected));
+
+	it("finds the tunnel origin in a captured localhost.run --output json session", () => {
+		const lines = [
+			"===============================================================================",
+			"Welcome to localhost.run!",
+			"To set up and manage custom domains go to https://admin.localhost.run/",
+			"===============================================================================",
+			'{"specversion":"1.0","type":"run.localhost.tunnel.registered","source":"localhost.run","data":{"address":"39847a4a58db87.app.lhr.life","message":"39847a4a58db87.app.lhr.life tunneled with tls termination, https://39847a4a58db87.app.lhr.life, manage at https://admin.localhost.run","port":80,"requested_address":""}}',
+			'{"specversion":"1.0","type":"run.localhost.tunnel.notice","source":"localhost.run","data":{"message":"The free tier is busy, so 39847a4a58db87.app.lhr.life is being slowed, upgrade at https://admin.localhost.run","stage":"capped"}}',
+		];
+		expect(lines.map(parseLocalhostRunUrl).find(Boolean)).toBe("https://39847a4a58db87.app.lhr.life");
+	});
 
 	it("accepts Pinggy public HTTPS domains and a configured bore host", () => {
 		for (const domain of ["a.pinggy.link", "free.pinggy.link", "pinggy.link", "pinggy.online"]) {
@@ -189,8 +202,8 @@ describe("startExposure tunnel adapters", () => {
 	const adapters: { config: ExposureConfig; banner: string; url: string; args: string[] }[] = [
 		{
 			config: exposure("localhost-run"),
-			banner: '{"type":"registered","domain":"quiet-owl.lhr.life"}',
-			url: "https://quiet-owl.lhr.life",
+			banner: '{"type":"run.localhost.tunnel.registered","data":{"address":"quiet-owl.app.lhr.life","port":80}}',
+			url: "https://quiet-owl.app.lhr.life",
 			args: [...sshOptions, "-R", `80:127.0.0.1:${PORT}`, "nokey@localhost.run", "--", "--output", "json"],
 		},
 		{

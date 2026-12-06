@@ -13,7 +13,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
-import { formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -46,6 +46,10 @@ export interface BashDetails {
 	readonly cwd?: string;
 	readonly cdSeparator?: ";";
 	readonly toolCommands?: readonly ToolCommandDispatch[];
+	/** What the run did through the shell's filesystem. */
+	readonly access?: BashAccess;
+	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
+	readonly changes?: readonly ToolCommandDispatch[];
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -303,6 +307,7 @@ function footerStats(
 	isError: boolean,
 ): BashStat[] {
 	const stats: BashStat[] = [];
+	if (details?.access) stats.push({ text: details.access });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
 	const service = details?.service;
 	if (service) {
@@ -558,6 +563,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			return {
 				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
 				body,
+				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
 				preview: "children",
 				inline: true,

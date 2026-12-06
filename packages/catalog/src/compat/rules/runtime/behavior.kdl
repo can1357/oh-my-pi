@@ -187,6 +187,29 @@ behavior {
 		prefix="claude-3-7-sonnet" prefix="claude-opus-4-1" exact="claude-3-haiku-20240307" \
 		exact="claude-3-opus-20240229" exact="claude-3-sonnet-20240229" exact="claude-opus-4-0" \
 		exact="claude-opus-4-20250514" exact="claude-sonnet-4-0" exact="claude-sonnet-4-20250514"
+	// Modular Cloud retired these ids, and requests for them return 404. Without
+	// this rule the previous snapshot keeps them in the bundle.
+	exclude-models provider="modular" exact="deepseek/deepseek-v4.1-flash" exact="minimax/minimax-m3"
+	// GitHub deprecated these across Copilot (github.blog changelog, 2026-10-02,
+	// 2026-10-19 and 2026-11-16). Claude Opus 4.8 stays: annual-plan individual
+	// subscribers keep it.
+	exclude-models provider="github-copilot" exact="claude-opus-4.7" exact="claude-opus-5" \
+		exact="gemini-3.5-flash" exact="gemini-3.6-flash" exact="gemini-3.7-flash" exact="gpt-5-mini" \
+		exact="gpt-5.4" exact="gpt-5.4-mini" exact="gpt-5.5" exact="gpt-5.6-terra" exact="grok-4.5" \
+		exact="grok-4.5-1m" exact="kimi-k2.7-code"
+	// Workers AI stopped serving these on 2026-11-20 (HTTP 410, error 5028;
+	// developers.cloudflare.com/changelog/post/2026-11-05-planned-model-deprecations).
+	exclude-models provider="cloudflare-ai-gateway" exact="workers-ai/@cf/deepseek-ai/deepseek-v4-flash-0731" \
+		exact="workers-ai/@cf/deepseek-ai/deepseek-v4-pro-0813" exact="workers-ai/@cf/moonshotai/kimi-k2.6" \
+		exact="workers-ai/@cf/moonshotai/kimi-k2.7-code" exact="workers-ai/@cf/nvidia/nemotron-3-120b-a12b" \
+		exact="workers-ai/@cf/qwen/qwen3-30b-a3b-fp8" exact="workers-ai/@cf/zai-org/glm-5.2" \
+		exact="workers-ai/@cf/zai-org/glm-5.3-flash"
+	// Xiaomi retired MiMo-V2.5 and MiMo-V2.5-Pro on 2026-10-21; their ids no
+	// longer answer (mimo.mi.com/docs/updates/deprecate).
+	exclude-models provider="xiaomi" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-ams" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-cn" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-sgp" exact="mimo-v2.5" exact="mimo-v2.5-pro"
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
@@ -257,18 +280,20 @@ behavior {
 	// cannot route.
 	exclude-models provider="alibaba-token-plan" prefix="fun-asr" prefix="happyhorse-" \
 		prefix="qwen-audio-" prefix="qwen-image-" prefix="text-embedding-" prefix="wan2.7-"
-	// Copilot's /models listing carries no transport field; route Claude ids
-	// to Anthropic Messages, the reviewed Responses roster to Responses, and
-	// everything else to chat completions. Every Grok Copilot has served since
-	// 4.5 is Responses-only (chat completions answers 400
-	// unsupported_api_for_model), so the line is matched by prefix — including
-	// the synthesized `-1m` long-context siblings — instead of one exact id per
-	// revision (#7096, #8807, #12901). grok-code-fast-1 carries no 4.x revision
-	// and stays on chat completions.
+	// Reviewed Copilot transport routes stay KDL-owned: Claude ids ride
+	// Anthropic Messages, the reviewed Responses roster rides Responses, and
+	// reviewed chat-completions families stay on chat completions even if
+	// `/models` adds extra `supported_endpoints`. Unreviewed ids consult
+	// `supported_endpoints` before falling back to the `openai-completions`
+	// default. Every Grok Copilot has served since 4.5 is Responses-only (chat
+	// completions answers 400 unsupported_api_for_model), so the line is
+	// matched by prefix — including `-1m` siblings (#7096, #8807, #12901).
 	api-routes provider="github-copilot" default="openai-completions" {
 		route "anthropic-messages" glob="claude-haiku-*" glob="claude-sonnet-*" glob="claude-opus-*" \
 			glob="claude-fable-*" glob="claude-mythos-*"
 		route "openai-responses" prefix="grok-4." prefix="gpt-5" prefix="gpt-6" prefix="oswe" prefix="mai-"
+		route "openai-completions" prefix="gemini-" prefix="kimi-" prefix="gpt-4" prefix="gpt-3.5" \
+			exact="grok-code-fast-1" exact="raptor-mini"
 	}
 	// Command Code serves Claude ids through its Anthropic-compatible Messages
 	// endpoint and everything else through chat completions or Responses
@@ -279,8 +304,8 @@ behavior {
 	// thinking-off actually disables reasoning instead of clamping to the
 	// lowest effort. Ladder ids without `/responses` (deepseek-v4-flash-fast,
 	// gemini-3.7-flash, glm-5.3-flash since 2026-10-14, Qwen3.8-Flash,
-	// Qwen3.8-Max-0902, hy4-preview, space-bunny-alpha), the Qwen3.8 ids (chat
-	// already disables them through `enable_thinking: false`), and
+	// Qwen3.8-Max-0902, hy4-preview, hy4-flash, space-bunny-alpha), the Qwen3.8
+	// ids (chat already disables them through `enable_thinking: false`), and
 	// non-reasoning ids stay on chat completions.
 	api-routes provider="commandcode" default="openai-completions" {
 		route "anthropic-messages" prefix="claude-"
@@ -300,7 +325,7 @@ behavior {
 		route "openai-responses" exact="deepseek/deepseek-v4.1-flash-ultrafast" exact="google/gemini-4-carbon" \
 			exact="gpt-6.1-sol" exact="gpt-6.1-terra" exact="meta/muse-ember" exact="meta/muse-spark-open" \
 			exact="meta/muse-wonder-1.0" exact="mistral/mistral-large-4" exact="moonshotai/Kimi-K3.1-Pro" \
-			exact="nvidia/nemotron-3.5-super-vl" exact="stealth/glyph-cluster:free" exact="tencent/hy4-flash"
+			exact="nvidia/nemotron-3.5-super-vl" exact="stealth/glyph-cluster:free"
 	}
 	// ZenMux fronts Anthropic ids on a dedicated Messages endpoint; every
 	// other namespace stays on chat completions.
@@ -367,14 +392,19 @@ behavior {
 			exact="deepseek-v4-flash-0731" exact="deepseek-v4-pro" exact="minimax-m3"
 	}
 
-	// Copilot serves these models with tighter effective limits than its
-	// /models metadata reports.
+	// Copilot's effective limits where its /models metadata or the upstream
+	// snapshot reports a different window or output cap.
 	model-limits provider="github-copilot" {
+		limits "claude-fable-5" context=1000000 max-tokens=64000
+		limits "claude-fable-5.1" context=1000000 max-tokens=64000
+		limits "claude-haiku-4.5" context=144000 max-tokens=32000
 		limits "claude-opus-4.6" context=168000 max-tokens=32000
+		limits "claude-sonnet-5" context=1000000 max-tokens=64000
+		limits "gemini-3.8-flash" context=1048576 max-tokens=65536
+		limits "gemini-4-carbon" context=1000000 max-tokens=64000
 		limits "gpt-5.2" context=272000 max-tokens=128000
-		limits "gpt-5.4" context=272000 max-tokens=128000
-		limits "gpt-5.4-mini" context=272000 max-tokens=128000
 		limits "grok-code-fast-1" context=192000 max-tokens=64000
+		limits "kimi-k3" context=1048576 max-tokens=131072
 	}
 	// Alibaba Token Plan discovery carries no limit fields; values come from
 	// official model documentation. Unknown future models keep null limits

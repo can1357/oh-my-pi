@@ -23,6 +23,7 @@ import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/typ
 import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -37,6 +38,7 @@ import {
 	type RoleAssignments,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
+import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
 	ModelHubOptions,
@@ -105,7 +107,13 @@ export type StripState =
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
 	  }
-	| { kind: "name"; purpose: "role" | "preset"; field: LineState }
+	| {
+			kind: "name";
+			purpose: "role" | "preset";
+			field: LineState;
+			/** Why the last submitted name was refused. */
+			error?: string;
+	  }
 	| {
 			kind: "name";
 			purpose: "compaction";
@@ -168,6 +176,8 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 
 /** Accepted compaction-limit input, shown beside the field. */
 export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty resets";
+/** Accepted role/preset names, shown beside the field. */
+export const NAME_INPUT_HINT = "letters, digits, - and _";
 const PROVIDER_REFRESH_DEBOUNCE_MS = 120;
 const RECENT_LIMIT = 15;
 /** Stable key of a Roles-view row (picker item id). */
@@ -223,6 +233,10 @@ export class ModelHubState {
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
+	/** The scope's rows on the current kind tab, before the query: what the frontier chart plots. */
+	#listedItems: ModelBrowserItem[] = [];
+	/** The frontier chart over `#listedItems`, rebuilt when they or the role assignments change. */
+	#frontier: { items: readonly ModelBrowserItem[]; roles: RoleAssignments; chart: FrontierChart } | undefined;
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
 	#configError: string | undefined;
@@ -446,6 +460,25 @@ export class ModelHubState {
 	isBrowserView(entry: SidebarEntry): boolean {
 		if (this.#assigning !== null) return true;
 		return entry.kind === "recent" || entry.kind === "all" || (entry.kind === "provider" && !entry.locked);
+	}
+
+	/** The frontier chart over the listed models: one point per model with an Int score and a price. */
+	frontierChart(): FrontierChart {
+		const items = this.#listedItems;
+		const roles = this.#roles;
+		if (this.#frontier?.items !== items || this.#frontier.roles !== roles)
+			this.#frontier = { items, roles, chart: frontierChart(items, this.source, roles) };
+		return this.#frontier.chart;
+	}
+
+	/** A click on a frontier point: select the first of its model's routes the list shows (the query may hide some). */
+	selectFrontierPoint(pointId: string): void {
+		batch(() => {
+			if (this.#assignmentPending || this.#strip || !this.isBrowserView(this.activeEntry())) return;
+			const routes = this.frontierChart().routes.get(pointId) ?? [];
+			if (routes.some(route => this.browser.routePickerItem(route, false))) this.#focus = "list";
+			this.#bump();
+		});
 	}
 
 	visibleRoleIds(): string[] {
@@ -882,11 +915,11 @@ export class ModelHubState {
 
 	#applyModelKind(): void {
 		const kind = this.#modelKindTab;
-		this.browser.setItems(
+		this.#listedItems =
 			kind === "all"
 				? [...this.#candidateItems]
-				: this.#candidateItems.filter(item => modelKind(item.model) === kind),
-		);
+				: this.#candidateItems.filter(item => modelKind(item.model) === kind);
+		this.browser.setItems(this.#listedItems);
 	}
 
 	/** The Roles rows: each visible role with its chain entries, then model-keyed chains. */
@@ -1477,14 +1510,17 @@ export class ModelHubState {
 			return;
 		}
 		const name = strip.field.text.trim();
-		if (!/^[a-zA-Z][\w-]*$/.test(name)) return;
+		const error = nameError(name, strip.purpose === "role" ? this.visibleRoleIds() : []);
+		if (error) {
+			strip.error = error;
+			return;
+		}
 		if (strip.purpose === "preset") {
 			this.#strip = null;
 			this.callbacks.onSavePreset?.(name);
 			this.#sync();
 			return;
 		}
-		if (this.visibleRoleIds().includes(name)) return;
 		this.#strip = null;
 		this.#startAssign(name);
 	}
@@ -1652,7 +1688,7 @@ export class ModelHubState {
 			const next = editLine(strip.field, key);
 			if (next) {
 				strip.field = next;
-				if (strip.purpose === "compaction") strip.error = undefined;
+				strip.error = undefined;
 			}
 			return;
 		}
@@ -2115,6 +2151,15 @@ export class ModelHubState {
 				return;
 		}
 	}
+}
+
+/** Why `name` can't be used for a new role or preset (`taken` lists names already in use), else `undefined`. */
+function nameError(name: string, taken: readonly string[]): string | undefined {
+	if (name.length === 0) return "Enter a name";
+	if (isValidModelPresetName(name)) return taken.includes(name) ? `Role "${name}" already exists` : undefined;
+	if (/\s/.test(name)) return "No spaces: use - or _ between words";
+	if (!/^[a-zA-Z]/.test(name)) return "Start with a letter";
+	return `Use only ${NAME_INPUT_HINT}`;
 }
 
 /** A browser row for `model`. */

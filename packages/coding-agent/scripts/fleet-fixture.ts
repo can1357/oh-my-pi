@@ -25,12 +25,12 @@ import type { ObservableSession } from "../src/task/session-observer-registry";
 import type { AgentProgress } from "../src/task/task-details";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { Composer } from "../src/ui/composer/composer";
-import { mentionChipAtomizer } from "../src/ui/composer/mention-chips";
 import { isActive, Tape, Tray, TrayModel } from "../src/ui/dock";
 import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
 import { taskPresenter } from "../src/ui/tools/task";
+import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 import { toolNodeProps } from "../src/ui/transcript/tool-block";
 
 /** The scenario's clock: minute 0, and now (minute 12). */
@@ -432,8 +432,9 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	);
 	return {
 		status: id => known.get(id)?.status,
-		marks: text => fleetMarks(text, known),
-		openThread: () => {},
+		marks: (text, taken) => fleetMarks(text, known, taken),
+		openMention: () => {},
+		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
 			if (!open.has(id)) return undefined;
 			const item = model.items.peek().find(candidate => candidate.ref === id);
@@ -611,7 +612,6 @@ async function main(): Promise<void> {
 				scenario(() => [
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxCharts:1",
 							ref: "UxCharts",
 							kind: "agent",
 							name: "UxCharts",
@@ -625,7 +625,6 @@ async function main(): Promise<void> {
 					}),
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxSettings:2",
 							ref: "UxSettings",
 							kind: "agent",
 							name: "UxSettings",
@@ -637,6 +636,37 @@ async function main(): Promise<void> {
 							summary: "Added Files & Editor settings page; 14/14 prefs tests pass.",
 						},
 					}),
+					// Two commands finishing together: one delivery, its receipts one list.
+					jsx(AsyncResult, {
+						message: {
+							customType: "async-result",
+							content: "",
+							details: {
+								jobs: [
+									{
+										jobId: "bg_2",
+										type: "bash",
+										status: "completed",
+										label: "cargo nextest run -p stencil-surface stylesheets_parse",
+										intent: "Does the stylesheet parse test pass with the new rules?",
+										durationMs: 2 * MIN + 55_000,
+									},
+									{
+										jobId: "bg_4",
+										type: "bash",
+										status: "failed",
+										label: "just check-windows",
+										intent: "Windows clippy",
+										exitCode: 101,
+										durationMs: 6 * MIN + 12_000,
+										meta: { artifactError: "write" },
+									},
+								],
+							},
+						},
+						expanded: false,
+						visible: true,
+					}),
 				]),
 			),
 		),
@@ -646,8 +676,10 @@ async function main(): Promise<void> {
 		id === "UxDialogs" ? { status: "running", doing: "running · Edit prefs.css" } : undefined,
 	);
 	// As the live composer: the leading mention is a chip.
-	composer.setAtomizer(mentionChipAtomizer({ localAgentLabel: id => id }));
-	composer.setCollapsedText("agent://UxDialogs tighten the footer gap to 8px");
+	composer.setRichText([
+		{ type: "mention", url: "agent://UxDialogs", category: "chat", label: "UxDialogs", agent: "UxDialogs" },
+		" tighten the footer gap to 8px",
+	]);
 	written.push(
 		write(
 			dir,
@@ -656,7 +688,7 @@ async function main(): Promise<void> {
 				scenario(
 					() =>
 						jsx(FleetSent, {
-							details: { fleetId: "sent:1", ref: "UxDialogs", text: "use the 260px alert width from the audit" },
+							details: { ref: "UxDialogs", text: "use the 260px alert width from the audit" },
 						}),
 					() => composer.node,
 				),
