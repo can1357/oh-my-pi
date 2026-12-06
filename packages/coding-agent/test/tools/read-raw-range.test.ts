@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
@@ -35,7 +36,9 @@ describe("read tool raw range exactness", () => {
 	let testDir: string;
 	let filePath: string;
 	let tool: ReadTool;
-	const read = (selector: string, path = filePath) => tool.execute("read", { path: `${path}:${selector}` });
+	const programmaticContext = { programmatic: true } as AgentToolContext;
+	const read = (selector: string, target = filePath, context?: AgentToolContext) =>
+		tool.execute("read", { path: `${target}:${selector}` }, undefined, undefined, context);
 	const wrappedRead = (selector: string, path = filePath) =>
 		wrapToolWithMetaNotice(tool).execute("read", { path: `${path}:${selector}` });
 
@@ -107,6 +110,45 @@ describe("read tool raw range exactness", () => {
 			expect(text).toContain(`Range 201-202 is beyond end of ${entity} (4 lines total)`);
 			expect(result.details?.raw).toBe(true);
 		});
+
+		it.each<[string, string[]]>([
+			["99-100:raw", [`Line 99 is beyond end of ${entity} (4 lines total)`]],
+			[
+				"99-100,201-202:raw",
+				[
+					`Range 99-100 is beyond end of ${entity} (4 lines total)`,
+					`Range 201-202 is beyond end of ${entity} (4 lines total)`,
+				],
+			],
+		])("keeps past-EOF diagnostics in notes for a programmatic %s read", async (selector, expectedNotices) => {
+			const result = await read(selector, target, programmaticContext);
+			expect(getTextOutput(result)).toBe("");
+			const notes = result.details?.notes?.join("\n");
+			for (const notice of expectedNotices) expect(notes).toContain(notice);
+		});
+	});
+
+	it.each(["disk", "in-memory"])("keeps skipped ranges in notes for an empty %s source", async source => {
+		let target = filePath;
+		if (source === "disk") await Bun.write(filePath, "");
+		else {
+			registerBody("");
+			target = "verbatim://fixture";
+		}
+
+		const result = await wrappedRead("2,4:raw", target);
+		expect(getTextOutput(result)).toBe("");
+		const entity = source === "disk" ? "file" : "resource";
+		const notes = result.details?.notes?.join("\n");
+		expect(notes).toContain(`Range 2-2 is beyond end of ${entity}`);
+		expect(notes).toContain(`Range 4-4 is beyond end of ${entity}`);
+	});
+
+	it("keeps a programmatic raw archive member's past-EOF notice out of its bytes", async () => {
+		await writeArchive(path.join(testDir, "fixture.zip"), "zip", [["data.txt", "A\nB\n"]]);
+		const result = await read("99-100:raw", "fixture.zip:data.txt", programmaticContext);
+		expect(getTextOutput(result)).toBe("");
+		expect(result.details?.notes?.join("\n")).toContain("Line 99 is beyond end of archive entry (2 lines total)");
 	});
 
 	it.each(["disk", "in-memory"])("keeps non-raw out-of-bounds notices in the %s body", async source => {
