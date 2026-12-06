@@ -239,7 +239,10 @@ export function installOverlayEvents(
 			}
 		}
 		// The owner may have changed while the panel had its chance to stop it.
+		// Never abort a replacement chat: the badge the user clicked belonged to
+		// the session we offered, not to whoever holds the tab now.
 		return (await sessions.withTabOwner(tabId, session => {
+			if (session.sessionKey !== sessionKey) return false;
 			sessions.send(session.sessionKey, RPC_ABORT_LINE);
 			return true;
 		})) ?? false;
