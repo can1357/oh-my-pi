@@ -8,6 +8,10 @@
 - `hashline` edits whose body restates the unchanged line just above or below the range now drop that line with a warning when the result is broken with it and valid without it (checked across all of a file's hunks together, by bracket balance where the file can't be parsed); results that are valid as written are applied or refused as before ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
 - `hashline` `PUT N*:` on a one-line statement now replaces that line, with a warning, instead of being rejected ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added
