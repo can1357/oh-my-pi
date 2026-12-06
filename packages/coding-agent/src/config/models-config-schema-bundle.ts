@@ -68,6 +68,13 @@ function validateImageCountBudget(value: { imageCountBudget?: number }, ctx: Nar
 	return true;
 }
 
+function validateMaxQuestions(value: { maxQuestions?: number }, ctx: NarrowContext): boolean {
+	if (value.maxQuestions !== undefined && (!Number.isSafeInteger(value.maxQuestions) || value.maxQuestions <= 0)) {
+		return ctx.mustBe("maxQuestions a positive integer");
+	}
+	return true;
+}
+
 export const getModelsConfigSchemaBundle = once(() => {
 	const OpenRouterRoutingSchema = type({
 		"only?": "string[]",
@@ -281,6 +288,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"maxQuestions?": "number",
 		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
@@ -332,7 +340,11 @@ export const getModelsConfigSchemaBundle = once(() => {
 		) {
 			return ctx.mustBe("compactionModel a non-empty string");
 		}
-		return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
+		return (
+			validateImageCountBudget(value, ctx) &&
+			validateMaxQuestions(value, ctx) &&
+			validateMaxContextWindow(value, ctx)
+		);
 	});
 
 	const ModelOverrideSchema = type({
@@ -344,6 +356,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"maxQuestions?": "number",
 		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
@@ -388,7 +401,11 @@ export const getModelsConfigSchemaBundle = once(() => {
 		) {
 			return ctx.mustBe("compactionModel a non-empty string");
 		}
-		return validateImageCountBudget(value, ctx) && validateMaxContextWindow(value, ctx);
+		return (
+			validateImageCountBudget(value, ctx) &&
+			validateMaxQuestions(value, ctx) &&
+			validateMaxContextWindow(value, ctx)
+		);
 	});
 
 	const ProviderDiscoverySchema = type({

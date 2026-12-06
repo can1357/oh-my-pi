@@ -2551,6 +2551,8 @@ export interface ProviderModelConfig {
 	input: ("text" | "image")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
+	/** Most questions one System One judgment request may carry (see `Model.maxQuestions`). */
+	maxQuestions?: number;
 	/** Cost per million tokens. */
 	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	/** Premium Copilot requests charged per user-initiated request. */

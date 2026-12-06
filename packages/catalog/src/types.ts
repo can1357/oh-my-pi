@@ -1801,6 +1801,12 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	imageCountBudget?: number;
 	/**
+	 * Most questions one System One judgment request may carry, from user or
+	 * extension configuration. Replaces the catalog's `judgment-questions-max`
+	 * for judge ids no rule names, such as a private gateway's.
+	 */
+	maxQuestions?: number;
+	/**
 	 * Snapcompact frame shape for this model, from user or extension
 	 * configuration. Replaces the model line's eval default (a gateway may
 	 * serve a model whose readers or network path favor another shape); an
