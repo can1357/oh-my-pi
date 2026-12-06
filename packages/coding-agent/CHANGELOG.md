@@ -18,6 +18,7 @@
 - Fixed the startup "What's New" notes showing in Tern as monospace terminal rows marked `fallback`; they now show as a card with a foldable section per category
 - Fixed exiting omp right after cancelling an eval `sh()` or `/loop` condition command possibly leaving a process that ignores SIGTERM running
 - Fixed Esc or the cell timeout interrupting a Python cell that runs several `agent()` calls concurrently while one of them was still merging its isolated changes
+- Fixed Esc not cancelling a `!` command while an extension's `user_bash` hook was still running; the command no longer runs after the hook returns
 
 ## [19.4.7] - 2026-12-06
 
