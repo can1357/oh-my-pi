@@ -1,0 +1,10 @@
+auth "stav" {
+	name "Stav"
+	login "api-key" {
+		auth-url "https://stav.ai/app/api-keys"
+		instructions "Create an API key in the Stav portal with the scopes inference:chat and inference:models, and paste it here"
+		prompt "Paste your Stav API key" placeholder="sk_stav_live_..."
+		// `/v1/models` rejects a wrong key with 401, so validation spends no tokens.
+		validate "models-endpoint" label="Stav" url="https://api.stav.ai/v1/models"
+	}
+}

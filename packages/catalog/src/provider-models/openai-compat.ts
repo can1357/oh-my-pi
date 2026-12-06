@@ -5671,6 +5671,60 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** Limits assumed for a Router row, which `/v1/models` leaves null. */
+const STAV_ROUTER_CONTEXT_WINDOW = 128_000;
+const STAV_ROUTER_MAX_TOKENS = 32_000;
+
+/**
+ * Stav: the key's `/v1/models` roster, with the workspace's own Routers, is the
+ * whole catalog. Prices are left at zero: Stav quotes them per token in the
+ * workspace's own currency, not in dollars, and `usage.cost` on each response is
+ * the charge.
+ */
+export function stavModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("stav")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "stav",
+		defaultBaseUrl,
+		config,
+		// Ids name a Router or a model the gateway may serve from several hosts,
+		// so a published per-model effort ladder does not describe them.
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("stav", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => {
+			// Embedding, rerank, audio, image and Responses-only rows do not serve chat.
+			if (Array.isArray(entry.stav_surfaces) && !entry.stav_surfaces.includes("chat")) return false;
+			return !isExcludedModel("stav", model.id);
+		},
+		mapModel: (entry, defaults) => {
+			// A Router (`auto`, `auto:<place>`, `@<workspace>/<router>`) states no
+			// limits of its own: the model it picks varies per request.
+			const id = defaults.id;
+			const router = id === "auto" || id.startsWith("auto:") || id.startsWith("@");
+			return {
+				...defaults,
+				name: toModelName(entry.name, defaults.name),
+				reasoning: router || entry.stav_supports_thinking === true,
+				input: toInputCapabilities(isRecord(entry.architecture) ? entry.architecture.input_modalities : undefined),
+				contextWindow: toPositiveNumber(
+					entry.context_length,
+					router ? STAV_ROUTER_CONTEXT_WINDOW : defaults.contextWindow,
+				),
+				maxTokens: toPositiveNumber(
+					entry.max_completion_tokens,
+					router ? STAV_ROUTER_MAX_TOKENS : defaults.maxTokens,
+				),
+			};
+		},
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;

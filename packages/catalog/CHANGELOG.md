@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models discovered from `https://api.stav.ai/v1/models`, plus the `auto:eu` and `auto:eea` Routers
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
