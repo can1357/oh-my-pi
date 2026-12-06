@@ -40,6 +40,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
 	formatModelStringWithRouting,
+	type ModelSelectionTier,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -527,6 +528,8 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}; surfaced as `modelSelectionTier` on progress and the result. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -1513,6 +1516,8 @@ interface RunMonitorArgs {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Extension routing note for the chosen model. */
 	modelRoute?: string;
 	signal?: AbortSignal;
@@ -1694,6 +1699,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		durationMs: 0,
 		modelOverride: args.modelOverride,
 		modelRole: args.modelRole,
+		modelSelectionTier: args.modelSelectionTier,
 		resolvedModelRoute: args.modelRoute,
 	};
 
@@ -3673,6 +3679,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
+		modelSelectionTier: progress.modelSelectionTier,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
@@ -3705,6 +3712,8 @@ export interface IrcWakeTurnMonitorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}; see {@link ExecutorOptions.modelSelectionTier}. */
+	modelSelectionTier?: ModelSelectionTier;
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	parentToolCallId?: string;
@@ -4134,6 +4143,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			description: options.description,
 			modelOverride: options.modelOverride,
 			modelRole: options.modelRole,
+			// Every wake path (live, warm or cold revival) reads the spawn's tier from its session_init.
+			modelSelectionTier: options.modelSelectionTier ?? session.getSessionInit()?.modelSelectionTier,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -4487,6 +4498,8 @@ export interface FollowUpTurnOptions {
 	description?: string;
 	/** Explicit pre-expansion model role alias retained from the original run. */
 	modelRole?: string;
+	/** Selection source reported by the original run; kept on this turn's progress and result. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Output schema retained from the original invocation; absent = no `yield` tool (see {@link usesYield}). */
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -4654,6 +4667,7 @@ async function driveFollowUpTurn(
 		task: message,
 		description: options.description,
 		modelRole: options.modelRole,
+		modelSelectionTier: options.modelSelectionTier ?? session.getSessionInit()?.modelSelectionTier,
 		signal,
 		onProgress: options.onProgress,
 		eventBus: options.eventBus,
@@ -5231,6 +5245,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			requests: 0,
 			modelOverride,
 			modelRole,
+			modelSelectionTier: options.modelSelectionTier,
 			error: "Cancelled before start",
 			aborted: true,
 			abortReason: "Cancelled before start",
@@ -5353,6 +5368,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		journalTaskLabel: options.journalTaskLabel,
 		modelOverride,
 		modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		modelRoute: options.modelRoute,
 		signal,
 		onProgress,
@@ -5382,6 +5398,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		description: options.description,
 		modelOverride,
 		modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		eventBus: options.eventBus,
 		subagentEventBus: options.subagentEventBus,
 		parentToolCallId: options.parentToolCallId,
@@ -6011,6 +6028,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+				modelSelectionTier: options.modelSelectionTier,
 				resolvedModel: progress.resolvedModel,
 				...(perCallModelGrants
 					? {

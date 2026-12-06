@@ -8,10 +8,12 @@ import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-selector";
 import {
+	type AgentModelPatternResolutionOptions,
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
 	filterAvailableModelsByEnabledPatterns,
 	type ModelLookupRegistry,
+	type ModelSelectionTier,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	resolveAgentAdvisorRolePattern,
@@ -504,10 +506,69 @@ describe("resolveAgentModelPatterns", () => {
 		const select = (requestModel: string, settingsOverride: string) =>
 			resolveAgentModelSelection({ requestModel, settingsOverride, agentModel: ["@definition"], settings });
 
-		expect(select("", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: "override" });
-		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition" });
+		expect(select("", "@override")).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: "override",
+			tier: "agent-override",
+		});
+		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition", tier: "agent-frontmatter" });
 		// An explicit selector carries no role identity, even when a role names the same model.
-		expect(select("openai/gpt-4o", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
+		expect(select("openai/gpt-4o", "@override")).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: undefined,
+			tier: "request",
+		});
+	});
+
+	// The tier names the source that won; the patterns (model and effort) are the same precedence as before.
+	test.each<[string, AgentModelPatternResolutionOptions, ModelSelectionTier, string[]]>([
+		[
+			"a request outranks the override and frontmatter",
+			{ requestModel: "openai/gpt-4o:low", settingsOverride: "@override", agentModel: "@definition" },
+			"request",
+			["openai/gpt-4o:low"],
+		],
+		[
+			"frontmatter outranks the parent's model",
+			{ agentModel: "@definition", activeModelPattern: "zai/glm-5.2:high" },
+			"agent-frontmatter",
+			[SONNET],
+		],
+		[
+			"a configured @task is frontmatter",
+			{ agentModel: "@task", activeModelPattern: "zai/glm-5.2:high" },
+			"agent-frontmatter",
+			[`${SONNET}:high`],
+		],
+		[
+			"bare @default follows the parent's active model over modelRoles.default",
+			{ agentModel: "@default", activeModelPattern: "zai/glm-5.2:high" },
+			"inherit-parent",
+			["zai/glm-5.2:high"],
+		],
+		[
+			"* inherits the parent's explicitly set model when no active model is reported",
+			{ agentModel: "*", fallbackModelPattern: "zai/glm-5.2" },
+			"inherit-parent",
+			["zai/glm-5.2"],
+		],
+		["no model source and no parent model", { activeModelPattern: " " }, "role-default", ["local/default"]],
+	])("%s", (_name, options, tier, patterns) => {
+		const settings = roles({
+			default: "local/default",
+			override: "openai/gpt-4o",
+			definition: SONNET,
+			task: `${SONNET}:high`,
+		});
+		expect(resolveAgentModelSelection({ ...options, settings })).toMatchObject({ tier, patterns });
+	});
+
+	test("records no tier when no source, parent model or modelRoles.default supplies patterns", () => {
+		expect(resolveAgentModelSelection({ activeModelPattern: " ", settings: roles({}) })).toEqual({
+			patterns: [],
+			role: undefined,
+			tier: undefined,
+		});
 	});
 
 	test.each<[string, string | undefined, Roles, string[]]>([

@@ -242,7 +242,19 @@ For task dispatch, model precedence is:
 2. the agent frontmatter's prioritized `model` list
 3. the parent's active model, then its configured/default model fallback
 
-A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
+A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. One exception applies to step 2 only: a frontmatter `model` that is a single bare `@default` (or `*`) names step 3 itself, so the agent runs the parent's active model rather than `modelRoles.default` and follows a parent that switched models. A step-1 `@default` gets no such exception: with `modelRoles.default` configured it expands to that role and wins as step 1. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
+
+Every spawn records which source won as `modelSelectionTier`. It names the source of the selection before availability, auth fallback or a `before_subagent_spawn` replacement changes the model, so it can differ from the source of the model that ran. The tier does not change model or effort precedence:
+
+| Tier                | Source                                                                        |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `request`           | the call's own model: an approved per-call `model` or a host caller's `model` |
+| `agent-override`    | step 1, `task.agentModelOverrides[agentName]`                                 |
+| `agent-frontmatter` | step 2, the agent's `model` list (including a configured `@task`)             |
+| `inherit-parent`    | step 3, the parent's active model, else its explicitly set model              |
+| `role-default`      | step 3 with no parent model: `modelRoles.default`                             |
+
+No tier is recorded when none of these sources supplies a model (no request, override or frontmatter model, no parent model and no `modelRoles.default`). The tier is reported on task progress and results, on eval `agent()` result `details`, and on the `before_subagent_spawn` event.
 
 ### Per-call `model`
 
@@ -258,7 +270,7 @@ Only the operator's layers can turn it on: a project's `task.perCallModel` can l
 
 A `model` that is empty or whitespace, or an empty array, counts as omitted for every per-call selector: a task item, flat call, `agent()` or `workpool()` uses the agent's configured model instead of failing the gate.
 
-A per-call `model` is exactly one `provider/model-id[@upstream][:level]` (for example `anthropic/claude-sonnet-4-5:high`). The optional `@upstream` pin is supported only by aggregators and is part of the model identity: pinned and unpinned routes are different models for approval. The optional `:level` is clamped to a level the model supports, still bounded by `task.maxEffort`; a literal catalog id wins over splitting a level-shaped suffix. An explicit `:level` also wins over the same item's coarse `effort` hint; without one, or with `:auto`, the hint picks the level. Role aliases (including `@default` and a legacy `pi/<role>` naming a built-in or configured custom role), arrays, comma lists, globs and partial ids fail preflight; when `task.perCallModel` refuses the call, that error is reported first. It is matched literally against the available chat models; there is no fuzzy resolution, and a non-chat model is rejected with that reason.
+A per-call `model` is exactly one `provider/model-id[@upstream][:level]` (for example `anthropic/claude-sonnet-4-5:high`). The optional `@upstream` pin is supported only by aggregators and is part of the model identity: pinned and unpinned routes are different models for approval. The optional `:level` is clamped to a level the model supports, still bounded by `task.maxEffort`; a literal catalog id wins over splitting a level-shaped suffix. An explicit `:level` also wins over the same item's coarse `effort` hint; without one, or with `:auto`, the hint picks the level. Role aliases (a legacy `pi/<role>` naming a built-in or configured custom role included), arrays, comma lists, globs and partial ids fail preflight. `default`, `inherit`, `@default`, `*` and `pi/default` (with or without a `:level`) read as "use the parent's model" but name none, so they fail as ambiguous: omit `model` to run the agent's configured model, which already follows the parent when the agent sets none. When `task.perCallModel` refuses the call, that error is reported first. It is matched literally against the available chat models; there is no fuzzy resolution, and a non-chat model is rejected with that reason.
 
 The model must be one the operator already routes to:
 

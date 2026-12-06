@@ -197,6 +197,7 @@ async function startRevival(
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
+				modelSelectionTier: init.modelSelectionTier,
 				outputSchema: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
 				signal,

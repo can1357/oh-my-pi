@@ -468,6 +468,7 @@ describe("structured subagent dispatch", () => {
 			agent: "worker",
 			invocationKind: "task",
 			modelRole: "definition",
+			modelSelectionTier: "agent-frontmatter",
 			patterns: [OPUS],
 		});
 
@@ -775,6 +776,10 @@ describe("structured subagent artifacts and results", () => {
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
+	// A custom provider named like the legacy role prefix, with a literal colon-bearing id.
+	const colonLiteral = createMockModel({ provider: "pi", id: "default:preview" });
+	// Same provider, an id that only case-folds to the legacy `default` role name.
+	const upperLiteral = createMockModel({ provider: "pi", id: "DEFAULT" });
 	interface PerCallCase {
 		config?: Config;
 		agent?: AgentDefinition;
@@ -789,8 +794,13 @@ describe("per-call model preflight", () => {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
 			modelRegistry: {
-				getAll: () => [target, painter],
-				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
+				getAll: () => [target, colonLiteral, upperLiteral, painter],
+				getAvailable: (kind?: string) =>
+					cold
+						? []
+						: kind === "chat"
+							? [target, colonLiteral, upperLiteral]
+							: [target, colonLiteral, upperLiteral, painter],
 				isBackgroundRefreshPending: () => refreshing === true,
 			},
 		});
@@ -809,7 +819,11 @@ describe("per-call model preflight", () => {
 		call: { perCallModel, ...extra.call },
 	});
 	const mode = (perCallModel: string) => ({ ...REVIEW, "task.perCallModel": perCallModel });
-	const ROUTED = { modelOverride: ["mock/target:high"], parentActiveModelPattern: undefined };
+	const ROUTED = {
+		modelOverride: ["mock/target:high"],
+		modelSelectionTier: "request",
+		parentActiveModelPattern: undefined,
+	};
 	const deferred = (model: string) => ({ modelOverride: [model], perCallModelGrants: expect.anything() });
 	const LOW = { modelOverride: ["mock/target:low"] };
 	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
@@ -821,6 +835,16 @@ describe("per-call model preflight", () => {
 			"routes an approved model above the agent's own (eval, eval)",
 			pick("mock/target:high", { agent: OWN, config: mode("eval"), call: { invocationKind: "eval" } }),
 			ROUTED,
+		],
+		[
+			"routes a literal id whose colon is not a thinking level",
+			pick("pi/default:preview", { config: { modelRoles: { review: "pi/default:preview" } } }),
+			{ modelOverride: ["pi/default:preview"], modelSelectionTier: "request" },
+		],
+		[
+			"routes a literal id that only case-folds to the legacy role alias",
+			pick("pi/DEFAULT:high", { config: { modelRoles: { review: "pi/DEFAULT" } } }),
+			{ modelOverride: ["pi/DEFAULT:high"], modelSelectionTier: "request" },
 		],
 		[
 			"defers an unloaded model while discovery runs",
@@ -835,7 +859,12 @@ describe("per-call model preflight", () => {
 		[
 			"leaves calls without model on their configured routing",
 			{ agent: OWN, call: {} },
-			{ modelOverride: ["mock/agent-own"], perCallModelGrants: undefined, parentActiveModelPattern: "mock/parent" },
+			{
+				modelOverride: ["mock/agent-own"],
+				modelSelectionTier: "agent-frontmatter",
+				perCallModelGrants: undefined,
+				parentActiveModelPattern: "mock/parent",
+			},
 		],
 		[
 			"routes an untagged mention through its own grant",
@@ -861,6 +890,14 @@ describe("per-call model preflight", () => {
 		],
 		["task calls under eval", pick("@smol", { config: mode("eval") }), /task\.perCallModel: eval/],
 		["a selector that is not provider/model-id", pick("@smol"), /invalid `model`/],
+		// Each reads as "use the parent's model" yet names none; the caller is told to omit `model` instead.
+		...["default", "inherit", "INHERIT", "@default", "@default:high", "*", "pi/default"].map(
+			(literal): [string, PerCallCase, RegExp] => [
+				`the inherit-intent literal ${literal}`,
+				pick(literal),
+				/ambiguous `model`[\s\S]*Omit `model`/,
+			],
+		),
 		// Shaped like provider/model-id, but names the configured custom role `review`.
 		["a legacy alias of a custom role", pick("pi/review"), /invalid `model`/],
 		["an unavailable model", pick("mock/missing"), /No available model matches/],

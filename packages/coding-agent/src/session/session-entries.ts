@@ -18,6 +18,7 @@ import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { ModelSelectionTier } from "../config/model-resolver";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -453,6 +454,8 @@ export interface PersistedSessionInit {
 	agent?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */
 	modelRole?: string;
+	/** Selection source that chose the spawn's model; revival reports it on the resumed turn. Absent on older files. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Initially resolved provider/model selector for historical display. */
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */

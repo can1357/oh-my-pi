@@ -30,6 +30,7 @@ const POLICY = {
 	agentName: "scout",
 	agent: AGENT,
 	effectiveAgent: AGENT,
+	modelSelectionTier: "inherit-parent",
 	structured: true,
 	schema: { schema: undefined, source: "none", mode: "permissive", outputSchemaOverridesAgent: false },
 	planMode: false,
@@ -470,7 +471,13 @@ describe("WorkPool model selection", () => {
 	it("selects each worker on the first turn and reuses its session on subsequent turns", async () => {
 		const session = makeSession([], 1);
 		const first = Promise.withResolvers<void>();
-		const initial = stubFirstTurns(() => first.promise);
+		const initial = vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			const id = request.identity?.id ?? "missing";
+			await first.promise;
+			markIdle(id);
+			const run = execution(id);
+			return { ...run, result: { ...run.result, modelSelectionTier: "request" } };
+		});
 		const follow = stubFollowUps();
 		const workpool = pool(session, "models", selected);
 		workpool.push(["one", "two"]);
@@ -484,5 +491,7 @@ describe("WorkPool model selection", () => {
 		const followUp = follow.mock.calls[0]?.[0];
 		expect(followUp?.id).toBe(initial.mock.calls[0]?.[0].identity?.id ?? "missing first turn id");
 		expect((followUp as { perCallModel?: string } | undefined)?.perCallModel).toBeUndefined();
+		// The follow-up turn reports the selection source the first turn did.
+		expect(followUp?.modelSelectionTier).toBe("request");
 	});
 });
