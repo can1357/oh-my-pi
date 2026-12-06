@@ -39,7 +39,7 @@ function styled(theme: Theme, runs: readonly { t: string; s?: string }[]): strin
 }
 
 /** `lines` in a `height`-row window from `offset`, a scrollbar in the last column when they overflow. */
-function scrolled(theme: Theme, lines: readonly string[], offset: number, height: number, width: number): string[] {
+function scrolled(lines: readonly string[], offset: number, height: number, width: number): string[] {
 	const out: string[] = [];
 	if (lines.length <= height) {
 		for (let i = 0; i < height; i++) out.push(truncate(lines[i] ?? "", width, ""));
@@ -144,7 +144,7 @@ function overviewBody(theme: Theme, model: ContextViewerModel, width: number, he
 	for (const note of model.notes) legend.push(...wrap(theme.fg("dim", note), Math.max(1, listWidth - 1)));
 	const selected = model.rows.findIndex(row => row.key === model.overviewKey);
 	model.overviewOffset = reveal(model.overviewOffset, Math.max(0, selected), Math.max(0, selected) + 1, height);
-	const shown = scrolled(theme, legend, model.overviewOffset, height, listWidth);
+	const shown = scrolled(legend, model.overviewOffset, height, listWidth);
 	if (!map) return shown;
 	const cells = mapCells(model, map);
 	const lines: string[] = [];
@@ -189,7 +189,7 @@ function categoryBody(theme: Theme, model: ContextViewerModel, width: number, he
 	const selected = category.entries.findIndex(entry => entry.id === model.entryId);
 	const range = ranges[selected];
 	if (range) model.previewOffset = reveal(model.previewOffset, range.start, range.end, height);
-	const shown = scrolled(theme, lines, model.previewOffset, height, contentWidth);
+	const shown = scrolled(lines, model.previewOffset, height, contentWidth);
 	const offset = lines.length <= height ? 0 : Math.min(model.previewOffset, lines.length - height);
 	return shown.map((line, index) => {
 		const at = offset + index;
@@ -215,7 +215,7 @@ function entryBody(theme: Theme, model: ContextViewerModel, width: number, heigh
 	// terminal when they move it (covered by the viewer's terminal scroll test).
 	void model.nativeScroll;
 	model.entryOffset = Math.max(0, Math.min(model.entryOffset, Math.max(0, lines.length - height)));
-	return scrolled(theme, lines, model.entryOffset, height, width);
+	return scrolled(lines, model.entryOffset, height, width);
 }
 
 function hints(model: ContextViewerModel): string {

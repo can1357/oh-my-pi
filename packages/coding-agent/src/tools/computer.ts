@@ -19,6 +19,7 @@ import {
 	type RunErrorPayload,
 	screenStateNotice,
 	secureInputNotice,
+	secureInputReminder,
 } from "./computer/protocol";
 import { type ComputerController, ComputerSupervisor } from "./computer/supervisor";
 import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
@@ -152,6 +153,13 @@ interface ComputerPreludeDetails extends Partial<
 	value?: unknown;
 }
 
+/** Secure-input state as the session's last unlocked run with capabilities reported it. */
+interface SecureInputShown {
+	held: boolean;
+	/** The holder macOS named then. */
+	app: string | undefined;
+}
+
 /** Creates the session-scoped controller used by the computer prelude. */
 export type ComputerControllerFactory = (session: ToolSession) => ComputerController;
 
@@ -194,6 +202,7 @@ export function createComputerPrelude(
 		new ComputerSupervisor(currentSession, undefined, undefined, callSessionTool),
 ): HostEvalPreludeDefinition {
 	const controller = createController(session);
+	const secureInputShown: SecureInputShown = { held: false, app: undefined };
 	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
 	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 	// JavaScript or Python kernel actually asks for its enabled preludes.
@@ -231,7 +240,7 @@ export function createComputerPrelude(
 			if (parsed instanceof type.errors) {
 				throw new ToolError(`computer received invalid arguments: ${parsed.summary}`);
 			}
-			return await invokeComputer(session, controller, parsed, context);
+			return await invokeComputer(session, controller, secureInputShown, parsed, context);
 		},
 		status: describeComputerCall,
 	};
@@ -262,6 +271,7 @@ function describeComputerCall(parameters: unknown): string | undefined {
 async function invokeComputer(
 	session: ToolSession,
 	controller: ComputerController,
+	secureInputShown: SecureInputShown,
 	params: ComputerParams,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
@@ -270,7 +280,7 @@ async function invokeComputer(
 	switch (params.action) {
 		case "run":
 		case "call":
-			return await runComputer(session, controller, params, context);
+			return await runComputer(session, controller, secureInputShown, params, context);
 		case "act": {
 			assertActEnabled(session, "win.act");
 			const options: WindowActOptions = { dryRun: params.dry_run === true };
@@ -374,6 +384,7 @@ function buildComputerSnapshot(session: ToolSession, readOnly: boolean): Compute
 async function runComputer(
 	session: ToolSession,
 	controller: ComputerController,
+	secureInputShown: SecureInputShown,
 	params: ComputerRunParams | ComputerCallParams,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
@@ -409,7 +420,11 @@ async function runComputer(
 		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
-	for (const text of [screenStateNotice(capabilities), secureInputNotice(capabilities), cappedText]) {
+	for (const text of [
+		screenStateNotice(capabilities),
+		secureInputNoteForRun(secureInputShown, capabilities),
+		cappedText,
+	]) {
 		if (text) content.push({ type: "text", text });
 	}
 	for (const image of run.displays) {
@@ -417,6 +432,23 @@ async function runComputer(
 	}
 	if (run.error) content.push({ type: "text", text: `${run.error.name}: ${run.error.message}` });
 	return { content, details, ...(run.error ? { isError: true } : {}) };
+}
+
+/**
+ * The secure-input text for a run: the full note when secure input turned on or its reported holder changed since
+ * the last unlocked run with capabilities, else one line that stands on its own, so a model whose context lost the
+ * note (compaction, pruning, `/clear`, a resumed session) still reads what holds. A run without capabilities, or one
+ * that ended locked (the lock note already says keys fail), leaves the record as it was.
+ */
+function secureInputNoteForRun(
+	shown: SecureInputShown,
+	capabilities: DesktopCapabilities | undefined,
+): string | undefined {
+	if (!capabilities || capabilities.screenLocked) return undefined;
+	const repeat = capabilities.secureInput && shown.held && capabilities.secureInputApp === shown.app;
+	shown.held = capabilities.secureInput;
+	shown.app = capabilities.secureInputApp;
+	return repeat ? secureInputReminder(capabilities) : secureInputNotice(capabilities);
 }
 
 function stringifyReturnValue(value: unknown): string {

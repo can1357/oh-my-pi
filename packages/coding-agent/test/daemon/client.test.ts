@@ -6,7 +6,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonTokenPath } from "../../src/daemon/paths";
+import {
+	daemonDbPath,
+	daemonEndpoint,
+	daemonLaunchClaimPath,
+	daemonStartFailurePath,
+	daemonTokenPath,
+} from "../../src/daemon/paths";
 import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -14,6 +20,8 @@ setDefaultTimeout(60_000);
 
 const SHELL = process.platform === "win32" ? procmgr.resolveWindowsShell() : "/bin/sh";
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+/** Well under the client's 10s start timeout: a backed-off start must not wait it out. */
+const START_REJECT_BOUND_MS = 3_000;
 
 let harness: IsolatedDaemon;
 
@@ -139,6 +147,42 @@ describe("daemon client", () => {
 			await fs.writeFile(daemonTokenPath(), realToken);
 			keep.close();
 		}
+	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"reports a denied daemon socket without waiting for startup or launching a daemon",
+		async () => {
+			// Deny the native socket dial while leaving the daemon token readable.
+			const blocked = path.join(harness.dir, "blocked");
+			await fs.mkdir(blocked);
+			await fs.symlink(path.join(blocked, "daemon.sock"), daemonEndpoint());
+			await fs.chmod(blocked, 0o000);
+			try {
+				const startedAt = Date.now();
+				await expect(daemonClient("startup-only")).rejects.toMatchObject({ code: "EACCES" });
+				expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+				expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+			} finally {
+				await fs.chmod(blocked, 0o700);
+			}
+		},
+	);
+
+	it("reports a daemon that fails to start and backs off instead of respawning it per dial", async () => {
+		// A store that is not a database fails every start the same way, before the daemon listens.
+		// Everything stays local: no endpoint is ever reachable, so each dial fails at once.
+		await Bun.write(daemonDbPath(), "not a sqlite database, not a sqlite database, not a sqlite database");
+		await expect(daemonClient()).rejects.toThrow(/omp daemon failed to start at /);
+		// Let any daemon still starting from that dial finish failing.
+		await waitFor(() => !daemonLockHeld(), "failed daemon exit", 10_000);
+		const recorded = await fs.readFile(daemonStartFailurePath(), "utf8");
+
+		// Inside the backoff window a caller fails at once with the recorded diagnostic and spawns nothing.
+		const startedAt = Date.now();
+		await expect(daemonClient()).rejects.toThrow(/Next start attempt after/);
+		expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+		expect(daemonLockHeld()).toBe(false);
+		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
 	});
 
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {

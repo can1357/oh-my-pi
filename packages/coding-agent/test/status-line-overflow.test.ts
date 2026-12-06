@@ -28,6 +28,16 @@ describe("status line segments under pressure", () => {
 		expect(nameTokens(false)).not.toContain("sessionAccent");
 	});
 
+	it("joins the plain bar's segments with the configured separator, a dot for the powerline styles", () => {
+		const facts = statusFacts({ sessionName: "Named", usage: { ...statusFacts().usage, cost: 1.5 } });
+		const bar = (separator?: StatusLineSettings["separator"]) =>
+			statusText({ preset: "custom", leftSegments: [], rightSegments: ["session_name", "cost"], separator }, facts);
+		expect(bar()).toMatch(/Named · .*\$1\.50/);
+		expect(bar("powerline")).toMatch(/Named · .*\$1\.50/);
+		expect(bar("pipe")).toMatch(/Named │ .*\$1\.50/);
+		expect(bar("none")).toMatch(/Named {2}\S*\$1\.50/);
+	});
+
 	it("truncates the path with an ellipsis, narrowing monotonically down to a visible stub", () => {
 		const cwd = "/home/user/omp-overflow-very-long-directory-name-for-testing-abcdef/nested/leaf";
 		const pathText = (maxLength: number) =>

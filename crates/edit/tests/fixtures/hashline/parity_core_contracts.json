@@ -197,7 +197,7 @@
 			"parse": [
 				{
 					"input": "2ab:\n+BBB",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"2ab:\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"2ab:\"."
 				},
 				{
 					"input": "PUT 2:\n+BBB",
@@ -326,7 +326,7 @@
 			"parse": [
 				{
 					"input": "2.=2=replacement\n",
-					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT <N:`/`PUT >N:` above the body. Got \"2.=2=replacement\"."
+					"error": "Error: line 1: payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT <N:`/`PUT >N:` above the body. Got \"2.=2=replacement\"."
 				}
 			]
 		},

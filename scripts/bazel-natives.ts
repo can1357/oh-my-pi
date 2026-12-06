@@ -4,11 +4,10 @@
  *
  * Usage: bun scripts/bazel-natives.ts <target>... [--dest <dir>] [--source <dir>] [-- <extra bazel args>]
  *
- * Targets are the //:natives-* names from BUILD.bazel (e.g. linux-x64-baseline,
+ * Targets are the //:natives-* names from BUILD.bazel (e.g. linux-x64,
  * darwin-arm64) plus three pseudo-targets:
- *   - host        the single addon matching this machine (x64 hosts pick
- *                 modern vs baseline via AVX2 detection; a musl Bun gets the
- *                 musl addon)
+ *   - host        the single addon matching this machine (x64 hosts get the
+ *                 x86-64-v2 baseline addon; a musl Bun gets the musl addon)
  *   - all         every shipped addon (linux hosts cross-build all of them)
  *   - darwin-all  both darwin addons
  *
@@ -44,21 +43,20 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { detectHostAvx2Support, detectHostMusl, resolveLocalHostAddon } from "./host-detect";
+import { detectHostMusl, resolveLocalHostAddon } from "./host-detect";
 import { hasVersionStampSlot, nativesPackageVersion, stampNativeVersion } from "./stamp-native-version";
 
 const repoRoot = path.join(import.meta.dir, "..");
 
 /** //:natives-<name> → canonical addon filename (mirrors _ADDONS in BUILD.bazel). */
 export const ADDON_OUTPUTS: Record<string, string> = {
-	"linux-x64-baseline": "pi_natives.linux-x64-baseline.node",
-	"linux-x64-modern": "pi_natives.linux-x64-modern.node",
+	"linux-x64": "pi_natives.linux-x64.node",
 	"linux-arm64": "pi_natives.linux-arm64.node",
-	"linux-musl-x64-baseline": "pi_natives.linux-x64-baseline.node",
+	"linux-musl-x64": "pi_natives.linux-x64.node",
 	"linux-musl-arm64": "pi_natives.linux-arm64.node",
-	"darwin-x64-baseline": "pi_natives.darwin-x64-baseline.node",
+	"darwin-x64": "pi_natives.darwin-x64.node",
 	"darwin-arm64": "pi_natives.darwin-arm64.node",
-	"win32-x64-baseline": "pi_natives.win32-x64-baseline.node",
+	"win32-x64": "pi_natives.win32-x64.node",
 	"win32-arm64": "pi_natives.win32-arm64.node",
 };
 
@@ -66,45 +64,39 @@ export const ADDON_OUTPUTS: Record<string, string> = {
 export const AGGREGATE_TARGETS: Record<string, string[]> = {
 	all: [
 		"darwin-arm64",
-		"darwin-x64-baseline",
+		"darwin-x64",
 		"linux-arm64",
 		"linux-musl-arm64",
-		"linux-musl-x64-baseline",
-		"linux-x64-baseline",
-		"linux-x64-modern",
+		"linux-musl-x64",
+		"linux-x64",
 		"win32-arm64",
-		"win32-x64-baseline",
+		"win32-x64",
 	],
-	"darwin-all": ["darwin-arm64", "darwin-x64-baseline"],
+	"darwin-all": ["darwin-arm64", "darwin-x64"],
 };
 
 export interface HostInfo {
 	platform: string;
 	arch: string;
-	avx2: boolean;
 	/** The running Bun links musl, so only musl addons load in it. */
 	musl: boolean;
 }
 
 /**
- * The single addon target this host can load: modern iff x64 + AVX2, musl iff
- * the running Bun is musl. There is no modern musl addon; the runtime loader
- * falls back from modern to baseline.
+ * The single addon target this host can load: x64 hosts get the baseline
+ * (x86-64-v2) addon, musl iff the running Bun is musl.
  */
 export function hostTargetName(host: HostInfo): string {
 	if (host.platform === "darwin") {
 		if (host.arch === "arm64") return "darwin-arm64";
-		if (host.arch === "x64") return "darwin-x64-baseline";
+		if (host.arch === "x64") return "darwin-x64";
 	}
 	if (host.platform === "linux") {
 		if (host.arch === "arm64") return host.musl ? "linux-musl-arm64" : "linux-arm64";
-		if (host.arch === "x64") {
-			if (host.musl) return "linux-musl-x64-baseline";
-			return host.avx2 ? "linux-x64-modern" : "linux-x64-baseline";
-		}
+		if (host.arch === "x64") return host.musl ? "linux-musl-x64" : "linux-x64";
 	}
 	if (host.platform === "win32") {
-		if (host.arch === "x64") return "win32-x64-baseline";
+		if (host.arch === "x64") return "win32-x64";
 		if (host.arch === "arm64") return "win32-arm64";
 	}
 	throw new Error(`No pi_natives addon target for host ${host.platform}-${host.arch}`);
@@ -489,7 +481,6 @@ async function main(): Promise<void> {
 	const host: HostInfo = {
 		platform: process.platform,
 		arch: process.arch,
-		avx2: detectHostAvx2Support(),
 		musl: detectHostMusl(),
 	};
 	const destDir = options.dest ? path.resolve(options.dest) : path.join(repoRoot, "packages/natives/native");

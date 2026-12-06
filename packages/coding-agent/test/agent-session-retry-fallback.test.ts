@@ -468,8 +468,8 @@ function copilotLongContextPair(baseId: string): [Model<Api>, Model<Api>] {
  * an id the online refresh supplies; `publishVariant` stands in for that refresh writing the row.
  */
 async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage) {
-	const cachedPair = copilotLongContextPair("gpt-5.6-terra");
-	const laterPair = copilotLongContextPair("gpt-5.6-sol");
+	const cachedPair = copilotLongContextPair("claude-opus-5.5");
+	const laterPair = copilotLongContextPair("gpt-5.3-codex");
 	auth.keys.setRuntime("github-copilot", "ghp_startup_validation_token");
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
@@ -1674,9 +1674,9 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an id-prefixed wildcard entry re-prefixing the bare id",
-			model: FLASH,
+			model: "google/gemini-3.5-flash",
 			chains: { "google/*": ["openrouter/google/*"] },
-			to: "openrouter/google/gemini-2.5-flash",
+			to: "openrouter/google/gemini-3.5-flash",
 			role: "google/*",
 		},
 		{
@@ -2146,6 +2146,40 @@ describe("AgentSession retry fallback", () => {
 
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+		});
+
+		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
+			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
+			const gatewayClaude = buildModel({
+				id: "corp-frontier-large",
+				name: "Claude Opus 5.5",
+				api: "anthropic-messages",
+				provider: "corp-gateway",
+				baseUrl: "http://localhost:4000",
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				maxTokens: 8192,
+				contextWindow: 200_000,
+				reasoning: true,
+			});
+			vi.spyOn(h.registry, "getApiKey").mockResolvedValue("sk-test");
+			const omits: string[] = [];
+			const run: FallbackRun = h.fallback({
+				model: gatewayClaude,
+				respond: (model, { attempt }) => {
+					omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+					return attempt === 0 ? reasoningRefusal(1) : { content: ["Claude answer"] };
+				},
+			});
+			const gateway = sel(gatewayClaude);
+
+			await turn(run.session, "Prompt");
+			await turn(run.session, "Next prompt");
+
+			expect(omits).toEqual([`${gateway} omit=false`, `${gateway} omit=true`, `${gateway} omit=true`]);
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Claude answer" }]);
+			// A model that neither refused nor runs the classifier keeps getting the reasoning.
+			expect(run.session.omitsDemotedReasoning(bundled(MINI))).toBe(false);
 		});
 
 		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
@@ -2740,12 +2774,26 @@ describe("AgentSession retry fallback", () => {
 
 	it("keeps exact @-suffixed model IDs in fallback selectors", async () => {
 		const vertex = "google-vertex/claude-opus-4-8@default";
-		const { session, requested } = h.fallback({ model: MINI, chains: [vertex], respond: { [MINI]: [RATE_LIMITED] } });
+		// Vertex partner rows carry a `{project}`/`{location}` URL template; the registry only offers them
+		// once both are configured.
+		const savedEnv = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"].map(key => [key, process.env[key]] as const);
+		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
+		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
+		try {
+			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"));
+			const { session, requested } = h.fallback({
+				model: MINI,
+				chains: [vertex],
+				respond: { [MINI]: [RATE_LIMITED] },
+			});
 
-		await turn(session);
+			await turn(session);
 
-		expect(requested).toEqual([MINI, vertex]);
-		expect(sel(session.model!)).toBe(vertex);
+			expect(requested).toEqual([MINI, vertex]);
+			expect(sel(session.model!)).toBe(vertex);
+		} finally {
+			for (const [key, value] of savedEnv) restoreEnvValue(key, value);
+		}
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
@@ -2928,6 +2976,51 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(expected.at(-1)!);
 	});
 
+	it("names the fallback skipped for context fit when the provider's wait ends the saga (#21531)", async () => {
+		// The only candidate cannot hold the live prompt, so it is never sent. The saga must say so,
+		// not only report the provider's wait.
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxDelayMs": 100 },
+			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(
+					`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`,
+				),
+			}),
+		]);
+	});
+
+	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+			respond: model =>
+				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).not.toContain(MINI);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
+			}),
+		]);
+	});
+
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
@@ -3018,7 +3111,7 @@ describe("AgentSession retry fallback", () => {
 		withScratchAuth(async (dir, auth) => {
 			const { registry, variantSelector, publishVariant } = await hydrateCopilotCacheWithoutVariant(dir, auth);
 			expect(registry.getProviderDiscoveryState("github-copilot")?.status).toBe("cached");
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeUndefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeUndefined();
 			const unknown = chainWarning("github-copilot/no-such-model");
 			// An embedder managing discovery itself never starts a background refresh, so nothing would lift a deferral.
 			expect(chainSession(h, registry, ["github-copilot/no-such-model"]).configWarnings).toContain(unknown);
@@ -3030,7 +3123,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.configWarnings).not.toContain(unknown);
 			await warningsChanged;
 
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeDefined();
+			expect(registry.find("github-copilot", "gpt-5.3-codex-1m")).toBeDefined();
 			expect(session.configWarnings).not.toContain(chainWarning(variantSelector));
 			expect(session.configWarnings.filter(message => message === unknown)).toHaveLength(1);
 		}));

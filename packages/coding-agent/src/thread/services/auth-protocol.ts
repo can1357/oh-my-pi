@@ -35,6 +35,7 @@ import type {
 	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialBlockStatus,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
@@ -174,6 +175,10 @@ export type AuthStorageProtocol = {
 	"credentials.remove": RpcMethod<[provider: string], void>;
 	"credentials.removeById": RpcMethod<[provider: string, credentialId: number], boolean>;
 	"credentials.disable": RpcMethod<[id: number, disabledCause: string], boolean>;
+	"credentials.disableIfWireMatches": RpcMethod<
+		[id: number, expectedWireData: string, disabledCause: string],
+		"disabled" | "mismatch" | "missing"
+	>;
 	"credentials.listDisabled": RpcMethod<[provider?: string, signal?: AbortSignal], DisabledCredentialSummary[]>;
 	"credentials.snapshot": RpcMethod<[], AuthCredentialSnapshot>;
 
@@ -263,12 +268,17 @@ export type AuthStorageProtocol = {
 		string[]
 	>;
 	"usage.setProvider": RpcMethod<[provider: Provider, usageProvider: UsageProvider, apiKey?: string], void>;
+	"usage.setRefreshInterval": RpcMethod<[intervalMs: number | null], void>;
 	"usage.removeProvider": RpcMethod<[provider: Provider], void>;
 	"usage.replaceConfiguredProviders": RpcMethod<[providers: [Provider, UsageProvider][]], void>;
 
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
 
+	"limits.credentialBlocks": RpcMethod<
+		[provider: string, sessionId: string | undefined, modelId: string],
+		CredentialBlockStatus[]
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult
