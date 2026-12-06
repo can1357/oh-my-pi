@@ -2370,8 +2370,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
 			// wait holds, and once the verdict is in a fresh window starts.
 			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
-			// ends the turn undecided.
-			while (waitResult.kind === "running" && verdictHold.held) {
+			// ends the turn undecided. Its signal stays raised, so the fresh window backgrounds the run at once.
+			while ((waitResult.kind === "running" || waitResult.kind === "steer") && verdictHold.held) {
 				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
 				waitResult =
 					held.kind === "released"
