@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a terminal crash when a pasted-text chip contains certain Unicode characters ([#22037](https://github.com/can1357/oh-my-pi/issues/22037)).
+
 ## [19.4.7] - 2026-12-06
 
 ### Added

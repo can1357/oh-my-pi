@@ -148,6 +148,24 @@ describe("attachment band", () => {
 			expect(submitted(composer)?.text).toBe(`${pasted} `);
 			dispose();
 		}));
+
+	test("the terminal clips and pads a paste card whose Indic conjunct has different native and Bun widths", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			composer.insertTextAttachment("Subject: रक्षा! clipped\nsecond line");
+			const band: JSXNode = ComposerChips({ composer });
+			if (!isUiNode(band)) throw new Error("the band is one node");
+			const theme = currentTheme();
+			const side = theme.symbols.box.vertical;
+			const interior = paintNode(staticEnvironment(theme), band, 40).rows.slice(1, 5);
+			expect(interior.map(row => Bun.stripANSI(row))).toEqual([
+				`${side}Subject: रक्षा!${side}`,
+				`${side}second line ${side}`,
+				`${side}            ${side}`,
+				`${side}            ${side}`,
+			]);
+			dispose();
+		}));
 });
 
 describe("annotating an image chip", () => {

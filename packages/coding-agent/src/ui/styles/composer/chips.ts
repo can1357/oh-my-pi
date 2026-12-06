@@ -89,10 +89,9 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 		interior = centred([head, bar], BAR_COLS);
 	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
-		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
-			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");
-			return `${line ? theme.fg("muted", line) : ""}${" ".repeat(INNER_COLS - visibleWidth(line))}`;
-		});
+		interior = Array.from({ length: INNER_ROWS }, (_, i) =>
+			theme.fg("muted", truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "", true)),
+		);
 	} else {
 		const picture = children.find(child => child.kind === "image");
 		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", cells: true });
