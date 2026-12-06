@@ -2048,11 +2048,13 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
+	// An unwritten session can publish and release its lease after we scanned its directory.
+	const canCreate = isSessionLeaseHeld(sessionId) !== true;
 	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
 		if (resume !== "never") return "resume";
 	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
 		if (resume === "global") return "resume";
-	} else if (isSessionLeaseHeld(sessionId) !== true) {
+	} else if (canCreate && isSessionLeaseHeld(sessionId) !== true) {
 		return "create";
 	}
 	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
