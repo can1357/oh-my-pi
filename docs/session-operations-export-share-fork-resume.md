@@ -28,8 +28,8 @@ This document describes operator-visible behavior for session export, sharing, c
 | `/fresh`                                  | Slash command (TUI/headless) | Yes (provider-facing in-memory id/state only) | No; keeps current session file/header                                                                                                                                        | None                                                                                |
 | `/clear`                                  | Interactive slash command    | Yes (clears live/model conversation context)  | Retains identity/file/history; a lazy session still follows the normal persistence gate                                                                                      | Appends `reset_boundary`                                                            |
 | `/delete`                                 | Interactive slash command    | Yes (starts an empty conversation)            | Attempts to delete the current persisted session and artifacts, then switches to a lazy successor (no empty file until content)                                              | None                                                                                |
-| `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                           | Copies artifact directory to new session namespace when present                     |
-| `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                            | Child receives a separate forked session                                            |
+| `/fork`                                   | Interactive slash command    | Yes for an in-place fork                     | Creates a new session from the current one. In Tern or Rex, the fork can open in a new pane.                                                                                     | Copies artifact directory to new session namespace when present                     |
+| `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a pane, tab, tmux window, or CMUX workspace.                                                                    | Child receives a separate forked session                                            |
 | `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                             | Copies source artifacts recursively by default                                      |
 | `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
 | `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
@@ -290,20 +290,19 @@ for keyboard controls, follow-ups, persistence, and migration safety.
 
 ## Fork
 
-Bare `/fork` creates a new session from the current one and switches the active
-session identity. `/fork pane` opens a separate OMP process in a new pane;
-`/fork window` and `/fork tab` open it in a new multiplexer group (a tmux
-window, Zellij/Herdr/Orca tab, or CMUX workspace). The child starts from the current
-persisted transcript, while the parent session stays active and continues
-running.
+Bare `/fork` opens a new pane inside Tern or when running directly in Rex on
+macOS or Linux. Elsewhere it creates a new session and switches the active session
+identity. `/fork pane` opens a separate OMP process in a new pane.
+`/fork window` and `/fork tab` can open a tmux window, a Zellij, Herdr, Orca,
+Tern, or Rex tab, or a CMUX workspace. The child starts from the current
+persisted transcript while the parent session continues running.
 
 Typing `/fork ` shows `[pane|window|tab]` as dim inline text, and Enter still
-runs the bare in-place fork. Typing a prefix (`/fork w`) opens the suggestions
-with the rest of the selected argument as dim inline text; Tab accepts it.
+runs bare `/fork`. Typing a prefix (`/fork w`) opens the suggestions with the
+rest of the selected argument as dim inline text. Tab accepts it.
 
-Placement commands autodetect tmux, Zellij, Herdr, CMUX, or Orca from the terminal;
-`/fork auto` is not a subcommand (valid arguments are `pane`, `window`, and
-`tab`). `window` maps to a tmux window, a Zellij/Herdr/Orca tab, or a CMUX workspace.
+Placement commands autodetect tmux, Zellij, Herdr, CMUX, Orca, Tern, or Rex.
+The valid arguments are `pane`, `window`, and `tab`.
 Plain terminals, `screen`, and `wmux` cannot host this fork placement and receive
 an explicit error; use bare `/fork` there instead. Inside a Tern pane with no
 multiplexer running in it, Tern opens the fork: `/fork pane` (like bare `/fork`
@@ -313,15 +312,20 @@ session daemon predates fork tabs opens a pane instead, and omp says so. Where
 bare `/fork` would fall back to forking in place, a placement reports why Tern
 did not open the fork.
 
+In Rex, an unavailable CLI or failed launch reports an error and leaves the
+original session running.
+On Windows, bare `/fork` in Rex forks in place and explicit Rex placement is unavailable.
+
 ### Preconditions and immediate guards
 
-- Bare `/fork` is rejected with a warning while the agent is streaming.
-- A placement fork during streaming asks before launching. The child can omit
-  the partial response, and confirming does not stop the parent response.
+- Bare `/fork` can open a pane in Rex on macOS and Linux or in Tern while a response is streaming.
+  The partial response may be absent from the child transcript.
+- The multiplexer placement flow asks before launching during streaming.
+  Confirming keeps the parent response running.
 - Forking is rejected while vibe mode is active.
-- Placement forks require an already persisted session transcript; pending
-  writes are flushed before the child launches. The parent never switches
-  sessions.
+- Placement forks require session persistence. Pending writes are flushed
+  before launching the child. Rex can materialize a fresh session transcript.
+  The parent session stays active.
 - A CLI `--api-key` override cannot be safely passed through a multiplexer command;
   placement forks refuse it rather than exposing the key.
 - UI status/loading indicators are cleared only for the original bare `/fork`

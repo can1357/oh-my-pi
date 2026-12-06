@@ -7156,10 +7156,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
-		if (!placement) {
-			await this.#disposeSideRequests();
-		}
-		await this.#commandController.handleForkCommand(placement);
+		await this.#commandController.handleForkCommand(placement, () => this.#disposeSideRequests());
 	}
 
 	async handleMoveCommand(targetPath?: string): Promise<void> {

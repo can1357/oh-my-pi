@@ -135,6 +135,38 @@ describe("generic terminal launch construction", () => {
 	});
 });
 
+describe("Rex terminal launch", () => {
+	it.each([
+		["pane", ["split", "-b", "block:parent", "--split", "right"]],
+		["window", ["run", "-s", "block:parent"]],
+	] as const)("launches a %s in the owning Rex session with direct argv", async (placement, targetArgs) => {
+		const binDir = placement === "pane" ? "/matching Rex bin" : undefined;
+		const { calls, launch } = harness({ REX_BLOCK: "block:parent", REX_BIN_DIR: binDir }, [
+			'{"block_ids":["block:child"]}',
+		]);
+		const command = ["omp", "--fork", "/other dir/source.jsonl"];
+		const result = await launch({ multiplexer: "rex", placement, command, cwd: "/work dir" });
+		expect(result.id).toBe("block:child");
+		expect(calls[0]?.argv).toEqual([
+			binDir ? path.join(binDir, "rex") : "rex",
+			"--autostart=false",
+			...targetArgs,
+			"-c",
+			"/work dir",
+			"--json",
+			"--",
+			...command,
+		]);
+	});
+
+	it("refuses a Rex launch without a pane identity before invoking the CLI", async () => {
+		const { calls, launch } = harness({ REX_BLOCK: " " });
+		const error = await launchFailure(launch({ ...tmux, multiplexer: "rex" }));
+		expect(error.message).toContain("REX_BLOCK");
+		expect(calls).toHaveLength(0);
+	});
+});
+
 type RejectionRow = [error: string, env: NodeJS.ProcessEnv, request: object, platform?: NodeJS.Platform];
 const controlRows = ["\u0003", "\u007f", "\u0085"].flatMap((control): RejectionRow[] => [
 	["terminal control bytes", CMUX, { ...cmux, placement: "window", command: ["printf", "%s", `a${control} touch b`] }],
@@ -160,6 +192,16 @@ describe("terminal launch dispatcher", () => {
 		["must be an absolute path", TMUX, { ...tmux, cwd: "sub" }],
 		["CMUX context or explicit target ID", cmuxTransportOnly, cmux],
 		["does not accept a target", ZELLIJ, { ...zellij, placement: "window", target: "8" }],
+		[
+			"does not accept a target",
+			{ REX_BLOCK: "block:parent" },
+			{ ...tmux, multiplexer: "rex", target: "block:other" },
+		],
+		[
+			"does not accept a target",
+			{ REX_BLOCK: "block:parent" },
+			{ ...tmux, multiplexer: "rex", placement: "window", target: "block:other" },
+		],
 		["floating panes do not support a split direction", ZELLIJ, { ...zellij, floating: true, direction: "right" }],
 		["not supported on Windows", HERDR, herdr, "win32"],
 		["Herdr desktop terminal", {}, herdr],

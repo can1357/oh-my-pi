@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native Rex support on macOS and Linux. `/fork` opens the fork in a new pane while the original session continues, and `/fork window` opens a Rex tab. ([#21865](https://github.com/can1357/oh-my-pi/pull/21865) by [@KamijoToma](https://github.com/KamijoToma))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

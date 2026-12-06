@@ -1103,13 +1103,13 @@ argument offers `requestRender()` (repaint rows objects), `size()` and
 #### Launching terminal commands
 
 `ctx.ui.openTerminal(request)` is available only in the interactive TUI. It creates a
-multiplexer pane or provider-native group (a tmux window, Zellij/Herdr/Orca tab, or CMUX
-workspace—not an OS window) and returns the reported native ID, plus a `warning` when
+multiplexer pane or provider-native group, such as a tmux window, terminal tab, or CMUX
+workspace, and returns the reported native ID plus a `warning` when
 the provider started the command but could not show it where requested. RPC, ACP,
 print, and headless contexts do not provide this optional method. The request type and
-supported provider set derive from canonical launch capabilities: tmux, Zellij,
-Herdr, CMUX, and Orca are supported; screen and wmux remain recognized by the
-multiplexer taxonomy but are currently unsupported.
+supported provider set derive from canonical launch capabilities. tmux, Zellij,
+Herdr, CMUX, Orca, and Rex are supported. screen and wmux are recognized by
+terminal detection and lack launch support.
 
 Provider-specific session detection is centralized in the pi-tui terminal driver,
 `@oh-my-pi/pi-tui/driver/mux/detect` (`MultiplexerId` names every recognized
@@ -1125,8 +1125,8 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
-multiplexer, else Herdr in a Herdr desktop terminal) to
+`detectTerminalLaunchMultiplexer(env)` checks for a classified multiplexer first,
+then Herdr desktop or Rex. Built-in callers can pass its result to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
@@ -1178,6 +1178,8 @@ Targets are provider-native IDs/refs, with different meanings by placement:
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
   insufficient to detect an Orca session. Targets, titles, and commands are passed
   as `--flag=value`, so a value starting with `--` stays data.
+- Rex uses `REX_BLOCK` for the current pane or its owning session. Both
+  placements reject an explicit target. Rex runs argv in the login environment.
 - CMUX pane placement targets a surface ID; workspace placement targets a window
   ID. Both targets may be omitted when the corresponding CMUX context is active.
   An explicit surface target is authoritative and is not combined with the ambient
@@ -1236,7 +1238,7 @@ workspace; CMUX and Orca also reject them in `cwd`, which is embedded in their
 shell command. The restriction is not applied to direct tmux or Zellij argv,
 where argument newlines remain data rather than terminal input.
 
-Herdr, Zellij, and Orca `window` placements create tabs; CMUX creates a workspace.
+Herdr, Zellij, Orca, and Rex `window` placements create tabs. CMUX creates a workspace.
 Provider-specific fields include pane direction, Zellij floating panes/names,
 Herdr tab labels, and CMUX workspace names. Zellij floating panes cannot specify a
 split direction, and Zellij new-tab creation cannot target a tab. tmux returns
@@ -1248,6 +1250,7 @@ response may omit an ID, in which case `result.id` is unavailable.
 Orca returns a pane handle at `result.split.handle` or a tab handle at
 `result.terminal.handle`; the top-level JSON `id` is the RPC request ID, not the
 terminal handle.
+Rex returns the new terminal block ID for both placements.
 
 `cwd` must be an absolute path. A request that is not an object or names an unknown
 multiplexer or placement rejects with a `TypeError`. Every other failure, including a
