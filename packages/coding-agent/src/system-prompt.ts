@@ -664,6 +664,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];
+	/** Rendered `toolInventory` text when block 0 carries it; undefined when omitted. */
+	inlinedToolInventory?: string;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
@@ -1212,5 +1214,17 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, toolCommandCatalogNames, sources: { blocks: systemPrompt.slice(), sources } };
+	const inlinedToolInventory =
+		inlineToolDescriptors &&
+		!resolvedCustomPrompt &&
+		toolInventory.length > 0 &&
+		rendered.text.includes(toolInventory)
+			? toolInventory
+			: undefined;
+	return {
+		systemPrompt,
+		toolCommandCatalogNames,
+		inlinedToolInventory,
+		sources: { blocks: systemPrompt.slice(), sources },
+	};
 }
