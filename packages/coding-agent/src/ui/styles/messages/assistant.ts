@@ -6,9 +6,9 @@
  *   prose in the block's `tone` when set (`/live`'s spoken reply), else in
  *   `assistantMessageText` when the theme sets it.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
- *   by a blank row. Hidden thinking draws nothing; while it streams, a
- *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
- *   the reply.
+ *   by a blank row. Hidden thinking draws a muted "Thought for Xs" placeholder
+ *   line; while it streams, a pulsing `✻ Thinking` line (with tokens and speed
+ *   when known) follows the reply.
  * - Images: drawn one cell in where the terminal draws images, else
  *   `[Image: mime]` in `toolOutput`; after a blank row (tool-result images
  *   share one).
@@ -273,7 +273,21 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			rendered ||= frame.rows.length > 0;
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
-			if (term.hidden) continue;
+			if (term.hidden) {
+				// A hidden thought still marks its place with the muted label its head child
+				// already computes ("Thought for Xs"), then the same blank row visible thinking
+				// gets; `rendered` so a following image keeps its separator.
+				const head = child.children().find(c => c.kind === "text" && c.key() === "head");
+				const raw =
+					head === undefined
+						? undefined
+						: propsOf<{ spans?: () => readonly { t: string; s?: string }[] }>(head).spans;
+				const spans = typeof raw === "function" ? raw() : raw;
+				for (const span of spans ?? []) rows.push(`${" ".repeat(terminalPaddingX())}${theme.fg("muted", span.t)}`);
+				if (term.spaceAfter) rows.push("");
+				rendered = true;
+				continue;
+			}
 			const body = child.children().find(c => c.kind === "md");
 			if (body) {
 				const frame = markdownRows(body, cx, true);

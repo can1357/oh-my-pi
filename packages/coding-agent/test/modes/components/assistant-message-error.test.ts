@@ -23,7 +23,7 @@ beforeEach(async () => {
 afterEach(() => resetSettingsForTest());
 
 const WIDTH = 120;
-const THINKING = { type: "thinking", thinking: "private reasoning" } as const;
+const THINKING = { type: "thinking", thinking: "private reasoning", duration: 8_000 } as const;
 const ANSWER = { type: "text", text: "Visible answer" } as const;
 
 /**
@@ -75,10 +75,12 @@ describe("assistant message block error rendering", () => {
 it.each([
 	[true, false],
 	[false, true],
-])("settled thinking with hideThinking=%p shows the reasoning: %p, never a placeholder", (hide, shown) => {
+])("settled thinking with hideThinking=%p shows the reasoning: %p", (hide, shown) => {
 	const text = settledLines(message([THINKING, ANSWER]), hide).join("\n");
 	expect(text.includes("private reasoning")).toBe(shown);
-	expect(text).not.toContain("Thinking...");
+	// The hidden row shows only the muted "Thought for 8s" placeholder; with the thinking
+	// visible the terminal painter draws the md body alone, never the head label.
+	expect(text.includes("Thought for 8s")).toBe(hide);
 	expect(text).toContain("Visible answer");
 });
 
