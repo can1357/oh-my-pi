@@ -26,6 +26,7 @@
 - Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
+- Fixed the built-in `touch`, `mkdir` and `rm` printing a fixed text, such as `Already exists`, in place of the system's own for an OS error ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 

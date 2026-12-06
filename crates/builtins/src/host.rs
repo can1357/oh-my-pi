@@ -3603,6 +3603,57 @@ mod testing {
 		child
 	}
 
+	/// This thread's file system user ID switched to `nobody`'s (65534) while
+	/// the guard lives, or `None`, with the reason on stderr, where the thread
+	/// cannot switch it: in a process that is not root, or where the switch
+	/// does not take (a root without `CAP_SETUID`, or a user namespace that
+	/// does not map 65534). `setfsuid` changes the calling thread only, and
+	/// leaving 0 also clears `CAP_FOWNER`, `CAP_DAC_OVERRIDE` and the other
+	/// file capabilities from the thread's effective set, so the thread meets
+	/// the checks a user who owns nothing meets. Dropping the guard, during a
+	/// failed assertion's unwinding too, gives the thread its previous ID and
+	/// those capabilities back. It is not `Send`: only the thread that took it
+	/// may put it back.
+	///
+	/// Linux only: `setfsuid` is Linux's.
+	#[cfg(target_os = "linux")]
+	pub(crate) struct AsNobody {
+		previous: libc::uid_t,
+		_thread:  std::marker::PhantomData<*const ()>,
+	}
+
+	#[cfg(target_os = "linux")]
+	impl AsNobody {
+		pub(crate) fn new() -> Option<Self> {
+			// SAFETY: `geteuid` only reads this process's effective user ID.
+			if unsafe { libc::geteuid() } != 0 {
+				eprintln!("skipped: not root, so this thread cannot take another file system user ID");
+				return None;
+			}
+			// SAFETY: `setfsuid` changes this thread's file system user ID only.
+			let previous = unsafe { libc::setfsuid(65_534) } as libc::uid_t;
+			// `setfsuid` reports no failure, but a second call returns the ID
+			// in force, which shows whether the first one took.
+			// SAFETY: as above.
+			let current = unsafe { libc::setfsuid(65_534) };
+			if current != 65_534 {
+				// SAFETY: as above.
+				unsafe { libc::setfsuid(previous) };
+				eprintln!("skipped: setfsuid(65534) did not take, so this thread keeps file system user ID {current}");
+				return None;
+			}
+			Some(Self { previous, _thread: std::marker::PhantomData })
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for AsNobody {
+		fn drop(&mut self) {
+			// SAFETY: as in `new`, on the thread that took the guard.
+			unsafe { libc::setfsuid(self.previous) };
+		}
+	}
+
 	/// The [`CommandRunner`](super::CommandRunner) of [`run_extra`]: runs a
 	/// command as an extra when one has its name, else as one of the shell
 	/// builtins `echo`, `true`, `false`, `pwd`, and `cd`, else as a program
@@ -4426,6 +4477,9 @@ mod testing {
 pub(crate) use testing::{
 	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
 };
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
+pub(crate) use testing::AsNobody;
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
 #[cfg(all(test, unix))]
