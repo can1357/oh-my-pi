@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sessions whose `smol` role is unset or names the active model now get restrained delegation guidance, a reduced nudge to delegate, since their `@smol` subagents may rerun the session's own model ([#21970](https://github.com/can1357/oh-my-pi/pull/21970) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed
