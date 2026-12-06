@@ -11,12 +11,17 @@ function shellQuote(value: string): string {
 }
 
 /**
- * Whether `dir` is inside a checkout with a work tree to clone. A git directory (a bare repository)
- * is rejected before discovery, which would walk past it into an enclosing checkout.
+ * Whether `dir` is inside a checkout with a work tree to clone. Discovery walks past a git directory
+ * (a bare repository) into an enclosing checkout, so `dir` and its ancestors up to the checkout root
+ * must not be one.
  */
 function isCheckout(dir: string): boolean {
-	const isGitDir = ["HEAD", "objects", "refs"].every(entry => fs.existsSync(path.join(dir, entry)));
-	return !isGitDir && vcs.git(dir) !== null;
+	const root = vcs.git(dir)?.info().repoRoot;
+	if (!root) return false;
+	for (let current = dir; ; current = path.dirname(current)) {
+		if (["HEAD", "objects", "refs"].every(entry => fs.existsSync(path.join(current, entry)))) return false;
+		if (current === root || current === path.dirname(current)) return true;
+	}
 }
 
 function rewriteSegment(text: string, ompCmd: readonly string[], shellCwd: string): string | undefined {
@@ -65,27 +70,18 @@ function rewriteSegment(text: string, ompCmd: readonly string[], shellCwd: strin
 	return argv.map(shellQuote).join(" ");
 }
 
-/** Builtins after which a segment's working directory is no longer `shellCwd`. */
-const DIRECTORY_CHANGES: Record<string, true> = { cd: true, pushd: true, popd: true };
-
 /**
- * Route supported `git worktree add` segments run from `shellCwd` through omp (clone-first materialization);
- * anything else, including targets that are not checkouts and segments after a directory change, is left to git.
+ * Route a supported `git worktree add` run from `shellCwd` through omp (clone-first materialization).
+ * Only the first command qualifies: earlier commands can change the directory or git environment it
+ * runs in. Anything else, including targets that are not checkouts, is left to git.
  */
 export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[], shellCwd: string): string {
 	const segments = extractFlatShellCommandSegments(command);
 	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) return command;
 
-	let cursor = 0;
-	let result = "";
-	let cwdKnown = true;
-	for (const segment of segments) {
-		const start = command.indexOf(segment.text, cursor);
-		if (start < 0) return command;
-		result += command.slice(cursor, start);
-		result += (cwdKnown && rewriteSegment(segment.text, ompCmd, shellCwd)) || segment.text;
-		cursor = start + segment.text.length;
-		if (DIRECTORY_CHANGES[tokenizeShellSegments(segment.text)[0]?.[0] ?? ""] === true) cwdKnown = false;
-	}
-	return result + command.slice(cursor);
+	const first = segments[0].text;
+	const start = command.indexOf(first);
+	const rewritten = start < 0 ? undefined : rewriteSegment(first, ompCmd, shellCwd);
+	if (rewritten === undefined) return command;
+	return command.slice(0, start) + rewritten + command.slice(start + first.length);
 }

@@ -69,7 +69,7 @@ describe("rewriteGitWorktreeAdd", () => {
 	it.each([
 		["git worktree add -b feat ../wt origin/main", `${CLI} -b feat -- ../wt origin/main`],
 		["git worktree add 'path with spaces'", `${CLI} -- 'path with spaces'`],
-		["ls && git -C repo worktree add ../wt && ls", `ls && ${CLI} -C repo -- ../wt && ls`],
+		["git -C repo worktree add ../wt && ls", `${CLI} -C repo -- ../wt && ls`],
 	])("routes %s through omp with an option terminator, keeping shell structure", (command, rewritten) => {
 		expect(rewriteGitWorktreeAdd(command, OMP, checkout)).toBe(rewritten);
 	});
@@ -89,12 +89,14 @@ describe("rewriteGitWorktreeAdd", () => {
 	it.each([
 		["checkout", "git -C ../bare.git worktree add --detach ../wt main"],
 		["checkout", "git -C mirrors/repo.git worktree add ../wt main"],
+		["checkout", "git -C mirrors/repo.git/objects worktree add ../wt main"],
 		["bare.git", "git worktree add ../wt main"],
 		["plain", "git worktree add ../wt main"],
-		// The rewrite cannot see where a `cd` lands, so later segments stay with git.
+		// Earlier commands can move the shell (`cd`, even behind an assignment), so only the first command is routed.
 		["checkout", "cd mirrors/repo.git && git worktree add ../wt main"],
-		["checkout", "cd repo && git worktree add ../wt"],
-	])("leaves a target that is not a checkout unchanged (from %s: %s)", (from, command) => {
+		["checkout", "FOO=1 cd mirrors/repo.git && git worktree add ../wt main"],
+		["checkout", "ls && git worktree add ../wt"],
+	])("leaves the command to git when its target may not be a checkout (from %s: %s)", (from, command) => {
 		expect(rewriteGitWorktreeAdd(command, OMP, path.join(root, from))).toBe(command);
 	});
 });
