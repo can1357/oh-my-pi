@@ -36,7 +36,12 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 		throw new Error("fatal: options '-b' and '-B' cannot be used together");
 	}
 	const cwd = path.resolve(options.cwd ?? process.cwd());
-	const repository = vcs.requireGit(cwd);
+	const repository = vcs.git(cwd);
+	// Discovery only finds checkouts; a bare repository has no work tree to clone, so git adds it as asked.
+	if (!repository) {
+		await addWorktreeWithGit(cwd, options);
+		return;
+	}
 	const worktreePath = path.resolve(cwd, options.path);
 	try {
 		const stat = await fs.stat(worktreePath);
@@ -102,6 +107,19 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	process.stderr.write(hook.stdout);
 	process.stderr.write(hook.stderr);
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;
+}
+
+async function addWorktreeWithGit(cwd: string, options: AddWorktreeOptions): Promise<void> {
+	const cmd = ["git", "-C", cwd, "worktree", "add"];
+	if (options.branch) cmd.push("-b", options.branch);
+	if (options.forceBranch) cmd.push("-B", options.forceBranch);
+	if (options.detach) cmd.push("--detach");
+	if (options.quiet) cmd.push("-q");
+	cmd.push("--", options.path);
+	if (options.commit) cmd.push(options.commit);
+	const child = Bun.spawn({ cmd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+	const exitCode = await child.exited;
+	if (exitCode !== 0) process.exitCode = exitCode;
 }
 
 export async function listWorktrees(options: ListWorktreesOptions): Promise<void> {
