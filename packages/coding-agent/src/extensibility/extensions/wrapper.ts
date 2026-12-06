@@ -25,7 +25,7 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { getApprovalGrants } from "../../tools/approval-cache";
+import { getApprovalGrants, isRememberableApprovalPath } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -454,19 +454,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			throw denyError(resolved, this.tool.name);
 		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
-		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
-		// checks are per-call, so they never offer a grant of any kind.
-		const grantable =
+		// Policy resolution above checks targets when needed. Only mode prompts eligible for a
+		// remembered answer need another lookup to choose the scope of that answer.
+		const canRememberModePrompt =
 			!privateApproval &&
-			approvalGrants !== undefined &&
 			resolved.policy === "prompt" &&
 			resolved.source === "mode" &&
 			pendingSafetyChecks.length === 0;
-		const cacheTargets = grantable ? (this.tool.approvalCacheTargets?.(resolvedArgs)?.length ?? 0) > 0 : false;
+		// An unresolved target makes the call per-call only: do not replace a missing target grant
+		// with a broader session grant, or let an existing session grant cover it.
+		const reportedTargets = canRememberModePrompt ? (this.tool.approvalCacheTargets?.(resolvedArgs) ?? []) : [];
+		const allTargetsRememberable = reportedTargets.every(isRememberableApprovalPath);
+		const cacheTargets =
+			canRememberModePrompt && approvalGrants !== undefined && reportedTargets.length > 0 && allTargetsRememberable;
 		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
 		// can be remembered by target instead, which keeps the grant to what it touches.
 		const sessionScope =
-			!privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
+			canRememberModePrompt && allTargetsRememberable && !cacheTargets
 				? sessionApprovalScope(resolved, toolName)
 				: undefined;
 		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);

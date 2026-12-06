@@ -6,7 +6,16 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	prompt,
+	relativePathWithinNormalizedRoot,
+	sanitizeText,
+	toError,
+	isUnresolvableEquivalentPath,
+	unresolvableCauseOf,
+	type UnresolvableEquivalentPath,
+} from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -39,6 +48,7 @@ import {
 	type ApprovalGrants,
 	approvalCacheKeyForPath,
 	approvalGrantKey,
+	isRememberableApprovalPath,
 } from "./approval-cache";
 import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
 import {
@@ -210,9 +220,32 @@ const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
 	yolo: "exec",
 };
 
-/** Cache targets a tool reports for this call, blanks dropped; empty when the tool declares none. */
+/** A reported cache target: a grant key, or a path whose destination cannot be judged. */
+type ReportedApprovalTarget = string | UnresolvableEquivalentPath;
+
+/**
+ * Cache targets a tool reports for this call, blanks dropped; empty when the tool declares none.
+ *
+ * `rememberable` drops targets with no physical destination. Those stay eligible for a per-call
+ * prompt (see {@link restrictionSubjects}) but must not be offered, looked up, or recorded as a
+ * grant: two different symlink cycles would otherwise approve each other through one shared key.
+ * An unresolved target is kept as its object. Its text contains `..` and is never used as a key.
+ */
+function reportedApprovalTargets(tool: ApprovalSubject, args: unknown): ReportedApprovalTarget[] {
+	const targets: ReportedApprovalTarget[] = [];
+	for (const target of tool.approvalCacheTargets?.(args) ?? []) {
+		if (typeof target === "string") {
+			if (target.length > 0) targets.push(target);
+			continue;
+		}
+		if (isUnresolvableEquivalentPath(target)) targets.push(target);
+	}
+	return targets;
+}
+
+/** Grant keys among the reported targets. Unresolved paths are excluded. */
 function approvalCacheTargets(tool: ApprovalSubject, args: unknown): string[] {
-	return (tool.approvalCacheTargets?.(args) ?? []).filter(target => typeof target === "string" && target.length > 0);
+	return reportedApprovalTargets(tool, args).filter(isRememberableApprovalPath);
 }
 
 /**
@@ -254,7 +287,13 @@ function resolveCachedModeApproval(
 		override: false,
 		source: "mode" as const,
 	};
-	const targets = approvalCacheTargets(tool, args);
+	const reported = reportedApprovalTargets(tool, args);
+	const targets = reported.filter(isRememberableApprovalPath);
+	// An unresolved target is never covered by a remembered grant, including one recorded for a
+	// different unresolved target of the same capability. It prompts on its own every time.
+	if (targets.length !== reported.length) {
+		return { ...base, policy: "prompt", reason: decision.reason ?? "target path cannot be resolved" };
+	}
 	if (targets.length === 0) {
 		if (decision.tier === "read") return { ...base, policy: "allow" };
 		return { ...base, policy: "prompt", ...(decision.reason ? { reason: decision.reason } : {}) };
@@ -273,8 +312,12 @@ export function approvalFolderCandidate(
 	tool: ApprovalSubject,
 	args: unknown,
 ): { key: string; label: string } | undefined {
+	const reported = reportedApprovalTargets(tool, args);
+	// A call that touches an unresolved path has no folder a directory answer could grant.
+	if (reported.some(target => !isRememberableApprovalPath(target))) return undefined;
 	let key: string | undefined;
-	for (const target of approvalCacheTargets(tool, args)) {
+	for (const target of reported) {
+		if (!isRememberableApprovalPath(target)) return undefined;
 		const folder = coveringFolderKey(target);
 		if (folder === undefined || (key !== undefined && folder !== key)) return undefined;
 		key = folder;
@@ -303,10 +346,14 @@ export function recordApprovalGrant(
 		grants.record(approvalGrantKey(capability, folder.key), tool.name, tier);
 		return;
 	}
+	// Unresolved targets are left out: recording one would let a later unresolved target of the same
+	// capability reuse it, including after the call that was approved fails before it writes anything.
 	for (const target of approvalCacheTargets(tool, args)) {
 		grants.record(approvalGrantKey(capability, target), tool.name, tier);
 		const folderKey = approvalTreeSearchFolderKey(target);
-		if (folderKey !== undefined) grants.record(approvalGrantKey(capability, folderKey), tool.name, tier);
+		if (folderKey !== undefined && isRememberableApprovalPath(folderKey)) {
+			grants.record(approvalGrantKey(capability, folderKey), tool.name, tier);
+		}
 	}
 }
 
@@ -566,21 +613,32 @@ function restrictionSubjects(
 	tool: ApprovalSubject,
 	args: unknown,
 	cwd: string | undefined,
-): { path: string; recursive: boolean }[] {
-	const targets = approvalCacheTargets(tool, args);
+): { path: string | UnresolvableEquivalentPath; recursive: boolean }[] {
+	const targets = reportedApprovalTargets(tool, args);
 	if (targets.length > 0) {
-		const subjects: { path: string; recursive: boolean }[] = [];
+		const subjects: { path: string | UnresolvableEquivalentPath; recursive: boolean }[] = [];
 		for (const target of targets) {
+			if (!isRememberableApprovalPath(target)) {
+				subjects.push({ path: target, recursive: false });
+				continue;
+			}
 			const treeFolder = approvalTreeSearchFolderKey(target);
 			const subject = treeFolder ?? target;
-			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
-			if (path.isAbsolute(subject)) {
-				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
+			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator. A target
+			// that could not be resolved is already its own value; resolving it again would read the sentinel's
+			// leading `..` as a real path and turn it into something that matches no folder.
+			if (isUnresolvableEquivalentPath(subject)) {
+				subjects.push({ path: subject, recursive: false });
+			} else if (path.isAbsolute(subject)) {
+				const keyed = approvalCacheKeyForPath(subject);
+				subjects.push({ path: keyed, recursive: treeFolder !== undefined && isRememberableApprovalPath(keyed) });
 			}
 		}
 		return subjects;
 	}
-	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
+	const subjects: { path: string | UnresolvableEquivalentPath; recursive: boolean }[] = (
+		tool.approvalRestrictionPaths?.(args) ?? []
+	)
 		.filter(target => path.isAbsolute(target))
 		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
 	if (cwd === undefined) return subjects;
@@ -595,6 +653,15 @@ function restrictionSubjects(
 	}
 	subjects.push({ path: approvalCacheKeyForPath(workingDirectory), recursive: false });
 	return subjects;
+}
+
+/** Prompt text for a target whose destination cannot be judged. Only a detected cycle is called one. */
+function unresolvableRestrictionReason(value: UnresolvableEquivalentPath | string): string {
+	// A sentinel can be its text rather than the object, and the text has no `cause` field. The cause
+	// comes from the marker, so a stringified cycle is still described as one and nothing else is.
+	const cause = unresolvableCauseOf(value);
+	if (cause === "cycle") return "Restricted folder: the target path cannot be resolved (symlink cycle)";
+	return "Restricted folder: the target path cannot be resolved";
 }
 
 /**
@@ -616,10 +683,18 @@ export function restrictedFolderReason(
 	for (const entry of restrictions.restrictedFolders) {
 		if (typeof entry !== "string" || entry.trim().length === 0) continue;
 		const label = path.resolve(base, expandTilde(entry.trim()));
-		folders.push({ key: approvalCacheKeyForPath(label), label });
+		const key = approvalCacheKeyForPath(label);
+		// A restricted folder that itself cannot be resolved still prompts: skipping it would read as
+		// "outside every restricted folder".
+		if (!isRememberableApprovalPath(key)) return unresolvableRestrictionReason(key);
+		folders.push({ key, label });
 	}
 	if (folders.length === 0) return undefined;
 	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
+		// A path with no physical destination cannot be judged against the folders. Matching nothing
+		// would otherwise read as "outside all of them" and let yolo allow the call, so it prompts.
+		// Only a cycle the resolver actually established is described as one.
+		if (isUnresolvableEquivalentPath(subject.path)) return unresolvableRestrictionReason(subject.path);
 		for (const { key, label } of folders) {
 			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;

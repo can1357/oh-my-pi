@@ -10,7 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	type ApprovalGrantStore,
-	approvalDirectoryKey,
+	rememberableDirectoryKey,
 	approvalGrantKey,
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
@@ -56,7 +56,8 @@ describe("search tool approval cache targets", () => {
 	let grep: GrepTool;
 	let glob: GlobTool;
 	/** `[folder, tree]` approval keys for `dir`. */
-	const keys = (dir: string) => [approvalDirectoryKey(dir), approvalTreeSearchKey(approvalDirectoryKey(dir))] as const;
+	const keys = (dir: string) =>
+		[rememberableDirectoryKey(dir), approvalTreeSearchKey(rememberableDirectoryKey(dir))] as const;
 	const cached = (tool: SearchSubject, args: object, grants: ApprovalGrantStore = readTierGrants()) =>
 		resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
 
@@ -166,7 +167,7 @@ describe("search tool approval cache targets", () => {
 
 		// A folder grant covers the folder's own entries, which is one level — not a recursive
 		// search that reads below its subfolders.
-		const folderGrant = readTierGrants([approvalDirectoryKey(srcDir)]);
+		const folderGrant = readTierGrants([rememberableDirectoryKey(srcDir)]);
 		expect(cached(grep, grepArgs, folderGrant)).toBe("prompt");
 		expect(cached(glob, globArgs, folderGrant)).toBe("prompt");
 		expect(cached(glob, { path: "src/*.txt" }, folderGrant)).toBe("allow");
@@ -178,7 +179,7 @@ describe("search tool approval cache targets", () => {
 		expect(cached(glob, globArgs, treeGrant)).toBe("allow");
 
 		// A grant for a different folder never covers this search.
-		const elsewhere = readTierGrants([approvalDirectoryKey(otherDir)]);
+		const elsewhere = readTierGrants([rememberableDirectoryKey(otherDir)]);
 		expect(cached(grep, grepArgs, elsewhere)).toBe("prompt");
 		expect(cached(glob, globArgs, elsewhere)).toBe("prompt");
 	});
@@ -188,7 +189,7 @@ describe("search tool approval cache targets", () => {
 		try {
 			const store = getApprovalGrants(agentDir.path(), "s1");
 			const grepArgs = { pattern: "hello", path: "src" };
-			const folderKey = approvalDirectoryKey(srcDir);
+			const folderKey = rememberableDirectoryKey(srcDir);
 
 			recordApprovalGrant(grep, grepArgs, store, "read", { grant: "target", always: false });
 			// The answer that silences the recursive search, plus the folder grant it subsumes.

@@ -50,7 +50,8 @@ import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
-import { approvalTargetKey } from "../tools/approval-targets";
+import { isRememberableApprovalPath } from "../tools/approval-cache";
+import { approvalTargetResolution } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
 	deleteFileWithFallback,
@@ -615,18 +616,20 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 * `always-ask-cached` keys: every file the payload writes — section targets
 	 * plus move/rename destinations, mirroring {@link approval}.
 	 */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const keys: string[] = [];
+	readonly approvalCacheTargets = (args: unknown) => {
+		const keys = [];
 		for (const target of this.#writtenTargets(args)) {
-			const key = approvalTargetKey(this.session.cwd, target);
+			const key = approvalTargetResolution(this.session.cwd, target);
+			// Keep an unresolved path as the sentinel object. Recording skips it; its text is not a key.
 			if (key !== undefined) keys.push(key);
 		}
 		return keys.length > 0 ? keys : undefined;
 	};
 
-	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
+	/** The files the payload writes. An unresolved path touches no file ordering can name. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
-		return this.approvalCacheTargets(args);
+		const targets = this.approvalCacheTargets(args);
+		return targets?.filter(isRememberableApprovalPath);
 	}
 
 	/** Every path the payload writes: section targets plus move/rename destinations. */

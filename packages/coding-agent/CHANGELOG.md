@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed restricted-folder approval of a dangling symlink so the prompt names where the write would land, while a path that cannot be resolved (a symlink cycle, a link past a missing directory, or a path that cannot be read) still asks every time and is never remembered as a grant. Only a detected cycle is described as one. Denying the prompt leaves the missing file uncreated ([#21730](https://github.com/can1357/oh-my-pi/pull/21730) by [@zbh13782-lang](https://github.com/zbh13782-lang))
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 
 ## [19.4.5] - 2026-12-05

@@ -3,7 +3,13 @@ import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey, isApprovalPublicUrl } from "./approval-targets";
+import {
+	approvalTargetKey,
+	approvalTargetResolution,
+	approvalTreeSearchKey,
+	isApprovalPublicUrl,
+} from "./approval-targets";
+import type { UnresolvableEquivalentPath } from "@oh-my-pi/pi-utils";
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** List delimiters the execution-side path parser splits a root on. */
@@ -25,8 +31,9 @@ export function searchApprovalCacheTargets(
 	splitBase: (root: string) => string,
 	isRecursive: (root: string) => boolean = () => true,
 	skipCandidate?: (candidate: string, wholeList: boolean) => boolean,
-): readonly string[] | undefined {
-	const keys = new Set<string>();
+): readonly (string | UnresolvableEquivalentPath)[] | undefined {
+	const keys: (string | UnresolvableEquivalentPath)[] = [];
+	const seen = new Set<string | UnresolvableEquivalentPath>();
 	for (const rawRoot of roots.length > 0 ? roots : ["."]) {
 		const root = normalizePathLikeInput(rawRoot);
 		if (root.length === 0) continue;
@@ -35,13 +42,20 @@ export function searchApprovalCacheTargets(
 			// A caller's own list syntax (grep's `!glob` exclusions) names parts that search nothing.
 			if (skipCandidate?.(candidate, candidates.length > 1 && index === 0)) continue;
 			const key = searchRootApprovalKey(normalizePathLikeInput(splitBase(candidate)), cwd, isRecursive(candidate));
-			if (key !== undefined) keys.add(key);
+			if (key !== undefined && !seen.has(key)) {
+				seen.add(key);
+				keys.push(key);
+			}
 		}
 	}
-	return keys.size > 0 ? [...keys] : undefined;
+	return keys.length > 0 ? keys : undefined;
 }
 
-function searchRootApprovalKey(root: string, cwd: string, recursive: boolean): string | undefined {
+function searchRootApprovalKey(
+	root: string,
+	cwd: string,
+	recursive: boolean,
+): string | UnresolvableEquivalentPath | undefined {
 	if (root.length === 0) return undefined;
 	// A public page is ungated like a public read; a private host is gated like a file.
 	if (isReadableUrlPath(root)) return isApprovalPublicUrl(root) ? undefined : approvalTargetKey(cwd, root);
@@ -49,7 +63,7 @@ function searchRootApprovalKey(root: string, cwd: string, recursive: boolean): s
 	if (router.canHandle(router.normalize(root))) return approvalTargetKey(cwd, root);
 	try {
 		const absolute = resolveToCwd(root, cwd);
-		if (!fs.statSync(absolute).isDirectory()) return approvalTargetKey(cwd, root);
+		if (!fs.statSync(absolute).isDirectory()) return approvalTargetResolution(cwd, root);
 		const directoryKey = approvalDirectoryKey(absolute);
 		return recursive ? approvalTreeSearchKey(directoryKey) : directoryKey;
 	} catch {

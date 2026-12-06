@@ -51,7 +51,8 @@ import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
 import { truncateForPrompt } from "./approval";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
-import { approvalTargetKey } from "./approval-targets";
+import { isRememberableApprovalPath } from "./approval-cache";
+import { approvalTargetResolution } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
 import { recoverConflictUriPrefix } from "./conflict-detect";
 import { splitPathAndSel } from "./details/read";
@@ -402,15 +403,17 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,
 	];
 	/** `always-ask-cached` key: the unwrapped target path, so all writes to one file share a grant. */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	readonly approvalCacheTargets = (args: unknown) => {
 		const rawPath = stringArg(args, "path");
 		if (!rawPath) return undefined;
-		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
+		const key = approvalTargetResolution(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
+		// An unresolved path is the sentinel object. Grant lookup and recording skip it; its text is not a key.
 		return key === undefined ? undefined : [key];
 	};
-	/** The file this call writes, keyed as {@link approvalCacheTargets} keys it. */
+	/** The file this call writes. An unresolved path touches no file ordering can name. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
-		return this.approvalCacheTargets(args);
+		const targets = this.approvalCacheTargets(args);
+		return targets?.filter(isRememberableApprovalPath);
 	}
 	readonly label = "Write";
 	get description(): string {

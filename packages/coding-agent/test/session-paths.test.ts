@@ -119,7 +119,7 @@ describe("legacy session directory migration", () => {
 			const cwd = path.join(tempRoot, "project");
 			const sessionsRoot = path.join(root, "sessions");
 			fs.mkdirSync(cwd, { recursive: true });
-			const digest = Bun.SHA256.hash(resolveEquivalentPath(path.resolve(cwd)).replaceAll("\\", "/"), "hex");
+			const digest = Bun.SHA256.hash(String(resolveEquivalentPath(path.resolve(cwd))).replaceAll("\\", "/"), "hex");
 			const oldDir = path.join(sessionsRoot, `home-project-${digest}`);
 			const canonicalDir = path.join(sessionsRoot, "-tmp-project");
 			const transcript = Buffer.from('{"type":"session","id":"saved","note":"你好"}\r\n');

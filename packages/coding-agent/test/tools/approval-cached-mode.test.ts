@@ -20,13 +20,13 @@ import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tool
 import {
 	APPROVAL_CACHE_FILENAME,
 	type ApprovalGrants,
-	approvalDirectoryKey,
+	rememberableDirectoryKey,
 	approvalGrantKey,
 	clearApprovalGrants,
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
-import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isRecord, setAgentDir, TempDir, UNRESOLVABLE_EQUIVALENT_PATH } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
 /** Tool that keys `args.path` like read/write/edit do. */
@@ -88,13 +88,13 @@ describe("always-ask-cached resolution", () => {
 		fs.mkdirSync(path.join(cwd, "dir", "sub"), { recursive: true });
 		const read = pathTool("read", "read", cwd);
 		const grants = getApprovalGrants(agentDir, "s1");
-		grants.record(approvalGrantKey("read", approvalDirectoryKey(path.join(cwd, "dir"))), "read", "session");
+		grants.record(approvalGrantKey("read", rememberableDirectoryKey(path.join(cwd, "dir"))), "read", "session");
 
 		expect(cached(read, { path: "dir/a.ts" }, grants).policy).toBe("allow");
 		expect(cached(read, { path: "dir/sub/a.ts" }, grants).policy).toBe("prompt");
 		const subDir: AgentTool = {
 			...read,
-			approvalCacheTargets: () => [approvalDirectoryKey(path.join(cwd, "dir", "sub"))],
+			approvalCacheTargets: () => [rememberableDirectoryKey(path.join(cwd, "dir", "sub"))],
 		};
 		expect(cached(subDir, {}, grants).policy).toBe("prompt");
 	});
@@ -182,17 +182,17 @@ describe("grant choices in the prompt", () => {
 	it.each<[string, (dir: string) => string[], ExtensionApprovalGrant["scope"][]]>([
 		[
 			"a directory and a file in another directory",
-			(dir: string) => [approvalDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
+			(dir: string) => [rememberableDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
 			["target"],
 		],
 		[
 			"a file and a recursive search of its directory",
-			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(approvalDirectoryKey(dir))],
+			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(rememberableDirectoryKey(dir))],
 			["target"],
 		],
 		["a file and an internal URL", (dir: string) => [approvalTargetKey(dir, "a.md")!, "local://a.md"], ["target"]],
 		// A call naming just a directory gets only the directory answer.
-		["only that directory", (dir: string) => [approvalDirectoryKey(dir)], ["folder"]],
+		["only that directory", (dir: string) => [rememberableDirectoryKey(dir)], ["folder"]],
 	])("offers grant scopes for %s that cover every target", async (_, targets, scopes) => {
 		const dir = path.join(freshAgentDir(), "work");
 		fs.mkdirSync(dir);
@@ -215,7 +215,7 @@ describe("grant choices in the prompt", () => {
 			{ path: "notes.txt" },
 			{ grants: true, broker: null },
 		);
-		const label = shortenPath(approvalDirectoryKey(desktop).replace(/[\\/]+$/, ""));
+		const label = shortenPath(rememberableDirectoryKey(desktop).replace(/[\\/]+$/, ""));
 		expect(prompts[0]!.grants).toEqual([
 			{ scope: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
 			{ scope: "target", label: "Approve File", alwaysLabel: "Always Approve File" },
@@ -375,6 +375,64 @@ describe("always-ask-cached wrapper cycle", () => {
 		await expect(run(session, select, tool, { path: "a.txt" })).rejects.toThrow("denied by user");
 		await run(session, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(3);
+	});
+
+	it.each([
+		{ mode: "yolo", maxLookups: 0 },
+		{ mode: "always-ask-cached", maxLookups: 2 },
+	])("does not look up targets again after $mode allows the call", async ({ mode, maxLookups }) => {
+		const cwd = path.join(agentDir, "work");
+		const session = SessionManager.inMemory(cwd);
+		const select = picking("Deny");
+		const runner = runnerWith(session, select);
+		const settings = Settings.isolated({ "tools.approvalMode": mode });
+		const target = approvalTargetKey(cwd, "a.txt")!;
+		const lookup = vi.fn(() => [target]);
+		const tool = { ...pathTool("write", "write", cwd), approvalCacheTargets: lookup };
+		if (mode === "always-ask-cached") {
+			getApprovalGrants(settings.getAgentDir(), runner.sessionId).record(
+				approvalGrantKey("write", target),
+				"write",
+				"session",
+			);
+		}
+		const wrapper = new ExtensionToolWrapper(tool, runner);
+		const result = await wrapper.execute("allowed", { path: "a.txt" }, undefined, undefined, {
+			...context(session),
+			settings,
+		});
+		expect(result.content).toEqual([{ type: "text", text: "executed" }]);
+		expect(select).not.toHaveBeenCalled();
+		// The cached mode may look up the target in its preflight and final policy checks, but not after them.
+		expect(lookup.mock.calls.length).toBeLessThanOrEqual(maxLookups);
+	});
+
+	it("only offers per-call approval when any target is unresolvable, even with a session grant", async () => {
+		const cwd = path.join(agentDir, "work");
+		const session = SessionManager.inMemory(cwd);
+		const select = picking("Deny");
+		const runner = runnerWith(session, select);
+		const tool: AgentTool = {
+			...pathTool("write", "write", cwd),
+			approvalCacheTargets: () => [path.join(cwd, "ordinary.txt"), UNRESOLVABLE_EQUIVALENT_PATH],
+		};
+		const execute = vi.spyOn(tool, "execute");
+		const hasSessionApproval = vi.spyOn(runner, "hasSessionApproval");
+		const wrapper = new ExtensionToolWrapper(tool, runner);
+		const runCall = (id: string) => wrapper.execute(id, {}, undefined, undefined, context(session));
+		try {
+			await expect(runCall("u1")).rejects.toThrow("denied by user");
+			expect(select.mock.calls[0]![1]).toEqual(["Approve", "Deny"]);
+
+			hasSessionApproval.mockReturnValue(true);
+			await expect(runCall("u2")).rejects.toThrow("denied by user");
+			expect(select.mock.calls[1]![1]).toEqual(["Approve", "Deny"]);
+			expect(hasSessionApproval).not.toHaveBeenCalled();
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			hasSessionApproval.mockRestore();
+			execute.mockRestore();
+		}
 	});
 
 	it("offers an exec call without targets the session answer, not grants", async () => {
