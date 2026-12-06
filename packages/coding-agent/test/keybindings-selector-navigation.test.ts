@@ -263,6 +263,21 @@ describe("selector navigation keybindings", () => {
 		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "tool-branch"]);
 	});
 
+	it("keeps an inactive cleared-context branch in the tree and reaches it under All", () => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		const reset: SessionTreeNode = {
+			entry: { id: "cleared", type: "reset_boundary", parentId: "root", timestamp: "2024-01-01T00:00:00Z" },
+			children: [],
+		};
+		const tree = mountTree([node("root", [node("active-branch"), reset])], "active-branch");
+
+		// Default hides the reset marker, not the fork it leaves behind.
+		expect(tree.layer.text()).toMatch(/├─\s+(?:• )?user: active-branch/);
+		expect(tree.layer.text()).not.toContain("[reset boundary]");
+		tree.layer.handleInput("\x1ba");
+		expect(tree.press(SHIFT_RIGHT, SHIFT_LEFT)).toEqual(["cleared", "active-branch"]);
+	});
+
 	it("uses PageUp and PageDown to move by a visible page in the session tree", () => {
 		let chain = node("node-25");
 		for (let index = 24; index >= 0; index--) chain = node(`node-${index}`, [chain]);

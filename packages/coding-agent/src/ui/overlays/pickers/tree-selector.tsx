@@ -27,6 +27,7 @@ import {
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
 import { sessionConversationTree } from "../../../session/conversation-tree";
+import { movesConversation } from "../../../session/session-listing";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
@@ -100,8 +101,8 @@ const FILTER_KEYS: Readonly<Record<string, TreeFilterMode>> = {
 	"alt+l": "labeled-only",
 	"alt+a": "all",
 };
-/** Bookkeeping entries the default view hides; a subtree of only these forks no branch in the entry list. */
-const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
+/** Entry types hidden by the Default and No tools filters. */
+const DEFAULT_HIDDEN_ENTRIES: Readonly<Record<string, true>> = {
 	label: true,
 	custom: true,
 	model_change: true,
@@ -302,14 +303,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	}
 	const activePath = new Set<string>();
 	for (let id: string | null | undefined = leafId; id; id = parentOf.get(id)) activePath.add(id);
-	// Descendants before ancestors: an entry carries the conversation on when the default view shows it, it is the
-	// current leaf, or such an entry hangs under it. The rest is bookkeeping journaled beside the conversation (usage
-	// records, extension state): it neither forks nor nests the rows around it, whatever the filter shows.
+	// A subtree carries a branch if it moves the conversation or contains the current leaf.
+	// Walk children before parents so a hidden entry can still be the head of a real branch.
 	const carries = new Set<string>();
 	for (let at = order.length - 1; at >= 0; at--) {
 		const node = order[at]!;
 		if (
-			!SETTINGS_ENTRIES[node.entry.type] ||
+			movesConversation(node.entry) ||
 			node.entry.id === leafId ||
 			node.children.some(child => carries.has(child.entry.id))
 		)
@@ -398,13 +398,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
 			if (!joinTextContent(message.content).trim() && !stopped) return false;
 		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
+		const hiddenByDefault = DEFAULT_HIDDEN_ENTRIES[entry.type] === true;
 		switch (filter()) {
 			case "user-only":
 				if (!isUserRequestEntry(entry)) return false;
 				break;
 			case "no-tools":
-				if (settings || message?.role === "toolResult") return false;
+				if (hiddenByDefault || message?.role === "toolResult") return false;
 				break;
 			case "labeled-only":
 				if (!labels().has(entry.id)) return false;
@@ -412,7 +412,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			case "all":
 				break;
 			default:
-				if (settings) return false;
+				if (hiddenByDefault) return false;
 		}
 		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return true;
