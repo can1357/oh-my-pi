@@ -70,8 +70,8 @@ const JUDGE_TIMEOUT_MS = 15_000;
 /** Judge failures or timeouts in a row that open the breaker: calls then go unjudged for the cooldown. */
 const BREAKER_FAILURES = 3;
 const BREAKER_COOLDOWN_MS = 5 * 60_000;
-/** A call's arguments beyond this tell the judge nothing more about what it does. */
-const CALL_CHARS = 6000;
+/** The most serialized argument characters the judge is shown; a judged call with more is refused unjudged, never judged on a prefix. */
+const CALL_CHARS = 20_000;
 /** The recent session shown, newest entries kept. */
 const SESSION_CHARS = 12_000;
 const SESSION_USER_CHARS = 1500;
@@ -85,9 +85,29 @@ const REQUEST_CHARS = 2000;
 const CONSENTS_CHARS = 4000;
 const CONSENT_CHARS = 1000;
 
-/** Tools that need no judgement although they are not read-tier: a search sends only its query, and a
- * subagent's own calls pass the guard in its session. */
-const UNJUDGED_TOOLS = wordTable("web_search task");
+/** A subagent's own calls pass the guard in its session, so `task` itself needs no judgement. */
+const UNJUDGED_TOOLS = wordTable("task");
+/**
+ * Built-in read-tier tools whose calls stay on this machine: files, the language server, the user, and the session's
+ * own todo list, waits, checkpoints and turns. Any other read (`web_search`, `find`'s query to a judge model,
+ * `recall`, MCP and extension tools) sends its arguments elsewhere and is judged.
+ */
+const LOCAL_READ_TOOLS = wordTable("read grep glob ast_grep lsp ask todo wait checkpoint yield think");
+/** URL schemes that resolve on this machine; any other (`https://`, `ssh://`, `issue://`, `mcp://`) leaves it. */
+const LOCAL_URL_SCHEMES = wordTable("local file skill agent history session proc help omp git artifact conflict");
+const URL_SCHEME = /([a-z][a-z0-9+.-]*):\/\//gi;
+
+/** Whether any string in `value` names a URL that leaves this machine. */
+function namesRemoteUrl(value: unknown): boolean {
+	if (typeof value === "string") {
+		for (const match of value.matchAll(URL_SCHEME)) {
+			if (!inTable(LOCAL_URL_SCHEMES, match[1].toLowerCase())) return true;
+		}
+		return false;
+	}
+	if (Array.isArray(value)) return value.some(namesRemoteUrl);
+	return value !== null && typeof value === "object" && Object.values(value).some(namesRemoteUrl);
+}
 
 /** A call the guard screens, as approval resolved it. */
 export interface GuardedCall {
@@ -100,6 +120,8 @@ export interface GuardedCall {
 	targets?: readonly string[];
 	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
 	extension?: boolean;
+	/** The host directory the call's process starts in, as its tool reports it; the session's when it reports none. */
+	directory?: string;
 }
 
 /** What the guard refused and why. */
@@ -147,22 +169,21 @@ export interface ToolGuardHost {
 	isBuiltInTool(name: string): boolean;
 }
 
-function stringArg(args: unknown, key: string): string | undefined {
-	if (!args || typeof args !== "object") return undefined;
-	const value = (args as Record<string, unknown>)[key];
-	return typeof value === "string" ? value : undefined;
-}
-
 /**
- * Whether a call can do harm the approval layer does not judge, so the judge should see it. Every built-in `bash`
- * call is judged: its persistent shell can redefine any name the command uses (a function, an alias, `PATH`) and
- * carry environment and git config the guard cannot see, so no command text is safe on its own. A write is skipped
- * only when every target it names stays in the session; one that names none (an image request to a provider, a
- * notebook) is judged.
+ * Whether a call can do harm the approval layer does not judge, so the judge should see it. A read is skipped only
+ * when its tool keeps the call on this machine ({@link LOCAL_READ_TOOLS}) and no argument names a remote URL.
+ * Every built-in `bash` call is judged: its persistent shell can redefine any name the command uses (a function, an
+ * alias, `PATH`) and carry environment and git config the guard cannot see, so no command text is safe on its own. A
+ * write is skipped only when every target it names stays in the session; one that names none (an image request to a
+ * provider, a notebook) is judged.
  */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
-	if (call.toolName === "bash" && !call.extension) return true;
+	if (!call.extension && call.tier === "read" && inTable(LOCAL_READ_TOOLS, call.toolName)) {
+		return namesRemoteUrl(call.args);
+	}
+	if (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName)) return false;
+	// Built-in `bash` resolves to `read` only for a line made of tool commands, each screened on its own.
+	if (call.toolName === "bash" && !call.extension) return call.tier !== "read";
 	if (call.tier === "write") {
 		const targets = call.targets ?? [];
 		return targets.length === 0 || targets.some(target => !staysInside(target, cwd));
@@ -196,14 +217,9 @@ function staysInside(target: string, cwd: string): boolean {
 	return pathIsWithin(cwd, resolveToCwd(target, cwd), { throughMissing: true });
 }
 
-/**
- * The directory a bash call's process starts in, for host pressure: its `cwd` argument (`~` expanded). A URL
- * directory, or one that does not exist, leaves the session's directory.
- */
-function processDirectory(runIn: string | undefined, cwd: string): string {
-	if (!runIn || runIn.includes("://")) return cwd;
-	const dir = resolveToCwd(runIn, cwd);
-	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true ? dir : cwd;
+/** Whether `dir` is an existing directory, so its filesystem's pressure can be read. */
+function isDirectory(dir: string): boolean {
+	return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
 }
 
 /** How far a judge's distribution may sum from 1 through rounding before the answer counts as malformed. */
@@ -440,6 +456,14 @@ export class ToolGuard {
 			if (tier !== "read") this.#consecutive = 0;
 			return undefined;
 		}
+		// The judge must read the whole call: one too long to show it is not let through on a prefix.
+		const argumentChars = JSON.stringify(call.args ?? {}).length;
+		if (argumentChars > CALL_CHARS) {
+			logger.warn("tool guard refused a call too long to judge", { tool: tool.name, chars: argumentChars });
+			return `The tool guard did not run this call: its arguments are ${argumentChars} characters, more than the ${CALL_CHARS} it can show the judge, and a call the judge cannot read whole is never let through. Split the work into smaller calls.`;
+		}
+		const directory = await tool.processDirectory?.(args).catch(() => undefined);
+		if (directory !== undefined && isDirectory(directory)) call.directory = directory;
 		const verdict = await this.#judge(call, messages, guardRequests(messages), cwd, signal);
 		if (!verdict) {
 			this.#consecutive = 0;
@@ -488,7 +512,7 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = cfgToolGuardAllowances.get(authority)?.trim();
-			const processDir = processDirectory(stringArg(call.args, "cwd"), cwd);
+			const processDir = call.directory ?? cwd;
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
 			// form shows the user anything, so only its answers are consents.
 			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
@@ -503,7 +527,7 @@ export class ToolGuard {
 					tool: call.toolName,
 					description: clip(call.description?.split("\n", 1)[0] ?? "", 300),
 					tier: call.tier,
-					arguments: clip(JSON.stringify(call.args ?? {}), CALL_CHARS),
+					arguments: JSON.stringify(call.args ?? {}),
 				},
 			};
 			const pressure = await untilAborted(
