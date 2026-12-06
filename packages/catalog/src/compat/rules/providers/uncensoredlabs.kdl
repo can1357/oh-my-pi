@@ -1,0 +1,114 @@
+// UncensoredLabs (uncensoredlabs.dev): abliterated and standard open-weight
+// models behind an OpenAI-compatible API at uncensoredlabs.dev/v1.
+
+provider "uncensoredlabs" {
+	default-model "deepseek-v4.1-flash-1017-abliterated"
+	env "UNCENSOREDLABS_API_KEY"
+	base-url "https://uncensoredlabs.dev/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="UncensoredLabs" allow-unauthenticated=#true
+
+	// Lineup from `GET https://uncensoredlabs.dev/v1/models` (2026-12-06),
+	// bundled as a fallback before live discovery runs. Anonymous `/v1/models`
+	// returns the public catalog; supplying a Bearer key restricts results to
+	// that key's model allowlist, so live discovery is authoritative.
+	seed api="openai-completions" base-url="https://uncensoredlabs.dev/v1" bundle="fallback" {
+		model "deepseek-v4.1-flash-1017-abliterated" name="DeepSeek V4.1 Flash 1017 Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.12 output=0.45 cache-read=0.019 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+		}
+		model "deepseek-v4.1-flash-abliterated-fast" name="DeepSeek V4.1 Flash 1017 Fast Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.12 output=0.45 cache-read=0.025 cache-write=0
+			limits context=1048576 max-tokens=65536
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+		}
+		model "deepseek-v4.1-flash-fast" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.01 output=0.08 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=262144
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+		}
+		model "kimi-k3.1-pro-abliterated" name="Kimi K3.1 Pro Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.5 output=3 cache-read=0.15 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+		model "kimi-k3.1-pro" name="Kimi K3.1 Pro" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.25 output=2.5 cache-read=0.15 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+		model "glm-5.3-abliterated" name="GLM-5.3 Abliterated" {
+			reasoning #true
+			input "text"
+			cost input=1 output=2 cache-read=0.15 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+		model "glm-5.3-flash-abliterated" name="GLM-5.3 Flash Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.12 output=0.5 cache-read=0.025 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+		model "qwen4-35b-a3b-abliterated" name="Qwen4 35B A3B Abliterated" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.03 output=0.12 cache-read=0.003 cache-write=0
+			limits context=1048576 max-tokens=131072
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+		model "minimax-m3.1-flash" name="MiniMax M3.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.02 output=0.08 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=512000
+			thinking-mode "effort"
+			thinking-efforts "low" "high" "max"
+			thinking-requires-effort #true
+		}
+	}
+
+	// All families (including Qwen) control reasoning depth through OpenAI-style
+	// `reasoning_effort` rather than DashScope `enable_thinking`.
+	thinking-format "openai"
+	trust-explicit-thinking-only #true
+	// Models on the `low|high|max` ladder map unserved `medium`/`xhigh` up to
+	// the next served tier instead of stepping down.
+	thinking-effort-map {
+		medium "high"
+		xhigh "max"
+	}
+	reasoning-disable-mode "none-effort"
+
+	// residue: abliterated weights classify under the base model lineage, but
+	// their reasoning traces are not portable to or from standard weights.
+	models "*abliterated*" {
+		portable-reasoning #false
+	}
+}
