@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `antigravity-cli` tearing down its live conversation and replaying full history whenever provider image-budget clamping omits an older image `agy` already received ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf))
+- Switching from Cursor (`cursor-agent`) back to a Claude target no longer replays Cursor's unsigned Claude thinking as an invalid `signature: ""` block or demoted assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
+- Idle `agy acp` subprocesses no longer accumulate in `providerSessionState` until multi-GB RAM exhaustion: an idle, turn-free Antigravity CLI host stops its ACP process after 10 minutes and reloads the on-disk conversation on the next turn; account rotation evicts the previous account's host for the same session, and abandoned tool boundaries are force-retired after 30 minutes ([#21757](https://github.com/can1357/oh-my-pi/issues/21757))
+
 ## [19.4.7] - 2026-12-06
 
 ### Fixed
@@ -17,12 +23,6 @@
 ### Fixed
 
 - Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
-### Fixed
-
-- Fixed `antigravity-cli` tearing down its live conversation and replaying full history whenever provider image-budget clamping omits an older image `agy` already received ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf))
-### Fixed
-
-- Switching from Cursor (`cursor-agent`) back to a Claude target no longer replays Cursor's unsigned Claude thinking as an invalid `signature: ""` block or demoted assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
 
 ## [19.4.5] - 2026-12-05
 
@@ -33,7 +33,6 @@
 
 ### Fixed
 
-- Idle `agy acp` subprocesses no longer accumulate in `providerSessionState` until multi-GB RAM exhaustion: an idle, turn-free Antigravity CLI host stops its ACP process after 10 minutes and reloads the on-disk conversation on the next turn; account rotation evicts the previous account's host for the same session, and abandoned tool boundaries are force-retired after 30 minutes ([#21757](https://github.com/can1357/oh-my-pi/issues/21757))
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
 
 ## [19.4.4] - 2026-12-04
