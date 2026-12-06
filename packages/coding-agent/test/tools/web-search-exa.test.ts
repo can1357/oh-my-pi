@@ -191,6 +191,33 @@ describe("Exa REST", () => {
 		});
 	});
 
+	it.each(["lite", "full"] as const)(
+		"sends the caller's objective in %s mode, capped at 4096 characters",
+		async mode => {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true, overrides: { "exa.searchDelayMs": 0, "exa.searchMode": mode } });
+			const f = fixture();
+			await withAuth(authStorage => {
+				const modelRegistry = new ModelRegistry(authStorage);
+				const model = modelRegistry.find("web", "exa");
+				if (!model) throw new Error("Expected bundled web/exa model");
+				return new ExaProvider().search({
+					query: "vector db",
+					objective: `prefer vendor documentation ${"x".repeat(5_000)}`,
+					systemPrompt: "",
+					authStorage,
+					model,
+					modelRegistry,
+					fetch: f.fetch,
+				});
+			});
+			const body = f.request().body;
+			expect(body.type).toBe(mode === "full" ? "auto" : "lite");
+			expect(body.objective).toStartWith("prefer vendor documentation");
+			expect(body.objective).toHaveLength(4_096);
+		},
+	);
+
 	it("paces consecutive requests", async () => {
 		await delay(25);
 		const times: number[] = [];

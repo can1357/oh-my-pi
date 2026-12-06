@@ -51,6 +51,9 @@ import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../
 export const webSearchSchema = type({
 	query: "string",
 	recency: "'day' | 'week' | 'month' | 'year'?",
+	"objective?": type("string").describe(
+		"goal for this search beyond the query: which documents should rank first, which to exclude, and what facts to pull from them; sent to providers that rank by a goal (Exa, Parallel, TinyFish), ignored elsewhere",
+	),
 	limit: "number?",
 	max_tokens: "number?",
 	temperature: "number?",
@@ -384,6 +387,7 @@ async function executeSearch(
 				parsedQuery,
 				limit: params.limit,
 				recency: params.recency,
+				objective: params.objective,
 				systemPrompt: webSearchSystemPrompt,
 				maxOutputTokens: params.max_tokens,
 				numSearchResults: params.num_search_results,

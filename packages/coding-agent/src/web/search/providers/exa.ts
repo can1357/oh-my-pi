@@ -25,6 +25,8 @@ const EXA_API_URL = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 const EXA_MCP_SOURCE = "oh-my-pi";
 const MAX_EXA_SNIPPET_CHARS = 500;
+/** Exa's documented upper bound for the `objective` request field. */
+const MAX_EXA_OBJECTIVE_CHARS = 4096;
 const DEFAULT_EXA_SEARCH_DELAY_MS = cfgExaSearchDelayMs.default;
 
 let nextExaSearchRequestAt = 0;
@@ -113,6 +115,8 @@ export interface ExaSearchParams {
 	num_results?: number;
 	/** `lite` (default): low-latency search, highlights as snippets. `full`: `auto` with billed per-result summaries. */
 	mode?: "lite" | "full";
+	/** Ranking goal beyond the query, sent as Exa `objective` (truncated to 4096 characters). */
+	objective?: string;
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -244,6 +248,10 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 			? { type: "auto", contents: { summary: { query: params.query } } }
 			: { type: "lite", contents: { highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS } } }),
 	};
+	const objective = params.objective?.trim();
+	if (objective) {
+		body.objective = objective.slice(0, MAX_EXA_OBJECTIVE_CHARS);
+	}
 
 	if (params.include_domains?.length) {
 		body.includeDomains = params.include_domains;
@@ -471,6 +479,7 @@ export class ExaProvider extends SearchProvider {
 			authStorage: params.authStorage,
 			sessionId: params.sessionId,
 			fetch: params.fetch,
+			objective: params.objective,
 		});
 	}
 }

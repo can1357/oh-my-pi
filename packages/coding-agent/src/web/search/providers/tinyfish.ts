@@ -31,6 +31,8 @@ const RECENCY_MINUTES: Record<NonNullable<SearchParams["recency"]>, number> = {
 export interface TinyFishSearchParams {
 	query: string;
 	num_results?: number;
+	/** Why the caller searches; TinyFish uses it as extra ranking signal. */
+	purpose?: string;
 	recency?: SearchParams["recency"];
 	page?: number;
 	include_domains?: string[];
@@ -77,6 +79,9 @@ async function callTinyFishSearch(apiKey: string, params: TinyFishSearchParams):
 	}
 	if (params.num_results !== undefined) {
 		url.searchParams.set("num_results", String(params.num_results));
+	}
+	if (params.purpose) {
+		url.searchParams.set("purpose", params.purpose.slice(0, 2000));
 	}
 	if (params.page !== undefined) {
 		url.searchParams.set("page", String(params.page));
@@ -145,6 +150,7 @@ export async function searchTinyFish(params: SearchParams): Promise<SearchRespon
 	const tinyFishParams: TinyFishSearchParams = {
 		query: parsed.hasDirectives ? formatQuery(parsed, TINYFISH_QUERY_SYNTAX) : params.query,
 		num_results: pageSize,
+		purpose: params.objective?.trim() || undefined,
 		recency: params.recency,
 		signal: params.signal,
 		timeoutMs: params.timeoutMs,
