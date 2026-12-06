@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
