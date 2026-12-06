@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hindsight `retainMode: append` keeps one document per session and appends only the messages after the last one sent; `hindsight.retainMetadata`, `hindsight.retainEntityKeys`, `hindsight.retainExcludePatterns` and `hindsight.recallReferenceKeys` add metadata, entities, text cuts and recall references ([#21824](https://github.com/can1357/oh-my-pi/pull/21824) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

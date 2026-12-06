@@ -1,0 +1,1311 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/default/banks/alpha/memories/recall",
+    "body": {
+      "query": "Acme widget compiler linker runner archives checksums retries",
+      "types": [
+        "world",
+        "experience",
+        "observation"
+      ],
+      "include": {
+        "source_facts": {}
+      }
+    }
+  },
+  "status": 200,
+  "response": {
+    "results": [
+      {
+        "id": "00d86aac-ec0b-4efc-a1f4-89c87832839b",
+        "text": "The Acme widget linker verifies archive checksums before publishing build artifacts from src/a.ts.",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "ACME-1",
+          "The",
+          "Acme"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.671454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 1.0895876041171133,
+          "reranker": 0.9905342612609861,
+          "semantic": 0.8653075952919604,
+          "keyword": 0.6000000238418579
+        },
+        "attachments": null
+      },
+      {
+        "id": "ff1c472d-1ab9-4f39-8f9b-6f43d415f4ad",
+        "text": "The Acme widget linker verifies archive checksums before publishing build artifacts from src/a.ts. (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "src/a.ts",
+          "ACME-1",
+          "The",
+          "Acme"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.671454+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "00d86aac-ec0b-4efc-a1f4-89c87832839b"
+        ],
+        "scores": {
+          "final": 1.0824232719143092,
+          "reranker": 0.9840212314879618,
+          "semantic": 0.8786018752635089,
+          "keyword": 0.5
+        },
+        "attachments": null
+      },
+      {
+        "id": "8d65bdb1-b41e-45c5-be7b-2d89e96b6956",
+        "text": "The Acme widget runner retries transient network timeouts up to three times in src/b.ts.",
+        "type": "world",
+        "entities": [
+          "Acme",
+          "The",
+          "src/b.ts",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.127299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 1.026152104722829,
+          "reranker": 0.9328656185890696,
+          "semantic": 0.74985076487954,
+          "keyword": 0.5
+        },
+        "attachments": null
+      },
+      {
+        "id": "1e33d468-2164-4b7b-8dc9-fd789177282b",
+        "text": "The Acme widget runner retries transient network timeouts up to three times in src/b.ts. (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "Acme",
+          "ACME-1",
+          "The",
+          "src/b.ts"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.127299+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "8d65bdb1-b41e-45c5-be7b-2d89e96b6956"
+        ],
+        "scores": {
+          "final": 0.9483890255214312,
+          "reranker": 0.8621719050073029,
+          "semantic": 0.7526845412866391,
+          "keyword": 0.4000000059604645
+        },
+        "attachments": null
+      },
+      {
+        "id": "6253baad-98b2-49ad-98f7-d9ef92f32e0a",
+        "text": "The Acme widget compiler writes deterministic object archives to dist/widget.a during release builds.",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "The",
+          "Acme"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.679743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.8577341379707546,
+          "reranker": 0.779758375791909,
+          "semantic": 0.8031983854292876,
+          "keyword": 0.5
+        },
+        "attachments": null
+      },
+      {
+        "id": "2d984804-59f1-4a09-8c66-76315c9c5cc5",
+        "text": "The Acme widget compiler writes deterministic object archives to dist/widget.a during release builds. (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "Acme",
+          "src/a.ts",
+          "The"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.679743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "6253baad-98b2-49ad-98f7-d9ef92f32e0a"
+        ],
+        "scores": {
+          "final": 0.8225069105585276,
+          "reranker": 0.7477336207837938,
+          "semantic": 0.8092344999313354,
+          "keyword": 0.4000000059604645
+        },
+        "attachments": null
+      },
+      {
+        "id": "6ffe2616-b9e8-40a4-8f8d-1418266515b0",
+        "text": "repository: acme/demo (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.669743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "928e2286-6229-4848-8746-f7bcf263451c"
+        ],
+        "scores": {
+          "final": 0.01800652496927824,
+          "reranker": 0.01636956959382337,
+          "semantic": 0.7177406977260541,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "4e4e8601-379f-4eaa-90e3-d6376680a127",
+        "text": "issue: ACME-1 (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.649743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "56971bf9-e5a6-4641-86a8-69ae8378218f"
+        ],
+        "scores": {
+          "final": 0.01477118314778148,
+          "reranker": 0.013428349498925735,
+          "semantic": 0.6874121427536011,
+          "keyword": 0.10000000149011612
+        },
+        "attachments": null
+      },
+      {
+        "id": "0a3b6dd1-818f-4855-ad07-6b7b5339145f",
+        "text": "repository: acme/demo",
+        "type": "world",
+        "entities": [
+          "src/b.ts",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.117299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.005161686251645627,
+          "reranker": 0.004692442393501027,
+          "semantic": 0.6808535862477784,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "99f7e141-11a7-4405-9c57-82e1c0d6ed47",
+        "text": "repository: acme/demo",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.661454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00516168623808001,
+          "reranker": 0.004692442393501027,
+          "semantic": 0.6808535862477784,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "928e2286-6229-4848-8746-f7bcf263451c",
+        "text": "repository: acme/demo",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.669743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.005161686178808135,
+          "reranker": 0.004692442393501027,
+          "semantic": 0.6808535862477784,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "d21d733b-1f3f-480e-b58d-7e4bda561ed3",
+        "text": "issue: ACME-1",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "src/b.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.097299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.004690318306326557,
+          "reranker": 0.004263926048419094,
+          "semantic": 0.6281039902002812,
+          "keyword": 0.10000000149011612
+        },
+        "attachments": null
+      },
+      {
+        "id": "0a4cfa1d-157e-4b7a-992e-57dc0a76eaf8",
+        "text": "issue: ACME-1",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.641454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00469031829399976,
+          "reranker": 0.004263926048419094,
+          "semantic": 0.6281039902002812,
+          "keyword": 0.10000000149011612
+        },
+        "attachments": null
+      },
+      {
+        "id": "56971bf9-e5a6-4641-86a8-69ae8378218f",
+        "text": "issue: ACME-1",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.649743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.004690318240140625,
+          "reranker": 0.004263926048419094,
+          "semantic": 0.6281039902002812,
+          "keyword": 0.10000000149011612
+        },
+        "attachments": null
+      },
+      {
+        "id": "22cd4f75-dce7-41bd-9e38-dbbe3431ba94",
+        "text": "commit: 2222222222222222222222222222222222222222 (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "src/b.ts",
+          "ACME-1"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.107299+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "576aff38-b503-4e60-99e2-ea5487526dc7"
+        ],
+        "scores": {
+          "final": 0.0010072105917692965,
+          "reranker": 0.0009156460601934457,
+          "semantic": 0.6225288695850634,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "cabe28a9-aa6c-4eb0-a410-24c2c4148809",
+        "text": "commit: 1111111111111111111111111111111111111111 (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "src/a.ts",
+          "ACME-1"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.659743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "32fa5a6c-a8e2-4e30-a19b-e4cf667fe2f8"
+        ],
+        "scores": {
+          "final": 0.0007672756461989391,
+          "reranker": 0.0006975233761235224,
+          "semantic": 0.6151260137557983,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "576aff38-b503-4e60-99e2-ea5487526dc7",
+        "text": "commit: 2222222222222222222222222222222222222222",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "src/b.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.107299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0007658843093786811,
+          "reranker": 0.0006962585145323777,
+          "semantic": 0.6007727622525249,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "b666e3df-9572-4f31-baa9-31088214378a",
+        "text": "commit: 1111111111111111111111111111111111111111",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.651454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0006546054107377856,
+          "reranker": 0.0005950958734912977,
+          "semantic": 0.5925989989877354,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "32fa5a6c-a8e2-4e30-a19b-e4cf667fe2f8",
+        "text": "commit: 1111111111111111111111111111111111111111",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.659743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0006546054032209224,
+          "reranker": 0.0005950958734912977,
+          "semantic": 0.5925989989877354,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "7e147f2f-6636-4a47-a49a-0baddcf708c2",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:26.619743+00:00) (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "December",
+          "src/a.ts",
+          "Event",
+          "ACME-1",
+          "Date",
+          "Friday"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.629743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "97a1431f-33d0-49ba-88ca-a89057bb0441"
+        ],
+        "scores": {
+          "final": 0.0004810210284161615,
+          "reranker": 0.0004372918825815153,
+          "semantic": 0.48171767592430115,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "426d6ae1-1c50-4d75-90e5-7f4fa2f5eb97",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:29.067299+00:00) (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "Event",
+          "Friday",
+          "ACME-1",
+          "Date",
+          "December",
+          "src/b.ts"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.077299+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "b6f01327-5314-4e4d-9723-756b3b2f8484"
+        ],
+        "scores": {
+          "final": 0.0004722467493652413,
+          "reranker": 0.000429315258500856,
+          "semantic": 0.4828464984893799,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "fdd619e2-2931-4b75-8ba1-dc0ed3c87c3f",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:28.611454+00:00) (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "Friday",
+          "Event",
+          "src/a.ts",
+          "ACME-1",
+          "December",
+          "Date"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.621454+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "e11ec914-bbde-4462-833f-a6cb8a866b47"
+        ],
+        "scores": {
+          "final": 0.0004651553106399189,
+          "reranker": 0.0004228684966570476,
+          "semantic": 0.48379379510879517,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "c6ed4f10-e93d-4823-a736-69e796e4d2b3",
+        "text": "Context: none (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "src/a.ts",
+          "Context",
+          "ACME-1"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.639743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "5998d221-fbca-4400-a88a-2febdeff79fe"
+        ],
+        "scores": {
+          "final": 0.000336476415503577,
+          "reranker": 0.0003058876774178312,
+          "semantic": 0.5905688405036926,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "10f6c285-896e-4a05-8c37-d319cd9688f3",
+        "text": "Context: none",
+        "type": "world",
+        "entities": [
+          "Context",
+          "ACME-1",
+          "src/b.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.087299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00030552569621850625,
+          "reranker": 0.00027775065348664517,
+          "semantic": 0.5212281346321106,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "49a60a48-1c6e-4ee7-a2b7-a28aced75769",
+        "text": "Context: none",
+        "type": "world",
+        "entities": [
+          "ACME-1",
+          "Context",
+          "src/a.ts"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.631454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00030552569541554303,
+          "reranker": 0.00027775065348664517,
+          "semantic": 0.5212281346321106,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "5998d221-fbca-4400-a88a-2febdeff79fe",
+        "text": "Context: none",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "ACME-1",
+          "Context"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.639743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0003055256919071777,
+          "reranker": 0.00027775065348664517,
+          "semantic": 0.5212281346321106,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "97a1431f-33d0-49ba-88ca-a89057bb0441",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:26.619743+00:00)",
+        "type": "world",
+        "entities": [
+          "Event",
+          "December",
+          "Friday",
+          "ACME-1",
+          "src/a.ts",
+          "Date"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.629743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00027787312068803117,
+          "reranker": 0.0002526119501772434,
+          "semantic": 0.4777151346206665,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "e11ec914-bbde-4462-833f-a6cb8a866b47",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:28.611454+00:00)",
+        "type": "world",
+        "entities": [
+          "December",
+          "src/a.ts",
+          "ACME-1",
+          "Friday",
+          "Event",
+          "Date"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.621454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0002654405704322804,
+          "reranker": 0.00024130962799515064,
+          "semantic": 0.4807773541940844,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "b6f01327-5314-4e4d-9723-756b3b2f8484",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:29.067299+00:00)",
+        "type": "world",
+        "entities": [
+          "Event",
+          "src/b.ts",
+          "Friday",
+          "December",
+          "Date",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.077299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.0002618737550126228,
+          "reranker": 0.00023806706764831974,
+          "semantic": 0.47911620140075684,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "cbfd5e19-bad9-4479-8326-90facc1e1b78",
+        "text": "Extract facts from the following chunk. (mentioned_at=2026-12-04T11:39Z)",
+        "type": "observation",
+        "entities": [
+          "Extract",
+          "ACME-1",
+          "src/a.ts"
+        ],
+        "context": null,
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.619743+00:00",
+        "document_id": null,
+        "metadata": {},
+        "chunk_id": null,
+        "tags": [],
+        "source_fact_ids": [
+          "70eda3e3-64ff-4db9-b0fa-db65fa7e0118"
+        ],
+        "scores": {
+          "final": 0.00017066942826775194,
+          "reranker": 0.00015515403939066435,
+          "semantic": 0.5363457798957825,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "6b041baf-224e-4c16-b468-a554d378a00c",
+        "text": "Extract facts from the following chunk.",
+        "type": "world",
+        "entities": [
+          "src/b.ts",
+          "ACME-1",
+          "Extract"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.067299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00012007833466936787,
+          "reranker": 0.00010916213052010573,
+          "semantic": 0.5203297293284457,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "3dc2f1f0-d28f-4752-a58d-d53fc01e5c11",
+        "text": "Extract facts from the following chunk.",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "Extract",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.611454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00012007833435378562,
+          "reranker": 0.00010916213052010573,
+          "semantic": 0.5203297293284457,
+          "keyword": null
+        },
+        "attachments": null
+      },
+      {
+        "id": "70eda3e3-64ff-4db9-b0fa-db65fa7e0118",
+        "text": "Extract facts from the following chunk.",
+        "type": "world",
+        "entities": [
+          "src/a.ts",
+          "Extract",
+          "ACME-1"
+        ],
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.619743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": [],
+        "source_fact_ids": null,
+        "scores": {
+          "final": 0.00012007833297492072,
+          "reranker": 0.00010916213052010573,
+          "semantic": 0.5203297293284457,
+          "keyword": null
+        },
+        "attachments": null
+      }
+    ],
+    "trace": null,
+    "entities": {
+      "src/a.ts": {
+        "entity_id": "4b05be05-37ff-4bbe-a117-ae9ea4e5e679",
+        "canonical_name": "src/a.ts",
+        "observations": []
+      },
+      "ACME-1": {
+        "entity_id": "e1ddcbd3-308d-4b84-9ea8-a112fe8dd23d",
+        "canonical_name": "ACME-1",
+        "observations": []
+      },
+      "The": {
+        "entity_id": "da565d50-06a7-4a1e-9e63-e0b83a7d02b2",
+        "canonical_name": "The",
+        "observations": []
+      },
+      "Acme": {
+        "entity_id": "2727aa81-149e-406f-b99c-9a83d609e7f1",
+        "canonical_name": "Acme",
+        "observations": []
+      },
+      "src/b.ts": {
+        "entity_id": "5330dcb2-af40-400f-8df3-d44fb4764f64",
+        "canonical_name": "src/b.ts",
+        "observations": []
+      },
+      "December": {
+        "entity_id": "6f53d07c-226d-4271-af63-fb72c1771082",
+        "canonical_name": "December",
+        "observations": []
+      },
+      "Event": {
+        "entity_id": "779b0a98-66a3-486c-b880-94b867019cf9",
+        "canonical_name": "Event",
+        "observations": []
+      },
+      "Date": {
+        "entity_id": "d596f46b-ea14-4c4e-bf60-7daaaca65522",
+        "canonical_name": "Date",
+        "observations": []
+      },
+      "Friday": {
+        "entity_id": "b5999ddd-5d62-4fdd-8600-5b2bfa1d3375",
+        "canonical_name": "Friday",
+        "observations": []
+      },
+      "Context": {
+        "entity_id": "8ee709fe-6a59-4525-96b0-92cfb8ad18a1",
+        "canonical_name": "Context",
+        "observations": []
+      },
+      "Extract": {
+        "entity_id": "6588ed26-fb3f-46b9-ac2d-9ca2511220c5",
+        "canonical_name": "Extract",
+        "observations": []
+      }
+    },
+    "chunks": null,
+    "source_facts": {
+      "00d86aac-ec0b-4efc-a1f4-89c87832839b": {
+        "id": "00d86aac-ec0b-4efc-a1f4-89c87832839b",
+        "text": "The Acme widget linker verifies archive checksums before publishing build artifacts from src/a.ts.",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.671454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "8d65bdb1-b41e-45c5-be7b-2d89e96b6956": {
+        "id": "8d65bdb1-b41e-45c5-be7b-2d89e96b6956",
+        "text": "The Acme widget runner retries transient network timeouts up to three times in src/b.ts.",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.127299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "6253baad-98b2-49ad-98f7-d9ef92f32e0a": {
+        "id": "6253baad-98b2-49ad-98f7-d9ef92f32e0a",
+        "text": "The Acme widget compiler writes deterministic object archives to dist/widget.a during release builds.",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.679743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "928e2286-6229-4848-8746-f7bcf263451c": {
+        "id": "928e2286-6229-4848-8746-f7bcf263451c",
+        "text": "repository: acme/demo",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.669743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "56971bf9-e5a6-4641-86a8-69ae8378218f": {
+        "id": "56971bf9-e5a6-4641-86a8-69ae8378218f",
+        "text": "issue: ACME-1",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.649743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "576aff38-b503-4e60-99e2-ea5487526dc7": {
+        "id": "576aff38-b503-4e60-99e2-ea5487526dc7",
+        "text": "commit: 2222222222222222222222222222222222222222",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.107299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "32fa5a6c-a8e2-4e30-a19b-e4cf667fe2f8": {
+        "id": "32fa5a6c-a8e2-4e30-a19b-e4cf667fe2f8",
+        "text": "commit: 1111111111111111111111111111111111111111",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.659743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "97a1431f-33d0-49ba-88ca-a89057bb0441": {
+        "id": "97a1431f-33d0-49ba-88ca-a89057bb0441",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:26.619743+00:00)",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.629743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "b6f01327-5314-4e4d-9723-756b3b2f8484": {
+        "id": "b6f01327-5314-4e4d-9723-756b3b2f8484",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:29.067299+00:00)",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:29.077299+00:00",
+        "document_id": "acme-doc-2",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "2222222222222222222222222222222222222222",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-2_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "e11ec914-bbde-4462-833f-a6cb8a866b47": {
+        "id": "e11ec914-bbde-4462-833f-a6cb8a866b47",
+        "text": "Event Date: Friday, December 04, 2026 (2026-12-04T11:39:28.611454+00:00)",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:28.621454+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_1",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "5998d221-fbca-4400-a88a-2febdeff79fe": {
+        "id": "5998d221-fbca-4400-a88a-2febdeff79fe",
+        "text": "Context: none",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.639743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      },
+      "70eda3e3-64ff-4db9-b0fa-db65fa7e0118": {
+        "id": "70eda3e3-64ff-4db9-b0fa-db65fa7e0118",
+        "text": "Extract facts from the following chunk.",
+        "type": "world",
+        "entities": null,
+        "context": "",
+        "occurred_start": null,
+        "occurred_end": null,
+        "mentioned_at": "2026-12-04T11:39:26.619743+00:00",
+        "document_id": "acme-doc-1",
+        "metadata": {
+          "issue": "ACME-1",
+          "commit": "1111111111111111111111111111111111111111",
+          "repository": "acme/demo"
+        },
+        "chunk_id": "alpha_acme-doc-1_0",
+        "tags": null,
+        "source_fact_ids": null,
+        "scores": null,
+        "attachments": null
+      }
+    },
+    "source_facts_truncated": false
+  }
+}

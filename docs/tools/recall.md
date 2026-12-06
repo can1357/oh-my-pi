@@ -42,7 +42,9 @@ When matches exist:
 
 Hindsight bullet format comes from `formatMemories(...)`:
 
-- each bullet is `- <text> [<type>] (<mentioned_at>)`; the type and timestamp suffixes appear only when those fields are present.
+- each bullet is `- <text> [<type>] (<mentioned_at>)`; the type and timestamp suffixes appear only when those fields are present; bullets are separated by a blank line.
+- with `hindsight.recallReferenceKeys` set, a bullet ends with ` — source: <key>: <value>, …`: each key, in the setting's order, that the memory's own metadata holds with a string, number or boolean value. A memory whose metadata holds none of them, such as an observation, ends instead with ` — sources: <tuple>; <tuple>`: each distinct `<key>: <value>, …` from the metadata of the source facts it names, in that order. When the bank cut the source facts short (`source_facts_truncated`) and a fact the memory names is missing, ` (more sources were not returned)` follows. No source fact's text is shown.
+- with `hindsight.recallReferenceKeys` set, the request asks for every source fact (`include.source_facts` with `max_tokens: -1`), so no token budget leaves a referenced fact out.
 
 Mnemopi bullet format comes from `formatScopedRecallWithIds(...)`:
 
@@ -69,7 +71,7 @@ When no matches exist:
    - results are formatted with ids for later full-row reads and `memory_edit`.
 4. If the backend is `hindsight`:
    - it reads `session.getHindsightSessionState()` and throws if the backend was not started;
-   - it calls `state.client.recall(...)` with `bankId`, query, configured `budget`, `maxTokens`, `types`, and bank-scope tag filters;
+   - it calls `state.client.recall(...)` with `bankId`, query, configured `budget`, `maxTokens`, `types`, bank-scope tag filters and, with `hindsight.recallReferenceKeys` set, `include.source_facts`;
    - `HindsightApi.recall(...)` POSTs `/v1/default/banks/{bank_id}/memories/recall`;
    - results are formatted into a plain-text list with `formatMemories(...)`.
 5. Backend failures are logged with `logger.warn("recall failed", ...)` and rethrown as `Error` instances when needed.
@@ -108,6 +110,7 @@ When no matches exist:
    - `hindsight.recallMaxTokens = 1024`
    - `hindsight.recallTypes = ["world", "experience"]`
    - `hindsight.recallTimeoutMs = 30_000`
+   - `hindsight.recallReferenceKeys = []`
 - Mnemopi recall settings:
    - `mnemopi.recallLimit = 8` (runtime-clamped to at least 1)
    - `mnemopi.scoping = "per-project"`

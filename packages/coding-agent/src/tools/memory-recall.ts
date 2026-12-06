@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { formatCurrentTime, formatMemories } from "../hindsight/content";
+import { formatCurrentTime, formatMemories, recallIncludeOptions, recallReferences } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -59,10 +59,14 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 				types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,
+				include: recallIncludeOptions(state.config.recallReferenceKeys),
 			});
 			const results = response.results ?? [];
 			if (results.length === 0) return undefined;
-			return { count: results.length, formatted: formatMemories(results) };
+			return {
+				count: results.length,
+				formatted: formatMemories(results, recallReferences(state.config.recallReferenceKeys, response)),
+			};
 		});
 	}
 }
