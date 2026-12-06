@@ -82,19 +82,22 @@ describe("mistral usage provider", () => {
 		};
 		const capped = (await fetchUsage(
 			makeCtx({ budget: { status: 200, body: overBudget }, subscription: { status: 200, body: EDU_SUBSCRIPTION } }),
-		)) as { limits: Array<{ id: string; status: string; notes?: string[] }> };
+		)) as { limits: Array<{ id: string; status: string; amount: Record<string, unknown>; notes?: string[] }> };
 		// The bucket omits payg_enabled, so the subscription's vibe_payg_enabled decides.
 		const billed = (await fetchUsage(
 			makeCtx({
 				budget: { status: 200, body: overBudget },
 				subscription: { status: 200, body: { ...EDU_SUBSCRIPTION, vibe_payg_enabled: true } },
 			}),
-		)) as { limits: Array<{ id: string; status: string; notes?: string[] }> };
+		)) as { limits: Array<{ id: string; status: string; amount: Record<string, unknown>; notes?: string[] }> };
 
 		// A zero API allowance is no budget at all, not an exhausted one.
 		expect(capped.limits.map(limit => limit.id)).toEqual(["mistral:vibe-budget"]);
 		expect(capped.limits[0]?.status).toBe("exhausted");
+		// Overage is preserved in the amounts, not clamped to 100%.
+		expect(capped.limits[0]?.amount).toMatchObject({ used: 157.5, limit: 150, remaining: 0, usedFraction: 1.05 });
 		expect(billed.limits[0]?.status).toBe("warning");
+		expect(billed.limits[0]?.amount).toMatchObject({ used: 157.5, limit: 150, usedFraction: 1.05 });
 		expect(billed.limits[0]?.notes).toEqual(["pay-as-you-go past the allowance"]);
 	});
 
@@ -154,6 +157,22 @@ describe("mistral usage provider", () => {
 
 		expect(report.limits).toHaveLength(2);
 		expect(report.metadata.subscriptionPlan).toBeUndefined();
+		expect(report.metadata.accountId).toBeUndefined();
+	});
+
+	it("never sends a proxy-scoped key to the console origin", async () => {
+		const seen: Seen[] = [];
+		const report = (await fetchUsage(
+			makeCtx(
+				{ budget: { status: 200, body: EDU_BUDGET }, subscription: { status: 200, body: EDU_SUBSCRIPTION } },
+				seen,
+			),
+			"https://proxy.example.com/v1",
+		)) as { metadata: Record<string, unknown>; limits: unknown[] };
+
+		expect(seen.length).toBe(2);
+		expect(seen.every(request => new URL(request.url).origin === "https://proxy.example.com")).toBe(true);
+		expect(report.limits).toHaveLength(2);
 		expect(report.metadata.accountId).toBeUndefined();
 	});
 
