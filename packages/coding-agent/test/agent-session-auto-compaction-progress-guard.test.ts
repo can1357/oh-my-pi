@@ -152,10 +152,14 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// Pin window/output: every usage figure below is tuned to a 200k/64k threshold.
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
 		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const settings = Settings.isolated({ "compaction.autoContinue": true });
+		// These cases drive one summarizing pass and its progress guard. A leading shake would add its own
+		// pass (or commit instead of the summary); it stays listed for the dead-end rescue paths.
+		cfgCompactionMethodOrder.set(settings, ["remote", "snapcompact", "shake", "handoff", "soft"]);
 		return new AgentSession({
 			agent,
 			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.autoContinue": true }),
+			settings,
 			modelRegistry,
 			extensionRunner: extensionRunner as never,
 		});

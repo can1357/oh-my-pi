@@ -5,7 +5,7 @@
 ### Changed
 
 - Normal turns no longer rewrite tool results the provider already received (superseded reads, uneventful results, old outputs); they are reclaimed at the next compaction, shake or after a 90-minute idle gap, so prefix caches stay warm on every provider ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
-- The default `compaction.methodOrder` now tries lossless `shake` before `handoff` (remote → snapcompact → shake → handoff → soft), and idle compaction moves on to the next method when shake frees too little ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+- The default `compaction.methodOrder` now tries lossless `shake` right after `remote` (remote → shake → snapcompact → handoff → soft), and idle compaction moves on to the next method when shake frees too little ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

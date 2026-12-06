@@ -610,8 +610,8 @@ describe("AgentSession handoff", () => {
 
 		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
 			"remote",
-			"snapcompact",
 			"shake",
+			"snapcompact",
 			"handoff",
 			"soft",
 		]);

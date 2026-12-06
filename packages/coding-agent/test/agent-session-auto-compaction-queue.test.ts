@@ -250,14 +250,17 @@ describe("AgentSession auto-compaction queue resume", () => {
 		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 		// Seed a minimal session branch so prepareCompaction() returns a preparation.
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		const settings = Settings.isolated({
+			"compaction.autoContinue": false,
+			"todo.reminders": true,
+			"todo.remindersMax": 3,
+		});
+		// Idle compaction must park in the summarizing hook; a leading inline shake would settle first.
+		cfgCompactionMethodOrder.set(settings, ["remote", "snapcompact", "shake", "handoff", "soft"]);
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({
-				"compaction.autoContinue": false,
-				"todo.reminders": true,
-				"todo.remindersMax": 3,
-			}),
+			settings,
 			modelRegistry,
 			extensionRunner,
 		});

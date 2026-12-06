@@ -59,11 +59,16 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 	const end = Promise.withResolvers<{ action: string; errorMessage?: string }>();
 	const notices: string[] = [];
 	const failures: string[] = [];
+	/** Every settled automatic pass in order, including methods that handed off to the next one. */
+	const actions: string[] = [];
 	session.subscribe(event => {
 		if (event.type === "notice" && event.source === "compaction") notices.push(event.message);
 		if (event.type !== "auto_compaction_end") return;
 		if (event.errorMessage) failures.push(event.errorMessage);
-		if (!event.aborted && (event.result !== undefined || event.skipped === true)) {
+		if (event.aborted) return;
+		actions.push(event.action);
+		// A skip carrying an error is a hand-off (e.g. shake found nothing to drop), not the outcome.
+		if (event.result !== undefined || (event.skipped === true && !event.errorMessage)) {
 			end.resolve({ action: event.action, errorMessage: event.errorMessage });
 		}
 	});
@@ -144,6 +149,7 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		compact,
 		notices,
 		failures,
+		actions,
 		triggerThreshold,
 		stubSoftSummarizer,
 		ended: () => end.promise,
@@ -158,21 +164,49 @@ afterEach(async () => {
 
 describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 	// Soft fallbacks: snapcompact unavailable, wire strips images (`compat.stripImageInput`), or unrenderable glyphs.
+	// Default-order rows: the one-message seed gives lossless shake nothing to drop, so it hands off to the rewrite.
 	it.each([
-		["soft when snapcompact is unavailable", "aimlapi", QWEN, undefined, "context-full", 1, undefined],
-		["soft when the wire strips images", "fireworks", "deepseek-v4-flash", undefined, "context-full", 1, undefined],
-		["snapcompact for a non-OpenAI vision model", "aimlapi", AIML_CLAUDE, null, "snapcompact", 0, undefined],
-		["OpenAI server compaction first by default", "openai", "gpt-5", null, "remote", 1, undefined],
-		["snapcompact after a failed OpenAI server compaction", "openai", "gpt-5", null, "snapcompact", 1, "reject"],
-		["soft when glyphs make snapcompact unsafe", "aimlapi", AIML_CLAUDE, undefined, "context-full", 1, "glyphs"],
-	] as const)("uses %s", async (_name, provider, id, methodOrder, action, calls, variant) => {
+		["soft when snapcompact is unavailable", "aimlapi", QWEN, undefined, ["context-full"], 1, undefined],
+		["soft when the wire strips images", "fireworks", "deepseek-v4-flash", undefined, ["context-full"], 1, undefined],
+		[
+			"snapcompact for a non-OpenAI vision model once shake frees nothing",
+			"aimlapi",
+			AIML_CLAUDE,
+			null,
+			["shake", "snapcompact"],
+			0,
+			undefined,
+		],
+		["OpenAI server compaction first by default", "openai", "gpt-5", null, ["remote"], 1, undefined],
+		[
+			"snapcompact after a failed OpenAI server compaction and a shake that frees nothing",
+			"openai",
+			"gpt-5",
+			null,
+			["remote", "shake", "snapcompact"],
+			1,
+			"reject",
+		],
+		[
+			"soft when glyphs make snapcompact unsafe",
+			"aimlapi",
+			AIML_CLAUDE,
+			undefined,
+			["snapcompact", "context-full"],
+			1,
+			"glyphs",
+		],
+	] as const)("uses %s", async (_name, provider, id, methodOrder, actions, calls, variant) => {
 		const seed: Message[] | undefined =
 			variant === "glyphs" ? [{ role: "user", content: UNRENDERABLE, timestamp: Date.now() }] : undefined;
 		const harness = createHarness({ provider, id, methodOrder, seed });
 		if (variant === "reject") harness.compact.mockRejectedValue(new Error("server compaction unavailable"));
 		harness.triggerThreshold();
 
-		expect(await harness.ended()).toEqual({ action, errorMessage: undefined });
+		const { action, errorMessage } = await harness.ended();
+		expect(errorMessage).toBeUndefined();
+		expect([action]).toEqual(actions.slice(-1));
+		expect(harness.actions).toEqual([...actions]);
 		expect(harness.compact).toHaveBeenCalledTimes(calls);
 		const entry = harness.sessionManager.getBranch().find(e => e.type === "compaction");
 		expect(entry).toMatchObject(action === "context-full" ? { summary: "compacted" } : { type: "compaction" });

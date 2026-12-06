@@ -41,11 +41,11 @@ export const COMPACTION_METHOD_CHOICES = [
 /** One selectable automatic context-maintenance method. */
 export type CompactionMethod = (typeof COMPACTION_METHOD_CHOICES)[number]["value"];
 
-/** Default fallback order: server-native first, lossless shake before a full-history handoff, portable summary last. */
+/** Default fallback order: server-native first, then lossless shake before any rewrite (snapcompact frames, a full-history handoff), portable summary last. */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 	"remote",
-	"snapcompact",
 	"shake",
+	"snapcompact",
 	"handoff",
 	"soft",
 ];
