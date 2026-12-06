@@ -8,14 +8,14 @@ import { recordHandoff, resolveTelemetry, startInvokeAgentSpan } from "@oh-my-pi
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { context, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 
 const TRACE_ID = "0af7651916cd43dd8448eb211c80319c";
 const PARENT_SPAN_ID = "b7ad6b7169203331";
 const TRACEPARENT = `00-${TRACE_ID}-${PARENT_SPAN_ID}-01`;
 
 const exporter = new InMemorySpanExporter();
-let provider: BasicTracerProvider;
+let provider: TracerProvider;
 const originalTraceparent = process.env.TRACEPARENT;
 const model = createMockModel({ id: "mock-model", provider: "mock-provider", responses: [] }).model;
 
@@ -24,7 +24,7 @@ beforeAll(() => {
 	context.disable();
 	// No global propagator is registered: hosts that inject a tracer without registering one still get the parent.
 	context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
-	provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+	provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
 	trace.setGlobalTracerProvider(provider);
 });
 
