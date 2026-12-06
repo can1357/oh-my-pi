@@ -23,6 +23,7 @@ import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveRoleChain, resolveSessionModelSelector } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import * as resolveConfigValue from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompactionModelThresholds, cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -996,6 +997,204 @@ describe("ModelRegistry", () => {
 				expect(sixth.listeners).toBe(first.listeners);
 			},
 		);
+
+		test("refresh() keeps the last-good custom layer when models.json becomes malformed", async () => {
+			writeConfig({
+				prov: customProvider("anthropic-messages", "https://example.com/v1", "m1"),
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("prov", "m1");
+			expect(model).toBeDefined();
+			expect(registry.hasConfiguredAuth(model!)).toBe(true);
+
+			// A malformed edit must surface the error but preserve the live catalog
+			// and its config-sourced API key instead of dropping them until repair.
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+
+			expect(registry.getError()).toBeDefined();
+			expect(registry.find("prov", "m1")).toBeDefined();
+			expect(registry.hasConfiguredAuth(registry.find("prov", "m1")!)).toBe(true);
+		});
+
+		test("refresh() keeps the last-good overrides when models.json becomes malformed", async () => {
+			writeConfig({
+				openrouter: {
+					baseUrl: "https://last-good-gateway.example.com/v1",
+					modelOverrides: {
+						"anthropic/claude-sonnet-4.6": { name: "Last-Good Sonnet" },
+					},
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const before = registry.find("openrouter", "anthropic/claude-sonnet-4.6");
+			expect(before?.baseUrl).toBe("https://last-good-gateway.example.com/v1");
+			expect(before?.name).toBe("Last-Good Sonnet");
+
+			// A malformed edit must restore the provider- and model-level overrides
+			// snapshotted before the reload cleared them — not the emptied maps the
+			// late lastGood reference snapshot would capture.
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+
+			expect(registry.getError()).toBeDefined();
+			const after = registry.find("openrouter", "anthropic/claude-sonnet-4.6");
+			expect(after?.baseUrl).toBe("https://last-good-gateway.example.com/v1");
+			expect(after?.name).toBe("Last-Good Sonnet");
+		});
+
+		test("refresh() keeps header command invalidation working when models.json becomes malformed", async () => {
+			writeConfig({
+				"cmd-prov": {
+					baseUrl: "https://cmd.example.com/v1",
+					api: "openai-completions",
+					apiKey: "!echo key-1",
+					headers: { "X-Cmd": "!echo hdr-1" },
+					models: [
+						{
+							id: "m1",
+							name: "m1",
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128_000,
+							maxTokens: 4_096,
+						},
+					],
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+			expect(registry.getError()).toBeDefined();
+
+			// A 401 force-refresh must still drop the cached header credential of the
+			// restored last-good provider; otherwise retries keep sending the stale
+			// header until the file is repaired.
+			const invalidate = spyOn(resolveConfigValue, "invalidateCommandConfig");
+			await registry.getApiKeyWithCredentialForProvider("cmd-prov", undefined, { forceRefresh: true });
+			expect(invalidate).toHaveBeenCalledWith("!echo hdr-1");
+			invalidate.mockRestore();
+		});
+
+		test("refresh() keeps the last-good discoverable provider and its discovered models when models.json becomes malformed", async () => {
+			writeConfig({
+				"custom-local": {
+					auth: "none",
+					baseUrl: "http://127.0.0.1:8080",
+					api: "openai-responses",
+					discovery: { type: "llama.cpp" },
+				},
+			});
+			const { fetch } = routes({ "http://127.0.0.1:8080/models": listing("gpt-5.4") });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			// Materialize discovery results (and their models.db cache rows) while
+			// the config is still valid.
+			await registry.refreshProvider("custom-local", "online");
+			expect(registry.find("custom-local", "gpt-5.4")).toBeDefined();
+
+			// A malformed edit must restore the discoverable providers snapshotted
+			// before the reload cleared them — not the empty list the late
+			// #loadModels snapshot would capture — so the discovery-backed
+			// provider and its discovered models stay available until repair.
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+
+			expect(registry.getError()).toBeDefined();
+			expect(registry.find("custom-local", "gpt-5.4")).toBeDefined();
+			expect(registry.hasProvider("custom-local")).toBe(true);
+		});
+
+		test("malformed edit does not shadow a restored explicit discovery provider with its implicit twin", async () => {
+			writeConfig({
+				ollama: {
+					auth: "none",
+					baseUrl: "http://127.0.0.1:9999/v1",
+					api: "openai-responses",
+					discovery: { type: "proxy" },
+				},
+			});
+			const { fetch } = routes({ "http://127.0.0.1:9999/v1/models": listing("shadow-probe") });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			await registry.refreshProvider("ollama", "online");
+			expect(registry.find("ollama", "shadow-probe")).toBeDefined();
+
+			// The restored explicit ollama entry must win over the implicit one:
+			// no second implicit entry may be appended, or it would clobber the
+			// restored provider's discovery state (and point discovery at the
+			// default endpoint) until the file is repaired.
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+
+			expect(registry.getError()).toBeDefined();
+			expect(registry.find("ollama", "shadow-probe")).toBeDefined();
+			const state = registry.getProviderDiscoveryState("ollama");
+			expect(state?.status).toBe("cached");
+			expect(state?.models).toContain("shadow-probe");
+		});
+
+		test("malformed edit preserves fallback status of runtime OAuth provider keys", async () => {
+			writeConfig({});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			registry.registerProvider("ext-oauth", {
+				baseUrl: "https://ext-oauth.invalid/v1",
+				api: "openai-completions",
+				apiKey: "UNSET_EXT_OAUTH_KEY",
+				oauth: {
+					name: "Ext OAuth",
+					login: async () => ({ refresh: "r", access: "oauth-token", expires: Date.now() + 60_000 }),
+					refreshToken: async c => c,
+					getApiKey: c => c.access,
+				},
+				models: [
+					{
+						id: "m1",
+						name: "m1",
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 4_096,
+					},
+				],
+			});
+			await authStorage.credentials.set("ext-oauth", [
+				{ type: "oauth", refresh: "r", access: "oauth-token", expires: Date.now() + 60_000 },
+			]);
+			expect(await registry.getApiKeyForProvider("ext-oauth")).toBe("oauth-token");
+
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+
+			expect(registry.getError()).toBeDefined();
+			expect(await registry.getApiKeyForProvider("ext-oauth")).toBe("oauth-token");
+		});
+
+		test("malformed edit keeps a static-only llama.cpp provider from gaining an implicit discovery twin", async () => {
+			writeConfig({
+				"llama.cpp": {
+					auth: "none",
+					baseUrl: "http://127.0.0.1:9998/v1",
+					api: "openai-completions",
+					models: [{ id: "static-only-model" }],
+				},
+			});
+			const requested: string[] = [];
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					requested.push(String(input));
+					return new Response(JSON.stringify({ data: [{ id: "implicit-leaked" }] }), { status: 200 });
+				},
+			});
+			expect(registry.find("llama.cpp", "static-only-model")).toBeDefined();
+
+			await Bun.write(modelsJsonPath, "{ definitely not valid json or yaml[");
+			await registry.refresh("offline");
+			await registry.refreshProvider("llama.cpp", "online");
+
+			expect(registry.getError()).toBeDefined();
+			expect(registry.find("llama.cpp", "static-only-model")).toBeDefined();
+			expect(registry.find("llama.cpp", "implicit-leaked")).toBeUndefined();
+			expect(requested).toEqual([]);
+		});
 	});
 
 	describe("thinking metadata", () => {
