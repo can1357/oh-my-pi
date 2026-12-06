@@ -110,7 +110,7 @@ import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
-import { cfgAsyncEnabled, cfgLaunchEnabled, cfgToolsMaxTimeout } from "./settings";
+import { cfgAsyncEnabled, cfgLaunchEnabled, cfgLaunchPersist, cfgToolsMaxTimeout } from "./settings";
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -1154,6 +1154,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
 			hasLaunch: this.#launchEnabled,
+			servicesPersist: cfgLaunchPersist.get(this.session.settings),
 			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
 			// The embedded shell's session env is the shell config env (see bash-executor).

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The `bash` tool now tells the model whether named services outlive the session and how to keep a needed server running ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
