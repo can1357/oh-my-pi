@@ -195,11 +195,16 @@ export class LocalMcpHost implements McpHostAccess {
 	}
 
 	/** Stop an unleased unit, once the work its last session left behind has wound down. */
-	#collect(key: string, unit: LocalUnit): Promise<void> | undefined {
-		if (unit.leases > 0 || this.#units.get(key) !== unit) return;
+	#collect(key: string, unit: LocalUnit): Promise<void> {
+		if (unit.leases > 0 || this.#units.get(key) !== unit) return Promise.resolve();
 		if (unit.endpoint.busy()) {
-			setTimeout(() => this.#collect(key, unit), RELEASE_POLL_MS).unref();
-			return;
+			// The release promise must not settle until the retried collect stops
+			// the process; otherwise disconnect reports success while it runs.
+			return new Promise(resolve => {
+				setTimeout(() => {
+					void this.#collect(key, unit).then(resolve);
+				}, RELEASE_POLL_MS).unref();
+			});
 		}
 		this.#units.delete(key);
 		const stopping = unit.endpoint
