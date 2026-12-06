@@ -603,6 +603,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onToolChoiceRejected?: () => void;
 
 	/**
+	 * Called when the loop resolves a logical turn's tool choice, before that turn's first request, with whether the
+	 * turn takes no tool call: nothing of a tool call its reply makes runs, not even while the call streams. The turn's
+	 * continuations keep the value. A host that starts work from a streaming tool call (a subagent worker's boot) skips
+	 * it for such a turn, as the loop skips its own speculative work.
+	 */
+	onToolFreeTurn?: (toolFree: boolean) => void;
+
+	/**
 	 * Dynamic reasoning effort override, resolved per LLM call.
 	 * When set and returns a value, overrides the static `reasoning` captured
 	 * at run-loop start. Use this so mid-run thinking-level changes apply on

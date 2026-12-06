@@ -65,12 +65,15 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -151,7 +154,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import { cfgProvidersKimiApiFormat, cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgThinkingBudgets } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -818,6 +821,21 @@ export class SessionMaintenance {
 
 	get #model(): Model | undefined {
 		return this.#host.model();
+	}
+
+	/**
+	 * `options` with the per-request provider options the main loop's stream adds (the SDK's primary stream): the
+	 * `thinkingBudgets.*` budgets and the Kimi Code API format. An automatic compaction's summary request sends the main
+	 * request's prefix, so it reads that prefix's cache only with the same thinking budget and API format. A manual
+	 * compaction goes through the session's side stream, which adds them itself.
+	 */
+	#withMainLoopRequestOptions(options: SimpleStreamOptions): SimpleStreamOptions {
+		const kimiApiFormat = cfgProvidersKimiApiFormat.get(this.#host.settings);
+		return {
+			...options,
+			thinkingBudgets: options.thinkingBudgets ?? cfgThinkingBudgets.get(this.#host.settings),
+			kimiApiFormat: options.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
+		};
 	}
 
 	/**
@@ -3963,9 +3981,11 @@ export class SessionMaintenance {
 					await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// The dropped turn spent the output cap on reasoning. Re-sending the
 					// same context re-runs the same plan into the same cap, so tell the
-					// model what happened and to act in smaller steps.
+					// model what happened and to act in smaller steps. The reminder goes
+					// onto the branch too: a resumed session rebuilds it at its place, so
+					// its first request continues the prefix the retry cached.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
+						const reminder: Message = {
 							role: "developer",
 							content: [
 								{
@@ -3979,7 +3999,9 @@ export class SessionMaintenance {
 							],
 							attribution: "agent",
 							timestamp: Date.now(),
-						});
+						};
+						this.#host.agent.appendMessage(reminder);
+						this.#host.sessionManager.appendMessage(reminder);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -4004,6 +4026,20 @@ export class SessionMaintenance {
 			logger.warn("response.incomplete with no recovery path (promotion + compaction both unavailable)", {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
+			// The branch keeps the cut-off turn, so a resumed session's request leaves a reply that wrote no text and no
+			// tool call out and keeps the message before it in the role the cut-off request sent it with. The live
+			// context dropped the turn above: mark that message as a rebuild marks the message before a reply it leaves
+			// out, so the next request sends it as the resumed one does.
+			if (shouldDropTruncatedThinkingOnlyAssistant(assistantMessage)) {
+				const messages = this.#host.agent.state.messages;
+				const index = lastContextIndex(messages);
+				const message = messages[index];
+				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
+					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
+					markReplyLeftOut(marked);
+					this.#host.agent.replaceMessages(messages.with(index, marked));
+				}
+			}
 			return COMPACTION_CHECK_NONE;
 		}
 
@@ -6876,9 +6912,14 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
-									// The default transport, wrapped so every provider attempt is journaled.
+									// The default transport, wrapped so every provider attempt is journaled, with the main
+									// loop's thinking budgets and Kimi Code API format.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
+										const message = await completeSimple(
+											requestModel,
+											requestContext,
+											this.#withMainLoopRequestOptions(requestOptions),
+										);
 										journal?.(message);
 										return message;
 									},

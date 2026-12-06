@@ -2,6 +2,7 @@
 Write a handoff document for another instance of yourself.
 The handoff MUST be sufficient for seamless continuation without access to this conversation.
 Output ONLY the handoff document. No preamble, no commentary, no wrapper text.
+Tools NOT available this turn; any tool catalog is attached only to keep the prompt cache warm. Do NOT emit tool calls: they are discarded without execution.
 </critical>
 
 <instruction>

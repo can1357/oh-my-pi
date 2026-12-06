@@ -14,6 +14,8 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -377,6 +379,18 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/**
+ * Marks `messages[index]`, on a copy, as followed by a reply the rebuilt context leaves out ({@link isReplyLeftOut}):
+ * the request that got the reply ended with it, so a provider can keep the wire role that request sent it with.
+ */
+function markReplyLeftOutAt(messages: AgentMessage[], index: number): void {
+	const message = messages[index];
+	if (!message || isReplyLeftOut(message)) return;
+	const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
+	markReplyLeftOut(marked);
+	messages[index] = marked;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -596,6 +610,8 @@ export function buildSessionContext(
 				entry.message.role === "assistant" &&
 				(entry.message.retryRecovery || isEmptyErrorTurn(entry.message))
 			) {
+				// A retry dropped its failed turn from the live context too; an empty error turn stays there.
+				if (!entry.message.retryRecovery) markReplyLeftOutAt(messages, messages.length - 1);
 				return;
 			}
 			pushMessage(entry.message);
@@ -980,6 +996,9 @@ export function buildSessionContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
+			// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
+			// stand-in in a written reply's place would tell the model that the turn wrote nothing.
+			if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOutAt(messages, i - 1);
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];

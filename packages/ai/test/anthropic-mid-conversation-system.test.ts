@@ -89,6 +89,39 @@ it("upgrades a developer message following tool results (a user-role message)", 
 	expect(params.map(p => p.role)).toEqual(["user", "assistant", "user", "system"]);
 });
 
+// A reply cut off after a web search the provider ran itself, with no text: the request leaves it out and sends a
+// stand-in turn in its place, after the hidden notice it followed. The search did run, so the stand-in must not tell
+// the next request that the turn made no tool call.
+it("the stand-in for a cut-off reply that only ran a provider-side search makes no claim about tool calls", () => {
+	const searched = assistantMessage(
+		[
+			{ type: "thinking", thinking: "Search first.", thinkingSignature: "sig" },
+			{
+				type: "anthropicServerTool",
+				block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "weather" } },
+			},
+			{
+				type: "anthropicServerTool",
+				block: {
+					type: "web_search_tool_result",
+					tool_use_id: "srvtoolu_1",
+					content: [
+						{ type: "web_search_result", url: "https://example.com", title: "Weather", encrypted_content: "x" },
+					],
+				},
+			},
+		],
+		{ api, provider: "anthropic", model: opusId, stopReason: "aborted" },
+	);
+
+	const params = convert([userMessage("task"), developer("Workspace notice."), searched, userMessage("next task")]);
+
+	// Preconditions: the reply is left out, and a stand-in turn follows the notice, which keeps its role.
+	expect(params.map(p => p.role)).toEqual(["user", "system", "assistant", "user"]);
+	expect(JSON.stringify(params)).not.toContain("server_tool_use");
+	expect(JSON.stringify(params[2]?.content)).not.toContain("tool call");
+});
+
 it("serializes turn scope separately from output effort and tool removals on Fable 5.1", () => {
 	const controlled = developer("Use fewer tokens this turn.", {
 		providerPayload: {

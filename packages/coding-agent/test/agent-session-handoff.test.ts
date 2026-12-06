@@ -656,7 +656,7 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
-	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
+	it("generates the handoff from the system prompt the run sent, with the agent's prompt-cache key", async () => {
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
@@ -678,7 +678,8 @@ describe("AgentSession handoff", () => {
 		expect(emitBeforeAgentStart).toHaveBeenCalledTimes(1);
 		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
-		expect(context.systemPrompt).toEqual(["Test"]);
+		// The run's per-turn override, so the handoff reads the run's cached prompt.
+		expect(context.systemPrompt).toEqual(["Hook override"]);
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
 		// Side-request lineage stays unique so append-only provider state never mixes.
 		expect(streamOptions.sessionId).toContain(":side:");

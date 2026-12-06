@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `StreamOptions.toolFreeTurn`: with a `none` tool choice, the caller declines any tool call the reply makes itself, so the Anthropic Messages adapter sends no `tool_choice` unless the request as sent, after `onPayload`, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool (a server tool or a typed client tool); an endpoint that cannot honour `none` still has its tools taken off ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- An Anthropic request that forces a tool on a model that takes no forced tool use (such as Claude Fable and Mythos 5, Opus and Sonnet 5.5, and MiniMax), and a compaction request, now send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
+- An Anthropic request keeps a mid-conversation `system` message as `system` when the request that ended with it got a reply with no text and no tool call (stopped or failed before it wrote any) that the conversation leaves out: it sends a short assistant turn in that reply's place, also when another hidden message follows, so the next request reads the cached conversation instead of writing it again from that message ([#21807](https://github.com/can1357/oh-my-pi/pull/21807) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

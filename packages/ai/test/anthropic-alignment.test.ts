@@ -1483,7 +1483,7 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it.each(["claude-fable-5", "claude-mythos-5"])(
-		"downgrades forced tool choice for %s without deleting adaptive thinking",
+		"drops forced tool choice for %s without deleting adaptive thinking",
 		async id => {
 			const fable = model({ id, contextWindow: 1_000_000, maxTokens: 128_000, thinking: ADAPTIVE });
 			const payload = await capture(fable, TOOL_CONTEXT, {
@@ -1492,7 +1492,7 @@ describe("Anthropic request fingerprint alignment", () => {
 				toolChoice: "any",
 			});
 
-			expect(payload.tool_choice).toEqual({ type: "auto" });
+			expect(payload.tool_choice).toBeUndefined();
 			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
 			expect(payload.output_config).toEqual({ effort: "high" });
 		},
