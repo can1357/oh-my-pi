@@ -127,9 +127,9 @@ function wireQuestions(questions: Questions): Record<string, WireQuestion> {
 }
 
 /** A System One dialect posting the verbatim request to `path` under the base URL with the key as bearer. */
-function systemOneWire(path: string): JudgmentWire {
+function systemOneWire(path: string, normalizeBaseUrl: (baseUrl: string) => string = baseUrl => baseUrl): JudgmentWire {
 	return {
-		target: (baseUrl, _model, key) => ({ url: `${baseUrl}${path}`, token: key }),
+		target: (baseUrl, _model, key) => ({ url: `${normalizeBaseUrl(baseUrl)}${path}`, token: key }),
 		encode: (request, model) => ({ state: request.state, model, questions: wireQuestions(request.questions) }),
 		decode: decodeSystemOne,
 	};
@@ -299,7 +299,13 @@ export const naceWire: JudgmentWire = {
  * https://docs.subq.ai/endpoints/decisions-api
  */
 export const subqWire: JudgmentWire = {
-	...systemOneWire("/v1/systemone"),
+	...systemOneWire("/v1/systemone", baseUrl => {
+		// The provider-wide base URL override names the chat endpoint. A merged
+		// Snap row inherits that value, so post beside its `/v1` rather than
+		// nesting another `/v1/systemone` under it.
+		const normalized = baseUrl.replace(/\/+$/, "");
+		return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
+	}),
 	images: {
 		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
 		maxCount: 16,

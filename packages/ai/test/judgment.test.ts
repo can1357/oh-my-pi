@@ -1317,6 +1317,15 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 		expect(sent[0].body).toEqual({ state, model: "subq-snap-1.3", questions: URGENT });
 	});
 
+	it("strips a merged chat /v1 suffix before posting SubQ Snap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const proxied = model("subq-snap-1.3", "subq-systemone", "subq", "https://proxy.example/subq/v1/");
+
+		await createNativeJudge(proxied, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].url).toBe("https://proxy.example/subq/v1/systemone");
+	});
+
 	it("rejects a seventeenth SubQ image before fetching", async () => {
 		const { sent, fetch } = recorder();
 		const images = Array.from({ length: 17 }, () => IMAGE_REFS[0]);
