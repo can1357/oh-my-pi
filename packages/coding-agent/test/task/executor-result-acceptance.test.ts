@@ -687,6 +687,25 @@ describe("runSubprocess result acceptance", () => {
 		expect(body).toBe("Line 43 overflows on empty input.");
 	});
 
+	// Regression: a failed reminder-reply message was skipped whole, so a Cursor-resolved call it had
+	// already run kept the reply open and the continuation's report was appended to the stale one.
+	it("relays only the continuation's report after a failed todo-reminder reply ran a Cursor-resolved call", async () => {
+		const body = await peerWakeRelay(harness => {
+			const resolvedCall: ToolCall & CursorExecResolvedCarrier = {
+				type: "toolCall",
+				id: "exec-1",
+				name: "edit",
+				arguments: { path: "src/a.ts" },
+			};
+			resolvedCall[kCursorExecResolved] = true;
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([resolvedCall], "error");
+			harness.emitAssistantText("Line 42 now handles empty input.");
+		});
+		expect(body).toBe("Line 42 now handles empty input.");
+	});
+
 	it("relays a todo-reminder reply's new report once the reply does more work", async () => {
 		const body = await peerWakeRelay(harness => {
 			harness.emitAssistantText("Line 42 is fine.");

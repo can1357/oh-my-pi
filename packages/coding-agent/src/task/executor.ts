@@ -2598,8 +2598,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							turnText.length = 0;
 						}
 						// A failed attempt is retried, and a turn paused on commentary is
-						// re-sampled, so a reminder reply that failed or paused is still to
-						// come: it neither touches the report nor ends the reply.
+						// re-sampled, so a reminder reply's failed or paused message is still
+						// to come: its prose is not the reply's close and its calls never
+						// ran. Server work it completed did run, and counts as work.
 						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
 						const stopDetails = isRecord(event.message) ? event.message.stopDetails : undefined;
 						const failedAttempt = stopReason === "error" || stopReason === "aborted";
@@ -2608,26 +2609,28 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							isRecord(stopDetails) &&
 							stopDetails.type === "pause_turn" &&
 							!messageContent.some(block => isRecord(block) && block.type === "toolCall");
-						if (!(answeringTodoReminder && (failedAttempt || pausedTurn))) {
-							// Locally runnable calls make all prose in or before this turn
-							// mid-work narration. Cursor exec-resolved calls already ran, so
-							// text after the last one is a report; without such text, prior
-							// prose predates that work and is invalidated.
-							const text = turnText.join("\n");
-							const didWork = startedMoreWork || completedServerWork;
-							if (startedMoreWork) {
-								lastReportTurnText = undefined;
-							} else if (text.trim()) {
-								// A reminder reply that did no work stands by the report it
-								// follows: its closing prose adds to that report.
-								const standingReport = answeringTodoReminder && !didWork ? lastReportTurnText : undefined;
-								lastReportTurnText = standingReport === undefined ? text : `${standingReport}\n\n${text}`;
-							} else if (completedServerWork) {
-								lastReportTurnText = undefined;
-							}
-							// The reply ends at its first work or at its closing prose; an
-							// empty stop is retried like a failed attempt.
-							if (didWork || (text.trim() && !reconciledTodos)) answeringTodoReminder = false;
+						const stillToCome = answeringTodoReminder && (failedAttempt || pausedTurn);
+						const startedWork = startedMoreWork && !stillToCome;
+						const text = stillToCome ? "" : turnText.join("\n");
+						// Locally runnable calls make all prose in or before this turn
+						// mid-work narration. Cursor exec-resolved calls already ran, so
+						// text after the last one is a report; without such text, prior
+						// prose predates that work and is invalidated.
+						if (startedWork) {
+							lastReportTurnText = undefined;
+						} else if (text.trim()) {
+							// A reminder reply that did no work stands by the report it
+							// follows: its closing prose adds to that report.
+							const standingReport =
+								answeringTodoReminder && !completedServerWork ? lastReportTurnText : undefined;
+							lastReportTurnText = standingReport === undefined ? text : `${standingReport}\n\n${text}`;
+						} else if (completedServerWork) {
+							lastReportTurnText = undefined;
+						}
+						// The reply ends at its first work or at its closing prose; an
+						// empty stop is retried like a failed attempt.
+						if (startedWork || completedServerWork || (text.trim() && !reconciledTodos)) {
+							answeringTodoReminder = false;
 						}
 					}
 					// A yield awaiting validation suppresses the budget check for
