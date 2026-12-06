@@ -232,18 +232,23 @@ describe("resolveSocialVideo", () => {
 		json([{ data: { children: [{ data: { secure_media: { reddit_video: video } } }] } }]);
 	const hlsMaster = "https://v.redd.it/abc/HLSPlaylist.m3u8";
 	const playlistText = (body: string) => () => new Response(body);
-	/** Reddit's playlist layout: a master naming a video variant and an audio rendition, each listing a segment. */
+	/**
+	 * Reddit's playlist layout: a master naming two video variants and an audio rendition, each listing a segment.
+	 * Only the higher-bandwidth variant is routed; requesting the other would answer 404.
+	 */
 	const hlsRoutes = {
 		[hlsMaster]: playlistText(
-			'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="HLS_AUDIO.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="audio"\nHLS_720.m3u8\n',
+			'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="HLS_AUDIO.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="audio"\nHLS_480.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO="audio"\nHLS_720.m3u8\n',
 		),
 		"https://v.redd.it/abc/HLS_720.m3u8": playlistText("#EXTM3U\n#EXTINF:4,\nHLS_720.ts\n#EXT-X-ENDLIST\n"),
 		"https://v.redd.it/abc/HLS_AUDIO.m3u8": playlistText("#EXTM3U\n#EXTINF:4,\nHLS_AUDIO.aac\n#EXT-X-ENDLIST\n"),
+		"https://v.redd.it/abc/HLS_720.ts": bytes(MP4),
+		"https://v.redd.it/abc/HLS_AUDIO.aac": bytes(MP4),
 	};
 
 	it("remuxes a Reddit video's HLS playlist, which carries the audio, instead of the silent fallback MP4", async () => {
 		const ffmpegCalls: string[][] = [];
-		const playlists: string[] = [];
+		const copies: Record<string, string> = {};
 		const net = routes({
 			[redditJson]: redditVideo({
 				hls_url: hlsMaster,
@@ -256,29 +261,93 @@ describe("resolveSocialVideo", () => {
 			findYtDlp: () => null,
 			runFfmpeg: async args => {
 				ffmpegCalls.push(args);
-				const input = args[args.indexOf("-i") + 1]!;
-				for (const name of (await fs.readdir(path.dirname(input))).sort()) {
-					playlists.push(await Bun.file(path.join(path.dirname(input), name)).text());
-				}
+				const local = path.dirname(args[args.indexOf("-i") + 1]!);
+				for (const name of await fs.readdir(local)) copies[name] = await Bun.file(path.join(local, name)).text();
 				await Bun.write(args.at(-1)!, MP4);
 			},
 		});
 		expect(await Bun.file(file).bytes()).toEqual(MP4);
-		// ffmpeg reads local copies: nested playlists point at their copies, segments at checked absolute URLs.
-		expect(playlists).toEqual([
-			'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="playlist-1.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="audio"\nplaylist-2.m3u8\n',
-			"#EXTM3U\n#EXTINF:4,\nhttps://v.redd.it/abc/HLS_AUDIO.aac\n#EXT-X-ENDLIST\n",
-			"#EXTM3U\n#EXTINF:4,\nhttps://v.redd.it/abc/HLS_720.ts\n#EXT-X-ENDLIST\n",
-		]);
+		// ffmpeg gets only local files: one variant's playlists, and its segments downloaded beside them.
+		expect(copies).toEqual({
+			"0.m3u8":
+				'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="1.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO="audio"\n3.m3u8\n',
+			"1.m3u8": "#EXTM3U\n#EXTINF:4,\n2.aac\n#EXT-X-ENDLIST\n",
+			"2.aac": new TextDecoder().decode(MP4),
+			"3.m3u8": "#EXTM3U\n#EXTINF:4,\n4.ts\n#EXT-X-ENDLIST\n",
+			"4.ts": new TextDecoder().decode(MP4),
+		});
 		expect(net.requests).toEqual([
 			redditJson,
 			hlsMaster,
 			"https://v.redd.it/abc/HLS_AUDIO.m3u8",
+			"https://v.redd.it/abc/HLS_AUDIO.aac",
 			"https://v.redd.it/abc/HLS_720.m3u8",
+			"https://v.redd.it/abc/HLS_720.ts",
 		]);
 		expect(await fs.readdir(dir)).toEqual(["reddit.mp4"]);
 	});
 
+	it("refuses a Reddit playlist that names a segment or key off the media host", async () => {
+		for (const entry of [
+			"https://169.254.169.254/seg.ts",
+			'#EXT-X-KEY:METHOD=AES-128,URI="https://127.0.0.1/key"\nHLS_720.ts',
+			"file:///etc/passwd",
+		]) {
+			const net = routes({
+				[redditJson]: redditVideo({ hls_url: hlsMaster }),
+				[hlsMaster]: playlistText(`#EXTM3U\n#EXTINF:4,\n${entry}\n`),
+			});
+			const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+				fetchImpl: net.fetchImpl,
+				findYtDlp: () => null,
+				runFfmpeg: async () => {
+					throw new Error("ffmpeg must not run");
+				},
+			}).catch((e: unknown) => String(e));
+			expect(error).toContain("outside v.redd.it");
+			expect(net.requests).toEqual([redditJson, hlsMaster]);
+			expect(await fs.readdir(dir)).toEqual([]);
+		}
+	});
+
+	it("refuses a Reddit segment on the media host that redirects elsewhere, before following it", async () => {
+		const net = routes({
+			[redditJson]: redditVideo({ hls_url: hlsMaster }),
+			[hlsMaster]: playlistText("#EXTM3U\n#EXTINF:4,\nHLS_720.ts\n#EXT-X-ENDLIST\n"),
+			"https://v.redd.it/abc/HLS_720.ts": () =>
+				new Response(null, { status: 302, headers: { location: "http://127.0.0.1/secret.ts" } }),
+			"http://127.0.0.1/secret.ts": bytes(MP4),
+		});
+		const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run");
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("outside v.redd.it");
+		expect(net.requests).not.toContain("http://127.0.0.1/secret.ts");
+		expect(await fs.readdir(dir)).toEqual([]);
+	});
+
+	it("refuses a Reddit HLS video whose segments together outgrow the limit, before ffmpeg runs", async () => {
+		const half = new Uint8Array(MAX / 2 + 1).fill(1);
+		const net = routes({
+			[redditJson]: redditVideo({ hls_url: hlsMaster }),
+			[hlsMaster]: playlistText("#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST\n"),
+			"https://v.redd.it/abc/a.ts": bytes(half),
+			"https://v.redd.it/abc/b.ts": bytes(half),
+		});
+		const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run");
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("exceeds");
+		expect(await fs.readdir(dir)).toEqual([]);
+	});
 	it("refuses a Reddit playlist that names a segment or key off the media host", async () => {
 		for (const entry of [
 			"https://169.254.169.254/seg.ts",
@@ -401,7 +470,7 @@ describe("resolveSocialVideo", () => {
 		expect(await fs.readdir(dir)).toEqual([]);
 	});
 
-	it("passes ffmpeg only the network protocols an HLS playlist needs", async () => {
+	it("keeps ffmpeg off the network for an HLS remux", async () => {
 		const ffmpegCalls: string[][] = [];
 		const net = routes({ [redditJson]: redditVideo({ hls_url: hlsMaster }), ...hlsRoutes });
 		await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
@@ -413,8 +482,9 @@ describe("resolveSocialVideo", () => {
 			},
 		});
 		const args = ffmpegCalls[0]!;
-		expect(args[args.indexOf("-protocol_whitelist") + 1]).toBe("file,https,tls,tcp,crypto");
+		expect(args[args.indexOf("-protocol_whitelist") + 1]).toBe("file,crypto");
 		expect(args.indexOf("-protocol_whitelist")).toBeLessThan(args.indexOf("-i"));
+		expect(args[args.indexOf("-i") + 1]!.startsWith(dir)).toBe(true);
 	});
 
 	it("stops yt-dlp once its files outgrow the budget, before it finishes", async () => {

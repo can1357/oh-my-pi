@@ -37,18 +37,18 @@ export interface SocialVideoDeps {
 const API_TIMEOUT_MS = 30_000;
 /** Redirect hops a media download follows, each checked against the platform's media host before it is requested. */
 const MAX_MEDIA_REDIRECTS = 5;
-/** Playlists one HLS video may name (master, variants, renditions) before it is refused. */
-const MAX_HLS_PLAYLISTS = 32;
+/** Files one HLS video may name (playlists, segments, keys, maps) before it is refused. */
+const MAX_HLS_FILES = 2000;
 /** Largest HLS playlist read; Reddit's run to a few KiB. */
 const MAX_HLS_PLAYLIST_BYTES = 1024 * 1024;
+/** Local name suffix kept from a media URL: ffmpeg's HLS demuxer checks segment extensions. */
+const HLS_EXTENSION = /^\.[a-z0-9]{1,8}$/;
 /** How often the yt-dlp download directory is measured against the size budget. */
 const YT_DLP_BUDGET_POLL_MS = 250;
 /** yt-dlp names the tracks of a merge `<output name>.f<format id>.<ext>`; the output template's name is `yt-dlp`. */
 const YT_DLP_TRACK_PREFIX = "yt-dlp.f";
 /** yt-dlp's ffmpeg postprocessors write `<output name>.temp.<ext>` beside their input, then replace it. */
 const YT_DLP_POSTPROCESSOR_INFIX = ".temp.";
-/** ffmpeg `-rw_timeout`: microseconds a stalled HLS read may wait before failing. */
-const HLS_STALL_TIMEOUT_US = "30000000";
 const YT_DLP_INSTALL_HINT = "`pipx install yt-dlp`, `brew install yt-dlp` or `winget install yt-dlp`";
 const SOCIAL_USER_AGENT = `${USER_AGENT} (video questions; +https://github.com/can1357/oh-my-pi)`;
 
@@ -203,55 +203,98 @@ async function download(
 }
 
 /**
- * Copy the HLS playlist at `url`, and every playlist it names, into `dir` for ffmpeg. Each URI a playlist lists, a
- * `URI="…"` attribute (keys, maps, renditions) included, must pass {@link mediaUrl}: nested playlists then point at
- * their local copies and segments and keys at their checked absolute URLs, so ffmpeg never reads a resource the
- * platform's media host did not name, nor a playlist that changed after it was checked. Resolves the local master.
+ * The lines of a master playlist that play one variant: the highest `BANDWIDTH` stream and the `EXT-X-MEDIA`
+ * renditions of the groups it names. Other variants and I-frame playlists are dropped, so only one variant's media
+ * is downloaded. A media playlist (no `EXT-X-STREAM-INF`) is returned unchanged.
  */
-async function localizeHlsPlaylist(
+function selectHlsVariant(lines: readonly string[]): string[] {
+	let best: { index: number; uri: number; bandwidth: number } | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		if (!lines[i]!.startsWith("#EXT-X-STREAM-INF:")) continue;
+		let uri = i + 1;
+		while (uri < lines.length && (lines[uri]!.trim() === "" || lines[uri]!.startsWith("#"))) uri++;
+		const bandwidth = Number(/BANDWIDTH=(\d+)/.exec(lines[i]!)?.[1] ?? 0);
+		if (!best || bandwidth > best.bandwidth) best = { index: i, uri, bandwidth };
+	}
+	if (!best) return [...lines];
+	const chosen = best;
+	const groups = new Set(
+		[...lines[chosen.index]!.matchAll(/(?:AUDIO|VIDEO|SUBTITLES)="([^"]*)"/g)].map(match => match[1]),
+	);
+	return lines.filter((line, i) => {
+		if (line.startsWith("#EXT-X-STREAM-INF:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")) {
+			return i === chosen.index;
+		}
+		if (line.startsWith("#EXT-X-MEDIA:")) return groups.has(/GROUP-ID="([^"]*)"/.exec(line)?.[1] ?? "");
+		// A master playlist's only URI lines are its variants'.
+		if (line.trim() !== "" && !line.startsWith("#")) return i === chosen.uri;
+		return true;
+	});
+}
+
+/**
+ * Copy the HLS video at `url` into `dir` so ffmpeg never touches the network. The playlist, the one variant it plays
+ * ({@link selectHlsVariant}) and every segment, key and map they name, `URI="…"` attributes included, are fetched
+ * through {@link mediaFetch}: each URL and each redirect hop must be https on the platform's media host. The copies
+ * point at the local files, and the downloaded media stays within `maxBytes`. Resolves the local master playlist.
+ */
+async function localizeHls(
 	post: SocialVideoPost,
 	url: string,
 	dir: string,
+	maxBytes: number,
 	signal: AbortSignal | undefined,
 	deps: SocialVideoDeps,
 ): Promise<string> {
 	const fetchMedia = mediaFetch(post, deps);
 	const localNames = new Map<string, string>();
-	const pending: string[] = [];
-	const localName = (remote: string): string => {
-		let name = localNames.get(remote);
-		if (name === undefined) {
-			if (localNames.size >= MAX_HLS_PLAYLISTS) throw new Error(`the video of ${post.url} names too many playlists`);
-			name = `playlist-${localNames.size}.m3u8`;
-			localNames.set(remote, name);
-			pending.push(remote);
+	let budget = maxBytes;
+	const localize = async (raw: string, base: string): Promise<string> => {
+		const remote = mediaUrl(post, URL.parse(raw, base)?.href ?? raw);
+		const known = localNames.get(remote);
+		if (known !== undefined) return known;
+		if (localNames.size >= MAX_HLS_FILES) throw new Error(`the video of ${post.url} names too many files`);
+		const extension = path.extname(new URL(remote).pathname).toLowerCase();
+		const name = `${localNames.size}${HLS_EXTENSION.test(extension) ? extension : ""}`;
+		localNames.set(remote, name);
+		const dest = path.join(dir, name);
+		if (extension !== ".m3u8") {
+			if (budget <= 0) throw tooLarge(post, maxBytes);
+			try {
+				await downloadFile(remote, dest, { signal, timeoutMs: 0, maxBytes: budget, fetch: fetchMedia });
+			} catch (error) {
+				if (error instanceof DownloadTooLargeError) throw tooLarge(post, maxBytes);
+				throw error;
+			}
+			budget -= (await fs.stat(dest)).size;
+			return name;
 		}
-		return name;
-	};
-	const master = localName(url);
-	for (let remote = pending.shift(); remote !== undefined; remote = pending.shift()) {
-		const playlistUrl = remote;
-		const response = await fetchMedia(playlistUrl, { headers: { "User-Agent": SOCIAL_USER_AGENT }, signal });
+		const response = await fetchMedia(remote, { headers: { "User-Agent": SOCIAL_USER_AGENT }, signal });
 		if (!response.ok || !response.body) {
 			await response.body?.cancel().catch(() => undefined);
-			throw new Error(`${new URL(playlistUrl).host} answered HTTP ${response.status} for the playlist`);
+			throw new Error(`${new URL(remote).host} answered HTTP ${response.status} for the playlist`);
 		}
 		const bytes = await readPrefix(response.body, MAX_HLS_PLAYLIST_BYTES + 1);
 		if (bytes.length > MAX_HLS_PLAYLIST_BYTES) throw new Error(`the playlist of ${post.url} is too large`);
-		const checked = (raw: string): string => {
-			const absolute = mediaUrl(post, URL.parse(raw, playlistUrl)?.href ?? raw);
-			return new URL(absolute).pathname.toLowerCase().endsWith(".m3u8") ? localName(absolute) : absolute;
-		};
-		const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
-		const rewritten = lines.map(line => {
+		const rewritten: string[] = [];
+		for (const line of selectHlsVariant(new TextDecoder().decode(bytes).split(/\r?\n/))) {
 			const entry = line.trim();
-			if (entry === "") return line;
-			if (!entry.startsWith("#")) return checked(entry);
-			return line.replace(/URI="([^"]*)"/g, (_match, uri: string) => `URI="${checked(uri)}"`);
-		});
-		await Bun.write(path.join(dir, localNames.get(playlistUrl)!), rewritten.join("\n"));
-	}
-	return path.join(dir, master);
+			if (entry === "") {
+				rewritten.push(line);
+			} else if (!entry.startsWith("#")) {
+				rewritten.push(await localize(entry, remote));
+			} else {
+				let tag = line;
+				for (const match of line.matchAll(/URI="([^"]*)"/g)) {
+					tag = tag.replace(match[0], `URI="${await localize(match[1]!, remote)}"`);
+				}
+				rewritten.push(tag);
+			}
+		}
+		await Bun.write(dest, rewritten.join("\n"));
+		return name;
+	};
+	return path.join(dir, await localize(url, url));
 }
 
 async function fetchJson(url: string, signal: AbortSignal | undefined, deps: SocialVideoDeps): Promise<unknown> {
@@ -342,19 +385,19 @@ async function downloadRedditVideo(
 	const video = await redditVideo(post, signal, deps);
 	const dest = path.join(dir, "reddit.mp4");
 	if (video.hls_url) {
-		// Only Reddit's own media host serves the playlists and everything they name, over https, so remote metadata
-		// never picks a local file or another host. ffmpeg reads the checked local copies; `file` in the whitelist
-		// reaches only those, and every other entry is an https URL on the media host.
+		// Reddit's own media host serves the playlists and everything they name, over https, and every URL and redirect
+		// hop is checked before it is requested; ffmpeg then reads only the local copies, so it never opens the network
+		// or a file outside them. `allowed_extensions` lets it open the local key files its own copies name.
 		const playlists = await fs.mkdtemp(path.join(dir, "hls-"));
 		try {
-			const playlist = await localizeHlsPlaylist(post, mediaUrl(post, video.hls_url), playlists, signal, deps);
+			const playlist = await localizeHls(post, mediaUrl(post, video.hls_url), playlists, maxBytes, signal, deps);
 			// `-fs` stops one byte past the limit, so an oversized video is detected without writing all of it.
 			await (deps.runFfmpeg ?? runFfmpeg)(
 				[
 					"-protocol_whitelist",
-					"file,https,tls,tcp,crypto",
-					"-rw_timeout",
-					HLS_STALL_TIMEOUT_US,
+					"file,crypto",
+					"-allowed_extensions",
+					"ALL",
 					"-i",
 					playlist,
 					"-c",
