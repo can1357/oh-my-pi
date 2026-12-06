@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced allocations when preparing transcripts with many assistant turns for providers ([#18619](https://github.com/can1357/oh-my-pi/pull/18619) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
