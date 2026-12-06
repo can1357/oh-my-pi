@@ -5680,6 +5680,100 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+const UNCENSOREDLABS_SEED_BY_ID = new Map(
+	seedModels<"openai-completions">("uncensoredlabs").map(model => [model.id, model] as const),
+);
+
+function nanoUsdPerMillion(value: unknown, fallback: number): number {
+	const nano = toNumber(value);
+	return nano !== undefined && nano >= 0 ? nano / 1_000_000_000 : fallback;
+}
+
+/** Effort ladder from a `reasoning_efforts` list (`none`, `low`, `high`, `max`); without `none`/`off`, thinking stays on. */
+function mapUncensoredLabsThinking(levels: unknown[]): ThinkingConfig | undefined {
+	const efforts = parseWireEfforts(levels);
+	if (efforts.length === 0) return undefined;
+	return { mode: "effort", efforts, requiresEffort: !levels.includes("none") && !levels.includes("off") };
+}
+
+/**
+ * UncensoredLabs `/v1/models` rows report `context_length`, `max_output_tokens`,
+ * `capabilities` (`text`, `streaming`, `tools`, `images`), `reasoning_efforts`,
+ * and integer nano-USD per-million rates under `pricing.*_nano_per_million`.
+ * Any omitted field falls back to the seeded catalog row.
+ */
+function mapUncensoredLabsModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference ?? UNCENSOREDLABS_SEED_BY_ID.get(defaults.id));
+	const capabilities = Array.isArray(entry.capabilities) ? entry.capabilities : undefined;
+	const levels = Array.isArray(entry.reasoning_efforts) ? entry.reasoning_efforts : undefined;
+	const thinking = levels ? mapUncensoredLabsThinking(levels) : model.thinking;
+	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+	const compat: OpenAICompat | undefined =
+		levels !== undefined
+			? {
+					...model.compat,
+					trustExplicitThinkingOnly: true,
+					...(thinking !== undefined && {
+						reasoningDisableMode: thinking.requiresEffort ? "lowest-effort" : "none-effort",
+					}),
+				}
+			: model.compat;
+	return {
+		...model,
+		...(compat !== undefined && { compat }),
+		maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
+		reasoning: levels ? thinking !== undefined : model.reasoning,
+		thinking,
+		input: capabilities ? (capabilities.includes("images") ? ["text", "image"] : ["text"]) : model.input,
+		...(capabilities !== undefined && { supportsTools: capabilities.includes("tools") }),
+		cost: {
+			input: nanoUsdPerMillion(pricing.input_nano_per_million, model.cost.input),
+			output: nanoUsdPerMillion(pricing.output_nano_per_million, model.cost.output),
+			cacheRead: nanoUsdPerMillion(pricing.cached_nano_per_million, model.cost.cacheRead),
+			cacheWrite: 0,
+		},
+	};
+}
+
+/**
+ * UncensoredLabs model manager. Anonymous `/v1/models` serves the public
+ * catalog while a Bearer key restricts results to the key's model allowlist,
+ * so discovery is authoritative and cached per key; without live discovery the
+ * seed rows from `rules/providers/uncensoredlabs.kdl` are served.
+ */
+export function uncensoredlabsModelManagerOptions(
+	config?: SimpleProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("uncensoredlabs")!;
+	return {
+		...createOpenAICompatibleModelManagerOptions({
+			api: "openai-completions",
+			providerId: "uncensoredlabs",
+			defaultBaseUrl,
+			config,
+			skipPublishedEffortLadders: true,
+			dynamicModelsAuthoritative: true,
+			dynamicCostAuthoritative: true,
+			dynamicReasoningAuthoritative: true,
+			dynamicInputAuthoritative: true,
+			cacheProviderId: resolveModelCacheProviderId("uncensoredlabs", {
+				apiKey: config?.apiKey,
+				baseUrl: config?.baseUrl,
+			}),
+			filterModel: entry => {
+				const capabilities = Array.isArray(entry.capabilities) ? entry.capabilities : undefined;
+				return capabilities === undefined || capabilities.length === 0 || capabilities.includes("text");
+			},
+			mapModel: mapUncensoredLabsModel,
+		}),
+		staticModels: seedModels<"openai-completions">("uncensoredlabs"),
+	};
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;

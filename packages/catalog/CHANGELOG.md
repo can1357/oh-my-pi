@@ -6,6 +6,7 @@
 
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating once Codex discovery lists it
+- Added UncensoredLabs (`uncensoredlabs`) with abliterated and standard open-weight models, live model discovery from `https://uncensoredlabs.dev/v1/models`, and `/login uncensoredlabs` (`UNCENSOREDLABS_API_KEY`) ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00))
 
 ## [19.5.1] - 2026-12-11
 
