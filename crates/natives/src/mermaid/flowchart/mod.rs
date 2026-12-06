@@ -16,6 +16,7 @@ use super::{
 	ansi::{ColorMode, Theme},
 	canvas::{Canvas, DrawingCoord, RoleCanvas},
 };
+use crate::utils::Fx;
 
 pub mod bundling;
 pub mod converter;
@@ -333,10 +334,12 @@ pub struct AsciiGraph {
 	pub edges:        Vec<AsciiEdge>,
 	pub canvas:       Canvas,
 	pub role_canvas:  RoleCanvas,
-	/// Grid occupancy: which node reserved each grid cell.
-	pub grid:         HashMap<GridCoord, NodeId>,
-	pub column_width: HashMap<i32, i32>,
-	pub row_height:   HashMap<i32, i32>,
+	/// Grid occupancy: which node reserved each grid cell. Routing and every
+	/// grid-to-canvas conversion read these three maps: their keys are small
+	/// trusted integers, so they hash with Fx.
+	pub grid:         HashMap<GridCoord, NodeId, Fx>,
+	pub column_width: HashMap<i32, i32, Fx>,
+	pub row_height:   HashMap<i32, i32, Fx>,
 	pub subgraphs:    Vec<AsciiSubgraph>,
 	pub config:       AsciiConfig,
 	/// Offset applied to all drawing coords to make room for subgraph borders.

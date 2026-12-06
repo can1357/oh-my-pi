@@ -7,6 +7,9 @@ use super::{
 };
 use crate::mermaid::text::display_width;
 
+/// Route cells: hashed for each cell a search reaches.
+type CellSet = HashSet<GridCoord, crate::utils::Fx>;
+
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
 const RANK_PITCH: i32 = 4;
 
@@ -193,10 +196,10 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			let leaves_end_port = graph.edges.iter().enumerate().any(|(id, other)| {
 				id != edge && !other.path.is_empty() && other.from == to_id && other.start_dir == end
 			});
-			let separated_end: HashSet<GridCoord> = if leaves_end_port && candidate.len() >= 3 {
+			let separated_end: CellSet = if leaves_end_port && candidate.len() >= 3 {
 				path_cells(&candidate[candidate.len() - 2..]).collect()
 			} else {
-				HashSet::new()
+				CellSet::default()
 			};
 			let other_shared = path_cells(&candidate)
 				.filter(|cell| other_taken.contains(cell) && !separated_end.contains(cell))
@@ -264,8 +267,8 @@ pub fn straighten_routes(graph: &mut AsciiGraph) {
 }
 
 /// Every grid cell crossed by the routed edges other than `edge`.
-fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	for (id, other) in graph.edges.iter().enumerate() {
 		if id != edge && !other.path.is_empty() {
 			cells.extend(path_cells(&other.path));
@@ -276,8 +279,8 @@ fn all_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
 
 /// Every grid cell crossed by the routed edges that do not join the same two
 /// nodes as `edge`.
-fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	let Some(this) = graph.edges.get(edge) else {
 		return cells;
 	};
@@ -291,8 +294,8 @@ fn other_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
 
 /// Every grid cell crossed by the already-routed edges that join the same two
 /// nodes as `edge` (in either direction).
-fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> {
-	let mut cells = HashSet::new();
+fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> CellSet {
+	let mut cells = CellSet::default();
 	let Some(this) = graph.edges.get(edge) else {
 		return cells;
 	};
@@ -310,7 +313,7 @@ fn parallel_route_cells(graph: &AsciiGraph, edge: EdgeId) -> HashSet<GridCoord> 
 /// Sort key for a merged `path` against cells other routes already use:
 /// `(entirely hidden under them, shared cell count, point count)`. A hidden
 /// route draws nothing of its own, so any partly visible one beats it.
-fn route_rank(path: &[GridCoord], cells: &HashSet<GridCoord>) -> (bool, usize, usize) {
+fn route_rank(path: &[GridCoord], cells: &CellSet) -> (bool, usize, usize) {
 	let (mut total, mut shared) = (0, 0);
 	for cell in path_cells(path) {
 		total += 1;
