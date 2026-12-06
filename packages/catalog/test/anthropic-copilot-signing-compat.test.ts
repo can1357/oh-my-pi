@@ -46,6 +46,7 @@ const exceptions: Partial<ModelSpec<"anthropic-messages">>[] = [
 	{ provider: "anthropic", baseUrl: "https://api.anthropic.com" },
 	{ reasoning: false },
 	{ compat: { replayUnsignedThinking: false } },
+	{ compat: { signingEndpoint: true } },
 ];
 it.each(exceptions)("omits unsigned replay for official, non-reasoning or explicit opt-out (%p)", overrides => {
 	const { compat } = resolveModelPolicy(fixtureModel(claude, "anthropic-messages", "custom", overrides));
