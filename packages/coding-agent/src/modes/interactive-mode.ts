@@ -676,8 +676,10 @@ function formatContextTokenCount(value: number): string {
 	return formatNumber(Math.max(0, Math.round(value))).toLowerCase();
 }
 
-function hasAssistantToolCall(message: AgentMessage): boolean {
-	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
+function hasNonGoalToolCall(message: AgentMessage): boolean {
+	return (
+		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name !== "goal")
+	);
 }
 
 /** Tool-name snapshot from a persisted (user-editable) `mode_change` payload; anything but a string array is absent. */
@@ -4204,7 +4206,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (event.type === "goal_updated") {
-			if (event.state) this.#guidedGoalInterviewActive = false;
+			if (event.state) this.#endGuidedGoalInterview();
 			// Before clearing goalModeEnabled, so #exitGoalMode can still restore the previous tools.
 			if (event.state?.goal?.status === "dropped") {
 				await this.#exitGoalMode({ reason: "dropped", silent: true });
@@ -4217,8 +4219,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (event.type !== "agent_end") return;
-		if (this.#guidedGoalInterviewActive && event.messages.some(hasAssistantToolCall)) {
-			this.#guidedGoalInterviewActive = false;
+		if (this.#guidedGoalInterviewActive && event.messages.some(hasNonGoalToolCall)) {
+			this.#endGuidedGoalInterview();
 		}
 		if (this.#pendingGoalContinuationTurns > 0) {
 			this.#pendingGoalContinuationTurns--;
@@ -4350,7 +4352,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		using _hold = this.#holdModeChanges();
 		const vibeScopeAlreadySuspended = this.#vibeScopeSuspendedForSwitch;
 		this.#vibeScopeSuspendedForSwitch = false;
-		this.#guidedGoalInterviewActive = false;
+		this.#endGuidedGoalInterview(false);
 		const sessionContext = this.sessionManager.buildSessionContext();
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
@@ -4401,6 +4403,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		this.session.goalRuntime.clearAccounting();
+		if (
+			sessionContext.mode === "none" &&
+			cfgGoalEnabled.get(this.session.settings) &&
+			!this.session.restrictToolNames
+		) {
+			const interview = this.sessionManager
+				.getBranch()
+				.findLast(entry => entry.type === "custom" && entry.customType === "guided-goal-interview");
+			if (interview?.type === "custom" && interview.data === true) await this.#beginGuidedGoalInterview(false);
+		}
 		if (sessionContext.mode === "vibe") {
 			if (!preserveVibe) {
 				await this.#enterVibeMode({
@@ -5560,6 +5572,31 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	async #beginGuidedGoalInterview(persist: boolean): Promise<void> {
+		const enabledTools = this.session.getEnabledToolNames();
+		if (!enabledTools.includes("goal")) {
+			this.#goalToolAddedByMode = true;
+			await this.session.setActiveToolsByName([...enabledTools, "goal"]);
+		}
+		this.#guidedGoalInterviewActive = true;
+		this.session.goalRuntime.setCreateConfirmation(({ objective, tokenBudget }, signal) =>
+			this.showHookConfirm(
+				"Confirm goal and start working?",
+				tokenBudget === undefined ? objective : `${objective}\n\nToken budget: ${tokenBudget}`,
+				{ signal },
+			),
+		);
+		if (persist) this.sessionManager.appendCustomEntry("guided-goal-interview", true);
+	}
+
+	#endGuidedGoalInterview(persist = true): void {
+		if (persist && this.#guidedGoalInterviewActive) {
+			this.sessionManager.appendCustomEntry("guided-goal-interview", false);
+		}
+		this.#guidedGoalInterviewActive = false;
+		this.session.goalRuntime.setCreateConfirmation(undefined);
+	}
+
 	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
 		try {
 			if (this.#goalCommandBlocked()) return false;
@@ -5572,13 +5609,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				return false;
 			}
 
-			// Expose the goal tool so the interview can end with `goal create`; exit drops only the tool this added.
-			const enabledTools = this.session.getEnabledToolNames();
-			if (!enabledTools.includes("goal")) {
-				this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...enabledTools, "goal"]);
-			}
-			this.#guidedGoalInterviewActive = true;
+			// Expose the goal tool so the interview can end with a confirmed `goal create`.
+			await this.#beginGuidedGoalInterview(true);
 
 			// The kickoff is a hidden message queued behind an in-flight run; the interview is a normal conversation.
 			const marker = "\uFFFC";
@@ -5607,7 +5639,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			return true;
 		} catch (error) {
-			this.#guidedGoalInterviewActive = false;
+			this.#endGuidedGoalInterview();
 			this.showError(errorMessage(error));
 			return false;
 		}

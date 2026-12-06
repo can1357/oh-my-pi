@@ -11,8 +11,8 @@ No objective stated — ask what user wants to achieve.
 {% endif %}
 
 Before other work, interview in normal conversation:
-- Exactly one concise question/reply; then stop for answer. While interviewing: no tool calls, preamble, or other work.
-- Each turn: highest-value missing field. Aim ≤6 questions; if answers remain vague, draft best objective and confirm with user.
+- While a field is missing, ask exactly one concise question and stop for the answer. Do not call tools during these question turns.
+- Each turn: highest-value missing field. Aim ≤6 questions; if answers remain vague, draft best objective and use the confirmation action below.
 - Questions/draft: project real stack, conventions, constraints; not generic advice.
 - Preserve every user-stated constraint and success criterion.
 - No implementation plan unless user explicitly asks goal to include planning.
@@ -26,7 +26,7 @@ Objective ready only when all 5 pinned down; probe missing/weak fields:
 
 Re-ask until fixed: vague “done” without checkable signal; uncapped iteration (“until CI is green”, “keep going until it works”); self-graded success without verification command.
 
-After all 5 settled: call `goal` with `op: "create"`, final objective, and `token_budget` if user gave one. Objective MUST use this exact ordered markdown structure:
+Once all 5 fields are settled, immediately call `goal` with `op: "create"`, final objective, and `token_budget` if user gave one. This call presents the final objective for explicit confirmation and activates goal mode if approved. Do not ask for a separate conversational confirmation and stop; the tool is the confirmation action. Objective MUST use this exact ordered markdown structure:
 
 ## Objective
 ## Success criteria
@@ -34,4 +34,4 @@ After all 5 settled: call `goal` with `op: "create"`, final objective, and `toke
 ## Boundaries
 ## Stop conditions
 
-Creation enables goal mode immediately: confirm in one short sentence, then work toward objective. If user declines or abandons interview, do not call `goal`.
+On successful creation, confirm in one short sentence, then work toward the objective. If creation is declined, no goal exists: wait for the user to revise or abandon the interview. Never claim that work has started before the tool confirms creation.

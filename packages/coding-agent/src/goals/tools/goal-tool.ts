@@ -78,7 +78,7 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 	async execute(
 		_toolCallId: string,
 		params: GoalToolInput,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GoalToolDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<GoalToolDetails>> {
@@ -89,7 +89,12 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 
 		let response: GoalToolResponse;
 		if (params.op === "create") {
-			const created = await runtime.createGoal(validateCreateParams(params));
+			const created = await runtime.createGoalFromTool(validateCreateParams(params), signal);
+			if (!created) {
+				throw new ToolError(
+					"Goal creation declined. No goal was created; wait for the user to revise or abandon the interview.",
+				);
+			}
 			response = buildGoalToolResponse(created.goal);
 		} else if (params.op === "get") {
 			const state = this.#session.getGoalModeState?.();
