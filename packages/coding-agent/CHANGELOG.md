@@ -10,6 +10,10 @@
 
 - The `bash` tool now tells the model whether named services outlive the session: interactive sessions say a service stops when the omp process that started it exits and offer `persist: true` only for servers the user needs afterwards; print, RPC and ACP sessions say services keep running until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added
