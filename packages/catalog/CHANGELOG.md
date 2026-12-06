@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the native `subq` provider: Savant chat models on OpenAI Chat Completions, Snap decision models on the new `subq-systemone` judgment wire, key-scoped roster discovery, and `/login subq` API-key validation against the Decisions endpoint
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

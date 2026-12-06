@@ -51,6 +51,10 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// OpenRouter's keyed roster is the set of models the key's workspace
 	// guardrails allow, and discovery is authoritative.
 	openrouter: true,
+	// SubQ's /v1/models lists the models one key may call and discovery is
+	// authoritative, so a shared namespace would serve the previous key's
+	// pruned roster to the next key for the full TTL.
+	subq: true,
 	// A Modal proxy token is workspace-scoped and the roster is the endpoints it
 	// may call, so a shared namespace would serve one workspace's ids to another.
 	modal: true,
@@ -224,6 +228,15 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
+		}
+		case "subq": {
+			// The Decisions and Chat rosters are issued per key, and discovery is
+			// authoritative. Hash both the credential and the discovery endpoint
+			// so switching either re-runs discovery instead of serving the
+			// previous key's pruned rows for the full TTL.
+			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+			return `subq:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		// Per-key rosters (Otari: one workspace's enabled models; Bifrost: one
 		// virtual key's allowed models; Refuseless: one account's private models

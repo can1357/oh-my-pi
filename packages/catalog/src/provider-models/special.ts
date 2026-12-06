@@ -6,6 +6,7 @@ import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/c
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
+import { fetchSubqModels } from "../discovery/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 
 import {
@@ -16,6 +17,7 @@ import {
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
 import type { ModelManagerOptions } from "../model-manager";
+import type { ModelManagerConfig } from "./descriptor-types";
 import { getBundledModel } from "../models";
 import type { Api, FetchImpl, Model, ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
@@ -461,6 +463,26 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 		providerId: "nace",
 		cacheProviderId: resolveModelCacheProviderId("nace"),
 		staticModels: seedModels<"nace-systemone">("nace"),
+	};
+}
+
+/**
+ * SubQ serves both chat Savant rows and judge Snap rows. Discovery classifies
+ * each id by family; the authored rows keep the picker populated before a key
+ * resolves and after `/v1/models` is unreachable.
+ */
+export function subqModelManagerOptions(config: ModelManagerConfig = {}): ModelManagerOptions<Api> {
+	const { apiKey, fetch } = config;
+	return {
+		providerId: "subq",
+		cacheProviderId: resolveModelCacheProviderId("subq", { apiKey }),
+		staticModels: seedModels<Api>("subq"),
+		...(apiKey
+			? {
+					dynamicModelsAuthoritative: true,
+					fetchDynamicModels: signal => fetchSubqModels({ apiKey, signal, fetch }),
+				}
+			: undefined),
 	};
 }
 
