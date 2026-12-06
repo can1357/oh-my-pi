@@ -518,8 +518,8 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					setRpcSessions(event.sessions);
 					break;
 				case "overlay": {
-					if (event.windowId !== windowId) break;
 					if (event.action === "open") {
+						if (event.windowId !== windowId) break;
 						void openOverlayOwner();
 					} else {
 						const current = sessionRef.current;
