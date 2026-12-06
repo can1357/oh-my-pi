@@ -1,5 +1,5 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import { AUTO_THINKING, parseThinkingLevel } from "../thinking/levels";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, parseThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { type ModelSpeed, parseModelSpeed } from "./service-tier";
 
@@ -102,6 +102,16 @@ export function formatModelSelectorValue(selector: string, thinkingLevel: Config
 	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit ? `${selector}:${thinkingLevel}` : selector;
 }
 
+/**
+ * {@link formatModelSelectorValue} as people read it: `openai/gpt-5.5 · high`. An unset or `inherit`
+ * effort shows the model alone.
+ */
+export function formatModelSelectorLabel(selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
+	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit
+		? `${selector} · ${getConfiguredThinkingLevelMetadata(thinkingLevel).label}`
+		: selector;
+}
+
 /** Bare slug (`cerebras`) or tiered/regional slug (`google-ai-studio/priority`, `google-vertex/global/flex`). */
 const UPSTREAM_ROUTING_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
 
@@ -124,4 +134,32 @@ export function splitUpstreamRouting(pattern: string): { base: string; upstream:
 	if (!UPSTREAM_ROUTING_SLUG.test(upstream)) return undefined;
 	const trailing = colon === -1 ? "" : rest.slice(colon);
 	return { base: pattern.slice(0, at) + trailing, upstream };
+}
+
+/** A selector's model, explicit effort and `@upstream` routing, as {@link parseRoutedModelString} reads them. */
+export interface RoutedModelString {
+	provider: string;
+	id: string;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The `@<slug>` routing split off the id; undefined for a literal or unrouted id. */
+	upstream: string | undefined;
+}
+
+/**
+ * Parse a model selector with its effort and `@upstream` routing. A proven literal id
+ * (`options.isLiteralModelId`) wins over routing, so `google-vertex/claude-opus-4-8@default` stays one id
+ * when the catalog has it; otherwise a trailing `@<slug>` is split off before the effort, in either
+ * authored order (`…@cerebras:high`, `…:high@cerebras`).
+ */
+export function parseRoutedModelString(
+	modelStr: string,
+	options?: ModelStringParseOptions,
+): RoutedModelString | undefined {
+	const trimmed = modelStr.trim();
+	const literal = parseModelString(trimmed, options);
+	if (literal && options?.isLiteralModelId?.(literal.provider, literal.id)) return { ...literal, upstream: undefined };
+	const routing = splitUpstreamRouting(trimmed);
+	if (!routing) return literal ? { ...literal, upstream: undefined } : undefined;
+	const parsed = parseModelString(routing.base.trim(), options);
+	return parsed ? { ...parsed, upstream: routing.upstream } : undefined;
 }
