@@ -376,6 +376,9 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
+const UNKNOWN_LOCAL_BINDING: &str =
+	"\nLocal binding identity unavailable; no function frame inferred.";
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -401,18 +404,28 @@ fn attach_annotations(
 		let target = direct.or(inline);
 		if let Some(index) = target {
 			let row = &mut rows[index];
-			row.annotations
-				.get_or_insert_with(Vec::new)
-				.push(watch.clone());
+			let annotations = row.annotations.get_or_insert_with(Vec::new);
+			// Each execution of one setter binds anew (a command prefix per run, a
+			// function body per subshell); the row shows its latest value per
+			// variable. Watches are in setter order, so the last one wins.
+			if let Some(shown) = annotations
+				.iter_mut()
+				.find(|shown| shown.name == watch.name && shown.scope == watch.scope)
+			{
+				shown.clone_from(watch);
+			} else {
+				annotations.push(watch.clone());
+			}
 			if watch.scope.as_deref() == Some("local")
 				&& watch
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
 			{
-				row.detail
-					.get_or_insert_with(String::new)
-					.push_str("\nLocal binding identity unavailable; no function frame inferred.");
+				let detail = row.detail.get_or_insert_with(String::new);
+				if !detail.contains(UNKNOWN_LOCAL_BINDING) {
+					detail.push_str(UNKNOWN_LOCAL_BINDING);
+				}
 			}
 		} else if let Some(unit) = source.unit(key.unit as usize) {
 			let span = analysis.spans.get(&key).copied();

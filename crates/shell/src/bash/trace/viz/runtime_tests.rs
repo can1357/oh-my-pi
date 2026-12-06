@@ -674,6 +674,34 @@ async fn dynamic_local_setter_does_not_invent_binding_ownership_from_function_en
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repeated_setter_runs_annotate_their_row_once_with_the_latest_value() {
+	let shell = Shell::new(None);
+	let script = "for i in 1 2 3; do native_viz_env=$i true; done; native_viz_g() { \
+	              native_viz_sub=$1; }; (native_viz_g a); (native_viz_g b)";
+	let trace = run(&shell, script).await;
+	let live = present(&trace, &Options::default());
+	let named = |list: &[&Value], name: &str| -> Vec<String> {
+		list
+			.iter()
+			.filter(|watch| watch["name"] == name)
+			.map(|watch| watch["value"].as_str().unwrap().to_owned())
+			.collect()
+	};
+	let watches: Vec<&Value> = live["watches"].as_array().unwrap().iter().collect();
+	assert_eq!(named(&watches, "native_viz_env"), ["1", "2", "3"], "each run binds anew");
+	assert_eq!(named(&watches, "native_viz_sub"), ["a", "b"], "each subshell binds anew");
+	let annotations: Vec<&Value> = live["rows"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|row| row["annotations"].as_array())
+		.flatten()
+		.collect();
+	assert_eq!(named(&annotations, "native_viz_env"), ["3"]);
+	assert_eq!(named(&annotations, "native_viz_sub"), ["b"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn local_eval_literal_child_uses_actual_origin_and_native_node_ids() {
 	let shell = Shell::new(None);
 	let script = "eval 'child=inside; printf \"%s\\n\" \"$child\"'";
