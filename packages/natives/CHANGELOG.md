@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit ([#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 
 ## [19.4.6] - 2026-12-06
 
