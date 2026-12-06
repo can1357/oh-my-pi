@@ -855,6 +855,122 @@ it("keeps a late stop pass and end on the older loop's history", async () => {
 	expect(f.events.filter(event => event.kind === "end")).toContainEqual(end(TARGET, true));
 });
 
+it("keeps a late stop pass on the older loop's history when the newer loop starts without a prompt", async () => {
+	const messagesAtStop: string[][] = [];
+	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
+		onStop: messages =>
+			messagesAtStop.push(messages.filter(message => message.role === "assistant").map(assistantText)),
+	});
+	const checkEntered = Promise.withResolvers<void>();
+	const checkRelease = gate<void>(undefined);
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
+		checkEntered.resolve();
+		await checkRelease.promise;
+		return { continuationScheduled: false, automaticContinuationBlocked: true };
+	});
+	const newerEnd = Promise.withResolvers<void>();
+	cleanups.push(
+		f.session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.messages.some(message => assistantText(message) === NEXT)) {
+				newerEnd.resolve();
+			}
+		}),
+	);
+
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<void> | undefined;
+	try {
+		await reached(checkEntered.promise, "the older loop's compaction check");
+		await reached(turn, "the older core loop");
+		// A loop started at the core admits no prompt, so only the run epoch tells this pass it was overtaken.
+		next = f.session.agent.prompt("Answer a new user request.");
+		await reached(newerEnd.promise, "the newer core reply's end");
+	} finally {
+		checkRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+
+	expect(messagesAtStop).toEqual([[TARGET]]);
+});
+
+const bashNote = {
+	output: "note",
+	exitCode: 0,
+	cancelled: false,
+	truncated: false,
+	totalLines: 1,
+	totalBytes: 4,
+	outputLines: 1,
+	outputBytes: 4,
+};
+
+it("keeps a stop pass off the history a newer prompt's setup writes", async () => {
+	const seen: Array<{ roles: string[]; liveRoles: string[]; replies: string[] }> = [];
+	const stopped = Promise.withResolvers<void>();
+	const f = await setup(
+		[
+			() => {
+				// A user's bash result recorded while the loop streams waits for the next prompt's setup.
+				f.session.recordBashResult("echo note", bashNote);
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		"observe",
+		{
+			onStop: messages => {
+				seen.push({
+					roles: messages.map(message => message.role),
+					liveRoles: f.session.agent.state.messages.map(message => message.role),
+					replies: messages.filter(message => message.role === "assistant").map(assistantText),
+				});
+				stopped.resolve();
+			},
+		},
+	);
+	const checkEntered = Promise.withResolvers<void>();
+	const checkRelease = gate<void>(undefined);
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
+		checkEntered.resolve();
+		await checkRelease.promise;
+		return { continuationScheduled: false };
+	});
+	// Hold the newer prompt after its setup flushed the bash result, before its loop starts.
+	const setupEntered = Promise.withResolvers<void>();
+	const setupRelease = gate<void>(undefined);
+	const prePrompt = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+	vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async function (
+		this: SessionMaintenance,
+		...args
+	) {
+		setupEntered.resolve();
+		await setupRelease.promise;
+		return prePrompt.apply(this, args);
+	});
+
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	try {
+		await reached(checkEntered.promise, "the older loop's compaction check");
+		next = f.session.prompt("Answer a new user request.");
+		await reached(setupEntered.promise, "the newer prompt's setup");
+		checkRelease.resolve();
+		await reached(stopped.promise, "the older loop's stop pass");
+	} finally {
+		checkRelease.resolve();
+		setupRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+
+	expect(seen).toHaveLength(1);
+	// The newer prompt's setup had already written the bash result when the older pass ran.
+	expect(seen[0]?.liveRoles).toContain("bashExecution");
+	expect(seen[0]?.roles).not.toContain("bashExecution");
+	expect(seen[0]?.replies).toEqual([TARGET]);
+});
+
 function holdSoftCompaction() {
 	const started = Promise.withResolvers<void>();
 	const finish = gate<void>(undefined);

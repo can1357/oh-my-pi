@@ -871,6 +871,8 @@ interface StopContext {
 	readonly lastAssistantMessage: AssistantMessage | undefined;
 	readonly generation: number;
 	readonly turnId: number;
+	/** `#promptSequence` at the loop's `agent_end`; see {@link AgentSession} `#ownsLiveHistory`. */
+	readonly promptSequence: number;
 }
 
 type RoutedStop = StopContext & { route: StopRoute };
@@ -1315,6 +1317,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
+	/** The prompt sequence a loop's own compaction continuation took when admitted; it is no newer prompt. */
+	#ownContinuation: { readonly loopEpoch: number; readonly promptSequence: number } | undefined;
 	/** Core ends already handed to {@link #endLoop}, including ends overtaken by a new loop. */
 	#settledAgentEnds = new WeakSet<AgentEndEvent>();
 	#sessionStopPasses = new WeakSet<AgentEndEvent>();
@@ -4997,7 +5001,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const loopEpoch = this.#runEpoch;
 		const generation = this.#promptGeneration;
 		// The next loop appends to the same array while this loop's maintenance can still be running.
-		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
+		const endSnapshot = {
+			messages: [...this.agent.state.messages],
+			turnId: Math.max(0, this.#turnIndex - 1),
+			promptSequence: this.#promptSequence,
+		};
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
@@ -5014,7 +5022,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
-				const messages = loopEpoch === this.#runEpoch ? [...this.agent.state.messages] : endSnapshot.messages;
+				const messages = this.#ownsLiveHistory(loopEpoch, endSnapshot.promptSequence)
+					? [...this.agent.state.messages]
+					: endSnapshot.messages;
 				try {
 					if (!this.#sessionStopPasses.has(event)) {
 						const lastAssistantMessage = event.messages.findLast(
@@ -5024,6 +5034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							generation,
 							lastAssistantMessage,
 							turnId: endSnapshot.turnId,
+							promptSequence: endSnapshot.promptSequence,
 							route: "maintenance-failed",
 						});
 					}
@@ -5455,7 +5466,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (
 		event: AgentEvent,
-		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+		endSnapshot?: { messages: AgentMessage[]; turnId: number; promptSequence: number },
 	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
@@ -5861,7 +5872,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
 			this.#lastAssistantMessage = undefined;
-			const stopContext = { generation: eventPromptGeneration, lastAssistantMessage: msg, turnId };
+			const stopContext = {
+				generation: eventPromptGeneration,
+				lastAssistantMessage: msg,
+				turnId,
+				promptSequence: endSnapshot.promptSequence,
+			};
 			const endLoop = (options: { continuing: true }) =>
 				this.#endLoop(event, activeMessages, loopEpoch, {
 					...options,
@@ -6556,6 +6572,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAutoContinuePrompt(generation: number): boolean {
+		// The continuation belongs to the loop whose maintenance scheduled it.
+		const loopEpoch = this.#runEpoch;
 		const continuePrompt = async () => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
@@ -6577,6 +6595,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				{
 					skipPostPromptRecoveryWait: true,
 					prependMessages: eagerNudges.length > 0 ? eagerNudges : undefined,
+					onPromptAdmitted: () => {
+						this.#ownContinuation = { loopEpoch, promptSequence: this.#promptSequence };
+					},
 				},
 			);
 		};
@@ -6987,6 +7008,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		ended?.resolve();
 	}
 
+	/**
+	 * Whether a stop of the loop that ended at `loopEpoch` and `promptSequence` still owns the live history: no
+	 * newer loop started, and no newer prompt was admitted, whose setup can write to that history before its loop
+	 * starts. The loop's own compaction continuation, admitted next with no other prompt between, is no newer prompt.
+	 */
+	#ownsLiveHistory(loopEpoch: number, promptSequence: number): boolean {
+		if (loopEpoch !== this.#runEpoch) return false;
+		if (promptSequence === this.#promptSequence) return true;
+		const own = this.#ownContinuation;
+		return (
+			own?.loopEpoch === loopEpoch &&
+			own.promptSequence === this.#promptSequence &&
+			own.promptSequence === promptSequence + 1
+		);
+	}
+
 	#queueStopPass(event: AgentEndEvent, messages: AgentMessage[], loopEpoch: number, stop: RoutedStop): Promise<void> {
 		return this.#stopLoops.run(() => this.#runStopPass(event, messages, loopEpoch, stop));
 	}
@@ -7053,10 +7090,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionStopPasses.add(event);
 		const refused = continuation === "refused" || superseded;
 		const promptSequence = this.#promptSequence;
-		// While its loop is the current one, a pass reads the live history, which a compaction during the settle may
-		// have replaced; a newer prompt's messages enter that history only once its own loop starts. A superseded
-		// pass reads the history captured for its loop.
-		const stopMessages = superseded ? messages : this.agent.state.messages;
+		// A pass that owns the live history reads it, so it sees a compaction during the settle. Once a newer loop or
+		// prompt took over, it reads the history captured for its loop.
+		const stopMessages =
+			!superseded && this.#ownsLiveHistory(loopEpoch, options.promptSequence) ? this.agent.state.messages : messages;
 		const result = await this.#extensionRunner.emitSessionStop(
 			{
 				messages: stopMessages,
