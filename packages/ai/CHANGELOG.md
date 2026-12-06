@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/login uncensoredlabs` API-key login (validated against `https://uncensoredlabs.dev/v1/models`) and `UNCENSOREDLABS_API_KEY` environment lookup ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

@@ -98,6 +98,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"modal",
 	"refuseless",
 	"verda",
+	"uncensoredlabs",
 ]);
 /**
  * Providers whose authored seed is the complete documented fallback
