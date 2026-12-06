@@ -8,6 +8,7 @@
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
 - Fixed the daemon staying on an old build after an upgrade when tool steps were open at session start: a newer session now keeps retrying the upgrade with backoff while its connection lives, and deferred upgrades are logged ([#21943](https://github.com/can1357/oh-my-pi/issues/21943))
 - Fixed `omp worktree clear` failing for unprivileged users on retained overlayfs workspaces whose mount was already gone ([#21749](https://github.com/can1357/oh-my-pi/issues/21749))
+- On Linux, the default `power.sleepPrevention: "idle"` now lets displays lock and power off during a turn while holding a `login1` `sleep` inhibitor that may also block manual suspend ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners))
 
 ## [19.4.6] - 2026-12-06
 
