@@ -8,7 +8,7 @@
 
 ### Changed
 
-- The `bash` tool now tells the model whether named services outlive the session and how to keep a needed server running ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
+- The `bash` tool now tells the model whether named services outlive the session: interactive sessions say a service stops when the omp process that started it exits and offer `persist: true` only for servers the user needs afterwards; print, RPC and ACP sessions say services keep running until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

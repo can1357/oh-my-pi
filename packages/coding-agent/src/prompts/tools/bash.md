@@ -17,7 +17,7 @@ Long-lived services:
 {% if servicesPersist %}
 - Services keep running after this session ends, until stopped.
 {% else %}
-- Services stop when the last omp session in this project exits; to keep a server the user needs afterwards, pass `persist: true` (outside a service: `nohup cmd > /tmp/x.log 2>&1 &`).
+- Services stop when this omp process exits, even while other omp sessions stay open. Pass `persist: true` ONLY for a server the user needs after that.
 {% endif %}
 - `notify` (regex) sends each matching output line as a follow-up while the service runs.
 - `o2ctl services add <name> <pid|%job>` adopts a job you intentionally backgrounded. NEVER adopt another tool's self-managed daemon.

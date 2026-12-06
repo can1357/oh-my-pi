@@ -28,11 +28,11 @@ it("tells the model whether named services outlive the session, following launch
 		settings,
 	} as unknown as ToolSession);
 
-	// Interactive default: the broker stops session services once the last omp process exits.
+	// Interactive default: a session service lives on the starting omp process's lease.
 	const sessionScoped = tool.description;
-	expect(sessionScoped).toContain("Services stop when the last omp session in this project exits");
-	expect(sessionScoped).toContain("pass `persist: true`");
-	expect(sessionScoped).toContain("nohup cmd > /tmp/x.log 2>&1 &");
+	expect(sessionScoped).toContain("Services stop when this omp process exits");
+	expect(sessionScoped).toContain("Pass `persist: true` ONLY for a server the user needs after that.");
+	expect(sessionScoped).not.toContain("nohup cmd");
 
 	// Print, RPC and ACP hosts turn it on: services run until stopped.
 	cfgLaunchPersist.override(settings, true);
@@ -130,7 +130,7 @@ it.each([
 		await withServiceBash(async (bash, opens) => {
 			const result = await bash.execute("start-web", { command: "sleep 600", name: "web", persist });
 			expect(result.details?.service?.name).toBe("web");
-			// A persistent service holds no lease of this process, so the last omp session exiting leaves it running.
+			// A persistent service holds no lease of this process, so this omp process exiting leaves it running.
 			expect(opens.map(request => ({ hold: request.policy?.hold, lease: request.lease }))).toEqual([
 				{ hold, lease },
 			]);

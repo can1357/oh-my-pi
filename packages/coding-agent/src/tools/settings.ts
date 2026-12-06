@@ -932,10 +932,10 @@ export const cfgLaunchEnabled = register({
 	},
 });
 
-// A service normally ends with the last omp process in its project: the broker shuts
-// down once no client remains and stops every non-persistent service. Print, RPC and
-// ACP hosts override this on: their caller outlives the omp process and uses the
-// servers a run left running.
+// Off: a service is held on the lease of the omp process that started it, which its
+// daemon connection carries, and stops once that process exits, even while other omp
+// processes in the project keep running. Print, RPC and ACP hosts override this on:
+// their caller outlives the omp process and uses the servers a run left running.
 export const cfgLaunchPersist = register({
 	id: "launch.persist",
 	type: "boolean",

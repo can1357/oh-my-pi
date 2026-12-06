@@ -605,7 +605,7 @@ export interface BashToolInput {
 	name?: string;
 	ready?: ServiceReady;
 	/**
-	 * With `name`: hold the service until stopped, past the last omp session in the project, as
+	 * With `name`: hold the service until stopped instead of on this omp process's lease, as
 	 * `launch.persist` holds every service; otherwise that setting decides.
 	 */
 	persist?: boolean;
