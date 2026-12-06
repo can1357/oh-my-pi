@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { ModelSelectionTier } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -42,6 +43,7 @@ async function writeSubagent(
 	messages: Message[],
 	agent?: string,
 	parentToolCallId?: string,
+	modelSelectionTier?: ModelSelectionTier,
 ): Promise<string> {
 	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
 	const manager = await SessionManager.open(file, undefined, undefined, {
@@ -55,6 +57,7 @@ async function writeSubagent(
 		tools: ["read", "yield"],
 		agent,
 		parentToolCallId,
+		modelSelectionTier,
 	});
 	for (const message of messages) manager.appendMessage(message);
 	await manager.close();
@@ -135,7 +138,7 @@ describe("restoreSession (omp --restore)", () => {
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
-		await writeSubagent(mainFile, cwd, "Cut", cutOff, "scout");
+		await writeSubagent(mainFile, cwd, "Cut", cutOff, "scout", undefined, "agent-frontmatter");
 		await writeSubagent(mainFile, cwd, "Done", finished);
 		const killed = await writeSubagent(mainFile, cwd, "Killed", cutOff);
 		await Bun.write(getAgentTombstonePath(killed), "");
@@ -173,6 +176,8 @@ describe("restoreSession (omp --restore)", () => {
 			restore: true,
 			message: "Cut task",
 			softRequestBudget: 100,
+			// The resumed turn reports the selection source the spawn recorded.
+			modelSelectionTier: "agent-frontmatter",
 		});
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });

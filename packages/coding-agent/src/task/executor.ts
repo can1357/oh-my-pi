@@ -5964,6 +5964,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+				modelSelectionTier: options.modelSelectionTier,
 				resolvedModel: progress.resolvedModel,
 				...(perCallModelGrants
 					? {
