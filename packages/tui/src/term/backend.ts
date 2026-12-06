@@ -1477,6 +1477,8 @@ export class TermBackend {
 			// An internal replay starts at row zero. Keep a dock that already reached the bottom
 			// there even if the replacement transcript is short, unless the replay releases it (a dismissed
 			// panel). A display reset discards the pin.
+			// A replay this frame already owes releases the dock itself.
+			if (release && replay) this.#unpin = true;
 			const pinned = !resized && pin.bottom && (!replay || (dockRows > 0 && !this.#unpin));
 			const bottom = pinned || below + written + natural >= height;
 			// History written under a viewport at the bottom scrolls it: the rows it covered shrink by as much.

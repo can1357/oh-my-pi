@@ -882,9 +882,10 @@ export class BtwController {
 	}
 
 	#hideInline(): void {
-		if (!this.#visible) return this.ctx.shell.dock.slot("btw").clear();
+		const wasVisible = this.#visible;
 		this.#visible = false;
-		this.ctx.shell.dismissDock("btw");
+		if (wasVisible) this.ctx.shell.dismissDock("btw");
+		else this.ctx.shell.dock.slot("btw").clear();
 	}
 
 	#createNote(record: BtwHistoryRecord, folded: boolean): BtwNoteView {
