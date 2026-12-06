@@ -1699,6 +1699,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
@@ -1777,6 +1778,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			const bound = rangeBound(range);
 			if (rangeStart >= totalFileLines) {
+				skippedRanges++;
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
@@ -1862,7 +1864,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
 			raw: rawSelector || undefined,
 		};
-		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
+		if (notices.length > 0) {
+			const notice = notices.join("\n");
+			const allRangesSkipped = skippedRanges === ranges.length;
+			outputText = allRangesSkipped && fileSize > 0 ? notice : appendReadNotice(outputText, notice, details);
+		}
 		return { outputText, columnCut: cuts.cut, details };
 	}
 
@@ -2865,7 +2871,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						};
 						const notice = `Line ${requestedStart + 1} is beyond end of file (${totalFileLines} lines total). ${suggestion}`;
 						return toolResult(boundsDetails)
-							.text(appendReadNotice("", notice, boundsDetails))
+							.text(fileSize > 0 ? notice : appendReadNotice("", notice, boundsDetails))
 							.done();
 					}
 
