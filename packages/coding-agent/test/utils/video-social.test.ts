@@ -541,6 +541,8 @@ describe("resolveSocialVideo", () => {
 		expect(redirected.requests).toContain("https://video.twimg.com/moved.mp4");
 		expect(redirected.requests).not.toContain("http://127.0.0.1/secret.mp4");
 		expect(await fs.readdir(dir)).toEqual([]);
+		// A refusal is final: the download does not back off and request the same media again.
+		expect(redirected.requests.filter(url => url === "https://video.twimg.com/high.mp4")).toHaveLength(1);
 	});
 
 	it("keeps ffmpeg off the network for an HLS remux", async () => {

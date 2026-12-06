@@ -64,6 +64,12 @@ async function writeResponseBody(
 /** Thrown by {@link downloadFile} when the payload exceeds `maxBytes`; the partial file is already removed. */
 export class DownloadTooLargeError extends Error {}
 
+/**
+ * Thrown by a {@link DownloadFileOptions.fetch} implementation that refuses a request before sending it (a URL or
+ * redirect outside what the caller allows). {@link downloadFile} never retries it: the same request is refused again.
+ */
+export class DownloadRefusedError extends Error {}
+
 /** Options for {@link downloadFile}. */
 export interface DownloadFileOptions {
 	signal?: AbortSignal;
@@ -100,7 +106,8 @@ export async function readPrefix(body: ReadableStream<Uint8Array>, limit: number
 
 /**
  * Download a tool asset without handing the streaming Response to Bun.write.
- * Transient failures (5xx, 408, 429, network errors) are retried within `timeoutMs`.
+ * Transient failures (5xx, 408, 429, network errors) are retried within `timeoutMs`; a {@link DownloadRefusedError}
+ * from the `fetch` implementation fails at once.
  */
 export async function downloadFile(url: string, dest: string, options: DownloadFileOptions = {}): Promise<void> {
 	const { signal, timeoutMs = TOOL_DOWNLOAD_TIMEOUT_MS, onProgress, maxBytes, fetch = globalThis.fetch } = options;
@@ -126,6 +133,7 @@ export async function downloadFile(url: string, dest: string, options: DownloadF
 			maxAttempts: 4,
 			maxDelayMs: 8_000,
 			fetch: fetchBounded,
+			shouldRetryError: error => !(error instanceof DownloadRefusedError),
 		});
 		if (!response.ok) {
 			throw new Error(`Failed to download: ${response.status}`);

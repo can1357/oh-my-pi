@@ -375,6 +375,11 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 */
 	shouldRetryResponse?: (response: Response, bodyText: string, attempt: number) => boolean | Promise<boolean>;
 	/**
+	 * Optional retry gate for errors the `fetch` implementation throws. Return `false` for a deterministic
+	 * refusal (for example a request the transport declined to send) so it fails at once instead of backing off.
+	 */
+	shouldRetryError?: (error: Error, attempt: number) => boolean;
+	/**
 	 * Bun extension forwarded verbatim to the underlying `fetch` call. `false`
 	 * disables Bun's native ~300s pre-response timeout (callers that own a
 	 * configurable first-event/idle watchdog or an external `AbortSignal`
@@ -406,6 +411,7 @@ export async function fetchWithRetry(
 		defaultDelayMs,
 		prepareInit,
 		shouldRetryResponse,
+		shouldRetryError,
 		fetch: fetchImpl = fetch,
 		timeout = false,
 		...baseInit
@@ -434,7 +440,7 @@ export async function fetchWithRetry(
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
 			const wrapped = wrapNetworkError(error);
-			if (attempt + 1 >= maxAttempts) throw wrapped;
+			if (attempt + 1 >= maxAttempts || shouldRetryError?.(wrapped, attempt) === false) throw wrapped;
 			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
 			continue;
 		}

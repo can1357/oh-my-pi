@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl } from "../blob-broker/uploader-runtime";
-import { DownloadTooLargeError, downloadFile, readPrefix } from "../downloads/file";
+import { DownloadRefusedError, DownloadTooLargeError, downloadFile, readPrefix } from "../downloads/file";
 import { ToolError } from "../tools/tool-errors";
 import { parseXUrl, xHandle } from "../web/x";
 import { readUrlHref } from "../tools/details/fetch";
@@ -162,11 +162,12 @@ function mediaUrl(post: SocialVideoPost, raw: string): string {
 	try {
 		url = new URL(raw);
 	} catch {
-		throw new Error(`the post names an invalid media URL: ${raw}`);
+		throw new DownloadRefusedError(`the post names an invalid media URL: ${raw}`);
 	}
 	const hosts = MEDIA_HOSTS[post.platform];
 	if (url.protocol !== "https:" || !Object.hasOwn(hosts, url.hostname.toLowerCase())) {
-		throw new Error(`the post names media outside ${Object.keys(hosts).join(", ")}: ${url.host}`);
+		// A refusal, not a transient failure: the download that hits it must not retry the same URL.
+		throw new DownloadRefusedError(`the post names media outside ${Object.keys(hosts).join(", ")}: ${url.host}`);
 	}
 	return url.href;
 }
@@ -196,7 +197,7 @@ async function fetchMediaFollowing(
 		const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
 		if (location === null) return { response, url: current };
 		await response.body?.cancel().catch(() => undefined);
-		if (hops >= MAX_MEDIA_REDIRECTS) throw new Error(`the media of ${post.url} redirects too many times`);
+		if (hops >= MAX_MEDIA_REDIRECTS) throw new DownloadRefusedError(`the media of ${post.url} redirects too many times`);
 		current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
 	}
 }
