@@ -3007,14 +3007,20 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleLoopCommand(args = ""): Promise<string | undefined> {
-		if (this.loopModeEnabled) {
-			this.disableLoopMode();
-			return undefined;
-		}
 		const parsed = parseLoopArgs(args);
 		if (typeof parsed === "string") {
 			this.showError(parsed);
 			return undefined;
+		}
+		if (this.loopModeEnabled) {
+			// `/loop <prompt>` on an active loop replaces its prompt (typed input only steers it);
+			// a bare `/loop` turns the loop off.
+			if (!parsed.prompt) {
+				this.disableLoopMode();
+				return undefined;
+			}
+			this.setLoopPrompt(parsed.prompt);
+			return parsed.prompt;
 		}
 		this.#enableLoopMode(parsed.limit, parsed.condition, Boolean(parsed.prompt));
 		// The dispatcher submits an inline prompt as the first iteration, like typing it after enabling.

@@ -287,10 +287,11 @@ export function isNameClaimedByAuthoredSkill(name: string): boolean {
 
 /**
  * Loads the skill an explicit `--skill <path>` names: a skill directory holding `SKILL.md`,
- * a `SKILL.md` file (its directory is loaded), or a skills root. A missing path is a warning.
+ * a `SKILL.md` file (its directory is loaded), or a skills root, resolved against `cwd`.
+ * A missing path is a warning.
  */
-export async function loadSkillPath(skillPath: string): Promise<LoadSkillsResult> {
-	const resolved = path.resolve(skillPath);
+export async function loadSkillPath(skillPath: string, cwd: string): Promise<LoadSkillsResult> {
+	const resolved = path.resolve(cwd, skillPath);
 	const stat = await fs.stat(resolved).catch(() => undefined);
 	if (!stat) return { skills: [], warnings: [{ skillPath: resolved, message: "Skill path does not exist" }] };
 	if (!stat.isDirectory() && path.basename(resolved) !== "SKILL.md") {
