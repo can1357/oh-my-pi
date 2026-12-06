@@ -6,7 +6,7 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -165,8 +165,13 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, delivering } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
+		if (delivering) {
+			// The message is still on its way: its recipient is being revived, and has no session until then.
+			replies.from.push(to);
+			continue;
+		}
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
@@ -545,10 +550,22 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const unsubscribers: Array<() => void> = [];
 		if (replyWait) {
 			const checkReplies = () => {
-				const replies = pendingReplies(messaging);
-				if (replies.from.length > 0) return;
-				noReply = replies;
-				replyGone.resolve();
+				if (pendingReplies(messaging).from.length > 0) return;
+				// A woken agent's automatic reply (its turn's relayed output) goes out after the turn settles idle,
+				// which the registry reports first: none can come only once those relays are through. A relay that
+				// fails (its session's link closed) sends nothing, so it counts as through.
+				const relays = asked.map(id => messaging.registry.get(id)?.session?.waitForIrcReplies());
+				void Promise.allSettled(relays)
+					.then(() => {
+						if (!watching) return;
+						const replies = pendingReplies(messaging);
+						if (replies.from.length > 0) return;
+						noReply = replies;
+						replyGone.resolve();
+					})
+					.catch(error => {
+						logger.warn("wait: re-checking the agents asked failed", { error: String(error) });
+					});
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
@@ -559,7 +576,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// make an agent homed on another thread stream its whole event feed and view here.
 				unsubscribers.push(
 					session.subscribeRunState(state => {
-						if (state === "idle") void session.waitForIrcReplies().then(checkReplies);
+						// A relay that fails (its worker ended) sent nothing: check all the same.
+						if (state === "idle") void session.waitForIrcReplies().then(checkReplies, checkReplies);
 					}),
 				);
 			}

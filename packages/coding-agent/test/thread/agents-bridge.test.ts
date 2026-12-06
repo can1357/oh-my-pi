@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -24,6 +25,8 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
+import type { ToolSession } from "../../src/tools";
+import { WaitTool } from "../../src/tools/wait";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
@@ -338,6 +341,75 @@ describe("agent bridging across subagent workers", () => {
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
 		);
 	});
+
+	it("tells a sender whose worker ended that its message to a reviving agent was not delivered", async () => {
+		const { worker, probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		// The sender's own session is reached through main, as a parked or revived sender's would be.
+		const notices: IrcMessage[] = [];
+		registry.register({
+			id: "Sender",
+			displayName: "Sender",
+			kind: "sub",
+			status: "idle",
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					notices.push(message);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		registry.register({ id: "Slow", displayName: "Slow", kind: "sub", session: null, status: "parked" });
+		const revival = Promise.withResolvers<AgentSession>();
+		AgentLifecycleManager.global().adopt("Slow", { idleTtlMs: 0, revive: () => revival.promise });
+
+		// Past the grace window (shortened by the probe) the worker's write answers while the revival goes on.
+		expect(await probe.send("Sender", "Slow", "status?")).toStartWith("Queued for Slow (was parked; reviving).");
+		// The pool ends the idle worker before the revival settles.
+		worker.terminate("idle");
+		revival.reject(new Error("revive exploded"));
+		await waitFor(() => notices.length > 0);
+		expect(notices[0]).toMatchObject({ from: "Slow", to: "Sender", wakeRelay: true });
+		expect(notices[0]?.body).toContain("revive exploded");
+	}, 20_000);
+
+	it("ends a wait on a worker-homed agent whose relay is cut off by its worker's end as a turn without a reply", async () => {
+		const { worker, probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: await mainSession("Main"),
+			status: "running",
+		});
+		await probe.open("W1", { gated: true });
+		const remote = mirrorOf(liveRef("W1").session);
+		// The question wakes W1; its turn waits on the gated model, so the wait below starts while W1 streams.
+		await IrcBus.global().send({ from: "Main", to: "W1", body: "status?" });
+		await waitFor(() => remote.isStreaming);
+		// A wake-turn relay that has not gone out: W1's waitForIrcReplies stays pending in the worker.
+		await probe.holdIrcReply("W1");
+		const relayWaits = vi.spyOn(remote, "waitForIrcReplies");
+		const session = {
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			agentRegistry: registry,
+			getAgentId: () => "Main",
+		} as unknown as ToolSession;
+		const waiting = new WaitTool(session).execute("wait", {});
+		await waitFor(() => registry.awaits.waitersOn("W1").length > 0);
+
+		// W1's turn settles idle; the wait awaits its relay over the worker link.
+		await probe.openGate();
+		await waitFor(() => relayWaits.mock.calls.length > 0);
+		// The pool ends the worker while that call is in flight.
+		worker.terminate("idle");
+		await expect(relayWaits.mock.results[0]?.value).rejects.toThrow(worker.threadId);
+		const result = await waiting;
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		expect(text).toContain("`W1` finished its turn without replying");
+	}, 20_000);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
