@@ -62,7 +62,7 @@ import { type OverlayLayers, Settings } from "../config/settings";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
-import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
+import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
@@ -294,8 +294,8 @@ function sameFields(a: object, b: object): boolean {
 	return true;
 }
 
-/** Events the run monitor tracks: the core loop events plus the session's `agent_pause`. */
-type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" }>;
+/** Events the run monitor tracks: the core loop events plus the session's `agent_pause` and `todo_reminder`. */
+type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" | "todo_reminder" }>;
 
 /** Event types the run monitor tracks for progress and output. */
 const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
@@ -310,6 +310,7 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 	"tool_execution_start",
 	"tool_execution_update",
 	"tool_execution_end",
+	"todo_reminder",
 ]);
 
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
@@ -1606,7 +1607,9 @@ interface SubagentRunMonitor {
 	lastAssistantSalvageText(): string | undefined;
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
-	 * further work started. Source for `yield`'s data-less finalize.
+	 * further work started. A todo reminder's reply that only reconciles the
+	 * list adds its closing prose to that report instead of replacing it.
+	 * Source for `yield`'s data-less finalize.
 	 */
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
@@ -1698,6 +1701,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const finalOutputChunks: string[] = [];
 	/** The last stopped loop reported its messages on `agent_pause` and no loop started since. */
 	let pausedLoopCollected = false;
+	/** The current loop has produced an assistant message; input before it is the loop's prompt. */
+	let loopAnswered = false;
 	const RECENT_OUTPUT_TAIL_BYTES = 8 * 1024;
 	let recentOutputTail = "";
 	let recentOutputDirty = false;
@@ -1755,6 +1760,28 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	// Set by a todo reminder until the reply to it does work, or new input (a
+	// prompt or a message) arrives. The reminder restarts a run the model had
+	// ended on its report: `todo` calls in the reply only reconcile the list
+	// with that report, and the reply's closing prose adds to it.
+	let answeringTodoReminder = false;
+	// The reminder reply's latest prose after its last `todo` call. The loop
+	// may re-sample past a prose-only message (a paused turn, a recovered tool
+	// call), so only the reply's last prose closes it.
+	let reminderClosingText: string | undefined;
+	const reportTurnText = (): string | undefined => {
+		if (!answeringTodoReminder || reminderClosingText === undefined) return lastReportTurnText;
+		// A closing that restates the report already carries it.
+		if (lastReportTurnText === undefined || reminderClosingText.includes(lastReportTurnText.trim())) {
+			return reminderClosingText;
+		}
+		return `${lastReportTurnText}\n\n${reminderClosingText}`;
+	};
+	const endTodoReminderReply = (): void => {
+		lastReportTurnText = reportTurnText();
+		answeringTodoReminder = false;
+		reminderClosingText = undefined;
+	};
 	let sawAssistantMessage = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
@@ -2561,6 +2588,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
+					loopAnswered = true;
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
@@ -2568,6 +2596,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
+						let reconciledTodos = false;
 						for (const block of messageContent) {
 							if (!isRecord(block)) continue;
 							if (block.type === "text" && typeof block.text === "string") {
@@ -2583,18 +2612,37 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 								}
 								continue;
 							}
-							if (isCursorExecResolved(block)) completedServerWork = true;
+							if (answeringTodoReminder && block.name === "todo") reconciledTodos = true;
+							else if (isCursorExecResolved(block)) completedServerWork = true;
 							else startedMoreWork = true;
 							turnText.length = 0;
 						}
-						// Locally runnable calls make all prose in or before this turn
-						// mid-work narration. Cursor exec-resolved calls already ran, so
-						// text after the last one is a report; without such text, prior
-						// prose predates that work and is invalidated.
 						const text = turnText.join("\n");
-						if (startedMoreWork) lastReportTurnText = undefined;
-						else if (text.trim()) lastReportTurnText = text;
-						else if (completedServerWork) lastReportTurnText = undefined;
+						// A reminder reply's failed attempt is retried: its calls never
+						// ran, so only server work it completed counts.
+						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+						const failedAttempt = stopReason === "error" || stopReason === "aborted";
+						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
+						if (answeringTodoReminder && !didWork) {
+							// A reminder reply that does no work stands by the report it
+							// follows; its latest prose after its last `todo` call closes it.
+							if (!failedAttempt && (reconciledTodos || text.trim())) {
+								reminderClosingText = text.trim() ? text : undefined;
+							}
+						} else {
+							// Work ends a reminder reply: the report it followed predates it.
+							if (answeringTodoReminder) {
+								answeringTodoReminder = false;
+								reminderClosingText = undefined;
+							}
+							// Locally runnable calls make all prose in or before this turn
+							// mid-work narration. Cursor exec-resolved calls already ran, so
+							// text after the last one is a report; without such text, prior
+							// prose predates that work and is invalidated.
+							if (startedMoreWork) lastReportTurnText = undefined;
+							else if (text.trim()) lastReportTurnText = text;
+							else if (completedServerWork) lastReportTurnText = undefined;
+						}
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
@@ -2602,6 +2650,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// lets a run of yield-only turns never account for a request.
 					if (yieldCallPending) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();
+				} else if (role === "user" || role === "custom" || (role === "developer" && !loopAnswered)) {
+					// A prompt or message ends a reminder reply. A synthetic prompt is a
+					// developer message that opens its loop; developer context the loop
+					// injects mid-turn (a tool-call correction) stays part of the reply,
+					// and the reply's own retries re-sample without new input.
+					endTodoReminderReply();
 				}
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
@@ -2647,6 +2701,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "agent_start":
 				pausedLoopCollected = false;
+				loopAnswered = false;
+				break;
+
+			case "todo_reminder":
+				endTodoReminderReply();
+				answeringTodoReminder = true;
 				break;
 
 			case "agent_pause":
@@ -2880,7 +2940,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		attach,
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
-		lastReportTurnText: () => lastReportTurnText,
+		lastReportTurnText: reportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
@@ -3895,6 +3955,8 @@ export interface ObserveSubagentRunOptions {
 
 /** A run {@link observeSubagentRun} reports until {@link ObservedSubagentRun.end}. */
 export interface ObservedSubagentRun {
+	/** The run's report so far: its last report turn, as a message-result subagent's result is. */
+	report(): string | undefined;
 	/** Publish the run's final progress and settled lifecycle frame, then stop reporting it. */
 	end(status: SubagentRunEnd): void;
 }
@@ -3927,6 +3989,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
+		report: () => monitor.lastReportTurnText(),
 		end: status => {
 			detach();
 			monitor.takeActiveSession();
@@ -5122,6 +5185,35 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 }
 
 /**
+ * The parent skills the child session gets. Without an agent `skills` allowlist, `options.skills` unchanged; with
+ * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
+ * `skill://` references still resolve.
+ */
+function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
+	const { skills, agent, autoloadSkills } = options;
+	if (skills === undefined || agent.skills === undefined) return skills;
+	const allowed = filterSkillsByAllowlist(skills, agent.skills);
+	const unlisted = (autoloadSkills ?? [])
+		.filter(skill => !allowed.some(kept => kept.name === skill.name))
+		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
+	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
+}
+
+/**
+ * The `session_init` fields for an agent that declares a `skills` allowlist: the names of the skills the child got,
+ * and which of them stay unlisted, so cold revival restores the same list. Empty when the agent declares none; a
+ * revived child then rediscovers its skills.
+ */
+function narrowedSkillsInit(
+	agent: AgentDefinition,
+	skills: readonly Skill[] | undefined,
+): { skills?: string[]; hiddenSkills?: string[] } {
+	if (agent.skills === undefined || skills === undefined) return {};
+	const hiddenSkills = skills.filter(skill => skill.hide === true).map(skill => skill.name);
+	return { skills: skills.map(skill => skill.name), ...(hiddenSkills.length > 0 ? { hiddenSkills } : {}) };
+}
+
+/**
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
@@ -5551,6 +5643,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				? SessionManager.open(sessionFile, undefined, undefined, {
 						initialCwd: effectiveCwd,
 						parentSession: options.sessionFile ?? undefined,
+						forkTrigger: "task",
 						suppressBreadcrumb: true,
 					})
 				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
@@ -5719,7 +5812,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					noContextFiles: options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
-					skills: options.skills,
+					skills: subagentSkills(options),
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
@@ -5963,6 +6056,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				memory: agent.memory,
+				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,

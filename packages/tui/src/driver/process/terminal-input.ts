@@ -10,7 +10,7 @@
  * are swallowed all the same.
  */
 import * as os from "node:os";
-import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
+import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
@@ -20,14 +20,7 @@ import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
-import type {
-	CursorShape,
-	KeyboardScreenModes,
-	MouseTracking,
-	TerminalIdentity,
-	TerminalInput,
-	TerminalPort,
-} from "../io";
+import type { CursorShape, MouseTracking, ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "../io";
 import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
 import {
 	type Env,
@@ -105,12 +98,42 @@ export interface ProcessInputOptions {
 export interface ConsoleMode {
 	enable(): number | null;
 	restore(mode: number): void;
+	/**
+	 * Read the console's input in batches on a native thread, in place of `stdin` (libuv takes
+	 * ConPTY input about 1 KiB per 10 ms, so a terminal paste of an image crawled). Returns the
+	 * stop function; null when the console cannot be read that way, and `stdin` reads it.
+	 * `onFail` hears a reader that stopped on its own (a failed console read): no input comes anymore.
+	 */
+	read?(
+		onText: (text: string) => void,
+		onResize: (columns: number, rows: number) => void,
+		onFail: (reason: string) => void,
+	): (() => void) | null;
 }
 
 const nativeConsoleMode: ConsoleMode = {
 	enable: () => enableConsoleVtInput(),
 	restore: mode => {
 		restoreConsoleInputMode(mode);
+	},
+	read: (onText, onResize, onFail) => {
+		// Chunks the thread queued before stop still arrive after it: they belong to no session.
+		let stopped = false;
+		const reader = startConsoleInputReader((error, chunk) => {
+			if (stopped) return;
+			if (error) {
+				logger.warn("console input read failed", { error: String(error) });
+				onFail(String(error));
+				return;
+			}
+			if (chunk.columns !== undefined && chunk.rows !== undefined) onResize(chunk.columns, chunk.rows);
+			if (chunk.text) onText(chunk.text);
+		});
+		if (!reader) return null;
+		return () => {
+			stopped = true;
+			reader.stop();
+		};
 	},
 };
 
@@ -154,6 +177,7 @@ let nextNotifyProbe = 1;
 const CURSOR_SHAPES: Readonly<Record<CursorShape, number>> = { default: 0, block: 2, underline: 4, bar: 6 };
 const MOUSE_MODES: Readonly<Record<Exclude<MouseTracking, "off">, number>> = { click: 1000, drag: 1002, any: 1003 };
 const ALTERNATE_SCROLL_ON = "\x1b[?1007h";
+const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
@@ -251,6 +275,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#tmuxApcTitlesOff = false;
 	/** Console input mode to put back (native Windows console). */
 	#savedConsoleMode: number | null = null;
+	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
+	#stopConsoleReader: (() => void) | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -277,11 +303,15 @@ export class ProcessTerminalInput implements TerminalInput {
 	#cancelHerdrSettle: (() => void) | null = null;
 	// Emoji presentation.
 	/**
-	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reset and we set it (cleared on stop).
+	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reported reset, so we own it.
+	 * It is set only while the writer has the alternate screen up and cleared on leaving it: some terminals (Kaku)
+	 * apply it to the normal screen too, where it would turn the wheel into history navigation instead of scrollback.
 	 * iTerm2 resets it on every `OSC 133;A` prompt mark, so it is re-asserted on each alternate-screen entry and
-	 * whenever mouse reporting turns off.
+	 * whenever mouse reporting turns off there.
 	 */
 	#alternateScroll = false;
+	/** The writer has the alternate screen up (see {@link switchScreen}). */
+	#alternate = false;
 	/** DEC 2027 (grapheme clustering) was reset and we set it (cleared on stop). */
 	#graphemeClustering = false;
 	/** WezTerm's Unicode version was pushed and set to 14 (popped on stop). */
@@ -384,16 +414,25 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#started) return;
 		this.#started = true;
 		this.#enterRawMode();
-		this.#stdin.on("data", this.#onData);
+		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
+		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
+		if (this.#savedConsoleMode !== null) {
+			this.#stopConsoleReader =
+				this.#consoleMode.read?.(
+					this.#onData,
+					(columns, rows) => this.#resize({ columns, rows }),
+					() => this.#disconnected("stdin failed"),
+				) ?? null;
+		}
+		if (!this.#stopConsoleReader) this.#stdin.on("data", this.#onData);
 		this.#stdin.on("end", this.#onEnd);
 		this.#stdin.on("close", this.#onClose);
 		this.#stdin.on("error", this.#onError);
-		this.#stdin.resume();
+		if (!this.#stopConsoleReader) this.#stdin.resume();
 		this.#stdout.on("resize", this.#onOsResize);
 		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
 		this.#events.on("exit", this.#onExit);
 		this.#size = this.#osSize();
-		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
 		this.#rearmPaste = this.#multiplexer === "tmux";
 		this.#startup = true;
@@ -503,6 +542,8 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#drain?.finish();
 			this.#drain = undefined;
 			this.#decoder.clear();
+			this.#stopConsoleReader?.();
+			this.#stopConsoleReader = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
@@ -543,6 +584,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#helloSent = false;
 		this.#graphemeClustering = false;
 		this.#alternateScroll = false;
+		this.#alternate = false;
 		this.#unicodeVersionPushed = false;
 		this.#graphemeStatus = null;
 		this.#identity = { ...this.#identity, richNotifications: false };
@@ -571,7 +613,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (tracking === this.#mouse) return;
 		let out = this.#mouse === "off" ? "" : `\x1b[?${MOUSE_MODES[this.#mouse]}l`;
 		if (tracking !== "off") out += `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
-		else out += this.#alternateScroll ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
+		else out += this.#alternateScroll && this.#alternate ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
 		this.#mouse = tracking;
 		this.#port.write(out);
 	}
@@ -632,23 +674,19 @@ export class ProcessTerminalInput implements TerminalInput {
 		return wrapPassthrough(sequence, this.#multiplexer);
 	}
 
-	keyboardScreenModes(): KeyboardScreenModes {
-		const scroll = this.#alternateScroll ? ALTERNATE_SCROLL_ON : "";
+	switchScreen(alternate: boolean): ScreenSwitch {
+		this.#alternate = alternate;
+		const scroll = this.#alternateScroll ? (alternate ? ALTERNATE_SCROLL_ON : ALTERNATE_SCROLL_OFF) : "";
 		if (this.#kittyFlags !== null) {
 			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
-			return {
-				enterAlt: `\x1b[>${this.#kittyFlags}u${scroll}`,
-				leaveAltBefore: "\x1b[<u",
-				leaveAltAfter: `\x1b[=${this.#kittyFlags};1u`,
-			};
+			return alternate
+				? { before: "", after: `\x1b[>${this.#kittyFlags}u${scroll}` }
+				: { before: `\x1b[<u${scroll}`, after: `\x1b[=${this.#kittyFlags};1u` };
 		}
 		// modifyOtherKeys is one global flag: re-assert on entry, never reset on exit.
-		return {
-			enterAlt: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}`,
-			leaveAltBefore: "",
-			leaveAltAfter: "",
-		};
+		if (alternate) return { before: "", after: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}` };
+		return { before: scroll, after: "" };
 	}
 
 	// ── Lifecycle internals ───────────────────────────────────────────────
@@ -692,7 +730,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
 		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
 		if (this.#titlePushed) out += "\x1b[23;0t";
-		if (this.#alternateScroll) out += "\x1b[?1007l";
+		if (this.#alternateScroll) out += ALTERNATE_SCROLL_OFF;
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
@@ -1194,10 +1232,10 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case 1007:
 				// Pages on the alternate screen without mouse reporting scroll by the wheel's arrow keys.
-				// Reset but settable (iTerm2's default): turn it on for the session.
+				// Reset but settable (iTerm2's default): ours to set, on the alternate screen only.
 				if (status === 2 && !this.#alternateScroll) {
 					this.#alternateScroll = true;
-					this.#port.write(ALTERNATE_SCROLL_ON);
+					if (this.#alternate) this.#port.write(ALTERNATE_SCROLL_ON);
 				}
 				return;
 			case 1010:
