@@ -12,6 +12,13 @@ const JEV_IMAGE_INPUT = {
 	maxSide: 1_568,
 };
 
+const RETIRED_SNAP_IMAGE_INPUT = {
+	mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+	maxCount: 4,
+	maxBytes: 4 * 1024 * 1024,
+	maxTotalBytes: 8 * 1024 * 1024,
+};
+
 // Only the image-enabled TypeSafe and OpenRouter Jev selectors are bounded.
 test.each<[string, "typesafe" | "openrouter-decisions", string, boolean]>([
 	["jev-latest", "typesafe", "typesafe", true],
@@ -29,3 +36,11 @@ test.each<[string, "typesafe" | "openrouter-decisions", string, boolean]>([
 	const model = buildModel(spec(api, provider, id, { input: ["text", "image"] }));
 	expect(resolveJudgmentImageInput(model)).toEqual(bounded ? JEV_IMAGE_INPUT : undefined);
 });
+
+test.each(["subq-snap-1.1", "subq-snap-1.2", "subq-snap-preview"])(
+	"retired SubQ Snap id %s keeps the four-image request cap",
+	id => {
+		const model = buildModel(spec("subq-systemone", "subq", id, { input: ["text", "image"] }));
+		expect(resolveJudgmentImageInput(model)).toEqual(RETIRED_SNAP_IMAGE_INPUT);
+	},
+);

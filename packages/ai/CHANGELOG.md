@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `subq-systemone` judgment API for SubQ Snap, encoding images as `{ mediaType, base64 }` objects, and a `systemone` API-key validation probe for providers whose model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

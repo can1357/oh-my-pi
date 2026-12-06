@@ -1,0 +1,13 @@
+// SubQ's GET /v1/models is public, so a models-endpoint probe would accept any
+// string. Validate against the Decisions endpoint instead: Snap is available
+// to every account and its output is free.
+auth "subq" {
+	name "SubQ"
+	env "SUBQ_API_KEY"
+	login "api-key" {
+		auth-url "https://console.subq.ai/api-keys"
+		instructions "Create or copy an API key from the SubQ console"
+		prompt "Paste your SubQ API key" placeholder="sk-..."
+		validate "systemone" label="SubQ" url="https://api.subq.ai/v1/systemone" model="subq-snap-latest"
+	}
+}

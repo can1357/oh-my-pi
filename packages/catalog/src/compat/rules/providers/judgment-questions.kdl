@@ -63,6 +63,17 @@ on-api "nace-systemone" {
 		judgment-questions-max 512
 	}
 }
+// SubQ Snap 1.3 and its alias take 1-256 questions; the retired ids it routes
+// keep the earlier 128-question limit
+// (docs.subq.ai/endpoints/decisions-api#request).
+on-api "subq-systemone" {
+	models "subq-snap-1.1" "subq-snap-1.2" "subq-snap-preview" {
+		judgment-questions-max 128
+	}
+	models "*" {
+		judgment-questions-max 256
+	}
+}
 // Gemini Decisions takes 1 to 1,000 questions per request
 // (aistudio.google.com/docs/decisions-api#limits).
 on-api "google-decisions" {

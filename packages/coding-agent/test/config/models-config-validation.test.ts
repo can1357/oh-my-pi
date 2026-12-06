@@ -59,6 +59,14 @@ describe("ModelsConfigSchema compat overrides", () => {
 });
 
 describe("ModelsConfigSchema model fields", () => {
+	test("accepts the native SubQ judgment API", () => {
+		const config = providerWith({
+			api: "subq-systemone",
+			models: [{ id: "subq-snap-latest", kind: "judge" }],
+		});
+		expect(ModelsConfigSchema(config)).not.toBeInstanceOf(OmpErrors);
+	});
+
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
 		const config = (tokenizer: string) =>
 			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });
