@@ -2,7 +2,6 @@ import { errorMessage, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { gitlab, gitlabHostFromEnv } from "../utils/gitlab";
-export { GITLAB_HOST_PATTERN, isGitlabHostSegment } from "../utils/gitlab";
 import { type PrDiffPayload, parsePrUnifiedDiff } from "./gh-pr-diff";
 import type { ViewLookupResult } from "./gh-view";
 import type { GlMrApi } from "./gl-types";
