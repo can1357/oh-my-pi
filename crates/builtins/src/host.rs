@@ -2141,6 +2141,14 @@ fn posix_strerror(kind: io::ErrorKind) -> Option<&'static str> {
 	})
 }
 
+/// Whether `error` is the access refusal `EACCES` reports. Rust's
+/// `PermissionDenied` kind is `EPERM` as well as `EACCES`: only `EACCES`, or a
+/// `PermissionDenied` error with no errno, is that refusal.
+pub(crate) fn is_access_refusal(error: &io::Error) -> bool {
+	error.kind() == io::ErrorKind::PermissionDenied
+		&& error.raw_os_error().is_none_or(|errno| errno == libc::EACCES)
+}
+
 /// Forward-slash spelling of a Windows display path, or `None` when the path
 /// already displays as-is (non-Windows, no backslashes, verbatim prefix, or
 /// non-Unicode names that must stay native).

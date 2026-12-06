@@ -34,7 +34,9 @@ use uucore::{
 };
 
 use crate::{
-	host::{Host, ShellCommand, Utility, format_usage, os_bytes_lossy, strip_errno},
+	host::{
+		Host, ShellCommand, Utility, format_usage, is_access_refusal, os_bytes_lossy, strip_errno,
+	},
 	locale,
 	quoting_style::quoting_style_by_name,
 };
@@ -544,13 +546,10 @@ impl Run<'_> {
 				let (code, text) = match error.kind() {
 					io::ErrorKind::Interrupted => return Err(EXIT_INTERRUPTED),
 					io::ErrorKind::NotFound => (EXIT_ENOENT, "No such file or directory".to_owned()),
-					// `PermissionDenied` is `EPERM` as well as `EACCES`: only
-					// `EACCES`, or an error with no errno, takes this text, and
-					// any other errno is spelled as `strerror` spells it
+					// Only the access refusal takes this text: any other errno,
+					// such as `EPERM`, is spelled as `strerror` spells it
 					// (`Operation not permitted`), as GNU's `env` prints it.
-					io::ErrorKind::PermissionDenied
-						if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
-					{
+					io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
 						(EXIT_CANNOT_INVOKE, "Permission denied".to_owned())
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),

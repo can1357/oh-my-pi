@@ -33,7 +33,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 
 use crate::{
 	extras::Fd,
-	host::{AsyncUtility, CommandStatus, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, CommandStatus, Host, ShellCommand, is_access_refusal, strip_errno},
 };
 
 /// The release whose behavior this follows, as the usage text prints it.
@@ -1385,13 +1385,10 @@ impl Session {
 			// errno where it has one.
 			let reason = match error.kind() {
 				io::ErrorKind::NotFound => "No such file or directory".to_owned(),
-				// `PermissionDenied` is `EPERM` as well as `EACCES`: only
-				// `EACCES`, or an error with no errno, takes this text, and
-				// any other errno is spelled as `strerror` spells it
+				// Only the access refusal takes this text: any other errno,
+				// such as `EPERM`, is spelled as `strerror` spells it
 				// (`Operation not permitted`).
-				io::ErrorKind::PermissionDenied
-					if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
-				{
+				io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
 					"Permission denied".to_owned()
 				},
 				_ => strip_errno(&error),

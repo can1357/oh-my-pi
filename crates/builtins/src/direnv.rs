@@ -40,7 +40,9 @@ use sha2::{Digest as _, Sha256};
 
 use self::shells::{Change, SHELL_NAMES, Shell, bash_escape, json_map, json_string, json_value};
 use crate::{
-	host::{CommandStatus, Host, ShellCommand, SourceSnapshot, Utility, strip_errno},
+	host::{
+		CommandStatus, Host, ShellCommand, SourceSnapshot, Utility, is_access_refusal, strip_errno,
+	},
 	time_zone::shell_time_zone,
 };
 
@@ -570,14 +572,9 @@ fn physical_cwd(host: &Host) -> String {
 fn os_error(err: &io::Error) -> String {
 	match err.kind() {
 		io::ErrorKind::NotFound => "no such file or directory".to_owned(),
-		// `PermissionDenied` is `EPERM` as well as `EACCES`: only `EACCES`,
-		// or an error with no errno, takes this text, and any other errno is
-		// spelled as Go spells it (`operation not permitted`).
-		io::ErrorKind::PermissionDenied
-			if err.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
-		{
-			"permission denied".to_owned()
-		},
+		// Only the access refusal takes this text: any other errno, such as
+		// `EPERM`, is spelled as Go spells it (`operation not permitted`).
+		io::ErrorKind::PermissionDenied if is_access_refusal(err) => "permission denied".to_owned(),
 		_ => {
 			let text = strip_errno(err);
 			let mut chars = text.chars();
@@ -1464,14 +1461,9 @@ impl Run<'_> {
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
 			// Go's `LookPath` passes over a file without its execute bits, so
-			// `ENOENT` and `EACCES` (or a refusal with no errno) are "not
-			// found"; any other errno, such as `EPERM` from `execve`, is the
-			// OS's error.
-			Err(err)
-				if err.kind() == io::ErrorKind::NotFound
-					|| (err.kind() == io::ErrorKind::PermissionDenied
-						&& err.raw_os_error().is_none_or(|errno| errno == libc::EACCES)) =>
-			{
+			// `ENOENT` and the access refusal are "not found"; any other errno,
+			// such as `EPERM` from `execve`, is the OS's error.
+			Err(err) if err.kind() == io::ErrorKind::NotFound || is_access_refusal(&err) => {
 				let path = env.get("PATH").map_or("", String::as_str);
 				Err(format!("command '{}' not found on PATH '{path}'", argv[0]))
 			},

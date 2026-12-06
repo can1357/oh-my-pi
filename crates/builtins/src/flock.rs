@@ -32,7 +32,7 @@ use std::{
 use clap::Parser;
 
 use crate::{
-	host::{AsyncUtility, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, Host, ShellCommand, is_access_refusal, strip_errno},
 	openfile::OpenFile,
 };
 
@@ -785,13 +785,10 @@ async fn execute(plan: &Plan<'_>, host: &mut Host) -> i32 {
 		Err(error) => {
 			let reason = match error.kind() {
 				io::ErrorKind::NotFound => Cow::Borrowed("No such file or directory"),
-				// `PermissionDenied` is `EPERM` as well as `EACCES`: only
-				// `EACCES`, or an error with no errno, takes this text, and
-				// any other errno is spelled as `strerror` spells it
+				// Only the access refusal takes this text: any other errno,
+				// such as `EPERM`, is spelled as `strerror` spells it
 				// (`Operation not permitted`), as util-linux's `flock` prints it.
-				io::ErrorKind::PermissionDenied
-					if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
-				{
+				io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
 					Cow::Borrowed("Permission denied")
 				},
 				_ => Cow::Owned(strip_errno(&error)),
