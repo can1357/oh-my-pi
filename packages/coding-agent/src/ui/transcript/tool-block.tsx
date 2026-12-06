@@ -30,6 +30,7 @@ import {
 	type UiEvent,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import type { RunTrace } from "@oh-my-pi/pi-natives";
 import {
 	INTENT_FIELD,
 	isShellTrace,
@@ -57,6 +58,7 @@ import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState }
 import { defaultPresenter } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
+import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
@@ -220,6 +222,8 @@ export class ToolCall {
 	readonly #shellTouched = signal(0);
 	/** The last trace a result carried: a later result without one (an abort) keeps presenting it. */
 	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
+	/** The run {@link #shellTrace} is bound to, kept for the card's life: the trace's own binding is weak. */
+	#shellRun: RunTrace | undefined;
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
 	#presenterThrew = false;
@@ -392,6 +396,7 @@ export class ToolCall {
 			if (this.#shell) {
 				const trace = resultTrace(shown, old);
 				this.#shellTrace.set(trace);
+				this.#shellRun = trace && attachedShellVisualization(trace);
 				this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
 				if (trace && trace !== old) this.#shell.adopt(old, trace);
 			}
@@ -454,7 +459,7 @@ export class ToolCall {
 		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
 		const trace = this.#shellTrace();
 		const preferences = shell.preferences();
-		if (trace) return presentShellTrace(trace, preferences, this.#partial());
+		if (trace) return presentShellTrace(trace, preferences, this.#partial(), this.#shellRun);
 		const command = isRecord(args) ? args.command : undefined;
 		return typeof command === "string" && command !== ""
 			? presentShellScript(command, preferences, !this.#argsComplete())
