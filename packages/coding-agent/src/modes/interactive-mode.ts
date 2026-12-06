@@ -102,7 +102,6 @@ import {
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
-import guidedGoalInterviewPrompt from "../prompts/goals/guided-goal-interview.md" with { type: "text" };
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
@@ -407,6 +406,7 @@ import {
 	cfgExtensionHandlersModeControl,
 	cfgExtensionTranscriptPresenters,
 } from "../extensibility/settings";
+import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -5585,9 +5585,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const marker = "\uFFFC";
 			const initialRich = input?.richText?.length ? input.richText : undefined;
 			const initial = rest?.trim();
-			const template = prompt.render(guidedGoalInterviewPrompt, {
-				initial: initialRich ? marker : initial || undefined,
-			});
+			const template = renderGuidedGoalInterview(initialRich ? marker : initial);
 			const at = initialRich ? template.indexOf(marker) : -1;
 			const kickoff = at < 0 ? template : template.slice(0, at) + (initial ?? "") + template.slice(at + 1);
 			const richText =
