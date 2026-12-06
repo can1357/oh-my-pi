@@ -563,6 +563,8 @@ export class TranscriptPresenter {
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
+			// The call is made outside the block's scope: it goes when the block does.
+			onCleanup(() => call.dispose());
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
