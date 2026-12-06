@@ -5622,6 +5622,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
 			state: new ToolConversationState(),
+			// Not the primary's: its callbacks would hold every retired slate's tools until the
+			// session ends. A slate registers its own cleanup (see `create`); the roster probe has none.
+			registerDisposeCallback: undefined,
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
 			get cwd() {
@@ -5696,6 +5699,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// unavailable built-in (lsp with language servers off) is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
+				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
+				const releaseCallbacks = new Set<() => void>();
+				advisorSession.registerDisposeCallback = callback => {
+					releaseCallbacks.add(callback);
+					return () => releaseCallbacks.delete(callback);
+				};
 				const tools: Tool[] = [];
 				for (const name of advisorBuiltinNames) {
 					if (!granted.has(name)) continue;
@@ -5731,6 +5740,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						advisorSession.state = new ToolConversationState();
 					},
 					release: () => {
+						for (const callback of [...releaseCallbacks]) callback();
+						releaseCallbacks.clear();
 						// Through the getter: a store no call created yet is created closed, so a
 						// late call cannot create an open one.
 						getEditStore(advisorSession).close();
