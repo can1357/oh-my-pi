@@ -14,15 +14,15 @@ afterAll(() => {
 });
 
 describe("Tavily buildRequestBody", () => {
-	it("always sends query, count, depth and answer mode, and no topic or time_range by default", () => {
+	it("always sends query, count and fast depth, and no answer mode, topic or time_range by default", () => {
 		const body = buildRequestBody({ query: "q", num_results: 7 });
 		expect(body).toMatchObject({
 			query: "q",
 			max_results: 7,
-			search_depth: "basic",
-			include_answer: "advanced",
+			search_depth: "fast",
 			include_raw_content: false,
 		});
+		expect(body).not.toHaveProperty("include_answer");
 		// No topic: Tavily uses its default general index.
 		expect(body).not.toHaveProperty("topic");
 		expect(body).not.toHaveProperty("time_range");
@@ -78,7 +78,7 @@ describe("Tavily searchTavily request shape (integration)", () => {
 		);
 		expect(bodies[0]).not.toHaveProperty("topic");
 		expect(bodies[0]).toMatchObject({ time_range: "week", query: "Bun runtime latest release notes" });
-		expect(response).toMatchObject({ provider: "tavily", answer: "test answer", sources: [{ url: post.url }] });
+		expect(response).toMatchObject({ provider: "tavily", sources: [{ url: post.url }] });
 	});
 
 	it("maps site: directives to include/exclude_domains and strips them from the query", async () => {

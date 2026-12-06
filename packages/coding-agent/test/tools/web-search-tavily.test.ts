@@ -20,7 +20,7 @@ const publishedDate = "2026-03-01T00:00:00Z";
 const first = { title: "One", url: "https://example.com/one", content: "First snippet", published_date: publishedDate };
 const second = { url: "https://example.com/two", content: "Second snippet" };
 
-it("sends recency without a topic and maps Tavily's answer, request ID, and results", async () => {
+it("sends fast depth without a topic or include_answer and maps request ID and results, never Tavily's answer", async () => {
 	const requests: SearchRequest[] = [];
 	const response = await searchTavily({
 		...params("latest ai news"),
@@ -34,13 +34,13 @@ it("sends recency without a topic and maps Tavily's answer, request ID, and resu
 		query: "latest ai news",
 		max_results: 2,
 		time_range: "week",
-		include_answer: "advanced",
+		search_depth: "fast",
 		include_raw_content: false,
 	});
 	expect(requests[0].body).not.toHaveProperty("topic");
+	expect(requests[0].body).not.toHaveProperty("include_answer");
 	expect(response).toMatchObject({
 		provider: "tavily",
-		answer: "Summary",
 		requestId: "req-1",
 		authMode: "api_key",
 		sources: [
@@ -48,9 +48,10 @@ it("sends recency without a topic and maps Tavily's answer, request ID, and resu
 			{ title: second.url, url: second.url, snippet: second.content },
 		],
 	});
+	expect(response.answer).toBeUndefined();
 });
 
-it("retries an empty filtered response without time_range and returns the fallback results", async () => {
+it("retries an answer-only filtered response without time_range and returns only the fallback results", async () => {
 	const requests: SearchRequest[] = [];
 	const response = await searchTavily({
 		...params("release notes"),
@@ -59,7 +60,7 @@ it("retries an empty filtered response without time_range and returns the fallba
 		fetch: captureJson(requests, () =>
 			Response.json(
 				requests.length === 1
-					? { answer: "", request_id: "initial", results: [] }
+					? { answer: "Summary without sources", request_id: "initial", results: [] }
 					: { answer: "Fallback", request_id: "retry", results: [first] },
 			),
 		),
@@ -69,10 +70,10 @@ it("retries an empty filtered response without time_range and returns the fallba
 	expect(requests[1].body).toMatchObject({ query: "release notes", max_results: 5 });
 	expect(requests[1].body).not.toHaveProperty("time_range");
 	expect(response).toMatchObject({
-		answer: "Fallback",
 		requestId: "retry",
 		sources: [{ title: first.title, url: first.url, snippet: first.content }],
 	});
+	expect(response.answer).toBeUndefined();
 });
 
 it("reports structured authentication errors", async () => {

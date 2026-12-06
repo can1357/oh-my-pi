@@ -1,8 +1,9 @@
 /**
  * Tavily Web Search Provider
  *
- * Uses Tavily's agent-focused search API to return structured results with an
- * optional synthesized answer.
+ * Uses Tavily's agent-focused search API (`search_depth: "fast"`) to return ranked
+ * results with query-relevant snippets; omp's model writes the answer, so no
+ * Tavily answer is requested.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord } from "@oh-my-pi/pi-utils";
@@ -36,7 +37,6 @@ export interface TavilySearchParams {
 }
 
 interface TavilySearchResponse {
-	answer?: unknown;
 	results?: unknown;
 	request_id?: unknown;
 }
@@ -68,9 +68,8 @@ export function buildRequestBody(params: TavilySearchParams): Record<string, unk
 	// the default "general" topic and only send `time_range` when recency is set.
 	const body: Record<string, unknown> = {
 		query: params.query,
-		search_depth: "basic",
+		search_depth: "fast",
 		max_results: numResults,
-		include_answer: "advanced",
 		include_raw_content: false,
 	};
 	if (params.include_domains?.length) {
@@ -145,19 +144,12 @@ function toSearchResponse(response: TavilySearchResponse, numResults: number): S
 		}
 	}
 
-	const answer = typeof response.answer === "string" ? response.answer.trim() || undefined : undefined;
 	return {
 		provider: "tavily",
-		answer,
 		sources: sources.slice(0, numResults),
 		requestId: typeof response.request_id === "string" ? response.request_id : undefined,
 		authMode: "api_key",
 	};
-}
-
-function hasRenderableResponse(response: SearchResponse): boolean {
-	if (response.answer?.trim()) return true;
-	return response.sources.length > 0;
 }
 
 /** Execute Tavily web search. */
@@ -196,7 +188,7 @@ export async function searchTavily(params: SearchParams): Promise<SearchResponse
 
 	const response = toSearchResponse(await callWithAuth(tavilyParams), numResults);
 	const hasTimeFilter = Boolean(tavilyParams.recency || tavilyParams.start_date || tavilyParams.end_date);
-	if (!hasTimeFilter || hasRenderableResponse(response)) {
+	if (!hasTimeFilter || response.sources.length > 0) {
 		return response;
 	}
 
