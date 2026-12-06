@@ -154,7 +154,7 @@ fn procargs2_env(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The value of the first `name=value` among `vars`; `None` when none sets `name`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn env_var_value<'a>(mut vars: impl Iterator<Item = &'a [u8]>, name: &[u8]) -> Option<&'a [u8]> {
 	vars.find_map(|var| var.strip_prefix(name)?.strip_prefix(b"="))
 }
@@ -172,7 +172,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 }
 
 /// Linux process primitives: procfs and pidfds.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 pub mod sys {
 	use std::{
 		fs,
@@ -287,7 +287,7 @@ pub mod sys {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 mod proc_snapshot {
 	use std::{collections::HashMap, fs, os::fd::AsFd, time::Duration};
 
@@ -460,6 +460,21 @@ mod proc_snapshot {
 				return alive();
 			}
 			let Some(pidfd) = sys::open_pidfd(self.pid) else {
+				#[cfg(target_os = "android")]
+				{
+					if queue.is_some() {
+						return false;
+					}
+					let Some(stat) = read_stat(self.pid) else {
+						return false;
+					};
+					if stat.start_time != self.stat.start_time || stat.state == 'Z' {
+						return false;
+					}
+					// SAFETY: kill takes scalar arguments and no pointers.
+					return unsafe { libc::kill(self.pid, signal) == 0 };
+				}
+				#[cfg(target_os = "linux")]
 				return false;
 			};
 			if !alive() {
@@ -586,6 +601,7 @@ mod proc_snapshot {
 		Some((ids.next()?, ids.next()?))
 	}
 
+	#[cfg(target_os = "linux")]
 	fn uptime_seconds() -> Option<f64> {
 		fs::read_to_string("/proc/uptime")
 			.ok()?
@@ -593,6 +609,19 @@ mod proc_snapshot {
 			.next()?
 			.parse()
 			.ok()
+	}
+
+	#[cfg(target_os = "android")]
+	fn uptime_seconds() -> Option<f64> {
+		let mut uptime = libc::timespec {
+			tv_sec:  0,
+			tv_nsec: 0,
+		};
+		// SAFETY: clock_gettime writes one initialized timespec to a valid pointer.
+		if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut uptime) } != 0 {
+			return None;
+		}
+		Some(uptime.tv_sec as f64 + uptime.tv_nsec as f64 / 1_000_000_000.0)
 	}
 
 	fn clock_ticks() -> Option<u64> {
@@ -2109,7 +2138,7 @@ mod proc_snapshot {
 	}
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use proc_snapshot::{ProcInfo, threads_by_pid};
 
 /// The processes a signal must never reach: this one and its ancestors.
@@ -2133,7 +2162,7 @@ pub use proc_snapshot::{ProcInfo, threads_by_pid};
 ///
 /// Listing is unaffected: `pgrep` still reports ancestors and `ps` still shows
 /// them. Only signalling consults this.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub struct HostProcesses {
 	/// This process and its ancestors, nearest first.
 	pub pids:  smallvec::SmallVec<[i32; 16]>,
@@ -2146,17 +2175,17 @@ pub struct HostProcesses {
 /// Keeping the walk over this rather than over [`ProcInfo`] lets the recycling
 /// cases — which are otherwise only reachable by winning a race against the OS —
 /// be tested with a synthetic tree.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Copy)]
 struct ChainNode {
 	ppid:  Option<i32>,
 	pgid:  Option<i32>,
-	/// Platform start time. Monotonic on all three supported platforms, so a
-	/// larger value means the process started later.
+	/// Platform start time. Monotonic on every supported platform, so a larger
+	/// value means the process started later.
 	start: u64,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl HostProcesses {
 	/// Whether signalling `target` would reach this process or one of its
 	/// ancestors.

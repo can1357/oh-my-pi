@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { createDesktopSession } from "../native/desktop.js";
-import { DesktopSession } from "../native/index.js";
+import { DesktopSession, visibleWidth } from "@oh-my-pi/pi-natives";
+import { createDesktopSession } from "@oh-my-pi/pi-natives/desktop";
 
 const PERMISSION_STATES = ["granted", "denied", "unknown", "unavailable", "prompt-or-granted"];
 
@@ -10,7 +10,15 @@ async function expectRejectionCode(operation: () => Promise<unknown>, codes: rea
 }
 
 describe("DesktopSession", () => {
-	it("constructs through the factory and reports the complete capability shape", async () => {
+	it.skipIf(process.platform !== "android")("imports safely and rejects the unsupported factory on Android", () => {
+		expect(DesktopSession).toBeUndefined();
+		expect(visibleWidth("native", 3)).toBe(6);
+		expect(() => createDesktopSession({ display: "all" })).toThrow(
+			"Unsupported: desktop sessions are not supported on this platform.",
+		);
+	});
+
+	it.skipIf(process.platform === "android")("constructs through the factory and reports the complete capability shape", async () => {
 		const session = createDesktopSession({ display: "all" });
 		try {
 			expect(session).toBeInstanceOf(DesktopSession);
@@ -36,13 +44,21 @@ describe("DesktopSession", () => {
 		}
 	});
 
-	it("rejects a nonexistent capture target and coordinate input before capture with documented codes", async () => {
+	it.skipIf(process.platform === "android")("rejects a nonexistent capture target with documented codes", async () => {
 		const session = new DesktopSession({ display: "all" });
 		try {
 			await expectRejectionCode(
 				() => session.capture("no-such-window-id-999999"),
 				["WindowNotFound", "InvalidTarget", "CaptureFailed", "PermissionDenied"],
 			);
+		} finally {
+			await session.close();
+		}
+	});
+
+	it.skipIf(process.platform === "android")("rejects coordinate input before capture", async () => {
+		const session = new DesktopSession({ display: "all" });
+		try {
 			await expectRejectionCode(
 				() => session.click("desktop", 1, 1),
 				["InvalidCoordinateFrame", "PermissionDenied"],
@@ -52,10 +68,16 @@ describe("DesktopSession", () => {
 		}
 	});
 
-	it("closes idempotently and rejects calls after close with Closed", async () => {
+	it.skipIf(process.platform === "android")("closes idempotently", async () => {
 		const session = new DesktopSession({ display: "all" });
 		await session.close();
 		await session.close();
+	});
+
+	it.skipIf(process.platform === "android")("rejects calls after close with Closed", async () => {
+		const session = new DesktopSession({ display: "all" });
+		await session.close();
+
 		await expectRejectionCode(() => session.capture("desktop"), ["Closed"]);
 		await expectRejectionCode(() => session.listWindows(), ["Closed"]);
 		await expectRejectionCode(() => session.click("desktop", 1, 1), ["Closed"]);

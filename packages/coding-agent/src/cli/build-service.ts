@@ -6,7 +6,8 @@
  * - `GET {origin}/api/products/{product}/versions/{version}/{target}`: one exact version.
  *
  * Both products are public, so no token is sent. The origin is `PI_BUILD_URL`
- * ({@link DEFAULT_BUILD_URL} when unset); `{target}` comes from {@link resolveBuildHost}.
+ * ({@link DEFAULT_BUILD_URL} when unset); `{target}` comes from {@link resolveBuildHost}
+ * and includes `android-arm64`.
  * `User-Agent: omp/<version>` feeds the service's update-check statistics.
  * `from_version=<installed>` makes the answer carry an HDiffPatch patch from that
  * version when the service has it (else it starts making it, `patch_pending`).
@@ -43,7 +44,7 @@ export function buildServiceUrl(): string {
 
 /** Where this host's builds live on the build service. */
 export interface BuildHost {
-	/** Build service target, e.g. `macos-arm64` or `linux-musl-x86_64`. */
+	/** Build service target, e.g. `macos-arm64`, `linux-musl-x86_64`, or `android-arm64`. */
 	target: string;
 	/** Platform part of release file names, e.g. `darwin-arm64` or `linux-musl-x64`. */
 	asset: string;
@@ -75,8 +76,16 @@ const TARGET_ARCH: Partial<Record<string, string>> = { x64: "x86_64", arm64: "ar
 /** The build service target and release file platform for a platform, architecture, and libc. */
 export function resolveBuildHost(platform: NodeJS.Platform, arch: string, musl: boolean): BuildHost {
 	const linux = musl ? "linux-musl" : "linux";
-	const hostOs = platform === "linux" ? [linux, linux] : HOST_OS[platform];
+	const hostOs =
+		platform === "linux"
+			? [linux, linux]
+			: platform === "android"
+				? ["android", "android"]
+				: HOST_OS[platform];
 	if (!hostOs) throw new Error(`Unsupported platform: ${platform}`);
+	if (platform === "android" && arch !== "arm64") {
+		throw new Error(`Unsupported architecture: ${arch} on Android (only arm64 is supported)`);
+	}
 	if (!Object.hasOwn(TARGET_ARCH, arch)) throw new Error(`Unsupported architecture: ${arch}`);
 	const targetArch = TARGET_ARCH[arch];
 	return { target: `${hostOs[0]}-${targetArch}`, asset: `${hostOs[1]}-${arch}`, windows: platform === "win32" };
