@@ -28,6 +28,17 @@ const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /**
+ * A labelled content digest: the bare hex is exempt already (`isHexDigest`), and omp prints the labelled refs itself
+ * (`Verified sha256:<hex>`, session entries' `blob:sha256:<hash>`). A digest of public bytes stays public.
+ */
+const LABELLED_DIGEST_RE = /^(?:[a-z][a-z0-9-]{0,15}:)+([a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{128})$/i;
+/** A DNS name with a port (`db-prod-01.internal.example.com:5432`) addresses a service, not a credential. */
+const HOST_PORT_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]:\d{1,5}$/i;
+/** A subresource-integrity hash (`sha512-<base64>`, as `bun.lock` records it) is a digest whether or not its base64 holds a slash. */
+const INTEGRITY_RE = /^sha(?:1|256|384|512)-[A-Za-z0-9+/]{27,}={0,2}$/;
+/** A published version string (`1.2.3-rc.1+build.202312061430`). */
+const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9a-z.-]+)*$/i;
+/**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
  * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
  * mixed-case or letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
@@ -107,6 +118,10 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
+		LABELLED_DIGEST_RE.test(value) ||
+		HOST_PORT_RE.test(value) ||
+		VERSION_RE.test(value) ||
+		INTEGRITY_RE.test(value) ||
 		// An `@` file mention is as readable as the name it mentions.
 		isReadableName(value.startsWith("@") ? value.slice(1) : value)
 	) {
