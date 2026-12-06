@@ -22,12 +22,12 @@ use super::{
 	Cx, Kernel, builtins,
 	command::command_probe,
 	exec::{self, Flow, push_script},
-	exported_function_name, imported_function, is_ident, probe, shadowed_legacy_export,
+	exported_function_name, imported_function, is_ident, probe,
 	proc::{
 		Awaited, ExecState, Frame, FrameKind, PendingWrite, Probe, ProbeResult, ScriptKind, Stage,
 		Vproc,
 	},
-	startup_values,
+	shadowed_legacy_export, startup_values,
 	state::{self, Var},
 };
 use crate::bash::{
