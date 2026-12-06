@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { directoryIsEnterable } from "@oh-my-pi/pi-utils";
 import type { MoveDirectorySource, MoveDirectoryEntry } from "./view-model/overlays/move-overlay";
 
 /** TTL for the directory listing cache (ms). */
@@ -58,6 +59,11 @@ export function resolveExistingDirectory(input: string, cwd: string): string | n
 	} catch {
 		return null;
 	}
+}
+
+export async function resolveEnterableDirectory(input: string, cwd: string): Promise<string | null> {
+	const directory = resolveExistingDirectory(input, cwd);
+	return directory && (await directoryIsEnterable(directory)) ? directory : null;
 }
 
 function listChildDirectories(dirPath: string, max: number, includeHidden = false): MoveDirectoryEntry[] {

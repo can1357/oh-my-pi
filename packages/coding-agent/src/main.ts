@@ -1,4 +1,3 @@
-import * as fsSync from "node:fs";
 import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
@@ -25,6 +24,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { reset as resetCapabilities } from "./capability";
 import {
 	type Args,
+	type Mode,
 	reportInvalidFlagValues,
 	reportUnrecognizedFlags,
 	validateGoalLaunch,
@@ -94,6 +94,7 @@ import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
+import { resolveEnterableDirectory } from "./modes/move-directory-source";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
@@ -134,8 +135,14 @@ import {
 	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import {
+	ForkSourceNotFoundError,
+	SessionManager,
+	type SessionManagerStateSnapshot,
+	SessionMoveRefusedError,
+} from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
+import { resolveSessionRecovery, type SessionRecoveryDecision } from "./session/session-recovery";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -705,6 +712,7 @@ async function runInteractiveMode(
 	startupGoal?: string,
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
+	sessionDirOverride?: string,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -723,6 +731,7 @@ async function runInteractiveMode(
 			eventBus,
 			startupLease?.frame,
 			subagentEventBus,
+			{ sessionDirOverride },
 		);
 		startupLease?.adopt();
 	} catch (error) {
@@ -913,30 +922,29 @@ async function runInteractiveMode(
 	}
 }
 
-/** `"keep"`: open the session where it is stored, with the launch directory as its cwd, as `--resume <path>` does. */
-type SessionPromptResult = "accepted" | "declined" | "unavailable" | "keep";
+export type SessionDirectoryPicker = (cwd: string) => Promise<string | undefined>;
 
-type SessionPrompt = (session: SessionInfo) => Promise<SessionPromptResult>;
+function isProtocolMode(mode: Mode | undefined): boolean {
+	return mode === "rpc" || mode === "rpc-ui" || mode === "acp";
+}
 
-async function promptMoveSession(session: SessionInfo): Promise<SessionPromptResult> {
-	if (!process.stdin.isTTY) return "unavailable";
-	const message = `Session's directory no longer exists (${session.cwd}). Move (re-root) it into the current directory? [Y/n] `;
+async function promptSelectDirectory(cwd: string): Promise<string | undefined> {
 	pauseStartupWatchdog();
 	// Missing-session-directory prompt boundary; ordinary launches do not need node:readline.
 	const { createInterface } = await import("node:readline/promises");
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	try {
-		const answer = (await rl.question(message)).trim().toLowerCase();
-		return answer === "" || answer === "y" || answer === "yes" ? "accepted" : "declined";
+		while (true) {
+			const input = (await rl.question("Enter an existing directory for this session (blank to cancel): ")).trim();
+			if (!input) return undefined;
+			const directory = await resolveEnterableDirectory(input, cwd);
+			if (directory) return directory;
+			process.stderr.write(`${chalk.red(`Not an enterable directory: ${input}`)}\n`);
+		}
 	} finally {
 		rl.close();
 		resumeStartupWatchdog();
 	}
-}
-
-/** Protocol modes (`rpc`, `rpc-ui`, `acp`) own stdin and stdout, so they never ask. */
-async function keepSessionInPlace(): Promise<SessionPromptResult> {
-	return "keep";
 }
 
 /**
@@ -1035,31 +1043,90 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 	}
 }
 
-/**
- * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
- * Returns `undefined` when the user declines the move.
- */
-async function openResumeTarget(
+const relocatedSessionNotices = new WeakMap<SessionManager, { from: string; to: string }>();
+const relocationSnapshots = new WeakMap<SessionManager, SessionManagerStateSnapshot>();
+
+async function chooseSessionRecoveryDirectory(
 	sessionArg: string,
 	session: SessionInfo,
 	cwd: string,
-	sessionDir: string | undefined,
-	askToMoveSession: SessionPrompt,
-): Promise<SessionManager | undefined> {
-	const sourceCwd = session.cwd;
-	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return SessionManager.open(session.path, sessionDir);
-	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
-	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
-		const answer = await askToMoveSession(session);
-		if (answer === "keep") return SessionManager.open(session.path, sessionDir);
-		if (answer === "unavailable") {
-			throw new SessionResolutionError(
-				`Session "${sessionArg}" belongs to a directory that no longer exists (${sourceCwd}); run interactively to move it into the current project.`,
-			);
-		}
-		if (answer === "declined") return undefined;
+	interactive: boolean,
+	selectDirectory: SessionDirectoryPicker,
+): Promise<string | undefined> {
+	if (!interactive) {
+		throw new SessionResolutionError(
+			`Session "${sessionArg}" belongs to a directory that no longer exists (${session.cwd}); select an existing directory interactively to resume it.`,
+		);
 	}
-	return openRelocatedSession(session, cwd, sessionDir);
+	const selected = await selectDirectory(cwd);
+	if (selected === undefined) return undefined;
+	const directory = await resolveEnterableDirectory(selected, cwd);
+	if (!directory) {
+		throw new SessionResolutionError(`Recovery directory is not an enterable directory: ${selected}`);
+	}
+	return directory;
+}
+
+interface SessionRecoveryOptions {
+	sessionDir?: string;
+	interactive: boolean;
+	selectDirectory: SessionDirectoryPicker;
+	openWithLaunchCwd: () => Promise<SessionManager>;
+	settings?: Settings;
+	openInPlace?: boolean;
+}
+
+async function openSessionWithRecovery(
+	sessionArg: string,
+	session: SessionInfo,
+	cwd: string,
+	options: SessionRecoveryOptions,
+): Promise<SessionManager | undefined> {
+	const { sessionDir, interactive, selectDirectory, openWithLaunchCwd, settings, openInPlace } = options;
+	let decision: SessionRecoveryDecision;
+	try {
+		decision = await resolveSessionRecovery(session, cwd, sessionDir, settings);
+	} catch (error) {
+		if (error instanceof SessionResolutionError) throw error;
+		throw new SessionResolutionError(
+			`Could not inspect session "${sessionArg}" working directory ${session.cwd}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	if (decision.kind === "unchanged" || (decision.kind === "choose-directory" && openInPlace)) {
+		try {
+			return await forkIfMovedAway(await openWithLaunchCwd(), sessionDir);
+		} catch (error) {
+			if (isEnoent(error) || isEnotdir(error)) throw sessionNotFound(sessionArg);
+			throw error;
+		}
+	}
+	const target =
+		decision.kind === "relocate"
+			? decision.directory
+			: await chooseSessionRecoveryDirectory(sessionArg, session, cwd, interactive, selectDirectory);
+	if (!target) return undefined;
+	if (!(await Bun.file(session.path).exists())) throw sessionNotFound(sessionArg);
+	try {
+		const opened = await openRelocatedSession(session, target, sessionDir);
+		const resumed = await forkIfMovedAway(opened, sessionDir);
+		if (resumed !== opened) {
+			const relocation = relocatedSessionNotices.get(opened);
+			if (relocation) {
+				relocatedSessionNotices.delete(opened);
+				relocatedSessionNotices.set(resumed, relocation);
+			}
+			relocationSnapshots.delete(opened);
+		}
+		return resumed;
+	} catch (error) {
+		if (error instanceof SessionResolutionError) throw error;
+		if ((isEnoent(error) || isEnotdir(error)) && !(await Bun.file(session.path).exists())) {
+			throw sessionNotFound(sessionArg);
+		}
+		throw new SessionResolutionError(
+			`Could not move session "${sessionArg}" to ${target}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
 }
 
 /** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
@@ -1069,7 +1136,11 @@ async function openRelocatedSession(
 	sessionDir: string | undefined,
 ): Promise<SessionManager> {
 	try {
-		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		const manager = await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		const snapshot = SessionManager.takeRelocationSnapshot(manager);
+		if (snapshot) relocationSnapshots.set(manager, snapshot);
+		if (session.cwd) relocatedSessionNotices.set(manager, { from: session.cwd, to: cwd });
+		return manager;
 	} catch (err) {
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
@@ -1078,6 +1149,18 @@ async function openRelocatedSession(
 			"Close the session in the other omp process, then resume it again.",
 		);
 	}
+}
+
+function notifySuccessfulSessionRelocation(
+	sessionManager: SessionManager,
+	notifs: (InteractiveModeNotify | null)[] | undefined,
+): void {
+	const relocation = relocatedSessionNotices.get(sessionManager);
+	if (!relocation) return;
+	const notice = `Recovered session directory from ${relocation.from} to ${relocation.to}.`;
+	if (notifs) notifs.push({ kind: "info", message: notice });
+	else process.stderr.write(`${chalk.dim(`${notice}\n`)}`);
+	relocatedSessionNotices.delete(sessionManager);
 }
 
 type ResumedProjectResult = { cwd: string; chdirFailed?: string };
@@ -1307,10 +1390,11 @@ export async function createSessionManager(
 	parsed: Args,
 	cwd: string,
 	activeSettings: Settings = settings,
-	askToMoveSession: SessionPrompt = promptMoveSession,
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		interactive?: boolean;
+		selectDirectory?: SessionDirectoryPicker;
 	} = {},
 ): Promise<SessionManager | undefined> {
 	await normalizeSessionIdArg(parsed, cwd);
@@ -1339,29 +1423,47 @@ export async function createSessionManager(
 		return SessionManager.inMemory(undefined, undefined, { sessionId });
 	}
 
+	const interactive =
+		options.interactive ?? (process.stdin.isTTY === true && !parsed.print && parsed.mode === undefined);
+	const selectDirectory = options.selectDirectory ?? ((directoryCwd: string) => promptSelectDirectory(directoryCwd));
+	const recoveryOptions = { interactive, selectDirectory, settings: activeSettings };
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
 		if (isSessionPathArg(sessionArg)) {
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = await findSessionContinuation(sessionArg);
 			if (continuation) options.onSessionContinuation?.(continuation);
-			let manager: SessionManager;
+			const targetPath = continuation?.session.path ?? sessionArg;
 			try {
-				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
-					throwIfMissing: true,
+				const session = await readSessionInfo(targetPath);
+				if (!session) {
+					return await forkIfMovedAway(
+						await SessionManager.open(targetPath, sessionDir, undefined, { throwIfMissing: true }),
+						sessionDir,
+					);
+				}
+				return await openSessionWithRecovery(sessionArg, session, cwd, {
+					...recoveryOptions,
+					sessionDir,
+					openWithLaunchCwd: () =>
+						SessionManager.open(targetPath, sessionDir, undefined, { throwIfMissing: true }),
+					openInPlace: isProtocolMode(parsed.mode),
 				});
 			} catch (err) {
 				if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
 				throw err;
 			}
-			// A copy whose conversation moved to another machine continues as a fork.
-			return await forkIfMovedAway(manager, sessionDir);
 		}
 		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
-		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
-		return manager && (await forkIfMovedAway(manager, sessionDir));
+		return await openSessionWithRecovery(sessionArg, target.session, cwd, {
+			...recoveryOptions,
+			sessionDir,
+			openWithLaunchCwd: () =>
+				SessionManager.open(target.session.path, sessionDir, undefined, { throwIfMissing: true }),
+			openInPlace: isProtocolMode(parsed.mode),
+		});
 	}
 	const continueRecent = async () =>
 		forkIfMovedAway(
@@ -1739,6 +1841,7 @@ export interface RunRootCommandDependencies {
 	createAgentSession?: typeof createAgentSession;
 	discoverAuthStorage?: typeof discoverAuthStorage;
 	selectSession?: SessionPicker;
+	selectDirectory?: SessionDirectoryPicker;
 	runAcpMode?: RunAcpMode;
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
@@ -1828,9 +1931,9 @@ export async function runRootCommand(
 
 		let cwd = getProjectDir();
 		// Classified before opening storage so database connections pick the right busy timeout.
-		const isProtocolMode = isRpcMode(mode) || mode === "acp";
+		const protocolMode = isProtocolMode(mode);
 		// Protocol modes own stdin; reading it as a prompt would consume JSON-RPC frames.
-		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
+		const pipedInput = protocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
 		// Without a terminal on stdin the TUI cannot run: such a launch is always headless.
 		const autoPrint =
 			(pipedInput !== undefined || process.stdin.isTTY !== true) &&
@@ -1917,7 +2020,7 @@ export async function runRootCommand(
 		}
 
 		// --print-thoughts must surface reasoning, so a passive omitThinking cannot suppress the summaries.
-		if (parsedArgs.printThoughts && !isProtocolMode && !isInteractive) {
+		if (parsedArgs.printThoughts && !protocolMode && !isInteractive) {
 			cfgOmitThinking.override(settingsInstance, false);
 		}
 		// Print, RPC and ACP callers outlive the session and use the servers a run leaves, as `nohup cmd &` does.
@@ -1929,7 +2032,7 @@ export async function runRootCommand(
 		if (parsedArgs.advisor) cfgAdvisorEnabled.override(settingsInstance, true);
 		if (parsedArgs.waitAsync) cfgAsyncPrintWake.override(settingsInstance, true);
 		// Without print wake, a promoted job's follow-up never arrives: keep long calls in the foreground (#20971).
-		if (!isInteractive && !isProtocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
+		if (!isInteractive && !protocolMode && !cfgAsyncPrintWake.get(settingsInstance)) {
 			cfgBashAutoBackgroundEnabled.override(settingsInstance, false);
 			cfgEvalAutoBackgroundEnabled.override(settingsInstance, false);
 		}
@@ -1985,7 +2088,7 @@ export async function runRootCommand(
 		// A resumed session whose conversation went on in another file resumes that file; say so.
 		const resumedContinuations: SessionContinuation[] = [];
 		const importForeignSession = async (source: ForeignSessionSource): Promise<SessionManager> => {
-			if (isProtocolMode) throw new SessionResolutionError(`--from-${source} is not supported in ${mode} mode`);
+			if (protocolMode) throw new SessionResolutionError(`--from-${source} is not supported in ${mode} mode`);
 			const {
 				createForeignSessionStore,
 				foreignSessionInfoToSessionInfo,
@@ -2041,18 +2144,12 @@ export async function runRootCommand(
 		let sessionManager = await exitOnSessionResolutionError(() =>
 			foreignSource
 				? importForeignSession(foreignSource)
-				: logger.time(
-						"createSessionManager",
-						createSessionManager,
-						parsedArgs,
-						cwd,
-						settingsInstance,
-						isProtocolMode ? keepSessionInPlace : promptMoveSession,
-						{
-							nativeFlagOwnership: "preliminary",
-							onSessionContinuation: continuation => resumedContinuations.push(continuation),
-						},
-					),
+				: logger.time("createSessionManager", createSessionManager, parsedArgs, cwd, settingsInstance, {
+						nativeFlagOwnership: "preliminary",
+						onSessionContinuation: continuation => resumedContinuations.push(continuation),
+						interactive: isInteractive,
+						selectDirectory: deps.selectDirectory,
+					}),
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
@@ -2066,6 +2163,26 @@ export async function runRootCommand(
 				manager,
 			);
 			cwd = resumedProject.cwd;
+			let rolledBack = false;
+			if (resumedProject.chdirFailed) {
+				const snapshot = relocationSnapshots.get(manager);
+				if (snapshot) {
+					try {
+						await manager.rollbackMove(snapshot);
+						manager.setCwdWithoutRelocation(cwd);
+						rolledBack = true;
+					} catch (rollbackError) {
+						const notice = `Could not roll back the relocated session: ${
+							rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+						}`;
+						if (isInteractive) notifs.push({ kind: "warn", message: notice });
+						else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
+					}
+				}
+			}
+			relocationSnapshots.delete(manager);
+			if (rolledBack) relocatedSessionNotices.delete(manager);
+			else notifySuccessfulSessionRelocation(manager, isInteractive ? notifs : undefined);
 			if (resumedProject.chdirFailed) {
 				const notice = `Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`;
 				if (isInteractive) notifs.push({ kind: "warn", message: notice });
@@ -2083,7 +2200,7 @@ export async function runRootCommand(
 
 		// The user declined the missing-directory move: exit instead of falling through to a new session.
 		if (typeof parsedArgs.resume === "string" && !sessionManager) {
-			exitWithNotice(parsedArgs, "Resume cancelled: session was not moved.");
+			exitWithNotice(parsedArgs, "Resume cancelled: no directory selected.");
 		}
 
 		// `--resume` without a value opens the picker. Under --no-session the deferred persistence check
@@ -2120,17 +2237,21 @@ export async function runRootCommand(
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
-			const manager = await exitOnSessionResolutionError(async () =>
-				forkIfMovedAway(
-					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
-						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
-					parsedArgs.sessionDir,
-				),
-			);
+			const manager = await exitOnSessionResolutionError(async () => {
+				const resumed = await openSessionWithRecovery(picked.id, chosen, cwd, {
+					sessionDir: parsedArgs.sessionDir,
+					interactive: isInteractive,
+					selectDirectory: deps.selectDirectory ?? (directoryCwd => promptSelectDirectory(directoryCwd)),
+					openWithLaunchCwd: () =>
+						SessionManager.open(chosen.path, parsedArgs.sessionDir, undefined, { throwIfMissing: true }),
+					settings: settingsInstance,
+					openInPlace: protocolMode,
+				});
+				if (!resumed) exitWithNotice(parsedArgs, "Resume cancelled: no directory selected.");
+				return resumed;
+			});
 			sessionManager = manager;
-			// A relocated session's `chosen.cwd` is its gone directory: missing, so the launch cwd stays.
-			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
+			await adoptResumedProject(manager, manager.getRecordedCwd() ?? manager.getCwd());
 		}
 
 		const startupNotice = (message: string, options?: { plainNewline?: boolean }): void => {
@@ -2675,6 +2796,7 @@ export async function runRootCommand(
 							}
 						: undefined,
 					modelFallbackMessage,
+					parsedArgs.sessionDir,
 				);
 			} finally {
 				startupLease?.dispose();

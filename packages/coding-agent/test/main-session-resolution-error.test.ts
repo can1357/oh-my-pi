@@ -178,7 +178,6 @@ describe("createSessionManager — missing session (#2084)", () => {
 			args({ resume: "019ea530", noSession: true }),
 			"/current/project",
 			stubSettings,
-			async () => "unavailable",
 			{ nativeFlagOwnership: "preliminary" },
 		);
 		expect(manager?.getEntries()).toEqual([]);

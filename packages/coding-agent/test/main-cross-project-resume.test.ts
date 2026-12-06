@@ -30,6 +30,13 @@ import {
 const SESSION_ID = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
 const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(key => [key, process.env[key]] as const);
 const stubSettings = { get: () => undefined } as unknown as Settings;
+
+class StartupProcessExitSignal extends Error {
+	constructor(readonly code: number) {
+		super(`process.exit(${code})`);
+		this.name = "StartupProcessExitSignal";
+	}
+}
 const tempRoots: string[] = [];
 const samePath = (a: string, b: string) => normalizePathForComparison(a) === normalizePathForComparison(b);
 
@@ -108,15 +115,13 @@ function denyProbe(method: "stat" | "access", matches: (target: string) => boole
 it("createSessionManager opens a cross-project journal in its recorded cwd without a relocation prompt", async () => {
 	const existingProject = await tempRoot("omp-xproj-");
 	const session = await mockGlobalMatch(existingProject);
-	const movePrompt = vi.fn(async () => "declined" as const);
-	const result = (await createSessionManager(buildArgs("019e84ed"), "/current/project", stubSettings, movePrompt))!;
+	const result = (await createSessionManager(buildArgs("019e84ed"), "/current/project", stubSettings))!;
 	try {
 		expect(result.getSessionFile()).toBe(session.path);
 		expect(result.getCwd()).toBe(existingProject);
 	} finally {
 		await result.close();
 	}
-	expect(movePrompt).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -185,28 +190,254 @@ describe("runRootCommand — cross-project --resume", () => {
 	}
 	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
 
-	it("uses the destination cwd after access returns during resume", async () => {
+	it("surfaces a recorded-cwd access error instead of falling back to launch", async () => {
+		const settings = isolatedSettings();
+		denyProbe("access", target => path.basename(String(target)) === "resumed");
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		const rawArgs = ["--cwd", launchProject, "--resume", "019e84ed", "--print"];
+		const parsed = parseArgs(rawArgs);
+		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
+		const exitCodes: number[] = [];
+		const stderr: string[] = [];
+		const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+			exitCodes.push(code ?? 0);
+			throw new StartupProcessExitSignal(code ?? 0);
+		}) as typeof process.exit);
+		const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			stderr.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		try {
+			await expect(
+				runRootCommand(parsed, rawArgs, {
+					discoverAuthStorage: async () => authStorage,
+					settings,
+				}),
+			).rejects.toBeInstanceOf(StartupProcessExitSignal);
+		} finally {
+			exit.mockRestore();
+			stderrWrite.mockRestore();
+			authStorage.close();
+		}
+		expect(exitCodes).toEqual([1]);
+		expect(stderr.join("")).toContain("Could not inspect session");
+		expect(getProjectDir()).toBe(launchProject);
+	}, 15_000);
+
+	it("switches process, settings, and session cwd to the resumed project on a committed resume", async () => {
 		const settings = isolatedSettings();
 		const reloadForCwd = vi.spyOn(settings, "reloadForCwd");
 		const preloadedCwds: (string | undefined)[] = [];
 		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockImplementation(async (_home, cwd) => {
 			preloadedCwds.push(cwd);
 		});
-		const denied = denyProbe("access", target => path.basename(target) === "resumed", 2);
 		let sessionOptionsCwd: string | undefined;
 		let preloadedDestinationAtCreation = false;
 		const { parsed, managerCwd } = await resume(settings, ["--cwd", launchProject], cwd => {
 			sessionOptionsCwd = cwd;
-			// The destination preload is awaited during the switch, so it precedes session creation.
 			preloadedDestinationAtCreation = preloadedCwds.includes(resumedProject);
 		});
-		expect(denied.remaining).toBe(0);
 		expect(getProjectDir()).toBe(resumedProject);
-		// process.cwd() reports the physical path (/private/var/... on macOS); compare canonicalized.
 		expect(samePath(process.cwd(), resumedProject)).toBe(true);
 		expect(reloadForCwd).toHaveBeenCalledWith(resumedProject);
 		expect([managerCwd, parsed.cwd, sessionOptionsCwd]).toEqual([resumedProject, resumedProject, resumedProject]);
 		expect(preloadedDestinationAtCreation).toBe(true);
+	}, 15_000);
+
+	it("rolls the relocation back and keeps the launch cwd when the target cannot be entered", async () => {
+		const missingCwd = path.join(root, "gone-worktree");
+		const savedPrimary = path.join(root, "saved-primary");
+		await fsp.mkdir(savedPrimary, { recursive: true });
+		const sessionId = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
+		const sessionDir = SessionManager.getDefaultSessionDir(savedPrimary);
+		await fsp.mkdir(sessionDir, { recursive: true });
+		const sessionPath = path.join(sessionDir, `${sessionId}.jsonl`);
+		await Bun.write(
+			sessionPath,
+			[
+				JSON.stringify({
+					type: "session",
+					id: sessionId,
+					cwd: missingCwd,
+					timestamp: new Date(0).toISOString(),
+					repository: { sessionWorktreeRoot: missingCwd, primaryWorktreeRoot: savedPrimary },
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "e1",
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+					message: { role: "assistant", content: "prior work" },
+				}),
+				"",
+			].join("\n"),
+		);
+		const info: SessionInfo = {
+			path: sessionPath,
+			id: sessionId,
+			cwd: missingCwd,
+			repository: { sessionWorktreeRoot: missingCwd, primaryWorktreeRoot: savedPrimary },
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 1,
+			size: 0,
+			firstMessage: "prior work",
+			allMessagesText: "prior work",
+		};
+		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "global", session: info });
+		const originalChdir = process.chdir.bind(process);
+		vi.spyOn(process, "chdir").mockImplementation(dir => {
+			if (samePath(dir, savedPrimary)) throw new Error("operation not permitted");
+			originalChdir(dir);
+		});
+
+		const { managerCwd } = await resume(isolatedSettings());
+		expect(managerCwd).toBe(launchProject);
+		expect(getProjectDir()).toBe(launchProject);
+		expect((await sessionListingModule.readSessionInfo(sessionPath))?.cwd).toBe(missingCwd);
+		const movedEntries = await fsp.readdir(sessionDir);
+		expect(movedEntries.filter(entry => entry.endsWith(".jsonl"))).toEqual([`${sessionId}.jsonl`]);
+	}, 15_000);
+
+	it("does not duplicate a departed session when the recovered target cannot be entered", async () => {
+		const missingCwd = path.join(root, "gone-worktree");
+		const savedPrimary = path.join(root, "saved-primary");
+		await fsp.mkdir(savedPrimary, { recursive: true });
+		const sessionId = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
+		const sessionDir = SessionManager.getDefaultSessionDir(savedPrimary);
+		await fsp.mkdir(sessionDir, { recursive: true });
+		const sessionPath = path.join(sessionDir, `${sessionId}.jsonl`);
+		await Bun.write(
+			sessionPath,
+			[
+				JSON.stringify({
+					type: "session",
+					id: sessionId,
+					cwd: missingCwd,
+					timestamp: new Date(0).toISOString(),
+					repository: { sessionWorktreeRoot: missingCwd, primaryWorktreeRoot: savedPrimary },
+				}),
+				JSON.stringify({
+					type: "custom_message",
+					id: "t1",
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+					customType: "session-transfer",
+					content: "moved",
+					details: { kind: "departed", to: "other-machine" },
+				}),
+				"",
+			].join("\n"),
+		);
+		const info: SessionInfo = {
+			path: sessionPath,
+			id: sessionId,
+			cwd: missingCwd,
+			repository: { sessionWorktreeRoot: missingCwd, primaryWorktreeRoot: savedPrimary },
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 0,
+			size: 0,
+			firstMessage: "",
+			allMessagesText: "",
+		};
+		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "global", session: info });
+		const originalChdir = process.chdir.bind(process);
+		vi.spyOn(process, "chdir").mockImplementation(dir => {
+			if (samePath(dir, savedPrimary)) throw new Error("operation not permitted");
+			originalChdir(dir);
+		});
+
+		await resume(isolatedSettings());
+
+		const bucket = (await fsp.readdir(sessionDir)).filter(entry => entry.endsWith(".jsonl"));
+		const headers = await Promise.all(
+			bucket.map(async entry => sessionListingModule.readSessionInfo(path.join(sessionDir, entry))),
+		);
+		expect(headers.filter(header => header?.id === sessionId)).toHaveLength(1);
+		expect(headers.filter(header => header?.parentSessionPath === sessionId)).toHaveLength(1);
+		expect(headers).toHaveLength(2);
+		expect(await fsp.readdir(SessionManager.getDefaultSessionDir(missingCwd)).catch(() => [])).toHaveLength(0);
+	}, 15_000);
+
+	it("restores a relocated session to its original bucket when the chosen target cannot be entered", async () => {
+		const missingCwd = path.join(root, "missing-bucket");
+		const chosen = path.join(root, "chosen");
+		await fsp.mkdir(chosen, { recursive: true });
+		const sessionId = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
+		const sessionDir = SessionManager.getDefaultSessionDir(missingCwd);
+		await fsp.mkdir(sessionDir, { recursive: true });
+		const sessionPath = path.join(sessionDir, `${sessionId}.jsonl`);
+		await Bun.write(
+			sessionPath,
+			[
+				JSON.stringify({
+					type: "session",
+					id: sessionId,
+					cwd: missingCwd,
+					timestamp: new Date(0).toISOString(),
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "e1",
+					parentId: null,
+					timestamp: new Date(0).toISOString(),
+					message: { role: "assistant", content: "prior work" },
+				}),
+				"",
+			].join("\n"),
+		);
+		const info: SessionInfo = {
+			path: sessionPath,
+			id: sessionId,
+			cwd: missingCwd,
+			created: new Date(0),
+			modified: new Date(0),
+			messageCount: 1,
+			size: 0,
+			firstMessage: "prior work",
+			allMessagesText: "prior work",
+		};
+		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "global", session: info });
+		const originalChdir = process.chdir.bind(process);
+		vi.spyOn(process, "chdir").mockImplementation(dir => {
+			if (samePath(dir, chosen)) throw new Error("operation not permitted");
+			originalChdir(dir);
+		});
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		const parsed = parseArgs(["--resume", "019e84ed"]);
+		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
+		const originalIsTTY = process.stdin.isTTY;
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+		const stderr: string[] = [];
+		const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			stderr.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		try {
+			await runRootCommand(parsed, ["--resume", "019e84ed"], {
+				discoverAuthStorage: async () => authStorage,
+				settings: isolatedSettings(),
+				selectDirectory: async () => chosen,
+				createAgentSession: async () => {
+					throw new Error("stop after session options");
+				},
+			});
+		} catch (error) {
+			if (!(error instanceof Error) || error.message !== "stop after session options") throw error;
+		} finally {
+			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+			stderrWrite.mockRestore();
+			authStorage.close();
+		}
+
+		expect((await sessionListingModule.readSessionInfo(sessionPath))?.cwd).toBe(missingCwd);
+		expect(
+			(await fsp.readdir(SessionManager.getDefaultSessionDir(chosen)).catch(() => [])).filter(e =>
+				e.endsWith(".jsonl"),
+			),
+		).toHaveLength(0);
+		expect(stderr.join("")).not.toContain("Recovered session directory");
 	}, 15_000);
 
 	it("re-scopes Settings back to the launch project when destination rescope fails", async () => {
@@ -254,16 +485,15 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		missingProject = path.join(missingRoot, "worktree-gone");
 	});
 
-	it("offers move (not fork) and returns undefined when the user declines", async () => {
+	it("returns undefined when fallback directory selection is cancelled", async () => {
 		await mockGlobalMatch(missingProject, { write: false });
-		expect(
-			await createSessionManager(
-				buildArgs("019e84ed"),
-				"/current/project",
-				stubSettings,
-				async () => "declined" as const,
-			),
-		).toBeUndefined();
+		const selectDirectory = vi.fn(async () => undefined);
+		const result = await createSessionManager(buildArgs("019e84ed"), "/current/project", stubSettings, {
+			interactive: true,
+			selectDirectory,
+		});
+		expect(result).toBeUndefined();
+		expect(selectDirectory).toHaveBeenCalledTimes(1);
 	});
 
 	it("throws the move-specific error when unavailable in non-interactive mode", async () => {
@@ -272,7 +502,7 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		try {
 			await mockGlobalMatch(missingProject, { write: false });
 			await expect(createSessionManager(buildArgs("019e84ed"), "/current/project", stubSettings)).rejects.toThrow(
-				`Session "019e84ed" belongs to a directory that no longer exists (${missingProject}); run interactively to move it into the current project.`,
+				`Session "019e84ed" belongs to a directory that no longer exists (${missingProject}); select an existing directory interactively to resume it.`,
 			);
 		} finally {
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
@@ -281,11 +511,14 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 
 	it("moves a local explicit-session-dir match whose recorded cwd is gone", async () => {
 		const currentProject = path.join(missingRoot, "current-project");
+		const chosenProject = path.join(missingRoot, "chosen-project");
 		const explicitSessionDir = path.join(missingRoot, "sessions");
 		await fsp.mkdir(currentProject, { recursive: true });
+		await fsp.mkdir(chosenProject, { recursive: true });
 		const moved = SessionManager.create(missingProject, explicitSessionDir);
 		moved.appendMessage({ role: "user", content: "before local move", timestamp: 1 });
 		await moved.flush();
+		await moved.ensureOnDisk();
 		const oldFile = moved.getSessionFile()!;
 		const session: SessionInfo = {
 			path: oldFile,
@@ -303,21 +536,21 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		expect(fs.existsSync(missingProject)).toBe(false);
 		vi.spyOn(sessionListingModule, "resolveResumableSession").mockResolvedValue({ scope: "local", session });
 
-		const movePrompt = vi.fn(async () => "accepted" as const);
+		const selectDirectory = vi.fn(async () => chosenProject);
 		const result = (await createSessionManager(
 			buildArgs(session.id.slice(0, 8), explicitSessionDir),
 			currentProject,
 			stubSettings,
-			movePrompt,
+			{ interactive: true, selectDirectory },
 		))!;
 		try {
 			expect(result.getSessionFile()).toBe(oldFile);
-			expect(result.getCwd()).toBe(path.resolve(currentProject));
+			expect(result.getCwd()).toBe(path.resolve(chosenProject));
 			const header = (await loadEntriesFromFile(oldFile)).find(entry => entry.type === "session");
-			expect(header).toMatchObject({ cwd: path.resolve(currentProject) });
+			expect(header).toMatchObject({ cwd: path.resolve(chosenProject) });
 		} finally {
 			await result.close();
 		}
-		expect(movePrompt).toHaveBeenCalledTimes(1);
+		expect(selectDirectory).toHaveBeenCalledTimes(1);
 	});
 });

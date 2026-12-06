@@ -257,11 +257,13 @@ describe("resume of a session whose directory is gone", () => {
 		15_000,
 	);
 
-	it("interactive asks, and yes moves", async () => {
-		answer = "y";
+	it("interactive asks for an existing directory, and the answer moves", async () => {
+		const recovered = path.join(root, "recovered");
+		await fs.promises.mkdir(recovered);
+		answer = recovered;
 		const run = await runCli(["--resume", storedId.slice(0, 8)], true);
 
-		await expectRelocation(run, launchDir, 1);
+		await expectRelocation(run, recovered, 1);
 	}, 15_000);
 });
 
@@ -302,5 +304,25 @@ describe.skipIf(process.platform === "win32")("a removed worktree is still moved
 		const run = await runCli(["--mode", "rpc", "--resume", sessionId.slice(0, 8)], true);
 
 		await expectRelocation(run, repo, 0);
+	}, 15_000);
+
+	it("moves the removed-worktree session without asking in interactive mode", async () => {
+		const run = await runCli(["--resume", sessionId.slice(0, 8)], true);
+
+		await expectRelocation(run, repo, 0);
+	}, 15_000);
+
+	it("uses the saved primary worktree when launched outside the repository", async () => {
+		const outside = path.join(root, "outside");
+		await fs.promises.mkdir(outside, { recursive: true });
+		setProjectDir(outside);
+		try {
+			const run = await runCli(["--mode", "rpc", "--resume", sessionId.slice(0, 8)], true);
+
+			await expectRelocation(run, repo, 0);
+			expect(normalized(getProjectDir())).toBe(normalized(repo));
+		} finally {
+			setProjectDir(repo);
+		}
 	}, 15_000);
 });
