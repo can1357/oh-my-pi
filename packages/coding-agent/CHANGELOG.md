@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed quitting right after an idle goal-mode prompt sometimes sending a hidden goal-continuation turn into the closing session
+- Fixed quitting right after an idle goal-mode prompt sometimes sending a hidden goal-continuation turn into the closing session ([#22040](https://github.com/can1357/oh-my-pi/pull/22040) by [@jorgoose](https://github.com/jorgoose))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06
