@@ -52,6 +52,8 @@ fallbackImageCountBudget: 50 # or: off
 
 How many images one request may carry when no catalog rule names the host and the model entry sets no `imageCountBudget`, which covers newly discovered models too. Default 5. Above the limit, OMP drops the oldest images. `off` sends every image and leaves the endpoint to reject an oversized request; byte limits still apply. An `imageCountBudget` on a model entry, or a catalog rule for the host, takes precedence.
 
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
 ### Provider icons (`providerIcons`)
 
 ```yaml
