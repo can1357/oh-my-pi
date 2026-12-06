@@ -336,10 +336,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/** The top-level interactive session: every result and message starts its next turn, so it ends its turn instead of waiting. */
 	readonly #endTurn: boolean;
 	/**
-	 * Results of the caller's own jobs and services start its next turn: the
-	 * interactive session, or a print run that stays open for them
-	 * (`async.printWake`, `--wait-async`). Such a caller ends its turn instead of
-	 * waiting on them.
+	 * Results of the caller's own jobs start its next turn: the interactive
+	 * session, or a print run that stays open for them (`async.printWake`,
+	 * `--wait-async`). Such a caller ends its turn instead of waiting on them.
+	 * A finished service starts a turn only in the interactive session: a print
+	 * run ends once no job of its own runs, leaving its services running.
 	 */
 	readonly #resultsWake: boolean;
 	/** A `/tan` fork runs one assignment: an idle reply wait keeps waiting while that assignment is blocked. */
@@ -672,7 +673,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					startedAtMs,
 					settledAtEntry,
 				});
-				if (wake === "timeout" && span) {
+				// A job that settled before the window ran out (it can run out inside the settle window) is the news
+				// this result reports: only a snapshot where every job still runs (`useless`) gets the elapsed report.
+				if (wake === "timeout" && span && result.useless) {
 					// The report is one text block (`buildJobResult`); the timeout line joins it. Waiting on its own
 					// jobs is what an agent with nothing else to do is told to do: no idle streak, no reminder.
 					const report = result.content.find(block => block.type === "text")?.text ?? "";
@@ -686,8 +689,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				return woke;
 			}
 			if (wake === "timeout" && span) {
-				const endTurn = replyWait ? this.#endTurn : this.#resultsWake;
-				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, endTurn);
+				// No job of its own runs: a print run would end with this turn while a service still runs, so only the
+				// interactive session, whose next turn a finished service or a reply starts, is told to end its turn.
+				const blocking = this.#blockedOnIdleCaller(messaging, jobs, serviceRunning, this.#endTurn);
 				const what: ElapsedKind = !replyWait
 					? { kind: "service" }
 					: parentOnly
@@ -695,7 +699,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 						: { kind: "reply" };
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
-					content: [{ type: "text", text: elapsedReport(what, span, endTurn, blocking) }],
+					content: [{ type: "text", text: elapsedReport(what, span, this.#endTurn, blocking) }],
 					details: { op: "wait", jobs: [] },
 					useless: true,
 				};

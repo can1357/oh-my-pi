@@ -5,7 +5,11 @@
 ### Changed
 
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt, and drops the `todo` tool unless `--tools` names it, `todo.enabled` is configured, or the run asks for prewalk ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
-- `wait` on the agent's own jobs and services now blocks for the full window (4 minutes by default) from the first call, returning as soon as one finishes or a message arrives, without the "Waiting is not progress" notice; TUI sessions and print runs kept open for job results are told that ending the turn is safe ([#21991](https://github.com/can1357/oh-my-pi/pull/21991) by [@abilliontokens](https://github.com/abilliontokens))
+- `wait` on the agent's own jobs and services now blocks for the full window (4 minutes by default) from the first call, returning as soon as one finishes or a message arrives, without the "Waiting is not progress" notice; TUI sessions, and print runs while one of their jobs keeps them open, are told that ending the turn is safe ([#21991](https://github.com/can1357/oh-my-pi/pull/21991) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Fixed
+
+- `wait` no longer reports a job that finished just before its window ran out as both completed and still running ([#21991](https://github.com/can1357/oh-my-pi/pull/21991) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.6] - 2026-12-06
 

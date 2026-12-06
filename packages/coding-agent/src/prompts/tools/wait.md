@@ -10,7 +10,8 @@ Nothing you started running and no answer owed? Returns at once; so does a wait 
 - Nothing left but waiting on your own jobs/services or an owed reply? End your turn instead: each of their results and messages starts your next turn.
 {% else %}
 {% if resultsWake %}
-- Nothing left but waiting on your own jobs/services? End your turn instead: each of their results starts your next turn.
+- Nothing left but waiting on your own jobs? End your turn instead: each of their results starts your next turn.
+- Only a service of yours left to wait on? Its finish starts no turn in this run: call `wait`, and call it again right away while the service runs.
 {% elif untilNews %}
 - A wait on your own jobs/services returns only once one finishes or a message arrives.
 {% else %}

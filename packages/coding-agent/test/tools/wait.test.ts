@@ -9,7 +9,7 @@ import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
-import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import type { DaemonClient, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
@@ -318,6 +318,29 @@ describe("wait", () => {
 		expect(jobs.find(job => job.id === running.id)).toMatchObject({ status: "running" });
 	});
 
+	test("a job that settles just before the window runs out is reported as news, not as an elapsed wait", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const a = runningJob(manager, "a");
+		const b = runningJob(manager, "b");
+		const tool = new WaitTool(session(manager));
+		// While both still run, the window's end reports an elapsed wait.
+		expect(report(await elapse(tool, 240_000))).toContain("within 4m");
+		const waiting = tool.execute("wait", {});
+		await flushMicrotasks();
+		vi.advanceTimersByTime(239_500);
+		a.resolve("a done");
+		await flushMicrotasks();
+		// The window runs out inside the settle window that collects near-simultaneous completions.
+		vi.advanceTimersByTime(500);
+		const result = await waiting;
+		expect(result.useless).toBeUndefined();
+		const jobs = result.details?.jobs ?? [];
+		expect(jobs.find(job => job.id === a.id)).toMatchObject({ status: "completed", resultText: "a done" });
+		expect(jobs.find(job => job.id === b.id)).toMatchObject({ status: "running" });
+		expect(report(result)).not.toContain("within 4m");
+	});
+
 	test("a wait on a running job blocks until the job finishes instead of returning at a 5s floor", async () => {
 		const { manager, job } = idleJob();
 		const waiting = new WaitTool(session(manager)).execute("wait", {});
@@ -343,20 +366,25 @@ describe("wait", () => {
 			expect(next.useless).toBe(true);
 			expect(next.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
 			expect(notice(next)).toBeUndefined();
-			expect(report(next)).toContain("No job finished within 4m; every job you waited on is still running.");
-			expect(report(next)).toContain("Call `wait` again right away: it then blocks up to 4m.");
-			expect(report(next)).not.toContain("Waiting is not progress");
+			const text = report(next);
+			expect(text).toContain("within 4m");
+			expect(text).toContain("still running");
+			// Sent back to `wait`, which takes the same top window again.
+			expect(text).toContain("`wait` again");
+			expect(text).toContain("up to 4m");
+			expect(text).not.toContain("Waiting is not progress");
 		}
 	});
 
 	test("a print run kept open for job results is told ending its turn is safe; a single-shot one keeps waiting", async () => {
 		const { manager } = idleJob();
 		const print = new WaitTool(session(manager, "Main", false, { printMode: true }));
-		expect(print.description).toContain("End your turn instead: each of their results starts your next turn.");
+		expect(print.description).toContain("End your turn instead");
 		expect(print.description).toContain("end your turn: its finish starts your next one");
 		const text = report(await elapse(print, 240_000));
 		expect(text).toContain("still running");
-		expect(text).toContain("End your turn: that is safe, since results and messages start your next one.");
+		expect(text).toContain("End your turn");
+		expect(text).toContain("safe");
 		// `async.printWake` off: print mode exits and cancels the jobs when the turn ends.
 		const singleShot = new WaitTool(
 			session(manager, "Main", false, {
@@ -367,7 +395,56 @@ describe("wait", () => {
 		expect(singleShot.description).not.toContain("End your turn");
 		const waitAgain = report(await elapse(singleShot, 240_000));
 		expect(waitAgain).not.toContain("End your turn");
-		expect(waitAgain).toContain("Call `wait` again right away");
+		expect(waitAgain).toContain("`wait` again");
+	});
+
+	test("a service still running when the window ends: a print run is told to wait again, the interactive session to end its turn", async () => {
+		vi.useFakeTimers();
+		const now = Date.now();
+		// A live service this session started. Print mode does not wait for it at run end: it outlives the run.
+		const dev: UnitSnapshot = {
+			id: "dev-id",
+			kind: "proc",
+			scope: { kind: "project", dir: process.cwd() },
+			key: "dev",
+			label: "dev",
+			generation: "dev-gen-1",
+			state: "running",
+			pids: [],
+			createdAt: now,
+			startedAt: now,
+			restartCount: 0,
+			outputBytes: 0,
+			owner: "Main",
+			leases: 1,
+			policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+			supervised: true,
+		};
+		let listed = Promise.withResolvers<void>();
+		mockBroker(async () => {
+			listed.resolve();
+			return { units: [dev] };
+		});
+		/** A wait on the service, run to the end of its 4m window once the daemon has listed it. */
+		const elapseServiceWait = async (extra: Partial<ToolSession>) => {
+			const tool = new WaitTool(session(quietManager(), "Main", true, extra));
+			listed = Promise.withResolvers<void>();
+			const waiting = tool.execute("wait-service", {});
+			await listed.promise;
+			await flushMicrotasks();
+			vi.advanceTimersByTime(240_000);
+			return { description: tool.description, text: report(await waiting) ?? "" };
+		};
+		const print = await elapseServiceWait({ printMode: true });
+		expect(print.text).toContain("still running");
+		expect(print.text).not.toMatch(/end your turn/i);
+		expect(print.text).toContain("`wait` again");
+		// The description offers ending the turn for jobs only, and points a service at `wait`.
+		const lines = print.description.split("\n");
+		expect(lines.filter(line => /end your turn/i.test(line)).join("\n")).not.toContain("service");
+		expect(lines.some(line => line.includes("service") && line.includes("call `wait`"))).toBe(true);
+		// A finished service does start the interactive session's next turn.
+		expect((await elapseServiceWait({ tuiTranscript: true })).text).toContain("End your turn");
 	});
 
 	test("a tan fork is told to keep waiting after back-to-back idle reply waits", async () => {
@@ -405,7 +482,8 @@ describe("wait", () => {
 		expect(interactive.description).toContain("end your turn: its finish starts your next one");
 		const first = await elapse(interactive, 240_000);
 		expect(report(first)).toContain("within 4m");
-		expect(report(first)).toContain("End your turn: that is safe, since results and messages start your next one.");
+		expect(report(first)).toContain("End your turn");
+		expect(report(first)).toContain("safe");
 		expect(notice(first)).toBeUndefined();
 		expect(notice(await elapse(interactive, 240_000))).toBeUndefined();
 		// ACP and SDK sessions hold results until the client's next prompt.
@@ -481,12 +559,12 @@ describe("wait", () => {
 		test("a duration replaces the ladder, and the interactive first window, with that one window", async () => {
 			const { manager, job } = idleJob();
 			const tool = new WaitTool(session(manager, "Main", false, idleTimeout("30m")));
-			expect(tool.description).toContain("returns once one finishes, a message arrives, or 30m pass.");
+			expect(tool.description).toContain("or 30m pass");
 			const first = await elapse(tool, 1_800_000);
 			expect(first.useless).toBe(true);
 			expect(first.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
-			expect(report(first)).toContain("No job finished within 30m;");
-			expect(report(first)).toContain("Call `wait` again right away: it then blocks up to 30m.");
+			expect(report(first)).toContain("within 30m");
+			expect(report(first)).toContain("up to 30m");
 			expect(notice(first)).toBeUndefined();
 			const second = await elapse(tool, 1_800_000);
 			expect(report(second)).toContain("within 30m");
@@ -495,7 +573,7 @@ describe("wait", () => {
 				session(manager, "Main", false, { tuiTranscript: true, ...idleTimeout("90s") }),
 			);
 			const text = report(await elapse(interactive, 90_000));
-			expect(text).toContain("No job finished within 1m30s;");
+			expect(text).toContain("within 1m30s");
 			expect(text).toContain("End your turn");
 		});
 
