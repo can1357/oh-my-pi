@@ -27,6 +27,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
+// Explorer's "Copy as path" and shell quoting wrap a pasted path in one pair of quotes.
+const QUOTED_RE = /^(["'])(.*)\1$/;
+// Characters Windows forbids in a file name.
+const WINDOWS_FILE_NAME_RE = /^[^<>:"/\\|?*]+$/;
+// A drive or home directory may open a Windows path.
+const PATH_ROOT_RE = /^(?:[a-z]:|~)$/i;
+const DOT_SEGMENT_RE = /^\.{1,2}$/;
 /**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
  * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
@@ -98,6 +105,7 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 
 function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	const value = text.trim();
+	const unquoted = QUOTED_RE.exec(value)?.[2] ?? value;
 	const length = value.length;
 	if (length < 20 || length > 512 || !TOKEN_CHARS_RE.test(value)) return;
 	if (
@@ -105,6 +113,7 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		NON_SECRET_TOKEN_RE.test(value) ||
 		EMAIL_RE.test(value) ||
 		PATH_SEGMENTS_RE.test(value) ||
+		isBackslashPath(unquoted) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
 		isReadableName(value)
@@ -160,6 +169,25 @@ function isReadableName(value: string): boolean {
 		worded ||= NAME_WORD_RE.test(segment);
 	}
 	return worded;
+}
+
+/**
+ * A Windows path (`C:\Users\me\App.tsx`, `~\src\App.tsx`, `notes\mem\Check2.md`): every segment before the file name is
+ * a drive, `~`, `.`/`..`, or a directory named by words, numbers, or tags, so a password that merely contains `\`
+ * (`aB9$kL2mN8pQ4rT7\vW1xZ3`) stays suspicious.
+ */
+function isBackslashPath(value: string): boolean {
+	const segments = value.split("\\");
+	const name = segments.pop();
+	if (segments.length === 0 || !name || !WINDOWS_FILE_NAME_RE.test(name)) return false;
+	return segments.every((segment, index) => (index === 0 && PATH_ROOT_RE.test(segment)) || isDirectoryName(segment));
+}
+
+/** `.`, `..`, or a directory name whose `-`/`_`/`.` parts are all words, numbers, or tags, with at least one part. */
+function isDirectoryName(segment: string): boolean {
+	if (DOT_SEGMENT_RE.test(segment)) return true;
+	const parts = segment.split(NAME_SEPARATOR_RE).filter(part => part !== "");
+	return parts.length > 0 && parts.every(part => NAME_SEGMENT_RE.test(part));
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {

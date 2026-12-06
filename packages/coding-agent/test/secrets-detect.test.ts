@@ -58,6 +58,9 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		"Xk3-pQ9-aZ2-mRt-7Lw-vNc-4Hy",
 		"mRt-vNc-kLw-pQz-aZb-xYc-qWe",
 		"ABCD-1234-EFGH-5678-IJKL",
+		"aB9$kL2mN8pQ4rT7\\vW1xZ3",
+		'"aB9$kL2mN8pQ4rT7\\vW1xZ3"',
+		"___\\aB9$kL2mN8pQ4rT7vW1xZ3",
 	]) {
 		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
 	}
@@ -78,6 +81,10 @@ test.each([
 	"/usr/local/bin/file.ts",
 	"relative8/path3/to/lib17/File33.ts",
 	"C:\\Users\\a1B2c3D4e5F6g7H8\\file.txt",
+	'"C:\\Users\\me\\Downloads\\Report_2026Q4.pdf"',
+	"~\\projects\\my-app\\src\\App.tsx",
+	"..\\scripts\\deploy\\Build2026Q4.ps1",
+	"notes\\mem\\feedback\\Check2.md",
 	"https://example.com/foo/bar",
 	"RandomA5b6C7d8E9f0@example.com",
 	"camelCaseLongIdentifierName",
