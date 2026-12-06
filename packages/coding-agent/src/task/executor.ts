@@ -4434,6 +4434,8 @@ export interface FollowUpTurnOptions {
 	description?: string;
 	/** Explicit pre-expansion model role alias retained from the original run. */
 	modelRole?: string;
+	/** Selection source reported by the original run; kept on this turn's progress and result. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Output schema retained from the original invocation; absent = no `yield` tool (see {@link usesYield}). */
 	outputSchema?: unknown;
 	outputSchemaMode?: StructuredSubagentSchemaMode;
@@ -4601,6 +4603,7 @@ async function driveFollowUpTurn(
 		task: message,
 		description: options.description,
 		modelRole: options.modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		signal,
 		onProgress: options.onProgress,
 		eventBus: options.eventBus,

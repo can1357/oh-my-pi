@@ -423,9 +423,11 @@ describe("subagent runs routed into pooled workers", () => {
 			id: "Parked",
 			agent: AGENT,
 			message: "again",
+			modelSelectionTier: "agent-frontmatter",
 		});
 		expect(followUp.error).toBeUndefined();
 		expect(followUp.output).toBe("pong");
+		expect(followUp.modelSelectionTier).toBe("agent-frontmatter");
 		const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(pool.forThread(revived.home)?.alive).toBe(true);
 
