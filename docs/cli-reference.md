@@ -253,10 +253,13 @@ Incremental `message_update` events omit full partial-message snapshots; complet
 messages arrive in `message_end`, and opaque provider replay payloads are omitted.
 `tool_execution_update` events carry `outputDelta`, the text a call's output gained
 since its previous update (absent when it gained none), instead of the output so far:
-`partialResult.content` keeps no text blocks, and `eval` updates omit each cell's output
-(`details.cells[].output`). A tool that replaces its text instead of extending it (a
-status line) sends the new text whole. Output that scrolls past a command's live view
-between two updates is skipped there; the truncated result, with its full-output
+`partialResult.content` keeps no text blocks, `eval` updates omit each cell's output
+(`details.cells[].output`), and a `details.truncation` (as `run_experiment` sends) omits
+its `content`, the window the text showed. A tool that replaces its text instead of extending it (a
+status line) sends the new text whole. With secrets configured, output that may still
+turn out to be part of a secret (an unfinished last word) waits for the update that
+settles it, so no `outputDelta` carries the start of a secret. Output that scrolls past
+a command's live view between two updates is skipped there; the truncated result, with its full-output
 artifact, still arrives in `tool_execution_end`, or for a call that left a background
 job running, in the job's last update (`details.async.state` `completed`, `failed` or
 `cancelled`). No event carries `bash`'s live shell trace (`details.trace`, the TUI's

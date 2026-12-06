@@ -9,7 +9,7 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -29,6 +29,8 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
+import type { ToolSecretBoundary } from "../../tools/context";
+import { LiveOutputFrames, liveOutputDetails } from "../../tools/streaming-output";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
@@ -66,6 +68,34 @@ function renderOptionsWithTheme<T extends object>(options: T, theme: Theme): T &
 			return bound;
 		},
 	}) as T & Theme;
+}
+
+/**
+ * `onUpdate` for an extension tool, whose updates the session masks after the tool sent them: a count of new
+ * output the tool reports (`details.newOutputChars`, as for its single text block) is of its own text, so each
+ * such update is masked here and counted again in the masked text ({@link LiveOutputFrames}), holding back
+ * output that may still turn out to be part of a secret.
+ */
+function maskLiveOutput(
+	onUpdate: AgentToolUpdateCallback | undefined,
+	secrets: ToolSecretBoundary | undefined,
+): AgentToolUpdateCallback | undefined {
+	if (!onUpdate || !secrets) return onUpdate;
+	const frames = new LiveOutputFrames(secrets.sanitizeText, secrets.streamPrefixEnd);
+	return update => {
+		const { content, details } = update;
+		const texts = content.filter((block): block is TextContent => block.type === "text");
+		if (!isRecord(details) || typeof details.newOutputChars !== "number" || texts.length !== 1) {
+			onUpdate(update);
+			return;
+		}
+		const frame = frames.frame(texts[0].text, details.newOutputChars);
+		onUpdate({
+			...update,
+			content: content.map(block => (block.type === "text" ? { ...block, text: frame.text } : block)),
+			details: { ...details, ...liveOutputDetails(frame) },
+		});
+	};
 }
 
 /**
@@ -147,7 +177,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			toolCallId,
 			params,
 			signal,
-			onUpdate,
+			maskLiveOutput(onUpdate, context?.toolSecrets),
 			this.runner.createContext(undefined, {
 				toolName: this.registeredTool.definition.name,
 				extensionPath: this.registeredTool.extensionPath,

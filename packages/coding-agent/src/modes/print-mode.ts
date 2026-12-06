@@ -89,10 +89,10 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 const MIN_WINDOW_OVERLAP = 64;
 
 /**
- * Where the output in `text` that `shown` (the call's previous update text) lacks begins: past `shown`
- * when `text` extends it; past the end of `shown` that `text` begins with when a rolling window moved
- * on; else 0, since a replaced text (a status snapshot whose stable part follows a changed header) is new
- * as a whole.
+ * Where the output in `text` that `shown` (the call's previous update text, as far as it reported it) lacks
+ * begins: past `shown` when `text` extends it; past the end of `shown` that `text` begins with when a rolling
+ * window moved on; else 0, since a replaced text (a status snapshot whose stable part follows a changed header)
+ * is new as a whole.
  */
 function newOutputStart(shown: string, text: string): number {
 	if (text.startsWith(shown)) return shown.length;
@@ -105,20 +105,23 @@ function newOutputStart(shown: string, text: string): number {
  * call added since its previous update, so `--mode json` never prints the same output twice.
  */
 export class ToolOutputDeltas {
-	/** Text of each running call's latest update. */
+	/** Each running call's output as its updates reported it: the latest update's text up to the end it held back. */
 	readonly #shown = new Map<string, string>();
 
 	/**
-	 * The output `text` (an update's text content) adds to what the call showed before. `newChars` is the
+	 * The output `text` (an update's text content) adds to what the call reported before. `newChars` is the
 	 * tool's own count of it (`details.newOutputChars`): only the tool can tell a bounded window that a
-	 * repeated line rolled, or that rolled further than it holds, from one that did not move.
+	 * repeated line rolled, or that rolled further than it holds, from one that did not move. `heldChars`
+	 * (`details.heldOutputChars`) ends `text` with output whose masking can still change (a secret may be
+	 * arriving there): a later update reports it once settled.
 	 */
-	next(toolCallId: string, text: string, newChars: number | undefined): string {
+	next(toolCallId: string, text: string, newChars: number | undefined, heldChars = 0): string {
+		const reported = text.slice(0, text.length - heldChars);
 		const shown = this.#shown.get(toolCallId);
-		this.#shown.set(toolCallId, text);
-		if (shown === undefined) return text;
-		if (newChars !== undefined) return text.slice(Math.max(0, text.length - newChars));
-		return text.slice(newOutputStart(shown, text));
+		this.#shown.set(toolCallId, reported);
+		if (shown === undefined) return reported;
+		if (newChars !== undefined) return reported.slice(Math.max(0, reported.length - newChars));
+		return reported.slice(newOutputStart(shown, reported));
 	}
 
 	/** Drop a call whose output ended: it returned without a running job, or its job settled. */
@@ -133,9 +136,9 @@ function backgroundJobState(result: AgentToolResult<unknown>): unknown {
 	return isRecord(job) ? job.state : undefined;
 }
 
-/** The tool's count of new output at the end of an update's text (`details.newOutputChars`), if it keeps one. */
-function newOutputCount(details: unknown): number | undefined {
-	const count = isRecord(details) ? details.newOutputChars : undefined;
+/** A count a tool keeps in an update's details (`newOutputChars`, `heldOutputChars`), if it keeps it. */
+function outputCount(details: unknown, key: "newOutputChars" | "heldOutputChars"): number | undefined {
+	const count = isRecord(details) ? details[key] : undefined;
 	return typeof count === "number" ? count : undefined;
 }
 
@@ -147,12 +150,17 @@ function withoutShellTrace(toolName: string, details: unknown): unknown {
 }
 
 /**
- * An update's details without what re-sends output `outputDelta` now carries: the new-output count, bash's
- * live shell trace, and each eval cell's output so far.
+ * An update's details without what re-sends output `outputDelta` now carries, or only places it: the output
+ * counts, bash's live shell trace, each eval cell's output so far, and the window a `truncation` (the
+ * `TruncationResult` `run_experiment` and pi-style tools send with their tail) keeps as its `content`.
  */
 function withoutStreamedOutput(toolName: string, details: unknown): unknown {
 	if (!isRecord(details)) return details;
-	const { newOutputChars: _newOutputChars, ...rest } = details;
+	const { newOutputChars: _newOutputChars, heldOutputChars: _heldOutputChars, ...rest } = details;
+	if (isRecord(rest.truncation)) {
+		const { content: _content, ...truncation } = rest.truncation;
+		rest.truncation = truncation;
+	}
 	if (toolName === "eval" && Array.isArray(rest.cells)) return { ...rest, cells: rest.cells.map(withoutCellOutput) };
 	return withoutShellTrace(toolName, rest);
 }
@@ -182,9 +190,11 @@ function printableMessage(message: AgentMessage): AgentMessage {
  *   is printed. The authoritative message follows in `message_end`.
  * - `tool_execution_update` carries `outputDelta`, the output the call added
  *   since its previous update, instead of re-sending its output so far (text
- *   content, eval cells' output). The result follows in `tool_execution_end`,
- *   or for a call that left a background job running, in the job's settled
- *   update. `toolOutputs` remembers each call's last update.
+ *   content, eval cells' output, a `details.truncation`'s `content`). Output
+ *   whose secret masking can still change waits for the update that settles
+ *   it. The result follows in `tool_execution_end`, or for a call that left a
+ *   background job running, in the job's settled update. `toolOutputs`
+ *   remembers each call's last update.
  * - bash's shell trace (`details.trace`) is TUI replay data whose history
  *   re-sends the run's output: no event prints it, neither updates nor the
  *   result in `tool_execution_end` and the tool-result messages of
@@ -203,7 +213,12 @@ export function printableEvent(sessionEvent: AgentSessionEvent, toolOutputs: Too
 			const partialResult = event.partialResult as AgentToolResult<unknown>;
 			const { content, details, ...result } = partialResult;
 			const text = content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-			const outputDelta = toolOutputs.next(event.toolCallId, text, newOutputCount(details));
+			const outputDelta = toolOutputs.next(
+				event.toolCallId,
+				text,
+				outputCount(details, "newOutputChars"),
+				outputCount(details, "heldOutputChars"),
+			);
 			const jobState = backgroundJobState(partialResult);
 			// A background job's settled frame is the call's last update.
 			if (jobState === "completed" || jobState === "failed" || jobState === "cancelled") {

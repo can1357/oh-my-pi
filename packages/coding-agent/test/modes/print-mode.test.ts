@@ -1,25 +1,38 @@
 /**
  * Contract: `--mode json` output stays linear in conversation size. Streaming
  * `message_update` events must not re-serialize the in-progress message, tool
- * progress updates must not re-send output an earlier update printed nor drop
- * output the tool reports as new, no event may carry bash's shell trace (TUI
- * replay data that re-sends a run's output), and printed messages must not carry
- * provider-opaque replay payloads (encrypted reasoning history), which previously
- * produced multi-GB transcripts.
+ * progress updates must not re-send output an earlier update printed, drop
+ * output the tool reports as new, nor print the start of a secret a later update
+ * masks, no event may carry bash's shell trace (TUI replay data that re-sends a
+ * run's output), and printed messages must not carry provider-opaque replay
+ * payloads (encrypted reasoning history), which previously produced multi-GB
+ * transcripts.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
+import { extensionToolSourceInfo } from "../../src/extensibility/extensions/loader";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import type { ExtensionContext, ToolDefinition } from "../../src/extensibility/extensions/types";
+import { RegisteredToolAdapter } from "../../src/extensibility/extensions/wrapper";
 import { printableEvent, ToolOutputDeltas } from "../../src/modes/print-mode";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "../../src/secrets/message-transform";
+import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import type { AgentSessionEvent } from "../../src/session/agent-session";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
+import type { ToolSecretBoundary } from "../../src/tools/context";
 import type { GhRunSnapshot } from "../../src/tools/details/github";
 import { EvalTool } from "../../src/tools/eval";
 import { formatRunWatchSnapshot } from "../../src/tools/gh-run-watch";
-import { DEFAULT_MAX_BYTES, TailBuffer } from "../../src/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TailBuffer, truncateTail } from "../../src/tools/streaming-output";
 import { toolCallResponse, useSessionHarness } from "../helpers/agent-session-8";
 import { evalToolSandbox } from "../helpers/codingagen-11";
 
@@ -95,6 +108,33 @@ const update = (
 	args,
 	partialResult,
 });
+
+/** The session's masking of tool output with one plain secret configured, as tools receive it. */
+function secretMasking(secret: string): { mask: string; toolSecrets: ToolSecretBoundary } {
+	const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }], "Q".repeat(43));
+	return {
+		mask: obfuscator.obfuscate(secret),
+		toolSecrets: {
+			prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+			sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+			transformResult: result => obfuscateToolResult(obfuscator, result),
+			sanitizeText: text => obfuscator.obfuscate(text),
+			streamPrefixEnd: (text, from) => obfuscator.streamPrefixEnd(text, from),
+		},
+	};
+}
+
+/** A printer of one call's updates as the session emits them (masked first), collecting the deltas it prints. */
+function maskedDeltas(toolSecrets: ToolSecretBoundary, toolName: string) {
+	const toolOutputs = new ToolOutputDeltas();
+	const deltas: string[] = [];
+	const onUpdate: AgentToolUpdateCallback = partialResult => {
+		const masked = toolSecrets.transformResult(partialResult, toolName);
+		const { outputDelta } = printableEvent(update("call", toolName, masked), toolOutputs) as PrintedEvent;
+		if (outputDelta) deltas.push(outputDelta);
+	};
+	return { deltas, onUpdate };
+}
 
 describe("tool output in the printed stream", () => {
 	const harness = useSessionHarness();
@@ -255,6 +295,69 @@ describe("tool output in the printed stream", () => {
 		expect(deltas.join("")).toBe(lines.join(""));
 	});
 
+	it("prints a long run's progress update without the output window its truncation repeats", () => {
+		// As `run_experiment` sends a run past its tail budget: the log's tail as text, and as `details.truncation`.
+		const lines = Array.from({ length: 6000 }, (_, i) => `step ${i}\n`);
+		let shownLines = 0;
+		const progress = (written: number) => {
+			const tail = truncateTail(lines.slice(0, written).join(""), {
+				maxBytes: DEFAULT_MAX_BYTES,
+				maxLines: DEFAULT_MAX_LINES,
+			});
+			const newOutputChars = Math.min(lines.slice(shownLines, written).join("").length, tail.content.length);
+			shownLines = written;
+			return update("run", "run_experiment", {
+				content: [{ type: "text", text: tail.content }],
+				details: { phase: "running", elapsed: "2s", truncation: tail, newOutputChars },
+			});
+		};
+		const toolOutputs = new ToolOutputDeltas();
+		printableEvent(progress(5000), toolOutputs);
+		const printed = JSON.stringify(printableEvent(progress(6000), toolOutputs));
+		const event = JSON.parse(printed) as PrintedEvent;
+		expect(event.outputDelta).toBe(lines.slice(5000).join(""));
+		expect(event.partialResult.details?.truncation).toMatchObject({ truncated: true, truncatedBy: "lines" });
+		// Both updates show `step 4000`; only the output the second one added is printed.
+		expect(printed).not.toContain("step 4000");
+	});
+
+	it("prints exactly the masked text an extension tool appends, though it counts its own unmasked text", async () => {
+		const secret = "private-value";
+		const { mask, toolSecrets } = secretMasking(secret);
+		// Like `run_experiment`, the tool counts what its log tail gained; it never sees the session's secrets.
+		const frames = ["old\nprivate-", `old\n${secret}\nnext\n`];
+		const definition: ToolDefinition = {
+			name: "bench",
+			label: "bench",
+			description: "streams a log tail",
+			parameters: type({}),
+			execute: async (_toolCallId, _params, _signal, onUpdate) => {
+				let sent = "";
+				for (const text of frames) {
+					onUpdate?.({
+						content: [{ type: "text", text }],
+						details: { newOutputChars: text.length - sent.length },
+					});
+					sent = text;
+				}
+				return { content: [{ type: "text", text: "done" }] };
+			},
+		};
+		const runner = {
+			servesToolCommandLine: () => false,
+			createContext: () => ({}) as ExtensionContext,
+		} as Pick<ExtensionRunner, "servesToolCommandLine" | "createContext"> as ExtensionRunner;
+		const tool = new RegisteredToolAdapter(
+			{ definition, extensionPath: "<test>", sourceInfo: extensionToolSourceInfo({ name: "bench" }, "<test>") },
+			runner,
+		);
+		const { deltas, onUpdate } = maskedDeltas(toolSecrets, "bench");
+		await tool.execute("call", {}, undefined, onUpdate, { toolSecrets } as AgentToolContext);
+		// The secret's start waits for the frame that completes it, whose mask has another length.
+		expect(mask.length).not.toBe(secret.length);
+		expect(deltas).toEqual(["old\n", `${mask}\nnext\n`]);
+	});
+
 	it("prints the result a detached bash job settles with after streaming its progress", async () => {
 		const manager = new AsyncJobManager({});
 		const bash = bashTool(manager, { "async.enabled": true });
@@ -352,5 +455,26 @@ describe("eval output in the printed stream", () => {
 		expect(cells.length).toBeGreaterThan(0);
 		for (const cell of cells) expect(cell).not.toHaveProperty("output");
 		for (const event of printed) expect(event.partialResult.content).toEqual([]);
+	}, 20_000);
+
+	it("prints exactly the masked text a cell appends when a secret's mask changes its length", async () => {
+		const secret = "private-value";
+		const { mask, toolSecrets } = secretMasking(secret);
+		// The cell pauses on the eval worker's own clock, which host fake timers cannot drive; the pause outlasts the
+		// host's 50 ms update coalescing, so each print shows in a frame of its own.
+		const code = ['print("old");', "await Bun.sleep(200);", `print(${JSON.stringify(secret)});`].join("\n");
+		const { deltas, onUpdate } = maskedDeltas(toolSecrets, "eval");
+		const result = await new EvalTool(sandbox.session()).execute(
+			"call",
+			{ language: "js", code },
+			undefined,
+			onUpdate,
+			{
+				toolSecrets,
+			} as AgentToolContext,
+		);
+		expect(result.isError).not.toBe(true);
+		expect(mask.length).not.toBe(secret.length);
+		expect(deltas).toEqual(["old\n", `${mask}\n`]);
 	}, 20_000);
 });

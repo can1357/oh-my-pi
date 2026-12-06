@@ -4183,6 +4183,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
 				sanitizeText: text => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
+				streamPrefixEnd: (text, from) =>
+					obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from)),
 			};
 		};
 		const getSessionContext = () => ({

@@ -31,11 +31,15 @@ import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics 
 import {
 	DEFAULT_MAX_BYTES,
 	findColumnCapped,
+	type LiveOutputCounts,
+	LiveOutputFrames,
+	liveOutputDetails,
 	OutputSink,
 	type OutputSummary,
 	TailBuffer,
 	truncateTail,
 } from "./streaming-output";
+import type { ToolSecretBoundary } from "./context";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -171,11 +175,13 @@ interface ResolvedEvalCell extends PreparedEvalSource {
 	excludeWebP: boolean | undefined;
 	/** Aborts the run when the session tears down its eval executions. */
 	sessionAbort: AbortController;
+	/** Masks the cell's live frames, which hold back output whose masking more output can still change. */
+	secrets: ToolSecretBoundary | undefined;
 }
 
 type JobFrameState = "running" | "completed" | "failed" | "cancelled";
-/** `newOutputChars`, on live output frames only: output at the end of `text` that no earlier frame showed. */
-type EmitUpdate = (text: string, details: EvalToolDetails, newOutputChars?: number) => void;
+/** `live`, on live output frames only: the output in `text` that no earlier frame reported (`LiveOutputCounts`). */
+type EmitUpdate = (text: string, details: EvalToolDetails, live?: LiveOutputCounts) => void;
 
 /** Settlement handed from a managed eval job to its foreground waiter. */
 type ManagedEvalJobCompletion =
@@ -430,12 +436,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			notice,
 			excludeWebP,
 			sessionAbort: sessionAbortController,
+			secrets: ctx?.toolSecrets,
 		};
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
-			? (text, details, newOutputChars) =>
+			? (text, details, live) =>
 					onUpdate({
 						content: [{ type: "text", text }],
-						details: newOutputChars === undefined ? details : { ...details, newOutputChars },
+						details: live === undefined ? details : { ...details, ...liveOutputDetails(live) },
 					})
 			: undefined;
 		const run = (
@@ -480,20 +487,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					text: string,
 					details: EvalToolDetails | undefined,
 					state: JobFrameState,
-					newOutputChars?: number,
+					live?: LiveOutputCounts,
 				) => {
 					if (!backgrounded) return;
-					emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) }, newOutputChars);
+					emitToolUpdate?.(text, { ...details, replies: undefined, async: asyncState(state) }, live);
 				};
 				try {
 					const result = await run(
 						runSignal,
-						(text, details, newOutputChars) => {
+						(text, details, live) => {
 							latestText = text;
 							latestDetails = details;
 							void reportProgress(text, { async: asyncState("running") });
-							if (backgrounded) showJobFrame(text, details, "running", newOutputChars);
-							else emitToolUpdate?.(text, details, newOutputChars);
+							if (backgrounded) showJobFrame(text, details, "running", live);
+							else emitToolUpdate?.(text, details, live);
 						},
 						() => !backgrounded,
 					);
@@ -605,6 +612,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return details;
 		};
 
+		// What earlier live frames of the cell reported, masked as the call's results are.
+		const liveFrames = new LiveOutputFrames(cell.secrets?.sanitizeText, cell.secrets?.streamPrefixEnd);
 		// Chunks and status events can be very frequent: coalesce to one trailing snapshot per interval.
 		// `tailBuffer.written` at the previous snapshot: a window that repeated lines rolled reads the same.
 		let snapshotWritten: number | undefined;
@@ -616,14 +625,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (liveChars !== undefined) {
 				cellResult.output = liveChars >= text.length ? text : text.slice(text.length - liveChars);
 			}
-			const frame = notice ? `${notice}\n\n${text}` : text;
-			// The first snapshot follows the call's notice-only frame, when it has a notice.
-			const newOutputChars =
-				snapshotWritten === undefined
-					? frame.length - (notice?.length ?? 0)
-					: Math.min(tailBuffer.written - snapshotWritten, text.length);
+			const live = liveFrames.frame(text, tailBuffer.written - (snapshotWritten ?? 0));
+			// The first snapshot follows the call's notice-only frame, when it has a notice: the blank line joining
+			// the notice to the output is new too.
+			const newChars = notice && snapshotWritten === undefined ? live.newChars + 2 : live.newChars;
 			snapshotWritten = tailBuffer.written;
-			emitUpdate?.(frame, buildDetails(true), newOutputChars);
+			emitUpdate?.(notice ? `${notice}\n\n${live.text}` : live.text, buildDetails(true), {
+				newChars,
+				heldChars: live.heldChars,
+			});
 		};
 		const pushUpdate = () => {
 			if (!emitUpdate || updateTimer) return;

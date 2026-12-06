@@ -99,6 +99,12 @@ export interface OutputSinkOptions {
 	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
 	sanitizeOutput?: (text: string) => string;
 	/**
+	 * Where `sanitizeOutput`'s masking of a still-growing text is settled, scanning from `from` (see
+	 * `SecretObfuscator.streamPrefixEnd`): {@link OutputSink.livePreview} reports output past it only once a
+	 * later frame settles it.
+	 */
+	streamPrefixEnd?: (text: string, from?: number) => number;
+	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
 	 * `dump()` body never exceeds it (plus the elision marker).
@@ -806,6 +812,95 @@ export function windowOverlap(previous: string, next: string): number {
 }
 
 // =============================================================================
+// Live output frames
+// =============================================================================
+
+/** Where a live frame's output that no earlier frame reported lies, counted from the end of its text. */
+export interface LiveOutputCounts {
+	/** Characters of output no earlier frame reported, ending {@link heldChars} before the end of the text. */
+	newChars: number;
+	/**
+	 * Characters at the end of the text whose masking more output can still change (a secret may be arriving
+	 * there): a later frame reports them once settled, so no frame reports the start of a secret unmasked.
+	 */
+	heldChars: number;
+}
+
+/** A live frame of a growing output: its view with secrets masked, and the output in it no earlier frame reported. */
+export interface LiveOutputFrame extends LiveOutputCounts {
+	text: string;
+}
+
+/** A live frame's counts as an update's `details` carry them: `heldOutputChars` only when it holds output back. */
+export function liveOutputDetails(counts: LiveOutputCounts): { newOutputChars: number; heldOutputChars?: number } {
+	return counts.heldChars > 0
+		? { newOutputChars: counts.newChars, heldOutputChars: counts.heldChars }
+		: { newOutputChars: counts.newChars };
+}
+
+/**
+ * Length of the start of `text` (`view` masked by `sanitize`) that shows the first `cut` characters of `view`.
+ */
+function maskedLength(view: string, text: string, cut: number, sanitize: (text: string) => string): number {
+	if (cut >= view.length) return text.length;
+	if (cut <= 0) return 0;
+	const rest = sanitize(view.slice(cut));
+	if (text.endsWith(rest)) return text.length - rest.length;
+	// The rest masks differently on its own (a secret straddles the cut, or a match needs what precedes it): the
+	// cut sits where `text` stops repeating the masked start.
+	const start = sanitize(view.slice(0, cut));
+	let same = 0;
+	while (same < start.length && start.charCodeAt(same) === text.charCodeAt(same)) same++;
+	return same;
+}
+
+/**
+ * Per-output memory turning successive views of a growing output into {@link LiveOutputFrame}s, for a consumer
+ * that appends each frame's new output instead of keeping its repeated view. A frame's report starts where the
+ * previous one's ended and ends where the view's masking is settled, both found in the raw view and carried into
+ * the masked one: a mask that changes a secret's length shifts neither, and a secret that arrives across two
+ * frames is reported once, masked, by the frame that completes it.
+ */
+export class LiveOutputFrames {
+	readonly #sanitize?: (text: string) => string;
+	readonly #settledEnd?: (text: string, from?: number) => number;
+	/** Characters at the end of the previous view that no frame reported; undefined before the first frame. */
+	#unreported: number | undefined;
+
+	/**
+	 * `sanitize` masks a view's secrets; `settledEnd` is where its masking is settled, scanning from `from` (see
+	 * `SecretObfuscator.streamPrefixEnd`). Without `settledEnd` every view is settled to its end.
+	 */
+	constructor(sanitize?: (text: string) => string, settledEnd?: (text: string, from?: number) => number) {
+		this.#sanitize = sanitize;
+		this.#settledEnd = settledEnd;
+	}
+
+	/**
+	 * The frame of `view`, whose last `fresh` characters are output the stream gained since the previous view.
+	 * `verbatim`: characters at the end of `view` that are the stream as written (a head window and an elision
+	 * marker may precede them); output that rolled out of them between two frames is never reported.
+	 */
+	frame(view: string, fresh: number, verbatim = view.length): LiveOutputFrame {
+		const unreported = this.#unreported;
+		const start = unreported === undefined ? 0 : Math.max(view.length - verbatim, view.length - fresh - unreported);
+		const end = this.#settledEnd?.(view, start) ?? view.length;
+		this.#unreported = view.length - end;
+		const sanitize = this.#sanitize;
+		const text = sanitize?.(view) ?? view;
+		if (!sanitize || text === view) return { text, newChars: end - start, heldChars: view.length - end };
+		const reportedEnd = maskedLength(view, text, end, sanitize);
+		const reportedStart = start === end ? reportedEnd : maskedLength(view, text, start, sanitize);
+		return { text, newChars: reportedEnd - reportedStart, heldChars: text.length - reportedEnd };
+	}
+
+	/** Forget earlier frames: the next one reports its whole settled view, as for output that was replaced. */
+	reset(): void {
+		this.#unreported = undefined;
+	}
+}
+
+// =============================================================================
 // TailBuffer — ring-style tail buffer with lazy joining
 // =============================================================================
 
@@ -986,8 +1081,10 @@ export class OutputSink {
 	#totalBytes = 0;
 	/** Inline characters stored so far (head and tail windows), counting what the windows later dropped. */
 	#storedChars = 0;
-	/** `#storedChars` at the last {@link livePreview}; undefined before the first. */
-	#previewedChars: number | undefined;
+	/** `#storedChars` at the last {@link livePreview}. */
+	#previewedChars = 0;
+	/** What earlier {@link livePreview} frames reported. */
+	readonly #liveFrames: LiveOutputFrames;
 	#sawData = false;
 	#truncated = false;
 	#lastChunkTime = 0;
@@ -1054,6 +1151,7 @@ export class OutputSink {
 		const {
 			allocateArtifact,
 			sanitizeOutput,
+			streamPrefixEnd,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			maxColumns = 0,
@@ -1064,6 +1162,7 @@ export class OutputSink {
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
 		this.#sanitizeOutput = sanitizeOutput;
+		this.#liveFrames = new LiveOutputFrames(sanitizeOutput, streamPrefixEnd);
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 3)));
 		this.#maxColumns = Math.max(0, maxColumns);
@@ -1561,8 +1660,8 @@ export class OutputSink {
 		this.#truncated = false;
 		this.#pendingChunk = "";
 		this.#pendingCarriageReturn = false;
-		// The view no longer extends what live frames showed: the next one is new whole.
-		this.#previewedChars = undefined;
+		// The view no longer extends what live frames showed: the next one reports it whole.
+		this.#liveFrames.reset();
 	}
 
 	#clearPendingChunkTimer(): void {
@@ -1649,34 +1748,16 @@ export class OutputSink {
 	}
 
 	/**
-	 * {@link preview} for a live frame, with how many characters at its end are output no earlier
-	 * call showed: the whole view the first time and after {@link replace}, then what the stream
-	 * gained since, as far back as the view keeps the stream verbatim (output that passed through
-	 * the rolling tail between two calls never shows). Counted in the sanitized view, where a mask
-	 * changes lengths and a secret split across two calls is masked only once whole.
+	 * {@link preview} as a live frame ({@link LiveOutputFrames}), with the output in it no earlier call
+	 * reported: the whole view the first time and after {@link replace}, then what the stream gained since,
+	 * as far back as the view keeps the stream verbatim (output that passed through the rolling tail between
+	 * two calls never shows), up to where `streamPrefixEnd` settles the masking.
 	 */
-	livePreview(): { text: string; newChars: number } {
+	livePreview(): LiveOutputFrame {
 		const { body, tailChars } = this.#composeBody();
-		const text = this.#sanitizeOutput?.(body) ?? body;
-		const previewed = this.#previewedChars;
+		const fresh = this.#storedChars - this.#previewedChars;
 		this.#previewedChars = this.#storedChars;
-		if (previewed === undefined) return { text, newChars: text.length };
-		const rawChars = Math.min(this.#storedChars - previewed, tailChars);
-		return { text, newChars: this.#sanitizedEnd(body, text, rawChars) };
-	}
-
-	/** Length of the end of `text` (`body` sanitized) that shows the last `rawChars` of `body`. */
-	#sanitizedEnd(body: string, text: string, rawChars: number): number {
-		const sanitize = this.#sanitizeOutput;
-		if (!sanitize || rawChars === 0 || text === body) return rawChars;
-		const cut = body.length - rawChars;
-		const end = sanitize(body.slice(cut));
-		if (text.endsWith(end)) return end.length;
-		// A secret spans the cut: the new end starts where the view stops repeating the earlier output, masked.
-		const start = sanitize(body.slice(0, cut));
-		let same = 0;
-		while (same < start.length && start.charCodeAt(same) === text.charCodeAt(same)) same++;
-		return text.length - same;
+		return this.#liveFrames.frame(body, fresh, tailChars);
 	}
 
 	/**

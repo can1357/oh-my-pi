@@ -28,7 +28,12 @@ import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/p
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
-import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
+import {
+	type ArtifactAllocator,
+	type LiveOutputFrame,
+	OutputSink,
+	type OutputSummary,
+} from "../tools/streaming-output";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -82,12 +87,11 @@ export interface BashExecutorOptions {
 	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
-	 * Receives the sink's live inline view ({@link OutputSink.livePreview}: the
-	 * body the final result will carry so far) at the `onChunk` cadence, with how
-	 * many characters at its end are output no earlier call showed. Use it for
+	 * Receives the sink's live inline view as a frame ({@link OutputSink.livePreview}: the body the final result
+	 * will carry so far, with the output in it no earlier frame reported) at the `onChunk` cadence. Use it for
 	 * live previews instead of re-buffering `onChunk` chunks.
 	 */
-	onPreview?: (text: string, newChars: number) => void;
+	onPreview?: (frame: LiveOutputFrame) => void;
 	chunkThrottleMs?: number;
 	signal?: AbortSignal;
 	/** Session key suffix to isolate shell sessions per agent */
@@ -151,6 +155,8 @@ export interface BashExecutorOptions {
 	allocateArtifact?: ArtifactAllocator;
 	/** Mask captured output before previews or spill files expose it. */
 	sanitizeOutput?: (text: string) => string;
+	/** Where `sanitizeOutput`'s masking of the growing output is settled: see `OutputSinkOptions.streamPrefixEnd`. */
+	streamPrefixEnd?: (text: string, from?: number) => number;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -861,13 +867,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			onChunk || onPreview
 				? chunk => {
 						onChunk?.(chunk);
-						if (!onPreview) return;
-						const live = sink.livePreview();
-						onPreview(live.text, live.newChars);
+						onPreview?.(sink.livePreview());
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
 		sanitizeOutput: options?.sanitizeOutput,
+		streamPrefixEnd: options?.streamPrefixEnd,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),

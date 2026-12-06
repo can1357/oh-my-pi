@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { formatOutputNotice, stripOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import {
@@ -9,6 +10,7 @@ import {
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
+	type LiveOutputFrame,
 	OutputSink,
 	type OutputSinkOptions,
 	type OutputSummary,
@@ -44,8 +46,9 @@ const byteLength = (text: string) => Buffer.byteLength(text, "utf-8");
 const ARTIFACT_NOTICE = /\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g;
 const noticeOf = (summary: OutputSummary) =>
 	formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
-/** The end of a live frame that `livePreview()` counted as output no earlier frame showed. */
-const newPart = ({ text, newChars }: { text: string; newChars: number }) => text.slice(text.length - newChars);
+/** The output a live frame reports: what no earlier frame reported, before the end it holds back. */
+const newPart = ({ text, newChars, heldChars }: LiveOutputFrame) =>
+	text.slice(text.length - heldChars - newChars, text.length - heldChars);
 
 /** A sink spilling to a temp file as artifact `id`; `artifact()` reads the file. */
 async function spillingSink(id: string, options: OutputSinkOptions = {}) {
@@ -730,14 +733,20 @@ describe("OutputSink head-retain mode", () => {
 		expect(newPart(sink.livePreview())).toBe("next\n");
 	});
 
-	test("livePreview() starts new output at a secret masked once the rest of it arrived", () => {
-		const sink = new OutputSink({ sanitizeOutput: text => text.replaceAll("private-value", "@@keyed@@") });
+	test("livePreview() reports a secret split across two frames only once it arrived, masked", () => {
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: "private-value" }], "Q".repeat(43));
+		const sink = new OutputSink({
+			sanitizeOutput: text => obfuscator.obfuscate(text),
+			streamPrefixEnd: (text, from) => obfuscator.streamPrefixEnd(text, from),
+		});
 		sink.push("old\nprivate-");
-		sink.livePreview();
+		const first = sink.livePreview();
 		sink.push("value\nnext\n");
-		const live = sink.livePreview();
-		expect(live.text).toBe("old\n@@keyed@@\nnext\n");
-		expect(newPart(live)).toBe("@@keyed@@\nnext\n");
+		const second = sink.livePreview();
+		// A consumer appending each frame's new output never holds the secret's start, and ends with the masked output.
+		const reported = [newPart(first), newPart(second)];
+		for (const part of reported) expect(part).not.toContain("private");
+		expect(reported.join("")).toBe(obfuscator.obfuscate("old\nprivate-value\nnext\n"));
 	});
 
 	test("livePreview() counts the whole view as new once replace() swapped the output", () => {

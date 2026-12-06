@@ -65,14 +65,19 @@ export interface BashToolDetails {
 	/** Live ACP update only; completed results refer to released terminals. */
 	terminalId?: string;
 	/**
-	 * Progress frames only, never a result: how many characters at the end of the frame's text are output no
-	 * earlier frame of the call showed (the whole text on the first). A background job's settled frame counts what
-	 * its result adds to the live output, or the whole result when it does not extend that output; frames of a call
-	 * still waiting on its run count only the command's output, since the call's result follows them. A consumer
-	 * that keeps every frame appends just those instead of the repeated window; `--mode json` prints them as the
-	 * update's `outputDelta`.
+	 * Progress frames only, never a result: how many characters of the frame's text are output no earlier frame of
+	 * the call reported (the whole text on the first), ending `heldOutputChars` before its end. A background job's
+	 * settled frame counts what its result adds to the output reported so far, or the whole result when it does not
+	 * extend it; frames of a call still waiting on its run count only the command's output, since the call's result
+	 * follows them. A consumer that keeps every frame appends just those instead of the repeated window;
+	 * `--mode json` prints them as the update's `outputDelta`.
 	 */
 	newOutputChars?: number;
+	/**
+	 * Progress frames only, absent when zero: characters at the end of the frame's text whose secret masking more
+	 * output can still change. A later frame reports them once settled, so no frame reports a secret's start.
+	 */
+	heldOutputChars?: number;
 	service?: {
 		name: string;
 		state: string;

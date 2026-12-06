@@ -2352,6 +2352,7 @@ describe("ExtensionRunner", () => {
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
 				sanitizeText: text => obfuscator.obfuscate(text),
+				streamPrefixEnd: (text, from) => obfuscator.streamPrefixEnd(text, from),
 			};
 			const context = toolContext("yolo", { toolSecrets });
 			const { runner } = await setup({
@@ -2413,6 +2414,7 @@ describe("ExtensionRunner", () => {
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscateToolResult(obfuscator, result),
 				sanitizeText: text => obfuscator.obfuscate(text),
+				streamPrefixEnd: (text, from) => obfuscator.streamPrefixEnd(text, from),
 			};
 			const { runner } = await setup({
 				"observe.ts": ext(`

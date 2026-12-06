@@ -71,8 +71,13 @@ export interface RunExperimentProgressDetails {
 	phase: "running";
 	elapsed: string;
 	truncation?: TruncationResult;
-	/** Characters at the end of the update's text that no earlier update showed. */
+	/**
+	 * Characters at the end of the update's text that no earlier update showed, as the tool sent it; with secrets
+	 * masked, the session counts them again in the masked text, ending `heldOutputChars` before its end.
+	 */
 	newOutputChars: number;
+	/** Characters at the end of the masked text whose masking more output can still change; absent when zero. */
+	heldOutputChars?: number;
 	fullOutputPath?: string;
 	runDirectory?: string;
 }

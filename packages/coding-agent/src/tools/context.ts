@@ -10,6 +10,11 @@ export interface ToolSecretBoundary {
 	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
 	sanitizeText(text: string): string;
+	/**
+	 * Where `sanitizeText`'s masking of a still-growing text is settled, scanning from `from`
+	 * (`SecretObfuscator.streamPrefixEnd`): output past it can still become part of a secret.
+	 */
+	streamPrefixEnd(text: string, from?: number): number;
 }
 
 declare module "@oh-my-pi/pi-agent-core" {

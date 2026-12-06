@@ -304,7 +304,7 @@ Non-PTY execution also passes shell-minimizer settings into the native `Shell` s
 
 ## Live tool updates and async jobs
 
-For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `executeBash()`, which streams the `OutputSink`'s own inline view (`OutputSink.livePreview()`) as `onUpdate` snapshots while the command is running; there is no separate partial-update buffer. Each snapshot's `details.newOutputChars` counts the characters at its end that no earlier snapshot showed (the whole text on the first), so a consumer can append only the new output; `--mode json` prints them as the update's `outputDelta`.
+For non-PTY foreground execution, `BashTool` passes an `onPreview` callback to `executeBash()`, which streams the `OutputSink`'s own inline view (`OutputSink.livePreview()`) as `onUpdate` snapshots while the command is running; there is no separate partial-update buffer. Each snapshot's `details.newOutputChars` counts the characters no earlier snapshot reported (the whole text on the first), ending `details.heldOutputChars` before its end: with secrets configured, the sink holds back output whose masking can still change (`SecretObfuscator.streamPrefixEnd`) until a later snapshot settles it. A consumer can append only the new output; `--mode json` prints it as the update's `outputDelta`.
 
 For PTY execution, live rendering is handled by custom UI overlay, not by `onUpdate` text chunks.
 

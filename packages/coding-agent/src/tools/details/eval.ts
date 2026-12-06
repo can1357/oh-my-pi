@@ -89,11 +89,16 @@ export interface EvalToolDetails {
 	/** Optional human-readable notice (e.g. fallback explanation). */
 	notice?: string;
 	/**
-	 * Live output frames only, never a result: how many characters at the end of the frame's text are output no
-	 * earlier frame of the call showed, counted by the cell even where its rolling window reads the same as before.
-	 * `--mode json` prints them as the update's `outputDelta`.
+	 * Live output frames only, never a result: how many characters of the frame's text are output no earlier frame
+	 * of the call reported, ending `heldOutputChars` before its end, counted by the cell even where its rolling
+	 * window reads the same as before. `--mode json` prints them as the update's `outputDelta`.
 	 */
 	newOutputChars?: number;
+	/**
+	 * Live output frames only, absent when zero: characters at the end of the frame's text whose secret masking more
+	 * output can still change. A later frame reports them once settled, so no frame reports a secret's start.
+	 */
+	heldOutputChars?: number;
 	/** Present when the cell was auto-backgrounded as an async job; `cancelled`: killed before it finished. */
 	async?: {
 		state: "running" | "completed" | "failed" | "cancelled";
