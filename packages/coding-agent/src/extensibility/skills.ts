@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import {
 	getProjectDir,
 	isEnoent,
@@ -284,11 +285,36 @@ export function isNameClaimedByAuthoredSkill(name: string): boolean {
 	);
 }
 
+/**
+ * Loads the skill an explicit `--skill <path>` names: a skill directory holding `SKILL.md`,
+ * a `SKILL.md` file (its directory is loaded), or a skills root, resolved against `cwd`.
+ * A missing path is a warning.
+ */
+export async function loadSkillPath(skillPath: string, cwd: string): Promise<LoadSkillsResult> {
+	const resolved = path.resolve(cwd, skillPath);
+	const stat = await fs.stat(resolved).catch(() => undefined);
+	if (!stat) return { skills: [], warnings: [{ skillPath: resolved, message: "Skill path does not exist" }] };
+	if (!stat.isDirectory() && path.basename(resolved) !== "SKILL.md") {
+		return { skills: [], warnings: [{ skillPath: resolved, message: "Skill file must be named SKILL.md" }] };
+	}
+	const dir = stat.isDirectory() ? resolved : path.dirname(resolved);
+	return loadSkillsFromDir({ dir, source: "custom:user", includeSelf: true });
+}
+
+/** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
+export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]): Skill[] {
+	if (explicit.length === 0) return skills;
+	const names = new Set(explicit.map(skill => skill.name));
+	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];
+}
+
 export interface LoadSkillsFromDirOptions {
 	/** Directory to scan for skills */
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
+	/** Also load `<dir>/SKILL.md` when `dir` is itself a skill directory. */
+	includeSelf?: boolean;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -302,6 +328,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			providerId,
 			level,
 			requireDescription: true,
+			includeSelf: options.includeSelf,
 		},
 	);
 
