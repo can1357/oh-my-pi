@@ -163,15 +163,9 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
 	});
-	it("hands a mid-turn rebuild's tally and rewound reply to the live controller", async () => {
-		const ctx = createInteractiveModeContext({ session: { isStreaming: true } });
-		const helpers = new UiHelpers(ctx);
-		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
-		const controller = new EventController(ctx);
-		ctx.eventController = controller;
-		// Focus attach resets the controller before the rebuild replays the running turn.
-		controller.resetTranscriptAnchors();
-		helpers.renderSessionContext({
+	describe("a mid-turn rebuild while a TTSR-rewound reply awaits its rerun", () => {
+		// A running turn: one tool-use request, then a reply a stream rule rewound.
+		const runningTurn = {
 			messages: [
 				user("list the files", AT),
 				assistant(call, 100, 5, AT + 1_000),
@@ -194,13 +188,41 @@ describe("rebuilt transcript turn footers", () => {
 					timestamp: AT + 3_500,
 				} as unknown as AgentMessage,
 			],
-		} as unknown as SessionContext);
-		const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
-		// The rerun may still come: the turn stays open.
-		expect(footers()).toEqual([]);
+		} as unknown as SessionContext;
+		const setup = () => {
+			const ctx = createInteractiveModeContext({ session: { isStreaming: true } });
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			const controller = new EventController(ctx);
+			ctx.eventController = controller;
+			const footers = () => footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+			return { ctx, helpers, controller, footers };
+		};
 
-		// The rerun never comes: the turn closes on the rewound reply with both requests it made.
-		await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
-		expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		it("hands the replayed requests and rewound reply to a controller that focus attach reset", async () => {
+			const { helpers, controller, footers } = setup();
+			controller.resetTranscriptAnchors();
+			helpers.renderSessionContext(runningTurn);
+			// The rerun may still come: the turn stays open.
+			expect(footers()).toEqual([]);
+
+			// The rerun never comes: the turn closes on the rewound reply with both requests it made.
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		});
+
+		it("keeps the controller's own count on an in-place rebuild and closes on the redrawn reply", async () => {
+			const { ctx, helpers, controller, footers } = setup();
+			controller.resetTranscriptAnchors();
+			helpers.renderSessionContext(runningTurn);
+			// An in-place rebuild redraws the same committed messages; the controller was not reset and
+			// already counts both requests.
+			ctx.shell.transcript.clear();
+			helpers.renderSessionContext(runningTurn);
+			expect(footers()).toEqual([]);
+
+			await controller.handleEvent({ type: "ttsr_rewind_cancelled" });
+			expect(footers()).toEqual([expect.stringContaining("315 tokens")]);
+		});
 	});
 });

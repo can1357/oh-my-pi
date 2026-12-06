@@ -41,19 +41,34 @@ export class TurnUsageTally {
 	#input = 0;
 	#output = 0;
 	#cost = 0;
+	/** Whether this tally followed the running turn itself (counted, reset or closed it since {@link forget}). */
+	#tracking = false;
 
 	/** Drop a partial turn (a new prompt, a fresh run). */
 	reset(): void {
 		this.#input = 0;
 		this.#output = 0;
 		this.#cost = 0;
+		this.#tracking = true;
 	}
 
-	/** Count `other`'s requests here too (a rebuild hands its replayed part of the running turn on). */
-	absorb(other: TurnUsageTally): void {
-		this.#input += other.#input;
-		this.#output += other.#output;
-		this.#cost += other.#cost;
+	/** Lose track of the running turn (focus attach): the next transcript rebuild hands its count over. */
+	forget(): void {
+		this.reset();
+		this.#tracking = false;
+	}
+
+	/**
+	 * Take `other`'s count of the running turn (a rebuild's replayed part) when this tally has not followed
+	 * the turn since it lost track of it; one that did already counted those requests. Returns whether it took it.
+	 */
+	adopt(other: TurnUsageTally): boolean {
+		if (this.#tracking) return false;
+		this.#input = other.#input;
+		this.#output = other.#output;
+		this.#cost = other.#cost;
+		this.#tracking = true;
+		return true;
 	}
 
 	add(
@@ -65,6 +80,7 @@ export class TurnUsageTally {
 		this.#input += usage.input + usage.cacheWrite + (usage.orchestration?.input ?? 0);
 		this.#output += usage.output + (usage.orchestration?.output ?? 0);
 		this.#cost += usage.cost.total;
+		this.#tracking = true;
 		if (message.stopReason === "toolUse" || options?.ended === false) return undefined;
 		return this.close(message, turnStartedAt);
 	}

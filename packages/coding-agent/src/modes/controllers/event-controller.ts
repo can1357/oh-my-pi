@@ -1314,7 +1314,7 @@ export class EventController {
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
 		this.#turnStartedAt = undefined;
-		this.#turnUsage.reset();
+		this.#turnUsage.forget();
 		this.#rewoundReply = undefined;
 		this.#lastAgentEndAt = undefined;
 		this.#pinnedErrorComponent = undefined;
@@ -1754,12 +1754,14 @@ export class EventController {
 	}
 
 	/**
-	 * Adopt the rebuild's view of the still-running turn. Focus attach and mid-turn rebuilds reset the
-	 * controller's turn state before replaying entries; without the handoff the in-flight assistant
-	 * `message_end` would render the usage row without the elapsed figure, and without the requests the
-	 * replay already counted (a TTSR-rewound reply's among them, which a cancelled rerun still closes the
-	 * turn on). Mirrors {@link inheritDisplaceableTodo}. Keeps the current turn start when the rebuild saw
-	 * no user message; `carried` is absent when the replay did not see the run start (clipped).
+	 * Adopt the rebuild's view of the still-running turn. Focus attach resets the controller's turn state
+	 * before replaying entries; without the handoff the in-flight assistant `message_end` would render the
+	 * usage row without the elapsed figure, and without the requests the replay already counted (a
+	 * TTSR-rewound reply's among them, which a cancelled rerun still closes the turn on). An in-place
+	 * rebuild keeps the controller's own count, which already holds those requests; it only moves a
+	 * pending rewound reply onto its redrawn view. Mirrors {@link inheritDisplaceableTodo}. Keeps the
+	 * current turn start when the rebuild saw no user message; `carried` is absent when the replay did not
+	 * see the run start (clipped).
 	 */
 	inheritTurn(
 		turnStartedAt: number | undefined,
@@ -1770,8 +1772,10 @@ export class EventController {
 	): void {
 		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
 		if (!carried) return;
-		this.#turnUsage.absorb(carried.usage);
-		this.#rewoundReply ??= carried.rewoundReply;
+		const replayed = carried.rewoundReply;
+		if (this.#turnUsage.adopt(carried.usage)) this.#rewoundReply ??= replayed;
+		else if (replayed && this.#rewoundReply?.message.timestamp === replayed.message.timestamp)
+			this.#rewoundReply = replayed;
 	}
 
 	/**
