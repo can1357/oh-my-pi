@@ -11102,6 +11102,26 @@ mod tests {
 		}
 	}
 
+	/// GNU sed 4.9, measured in C.UTF-8, refuses a back-reference to a group
+	/// closed in another alternative, as GNU grep does. Failure mode: the
+	/// script ran and printed `bb` with status 0.
+	#[test]
+	fn a_back_reference_to_a_group_of_another_alternative_is_refused() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		let (mut host, capture) = Host::for_test("sed", "bb\n", "/");
+		host.set_test_var("LC_ALL", "C.UTF-8");
+		let status = Sed { matches: test_matches(&[r"s/\(a\)\|\(b\)\1/X/"]) }.run(&mut host);
+		assert_eq!(
+			(status, capture.stdout().as_slice(), capture.err().as_str()),
+			(1, &b""[..], "sed: -e expression #1, char 19: Invalid back reference\n")
+		);
+	}
+
 	#[test]
 	fn builtin_writes_the_first_line_with_w_upper() {
 		// `W` wrote nothing: GNU writes the pattern space up to its first
