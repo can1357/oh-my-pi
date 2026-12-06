@@ -60,7 +60,9 @@ function budgetLimit(args: {
 	if (!isRecord(args.detail) || !Object.keys(args.detail).length) return null;
 	const pctRaw = toNumber(args.detail.usage_percentage);
 	if (pctRaw === undefined) return null;
-	const pct = Math.min(Math.max(pctRaw, 0), 100);
+	// Preserve overage: a $150 budget at 105% is $157.50 used, and renderers
+	// clamp progress bars themselves.
+	const pct = Math.max(pctRaw, 0);
 	const usedFraction = pct / 100;
 	const budget = toNumber(args.detail.initial_budget);
 	if (budget === undefined || budget <= 0) return null;
@@ -87,7 +89,7 @@ function budgetLimit(args: {
 						usedFraction,
 						unit: "usd",
 					})
-				: percentUsageAmount(pct),
+				: percentUsageAmount(Math.min(pct, 100)),
 		// With pay-as-you-go, usage past 100% bills instead of stopping.
 		status: args.payg && usedFraction >= 1 ? "warning" : usageStatus(usedFraction),
 		...(notes.length > 0 ? { notes } : {}),
@@ -136,10 +138,19 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const trimmedBase = params.baseUrl?.trim().replace(/\/+$/, "");
 	const baseUrl = trimmedBase ? (/\/v1$/i.test(trimmedBase) ? trimmedBase : `${trimmedBase}/v1`) : DEFAULT_BASE_URL;
 	const budgetUrl = `${baseUrl}/billing/budget`;
+	// Never send a proxy-scoped key to the shared console origin: the whoami
+	// identity read runs only when inference itself targets the official host;
+	// proxy deployments degrade to an identity-less report.
+	let official = false;
+	try {
+		official = new URL(baseUrl).origin === "https://api.mistral.ai";
+	} catch {
+		// Not a parseable URL: no official identity read (the budget read will fail anyway).
+	}
 	const [budget, subscription, whoami] = await Promise.all([
 		getJson(ctx, params, budgetUrl, true),
 		getJson(ctx, params, `${baseUrl}/billing/subscription`, false),
-		getJson(ctx, params, `${DEFAULT_CONSOLE_ORIGIN}/api/vibe/whoami`, false),
+		official ? getJson(ctx, params, `${DEFAULT_CONSOLE_ORIGIN}/api/vibe/whoami`, false) : undefined,
 	]);
 	if (!isRecord(budget)) return null;
 
@@ -176,10 +187,8 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const metadata: Record<string, unknown> = { endpoint: budgetUrl };
 	const plan = planTitle(subscription);
 	if (plan) metadata.subscriptionPlan = plan;
-	// The billing payloads carry no workspace identity; `whoami.customer_id`
-	// does, so same-workspace keys dedupe into one shared budget. whoami lives
-	// on the shared console origin: a proxy deployment degrades to an
-	// identity-less report, not an error.
+	// `whoami.customer_id` is the stable workspace identity the billing
+	// payloads lack; mapping it lets same-workspace keys dedupe.
 	const customerId = isRecord(whoami) ? sanitizeCode(whoami.customer_id) : undefined;
 	if (customerId) metadata.accountId = customerId;
 
