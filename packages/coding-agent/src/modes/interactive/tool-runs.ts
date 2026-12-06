@@ -7,7 +7,7 @@
  */
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspSpan } from "@oh-my-pi/pi-wire";
 import type { CompactRow } from "../../ui/transcript/tool-block";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
@@ -118,12 +118,12 @@ const COUNTED: ReadonlyMap<string, readonly [verb: string, noun: string]> = new 
 	["write", ["Wrote", "file"]],
 ]);
 
-const counted = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
-
 function headingOf(calls: readonly RunMember[], oneTool: boolean): string {
-	if (!oneTool) return counted(calls.length, "tool call");
+	if (!oneTool) return formatCount("tool call", calls.length);
 	const words = COUNTED.get(calls[0]!.tool);
-	return words ? `${words[0]} ${counted(calls.length, words[1])}` : counted(calls.length, `${title(calls[0]!)} call`);
+	return words
+		? `${words[0]} ${formatCount(words[1], calls.length)}`
+		: formatCount(`${title(calls[0]!)} call`, calls.length);
 }
 
 const TARGET_ARG: ReadonlyMap<string, string> = new Map([
@@ -173,7 +173,7 @@ export function runSummary(members: ToolRun, expandKey: string): CompactRow {
 		{ t: ` (${oneTool ? newestTargets(calls) : tally(calls)})`, s: "muted" },
 	];
 	if (members.length > calls.length)
-		label.push({ t: ` · ${counted(members.length - calls.length, "file")} changed`, s: "muted" });
+		label.push({ t: ` · ${formatCount("file", members.length - calls.length)} changed`, s: "muted" });
 	if (failed > 0) label.push({ t: ` · ${failed} failed`, s: "error" });
 	if (expandKey) label.push({ t: ` (${expandKey} to expand)`, s: "dim" });
 	const live = members.findLast((_, index) => isLive(statuses[index]!));

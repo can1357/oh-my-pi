@@ -32,7 +32,7 @@ import type { Rule } from "../src/capability/rule";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
-import { nativeShell } from "./helpers/native-shell";
+import { type NativeNode, nativeShell } from "./helpers/native-shell";
 import { createModeTerminal, type ModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 
@@ -1138,7 +1138,7 @@ describe("extension transcript presenters", () => {
 			expect(chat()).toContain("image/png");
 		});
 
-		it("skips hidden grouped members in TranscriptReplica visibility until expanded", async () => {
+		it("leaves TranscriptReplica calls ungrouped so each assistant reply keeps its rewind boundary", async () => {
 			session.sessionManager.appendMessage({ role: "user", content: "Check files", timestamp: 5 });
 			appendToolCall("call1", 10);
 			appendToolCall("call2", 20);
@@ -1149,17 +1149,51 @@ describe("extension transcript presenters", () => {
 			const replica = mode.createTranscriptReplica(entries, false);
 			try {
 				expect(replica.turns).toHaveLength(4);
-				// User prompt, run head (call1), hidden run member (call2), final reply.
-				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
-
-				replica.expanded.set(true);
+				// Every turn stays visible and selectable at its own rewind entryId (never folded across replies).
 				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, true, true]);
-
-				replica.expanded.set(false);
-				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
+				expect(replica.turns[1]!.entryId).not.toBe(replica.turns[2]!.entryId);
 			} finally {
 				replica.dispose();
 			}
+		});
+
+		it("breaks a grouped run when a hidden custom message is locally expanded", async () => {
+			let hideCustom = false;
+			let customId: string | undefined;
+			const { runner } = await installExtensions(
+				presenter(block => {
+					if (block.type !== "message" || block.message.role !== "custom") return undefined;
+					customId = block.id;
+					return hideCustom ? "hidden" : { compact: { label: "CUSTOM-ROW" } };
+				}),
+			);
+			appendToolCall("call1", 10);
+			appendCustom("advisor", { notes: [{ note: "Check edge case" }] }, 15);
+			appendToolCall("call2", 20);
+			mode.toolActivity = "grouped";
+			await mode.renderInitialMessages();
+			await using ui = await nativeShell(mode.shell);
+			const collectTools = (): NativeNode[] => {
+				const found: NativeNode[] = [];
+				const walk = (id: string) => {
+					const node = ui.get(id);
+					if (node.k === "tool" && node.p.hidden !== true) found.push(node);
+					node.c.forEach(walk);
+				};
+				ui.surface().main.forEach(node => walk(node.id));
+				return found;
+			};
+			const customRow = collectTools().find(node => JSON.stringify(node.p).includes("CUSTOM-ROW"));
+			expect(customRow).toBeDefined();
+
+			// Expand the custom message card locally while Ctrl+O is still off, then have the presenter hide it.
+			ui.send({ ev: "toggle", sf: ui.sf, id: customRow!.id, collapsed: false });
+			hideCustom = true;
+			runner.getUIContext().refreshTranscript([customId!]);
+			// Because the locally expanded card still draws between call1 and call2, they must not merge into one run.
+			const visibleTools = collectTools();
+			expect(visibleTools.some(node => JSON.stringify(node.p).includes("Ran 2 commands"))).toBe(false);
+			expect(visibleTools.length).toBeGreaterThanOrEqual(2);
 		});
 	});
 });

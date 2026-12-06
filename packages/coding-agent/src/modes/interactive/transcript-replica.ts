@@ -71,6 +71,12 @@ export class TranscriptReplica {
 	constructor(host: ReplicaHost, entries: readonly TranscriptEntryLike[], clipped: boolean) {
 		const mode = host.mode;
 		const transcript = this.#transcript;
+		// Rewind pages keep each assistant turn selectable at its own entry boundary,
+		// so grouped mode draws concise per-call rows instead of folding across replies.
+		const initialActivity = host.display.toolActivity();
+		const replicaActivity: Signal<typeof initialActivity> = signal(
+			initialActivity === "grouped" ? "concise" : initialActivity,
+		);
 		const presenter = new TranscriptPresenter({
 			shell: {
 				transcript,
@@ -82,7 +88,7 @@ export class TranscriptReplica {
 			get viewSession() {
 				return mode.viewSession;
 			},
-			display: { ...host.display, toolOutputExpanded: this.expanded },
+			display: { ...host.display, toolActivity: replicaActivity, toolOutputExpanded: this.expanded },
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(mode),
 			// The blocks carry the session's controls, as its own do; here they act on nothing.

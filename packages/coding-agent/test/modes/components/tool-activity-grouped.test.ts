@@ -501,6 +501,24 @@ describe("grouped tool activity", () => {
 		expect(shownTools(ui)).toHaveLength(2);
 		expect(hasImages()).toBe(true);
 	});
+
+	it("keeps a non-head read visible when collapsed locally while Ctrl+O is enabled", async () => {
+		const ctx = context("grouped");
+		const controller = new EventController(ctx);
+		await using ui = await nativeShell(ctx.shell);
+
+		await turn(controller, [bash("b", "echo before")]);
+		await turn(controller, [read("r", "notes.txt")]);
+		expect(shownTools(ui)).toHaveLength(1);
+
+		// Global Ctrl+O expands both calls.
+		contextDisplay(ctx).toolOutputExpanded.set(true);
+		expect(shownTools(ui)).toHaveLength(2);
+
+		// Collapsing the non-head read card locally must leave a collapsed row instead of hiding it.
+		ui.send({ ev: "toggle", sf: ui.sf, id: shownTools(ui)[1]!.id, collapsed: true });
+		expect(shownTools(ui)).toHaveLength(2);
+	});
 });
 
 describe("a shaped result's Spotlight notice in a grouped run", () => {
@@ -568,6 +586,19 @@ describe("which tool runs fold", () => {
 		const runs = toolRuns([[lone], "break", [first, second]]);
 		expect([...foldedHeads(runs, () => false)]).toEqual([first]);
 		expect([...foldedHeads(runs, member => member === second)]).toEqual([]);
+	});
+
+	it("summarizes a large ReadGroup without quadratic entry scans", () => {
+		const ctx = context();
+		const group = ctx.presentReadGroup();
+		const count = 400;
+		for (let i = 0; i < count; i++) {
+			const id = `r-${i}`;
+			group.updateArgs({ path: `src/file-${i}.ts` }, id);
+			group.updateResult({ content: [{ type: "text", text: "ok" }], details: {} }, false, id);
+		}
+		group.seal();
+		expect(rows(ctx).join("\n")).toContain(`Read ${count} files`);
 	});
 });
 

@@ -419,6 +419,12 @@ export class ReadGroup {
 	}
 
 	readonly entries: Accessor<readonly ReadEntry[]> = () => this.#entries();
+	readonly #entriesById: Accessor<ReadonlyMap<string, ReadEntry>> = computed(
+		() => new Map(this.#entries().map(entry => [entry.id, entry])),
+	);
+	entryById(id: string): ReadEntry | undefined {
+		return this.#entriesById().get(id);
+	}
 	/** Reads every source the drawing depends on (components run untracked). */
 	readonly track = (): void => {
 		this.#entries();
