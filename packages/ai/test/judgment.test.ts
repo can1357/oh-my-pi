@@ -311,6 +311,15 @@ describe("TextJudge", () => {
 		});
 	});
 
+	it("keeps a __proto__ question id as an own answer in the text judge", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { answers } = await new TextJudge(backend("__proto__: yes\nnormal: no")).judge({ state: "s", questions });
+		expect(Object.keys(answers).sort()).toEqual(["__proto__", "normal"]);
+		expect(Reflect.get(answers, "__proto__")).toEqual({ type: "noul", noul: 1 });
+	});
+
 	it("retries one malformed chat answer with the format-correction prompt", async () => {
 		let calls = 0;
 		const judge = new TextJudge({
@@ -816,6 +825,19 @@ describe("NativeJudge", () => {
 			native({ maxQuestions: 8, fetch }).judge({ state: "s", questions: manyQuestions(20) }),
 		).rejects.toBeInstanceOf(JudgmentApiError);
 		expect(aborted).toBe(2);
+	});
+
+	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { fetch } = recorder(body =>
+			answered(Object.fromEntries(Object.keys(body.questions).map(id => [id, { type: "noul", noul: 0.5 }]))),
+		);
+		const whole = await native({ fetch }).judge({ state: "s", questions });
+		expect(Object.keys(whole.answers).sort()).toEqual(["__proto__", "normal"]);
+		const split = await native({ maxQuestions: 1, fetch }).judge({ state: "s", questions });
+		expect(Object.keys(split.answers).sort()).toEqual(["__proto__", "normal"]);
 	});
 
 	it("keeps at most four chunks of one split judgment in flight", async () => {
