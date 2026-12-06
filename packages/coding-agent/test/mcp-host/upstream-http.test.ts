@@ -95,6 +95,8 @@ function stalled(prefix: string, init: ResponseInit): Response {
 	);
 }
 
+const methodsOf = (seen: Seen[]) => seen.map(entry => entry.method);
+
 function paramsOf(seen: Seen): Record<string, unknown> {
 	const params = seen.body.params;
 	if (typeof params !== "object" || params === null) throw new Error("request without params");
@@ -1187,8 +1189,6 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		);
 	}
 
-	const methodsOf = (seen: Seen[]) => seen.map(entry => entry.method);
-
 	it("resumes a response stream the server closed with Last-Event-ID, after the delay the server asked for", async () => {
 		const times: number[] = [];
 		const { url, seen } = serveResumable(20, () => {
@@ -1291,13 +1291,62 @@ describe("handshake-era Streamable HTTP resumption", () => {
 });
 
 describe("handshake-era Streamable HTTP GET listener", () => {
+	it("opens a fresh GET for an established listener with no cursor", async () => {
+		const { url, seen } = serve(() =>
+			seen.length === 1
+				? new Response("retry: 10\n\n", SSE)
+				: stalled('data: {"jsonrpc":"2.0","method":"notifications/second"}\n\n', SSE),
+		);
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+		const notification = Promise.withResolvers<string>();
+		upstream.onNotification = notification.resolve;
+
+		await upstream.startSSEListener();
+
+		expect(await withTimeout(notification.promise, SETTLE_MS, "the listener never reopened")).toBe(
+			"notifications/second",
+		);
+		expect(methodsOf(seen)).toEqual(["GET", "GET"]);
+		expect(seen[1].headers.has("Last-Event-ID")).toBe(false);
+		await withTimeout(upstream.close(), SETTLE_MS, "the replacement listener outlived close");
+	});
+
+	it("stops reopening a listener that repeatedly closes without messages", async () => {
+		const fourth = Promise.withResolvers<void>();
+		const { url, seen } = serve(() => {
+			if (seen.length === 4) fourth.resolve();
+			return new Response("retry: 10\n\n", SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(fourth.promise, SETTLE_MS, "the listener never reached its retry budget");
+		await Bun.sleep(100);
+		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET"]);
+	});
+
+	it("keeps polling a server that primes each listener with an event id and closes it", async () => {
+		const sixth = Promise.withResolvers<void>();
+		let id = 0;
+		const { url, seen } = serve(() => {
+			if (seen.length === 6) sixth.resolve();
+			return new Response(`id: ${++id}\nretry: 10\ndata:\n\n`, SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(sixth.promise, SETTLE_MS, "the listener stopped polling a live server");
+		await upstream.close();
+	});
+
 	it.each<[string, () => Response]>([
 		// Not spec-compliant (a server without a listener should answer 405), but other clients tolerate it.
 		["answers 200 with a JSON body", () => Response.json({ name: "asp", status: "ok" })],
-		// The spec lets a server close its GET stream at any time; without an event id there is nothing to resume.
-		["closes its stream without an event id", () => sse([{ jsonrpc: "2.0", method: "notifications/first" }])],
+		["refuses GET", () => new Response(null, { status: 405 })],
 	])("keeps the session when the server %s", async (_label, listener) => {
-		const { url } = serve(entry => (entry.method === "GET" ? listener() : json(entry.body.id, { tools: [] })));
+		const { url, seen } = serve(entry => (entry.method === "GET" ? listener() : json(entry.body.id, { tools: [] })));
 		const upstream = await legacyUpstream(url);
 		let closes = 0;
 		upstream.onClose = () => closes++;
@@ -1309,5 +1358,6 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 
 		expect(closes).toBe(0);
 		expect(upstream.connected).toBe(true);
+		expect(methodsOf(seen)).toEqual(["GET", "POST", "POST"]);
 	});
 });
