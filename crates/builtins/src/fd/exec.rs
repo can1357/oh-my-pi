@@ -18,7 +18,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use super::{FdCli, Template, When};
 use crate::{
 	exec_line::ExecLine,
-	host::{Host, ShellCommand},
+	host::{CommandStatus, Host, ShellCommand, command_line_too_long},
 };
 
 /// fd's `-x` and `-X` as given, each occurrence's arguments kept apart.
@@ -364,11 +364,27 @@ impl Runner {
 	/// The shell cancels fd ([`io::ErrorKind::Interrupted`]).
 	async fn run(&mut self, argv: Vec<OsString>, host: &mut Host) -> io::Result<Ran> {
 		let program = argv[0].clone();
-		let mut command = ShellCommand::new(argv);
-		if let Some(dir) = &self.cwd {
-			command = command.current_dir(dir.as_path());
+		let status = host.run_command_async(self.command(argv)).await;
+		self.ended(status, &program, host)
+	}
+
+	/// The command running `argv`, in `-C`'s directory when given.
+	fn command(&self, argv: Vec<OsString>) -> ShellCommand {
+		let command = ShellCommand::new(argv);
+		match &self.cwd {
+			Some(dir) => command.current_dir(dir.as_path()),
+			None => command,
 		}
-		match host.run_command_async(command).await {
+	}
+
+	/// How the command `program` ended with `status`, a command that cannot
+	/// start reported as fd reports it.
+	///
+	/// # Errors
+	///
+	/// The shell cancels fd ([`io::ErrorKind::Interrupted`]).
+	fn ended(&mut self, status: io::Result<CommandStatus>, program: &OsStr, host: &mut Host) -> io::Result<Ran> {
+		match status {
 			Ok(status) if status.success() => Ok(Ran::Ok),
 			Ok(_) => {
 				self.failed = true;
@@ -387,20 +403,46 @@ impl Runner {
 		}
 	}
 
-	/// Runs what `batch` holds: `false` when it could not run.
+	/// Runs what `batch` holds: `false` when it could not run. A line the
+	/// system refuses as too long runs again as two halves of its matches,
+	/// first then second, as GNU xargs retries a line; one match too long on
+	/// its own is a command that could not run.
 	///
 	/// # Errors
 	///
 	/// The shell cancels fd ([`io::ErrorKind::Interrupted`]).
 	async fn run_batch(&mut self, batch: &mut Batch, host: &mut Host) -> io::Result<bool> {
-		match batch.take() {
-			Ok(Some(argv)) => Ok(self.run(argv, host).await? != Ran::Unrunnable),
-			Ok(None) => Ok(true),
+		let argv = match batch.take() {
+			Ok(Some(argv)) => argv,
+			Ok(None) => return Ok(true),
 			Err(err) => {
 				self.problem(&err, host);
-				Ok(false)
+				return Ok(false);
 			},
+		};
+		let (head, tail) = (batch.head.len(), argv.len() - batch.tail.len());
+		// The match ranges still to run, the next one last: a refused range
+		// gives way to its halves.
+		let mut pending = vec![head..tail];
+		while let Some(matches) = pending.pop() {
+			let line = argv[..head].iter().chain(&argv[matches.clone()]).chain(&argv[tail..]).cloned().collect();
+			// Only a refusal of the line as too long comes back as an error, to
+			// be split; any other is the shell's diagnostic and status 126.
+			let status = host.run_command_async(self.command(line).too_long_as_error()).await;
+			match status {
+				Err(err) if matches.len() > 1 && command_line_too_long(&err) => {
+					let middle = matches.start + matches.len() / 2;
+					pending.push(middle..matches.end);
+					pending.push(matches.start..middle);
+				},
+				status => {
+					if self.ended(status, &argv[0], host)? == Ran::Unrunnable {
+						return Ok(false);
+					}
+				},
+			}
 		}
+		Ok(true)
 	}
 
 	/// Reports a command fd could not build or start.

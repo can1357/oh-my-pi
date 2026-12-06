@@ -186,7 +186,7 @@ impl PipeChild {
 					return block.then(|| Err(io::Error::from_raw_os_error(libc::EBUSY)));
 				};
 				if state.status.is_none() {
-					if let Some(result) = RunningCommand::try_wait_any(&mut state.running) {
+					if let Some((_, result)) = RunningCommand::try_wait_any(&mut state.running) {
 						state.status = Some(result.map(wait_status).map_err(|e| (e.kind(), e.raw_os_error())));
 					} else if !block || state.running.is_empty() {
 						return None;
@@ -218,7 +218,7 @@ pub(in crate::perl) fn wait_cancellable(child: RunningCommand, cancel: &AtomicBo
 	let mut running = vec![child];
 	let mut pause = Duration::from_micros(200);
 	loop {
-		if let Some(result) = RunningCommand::try_wait_any(&mut running) { return result; }
+		if let Some((_, result)) = RunningCommand::try_wait_any(&mut running) { return result; }
 		if running.is_empty() { return Err(io::ErrorKind::NotFound.into()); }
 		if cancel.load(Ordering::Relaxed) { return Err(omp_vfs::cancelled()); }
 		std::thread::sleep(pause);

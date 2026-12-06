@@ -329,6 +329,255 @@ async fn find_exec_runs_commands() {
 	assert_eq!(out(&mut s, "find . -name x -exec cat {} +").await, "hello\n");
 }
 
+/// `sh` behind a symlink at a path of about 3500 bytes (the directory goes
+/// with the guard). Linux's `execve` copies the program's path onto the new
+/// stack with the command line, while xargs counts only the command line
+/// and the environment against `sysconf(_SC_ARG_MAX)`, with 2048 bytes to
+/// spare: Linux refuses a line xargs filled.
+#[cfg(target_os = "linux")]
+fn sh_at_a_long_path() -> (tempfile::TempDir, String) {
+	let dir = tempfile::tempdir().unwrap();
+	let mut path = dir.path().to_path_buf();
+	while path.as_os_str().len() < 3300 {
+		path.push("d".repeat(250));
+	}
+	std::fs::create_dir_all(&path).unwrap();
+	path.push("sh");
+	std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+	let path = path.into_os_string().into_string().unwrap();
+	assert!(path.len() < 4000, "{} bytes is too close to PATH_MAX", path.len());
+	(dir, path)
+}
+
+/// A `sh -c` script that prints an `@ N` line for its N arguments, then
+/// each of them on a line of its own.
+#[cfg(target_os = "linux")]
+const SHOW_ARGS: &str = r#"echo "@ $#"; printf "%s\n" "$@""#;
+
+/// The arguments of each line [`SHOW_ARGS`] ran, in order.
+#[cfg(target_os = "linux")]
+fn lines_run(stdout: &str) -> Vec<Vec<&str>> {
+	let mut lines: Vec<(usize, Vec<&str>)> = Vec::new();
+	for row in stdout.lines() {
+		match row.strip_prefix("@ ") {
+			Some(count) => lines.push((count.parse().unwrap(), Vec::new())),
+			None => lines
+				.last_mut()
+				.expect("an argument before any line")
+				.1
+				.push(row),
+		}
+	}
+	for (count, args) in &lines {
+		assert_eq!(*count, args.len(), "a line printed its arguments whole");
+	}
+	lines.into_iter().map(|(_, args)| args).collect()
+}
+
+/// Words of 255 bytes, more than one line holds, written one per line to
+/// `words` in `dir`.
+#[cfg(target_os = "linux")]
+fn words_past_a_full_line(dir: &Path) -> Vec<String> {
+	// SAFETY: plain call without pointer arguments.
+	let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+	let words: Vec<String> = (0..arg_max / 256)
+		.map(|i| format!("{i:07}{}", "x".repeat(248)))
+		.collect();
+	std::fs::write(dir.join("words"), words.join("\n") + "\n").unwrap();
+	words
+}
+
+/// Whether the running kernel refuses as too long (`E2BIG`) an `execve` of
+/// `argv` from `cwd` with the environment of a session made with `extra`;
+/// the program runs to its end otherwise, its output discarded. Panics on
+/// any other failure.
+///
+/// The kernels count different things. Linux counts the program's path, and
+/// a pointer for each argument and environment entry, against a quarter of
+/// the stack rlimit; gVisor counts the argument strings alone against 2
+/// MiB, and the environment apart. xargs and find size a line as Linux
+/// does, but less 2048 bytes and with an environment that may not be the
+/// command's. So a test of a line the kernel may refuse asks it, and holds
+/// the utility to its answer.
+#[cfg(target_os = "linux")]
+fn kernel_refuses(argv: &[&str], extra: &[(&str, &str)], cwd: &Path) -> bool {
+	use std::{ffi::OsStr, process::Stdio};
+
+	let mut command = std::process::Command::new(argv[0]);
+	command.args(&argv[1..]).current_dir(cwd).env_clear();
+	for (name, value) in env_with(extra) {
+		command.env(OsStr::from_bytes(&name), OsStr::from_bytes(&value));
+	}
+	command
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(Stdio::null());
+	match command.spawn() {
+		Ok(mut child) => {
+			child.wait().unwrap();
+			false
+		},
+		Err(error) if error.raw_os_error() == Some(libc::E2BIG) => true,
+		Err(error) => panic!("exec of a {}-word line failed otherwise: {error}", argv.len()),
+	}
+}
+
+/// xargs in the shell: a full line the kernel refuses as too long runs
+/// again as two halves, with nothing printed for the refusal, and every
+/// argument still runs once, in order; one argument too long on its own is
+/// xargs' error, GNU's, printed once. The test asks the kernel about each
+/// line ([`kernel_refuses`]) and holds xargs to the answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xargs_splits_a_line_the_kernel_refuses_as_too_long() {
+	let dir = tempfile::tempdir().unwrap();
+	let words = words_past_a_full_line(dir.path());
+	let mut s = session_in(dir.path(), &[]);
+	let (_long, sh) = sh_at_a_long_path();
+	let ran = run(&mut s, &format!("xargs -t -a words {sh} -c '{SHOW_ARGS}' sh")).await;
+	// `-t` traces each line before it is tried.
+	let (traces, reported): (Vec<&str>, Vec<&str>) =
+		ran.stderr.lines().partition(|line| line.starts_with(&sh));
+	assert_eq!((ran.status, reported), (0, vec![]), "every line runs, and nothing else");
+	let lines = lines_run(&ran.stdout);
+	assert!(lines.concat() == words, "the arguments did not each run once, in order");
+	let tried: Vec<usize> = traces
+		.iter()
+		.map(|trace| trace.split(' ').filter(|word| word.len() == 255).count())
+		.collect();
+	let full = tried[0];
+	let line: Vec<&str> = [sh.as_str(), "-c", SHOW_ARGS, "sh"]
+		.into_iter()
+		.chain(words[..full].iter().map(String::as_str))
+		.collect();
+	if kernel_refuses(&line, &[], dir.path()) {
+		let next = tried.get(1);
+		assert!(
+			lines[0].len() < full && next == Some(&(full / 2)),
+			"the kernel refuses the full line of {full}, which ran as {}, then {next:?}",
+			lines[0].len()
+		);
+	} else {
+		assert_eq!(lines[0].len(), full, "the kernel runs the full line, so xargs must too");
+	}
+
+	// One argument that fits xargs' count after the long path (a full
+	// line's arguments, 256 bytes and an argv pointer each, less a margin).
+	let big = "x".repeat(full * (256 + size_of::<*const u8>()) - 128);
+	std::fs::write(dir.path().join("big"), format!("{big}\n")).unwrap();
+	let ran = run(&mut s, &format!("xargs -a big {sh} -c '{SHOW_ARGS}' sh")).await;
+	let line = [sh.as_str(), "-c", SHOW_ARGS, "sh", big.as_str()];
+	if kernel_refuses(&line, &[], dir.path()) {
+		assert_eq!((ran.status, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+		assert_eq!(ran.stderr, "xargs: can't call exec() due to argument size restrictions\n");
+	} else {
+		assert_eq!((ran.status, ran.stderr.as_str()), (0, ""));
+		assert!(lines_run(&ran.stdout) == [[big.as_str()]], "the argument did not run");
+	}
+}
+
+/// `find -exec ... {} +` in the shell sizes its batches against the
+/// process's environment, but its commands get the shell's: a large
+/// exported variable the process lacks can make the kernel refuse a full
+/// batch, which then runs again as two halves with nothing printed for the
+/// refusal, and every file still runs once, in find's order. A line of one
+/// file the kernel refuses is find's error, printed once. The test asks the
+/// kernel about each line ([`kernel_refuses`]) and holds find to the answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_exec_plus_splits_a_batch_the_kernel_refuses_as_too_long() {
+	let show_files = format!("find many -type f -exec /bin/sh -c '{SHOW_ARGS}' sh {{}} +");
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::create_dir(dir.path().join("many")).unwrap();
+	// SAFETY: plain call without pointer arguments.
+	let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+	// More file arguments, of about 260 bytes each, than one line holds.
+	for i in 0..arg_max / 250 {
+		let name = format!("{i:06}{}", "f".repeat(240));
+		std::fs::write(dir.path().join("many").join(name), b"").unwrap();
+	}
+	// The lines find builds, from the builtin `echo`: no exec limit refuses
+	// it.
+	let ran = run(&mut session_in(dir.path(), &[]), "find many -type f -exec echo {} +").await;
+	assert_eq!((ran.status, ran.stderr.as_str()), (0, ""));
+	let echoed: Vec<Vec<&str>> = ran
+		.stdout
+		.lines()
+		.map(|line| line.split(' ').collect())
+		.collect();
+	// A full line for the `sh` command holds as many files, or one fewer:
+	// its words take less room than one more file.
+	let full = echoed[0].len();
+
+	let pad = "x".repeat(16 * 1024);
+	let padded = [("FIND_TEST_PAD", pad.as_str())];
+	let ran = run(&mut session_in(dir.path(), &padded), &show_files).await;
+	assert_eq!((ran.status, ran.stderr.as_str()), (0, ""), "every line runs, and nothing else");
+	let lines = lines_run(&ran.stdout);
+	assert!(lines.concat() == echoed.concat(), "the files did not each run once, in order");
+	let line: Vec<&str> = ["/bin/sh", "-c", SHOW_ARGS, "sh"]
+		.into_iter()
+		.chain(echoed[0].iter().copied())
+		.collect();
+	let first = lines[0].len();
+	if kernel_refuses(&line, &padded, dir.path()) {
+		assert!(first + 1 < full, "the kernel refuses the full line: {first} of {full} ran first");
+	} else {
+		assert!(first + 1 >= full, "the kernel runs the full line: {first} of {full} ran first");
+	}
+
+	// An environment as large as the whole limit leaves no room for any line.
+	let one = tempfile::tempdir().unwrap();
+	std::fs::create_dir(one.path().join("many")).unwrap();
+	std::fs::write(one.path().join("many/only"), b"").unwrap();
+	let pad = "x".repeat(arg_max);
+	let padded = [("FIND_TEST_PAD", pad.as_str())];
+	let ran = run(&mut session_in(one.path(), &padded), &show_files).await;
+	let line = ["/bin/sh", "-c", SHOW_ARGS, "sh", "many/only"];
+	if kernel_refuses(&line, &padded, one.path()) {
+		assert_eq!((ran.status, ran.stdout.as_str()), (1, ""), "{}", ran.stderr);
+		assert_eq!(ran.stderr, "find: ‘/bin/sh’: Argument list too long\n");
+	} else {
+		assert_eq!((ran.status, ran.stderr.as_str()), (0, ""));
+		assert!(lines_run(&ran.stdout) == [["many/only"]], "the file did not run");
+	}
+}
+
+/// A builtin's own `exec` that the system refuses as too long is the
+/// shell's: its diagnostic and status 126 (`xargs` 123, `find` 1), and the
+/// builtin runs once. Retrying it in halves, as for a program `xargs` or
+/// `find` runs, would repeat what the builtin did before the `exec`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_builtins_refused_exec_is_not_retried() {
+	let dir = tempfile::tempdir().unwrap();
+	// SAFETY: plain call without pointer arguments.
+	let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+	// An environment string longer than the whole limit: the `exec` is
+	// refused with `E2BIG` whatever its arguments.
+	std::fs::write(dir.path().join("pad"), "x".repeat(arg_max + 1)).unwrap();
+	std::fs::create_dir(dir.path().join("many")).unwrap();
+	for n in 1..=10 {
+		std::fs::write(dir.path().join("many").join(n.to_string()), b"").unwrap();
+	}
+	let side_then_exec = r#"'echo SIDE; PAD=$(cat pad) exec /bin/sh -c "echo ran" sh'"#;
+	let mut s = session_in(dir.path(), &[]);
+	for (command, status) in [
+		(format!("printf '%s\\n' 1 2 3 4 5 6 7 8 9 10 | xargs eval {side_then_exec}"), 123),
+		(format!("find many -type f -exec eval {side_then_exec} {{}} +"), 1),
+	] {
+		let ran = run(&mut s, &command).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(status, "SIDE\n"),
+			"{command}: {}",
+			ran.stderr
+		);
+		let refused = ran.stderr.matches("Argument list too long").count();
+		assert_eq!(refused, 1, "{command}: {}", ran.stderr);
+	}
+}
+
 /// A shell a utility starts in another directory (`find -execdir`) has that
 /// directory as `$PWD`: like bash, it does not keep an inherited `$PWD` that
 /// names another one.

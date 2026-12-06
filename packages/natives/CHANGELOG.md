@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the embedded shell's `xargs`, `find -exec ... {} +` and `fd -X` failing with "Argument list too long" when the system refused a command line they had sized to fit, as it can with large exported shell variables, a long program path, or gVisor's 2 MiB limit. Like GNU xargs, they now run a refused line again as two halves; one argument too long on its own is still an error ([#21327](https://github.com/can1357/oh-my-pi/pull/21327) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
