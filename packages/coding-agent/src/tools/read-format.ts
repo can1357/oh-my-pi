@@ -49,7 +49,7 @@ export function appendReadNotice(text: string, notice: string, details: ReadTool
 	return text ? `${text}${separator}${notice}` : notice;
 }
 
-/** A model-facing raw read can explain a total range miss against a non-empty source in the body. */
+/** Like {@link appendReadNotice}, except a model-facing read whose ranges all miss a non-empty source gets the notice as its body, raw or not. */
 export function appendReadBoundsNotice(
 	text: string,
 	notice: string,
