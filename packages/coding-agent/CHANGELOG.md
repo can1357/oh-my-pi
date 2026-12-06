@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `persist: true` for named `bash` services: the service keeps running after the omp process that started it exits, until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Changed
+
+- The `bash` tool now tells the model whether named services outlive the session: interactive sessions say a service stops when the omp process that started it exits and offer `persist: true` only for servers the user needs afterwards; print, RPC and ACP sessions say services keep running until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

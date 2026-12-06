@@ -44,6 +44,8 @@ export interface ServiceStart {
 	cwd?: string;
 	pty?: boolean;
 	ready?: ServiceReady;
+	/** `true`: hold the service until stopped, as `launch.persist` holds every service; otherwise that setting decides. */
+	persist?: boolean;
 	/** Regex; each output line it matches is reported to the owning session while the service runs. */
 	notify?: string;
 	/** Overlay on the configured shell env; wins over it. */
@@ -446,7 +448,7 @@ export async function startService(
 			: undefined,
 		notify: params.notify,
 	};
-	const persist = cfgLaunchPersist.get(session.settings);
+	const persist = params.persist === true || cfgLaunchPersist.get(session.settings);
 	// Session services live on this process's lease; persistent ones until stopped.
 	const policy: Partial<UnitPolicy> = persist
 		? { hold: "persist", restart: "no", survive: "exec" }

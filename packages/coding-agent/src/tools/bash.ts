@@ -110,7 +110,7 @@ import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import type { ToolCommandDispatch } from "./tool-commands";
 
-import { cfgAsyncEnabled, cfgLaunchEnabled, cfgToolsMaxTimeout } from "./settings";
+import { cfgAsyncEnabled, cfgLaunchEnabled, cfgLaunchPersist, cfgToolsMaxTimeout } from "./settings";
 import {
 	type BashApprovalPatternRule,
 	type BashPatternApproval,
@@ -547,6 +547,10 @@ const SERVICE_READY = type({
 	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
 }).describe("service readiness; needs log or port");
 
+const SERVICE_PERSIST = type("boolean").describe(
+	"keeps the named service running after every omp session exits, until stopped; needs name",
+);
+
 const bashSchemaBase = type({
 	command: type("string"),
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
@@ -568,6 +572,7 @@ const bashSchemaWithService = type({
 	"notify?": "string",
 	"name?": SERVICE_NAME,
 	"ready?": SERVICE_READY,
+	"persist?": SERVICE_PERSIST,
 });
 
 const bashSchemaWithAsyncAndService = type({
@@ -578,6 +583,7 @@ const bashSchemaWithAsyncAndService = type({
 	"notify?": "string",
 	"name?": SERVICE_NAME,
 	"ready?": SERVICE_READY,
+	"persist?": SERVICE_PERSIST,
 });
 
 // Without an interactive UI a finite command's `pty` can only fall back, so those sessions are not
@@ -598,6 +604,11 @@ export interface BashToolInput {
 	timeout?: number;
 	name?: string;
 	ready?: ServiceReady;
+	/**
+	 * With `name`: hold the service until stopped instead of on this omp process's lease, as
+	 * `launch.persist` holds every service; otherwise that setting decides.
+	 */
+	persist?: boolean;
 	async?: boolean;
 	/**
 	 * Regex; each output line it matches is reported while the command runs. Without `name` the command
@@ -1154,6 +1165,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
 			hasLaunch: this.#launchEnabled,
+			servicesPersist: cfgLaunchPersist.get(this.session.settings),
 			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
 			// The embedded shell's session env is the shell config env (see bash-executor).
@@ -2021,6 +2033,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			async: rawAsync,
 			notify: rawNotify,
 			pty,
+			persist,
 		}: BashToolInput,
 		ran: { cwd?: string; cdSeparator?: ";" },
 		signal?: AbortSignal,
@@ -2089,6 +2102,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				(blankToUndefined(rawReady?.host) !== undefined || Number.isFinite(rawReady?.timeout))
 			)
 				pendingNotices.push("[ready ignored: needs log or port]");
+		} else if (persist === true) {
+			throw new ToolError(
+				"`persist` keeps a named service running until stopped, so it needs `name`. Add `name` to start a service, or drop `persist` for a finite command.",
+			);
 		} else if (ready !== undefined) {
 			pendingNotices.push("[ready ignored: needs name]");
 		}
@@ -2214,6 +2231,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					pty: pty ?? true,
 					ready,
+					persist,
 					notify: notifySource,
 					env: { ...seed.env, ...sessionEnv },
 					seed: (await shellMounts(sessionResolveContext(this.session), approvalTier)) + seed.script,

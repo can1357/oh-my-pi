@@ -12,8 +12,13 @@ Don't trunc output by habit, result will be summarized and saved as an artifact.
 {% endif %}
 {% if hasLaunch %}
 Long-lived services:
-- unique name; ready requires name; no async/timeout; pty defaults true.
+- unique name; ready and persist require name; no async/timeout; pty defaults true.
 - ready needs log regex or port (both if given); host defaults localhost, ready.timeout 30s.
+{% if servicesPersist %}
+- Services keep running after this session ends, until stopped.
+{% else %}
+- Services stop when this omp process exits, even while other omp sessions stay open. Pass `persist: true` ONLY for a server the user needs after that.
+{% endif %}
 - `notify` (regex) sends each matching output line as a follow-up while the service runs.
 - `o2ctl services add <name> <pid|%job>` adopts a job you intentionally backgrounded. NEVER adopt another tool's self-managed daemon.
 - `o2ctl services list`, `status <name>`, `logs <name> [--lines N]`, `restart <name>`, `stop <name>`, `detach <name>` (unregisters an adopted service without stopping it).
