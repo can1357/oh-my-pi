@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `stringifyJsonLine` and `escapeJsonLineBreakers` (`@oh-my-pi/pi-utils/json`), which keep a JSON-lines record on one line for `str.splitlines()`-style readers ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
