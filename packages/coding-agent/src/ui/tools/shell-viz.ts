@@ -59,13 +59,13 @@ export function presentShellScript(
  * Present a live run or a stored trace. Output is attached by the caller so an
  * output-only result need not reduce the journal or re-render its source.
  * `live` is the run the caller holds for `trace`: the trace's own binding is
- * weak, so a caller that must keep presenting the run keeps it. `partial`: the
- * call's result is still streaming, so its executor may still poll the run.
+ * weak, so a caller that must keep presenting the run keeps it. `polled`: its
+ * executor may still poll the run (a streaming result, a running job's frame).
  */
 export function presentShellTrace(
 	trace: ShellTrace,
 	preferences: ShellVizPreferences,
-	partial: boolean,
+	polled: boolean,
 	live: RunTrace | undefined = attachedShellVisualization(trace),
 ): ShellFrame {
 	const owner: FrameOwner = live ?? trace;
@@ -77,10 +77,8 @@ export function presentShellTrace(
 
 	// An actively polled RunTrace shares its lock with snapshot(). Do not leave
 	// work holding that lock across ticks; a finished or restored run can render off-thread.
-	// A run without a root status is still going even when its card's frames are final:
-	// a backgrounded job's card on a plain terminal draws each frame as a settled result.
 	let read: Accessor<ShellFrame>;
-	if (live && (partial || trace.status === undefined)) {
+	if (live && polled) {
 		let frame: ShellFrame;
 		try {
 			frame = decodeShellPresentation(live.present(options));
