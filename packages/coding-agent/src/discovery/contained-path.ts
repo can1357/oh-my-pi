@@ -11,6 +11,7 @@
  * imports nothing from either to stay cycle-free.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 
 /** Resolve symlinks and equivalents; `null` when the path is missing or unresolvable. */
@@ -48,9 +49,10 @@ export async function resolveContainedPath(realBase: string, target: string): Pr
  * the existing prefix first, so an escaping or dangling link fails closed.
  */
 export async function resolveContainedPathForWrite(realBase: string, target: string): Promise<ContainedPathResolution> {
-	if (!isContained(realBase, target)) return { status: "outside" };
+	if (!pathIsWithinLexical(realBase, target)) return { status: "outside" };
 	const real = await realpathIfExists(target);
-	if (real !== null) return isContained(realBase, real) ? { status: "ok", realPath: real } : { status: "outside" };
+	if (real !== null)
+		return pathIsWithinLexical(realBase, real) ? { status: "ok", realPath: real } : { status: "outside" };
 	// The leaf is missing. Find the deepest existing ancestor and resolve it:
 	// realpath follows every symlink in the existing prefix, so a link that
 	// escapes (or dangles) is rejected before the caller's mkdir/write follows
@@ -65,7 +67,9 @@ export async function resolveContainedPathForWrite(realBase: string, target: str
 			continue;
 		}
 		const resolved = await realpathIfExists(ancestor);
-		return resolved !== null && isContained(realBase, resolved) ? { status: "missing" } : { status: "outside" };
+		return resolved !== null && pathIsWithinLexical(realBase, resolved)
+			? { status: "missing" }
+			: { status: "outside" };
 	}
 }
 
