@@ -35,6 +35,7 @@ import type { ToolSession } from "../tools";
 import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
 import { formatVideoTimestamp, probeVideo, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+import { boundedCleanup } from "./bounded-cleanup";
 
 /** Raw bytes sent inline; base64 keeps the request under Gemini's 20 MB inline ceiling. */
 export const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
@@ -48,8 +49,6 @@ const FILES_API_MAX_BYTES = 2 * 1024 * 1024 * 1024;
  */
 export const AGENTIC_MIN_DURATION_SEC = 600;
 const INTERACTION_POLL_MS = 5_000;
-/** Deadline of each best-effort cleanup (cancel, deletes) after a question ends; a stalled endpoint never holds it. */
-const CLEANUP_TIMEOUT_MS = 5_000;
 /** Interactions API revision whose response carries `steps` and `usage` as parsed below. */
 const INTERACTIONS_API_REVISION = "2026-05-20";
 
@@ -95,6 +94,9 @@ export interface VideoQuestionResult {
 }
 
 /** Injectable transports, for tests. */
+/** Best-effort cleanup a question registers; it runs under the signal of its own short deadline. */
+type Cleanup = (signal: AbortSignal) => Promise<unknown>;
+
 export interface VideoQuestionDeps {
 	completeImpl?: typeof completeSimple;
 	fetchImpl?: FetchImpl;
@@ -102,7 +104,7 @@ export interface VideoQuestionDeps {
 	filePollIntervalMs?: number;
 	/** Interaction status poll interval. */
 	interactionPollMs?: number;
-	/** Deadline of each best-effort cleanup request; defaults to {@link CLEANUP_TIMEOUT_MS}. */
+	/** Deadline of each best-effort cleanup (cancel, deletes) after a question ends; defaults to 5 s. */
 	cleanupTimeoutMs?: number;
 	/** Duration probe for local videos; defaults to ffprobe. */
 	probeVideo?: typeof probeVideo;
@@ -271,7 +273,7 @@ async function staticVideoPart(
 	source: VideoQuestionSource,
 	credential: string,
 	deps: VideoQuestionDeps,
-	cleanup: (() => Promise<void>)[],
+	cleanup: Cleanup[],
 	signal: AbortSignal | undefined,
 ): Promise<Record<string, unknown>> {
 	if (source.kind === "youtube") {
@@ -296,6 +298,7 @@ async function staticVideoPart(
 	}
 	const files = createGeminiProviderFileClient(model, credential, deps.fetchImpl, {
 		pollIntervalMs: deps.filePollIntervalMs,
+		cleanupTimeoutMs: deps.cleanupTimeoutMs,
 	});
 	try {
 		if (files) {
@@ -310,7 +313,7 @@ async function staticVideoPart(
 				: Bun.file(source.absolutePath);
 			const mimeType = reencode ? "video/mp4" : nativeMime;
 			const handle = await files.upload({ bytes, mimeType, signal });
-			cleanup.push(() => files.delete(handle));
+			cleanup.push(signal => files.delete(handle, signal));
 			return { fileData: { fileUri: handle.uri, mimeType: handle.mimeType } };
 		}
 		const bytes = await transcodeVideoForInline(source.absolutePath, source.range, INLINE_VIDEO_MAX_BYTES, signal);
@@ -378,7 +381,7 @@ export async function askVideoQuestion(
 	// An unset level sends MINIMAL thinking suppression, which some Gemini SKUs reject; always ask for a real level.
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking ?? ThinkingLevel.Low));
 
-	const cleanup: (() => Promise<void>)[] = [];
+	const cleanup: Cleanup[] = [];
 	try {
 		if (!source.range) {
 			const agenticModel = resolveAgenticModel(session, model, selectedPattern !== undefined);
@@ -470,11 +473,8 @@ export async function askVideoQuestion(
 		}
 		throw error;
 	} finally {
-		// Best effort, each bounded: a stalled delete must not hold the answer, timeout or cancellation.
-		const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
-		for (const release of cleanup) {
-			await Promise.race([release().catch(() => undefined), Bun.sleep(cleanupTimeoutMs)]);
-		}
+		// Every cleanup runs under its own short deadline: a stalled delete must not hold the answer.
+		for (const release of cleanup) await boundedCleanup(release, deps.cleanupTimeoutMs);
 	}
 }
 
@@ -511,7 +511,7 @@ async function askAgentic(
 	reasoning: string | undefined,
 	signal: AbortSignal | undefined,
 	deps: VideoQuestionDeps,
-	cleanup: (() => Promise<void>)[],
+	cleanup: Cleanup[],
 ): Promise<VideoQuestionResult> {
 	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
 	const { bearer } = await resolveApiKey(session, model, signal);
@@ -522,6 +522,7 @@ async function askAgentic(
 	} else {
 		const files = createGeminiProviderFileClient(model, bearer, fetchImpl, {
 			pollIntervalMs: deps.filePollIntervalMs,
+			cleanupTimeoutMs: deps.cleanupTimeoutMs,
 		});
 		if (!files)
 			throw new ToolError(`${model.provider}/${model.id} cannot upload files for agentic video processing.`);
@@ -542,7 +543,7 @@ async function askAgentic(
 			throw error;
 		}
 		const handle = await files.upload({ bytes, mimeType: nativeMime ?? "video/mp4", signal });
-		cleanup.push(() => files.delete(handle));
+		cleanup.push(signal => files.delete(handle, signal));
 		uri = handle.uri ?? "";
 		mimeType = handle.mimeType;
 	}
@@ -619,13 +620,7 @@ async function askAgentic(
 	let interaction = await request(`${base}/interactions`, { method: "POST", body: JSON.stringify(body) });
 	const id = interaction.id;
 	if (!id) throw new ToolError("Gemini Interactions API returned no interaction id.");
-	cleanup.push(async () => {
-		await fetchImpl(`${base}/interactions/${id}`, {
-			method: "DELETE",
-			headers,
-			signal: AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS),
-		});
-	});
+	cleanup.push(signal => fetchImpl(`${base}/interactions/${id}`, { method: "DELETE", headers, signal }));
 	try {
 		while (interaction.status === "in_progress" || interaction.status === "requires_action") {
 			if (interaction.status === "requires_action") {
@@ -648,12 +643,12 @@ async function askAgentic(
 			);
 		}
 		if (signal?.aborted) {
-			// The question's own signal has already fired, so the cancel gets a short deadline of its own.
-			await fetchImpl(`${base}/interactions/${id}/cancel`, {
-				method: "POST",
-				headers,
-				signal: AbortSignal.timeout(deps.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS),
-			}).catch(() => undefined);
+			// The question's own signal has already fired, so the cancel runs under the cleanup deadline instead.
+			await boundedCleanup(
+				cleanupSignal =>
+					fetchImpl(`${base}/interactions/${id}/cancel`, { method: "POST", headers, signal: cleanupSignal }),
+				deps.cleanupTimeoutMs,
+			);
 			throw signal.reason;
 		}
 		throw error;
