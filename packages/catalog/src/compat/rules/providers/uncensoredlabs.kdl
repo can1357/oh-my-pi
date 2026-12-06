@@ -22,10 +22,6 @@ provider "uncensoredlabs" {
 			limits context=1048576 max-tokens=131072
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "deepseek-v4.1-flash-abliterated-fast" name="DeepSeek V4.1 Flash 1017 Fast Abliterated" {
@@ -35,10 +31,6 @@ provider "uncensoredlabs" {
 			limits context=1048576 max-tokens=65536
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "deepseek-v4.1-flash-fast" name="DeepSeek V4.1 Flash 1017" {
@@ -48,10 +40,6 @@ provider "uncensoredlabs" {
 			limits context=1048576 max-tokens=262144
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "kimi-k3.1-pro-abliterated" name="Kimi K3.1 Pro Abliterated" {
@@ -62,10 +50,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "kimi-k3.1-pro" name="Kimi K3.1 Pro" {
@@ -76,10 +60,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "glm-5.3-abliterated" name="GLM-5.3 Abliterated" {
@@ -90,10 +70,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "glm-5.3-flash-abliterated" name="GLM-5.3 Flash Abliterated" {
@@ -104,10 +80,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "qwen4-35b-a3b-abliterated" name="Qwen4 35B A3B Abliterated" {
@@ -118,10 +90,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 		model "minimax-m3.1-flash" name="MiniMax M3.1 Flash" {
@@ -132,10 +100,6 @@ provider "uncensoredlabs" {
 			thinking-mode "effort"
 			thinking-efforts "low" "high" "max"
 			thinking-requires-effort #true
-			thinking-effort-map {
-				medium "high"
-				xhigh "max"
-			}
 			trust-explicit-thinking-only #true
 		}
 	}
@@ -144,6 +108,13 @@ provider "uncensoredlabs" {
 	// `reasoning_effort` rather than DashScope `enable_thinking`.
 	thinking-format "openai"
 	trust-explicit-thinking-only #true
+	// Step unserved `medium`/`xhigh` up to `high`/`max` on `low|high|max` ladders.
+	// Live discovery pins each advertised effort wire-exact in `reasoningEffortMap`,
+	// so rows that serve `medium` or `xhigh` keep their advertised wire values.
+	thinking-effort-map {
+		medium "high"
+		xhigh "max"
+	}
 	// Mandatory-reasoning models (ladders without `none`) fail closed to their
 	// lowest served effort even when built directly from seeded fallbacks;
 	// DeepSeek Flash rows advertise `none` and disable with `reasoning_effort: "none"`.

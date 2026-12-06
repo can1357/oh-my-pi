@@ -5689,26 +5689,14 @@ function nanoUsdPerMillion(value: unknown, fallback: number): number {
 	return nano !== undefined && nano >= 0 ? nano / 1_000_000_000 : fallback;
 }
 
-/**
- * Effort ladder from a `reasoning_efforts` list (`none`, `low`, `high`, `max`,
- * etc.); without `none`/`off`, thinking stays on. Only unserved `medium`/`xhigh`
- * step up to `high`/`max` so advertised efforts always stay wire-exact.
- */
+/** Effort ladder from a `reasoning_efforts` list (`none`, `low`, `high`, `max`, etc.); without `none`/`off`, thinking stays on. */
 function mapUncensoredLabsThinking(levels: unknown[]): ThinkingConfig | undefined {
 	const efforts = parseWireEfforts(levels);
 	if (efforts.length === 0) return undefined;
-	const effortMap: Partial<Record<Effort, string>> = {};
-	if (!efforts.includes(Effort.Medium) && efforts.includes(Effort.High)) {
-		effortMap[Effort.Medium] = Effort.High;
-	}
-	if (!efforts.includes(Effort.XHigh) && efforts.includes(Effort.Max)) {
-		effortMap[Effort.XHigh] = Effort.Max;
-	}
 	return {
 		mode: "effort",
 		efforts,
 		requiresEffort: !levels.includes("none") && !levels.includes("off"),
-		...(Object.keys(effortMap).length > 0 && { effortMap }),
 	};
 }
 
@@ -5730,17 +5718,12 @@ function mapUncensoredLabsModel(
 	const pricing = isRecord(entry.pricing) ? entry.pricing : {};
 	let compat = model.compat;
 	if (levels !== undefined) {
-		const {
-			reasoningEffortMap: _inheritedMap,
-			omitReasoningEffort: _inheritedOmit,
-			...baseCompat
-		} = model.compat ?? {};
 		const wireExactEfforts: Partial<Record<Effort, string>> | undefined =
 			thinking !== undefined
 				? Object.fromEntries(thinking.efforts.map(effort => [effort, effort] as const))
 				: undefined;
 		compat = {
-			...baseCompat,
+			...stripBorrowedEffortCompat(model),
 			trustExplicitThinkingOnly: true,
 			...(thinking !== undefined && {
 				reasoningDisableMode: thinking.requiresEffort ? "lowest-effort" : "none-effort",
