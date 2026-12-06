@@ -16,13 +16,21 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 const MP4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
 const MAX = 1024;
 
-/** A fetch stand-in serving `routes` by exact URL; every request is recorded, unknown URLs answer 404. */
+/**
+ * A fetch stand-in serving `routes` by exact URL; every request is recorded, unknown URLs answer 404. Like `fetch`,
+ * it follows a redirect itself unless the caller asks for `redirect: "manual"`.
+ */
 function routes(table: Record<string, () => Response>) {
 	const requests: string[] = [];
-	const fetchImpl: FetchImpl = async input => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		requests.push(url);
-		return table[url]?.() ?? new Response("not found", { status: 404 });
+	const fetchImpl: FetchImpl = async (input, init) => {
+		let url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		for (;;) {
+			requests.push(url);
+			const response = table[url]?.() ?? new Response("not found", { status: 404 });
+			const location = response.headers.get("location");
+			if (init?.redirect === "manual" || location === null) return response;
+			url = new URL(location, url).href;
+		}
 	};
 	return { requests, fetchImpl };
 }
@@ -325,19 +333,21 @@ describe("resolveSocialVideo", () => {
 		expect(refused).toContain("outside video.twimg.com");
 		expect(offHost.requests).toEqual([fxApi]);
 
+		const redirect = (location: string) => () => new Response(null, { status: 302, headers: { location } });
 		const redirected = routes({
 			[fxApi]: json(tweet([{ url: "https://video.twimg.com/high.mp4", bitrate: 1, content_type: "video/mp4" }])),
-			"https://video.twimg.com/high.mp4": () => {
-				const response = bytes(MP4)();
-				Object.defineProperty(response, "url", { value: "http://127.0.0.1/secret.mp4" });
-				return response;
-			},
+			"https://video.twimg.com/high.mp4": redirect("/moved.mp4"),
+			"https://video.twimg.com/moved.mp4": redirect("http://127.0.0.1/secret.mp4"),
+			"http://127.0.0.1/secret.mp4": bytes(MP4),
 		});
 		const error = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
 			fetchImpl: redirected.fetchImpl,
 			findYtDlp: () => null,
 		}).catch((e: unknown) => String(e));
 		expect(error).toContain("outside video.twimg.com");
+		// The on-host hop is followed; the off-host target is refused before it is ever requested.
+		expect(redirected.requests).toContain("https://video.twimg.com/moved.mp4");
+		expect(redirected.requests).not.toContain("http://127.0.0.1/secret.mp4");
 		expect(await fs.readdir(dir)).toEqual([]);
 	});
 

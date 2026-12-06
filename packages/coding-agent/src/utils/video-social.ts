@@ -35,6 +35,8 @@ export interface SocialVideoDeps {
 }
 
 const API_TIMEOUT_MS = 30_000;
+/** Redirect hops a media download follows, each checked against the platform's media host before it is requested. */
+const MAX_MEDIA_REDIRECTS = 5;
 /** How often the yt-dlp download directory is measured against the size budget. */
 const YT_DLP_BUDGET_POLL_MS = 250;
 /** yt-dlp names the tracks of a merge `<output name>.f<format id>.<ext>`; the output template's name is `yt-dlp`. */
@@ -169,18 +171,18 @@ async function download(
 	deps: SocialVideoDeps,
 ): Promise<void> {
 	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-	// A redirect may leave the media host; the final URL must stay on it like the first.
+	// A redirect may leave the media host, so redirects are followed by hand and every hop is checked before it is
+	// requested; letting fetch follow them would reach the target before its URL could be refused.
 	const fetchMedia: FetchImpl = async (input, init) => {
-		const response = await fetchImpl(input, init);
-		if (response.url && response.url !== url) {
-			try {
-				mediaUrl(post, response.url);
-			} catch (error) {
-				await response.body?.cancel().catch(() => undefined);
-				throw error;
-			}
+		let current = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		for (let hops = 0; ; hops++) {
+			const response = await fetchImpl(current, { ...init, redirect: "manual" });
+			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			if (location === null) return response;
+			await response.body?.cancel().catch(() => undefined);
+			if (hops >= MAX_MEDIA_REDIRECTS) throw new Error(`the media of ${post.url} redirects too many times`);
+			current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
 		}
-		return response;
 	};
 	try {
 		// No timeout of its own: the question's deadline (`read.videoQuestionTimeoutMs`) bounds the download.
