@@ -2995,8 +2995,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						| { text: string; startLine: number; lineNumbers?: Array<number | null> }
 						| undefined;
 					let emittedHashlineHeader = false;
-					const formatText = (text: string, startNum: number): string => {
-						const lineCount = countTextLines(text);
+					// Callers pass the displayed line count: raw text keeps its last line's terminator,
+					// so the count cannot be derived from the text.
+					const formatText = (text: string, startNum: number, lineCount: number): string => {
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,
@@ -3038,7 +3039,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								firstLineBytes,
 							)}, exceeds ${formatBytes(maxBytesForRead)} limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]`;
 						} else {
-							outputText = formatText(snippet.text, startLineDisplay);
+							outputText = formatText(snippet.text, startLineDisplay, countTextLines(snippet.text));
 						}
 						if (snippet.text.length === 0) {
 							outputText = `[Line ${startLineDisplay} is ${formatBytes(
@@ -3067,7 +3068,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						}
 					} else if (!reachedEof) {
 						const nextOffset = startLine + userLimitedLines + 1;
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3083,7 +3085,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
-						outputText = formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(truncation.content, startLineDisplay, displayLines.length);
 						if (omittedSelectedLine) {
 							const lineNumber = omittedSelectedLine.index + 1;
 							outputText += `\n\n${formatOmittedRequestedLineNotice(
@@ -3107,7 +3110,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					} else if (!rawSelector && startLine + userLimitedLines < totalFileLines) {
 						const nextOffset = startLine + userLimitedLines + 1;
 
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
 						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
@@ -3115,7 +3119,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						sourcePath = absolutePath;
 					} else {
 						// No truncation, no user limit exceeded
-						outputText = formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay);
+						outputText =
+							formatBracketAwareText() ?? formatText(selectedContent, startLineDisplay, displayLines.length);
 						details = {};
 						sourcePath = absolutePath;
 					}

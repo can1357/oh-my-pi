@@ -1,10 +1,12 @@
 // Integration tests: every case drives a real daemon process in a private runtime
 // dir (see test/fixtures/daemon-harness.ts); state is observed by polling with a deadline.
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { procmgr } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
 	daemonDbPath,
@@ -13,7 +15,13 @@ import {
 	daemonStartFailurePath,
 	daemonTokenPath,
 } from "../../src/daemon/paths";
-import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
+import {
+	DAEMON_PROTOCOL_VERSION,
+	type DaemonCompletionEvent,
+	type DaemonResults,
+	GLOBAL_SCOPE,
+	type ProcSpec,
+} from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -69,6 +77,133 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
 	});
 	return what => waitFor(() => lines.shift(), what, 30_000);
 }
+
+/**
+ * An in-process stand-in daemon on the harness endpoint: it welcomes with an older build and answers
+ * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
+ * welcomes later clients with this process's own build, as the re-exec'd daemon would.
+ */
+async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>) {
+	let build = "0.0.1+1";
+	let upgrades = 0;
+	const waiters: Array<{ count: number; resolve: () => void }> = [];
+	const connections = new Set<IpcConnection>();
+	const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
+		connections.add(connection);
+		let welcomed = false;
+		connection.start(
+			line => {
+				if (!welcomed) {
+					welcomed = true;
+					connection.send(
+						JSON.stringify({
+							v: DAEMON_PROTOCOL_VERSION,
+							daemon: { pid: process.pid, build, startedAt: 1 },
+							caps: {},
+						}),
+					);
+					return;
+				}
+				const request = JSON.parse(line) as { id: string; op: string };
+				if (request.op !== "upgrade") {
+					connection.send(JSON.stringify({ id: request.id, ok: true, result: { pid: process.pid, build } }));
+					return;
+				}
+				upgrades++;
+				const reply = replies.shift() ?? { reexec: false, reason: "not-newer" };
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: reply }));
+				for (const waiter of waiters.filter(w => w.count <= upgrades)) {
+					waiters.splice(waiters.indexOf(waiter), 1);
+					waiter.resolve();
+				}
+				if (reply.reexec) {
+					build = daemonBuildId();
+					connection.end();
+				}
+			},
+			() => connections.delete(connection),
+		);
+	});
+	return {
+		get upgrades() {
+			return upgrades;
+		},
+		/** Resolves once `count` upgrade requests arrived in total. */
+		upgraded(count: number): Promise<void> {
+			if (upgrades >= count) return Promise.resolve();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			waiters.push({ count, resolve });
+			return promise;
+		},
+		async close() {
+			for (const connection of connections) connection.destroy();
+			await server.close();
+		},
+	};
+}
+
+describe("daemon client upgrade deferral", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("asks a busy daemon again until it upgrades, then talks to the successor", async () => {
+		const daemon = await scriptedDaemon([
+			// A daemon from before refusal reasons: busy is its only refusal to an older-daemon upgrade.
+			{ reexec: false },
+			{ reexec: false, reason: "busy" },
+			{ reexec: true },
+		]);
+		vi.useFakeTimers();
+		try {
+			const connected = await daemonClient();
+			expect(daemon.upgrades).toBe(1);
+			vi.advanceTimersByTime(5_000);
+			await daemon.upgraded(2);
+			// Replies arrive in order: once the ping is answered, the client has handled the second refusal.
+			await connected.request({ op: "ping" });
+			// Backoff: the second refusal doubles the wait.
+			vi.advanceTimersByTime(9_999);
+			await connected.request({ op: "ping" });
+			expect(daemon.upgrades).toBe(2);
+			// The accepting daemon drops the link; a reconnect sink makes the client dial the successor.
+			const reconnected = Promise.withResolvers<void>();
+			const offReconnect = connected.onReconnect(() => reconnected.resolve());
+			vi.advanceTimersByTime(1);
+			vi.useRealTimers();
+			await daemon.upgraded(3);
+			await reconnected.promise;
+			offReconnect();
+			expect(await connected.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+			expect(connected.welcome.daemon.build).toBe(daemonBuildId());
+			expect(daemon.upgrades).toBe(3);
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("does not ask again after a not-newer or no-exe refusal", async () => {
+		for (const reply of [
+			{ reexec: false, reason: "not-newer" },
+			{ reexec: false, reason: "no-exe" },
+		] as const) {
+			const daemon = await scriptedDaemon([reply]);
+			vi.useFakeTimers();
+			try {
+				const connected = await daemonClient();
+				vi.advanceTimersByTime(10 * 60_000);
+				// The round trip flushes any retry the timers would have sent first.
+				await connected.request({ op: "ping" });
+				expect(daemon.upgrades).toBe(1);
+			} finally {
+				vi.useRealTimers();
+				await closeDaemonClient();
+				await daemon.close();
+			}
+		}
+	});
+});
 
 describe("daemon client", () => {
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
