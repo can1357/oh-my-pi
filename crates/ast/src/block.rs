@@ -1595,6 +1595,43 @@ mod tests {
 		assert!(comparisons > 300, "expected a broad sweep, got {comparisons} comparisons");
 	}
 
+	/// A walk that finds sources, none of them a sample candidate, gives a
+	/// sample too small to be evidence: the sample test fails, and it skips
+	/// only where the walk finds no source. Regressed: it skipped, saying the
+	/// scan found no sources.
+	#[test]
+	fn corpus_sample_fails_on_a_walk_without_candidates() {
+		// The sample test reads the corpus two levels above its working
+		// directory, so it runs in a process of its own, over a corpus of one
+		// source that is not a candidate.
+		let name = format!("omp-ast-corpus-{}", std::process::id());
+		let root = std::env::temp_dir().join(name);
+		let _ = std::fs::remove_dir_all(&root);
+		let source = Path::new("src/f00000.rs");
+		let candidate = path_hash(source).is_multiple_of(38);
+		assert!(!candidate, "{} is a candidate", source.display());
+		for dir in ["packages", "src", "crates/ast"] {
+			std::fs::create_dir_all(root.join(dir)).expect("corpus directory");
+		}
+		std::fs::write(root.join(source), "fn fixture() {}\n").expect("corpus source");
+		let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args(["--exact", "block::tests::pruned_walk_matches_unpruned_on_repo_corpus_sample"])
+			.arg("--nocapture")
+			.current_dir(root.join("crates/ast"))
+			.output()
+			.expect("the sample test runs");
+		std::fs::remove_dir_all(&root).expect("corpus removed");
+		let log = format!(
+			"{}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert!(
+			!output.status.success() && log.contains("corpus sample too small to be evidence"),
+			"a walk that finds a source must fail as too small, not skip:\n{log}"
+		);
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	#[ignore = "full repository sweep; run with `cargo nextest run --release -p omp-ast \
 	            --run-ignored ignored-only`"]
