@@ -214,13 +214,16 @@ impl Style {
 			Some(b't') => Ok(Self::NonEmpty),
 			Some(b'n') => Ok(Self::None),
 			Some(b'p') => {
+				let pattern = &spec[1..];
+				let reading = bre::Reading::for_patterns(&[pattern], bre::Syntax::Basic, bre::Search::default());
 				let ere = bre::bre_to_ere(
-					&spec[1..],
+					pattern,
 					bre::Backrefs::Supported,
 					bre::StackedRepeats::Allowed,
 					bre::RangeCase::Exact,
 					bre::Encoding::Utf8,
 					bre::Haystack::Lines,
+					reading,
 				)
 				.map_err(|error| Invalid::Fatal(error.message().to_owned()))?;
 				Regex::new(&ere)
