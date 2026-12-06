@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ptree.exec` and `wait` take a `stdout` mode (`capture` or `ignore`) plus a `maxStdoutBytes` cap, so a child that writes continuously cannot grow the retained buffer while the pipe stays drained ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
