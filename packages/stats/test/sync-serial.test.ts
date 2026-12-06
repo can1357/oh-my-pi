@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { smokeTestSyncWorker, syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { emptySpotlightRows } from "@oh-my-pi/omp-stats/spotlight-ingest";
-import { getOverallStats, getStatsByAgentType, getStatsByFolder } from "@oh-my-pi/omp-stats/rollup";
+import { getOverallStats, getStatsByFolder, getUsageAttribution } from "@oh-my-pi/omp-stats/rollup";
 import type { SyncWorkerRequest, SyncWorkerResponse } from "@oh-my-pi/omp-stats/sync-worker";
 import { getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
@@ -140,6 +140,8 @@ class DyingWorker {
 					userLinks: [],
 					toolCalls: [],
 					toolResults: [],
+					toolApprovals: [],
+					snapcompactCompactions: [],
 					spotlight: emptySpotlightRows(),
 					newOffset: 0,
 				},
@@ -154,6 +156,10 @@ class DyingWorker {
 	readonly ref = (): void => {};
 	readonly unref = (): void => {};
 	readonly terminate = (): void => {};
+	// The pool registers a `close` listener at spawn so disposal can await
+	// thread teardown; this double never fires it and is never pooled.
+	readonly addEventListener = (): void => {};
+	readonly removeEventListener = (): void => {};
 }
 
 /** One assistant message with usage, in the shape the stats sync reads. */
@@ -560,7 +566,7 @@ describe("stats sync serial mode", () => {
 				secondRun.mockRestore();
 
 				expect(getStatsByFolder().map(folder => folder.folder)).toEqual(["/tmp/sync-serial"]);
-				expect(getStatsByAgentType().map(byType => byType.agentType)).toEqual(["main"]);
+				expect(getUsageAttribution().byAgentType.map(byType => byType.agentType)).toEqual(["main"]);
 			} finally {
 				process.chdir(originalCwd);
 				// The second run spawns under secondRoot, so the workers it pooled still
