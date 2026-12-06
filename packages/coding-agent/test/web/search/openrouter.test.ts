@@ -61,7 +61,7 @@ describe("OpenRouter grounded search", () => {
 		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.body).toEqual({
 			model: "vendor/selected-grounding-model",
-			plugins: [{ id: "web", max_results: 7 }],
+			plugins: [{ id: "web", engine: "parallel", mode: "fast", max_results: 7 }],
 			messages: [{ role: "user", content: "ground this answer" }],
 		});
 		expect(result.sources).toEqual([{ ...source, snippet: evidence }]);

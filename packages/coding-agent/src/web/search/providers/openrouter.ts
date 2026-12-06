@@ -189,7 +189,8 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 					},
 					body: JSON.stringify({
 						model: params.model.id,
-						plugins: [{ id: "web", max_results: numSearchResults }],
+						// Parallel fast ($1 per 1k requests, ~550 ms) instead of the model's native search or Exa; turbo covers only English and Japanese.
+						plugins: [{ id: "web", engine: "parallel", mode: "fast", max_results: numSearchResults }],
 						messages: [{ role: "user", content: params.query }],
 					}),
 					signal: withHardTimeout(params.signal, params.timeoutMs),
