@@ -463,19 +463,26 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
-		const first = await runSubprocess(runOptions("Crash", "ping"));
+		const first = await runSubprocess(runOptions("Crash", "ping", { modelSelectionTier: "agent-override" }));
 		expect(first.output).toBe("pong");
 		const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
 		const worker = pool.forThread(home);
 		if (!worker) throw new Error("home worker missing");
 
-		const turn = runSubagentFollowUpTurn({ id: "Crash", agent: AGENT, message: HANG_TASK });
+		const turn = runSubagentFollowUpTurn({
+			id: "Crash",
+			agent: AGENT,
+			message: HANG_TASK,
+			modelSelectionTier: "agent-override",
+		});
 		await server.hung();
 		worker.terminate("worker crashed: boom");
 		const failed = await turn;
 		expect(failed.exitCode).toBe(1);
 		expect(failed.error).toContain(`Subagent worker ${home}`);
 		expect(failed.error).toContain("boom");
+		// The failed result of a turn lost with its worker keeps the selection source.
+		expect(failed.modelSelectionTier).toBe("agent-override");
 		const ref = AgentRegistry.global().get("Crash");
 		expect(ref?.status).toBe("parked");
 		expect(ref?.session).toBeNull();
@@ -503,5 +510,7 @@ describe("subagent runs routed into pooled workers", () => {
 			message: "again",
 		});
 		expect(again.output).toBe("pong");
+		// A cold-revived session reads the spawn's tier from its persisted session_init, with no option passed.
+		expect(again.modelSelectionTier).toBe("agent-override");
 	});
 });

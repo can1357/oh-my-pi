@@ -4080,7 +4080,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			description: options.description,
 			modelOverride: options.modelOverride,
 			modelRole: options.modelRole,
-			modelSelectionTier: options.modelSelectionTier,
+			// Every wake path (live, warm or cold revival) reads the spawn's tier from its session_init.
+			modelSelectionTier: options.modelSelectionTier ?? session.getSessionInit()?.modelSelectionTier,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -4603,7 +4604,7 @@ async function driveFollowUpTurn(
 		task: message,
 		description: options.description,
 		modelRole: options.modelRole,
-		modelSelectionTier: options.modelSelectionTier,
+		modelSelectionTier: options.modelSelectionTier ?? session.getSessionInit()?.modelSelectionTier,
 		signal,
 		onProgress: options.onProgress,
 		eventBus: options.eventBus,

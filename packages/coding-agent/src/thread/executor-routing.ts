@@ -163,6 +163,7 @@ function followUpRun(options: FollowUpTurnOptions): LostRun {
 		task: options.message,
 		description: options.description,
 		modelRole: options.modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		parentToolCallId: options.parentToolCallId,
 		detached: true,
 		eventBus: options.eventBus,
