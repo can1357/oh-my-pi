@@ -3410,6 +3410,8 @@ function mapStopReason(reason: ChatCompletionChunk.Choice["finish_reason"] | str
 			return { stopReason: "stop" };
 		case "length":
 		case "max_tokens":
+		// Mistral: the model hit its context limit.
+		case "model_length":
 			return { stopReason: "length" };
 		case "function_call":
 		case "tool_calls":
