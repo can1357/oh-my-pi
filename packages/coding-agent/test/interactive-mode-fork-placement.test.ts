@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { CleanseCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/cleanse-command-controller";
-import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { OmfgController } from "@oh-my-pi/pi-coding-agent/modes/controllers/omfg-controller";
 import * as terminalLaunch from "../src/subprocess/terminal-launch";
 import { useModeHarness } from "./helpers/tcodingagen19";
@@ -19,7 +18,7 @@ describe("InteractiveMode fork placement bridge", () => {
 		const disposers = [BtwController, OmfgController, CleanseCommandController].map(controller =>
 			vi.spyOn(controller.prototype, "dispose"),
 		);
-		vi.spyOn(CommandController.prototype, "handleForkCommand").mockResolvedValue();
+		vi.spyOn(h.mode.session, "fork").mockResolvedValue(true);
 
 		await h.mode.handleForkCommand(placement);
 

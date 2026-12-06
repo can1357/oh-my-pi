@@ -140,17 +140,19 @@ describe("Rex terminal launch", () => {
 		["pane", ["split", "-b", "block:parent", "--split", "right"]],
 		["window", ["run", "-s", "block:parent"]],
 	] as const)("launches a %s in the owning Rex session with direct argv", async (placement, targetArgs) => {
-		const { calls, launch } = harness({ REX_BLOCK: "block:parent" }, ['{"block_ids":["block:child"]}']);
+		const binDir = placement === "pane" ? "/matching Rex bin" : undefined;
+		const { calls, launch } = harness({ REX_BLOCK: "block:parent", REX_BIN_DIR: binDir }, [
+			'{"block_ids":["block:child"]}',
+		]);
 		const command = ["omp", "--fork", "/other dir/source.jsonl"];
 		const result = await launch({ multiplexer: "rex", placement, command, cwd: "/work dir" });
 		expect(result.id).toBe("block:child");
 		expect(calls[0]?.argv).toEqual([
-			"rex",
+			binDir ? path.join(binDir, "rex") : "rex",
 			"--autostart=false",
 			...targetArgs,
 			"-c",
 			"/work dir",
-			"--shell=none",
 			"--json",
 			"--",
 			...command,
@@ -190,6 +192,16 @@ describe("terminal launch dispatcher", () => {
 		["must be an absolute path", TMUX, { ...tmux, cwd: "sub" }],
 		["CMUX context or explicit target ID", cmuxTransportOnly, cmux],
 		["does not accept a target", ZELLIJ, { ...zellij, placement: "window", target: "8" }],
+		[
+			"does not accept a target",
+			{ REX_BLOCK: "block:parent" },
+			{ ...tmux, multiplexer: "rex", target: "block:other" },
+		],
+		[
+			"does not accept a target",
+			{ REX_BLOCK: "block:parent" },
+			{ ...tmux, multiplexer: "rex", placement: "window", target: "block:other" },
+		],
 		["floating panes do not support a split direction", ZELLIJ, { ...zellij, floating: true, direction: "right" }],
 		["not supported on Windows", HERDR, herdr, "win32"],
 		["Herdr desktop terminal", {}, herdr],

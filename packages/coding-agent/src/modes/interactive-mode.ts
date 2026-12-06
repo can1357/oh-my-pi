@@ -54,7 +54,6 @@ import {
 } from "../config/model-resolver";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
-import { detectTerminalLaunchMultiplexer } from "../subprocess/terminal-launch";
 import type {
 	AutocompleteProviderFactory,
 	ContextUsage,
@@ -7157,10 +7156,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
-		if (!placement && detectTerminalLaunchMultiplexer(process.env) !== "rex") {
-			await this.#disposeSideRequests();
-		}
-		await this.#commandController.handleForkCommand(placement);
+		await this.#commandController.handleForkCommand(placement, () => this.#disposeSideRequests());
 	}
 
 	async handleMoveCommand(targetPath?: string): Promise<void> {

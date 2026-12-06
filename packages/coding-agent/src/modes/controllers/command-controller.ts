@@ -163,6 +163,7 @@ function formatCreditValue(value: number): string {
 interface ForkTerminalDependencies {
 	classifyMultiplexer: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
 	environment: () => NodeJS.ProcessEnv;
+	platform: NodeJS.Platform;
 	launchTerminal: (request: TerminalLaunchRequest) => Promise<TerminalLaunchResult>;
 	resolveCliEntryCmd: typeof resolveCliEntryCmd;
 	getActiveProfile: typeof getActiveProfile;
@@ -227,6 +228,7 @@ export class CommandController {
 		this.#forkTerminalDependencies = {
 			classifyMultiplexer,
 			environment: () => process.env,
+			platform: process.platform,
 			launchTerminal,
 			resolveCliEntryCmd,
 			getActiveProfile,
@@ -1519,33 +1521,35 @@ export class CommandController {
 		await this.#runNewSessionFlow({ drop: true }, "Session deleted");
 	}
 
-	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
+	async handleForkCommand(placement?: "pane" | "window", beforeInPlace?: () => Promise<void>): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
 		const classified = dependencies.classifyMultiplexer(environment);
 		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
-		if (multiplexer === "rex") {
-			// A bare /fork in Rex opens a pane, even while the current turn runs.
+		// Bare forks prefer Tern when its pane variables are present. An explicit
+		// placement still prefers a multiplexer running inside Tern.
+		const tern = !placement || classified === null ? resolveTernPane(environment) : null;
+		if (tern) {
+			const refusal = await this.#forkIntoTern(tern, placement ?? "pane");
+			if (refusal === undefined) return;
+			if (placement) {
+				this.ctx.showError(`Tern could not open the fork: ${refusal}`);
+				return;
+			}
+		} else if (multiplexer === "rex" && dependencies.platform === "win32") {
+			// The terminal fork pins its scope with POSIX env, which stock Windows lacks.
+			if (placement) {
+				this.ctx.showError("Opening a fork in another Rex terminal is not supported on Windows.");
+				return;
+			}
+		} else if (placement || multiplexer === "rex") {
 			await this.#handleForkTerminalCommand(placement ?? "pane", multiplexer, environment, placement !== undefined);
 			return;
 		}
-		if (placement !== undefined) {
-			const tern = classified === null ? resolveTernPane(environment) : null;
-			if (tern) {
-				const refusal = await this.#forkIntoTern(tern, placement);
-				if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
-			} else {
-				await this.#handleForkTerminalCommand(placement, multiplexer, environment, true);
-			}
-			return;
-		}
-
-		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
-		const tern = resolveTernPane(environment);
-		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
 
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
+		if (beforeInPlace) await beforeInPlace();
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
 		this.ctx.clearWorking();
 

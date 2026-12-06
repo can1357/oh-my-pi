@@ -9,6 +9,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { Settings } from "../../../src/config/settings";
+import { SessionManager } from "../../../src/session/session-manager";
 import {
 	createTerminalLauncher,
 	type TerminalLaunchMultiplexer,
@@ -38,6 +39,8 @@ interface ContextOptions {
 	confirmed?: boolean;
 	persisted?: boolean;
 	environment?: () => NodeJS.ProcessEnv;
+	platform?: NodeJS.Platform;
+	sessionManager?: SessionManager;
 	classifyMultiplexer?: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
 	activeProfile?: string | null;
 	activeModel?: { provider: string; id: string };
@@ -52,12 +55,13 @@ interface ContextOptions {
 }
 
 function createContext(options: ContextOptions = {}) {
-	const sessionFile = options.persisted === false ? undefined : sourceSessionFile;
+	const sessionFile =
+		options.sessionManager?.getSessionFile() ?? (options.persisted === false ? undefined : sourceSessionFile);
 	const session = {
 		isStreaming: options.streaming ?? false,
 		fork: vi.fn(async () => true),
 		abort: vi.fn(async () => undefined),
-		flushToDisk: vi.fn(async () => undefined),
+		flushToDisk: vi.fn(async () => options.sessionManager?.flush()),
 		sessionFile,
 		sessionId: "parent-session-id",
 		agent: { promptCacheKey: options.promptCacheKey },
@@ -74,7 +78,7 @@ function createContext(options: ContextOptions = {}) {
 	const showHookConfirm = vi.fn(async () => options.confirmed ?? false);
 	const ctx = {
 		session,
-		sessionManager: {
+		sessionManager: options.sessionManager ?? {
 			getHeader: vi.fn(() => undefined),
 			getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 			getSessionFile: vi.fn(() => sessionFile),
@@ -98,6 +102,7 @@ function createContext(options: ContextOptions = {}) {
 	const controller = new CommandController(ctx, {
 		classifyMultiplexer: options.classifyMultiplexer ?? classifyMultiplexer,
 		environment: options.environment ?? (() => ({ TMUX: "server,1,0", TMUX_PANE: "%1" })),
+		platform: options.platform ?? "linux",
 		launchTerminal,
 		resolveCliEntryCmd: () => ["omp-entry"],
 		getActiveProfile: () =>
@@ -234,15 +239,24 @@ describe("/fork terminal placement", () => {
 	});
 
 	it("bare /fork opens a Rex pane while the original reply is streaming", async () => {
-		const { controller, ctx, session, launchTerminal, launched } = createContext({
+		const manager = SessionManager.create(tempDirectory, path.join(tempDirectory, "sessions"));
+		const { controller, ctx, session, launchTerminal } = createContext({
 			environment: () => ({ REX_BLOCK: "block:parent" }),
+			sessionManager: manager,
 			streaming: true,
 		});
+		expect(manager.isSessionOnDisk()).toBe(false);
+		launchTerminal.mockImplementationOnce(async request => {
+			const source = flagValue(request.command, "--fork");
+			expect(source).toBe(manager.getSessionFile());
+			const transcript = await Bun.file(source!).text();
+			expect(transcript).toContain(manager.getSessionId());
+			return { multiplexer: request.multiplexer, placement: request.placement };
+		});
 		await controller.handleForkCommand();
+		expect(ctx.showError).not.toHaveBeenCalled();
 		expect(ctx.showHookConfirm).not.toHaveBeenCalled();
-		expect(session.flushToDisk.mock.invocationCallOrder[0]).toBeLessThan(launchTerminal.mock.invocationCallOrder[0]!);
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "rex", placement: "pane" });
-		expect(flagValue(launched().app, "--fork")).toBe(sourceSessionFile);
 		expect(session.abort).not.toHaveBeenCalled();
 		expect(session.fork).not.toHaveBeenCalled();
 	});
@@ -266,6 +280,20 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
+	});
+
+	it("keeps bare /fork in place and rejects explicit Rex placement on Windows", async () => {
+		const options: ContextOptions = { platform: "win32", environment: () => ({ REX_BLOCK: "block:parent" }) };
+		const bare = createContext(options);
+		await bare.controller.handleForkCommand();
+		expect(bare.session.fork).toHaveBeenCalledTimes(1);
+		bare.expectNothingLaunched();
+
+		const explicit = createContext(options);
+		await explicit.controller.handleForkCommand("pane");
+		expect(explicit.showError).toHaveBeenCalledWith(expect.stringContaining("Windows"));
+		expect(explicit.session.fork).not.toHaveBeenCalled();
+		explicit.expectNothingLaunched();
 	});
 
 	it("reports a launcher warning instead of claiming a visible placement", async () => {
@@ -491,7 +519,11 @@ describe("/fork inside Tern", () => {
 	const declined: FakeAnswer = { error: { kind: "not_agent", message: "no session file" } };
 
 	it("forks into a new pane while a turn is running, leaving the running session in place", async () => {
-		const { tern, controller, ctx, session } = await inTern({ ok: { block: 9 } }, { streaming: true });
+		const { tern, controller, ctx, session } = await inTern(
+			{ ok: { block: 9 } },
+			{ streaming: true },
+			{ REX_BLOCK: "block:outer" },
+		);
 		await controller.handleForkCommand();
 		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
 		expect(session.flushToDisk).toHaveBeenCalledTimes(1);
@@ -510,7 +542,11 @@ describe("/fork inside Tern", () => {
 	});
 
 	it("opens /fork window as a Tern tab when no multiplexer is detected", async () => {
-		const { tern, controller, ctx, session, launchTerminal } = await inTern({ ok: { block: 9, tab: 4 } });
+		const { tern, controller, ctx, session, launchTerminal } = await inTern(
+			{ ok: { block: 9, tab: 4 } },
+			{},
+			{ REX_BLOCK: "block:outer" },
+		);
 		await controller.handleForkCommand("window");
 		expect(tern.forks).toEqual([{ id: 1, op: { block: 5, tab: true } }]);
 		expect(launchTerminal).not.toHaveBeenCalled();

@@ -290,8 +290,8 @@ for keyboard controls, follow-ups, persistence, and migration safety.
 
 ## Fork
 
-Bare `/fork` opens a new pane in Tern or Rex when running directly in those
-terminals. Elsewhere it creates a new session and switches the active session
+Bare `/fork` opens a new pane inside Tern or when running directly in Rex on
+macOS or Linux. Elsewhere it creates a new session and switches the active session
 identity. `/fork pane` opens a separate OMP process in a new pane.
 `/fork window` and `/fork tab` can open a tmux window, a Zellij, Herdr, Orca,
 Tern, or Rex tab, or a CMUX workspace. The child starts from the current
@@ -314,10 +314,11 @@ did not open the fork.
 
 In Rex, an unavailable CLI or failed launch reports an error and leaves the
 original session running.
+On Windows, bare `/fork` in Rex forks in place and explicit Rex placement is unavailable.
 
 ### Preconditions and immediate guards
 
-- Bare `/fork` in Rex or Tern can open a pane while a response is streaming.
+- Bare `/fork` can open a pane in Rex on macOS and Linux or in Tern while a response is streaming.
   The partial response may be absent from the child transcript.
 - The multiplexer placement flow asks before launching during streaming.
   Confirming keeps the parent response running.

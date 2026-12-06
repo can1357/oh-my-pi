@@ -1125,8 +1125,8 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
-multiplexer, else Herdr in a Herdr desktop terminal) to
+`detectTerminalLaunchMultiplexer(env)` checks for a classified multiplexer first,
+then Herdr desktop or Rex. Built-in callers can pass its result to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
@@ -1178,8 +1178,8 @@ Targets are provider-native IDs/refs, with different meanings by placement:
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
   insufficient to detect an Orca session. Targets, titles, and commands are passed
   as `--flag=value`, so a value starting with `--` stays data.
-- Rex uses `REX_BLOCK` to target the current pane for a split or its owning
-  session for a new tab. It passes the command as an argv array with `--shell=none`.
+- Rex uses `REX_BLOCK` for the current pane or its owning session. Both
+  placements reject an explicit target. Rex runs argv in the login environment.
 - CMUX pane placement targets a surface ID; workspace placement targets a window
   ID. Both targets may be omitted when the corresponding CMUX context is active.
   An explicit surface target is authoritative and is not combined with the ambient
