@@ -3557,9 +3557,36 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Thinking flags named as their settings; prose-only changes the built rows, so it rebuilds.
 		for (const id of ["hideThinkingBlock", "proseOnlyThinking", "expandThinkingBlocks"] as const) {
 			if (!any(id) || next[id] === this[id]) continue;
+			if (id === "hideThinkingBlock") {
+				// The raw preference can flip without changing what any block renders: while
+				// thinking is off and the session has produced no displayable reasoning, the
+				// effective value stays hidden either way. Persist the preference, then compare
+				// the effective values around it — replaying for a flip that leaves visibility
+				// alone clears and replays the whole terminal for a change nothing observes.
+				const effectiveBefore = this.effectiveHideThinkingBlock;
+				this.hideThinkingBlock = next[id];
+				if (this.effectiveHideThinkingBlock === effectiveBefore) continue;
+				// Same propagation as the Ctrl+T keybinding: reveal resync, with the batch
+				// owning the one history replay below so a bulk reload that also rebuilds
+				// the transcript does not replay twice.
+				this.#inputController.applyThinkingBlockVisibility(next[id], { deferDisplayReset: true });
+				resetDisplay = true;
+				continue;
+			}
 			this[id] = next[id];
-			if (id === "proseOnlyThinking") rebuildChat = true;
-			else resetDisplay = true;
+			if (id === "proseOnlyThinking") {
+				// A hidden thinking block renders no rows, so the prose mode changes
+				// nothing on screen: the new mode is already persisted above for when
+				// thinking is shown again, and rebuilding the transcript for a change
+				// no row can show would stall a long transcript on every reload.
+				if (this.effectiveHideThinkingBlock) continue;
+				rebuildChat = true;
+				// The running reveal caches the prose mode; resync it so the in-flight
+				// message reformats instead of drawing newly revealed units stale.
+				if (this.streaming && this.streamingMessage) {
+					this.#eventController.resyncStreamingReveal();
+				}
+			} else resetDisplay = true;
 		}
 
 		// These are baked in at build time: rebuild, then retire rows already in native scrollback.
