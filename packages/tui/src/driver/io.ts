@@ -35,14 +35,16 @@ export interface TerminalIdentity {
 	readonly richNotifications: boolean;
 }
 
-/** Bytes the writer must emit around alternate-screen switches so key reporting and alternate scroll survive them. */
-export interface KeyboardScreenModes {
-	/** Append right after `CSI ? 1049 h`. */
-	readonly enterAlt: string;
-	/** Emit right before `CSI ? 1049 l`. */
-	readonly leaveAltBefore: string;
-	/** Emit right after `CSI ? 1049 l`. */
-	readonly leaveAltAfter: string;
+/**
+ * Bytes the writer emits around one alternate-screen switch (`CSI ? 1049 h/l`) so modes that belong
+ * to one screen follow it: kitty key flags (per screen) and alternate scroll (DEC 1007, set only
+ * while the alternate screen is up).
+ */
+export interface ScreenSwitch {
+	/** Emit right before the switch. */
+	readonly before: string;
+	/** Emit right after the switch. */
+	readonly after: string;
 }
 
 /** Mouse reporting granularity (SGR encoding is always requested). */
@@ -61,8 +63,8 @@ export interface TerminalInput extends Pick<
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Relinquish stdin synchronously (also works when a drain is in progress). */
 	stop(): void;
-	/** Current alternate-screen keyboard bytes (they change once the keyboard probe settles). */
-	keyboardScreenModes(): KeyboardScreenModes;
+	/** The writer is switching to (`true`) or back from the alternate screen; returns the bytes to wrap the switch in. */
+	switchScreen(alternate: boolean): ScreenSwitch;
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	/** Re-query the background color (OSC 11); the answer arrives through `onCapabilities`. */
 	refreshAppearance(): void;
