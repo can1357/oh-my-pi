@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added radare2 as a third `dsm` backend alongside IDA and Ghidra, with the same open, view, exec, annotate, save and close actions, managed radare2 projects, and a free scriptable option for binary analysis ([#19612](https://github.com/can1357/oh-my-pi/pull/19612) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
