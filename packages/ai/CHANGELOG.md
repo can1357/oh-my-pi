@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.7] - 2026-12-06
+
 ### Fixed
 
 - Fixed Mistral's `model_length` finish reason surfacing as a provider error instead of a length stop ([#18486](https://github.com/can1357/oh-my-pi/pull/18486) by [@its-benjamin](https://github.com/its-benjamin))
