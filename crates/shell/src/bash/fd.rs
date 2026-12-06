@@ -398,6 +398,15 @@ impl FdRef {
 		matches!(&*self.0.state.lock(), FdState::Mem(MemFile::Capture(_)))
 	}
 
+	/// The length of the here-document or here-string the object is; `None`
+	/// for any other object.
+	pub fn document_len(&self) -> Option<usize> {
+		match &*self.0.state.lock() {
+			FdState::Mem(MemFile::Buf(doc)) => Some(doc.byte_len()),
+			_ => None,
+		}
+	}
+
 	/// Whether the object is usable (not closed, not lost).
 	pub fn is_open(&self) -> bool {
 		matches!(&*self.0.state.lock(), FdState::Open(_) | FdState::Tagged(_) | FdState::Mem(_))
