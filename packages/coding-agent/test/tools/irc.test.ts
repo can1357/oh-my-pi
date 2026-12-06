@@ -18,6 +18,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -507,6 +508,174 @@ describe("IRC", () => {
 			expect(settled).toBe(false);
 			interrupt.abort(TOOL_INTERRUPT_ABORT_REASON);
 			expect((await waiting).details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
+		/** The sender's real `wait`, as Main runs it, and whether it has returned. */
+		function mainWait(signal?: AbortSignal) {
+			const session = {
+				cwd: process.cwd(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+				agentRegistry: registry,
+				getAgentId: () => "Main",
+			} as unknown as ToolSession;
+			let settled = false;
+			const waiting = new WaitTool(session).execute("wait", {}, signal);
+			const mark = () => {
+				settled = true;
+			};
+			void waiting.then(mark, mark);
+			return { waiting, settled: () => settled };
+		}
+
+		/** A session whose turn answers by a relay that goes out after the turn settles; `relayAsked` says a wait awaited it. */
+		function relayingSession(relay: () => Promise<void>) {
+			const fake = makeFakeSession();
+			let asked = false;
+			Object.assign(fake.session, {
+				hasPendingWake: false,
+				hasQueuedIrcFrom: () => false,
+				waitForIrcReplies: () => {
+					asked = true;
+					return relay();
+				},
+				subscribeRunState: () => () => {},
+			});
+			return { ...fake, relayAsked: () => asked };
+		}
+
+		/** The agent's turn runs and settles idle; the registry mirrors both, before any relay goes out. */
+		function turnSettles(id: string, session: AgentSession) {
+			registry.setStatus(id, "running");
+			Object.assign(session, { isStreaming: false });
+			registry.setStatus(id, "idle");
+		}
+
+		function textOf(result: AgentToolResult<CoordinationDetails>): string {
+			return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		}
+
+		it("keeps a wait for an agent revived after it began blocking until its turn's relayed reply is out", async () => {
+			vi.useFakeTimers();
+			const main = registerFake("Main", "main");
+			Object.assign(main.session, { hasIrcInterrupts: () => false });
+			const revival = parkedSlow();
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await settleUntil(() => text() !== undefined, "the send's answer");
+			const wait = mainWait();
+			await settleUntil(
+				() => wait.settled() || registry.awaits.waitersOn("0-Slow").length > 0,
+				"the wait to hold on 0-Slow",
+			);
+
+			// The revived agent has no session until now.
+			const relay = Promise.withResolvers<void>();
+			const revived = relayingSession(() => relay.promise);
+			revival.resolve(revived.session);
+			await settleUntil(
+				() =>
+					wait.settled() || bus.unansweredSends("Main", 0).some(sent => sent.to === "0-Slow" && !sent.delivering),
+				"the delivery to the revived session",
+			);
+			turnSettles("0-Slow", revived.session);
+			await settleUntil(() => wait.settled() || revived.relayAsked(), "the wait to await the relay");
+			expect(wait.settled()).toBe(false);
+
+			await bus.send({ from: "0-Slow", to: "Main", body: "all green" });
+			relay.resolve();
+			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
+			expect(main.delivered.map(msg => msg.body)).toEqual(["all green"]);
+		});
+
+		it("keeps a wait for an agent live when it began until its turn's relayed reply is out", async () => {
+			const main = registerFake("Main", "main");
+			Object.assign(main.session, { hasIrcInterrupts: () => false });
+			const relay = Promise.withResolvers<void>();
+			const live = relayingSession(() => relay.promise);
+			registry.register({ id: "0-Live", displayName: "task", kind: "sub", session: live.session, status: "idle" });
+			await bus.send({ from: "Main", to: "0-Live", body: "status?" });
+			const wait = mainWait();
+			await settleUntil(
+				() => wait.settled() || registry.awaits.waitersOn("0-Live").length > 0,
+				"the wait to hold on 0-Live",
+			);
+
+			turnSettles("0-Live", live.session);
+			await settleUntil(() => wait.settled() || live.relayAsked(), "the wait to await the relay");
+			expect(wait.settled()).toBe(false);
+
+			await bus.send({ from: "0-Live", to: "Main", body: "all green" });
+			relay.resolve();
+			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
+		it("ends a wait whose asked agent's relay fails as a turn that sent no reply", async () => {
+			const main = registerFake("Main", "main");
+			Object.assign(main.session, { hasIrcInterrupts: () => false });
+			// As a relay awaited over a closed worker link rejects.
+			const live = relayingSession(() => Promise.reject(new Error("rpc link closed")));
+			registry.register({ id: "0-Live", displayName: "task", kind: "sub", session: live.session, status: "idle" });
+			await bus.send({ from: "Main", to: "0-Live", body: "status?" });
+			const wait = mainWait();
+			await settleUntil(
+				() => wait.settled() || registry.awaits.waitersOn("0-Live").length > 0,
+				"the wait to hold on 0-Live",
+			);
+
+			turnSettles("0-Live", live.session);
+			const result = await wait.waiting;
+			expect(live.relayAsked()).toBe(true);
+			expect(textOf(result)).toContain("0-Live` finished its turn without replying");
+		});
+
+		/** `0-Live` asked by Main, its turn settled idle with its relay in flight, and Main's wait awaiting that relay. */
+		async function waitOnLiveRelay(signal?: AbortSignal) {
+			const main = registerFake("Main", "main");
+			Object.assign(main.session, { hasIrcInterrupts: () => false });
+			const relay = Promise.withResolvers<void>();
+			const live = relayingSession(() => relay.promise);
+			registry.register({ id: "0-Live", displayName: "task", kind: "sub", session: live.session, status: "idle" });
+			await bus.send({ from: "Main", to: "0-Live", body: "status?" });
+			const wait = mainWait(signal);
+			await settleUntil(
+				() => wait.settled() || registry.awaits.waitersOn("0-Live").length > 0,
+				"the wait to hold on 0-Live",
+			);
+			turnSettles("0-Live", live.session);
+			await settleUntil(() => wait.settled() || live.relayAsked(), "the wait to await the relay");
+			expect(wait.settled()).toBe(false);
+			return { relay, wait };
+		}
+
+		it("logs a re-check that fails once the relays are through and keeps the wait for the reply", async () => {
+			const { relay, wait } = await waitOnLiveRelay();
+			const warn = vi.spyOn(logger, "warn");
+			// As a read on a worker that main does not answer in time throws.
+			vi.spyOn(bus, "unansweredSends").mockImplementationOnce(() => {
+				throw new Error("sync call timed out");
+			});
+			relay.resolve();
+			await settleUntil(
+				() => warn.mock.calls.some(([message]) => String(message).includes("re-checking the agents asked failed")),
+				"the failed re-check to be logged",
+			);
+			expect(wait.settled()).toBe(false);
+
+			await bus.send({ from: "0-Live", to: "Main", body: "all green" });
+			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
+		it("does not re-check once the wait is over when a relay settles after it", async () => {
+			const interrupt = new AbortController();
+			const { relay, wait } = await waitOnLiveRelay(interrupt.signal);
+			interrupt.abort(TOOL_INTERRUPT_ABORT_REASON);
+			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
+			const reads = vi.spyOn(bus, "unansweredSends");
+			relay.resolve();
+			await relay.promise;
+			// Let the continuations queued on the relay run.
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(reads).not.toHaveBeenCalled();
 		});
 
 		it("tells the caller by message when a revival past the grace window fails", async () => {

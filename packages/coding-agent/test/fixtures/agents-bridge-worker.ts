@@ -90,6 +90,8 @@ export interface AgentsProbe {
 	manages(): Promise<boolean>;
 	/** `write agent://<to>` from `senderId` on this worker, as the write tool runs it; the answer's text. */
 	send(senderId: string, to: string, message: string): Promise<string>;
+	/** Register a wake-turn relay on the session of `id` that never settles, so its `waitForIrcReplies` stays pending. */
+	holdIrcReply(id: string): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -277,6 +279,9 @@ const probe: AgentsProbe = {
 			{ to, message },
 		);
 		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	},
+	holdIrcReply: async id => {
+		local(id).trackIrcReply(new Promise<void>(() => {}));
 	},
 };
 
