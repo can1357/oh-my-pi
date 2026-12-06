@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed transient tool-turn recovery, compaction error wrappers, and proxy stream resets reading or retaining display-only diagnostics from `errorMessage` instead of `errorClassificationMessage` ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+- Fixed transient tool-turn recovery, compaction error wrappers, and proxy stream resets reading or retaining display-only diagnostics from `errorMessage` instead of `errorClassificationMessage` ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 

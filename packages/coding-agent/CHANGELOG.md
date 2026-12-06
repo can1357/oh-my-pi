@@ -19,7 +19,7 @@
 
 ### Fixed
 
-- Fixed a `HOME` or logs directory whose name contains phrases such as `retry-after-ms=3600000`, `prompt is too long`, or `MODEL_CAPACITY_EXHAUSTED` steering whether and when omp retries a failed turn, whether an advisor retries, pauses for quota or halts, and which stop reason ACP reports, and redacted `errorClassificationMessage` in `/share` exports ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a `HOME` or logs directory whose name contains phrases such as `retry-after-ms=3600000`, `prompt is too long`, or `MODEL_CAPACITY_EXHAUSTED` steering whether and when omp retries a failed turn, whether an advisor retries, pauses for quota or halts, and which stop reason ACP reports, and redacted `errorClassificationMessage` in `/share` exports ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 - Fixed pasting a Chinese or other non-Latin sentence with an English word in it (`为什么我的Docker容器启动之后马上就退出了`) opening the "Secret detected" dialog as a high-entropy token ([#21845](https://github.com/can1357/oh-my-pi/issues/21845))
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`

@@ -7,12 +7,12 @@
 - Added `AuthStorage.usage.setRefreshInterval()`: sets how long fetched usage reports stay fresh, or turns background usage polling off with `null` ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
 
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
-- Added `errorClassificationText`, `errorClassificationTextFromRecord`, `clearErrorText`, and `formatErrorParts` in `@oh-my-pi/pi-ai/error` so recovery decisions read `errorClassificationMessage ?? errorMessage` and retried turns clear both fields together ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+- Added `errorClassificationText`, `errorClassificationTextFromRecord`, `clearErrorText`, and `formatErrorParts` in `@oh-my-pi/pi-ai/error` so recovery decisions read `errorClassificationMessage ?? errorMessage` and retried turns clear both fields together ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
-- Fixed local request-dump paths and provider-specific display rewrites steering error classification, overflow checks, retry timing, or credential rotation; `finalize()` now returns the provider's text as `classificationMessage`, which `applyFinalizeResult()` stores as `errorClassificationMessage`, whenever display-only text differs ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+- Fixed local request-dump paths and provider-specific display rewrites steering error classification, overflow checks, retry timing, or credential rotation; `finalize()` now returns the provider's text as `classificationMessage`, which `applyFinalizeResult()` stores as `errorClassificationMessage`, whenever display-only text differs ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
