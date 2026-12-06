@@ -111,6 +111,28 @@ export function stripEscapes(text: string): string {
 	return start === 0 ? text : out + text.slice(start);
 }
 
+/** Closes an OSC 8 hyperlink: an empty target, BEL-terminated like the links the renderer opens. */
+export const HYPERLINK_CLOSE = "\x1b]8;;\x07";
+
+/** An OSC 8 hyperlink — `ESC ] 8 ; params ; URI`, BEL or ST terminated — and its target ("" closes one). */
+const HYPERLINK = /\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+
+/**
+ * `text` closed when it ends inside an OSC 8 hyperlink. A cut that lands inside a link otherwise leaves
+ * every cell after it — the ellipsis, the row's padding, a separator, the next column — opening that link.
+ */
+export function closeOpenHyperlink(text: string): string {
+	return hyperlinkOpen(text) ? `${text}${HYPERLINK_CLOSE}` : text;
+}
+
+/** Whether `text` ends inside an OSC 8 hyperlink: its last OSC 8 sequence names a target. */
+export function hyperlinkOpen(text: string): boolean {
+	if (!text.includes("\x1b]8;")) return false;
+	let open = false;
+	for (const match of text.matchAll(HYPERLINK)) open = match[1] !== "";
+	return open;
+}
+
 /** Parameters of an SGR sequence (`ESC [ … m`), or undefined for any other token. */
 export function sgrParams(sequence: string): string | undefined {
 	return sequence.length >= 3 && sequence.startsWith("\x1b[") && sequence.endsWith("m")

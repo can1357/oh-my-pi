@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- A row truncated inside a terminal hyperlink now closes the link before its padding, so the ellipsis and the cells after it no longer open that link ([#21985](https://github.com/can1357/oh-my-pi/pull/21985) by [@yyydddkkk](https://github.com/yyydddkkk))
 - Fixed terminal input on Windows arriving at about 100 KB/s, which made an image pasted through the terminal (OSC 5522, e.g. Tern's Paste) take seconds; the console is now read in batches
 - Fixed the mouse wheel recalling composer history instead of scrolling the terminal in inline sessions on terminals that honor alternate scroll (DEC 1007) on the normal screen, such as Kaku: it is now set only while the alternate screen is up ([#21897](https://github.com/can1357/oh-my-pi/issues/21897))
 
