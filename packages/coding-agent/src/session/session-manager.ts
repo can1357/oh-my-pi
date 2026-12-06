@@ -3234,7 +3234,6 @@ export class SessionManager {
 	 * Force the session onto disk even with no assistant message yet (ACP
 	 * session/new must create a discoverable file immediately).
 	 */
-
 	async ensureOnDisk(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
@@ -3399,8 +3398,9 @@ export class SessionManager {
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
 	 * that still contain no durable conversation or extension state, or that
-	 * dropOnCloseIfEmpty() marked. Other explicit ensureOnDisk() records (ACP
-	 * session/new, handoff) stay resumable.
+	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
+	 * ensureOnDisk() records (an ACP session/new until its session/close,
+	 * handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
