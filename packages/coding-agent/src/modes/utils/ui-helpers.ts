@@ -888,8 +888,13 @@ export class UiHelpers {
 		} else {
 			resolveTodoSnapshot();
 		}
-		// Same mid-turn handoff for the prompt→yield delta (see inheritDisplaceableTodo).
-		if (ctx.viewSession.isStreaming) ctx.eventController?.inheritTurnStart(turnStartedAt);
+		// Same mid-turn handoff for the prompt→yield delta and the requests the running turn already made
+		// (see inheritDisplaceableTodo); a run whose start the clipped replay did not see carries none.
+		if (ctx.viewSession.isStreaming)
+			ctx.eventController?.inheritTurn(
+				turnStartedAt,
+				runStartUnseen ? undefined : { usage: turnUsage, rewoundReply },
+			);
 		// Re-register parked background cards with the controller: focus attach
 		// resets its background ids before replaying, and a background job keeps
 		// running while the main session sits idle (#10447).

@@ -1754,15 +1754,24 @@ export class EventController {
 	}
 
 	/**
-	 * Adopt the rebuild's replayed user-prompt timestamp so a still-running turn
-	 * keeps its prompt→yield delta. Focus attach and mid-turn rebuilds reset the
-	 * controller's turn start before replaying entries; without the handoff the
-	 * in-flight assistant `message_end` would render the usage row without the
-	 * elapsed figure. Mirrors {@link inheritDisplaceableTodo}. Drops the
-	 * candidate when the rebuild saw no user message.
+	 * Adopt the rebuild's view of the still-running turn. Focus attach and mid-turn rebuilds reset the
+	 * controller's turn state before replaying entries; without the handoff the in-flight assistant
+	 * `message_end` would render the usage row without the elapsed figure, and without the requests the
+	 * replay already counted (a TTSR-rewound reply's among them, which a cancelled rerun still closes the
+	 * turn on). Mirrors {@link inheritDisplaceableTodo}. Keeps the current turn start when the rebuild saw
+	 * no user message; `carried` is absent when the replay did not see the run start (clipped).
 	 */
-	inheritTurnStart(turnStartedAt: number | undefined): void {
+	inheritTurn(
+		turnStartedAt: number | undefined,
+		carried?: {
+			readonly usage: TurnUsageTally;
+			readonly rewoundReply: { view: AssistantView; message: AssistantMessage } | undefined;
+		},
+	): void {
 		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
+		if (!carried) return;
+		this.#turnUsage.absorb(carried.usage);
+		this.#rewoundReply ??= carried.rewoundReply;
 	}
 
 	/**

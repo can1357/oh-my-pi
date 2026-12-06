@@ -49,6 +49,13 @@ export class TurnUsageTally {
 		this.#cost = 0;
 	}
 
+	/** Count `other`'s requests here too (a rebuild hands its replayed part of the running turn on). */
+	absorb(other: TurnUsageTally): void {
+		this.#input += other.#input;
+		this.#output += other.#output;
+		this.#cost += other.#cost;
+	}
+
 	add(
 		message: AssistantMessage,
 		turnStartedAt: number | undefined,
