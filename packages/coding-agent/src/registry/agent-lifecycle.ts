@@ -145,6 +145,8 @@ interface ReopeningAgent {
 interface ReleaseFence {
 	kills: number;
 	removals: number;
+	/** Settles when the last in-flight release on this ref finishes. */
+	promise?: Promise<void>;
 }
 
 /** How {@link AgentLifecycleApi.release} ends an agent. */
@@ -713,8 +715,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
+		const inFlight = this.#releaseRef(id, ref, adopted, options);
+		fence.promise = inFlight;
 		try {
-			await this.#releaseRef(id, ref, adopted, options);
+			await inFlight;
 			return true;
 		} finally {
 			fence[kind]--;
@@ -817,9 +821,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		await Promise.all(
 			Array.from(refs, async ref => {
-				if (this.#releasing.get(ref)?.removals) return;
 				const id = ref.id;
-				const release = this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
+				const fence = this.#releasing.get(ref);
+				// An in-flight removal already owns this ref's teardown. Wait for it:
+				// returning here would let the caller dispose shared kernels/MCP/LSP
+				// while the worker's dispose/onRelease are still running.
+				const release =
+					fence?.removals && fence.promise
+						? fence.promise
+						: this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
 				try {
 					await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => release);
 				} catch (error) {
