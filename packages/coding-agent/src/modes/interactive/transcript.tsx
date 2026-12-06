@@ -241,8 +241,8 @@ export class TranscriptPresenter {
 	readonly #foldedHeads: Accessor<ReadonlySet<RunMember>>;
 	/** Read call ids currently folded into a grouped run (their assistant-attached media stays hidden until unfolded). */
 	readonly #foldedReads: Accessor<ReadonlySet<string>>;
-	/** Active read groups (for telling whether an assistant's read-image media has a read group of its own). */
-	readonly #readGroups = new Set<ReadGroup>();
+	/** Refcounted read call ids owned by mounted read groups, for O(1) `#hasRead`. */
+	readonly #readIdCounts = new Map<string, number>();
 	readonly #readGroupsRevision = signal(0);
 
 	constructor(host: PresenterHost) {
@@ -285,6 +285,7 @@ export class TranscriptPresenter {
 	#stockPresentation(member: RunMember): ToolPresentation {
 		const mode = this.#host.display.toolActivity();
 		if (mode !== "grouped") return mode === "concise" ? "concise" : "full";
+		if (this.#host.display.toolOutputExpanded()) return "concise";
 		const run = this.#runs().get(member);
 		// A staged rebuild lists only its own blocks: the shown ones keep their rows until it commits.
 		if (!run) return (this.#host.shell.transcript.staged ? this.#lastGrouped.get(member) : undefined) ?? "concise";
@@ -335,10 +336,7 @@ export class TranscriptPresenter {
 	/** Whether read `id` belongs to a mounted read group. */
 	#hasRead(id: string): boolean {
 		this.#readGroupsRevision();
-		for (const group of this.#readGroups) {
-			if (group.entries().some(entry => entry.id === id)) return true;
-		}
-		return false;
+		return this.#readIdCounts.has(id);
 	}
 
 	/** A request's usage row: it folds with the run of the calls above it. */
@@ -667,8 +665,9 @@ export class TranscriptPresenter {
 		const factory = presented
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
-					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
-					runItem = () => presentedRunItem(presentation());
+					const blockModel = messageBlock(presented);
+					const presentation = computed(() => this.presentationOf(blockModel));
+					runItem = () => presentedRunItem(blockModel, presentation(), fold.expanded());
 					this.#watchPresentation(() => block, presentation);
 					return (
 						<PresentedBlockNode
@@ -713,7 +712,7 @@ export class TranscriptPresenter {
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
 			const presentation = computed(() => this.presentationOf(presented()));
-			runItem = () => presentedRunItem(presentation());
+			runItem = () => presentedRunItem(presented(), presentation(), fold.expanded());
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
 			return (
@@ -988,13 +987,14 @@ export class TranscriptPresenter {
 		const answers = new Map<string, string>();
 		const members = new Map<string, RunMember>();
 		const memberOf = (id: string): RunMember => {
-			const entry = () => group.entries().find(candidate => candidate.id === id);
-			const member = members.get(id) ?? {
+			const existing = members.get(id);
+			if (existing) return existing;
+			const member: RunMember = {
 				id,
 				tool: "read",
 				label: "Read",
-				args: () => entry()?.args,
-				status: () => readCardStatus(entry()?.status, group.sealed()),
+				args: () => group.entryById(id)?.args,
+				status: () => readCardStatus(group.entryById(id)?.status, group.sealed()),
 			};
 			members.set(id, member);
 			return member;
@@ -1010,12 +1010,33 @@ export class TranscriptPresenter {
 			return toolPresentation(answer, () => this.#stockPresentation(memberOf(read.id)));
 		});
 		const factory = () => {
-			this.#readGroups.add(group);
-			this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
-			onCleanup(() => {
-				this.#readGroups.delete(group);
-				this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			let owned = new Set<string>();
+			const syncOwned = (entries: readonly { readonly id: string }[]): void => {
+				let changed = false;
+				const next = new Set<string>();
+				for (const entry of entries) {
+					next.add(entry.id);
+					if (!owned.has(entry.id)) {
+						this.#readIdCounts.set(entry.id, (this.#readIdCounts.get(entry.id) ?? 0) + 1);
+						changed = true;
+					}
+				}
+				for (const id of owned) {
+					if (!next.has(id)) {
+						const left = (this.#readIdCounts.get(id) ?? 1) - 1;
+						if (left <= 0) this.#readIdCounts.delete(id);
+						else this.#readIdCounts.set(id, left);
+						changed = true;
+					}
+				}
+				owned = next;
+				if (changed) this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			};
+			effect(() => {
+				const entries = group.entries();
+				untrack(() => syncOwned(entries));
 			});
+			onCleanup(() => syncOwned([]));
 			runItem = computed(
 				(): RunItem => {
 					// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
@@ -1130,8 +1151,8 @@ export class TranscriptPresenter {
 				message,
 				() => block,
 				packed,
-				presentation => {
-					runItem = () => presentedRunItem(presentation());
+				(presentedBlock, presentation) => {
+					runItem = () => presentedRunItem(presentedBlock(), presentation(), run.expanded());
 				},
 			);
 		};
@@ -1150,7 +1171,10 @@ export class TranscriptPresenter {
 		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
 		block: () => TranscriptBlock | undefined,
 		packed?: Signal<boolean>,
-		onPresentation?: (presentation: Accessor<TranscriptPresentation>) => void,
+		onPresentation?: (
+			presented: Accessor<PresentedTranscriptBlock>,
+			presentation: Accessor<TranscriptPresentation>,
+		) => void,
 	): JSXNode {
 		const { display } = this.#host;
 		effect(() => {
@@ -1159,7 +1183,7 @@ export class TranscriptPresenter {
 		});
 		const presented = computed(() => messageBlock(message()));
 		const presentation = computed(() => this.presentationOf(presented()));
-		onPresentation?.(presentation);
+		onPresentation?.(presented, presentation);
 		this.#watchPresentation(block, presentation);
 		return (
 			<PresentedBlockNode
@@ -1264,9 +1288,9 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
 	return true;
 }
 
-/** A presented block (a message, an event, a `!` run) between calls: nothing drawn when hidden. */
-function presentedRunItem(answer: TranscriptPresentation): RunItem {
-	return answer === "hidden" ? "gap" : "break";
+/** A presented block (a message, an event, a `!` run) between calls: nothing drawn only when its effective mode is hidden. */
+function presentedRunItem(block: PresentedTranscriptBlock, answer: TranscriptPresentation, expanded: boolean): RunItem {
+	return presentedMode(block, answer, expanded) === "hidden" ? "gap" : "break";
 }
 
 /** What a call is to the tool runs around it, given the extension presenters' `answer`. */

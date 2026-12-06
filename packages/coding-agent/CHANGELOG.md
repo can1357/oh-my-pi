@@ -16,6 +16,7 @@
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
+- `display.toolActivity: grouped` folds back-to-back tool calls into one row (`Ran 4 commands (+2 · bun check · bun test)`, or `5 tool calls (Read ×2 · Grep · Bash ×2)`) that names the running call and counts failures; Ctrl+O opens every call ([#21438](https://github.com/can1357/oh-my-pi/pull/21438) by [@STRML](https://github.com/STRML), based on [#16726](https://github.com/can1357/oh-my-pi/pull/16726) by [@Quentin-M](https://github.com/Quentin-M))
 
 ### Fixed
 
@@ -339,9 +340,6 @@
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
 - Fixed Auto-Learn capture running indefinitely in the background: each capture stops after `autolearn.maxTurns` model requests (default 10), or earlier when it keeps repeating a tool call, and shows a notice saying why ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
 - Fixed Node and Bun programs run from the bash tool in an interactive Windows session reporting `process.connected` as `true`, because they inherited omp's restart-supervisor IPC channel ([#21748](https://github.com/can1357/oh-my-pi/issues/21748))
-### Added
-
-- `display.toolActivity: grouped` folds back-to-back tool calls into one row (`Ran 4 commands (+2 · bun check · bun test)`, or `5 tool calls (Read ×2 · Grep · Bash ×2)`) that names the running call and counts failures; Ctrl+O opens every call ([#21438](https://github.com/can1357/oh-my-pi/pull/21438) by [@STRML](https://github.com/STRML), based on [#16726](https://github.com/can1357/oh-my-pi/pull/16726) by [@Quentin-M](https://github.com/Quentin-M))
 
 ## [19.4.4] - 2026-12-04
 
