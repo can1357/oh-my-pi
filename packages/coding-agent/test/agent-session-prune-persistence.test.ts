@@ -27,7 +27,6 @@ const assistantMessage = (content: AssistantMessage["content"]): AssistantMessag
 	model: model.id,
 	stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
 });
-const say = (text: string) => assistantMessage([{ type: "text", text }]);
 
 function toolResult(toolCallId: string, toolName: string, text: string, useless = false): ToolResultMessage {
 	const content = [{ type: "text" as const, text }];
@@ -52,15 +51,10 @@ afterEach(async () => {
 	await disposeTestSessions();
 });
 
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
+/** Session holding only the first prompt; {@link commitTurn} adds the per-turn pass's candidate. */
 function setup() {
 	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
-	[
-		user(FIRST_PROMPT),
-		grepCall(BIG_CALL_ID, "TODO"),
-		toolResult(BIG_CALL_ID, "grep", BIG_TEXT, true),
-		say("Nothing relevant found; moving on."),
-	].forEach(message => sessionManager.appendMessage(message));
+	sessionManager.appendMessage(user(FIRST_PROMPT));
 	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
 	const { session } = createTestSession({
 		sessionManager,
@@ -77,8 +71,17 @@ function setup() {
 	return { session, sessionManager, advisorModel };
 }
 
+/**
+ * A turn ending on a big useless grep result no request has sent yet: the only kind of result the per-turn pass
+ * may rewrite, since rewriting a sent one would re-send everything after it uncached.
+ */
+const uselessTail = (id = BIG_CALL_ID, text = BIG_TEXT): AgentMessage[] => [
+	grepCall(id, "TODO"),
+	toolResult(id, "grep", text, true),
+];
+
 /** Commits a turn outside the agent loop (no advisor review); its agent end runs the prune pass. */
-async function commitTurn(session: AgentSession, messages: AgentMessage[] = [say("Continuing.")]) {
+async function commitTurn(session: AgentSession, messages: AgentMessage[] = uselessTail()) {
 	for (const message of messages) session.agent.emitExternalEvent({ type: "message_end", message });
 	session.agent.emitExternalEvent({ type: "agent_end", messages });
 	await session.waitForIdle();
@@ -153,10 +156,11 @@ describe("AgentSession per-turn prune persistence", () => {
 		return { ...harness, reviewedTurn, expectIncrementalReview };
 	}
 
-	// Context rebuilds hand the advisor equal clones; the comparison falls through to the pruned content's fingerprint.
+	// Context rebuilds hand the advisor equal clones; the comparison must not mistake them for a changed prefix.
 	it.each([false, true])("reviews the step after a prune incrementally (equal clone: %p)", async clone => {
 		const { session, reviewedTurn, expectIncrementalReview } = advisorSetup();
 		await reviewedTurn("turn one");
+		await commitTurn(session);
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 		if (clone) session.agent.replaceMessages(structuredClone(session.agent.state.messages));
 		await expectIncrementalReview("turn two");
@@ -164,11 +168,11 @@ describe("AgentSession per-turn prune persistence", () => {
 
 	it("keeps the advisor's context across two prunes while the eval state message keeps its slot", async () => {
 		const { session, reviewedTurn, expectIncrementalReview } = advisorSetup();
-		// An `eval` call makes the next display rebuild append an `eval-state-context` snapshot at the tail.
+		// An `eval` call makes the prune's display rebuild append an `eval-state-context` snapshot at the tail.
 		await commitTurn(session, [
 			assistantMessage([{ type: "toolCall", id: "call-eval", name: "eval", arguments: { code: "1 + 1" } }]),
 			toolResult("call-eval", "eval", "2"),
-			say("Evaluated."),
+			...uselessTail(),
 		]);
 		const evalSlots = () =>
 			session.agent.state.messages.flatMap((message, index) =>
@@ -179,11 +183,7 @@ describe("AgentSession per-turn prune persistence", () => {
 		await reviewedTurn("turn one");
 
 		// Second prune: the persisted snapshot stays where it was sent; no copy moves to the tail.
-		await commitTurn(session, [
-			grepCall("call-big-2", "FIXME"),
-			toolResult("call-big-2", "grep", "other line\n".repeat(20000), true),
-			say("Nothing there either."),
-		]);
+		await commitTurn(session, uselessTail("call-big-2", "other line\n".repeat(20000)));
 		expect(evalSlots()).toEqual([slot]);
 		await expectIncrementalReview("turn two");
 	});

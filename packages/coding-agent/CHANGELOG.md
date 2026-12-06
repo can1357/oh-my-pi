@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Normal turns no longer rewrite tool results the provider already received (superseded reads, uneventful results, old outputs); the next compaction or shake reclaims them, which with auto-compaction off means /compact or /shake, so prefix caches stay warm on every provider ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+- The default `compaction.methodOrder` now tries lossless `shake` right after `remote` (remote → shake → snapcompact → handoff → soft), and idle compaction moves on to the next method when shake frees too little ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
+- Automatic shake no longer elides content it cannot save to a recovery artifact; with a full or read-only artifact directory, maintenance moves on to the next compaction method ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

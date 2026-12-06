@@ -395,7 +395,8 @@ export const cfgCompactionSupersedeReads = register({
 		tab: "context",
 		group: "Compaction",
 		label: "Supersede Stale Reads",
-		description: "Prune older read results when the same file is read again (cache-aware, runs every turn)",
+		description:
+			"Replace older read results with a placeholder once the same file is read again; results the provider already received keep its prompt cache until a compaction or shake rewrites that history (with Auto-Compact off, /compact or /shake)",
 	},
 });
 
@@ -408,7 +409,7 @@ export const cfgCompactionDropUseless = register({
 		group: "Compaction",
 		label: "Elide Uneventful Results",
 		description:
-			"Prune tool results flagged contextually useless (no matches, timed-out waits) once consumed (cache-aware)",
+			"Replace tool results flagged contextually useless (no matches, timed-out waits) with a placeholder; results the provider already received keep its prompt cache until a compaction or shake rewrites that history (with Auto-Compact off, /compact or /shake)",
 	},
 });
 

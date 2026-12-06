@@ -923,7 +923,7 @@ contextPromotion:
 
 compaction:
    enabled: true
-   methodOrder: [remote, snapcompact, handoff, shake, soft]
+   methodOrder: [remote, shake, snapcompact, handoff, soft]
    midTurnEnabled: true # check thresholds between tool-loop provider requests
    thresholdPercent: -1 # -1 = default reserve-based behavior
    thresholdTokens: -1 # fixed token limit when > 0
@@ -939,7 +939,7 @@ memory:
 | `compaction.enabled`                     | boolean | `true`                                      | Automatic conversation compaction.                                                                                                                                                                                                              |
 | `compaction.asyncEnabled`                | boolean | `true`                                      | Speculatively summarize in the background as context nears the compaction threshold, then splice the ready result in when the threshold is crossed.                                                                                             |
 | `compaction.midTurnEnabled`              | boolean | `true`                                      | Check thresholds at safe mid-turn tool-loop boundaries before the next provider request. Setting it to `false` affects only the session it is configured on; subagents always check, since their whole assignment is one turn.                  |
-| `compaction.methodOrder`                 | array   | `remote, snapcompact, handoff, shake, soft` | Ordered fallbacks. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta); unavailable or failed methods advance.                                                                                |
+| `compaction.methodOrder`                 | array   | `remote, shake, snapcompact, handoff, soft` | Ordered fallbacks. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta); unavailable or failed methods advance.                                                                                |
 | `compaction.handoffTimeoutSeconds`       | number  | `0`                                         | Seconds a handoff document may generate before it fails; automatic compaction then tries the next method and `/handoff` reports the timeout. `0` = no limit.                                                                                    |
 | `compaction.thresholdPercent`            | number  | `-1`                                        | Percent-of-context trigger; `-1` = reserve-based default.                                                                                                                                                                                       |
 | `compaction.thresholdTokens`             | number  | `-1`                                        | Fixed token trigger when `> 0`.                                                                                                                                                                                                                 |

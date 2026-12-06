@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { SUPERSEDED_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Context, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -113,22 +112,23 @@ function oldResultText(session: AgentSession): string {
 	return text.text;
 }
 
-describe("prefix-bound stale-result pruning", () => {
+describe("stale-result pruning on a normal turn", () => {
 	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 	});
 
+	// Rewriting a result an earlier request sent re-sends everything after it uncached, whatever the model.
 	it.each([
-		["Claude Fable 5.1", createPrefixBindingModel, OLD_RESULT],
-		["GPT-6.2 Sol", createGpt62Model, OLD_RESULT],
-		["unbound control", createUnboundModel, SUPERSEDED_NOTICE],
-	] as const)("prunes a superseded read only without prefix binding (%s)", async (_name, createModel, expected) => {
+		["Claude Fable 5.1", createPrefixBindingModel],
+		["GPT-6.2 Sol", createGpt62Model],
+		["unbound", createUnboundModel],
+	] as const)("keeps a superseded read the provider already received (%s)", async (_name, createModel) => {
 		const session = newSession(createModel());
 		sessions.push(session);
 		await runMaintenance(session);
-		expect(oldResultText(session)).toBe(expected);
+		expect(oldResultText(session)).toBe(OLD_RESULT);
 	});
 });
 

@@ -250,14 +250,17 @@ describe("AgentSession auto-compaction queue resume", () => {
 		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 		// Seed a minimal session branch so prepareCompaction() returns a preparation.
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		const settings = Settings.isolated({
+			"compaction.autoContinue": false,
+			"todo.reminders": true,
+			"todo.remindersMax": 3,
+		});
+		// Idle compaction must park in the summarizing hook; a leading inline shake would settle first.
+		cfgCompactionMethodOrder.set(settings, ["remote", "snapcompact", "shake", "handoff", "soft"]);
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({
-				"compaction.autoContinue": false,
-				"todo.reminders": true,
-				"todo.remindersMax": 3,
-			}),
+			settings,
 			modelRegistry,
 			extensionRunner,
 		});
@@ -977,9 +980,10 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 	it("triggers threshold compaction in active goals even when per-turn pruning shaves the post-prune estimate below threshold (#3174)", async () => {
 		// Pre-fix `#checkCompaction` subtracted per-turn prune savings from the threshold input, so with a fixed
-		// 76384-token threshold it never fired while the billed prompt sat above 90k. One big `useless` result whose
-		// suffix stays inside the 8k cache-warm window saves well over the ≥20k needed to drag 91k below 76384.
-		const now = Date.now();
+		// 76384-token threshold it never fired while the billed prompt sat above 90k. In a day-old session the
+		// prompt cache is long cold, so the per-turn pass blanks the sent big `useless` result, saving well over
+		// the ≥20k needed to drag 91k below 76384.
+		const now = Date.now() - 24 * 60 * 60_000;
 		sessionManager.appendMessage({
 			role: "user",
 			content: "Investigate every module of the project.",
