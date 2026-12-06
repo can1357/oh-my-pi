@@ -29,8 +29,26 @@ export function videoMimeForPath(filePath: string): string | undefined {
 	return VIDEO_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-/** Frame (`clip.mp4:412`) or timestamp (`clip.mp4:1h5m42s`) subread selector. */
-export type VideoSelector = { kind: "frame"; frame: number } | { kind: "time"; seconds: number; raw: string };
+/**
+ * Frame (`clip.mp4:412`), timestamp (`clip.mp4:1h5m42s`) or clip-range
+ * (`clip.mp4:1h5m-1h7m`, `clip.mp4:90s-`) subread selector. Ranges bound a
+ * `?q=` video question; an open end runs to the end of the video.
+ */
+export type VideoSelector =
+	| { kind: "frame"; frame: number }
+	| { kind: "time"; seconds: number; raw: string }
+	| VideoClipRange;
+
+/** A `start-end` clip window in seconds; `end` undefined runs to the end of the video. */
+export interface VideoClipRange {
+	kind: "range";
+	start: number;
+	end: number | undefined;
+	raw: string;
+}
+
+/** A selector naming a single frame. */
+export type VideoFrameSelector = Exclude<VideoSelector, VideoClipRange>;
 
 const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
@@ -39,7 +57,8 @@ const BARE_SECONDS_RE = /^\d+\.\d+$/;
 
 /**
  * Parse a read-selector suffix for a video path. Bare integers are frame
- * indices; colon/unit timestamps and fractional seconds are seek positions.
+ * indices; colon/unit timestamps and fractional seconds are seek positions;
+ * two timestamps joined by `-` (or one followed by `-`) are a clip range.
  * Returns null when the suffix is not video-selector-shaped.
  */
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
@@ -51,6 +70,15 @@ export function parseVideoSelector(sel: string | undefined): VideoSelector | nul
 	if (frameMatch && !trimmed.includes(":") && !trimmed.toLowerCase().endsWith("s")) {
 		const frame = Number.parseInt(frameMatch[1]!, 10);
 		return Number.isSafeInteger(frame) ? { kind: "frame", frame } : null;
+	}
+	const dash = trimmed.indexOf("-");
+	if (dash > 0) {
+		const startText = trimmed.slice(0, dash);
+		const start = startText === "0" ? 0 : parseVideoTimestamp(startText);
+		const endText = trimmed.slice(dash + 1);
+		const end = endText.length === 0 ? undefined : parseVideoTimestamp(endText);
+		if (start === null || end === null || (end !== undefined && end <= start)) return null;
+		return { kind: "range", start, end, raw: trimmed };
 	}
 	const seconds = parseVideoTimestamp(trimmed);
 	return seconds === null ? null : { kind: "time", seconds, raw: trimmed };
@@ -289,6 +317,13 @@ function splitHms(totalSeconds: number): { hours: number; minutes: number; secon
 	return { hours, minutes, seconds };
 }
 
+/** Format seconds as `1h5m42s` (or `m:ss` below an hour) for details blocks. */
+export function formatVideoTimestamp(totalSeconds: number): string {
+	const { hours, minutes, seconds } = splitHms(totalSeconds);
+	if (hours > 0) return `${hours}h${minutes}m${String(seconds).padStart(2, "0")}s`;
+	return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
 function formatDurationLong(totalSeconds: number): string {
 	const { hours, minutes, seconds } = splitHms(totalSeconds);
 	const parts: string[] = [];
@@ -350,6 +385,92 @@ export async function runFfmpeg(args: string[], signal?: AbortSignal): Promise<v
 	if (exitCode !== 0) throw new VideoError(`ffmpeg failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
 }
 
+/**
+ * Output heights tried, largest first, when a video must shrink to ride inline.
+ * Gemini samples 1 frame/s at low media resolution by default, so a 1 fps
+ * re-encode loses nothing the model would have seen.
+ */
+const INLINE_VIDEO_HEIGHTS = [720, 480, 360] as const;
+
+/**
+ * Re-encode `absolutePath` (optionally cut to `range`) into `out`, an MP4 of at
+ * most `maxBytes`. Each pass trades height for size at 1 fps with mono
+ * speech-grade audio; the first pass that fits stays at `out`, or a `VideoError`
+ * is thrown when even the smallest does not. Nothing is read into memory, so an
+ * upload can stream `out` as a file-backed Blob.
+ */
+export async function transcodeVideoToFile(
+	absolutePath: string,
+	range: VideoClipRange | undefined,
+	maxBytes: number,
+	out: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const cut = range
+		? ["-ss", String(range.start), ...(range.end === undefined ? [] : ["-to", String(range.end)])]
+		: [];
+	let smallest = Number.POSITIVE_INFINITY;
+	for (const height of INLINE_VIDEO_HEIGHTS) {
+		await runFfmpeg(
+			[
+				...cut,
+				"-i",
+				absolutePath,
+				"-vf",
+				// yuv420p needs even dimensions: an odd source height below the cap is rounded down, and `-2` keeps the
+				// derived width even.
+				`fps=1,scale=-2:'trunc(min(${height},ih)/2)*2'`,
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"30",
+				"-pix_fmt",
+				"yuv420p",
+				"-c:a",
+				"aac",
+				"-b:a",
+				"32k",
+				"-ac",
+				"1",
+				"-movflags",
+				"+faststart",
+				out,
+			],
+			signal,
+		);
+		// Size the pass on disk: an over-limit pass is retried smaller, never read into memory.
+		const size = Bun.file(out).size;
+		if (size === 0) throw new VideoError("ffmpeg produced an empty clip; is the range past the end?");
+		if (size <= maxBytes) return;
+		smallest = Math.min(smallest, size);
+	}
+	throw new VideoError(
+		`Video is too large to send inline even at ${INLINE_VIDEO_HEIGHTS.at(-1)}p and 1 fps (${formatByteSize(smallest)} > ${formatByteSize(maxBytes)}). Ask about a shorter clip range (e.g. :10m-15m).`,
+	);
+}
+
+/**
+ * {@link transcodeVideoToFile} for wires that only take inline video: the bytes
+ * of the clip that fits `maxBytes`, which an inline request carries anyway.
+ */
+export async function transcodeVideoForInline(
+	absolutePath: string,
+	range: VideoClipRange | undefined,
+	maxBytes: number,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	const tmp = await TempDir.create("@omp-video-inline-");
+	try {
+		const out = tmp.join("clip.mp4");
+		await transcodeVideoToFile(absolutePath, range, maxBytes, out, signal);
+		return await Bun.file(out).bytes();
+	} finally {
+		await tmp.remove().catch(() => {});
+	}
+}
+
 /** The thumbnails that materialized (non-empty files); throws `VideoError(emptyMessage)` when none did. */
 function materializedThumbs(thumbPaths: readonly string[], emptyMessage: string): string[] {
 	const available = thumbPaths.filter(thumb => Bun.file(thumb).size > 0);
@@ -386,7 +507,7 @@ async function tileThumbs(
  */
 export async function extractVideoFramePng(
 	absolutePath: string,
-	selector: VideoSelector,
+	selector: VideoFrameSelector,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
 	const tmp = await TempDir.create("@omp-video-frame-");

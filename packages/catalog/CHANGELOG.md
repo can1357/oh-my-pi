@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+
+- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 ## [19.4.5] - 2026-12-05
 
 ### Added
