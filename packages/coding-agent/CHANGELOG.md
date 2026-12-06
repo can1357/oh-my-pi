@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- MCP servers that answer `initialize` with HTTP 429 and `Retry-After` now get one reconnect attempt, with the stated delay parsed and capped at 5 minutes, instead of staying failed until `/mcp reconnect` ([#19266](https://github.com/can1357/oh-my-pi/pull/19266) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.5] - 2026-12-05
 

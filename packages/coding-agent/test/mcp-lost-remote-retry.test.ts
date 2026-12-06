@@ -65,6 +65,41 @@ describe("MCP lost remote server", () => {
 		expect(flaky.initializes).toBeGreaterThan(initializesBefore);
 	});
 
+	it("makes one reconnect attempt when initialize answers 429 with a non-zero Retry-After", async () => {
+		dir = TempDir.createSync("@omp-mcp-429-transient-");
+		flaky = startFlakyHttpMcpServer({ downStatus: 429, downRetryAfterSeconds: 1 });
+		flaky.setDown(true);
+		manager = new MCPManager(dir.path());
+		const statuses: McpConnectionStatusEvent["type"][] = [];
+		manager.addConnectionStatusListener(event => statuses.push(event.type));
+		const config: MCPHttpServerConfig = { type: "http", url: flaky.url, timeout: GUARD_MS };
+		await manager.connectServers({ flaky: config }, {});
+		// Settle startup including the background reconnect attempt.
+		await manager.waitForStartup(0);
+
+		// The 429 carried a non-zero Retry-After, so the initial failure is
+		// transient: the manager fires one reconnect attempt against the
+		// still-down server instead of staying failed silently.
+		expect(statuses).toContain("reconnecting");
+		expect(flaky.refusals).toBe(2);
+		expect(manager.getConnectionStatus("flaky")).toBe("disconnected");
+		expect(manager.getTools().find(tool => tool.mcpServerName === "flaky")).toBeUndefined();
+
+		// No endless schedule follows: the failed server recovers on the next
+		// reconnect, once the server is back.
+		flaky.setDown(false);
+		const connection = await manager.reconnectServer("flaky");
+		expect(connection).not.toBeNull();
+		expect(manager.getConnectionStatus("flaky")).toBe("connected");
+		const ping = manager.getTools().find(tool => tool.mcpServerName === "flaky");
+		if (!ping) throw new Error("ping tool not registered");
+		const back = await ping.execute("call-1", {}, noop, noCtx);
+		expect(back.isError).toBeFalsy();
+		expect(back.content[0]).toEqual({ type: "text", text: flaky.pong });
+		// Initial initialize plus the single reconnect attempt against the still-down server.
+		expect(flaky.initializes).toBe(2);
+	});
+
 	it("a declined auth challenge on a working server leaves it connected and usable", async () => {
 		const { manager, flaky, statuses, ping } = await connected();
 		const initializesBefore = flaky.initializes;
