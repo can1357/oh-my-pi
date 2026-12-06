@@ -147,8 +147,16 @@ describe("pruneSupersededToolResults — tail case", () => {
 		expect(result.tokensSaved).toBeGreaterThan(0);
 		expect(SUPERSEDED_NOTICE).toBe("[Superseded by a newer read of this file]");
 		expect(texts(results)).toEqual([S, F]);
-		expect(resultMessage(results[0]!).prunedAt).toBeDefined();
+		const { prunedAt } = resultMessage(results[0]!);
+		if (prunedAt === undefined) throw new Error("Expected a prune timestamp on the older result");
 		expect(resultMessage(results[1]!).prunedAt).toBeUndefined();
+		expect(result.pruned).toEqual([
+			{
+				entryId: results[0]!.id,
+				content: [{ type: "text", text: S }],
+				prunedAt,
+			},
+		]);
 	});
 
 	test.each<{ name: string; paths: number; over: Partial<SupersedePruneConfig>; idle: number; expected: string[] }>([
@@ -305,14 +313,24 @@ describe("pruneSupersededToolResults — protection & latest", () => {
 describe("pruneToolOutputs — supersede priority fold", () => {
 	test("with supersedeKey, superseded results bypass the protect window and get the supersede placeholder", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts");
-		expect(overflowPass(entries, { supersedeKey: readToolSupersedeKey }).prunedCount).toBe(1);
+		const result = overflowPass(entries, { supersedeKey: readToolSupersedeKey });
+		expect(result.prunedCount).toBe(1);
+		const { prunedAt } = resultMessage(results[0]!);
+		if (prunedAt === undefined) throw new Error("Expected a prune timestamp on the older result");
+		expect(result.pruned).toEqual([
+			{
+				entryId: results[0]!.id,
+				content: [{ type: "text", text: S }],
+				prunedAt,
+			},
+		]);
 		expect(texts(results)).toEqual([S, F]);
 	});
 
 	test("(g) without supersedeKey, behavior is unchanged (regression guard)", () => {
 		// Protect window covers everything: nothing pruned, superseded reads included.
 		const covered = reads("src/foo.ts", "src/foo.ts");
-		expect(overflowPass(covered.entries)).toMatchObject({ prunedCount: 0, tokensSaved: 0 });
+		expect(overflowPass(covered.entries)).toMatchObject({ prunedCount: 0, tokensSaved: 0, pruned: [] });
 		expect(texts(covered.results)).toEqual([F, F]);
 
 		// Protect window empty: every result pruned with the legacy truncation placeholder.

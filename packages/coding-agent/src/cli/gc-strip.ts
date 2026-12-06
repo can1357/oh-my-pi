@@ -209,10 +209,10 @@ function protectedTurnLines(entries: SessionEntry[]): Set<number> | undefined {
 		turnEnd += 1;
 	}
 	for (let i = firstAssistant; i <= turnEnd; i++) {
-		const { message, sourceIndex } = converted[i]!;
+		const { message, sourceMessage } = converted[i]!;
 		if (message.role !== "assistant" && message.role !== "toolResult") continue;
 		if (message.role === "assistant" && !isSurvivingAssistant(message)) continue;
-		const lineIndex = (context.messages[sourceIndex] as TaggedMessage | undefined)?.[LINE_INDEX];
+		const lineIndex = (sourceMessage as TaggedMessage)[LINE_INDEX];
 		if (lineIndex === undefined) return undefined;
 		keep.add(lineIndex);
 	}

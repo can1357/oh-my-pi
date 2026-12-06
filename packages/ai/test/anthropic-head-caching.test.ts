@@ -283,6 +283,35 @@ describe("anthropic head caching (general API-key path)", () => {
 		expect(cachedMessages(body)).not.toContain(excluded);
 	});
 
+	it("sends a stale-tool-result note when an empty error separates a pending call from an orphan result", async () => {
+		const body = await capture(
+			{
+				messages: [
+					user("Look up A", { timestamp: 1 }),
+					assistantMessage([{ type: "toolCall", id: "toolu_a", name: "lookup", arguments: {} }], {
+						...anthropic,
+						stopReason: "toolUse",
+						timestamp: 2,
+					}),
+					assistantMessage([], { ...anthropic, stopReason: "error", timestamp: 3 }),
+					toolResult("toolu_b", "Real text from B", { toolName: "lookup", timestamp: 4 }),
+					toolResult("toolu_a", "Result from A", { toolName: "lookup", timestamp: 5 }),
+					user("Continue", { timestamp: 6 }),
+				],
+			},
+			MODEL,
+			"none",
+		);
+		const userText = body.messages.flatMap(message => {
+			if (message.role !== "user") return [];
+			if (typeof message.content === "string") return [message.content];
+			return message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+		});
+		expect(userText).toContain(
+			'<stale-tool-result tool="lookup" id="toolu_b">\nReal text from B\n</stale-tool-result>',
+		);
+	});
+
 	it("skips undecoratable trailing messages so tool-control turns keep a rolling tail breakpoint", async () => {
 		const model = oauthModel("claude-fable-5-1");
 		const extra = tool("extra");

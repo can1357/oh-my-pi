@@ -183,4 +183,22 @@ describe("buildSessionContext failed replay tails", () => {
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
 	});
+
+	// The screen finds a reply's block by the stored message object (`/btw` note placement, the in-place `/tree`
+	// rewind), so a display transcript hands out each stored message itself, a failed, stopped or cut-off reply too.
+	it("hands out each stored message itself in transcript mode", () => {
+		const entries = chain(
+			user("go"),
+			assistant("error", text("rejected")),
+			user("again"),
+			assistant("aborted", text("partial")),
+			user("more"),
+			assistant("length", text("cut off")),
+		);
+		const messages = buildSessionContext(entries, undefined, undefined, transcript).messages;
+		expect(messages).toHaveLength(entries.length);
+		for (const [i, entry] of entries.entries()) {
+			expect(messages[i]).toBe((entry as Extract<SessionEntry, { type: "message" }>).message);
+		}
+	});
 });
