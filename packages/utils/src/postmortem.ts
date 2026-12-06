@@ -9,7 +9,7 @@
 import * as fs from "node:fs";
 import { APP_NAME } from "./dirs";
 import * as logger from "./logger";
-import { isTerminalStderrSuppressed, restoreTerminalStderr } from "./stderr-guard";
+import { isTerminalOutputGuarded, releaseTerminalOutput } from "./terminal-output-guard";
 import { toError } from "./type-guards";
 
 // Cleanup reasons, in order of priority/meaning.
@@ -689,7 +689,7 @@ export function isTerminalDeclaredDead(): boolean {
 /** Write a final report to stderr once terminal owners have handed the terminal back. */
 function writeTerminalReport(output: string): void {
 	if (terminalDeclaredDead) return;
-	restoreTerminalStderr();
+	releaseTerminalOutput();
 	// A revoked terminal can make stream writes raise another fatal error. Use
 	// the descriptor directly so failure stays synchronous and contained.
 	try {
@@ -727,7 +727,7 @@ async function exitAfterFatal(
 	// Capture the actual file that received the stack (including a rotation suffix).
 	// A pipe or redirected stderr retains the detailed report for its consumer.
 	const interactive =
-		process.stdin.isTTY && process.stdout.isTTY && (isTerminalStderrSuppressed() || process.stderr.isTTY);
+		process.stdin.isTTY && process.stdout.isTTY && (isTerminalOutputGuarded("stderr") || process.stderr.isTTY);
 	const file = interactive ? logger.currentLogFile() : undefined;
 	const output = file
 		? formatTerminalFatalError(label, err, file)

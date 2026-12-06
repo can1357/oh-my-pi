@@ -293,6 +293,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-mid-conversation-system": wire("supportsMidConversationSystem", ["anthropic"]),
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
+	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
 	"supports-server-compaction": wire("supportsServerCompaction", ["anthropic", "bedrock"]),
 	"supports-message-threads": wire("supportsMessageThreads", ["anthropic"]),
 	"supports-between-tools-thinking": wire("supportsBetweenToolsThinking", ["anthropic"]),
@@ -542,6 +543,18 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"official-image-count-budget": { key: "officialImageCountBudget", set: "catalog", shape: "scalar" },
 	/**
+	 * Opt-in: the reader gets its snapcompact archive's kept text in place of the
+	 * frames, as a reader without image input does, because it reads that text
+	 * better per billed token than any frame layout. Other images it is sent stay
+	 * images. Unassigned: frames.
+	 */
+	"snapcompact-text-archive": {
+		key: "snapcompactTextArchive",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
+	/**
 	 * Opt-in: the reader may get a fresh `read` result as snapcompact frames
 	 * (`snapcompact.toolResults`), because it edits as exactly from frames as
 	 * from text. Unassigned: `read` results stay text, since a reader that
@@ -550,6 +563,11 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"snapcompact-image-reads": { key: "snapcompactImageReads", set: "catalog", shape: "scalar", values: [true, false] },
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
+	/**
+	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
+	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
+	 */
+	"snapcompact-frame-size": { key: "snapcompactFrameSize", set: "catalog", shape: "scalar" },
 	"image-model": { key: "imageModel", set: "catalog", shape: "scalar" },
 	/** Longest image edge the host passes to the model: it downscales larger images to fit first. */
 	"image-max-edge": { key: "imageMaxEdge", set: "catalog", shape: "scalar" },

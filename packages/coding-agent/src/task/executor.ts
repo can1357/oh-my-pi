@@ -114,6 +114,7 @@ import {
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	type TaskEffort,
+	type ThinkingLevelCeiling,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
@@ -1407,6 +1408,12 @@ export function subagentLspWritethroughSettings(settings: Settings): Readonly<Re
 		? undefined
 		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
 }
+
+/** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
+export const MEMORY_OFF_SETTINGS: Readonly<Record<string, unknown>> = {
+	"memory.backend": "off",
+	"autolearn.enabled": false,
+};
 
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
@@ -4504,6 +4511,19 @@ export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions):
 	return driveFollowUpTurn(options, await ensureLocalLive(options.id), startTime);
 }
 
+/**
+ * Attaches the monitor that drives `session`'s run, and leaves the continuations the session schedules meanwhile
+ * (retries, `omp --restore`'s resumed turn) to that monitor instead of its IRC wake observer. Returns the detach.
+ */
+function attachDrivingMonitor(monitor: SubagentRunMonitor, session: AgentSession): () => void {
+	const detach = monitor.attach(session);
+	const disown = session.ownContinuations();
+	return () => {
+		disown();
+		detach();
+	};
+}
+
 /** The follow-up turn itself, on `live`, the subagent's revived local session. */
 async function driveFollowUpTurn(
 	options: FollowUpTurnOptions,
@@ -4597,7 +4617,7 @@ async function driveFollowUpTurn(
 	// neither marks this batch yielded nor leaks into its result, restore the
 	// ordinary contract so the wake cannot consume pooled items, wait it out,
 	// then reinstall and reattach for the retry.
-	let attemptUnsubscribe = monitor.attach(session);
+	let attemptUnsubscribe = attachDrivingMonitor(monitor, session);
 	const structured = usesYield(options.outputSchema);
 	// As in a first run: this turn's monitor would take a wake turn's answer
 	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
@@ -4622,7 +4642,7 @@ async function driveFollowUpTurn(
 					});
 					resetYieldTurnState(session.getToolByName("yield"));
 					await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
-					attemptUnsubscribe = monitor.attach(session);
+					attemptUnsubscribe = attachDrivingMonitor(monitor, session);
 					// The wake that won the race has settled this same id by now; republish this
 					// turn's start so observers do not treat its progress as a straggler.
 					// A fresh object: observers dedupe frames by identity across both buses.
@@ -4684,6 +4704,8 @@ interface SubagentPromptInputs {
 	planReference: string;
 	planReferencePath: string;
 	worktree: string;
+	/** Session cwd file tools resolve relative paths against; rendered for non-isolated runs. */
+	cwd: string;
 	/** Whether the session has a `yield` tool; selects the Completion protocol. */
 	structured: boolean;
 	outputSchema: unknown;
@@ -4773,6 +4795,7 @@ function buildSubagentSessionOptions(
 				planReference: inputs.planReference,
 				planReferencePath: inputs.planReferencePath,
 				worktree: inputs.worktree,
+				cwd: inputs.cwd,
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
@@ -4916,6 +4939,33 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
  */
 export async function replayRevivedAgentStart(session: AgentSession): Promise<void> {
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
+}
+
+/** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
+interface DispatchModelGuardInputs {
+	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
+	allowedProvider: string | null | undefined;
+	perCallModelGrants: PerCallModelGrants | undefined;
+	modelRegistry: ModelRegistry;
+	effortCeiling: ThinkingLevelCeiling | undefined;
+}
+
+/**
+ * Dispatch-model guard for a spawn's {@link SubagentSessionSpec}. The spec outlives the run inside
+ * the lifecycle reviver, so the guard is built at module scope: a closure created inside the run
+ * would keep the run's scope — its monitor and the session it disposes on park — reachable.
+ */
+function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
+	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	return model => {
+		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
+			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
+		}
+		if (perCallModelGrants) {
+			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
+			assertModelFitsTaskEffortCeiling(model, effortCeiling);
+		}
+	};
 }
 
 /**
@@ -5152,6 +5202,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
+			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 			// Isolated runs must not expose roots outside the worktree.
 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
@@ -5500,6 +5551,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				? SessionManager.open(sessionFile, undefined, undefined, {
 						initialCwd: effectiveCwd,
 						parentSession: options.sessionFile ?? undefined,
+						forkTrigger: "task",
 						suppressBreadcrumb: true,
 					})
 				: Promise.resolve(SessionManager.inMemory(effectiveCwd));
@@ -5644,15 +5696,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
-								assertDispatchModel: (dispatchModel: Model) => {
-									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
-										throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
-									}
-									if (perCallModelGrants) {
-										assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
-										assertModelFitsTaskEffortCeiling(dispatchModel, spawnEffortCeiling);
-									}
-								},
+								assertDispatchModel: createDispatchModelGuard({
+									allowedProvider,
+									perCallModelGrants,
+									modelRegistry,
+									effortCeiling: spawnEffortCeiling,
+								}),
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
@@ -5716,6 +5765,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					planReference: options.planReference?.content ?? "",
 					planReferencePath: options.planReference?.path ?? "",
 					worktree: worktree ?? "",
+					cwd: effectiveCwd,
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
@@ -5913,6 +5963,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
+				memory: agent.memory,
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,
@@ -5958,7 +6009,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
 			}
 
-			unsubscribe = monitor.attach(session);
+			unsubscribe = attachDrivingMonitor(monitor, session);
 
 			checkAbort();
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)

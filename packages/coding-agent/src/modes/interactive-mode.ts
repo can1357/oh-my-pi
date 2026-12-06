@@ -216,6 +216,7 @@ import {
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleHandoff,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleStateEnabled,
 } from "../utils/title-generator";
@@ -367,6 +368,7 @@ import {
 	cfgTuiFullscreenMouse,
 	cfgTuiTextSizing,
 	cfgTuiTight,
+	cfgTuiTitlePrefix,
 	cfgTuiTitleSpinner,
 	cfgMotionResolved,
 	cfgTuiTitleState,
@@ -552,6 +554,7 @@ const cfgLiveUiSettings = combine({
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
 	"tui.titleState": cfgTuiTitleState,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
+	"tui.titlePrefix": cfgTuiTitlePrefix,
 	motion: cfgMotionResolved,
 	"statusLine.preset": cfgStatusLinePreset,
 	"statusLine.leftSegments": cfgStatusLineLeftSegments,
@@ -2086,13 +2089,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => this.shell.host?.replayHistory());
 		});
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
-		// Tern routes link clicks and draws the tray itself: follow it as it comes and goes.
+		// Tern routes link clicks itself: follow it as it comes and goes.
 		this.#effect(() => {
 			this.shell.native();
-			untrack(() => {
-				this.syncExtensionLinks();
-				this.#syncTrayHost();
-			});
+			untrack(() => this.syncExtensionLinks());
+		});
+		// Tern draws the tray itself, and drops `tray` from its features while it cannot (its Agents tray
+		// turned off, a Tern too old for the tray attached): follow it as it comes and goes, so cards that
+		// settled meanwhile are rebuilt when it is back.
+		this.#effect(() => {
+			this.#trayShown();
+			untrack(() => this.#syncTrayHost());
 		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
@@ -2351,6 +2358,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
 		setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
+		setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
 		setTerminalTitleSpinnerInterval(cfgMotionResolved.get(this.settings).titleSpinnerInterval);
 		initProgramStatus({ startupRun: options.startupRun });
 		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
@@ -3607,6 +3615,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncFrameSettings();
 		if (any("tui.titleState")) setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
+		if (any("tui.titlePrefix")) setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
 		if (any("terminal.programStatus")) setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 		if (any("motion")) {
 			setTerminalTitleSpinnerInterval(next.motion.titleSpinnerInterval);
@@ -5254,6 +5263,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			planFilePath: options.planFilePath,
 			planContent,
 			contextPreserved: options.preserveContext === true,
+			tools: this.session.getEnabledToolNames(),
 		});
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.

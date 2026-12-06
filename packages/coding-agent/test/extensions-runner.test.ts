@@ -108,6 +108,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
+	getSkills: () => [],
+	setSkillHidden: async () => {},
 	...overrides,
 });
 
@@ -3168,6 +3170,96 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+	});
+
+	describe("session.compacting", () => {
+		it("merges preserveData from every handler instead of keeping only the last result (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extA: { version: 1 } } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extB: { version: 2 } } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { extA: { version: 1 }, extB: { version: 2 } } });
+		});
+
+		it("keeps prompt from an earlier handler when a later handler only supplies context (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-prompt.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ prompt: "custom prompt" }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["keep note"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
+		});
+
+		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note A"] }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note B"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ context: ["note A", "note B"] });
+		});
+
+		it("lets a later handler's preserveData value win for a colliding key (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "first", onlyA: true } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "second" } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { shared: "second", onlyA: true } });
 		});
 	});
 });

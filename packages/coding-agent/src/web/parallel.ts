@@ -3,8 +3,7 @@ import type { AgentStorageApi } from "../session/agent-storage";
 import { findCredential } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
-export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1beta/search`;
-export const PARALLEL_BETA_HEADER = "search-extract-2025-10-10";
+export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1/search`;
 
 export interface ParallelUsageItem {
 	name?: string;
