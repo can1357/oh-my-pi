@@ -1407,11 +1407,23 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
+		const firstEventTimeoutMs = 10;
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
+		const fetchMock = captureFetch(() => {
+			const body = new ReadableStream<Uint8Array>(
+				{
+					// Advance only when the SSE parser reads the now-open body, not while
+					// the separate pre-response watchdog still owns the fetch attempt.
+					pull: () => queueMicrotask(() => vi.advanceTimersByTime(firstEventTimeoutMs)),
+				},
+				{ highWaterMark: 0 },
+			);
+			return new Response(body, { headers: { "content-type": "text/event-stream" } });
+		});
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
-			streamFirstEventTimeoutMs: 10,
+			streamFirstEventTimeoutMs: firstEventTimeoutMs,
 		});
 
 		expect(fetchMock.requests).toHaveLength(6);
@@ -1419,6 +1431,7 @@ describe("openai-codex streaming", () => {
 		expect(result.errorMessage).toContain("timed out while waiting for the first event");
 		expect(AIError.is(result.errorId, AIError.Flag.Timeout)).toBe(true);
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+		vi.useRealTimers();
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
