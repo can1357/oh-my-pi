@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels
+- Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels ([#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
