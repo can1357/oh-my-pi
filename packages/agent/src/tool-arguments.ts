@@ -1,4 +1,5 @@
 import { repairToolArgumentsLosslessly, type ToolCall, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentTool } from "./types";
 
 /**
@@ -15,8 +16,9 @@ export type ToolArgumentSource = "parsed" | "payload";
  * Validate a call's arguments against `tool`'s schema, honoring
  * {@link AgentTool.lenientArgValidation}: a lenient tool keeps unknown root
  * keys its closed schema would heal away, and on a schema mismatch receives its
- * arguments with only the lossless repairs applied (alias names, JSON-encoded
- * containers: {@link repairToolArgumentsLosslessly}) and the internal
+ * arguments with only the lossless repairs applied (a missing required argument
+ * filled from a known alias, a string holding one complete JSON array or object
+ * decoded: {@link repairToolArgumentsLosslessly}) and the internal
  * `__parseError`/`__rawJson` sentinels removed. Malformed JSON from a provider
  * stream is never lenient.
  *
@@ -34,9 +36,12 @@ export function validateAgentToolArguments(
 	} catch (error) {
 		const args: unknown = toolCall.arguments;
 		if (!tool.lenientArgValidation) throw error;
-		if (args === null || typeof args !== "object" || Array.isArray(args)) return args as ToolCall["arguments"];
-		if (source === "parsed" && "__parseError" in args) throw error;
-		const fallback = { ...repairToolArgumentsLosslessly(tool, toolCall) };
+		if (source === "parsed" && isRecord(args) && "__parseError" in args) throw error;
+		// A string root can be a double-serialized call, which the repair decodes;
+		// any other non-object arguments reach the tool as sent.
+		const repaired: unknown = repairToolArgumentsLosslessly(tool, toolCall);
+		if (!isRecord(repaired)) return toolCall.arguments;
+		const fallback = { ...repaired };
 		delete fallback.__parseError;
 		delete fallback.__rawJson;
 		return fallback;

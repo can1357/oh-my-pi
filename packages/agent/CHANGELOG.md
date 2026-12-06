@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Tools with `lenientArgValidation` now receive the call's arguments with lossless repairs applied (renamed aliases, JSON-encoded containers decoded) after a failed validation, instead of the raw arguments ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+- Tools with `lenientArgValidation` now receive the call's arguments with lossless repairs applied after a failed validation (a missing required argument filled from another harness's name for it, a string that is one complete JSON array or object decoded, including arguments sent as one JSON string), instead of the raw arguments ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.4] - 2026-12-04
 

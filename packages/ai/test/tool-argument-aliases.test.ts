@@ -1,21 +1,26 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import {
-	repairToolArgumentsLosslessly,
-	type ValidateToolArgumentsOptions,
-	validateToolArguments,
-} from "@oh-my-pi/pi-ai/utils/validation";
+import type { Tool } from "@oh-my-pi/pi-ai/types";
+import { repairToolArgumentsLosslessly, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 
-// The shapes of omp's `write`, `bash`, and replace-mode `edit` parameters.
+// The shapes of omp's `write`, `bash`, replace-mode `edit`, and `todo` parameters.
 const writeShape = type({ path: "string", content: "string" });
 const bashShape = type({ command: "string", "timeout?": "number" });
 const replaceShape = type({ path: "string", old_string: "string", new_string: "string", "replace_all?": "boolean" });
+const todoShape = type({ op: "'init' | 'append'", "phase?": "string", "items?": type("string").array() });
 
-function run(parameters: unknown, args: Record<string, unknown>, options?: ValidateToolArgumentsOptions): unknown {
+function run(parameters: Tool["parameters"], args: Record<string, unknown>): unknown {
 	return validateToolArguments(
-		{ name: "t", description: "", parameters: parameters as never },
+		{ name: "t", description: "", parameters },
 		{ type: "toolCall", id: "call", name: "t", arguments: args },
-		options,
+	);
+}
+
+/** The arguments a `lenientArgValidation` tool receives once its call failed validation. */
+function repair(parameters: Tool["parameters"], args: Record<string, unknown>): unknown {
+	return repairToolArgumentsLosslessly(
+		{ name: "t", description: "", parameters },
+		{ type: "toolCall", id: "call", name: "t", arguments: args },
 	);
 }
 
@@ -23,7 +28,8 @@ function errorOf(fn: () => unknown): string {
 	try {
 		fn();
 	} catch (error) {
-		return (error as Error).message;
+		if (error instanceof Error) return error.message;
+		throw error;
 	}
 	throw new Error("expected a throw");
 }
@@ -47,26 +53,36 @@ describe("cross-harness argument aliases", () => {
 		expect(run(replaceShape, args)).toEqual({ path: "a.ts", old_string: "a", new_string: "b" });
 	});
 
-	it("keeps a supplied path and leaves file_path an unknown key, handled as before", () => {
-		const args = { path: "keep.txt", file_path: "other.txt", content: "x" };
-		// An open schema passes unknown root keys through; a lenient tool keeps the
-		// ones its closed schema would drop, so it can refuse them itself.
-		expect(run(writeShape, args)).toEqual(args);
+	it("fills a missing required path from file and keeps file, which an open schema accepts", () => {
+		// An MCP-style schema: unknown keys allowed.
+		const open = {
+			type: "object",
+			properties: { path: { type: "string" }, content: { type: "string" } },
+			required: ["path", "content"],
+			additionalProperties: true,
+		};
+		expect(run(open, { file: "report", content: "x" })).toEqual({ file: "report", content: "x", path: "report" });
+	});
+
+	it("never overwrites a supplied path with an alias", () => {
 		const closed = {
 			type: "object",
 			properties: { path: { type: "string" }, content: { type: "string" } },
 			required: ["path", "content"],
 			additionalProperties: false,
 		};
-		expect(run(closed, args, { keepUnknownRootKeys: true })).toEqual(args);
-		const message = errorOf(() => run(writeShape, { path: "keep.txt", file_path: "other.txt" }));
-		expect(header(message)).toContain("content must be a string (was missing)");
-		expect(message).toContain('"file_path": "other.txt"');
+		// The closed schema rejects `file_path`, so the call goes through repair.
+		expect(run(closed, { path: "keep.txt", file_path: "other.txt", content: "x" })).toEqual({
+			path: "keep.txt",
+			content: "x",
+		});
 	});
 
-	it("leaves file_path alone for a tool whose own schema declares it", () => {
-		const shape = type({ "path?": "string", "file_path?": "string" });
-		expect(run(shape, { file_path: "a.txt" })).toEqual({ file_path: "a.txt" });
+	it("does not fill path from a file_path the tool's own schema declares", () => {
+		const shape = type({ path: "string", "file_path?": "string" });
+		expect(header(errorOf(() => run(shape, { file_path: "a.txt" })))).toContain(
+			"path must be a string (was missing)",
+		);
 	});
 
 	it("does not choose between two aliases of one parameter", () => {
@@ -78,28 +94,43 @@ describe("cross-harness argument aliases", () => {
 		expect(first).toContain("path must be a string (was missing)");
 	});
 
+	const pathBranch = { type: "object", properties: { path: { type: "string" } }, required: ["path"] };
+	const commandBranch = { type: "object", properties: { command: { type: "string" } }, required: ["command"] };
+	it.each([
+		["path branch first", [pathBranch, commandBranch]],
+		["command branch first", [commandBranch, pathBranch]],
+	])("fills no argument that only a guessed union branch requires (%s)", (_label, anyOf) => {
+		// Filling the first failing branch's requirement would pick the payload by branch order.
+		expect(() => run({ anyOf }, { file: "a.ts", cmd: "ls" })).toThrow("is required");
+	});
+
 	it("lists every expected parameter when a required argument is missing", () => {
 		const message = errorOf(() => run(replaceShape, { path: "a.ts", old_text: "a", replacement: "b" }));
 		expect(header(message)).toContain(
 			"Expected parameters: path (required), old_string (required), new_string (required), replace_all (optional)",
 		);
 	});
+
+	it("labels no parameter optional when a composed constraint can require it", () => {
+		const schema = {
+			type: "object",
+			properties: { path: { type: "string" }, content: { type: "string" } },
+			required: ["content"],
+			allOf: [{ required: ["path"] }],
+		};
+		const message = header(errorOf(() => run(schema, { content: "x" })));
+		expect(message).toContain("path: is required");
+		expect(message).toContain("Expected parameters: path, content (required)");
+	});
 });
 
 describe("JSON-encoded containers", () => {
-	const todoShape = type({ op: "'init' | 'append'", "phase?": "string", "items?": type("string").array() });
-
 	it("decodes a JSON array string where the schema expects an array", () => {
 		expect(run(todoShape, { op: "append", phase: "P", items: '["a","b"]' })).toEqual({
 			op: "append",
 			phase: "P",
 			items: ["a", "b"],
 		});
-	});
-
-	it("keeps a JSON-looking string where the schema expects a string", () => {
-		const args = { path: "list.json", content: '["a","b"]' };
-		expect(run(writeShape, args)).toEqual(args);
 	});
 
 	it("repairs losslessly for arguments that skip validation, leaving every other value as sent", () => {
@@ -111,16 +142,23 @@ describe("JSON-encoded containers", () => {
 			"limit?": "number",
 		});
 		// `op` is missing, so validation fails; a lenient tool still gets these repairs.
-		const args = { file_path: "a.md", items: '["x"]', meta: '["not an object"]', limit: "5" };
-		const repaired = repairToolArgumentsLosslessly(
-			{ name: "t", description: "", parameters },
-			{ type: "toolCall", id: "call", name: "t", arguments: args },
-		);
-		expect(repaired).toEqual({
+		expect(repair(parameters, { file_path: "a.md", items: '["x"]', meta: '["not an object"]', limit: "5" })).toEqual({
+			file_path: "a.md",
 			path: "a.md",
 			items: ["x"],
 			meta: '["not an object"]',
 			limit: "5",
 		});
+	});
+
+	const arrayBranch = { type: "object", properties: { value: { type: "array" } }, required: ["a"] };
+	const stringBranch = { type: "object", properties: { value: { type: "string" } }, required: ["b"] };
+	it.each([
+		["array branch first", [arrayBranch, stringBranch]],
+		["string branch first", [stringBranch, arrayBranch]],
+	])("repairs what the schema itself reports but not a guessed union branch (%s)", (_label, anyOf) => {
+		// `items` is the schema's own array; `value` is an array in one branch only, and neither branch validates.
+		const schema = { type: "object", properties: { items: { type: "array" } }, anyOf };
+		expect(repair(schema, { items: '["x"]', value: "[]" })).toEqual({ items: ["x"], value: "[]" });
 	});
 });
