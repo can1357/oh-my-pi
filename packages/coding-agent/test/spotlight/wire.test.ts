@@ -29,6 +29,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { DEFAULT_SPOTLIGHT_URL } from "@oh-my-pi/pi-wire";
 import { mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -106,6 +107,37 @@ async function scoreOnce(client: SpotlightClient) {
 		usage: scorer.usage,
 	};
 }
+
+it("uses distinct credentials for the fixed Spotlight origin and an explicit gateway", async () => {
+	const cloudKey = Bun.env.STENCIL_CLOUD_API_KEY;
+	const genericKey = Bun.env.STENCIL_API_KEY;
+	const sent: [string, string | null][] = [];
+	const reply = fakeSpotlight({ score: () => 0.5 });
+	const capture = (async (input: string | URL | Request, init?: RequestInit) => {
+		sent.push([String(input), new Headers(init?.headers).get("authorization")]);
+		return reply(input, init);
+	}) as typeof fetch;
+	const gatewayUrl = "https://gateway.test/v1/spotlight";
+	const cloud = new SpotlightClient({ timeoutMs: 2_000, fetch: capture });
+	const gateway = new SpotlightClient({ url: gatewayUrl, timeoutMs: 2_000, fetch: capture });
+	try {
+		Bun.env.STENCIL_CLOUD_API_KEY = "public-spotlight-key";
+		Bun.env.STENCIL_API_KEY = "private-gateway-key";
+		expect((await scoreOnce(cloud)).scores).toEqual([0.5]);
+		expect((await scoreOnce(gateway)).scores).toEqual([0.5]);
+		expect(sent).toEqual([
+			[DEFAULT_SPOTLIGHT_URL, "Bearer public-spotlight-key"],
+			[gatewayUrl, "Bearer private-gateway-key"],
+		]);
+	} finally {
+		cloud.close();
+		gateway.close();
+		if (cloudKey === undefined) delete Bun.env.STENCIL_CLOUD_API_KEY;
+		else Bun.env.STENCIL_CLOUD_API_KEY = cloudKey;
+		if (genericKey === undefined) delete Bun.env.STENCIL_API_KEY;
+		else Bun.env.STENCIL_API_KEY = genericKey;
+	}
+});
 
 /** A tool session with the experiment on, shaping the tools `shares.tools` names (default all). */
 async function experimentSession(
