@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+
 ### Changed
 
 - Sessions whose `hashline` edits keep failing (3 in a row, or more than a quarter of the last 8, counted in the order the model made the calls) now switch the `edit` tool to the replace format for the rest of the session, together with the system prompt; `PI_EDIT_VARIANT`, `PI_STRICT_EDIT_MODE` and `edit.modelVariants` keep hashline ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
