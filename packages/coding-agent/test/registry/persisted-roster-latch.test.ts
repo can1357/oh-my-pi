@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -308,46 +308,40 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 			timestamp: "2026-08-25T10:00:03.000Z",
 			message: { role: "user", content: [{ type: "text", text: "x".repeat(length) }] },
 		});
-	const FILLER = filler(256 * 1024);
+	const HEADER_LINE = `${header("main")}\n`;
+	/** Filler text that starts the line after it 32 bytes before the end of the scan's first 1 MiB read. */
+	const FILLER_TEXT = 1024 * 1024 - 32 - HEADER_LINE.length - filler(0).length - 1;
 
-	/** Bytes read from `file` through `Bun.file` streams and `fs.promises` handles. */
-	function countReads(file: string): () => number {
-		let bytes = 0;
-		const realFile = Bun.file;
-		vi.spyOn(Bun, "file").mockImplementation(((target: string, options?: BlobPropertyBag) => {
-			const blob = realFile(target, options);
-			if (target !== file) return blob;
-			const stream = blob.stream.bind(blob);
-			blob.stream = () =>
-				stream().pipeThrough(
-					new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
-						transform(chunk, out) {
-							bytes += chunk.byteLength;
-							out.enqueue(chunk);
-						},
-					}),
-				);
-			return blob;
-		}) as typeof Bun.file);
+	/** Reads of `file`: `Bun.file` opens (the stream visitor reads a file whole) and bytes read through `fs.promises` handles. */
+	function watchReads(file: string) {
+		const bunFiles = vi.spyOn(Bun, "file");
+		const handleReads: Mock<fs.promises.FileHandle["read"]>[] = [];
 		const realOpen = fsp.open;
-		vi.spyOn(fs.promises, "open").mockImplementation((async (target: fs.PathLike, flags?: string) => {
-			const handle = await realOpen(target, flags);
-			if (target !== file) return handle;
-			const read = handle.read.bind(handle);
-			handle.read = (async (...args: Parameters<typeof read>) => {
-				const result = await read(...args);
-				bytes += result.bytesRead;
-				return result;
-			}) as typeof handle.read;
+		vi.spyOn(fs.promises, "open").mockImplementation(async (target, flags, mode) => {
+			const handle = await realOpen(target, flags, mode);
+			if (target === file) handleReads.push(vi.spyOn(handle, "read"));
 			return handle;
-		}) as typeof fsp.open);
-		return () => bytes;
+		});
+		return {
+			bunFiles,
+			handleBytes: async () => {
+				let bytes = 0;
+				for (const read of handleReads) {
+					for (const result of read.mock.results) {
+						const value: unknown = await result.value;
+						if (value && typeof value === "object" && "bytesRead" in value && typeof value.bytesRead === "number")
+							bytes += value.bytesRead;
+					}
+				}
+				return bytes;
+			},
+		};
 	}
 
-	/** A root with one Vibe child and a live `Worker` the first scan records as this root's, already scanned. */
+	/** A root whose Vibe spawn record crosses a read boundary, and a live `Worker` the first scan records as this root's, already scanned. */
 	async function scannedRoot() {
 		const r = await roster({
-			"main.jsonl": `${header("main")}\n${vibeSpawn("EarlyVibe")}\n${FILLER}\n`,
+			"main.jsonl": `${HEADER_LINE}${filler(FILLER_TEXT)}\n${vibeSpawn("EarlyVibe")}\n`,
 			"main/Worker.jsonl": transcript(),
 			"main/EarlyVibe.jsonl": transcript(),
 		});
@@ -368,8 +362,10 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 
 	it("reads only what the root appended when a finished subagent's refresh rescans it", async () => {
 		const r = await scannedRoot();
-		await fsp.appendFile(r.at("main.jsonl"), `${vibeSpawn("LateVibe")}\n`);
-		const rootReads = countReads(r.at("main.jsonl"));
+		// JSON may spell the tag with escapes; the session loader reads it as the same tag.
+		const escaped = vibeSpawn("LateVibe").replace("vibe-session-lifecycle", "vibe\\u002dsession-lifecycle");
+		await fsp.appendFile(r.at("main.jsonl"), `${escaped}\n`);
+		const reads = watchReads(r.at("main.jsonl"));
 		// The one-shot worker finishes: the next refresh rescans the root's tree to park its transcript.
 		r.registry.unregister("Worker");
 		await r.ensure("main.jsonl");
@@ -378,7 +374,8 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 		expect(r.registry.get("Worker")?.status).toBe("parked");
 		expect(r.registry.get("EarlyVibe")).toBeUndefined();
 		expect(r.registry.get("LateVibe")).toBeUndefined();
-		expect(rootReads()).toBeLessThan(FILLER.length);
+		expect(reads.bunFiles).not.toHaveBeenCalledWith(r.at("main.jsonl"));
+		expect(await reads.handleBytes()).toBeLessThan(FILLER_TEXT);
 	});
 
 	it("reads a root replaced by a rename afresh", async () => {
@@ -388,7 +385,7 @@ describe("persisted roster refresh of the root's Vibe children", () => {
 		const staged = r.at("main.jsonl.tmp");
 		await Bun.write(
 			staged,
-			`${header("main")}\n${vibeSpawn("EarlyVibe")}\n${late}\n${filler(256 * 1024 - late.length - 1)}\n`,
+			`${HEADER_LINE}${late}\n${filler(FILLER_TEXT - late.length - 1)}\n${vibeSpawn("EarlyVibe")}\n`,
 		);
 		await fsp.rename(staged, r.at("main.jsonl"));
 		r.registry.unregister("Worker");
