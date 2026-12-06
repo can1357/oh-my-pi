@@ -1,5 +1,5 @@
 /**
- * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`, `omp dry-balance`).
+ * Shared plumbing for the benchmark-style CLI commands.
  *
  * Owns the three pieces every benchmark command needs before it can talk to a
  * provider: the auth/settings/model-registry runtime, selector → model
@@ -26,6 +26,7 @@ import type { ApiKeyResolverModel } from "../config/api-key-resolver";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, getModelMatchPreferences, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
@@ -50,24 +51,98 @@ export function resolveBenchOutput(deps: BenchOutputDeps): Required<BenchOutputD
 	};
 }
 
+/** Build stdout/stderr {@link LiveBoardOutput} adapters bound to `deps`, disabling TTY chrome in `--json` mode. */
+export function createBenchBoardOutputs(
+	deps: BenchOutputDeps & { stdoutIsTTY?: boolean },
+	json: boolean,
+): {
+	stdout: LiveBoardOutput;
+	stderr: LiveBoardOutput;
+	writeStdout: (text: string) => void;
+	writeStderr: (text: string) => void;
+	setExitCode: (code: number) => void;
+} {
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
+	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
+	const stdout: LiveBoardOutput = {
+		isTTY: interactive && !json,
+		get columns() {
+			return process.stdout.columns;
+		},
+		get rows() {
+			return process.stdout.rows;
+		},
+		write(text: string): boolean {
+			writeStdout(text);
+			return true;
+		},
+	};
+	const stderr: LiveBoardOutput = {
+		write(text: string): boolean {
+			writeStderr(text);
+			return true;
+		},
+	};
+	return { stdout, stderr, writeStdout, writeStderr, setExitCode };
+}
+
+/** Compact USD cost formatter shared by benchmark boards and scoreboards. */
+export function formatBenchCost(cost: number): string {
+	return `$${cost >= 0.095 ? cost.toFixed(2) : cost.toFixed(3)}`;
+}
+
+/** Read a positive-integer benchmark flag or its default. */
+export function normalizePositiveInteger(name: string, value: number | undefined, fallback: number): number {
+	if (value === undefined) return fallback;
+	if (!Number.isInteger(value) || value <= 0) {
+		throw new Error(`Expected --${name} to be a positive integer, got ${value}`);
+	}
+	return value;
+}
+
+/** Clamp a requested output budget to the model's limit, when known. */
+export function benchMaxTokens(model: Model<Api>, maxTokens: number): number {
+	return model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
+		? Math.min(maxTokens, model.maxTokens)
+		: maxTokens;
+}
+
+/** Run indexed benchmark work with bounded concurrency, returning results in input order. */
+export async function runWithConcurrency<T>(
+	count: number,
+	concurrency: number,
+	run: (index: number) => Promise<T>,
+): Promise<T[]> {
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const results = new Array<T>(count);
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		while (next < count) {
+			const index = next++;
+			results[index] = await run(index);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(count, concurrency) }, worker));
+	return results;
+}
+
 /** Outcome of {@link drainBenchStream}: the final message and when its first token arrived, or the error text. */
 export type DrainedBenchStream =
 	| { ok: true; message: AssistantMessage; firstTokenAt: number | undefined }
 	| { ok: false; error: string };
 
 /**
- * Drains a benchmark request `stream`, stamping `now()` at the first event `isFirstToken` accepts. A stream error
- * event or an errored final message fails the run.
+ * Drains a benchmark stream, optionally timing the first matching event. Stream and final-message errors fail the run.
  */
 export async function drainBenchStream(
 	stream: AssistantMessageEventStream,
 	now: () => number,
-	isFirstToken: (event: AssistantMessageEvent) => boolean,
+	isFirstToken?: (event: AssistantMessageEvent) => boolean,
 ): Promise<DrainedBenchStream> {
 	let firstTokenAt: number | undefined;
 	let message: AssistantMessage | undefined;
 	for await (const event of stream) {
-		if (firstTokenAt === undefined && isFirstToken(event)) {
+		if (firstTokenAt === undefined && isFirstToken?.(event)) {
 			firstTokenAt = now();
 		}
 		if (event.type === "error") {

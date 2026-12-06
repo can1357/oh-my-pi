@@ -198,7 +198,7 @@ describe("grant choices in the prompt", () => {
 		fs.mkdirSync(dir);
 		const tool: AgentTool = { ...pathTool("read", "read", dir), approvalCacheTargets: () => targets(dir) };
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, tool, {}, { grants: true });
+		await requestApproval(ui, tool, {}, { grants: true, broker: null });
 		expect(prompts[0]!.grants?.map(grant => grant.scope)).toEqual(scopes);
 	});
 
@@ -209,7 +209,12 @@ describe("grant choices in the prompt", () => {
 		fs.writeFileSync(path.join(desktop, "notes.txt"), "x");
 		fs.writeFileSync(path.join(desktop, "alpha.txt"), "x");
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, pathTool("read", "read", desktop), { path: "notes.txt" }, { grants: true });
+		await requestApproval(
+			ui,
+			pathTool("read", "read", desktop),
+			{ path: "notes.txt" },
+			{ grants: true, broker: null },
+		);
 		const label = shortenPath(approvalDirectoryKey(desktop).replace(/[\\/]+$/, ""));
 		expect(prompts[0]!.grants).toEqual([
 			{ scope: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
@@ -235,7 +240,12 @@ describe("grant choices in the prompt", () => {
 			names.push(name);
 		}
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, pathTool("write", "write", huge), { path: "entry-000.txt" }, { grants: true });
+		await requestApproval(
+			ui,
+			pathTool("write", "write", huge),
+			{ path: "entry-000.txt" },
+			{ grants: true, broker: null },
+		);
 		const compact = prompts[0]!.compact.split("\n");
 		expect(compact[1]).toContain("200+ entries");
 		expect(compact.at(-1)).toBe("  … 196 more");
@@ -259,13 +269,14 @@ describe("grant choices in the prompt", () => {
 		const write = pathTool("write", "write", agentDir);
 		const options: string[][] = [];
 		const select = { select: async (_title: string, choices: string[]) => (options.push(choices), choices[0]) };
-		expect(await requestApproval(select, write, { path: "a.txt" })).toBe("once");
+		expect((await requestApproval(select, write, { path: "a.txt" }, { broker: null })).answer).toBe("once");
 		expect(options[0]).toEqual(["Approve", "Deny"]);
 
-		const answer = await requestApproval(
+		const { answer } = await requestApproval(
 			{ select: async () => undefined, approve: async () => ({ grant: "folder", always: true }) as const },
 			write,
 			{ path: "a.txt" },
+			{ broker: null },
 		);
 		expect(answer).toBe("deny");
 	});
@@ -276,15 +287,11 @@ describe("grant choices in the prompt", () => {
 		const pick = (label: string) => ({
 			select: async (_title: string, choices: string[]) => choices.find(c => c.startsWith(label)),
 		});
-		expect(await requestApproval(pick("Always Approve File"), write, { path: "a.txt" }, { grants: true })).toEqual({
-			grant: "target",
-			always: true,
-		});
-		expect(await requestApproval(pick("Approve Directory"), write, { path: "a.txt" }, { grants: true })).toEqual({
-			grant: "folder",
-			always: false,
-		});
-		expect(await requestApproval(pick("Approve Once"), write, { path: "a.txt" }, { grants: true })).toBe("once");
+		const pickAnswer = async (label: string) =>
+			(await requestApproval(pick(label), write, { path: "a.txt" }, { grants: true, broker: null })).answer;
+		expect(await pickAnswer("Always Approve File")).toEqual({ grant: "target", always: true });
+		expect(await pickAnswer("Approve Directory")).toEqual({ grant: "folder", always: false });
+		expect(await pickAnswer("Approve Once")).toBe("once");
 	});
 });
 

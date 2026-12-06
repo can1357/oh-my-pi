@@ -263,6 +263,7 @@ describe("TanCommandController", () => {
 			harness.parentArtifactsDir,
 			undefined,
 			{
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile,
@@ -329,6 +330,19 @@ describe("TanCommandController", () => {
 		await Bun.write(path.join(harness.parentArtifactsDir, "SwiftFalcon.jsonl"), "");
 		expect(await new TanCommandController(harness.ctx).start("write the release note")).toBe(true);
 		expect(harness.agentId).toBe("SwiftFalcon-2");
+	});
+
+	it("never names the clone after the local:// root, so a failed start keeps the root's files", async () => {
+		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("local");
+		const harness = createContext();
+		const planPath = path.join(harness.parentArtifactsDir, "local", "PLAN.md");
+		await Bun.write(planPath, "the plan");
+		harness.fork.mockRejectedValue(new Error("fork failed"));
+		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBe(false);
+		expect(harness.ctx.showError).toHaveBeenCalledWith("fork failed");
+		expect(await Bun.file(planPath).exists()).toBe(true);
+		expect(await Bun.file(planPath).text()).toBe("the plan");
+		expect(harness.fork.mock.calls[0]?.[4]?.sessionFile).toBe(path.join(harness.parentArtifactsDir, "local-2.jsonl"));
 	});
 
 	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
