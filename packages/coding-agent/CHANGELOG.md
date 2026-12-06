@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
+- Fixed the eval `commit` docs listing `head` among the fields `commit()` returns, which names the new commit `sha` ([#21979](https://github.com/can1357/oh-my-pi/pull/21979) by [@alphastorm](https://github.com/alphastorm))
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
 
 
