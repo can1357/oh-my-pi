@@ -657,10 +657,10 @@ const routes: Record<StopRoute, Case> = {
 				answer,
 			);
 			await prompt(f);
-			expect(f.session.getLastAssistantMessage()).toMatchObject({
-				stopReason: "error",
-				content: expect.arrayContaining([expect.objectContaining({ type: "toolCall" })]),
-			});
+			// No asymmetric matcher in toMatchObject here: Bun writes it into the received object, the session's own message.
+			const last = f.session.getLastAssistantMessage();
+			expect(last?.stopReason).toBe("error");
+			expect(last?.content.some(block => block.type === "toolCall")).toBe(true);
 			await verifyRefused(f, answer, 1);
 		},
 	},
@@ -975,7 +975,10 @@ it("trailing tool call with a scheduled compaction continuation settles as conti
 		event =>
 			event.type === "message_end" && event.message.role === "assistant" && event.message.stopReason === "error",
 	);
-	expect(failedReply).toMatchObject({ message: { content: expect.arrayContaining([toolCall]) } });
+	if (failedReply?.type !== "message_end" || failedReply.message.role !== "assistant") {
+		throw new Error("Expected the failed reply's message_end");
+	}
+	expect(failedReply.message.content).toContainEqual(toolCall);
 	expect(f.events).toEqual([
 		expect.objectContaining({ kind: "end", willContinue: true, awaitingAsyncWork: false }),
 		stop(FOLLOW_UP),
