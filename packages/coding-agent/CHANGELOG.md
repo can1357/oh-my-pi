@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 - A queued message no longer backgrounds a `bash` run while a tool command in it waits on the user's `propose` verdict, so the turn no longer ends with the plan undecided ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.7] - 2026-12-06
