@@ -1281,7 +1281,11 @@ impl<'e, 'c> Expander<'e, 'c> {
 						if let Some((start, end)) = slice_bounds(chars.len(), off, len) {
 							Val::Str(BString::from(chars[start..end].iter().collect::<String>()))
 						} else {
-							if len.is_some_and(|count| count < 0) {
+							// Bash checks whether the offset is in range before
+							// diagnosing a negative end relative to that offset.
+							if off.unsigned_abs() <= chars.len() as u64
+								&& len.is_some_and(|count| count < 0)
+							{
 								return Err(negative());
 							}
 							Val::Str(BString::default())
@@ -4310,6 +4314,26 @@ mod tests {
 		assert_eq!(slice_bounds(5, -2, None), Some((3, 5)));
 		assert_eq!(slice_bounds(5, 1, Some(-1)), Some((1, 4)));
 		assert_eq!(slice_bounds(5, 9, None), None);
+	}
+
+	#[test]
+	fn negative_substring_length_is_checked_only_for_in_range_offsets() {
+		use crate::testkit::{FakeHost, Fault, run_script};
+
+		let output = run_script(
+			FakeHost::new(),
+			br#"x=''; printf '<%s>\n' "${x:3:-3}"
+x=ab; printf '<%s>\n' "${x:5:-3}" "${x: -5:-3}""#,
+			&[],
+			Fault::None,
+		);
+		assert_eq!(output.status, 0);
+		assert_eq!(output.stdout, b"<>\n<>\n<>\n");
+
+		let output =
+			run_script(FakeHost::new(), br#"x=ab; printf '<%s>\n' "${x:2:-3}""#, &[], Fault::None);
+		assert_eq!(output.status, 1);
+		assert!(output.stderr.ends_with(b"substring expression < 0\n"));
 	}
 
 	/// The regex text of an `=~` operand made of `(text, quoted)` pieces.
