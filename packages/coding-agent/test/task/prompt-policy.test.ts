@@ -19,6 +19,8 @@ describe("effectiveDelegationBias", () => {
 		expect(effectiveDelegationBias(full, Settings.isolated({ modelRoles: { smol: "openai/gpt-4o" } }))).toBe(
 			"restrained",
 		);
+		// By its bare id, in any case.
+		expect(effectiveDelegationBias(full, Settings.isolated({ modelRoles: { smol: "GPT-4o" } }))).toBe("restrained");
 		// Through a role alias and with a thinking selector.
 		const viaDefault = Settings.isolated({ modelRoles: { default: "openai/gpt-4o", smol: "@default:low" } });
 		expect(effectiveDelegationBias(full, viaDefault)).toBe("restrained");
@@ -27,6 +29,23 @@ describe("effectiveDelegationBias", () => {
 	it("keeps the catalog bias when smol names a distinct model", () => {
 		const settings = Settings.isolated({ modelRoles: { smol: "openai/gpt-4o-mini" } });
 		expect(effectiveDelegationBias(full, settings)).toBe(resolveDelegationBias(full));
+	});
+
+	it("keeps the catalog bias when smol only fuzzy-matches the active model", () => {
+		// `gpt-4o` is a substring of the active `gpt-4o-mini`, but dispatch takes the exact `gpt-4o` match.
+		const mini = getBundledModel("openai", "gpt-4o-mini");
+		expect(resolveDelegationBias(mini)).toBe("balanced");
+		expect(effectiveDelegationBias(mini, Settings.isolated({ modelRoles: { smol: "gpt-4o" } }))).toBe("balanced");
+	});
+
+	it("keeps the catalog bias when a thinking suffix completes a literal model id", () => {
+		// `nanogpt/coding-router:low` is a catalog model of its own, not the router at low effort.
+		const router = getBundledModel("nanogpt", "nanogpt/coding-router");
+		expect(resolveDelegationBias(router)).toBe("balanced");
+		const sameRouter = Settings.isolated({ modelRoles: { smol: "nanogpt/nanogpt/coding-router" } });
+		expect(effectiveDelegationBias(router, sameRouter)).toBe("restrained");
+		const lowTier = Settings.isolated({ modelRoles: { smol: "nanogpt/nanogpt/coding-router:low" } });
+		expect(effectiveDelegationBias(router, lowTier)).toBe("balanced");
 	});
 
 	it("never relaxes a catalog bias that is already more restrained", () => {

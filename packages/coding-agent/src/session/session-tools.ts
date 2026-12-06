@@ -1,13 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { DelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
-import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
@@ -451,6 +452,18 @@ interface PromptRoster {
 	readonly toolCommands: ToolCommandState | undefined;
 }
 
+/**
+ * Delegation tier a base prompt render reads (`sessionDelegationBias`), with the inputs
+ * `effectiveDelegationBias` derives it from, captured before the render.
+ */
+interface PromptDelegation {
+	readonly model: Model | undefined;
+	/** The `modelRoles` value, compared by identity: every role edit replaces it. */
+	readonly modelRoles: unknown;
+	/** `undefined` without a model: the render then uses its `balanced` default, which no role edit changes. */
+	readonly bias: DelegationBias | undefined;
+}
+
 interface PendingNoticePreview<T> {
 	notice: CustomMessage<T> | undefined;
 	/**
@@ -574,6 +587,11 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#promptModelKey: string | undefined;
+	/**
+	 * Delegation tier the base prompt rendered, with its inputs; `undefined` while unknown, after a role edit
+	 * or model switch landed during that render.
+	 */
+	#promptDelegation: PromptDelegation | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
 	/** `systemPromptTemplates` path selected for the model the base prompt was rendered for. */
@@ -684,6 +702,7 @@ export class SessionTools {
 		this.#promptSurface = this.#derivePromptSurface();
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
 		this.#promptModelKey = this.#currentPromptModelKey();
+		this.#promptDelegation = this.#capturePromptDelegation();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 		this.#promptTemplate = this.#currentPromptTemplate();
 	}
@@ -1309,6 +1328,28 @@ export class SessionTools {
 		return `${delegationBias}|inline-descriptors:${this.#currentInlineDescriptors()}`;
 	}
 
+	/** Delegation tier a prompt render is about to read, with its inputs; see {@link #settledPromptDelegation}. */
+	#capturePromptDelegation(): PromptDelegation {
+		const model = this.#host.model();
+		const settings = this.#host.settings;
+		return {
+			model,
+			modelRoles: cfgModelRoles.get(settings),
+			bias: model && effectiveDelegationBias(model, settings),
+		};
+	}
+
+	/**
+	 * `captured` when it still describes the render being committed; `undefined` when a role edit or model
+	 * switch landed while the render awaited its inputs, so it may have read either side. A role edit queues
+	 * a role sync behind that render, which then rebuilds (see {@link syncAfterModelRolesChange}).
+	 */
+	#settledPromptDelegation(captured: PromptDelegation): PromptDelegation | undefined {
+		const settled =
+			this.#host.model() === captured.model && cfgModelRoles.get(this.#host.settings) === captured.modelRoles;
+		return settled ? captured : undefined;
+	}
+
 	/**
 	 * Rebuilds model-dependent tool prompts after a model change.
 	 *
@@ -1336,15 +1377,26 @@ export class SessionTools {
 		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
 		if (editModeChanged || modelChanged || templateChanged) {
 			await this.refreshBaseSystemPrompt();
+		} else if (this.#promptDelegation) {
+			// The kept prompt already renders this model's tier, so later role edits follow this model.
+			this.#promptDelegation = this.#capturePromptDelegation();
 		}
 	}
 
 	/**
-	 * Rebuilds the base prompt after a `modelRoles` edit changed the delegation bias it rendered:
-	 * the `smol` role gained or lost a model distinct from the active one.
+	 * Rebuilds the base prompt after a `modelRoles` edit changed the delegation tier it rendered: the `smol`
+	 * role gained or lost a model distinct from the one the prompt was rendered for. The check runs in the
+	 * registry mutation queue, after any render the edit raced, and compares that tier alone: a retry
+	 * fallback keeps the previous model's prompt (see {@link syncAfterModelChange}), which a role edit
+	 * that leaves its tier alone must not rewrite.
 	 */
-	async syncAfterModelRolesChange(): Promise<void> {
-		if (this.#currentPromptModelKey() !== this.#promptModelKey) await this.refreshBaseSystemPrompt();
+	syncAfterModelRolesChange(): Promise<void> {
+		return this.runToolRegistryMutation(async () => {
+			const rendered = this.#promptDelegation;
+			const model = rendered?.model;
+			if (rendered && rendered.bias === (model && effectiveDelegationBias(model, this.#host.settings))) return;
+			await this.refreshBaseSystemPrompt();
+		});
 	}
 
 	/** Enabled MCP tools in their current presentation partition. */
@@ -1818,6 +1870,8 @@ export class SessionTools {
 		let candidateSurface: PromptSurface | undefined;
 		/** Live MCP instructions or routes differ from the committed prompt's and ride notices instead. */
 		let mcpHeld = false;
+		/** Delegation inputs the render below reads; checked again at commit. */
+		const delegation = this.#capturePromptDelegation();
 		try {
 			if (this.#rebuildSystemPrompt) {
 				// Local alias: closures below cannot observe the field narrowing.
@@ -1933,6 +1987,7 @@ export class SessionTools {
 			this.#lastAppliedToolSignature = rebuiltSignature;
 			this.#recordPromptRoster(validToolNames);
 			this.#promptModelKey = this.#currentPromptModelKey();
+			this.#promptDelegation = this.#settledPromptDelegation(delegation);
 			this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 			this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 			this.#promptTemplate = this.#currentPromptTemplate();
@@ -2978,6 +3033,7 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner.
 		const candidate = this.#derivePromptSurface();
+		const delegation = this.#capturePromptDelegation();
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(activeToolNames, this.#toolRegistry, this.#toolCommands),
 		);
@@ -3017,6 +3073,7 @@ export class SessionTools {
 				this.#basePromptReflectsRosterDelta = true;
 				this.#pendingToolRosterDeltaAfterBase = undefined;
 				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#promptDelegation = this.#settledPromptDelegation(delegation);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
@@ -3041,6 +3098,7 @@ export class SessionTools {
 		isCurrent: (() => boolean) | undefined,
 	): Promise<SystemPromptPreparation | undefined> {
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
+		const delegation = this.#capturePromptDelegation();
 		const candidate: PromptSurface = {
 			...this.#derivePromptSurface(),
 			findHintVisible: roster.toolNames.includes("find"),
@@ -3063,6 +3121,7 @@ export class SessionTools {
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#promptDelegation = this.#settledPromptDelegation(delegation);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				return true;

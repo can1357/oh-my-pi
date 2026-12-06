@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The `task` tool now uses restrained delegation guidance when no `smol` model distinct from the active model is configured, so subagents stop paying cold-cache prefill on the same model ([#21970](https://github.com/can1357/oh-my-pi/pull/21970) by [@abilliontokens](https://github.com/abilliontokens))
+- Sessions whose `smol` role is unset or names the active model now get restrained delegation guidance, a reduced nudge to delegate, since their `@smol` subagents may rerun the session's own model ([#21970](https://github.com/can1357/oh-my-pi/pull/21970) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

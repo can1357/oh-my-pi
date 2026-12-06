@@ -1,8 +1,10 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { DELEGATION_BIASES } from "@oh-my-pi/pi-catalog/compat/axes";
 import { type DelegationBias, resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ToolSession } from "..";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
+import { formatModelString, resolveConfiguredModelPatterns } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { cfgModelRoles } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 
@@ -16,10 +18,31 @@ const SAME_MODEL_SUBAGENT_BIAS: DelegationBias = "restrained";
 /** Last answer per active model, valid while the `modelRoles` value keeps its identity. */
 const smolProbeCache = new WeakMap<Model, { modelRoles: unknown; distinct: boolean }>();
 
+/** Whether `selector` is `model`'s `provider/id` or bare id, in any case (the matcher's exact phases ignore case). */
+function isModelIdentity(selector: string, model: Model): boolean {
+	const lower = selector.toLowerCase();
+	return lower === model.id.toLowerCase() || lower === formatModelString(model).toLowerCase();
+}
+
 /**
- * Whether `smol` names a model other than `model`, from settings alone: tool
- * descriptions read this on every render and the session computes it at
- * startup, so it must not compose the model catalog or touch its caches.
+ * Whether `selector` names `model` itself: its exact identity, optionally with
+ * a `:<level>` thinking selector. A substring or fuzzy match never counts:
+ * dispatch resolves those against every available model and can pick another
+ * (`gpt-4o` while `gpt-4o-mini` is active).
+ */
+function namesModel(selector: string, model: Model): boolean {
+	if (isModelIdentity(selector, model)) return true;
+	const { base, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	if (level === undefined || !isModelIdentity(base, model)) return false;
+	// Dispatch takes a literal id over a thinking selector: `nanogpt/coding-router:low` is a model of its own.
+	return !getBundledModel(model.provider, `${model.id}:${level}`);
+}
+
+/**
+ * Whether `smol` names a model other than `model`, from settings and the
+ * bundled catalog alone: tool descriptions read this on every render and the
+ * session computes it at startup, so it must not compose the session's model
+ * registry (catalog and auth I/O) or touch its caches.
  */
 function hasDistinctSmolModel(model: Model, settings: Settings): boolean {
 	const modelRoles = cfgModelRoles.get(settings);
@@ -31,10 +54,10 @@ function hasDistinctSmolModel(model: Model, settings: Settings): boolean {
 	if (settings.getModelRole("smol")?.trim()) {
 		// The role's first concrete pattern, after alias expansion (`@default`, nested roles).
 		const pattern = resolveConfiguredModelPatterns("@smol", settings)[0];
-		// It names another model unless it matches the active one. An unmatched
-		// pattern may name an unavailable model, but that is not known without the
-		// catalog, so the catalog bias stands.
-		distinct = pattern !== undefined && resolveModelRoleValue(pattern, [model]).model === undefined;
+		// Anything but `model` itself counts as distinct: a pattern naming another
+		// model may name an unavailable one, and a fuzzy pattern resolves against
+		// models only the registry knows, so the catalog bias stands.
+		distinct = pattern !== undefined && !namesModel(pattern, model);
 	}
 	smolProbeCache.set(model, { modelRoles, distinct });
 	return distinct;
