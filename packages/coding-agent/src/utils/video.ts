@@ -417,7 +417,9 @@ export async function transcodeVideoToFile(
 				"-i",
 				absolutePath,
 				"-vf",
-				`fps=1,scale=-2:'min(${height},ih)'`,
+				// yuv420p needs even dimensions: an odd source height below the cap is rounded down, and `-2` keeps the
+				// derived width even.
+				`fps=1,scale=-2:'trunc(min(${height},ih)/2)*2'`,
 				"-c:v",
 				"libx264",
 				"-preset",
