@@ -2183,16 +2183,14 @@ export async function runRootCommand(
 		}
 		// A print run has no reader for a todo list: it only costs calls. Off only while nothing configures
 		// `todo.enabled`, and kept when `--tools` names it or prewalk is asked for. Decided here, after a resumed
-		// session's project is adopted, so that project's settings count.
-		if (
-			!isInteractive &&
-			!isProtocolMode &&
-			!parsedArgs.tools?.includes("todo") &&
-			!cfgTodoEnabled.isConfigured(settingsInstance) &&
-			!prewalkRequested(parsedArgs, settingsInstance)
-		) {
-			cfgTodoEnabled.override(settingsInstance, false);
-		}
+		// session's project is adopted, so that project's settings count. Only the main session's tools change:
+		// subagents inherit these settings, so one armed for prewalk keeps `todo` for its plan step.
+		const enableTodo =
+			isInteractive ||
+			isProtocolMode ||
+			parsedArgs.tools?.includes("todo") === true ||
+			cfgTodoEnabled.isConfigured(settingsInstance) ||
+			prewalkRequested(parsedArgs, settingsInstance);
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
 			const options = await logger.time(
 				"buildSessionOptions",
@@ -2213,6 +2211,7 @@ export async function runRootCommand(
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
 				printMode: !isInteractive && !isProtocolMode,
+				enableTodo,
 				autoTitle: isInteractive,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,

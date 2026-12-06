@@ -5,8 +5,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const STOP = "stop after the first session";
 
@@ -83,6 +86,53 @@ describe("print mode tool surface", () => {
 		expect(await startupToolNames(["--prewalk", "-p", "hi"])).toContain("todo");
 		expect(await startupToolNames(["-p", "hi"], { "prewalk.enabled": true })).toContain("todo");
 		expect(await startupToolNames(["-p", "hi"], { "prewalk.auto": "on" })).toContain("todo");
+	}, 60_000);
+
+	it("drops todo from the main session only: a prewalk-armed subagent of a print run keeps it", async () => {
+		using agentDir = TempDir.createSync("@omp-print-child-");
+		let mainTools: string[] | undefined;
+		let childTools: string[] | undefined;
+		await runStartup(["-p", "hi"], {}, async options => {
+			const model = getBundledModel("openai", "gpt-4o-mini");
+			const { session } = await createAgentSession({
+				...options,
+				agentDir: agentDir.path(),
+				model,
+				contextFiles: [],
+				enableMCP: false,
+				skipPythonPreflight: true,
+			});
+			try {
+				mainTools = session.getEnabledToolNames();
+				// A spawn as the task executor builds one: settings layered over the parent's, its own depth and id,
+				// and prewalk armed for a cheaper target, whose plan step has the child write its plan with todo.
+				const { session: child } = await createAgentSession({
+					...LEAN_STARTUP,
+					cwd: agentDir.path(),
+					agentDir: agentDir.path(),
+					authStorage: options.authStorage,
+					modelRegistry: options.modelRegistry,
+					sessionManager: SessionManager.inMemory(agentDir.path()),
+					settings: createSubagentSettings(session.settings),
+					model,
+					prewalk: { target: getBundledModel("openai", "gpt-5-mini") },
+					requireYieldTool: true,
+					taskDepth: 1,
+					parentTaskPrefix: "0-Planner",
+					agentId: "0-Planner",
+				});
+				try {
+					childTools = child.getEnabledToolNames();
+				} finally {
+					await child.dispose();
+				}
+			} finally {
+				await session.dispose();
+			}
+		});
+		if (!mainTools || !childTools) throw new Error("Expected startup to create the main session and its child");
+		expect(mainTools).not.toContain("todo");
+		expect(childTools).toContain("todo");
 	}, 60_000);
 
 	it("leaves RPC sessions' tools alone", async () => {
