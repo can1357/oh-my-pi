@@ -65,9 +65,12 @@ function rewriteSegment(text: string, ompCmd: readonly string[], shellCwd: strin
 	return argv.map(shellQuote).join(" ");
 }
 
+/** Builtins after which a segment's working directory is no longer `shellCwd`. */
+const DIRECTORY_CHANGES: Record<string, true> = { cd: true, pushd: true, popd: true };
+
 /**
  * Route supported `git worktree add` segments run from `shellCwd` through omp (clone-first materialization);
- * anything else, including targets that are not checkouts, is left to git.
+ * anything else, including targets that are not checkouts and segments after a directory change, is left to git.
  */
 export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[], shellCwd: string): string {
 	const segments = extractFlatShellCommandSegments(command);
@@ -75,12 +78,14 @@ export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]
 
 	let cursor = 0;
 	let result = "";
+	let cwdKnown = true;
 	for (const segment of segments) {
 		const start = command.indexOf(segment.text, cursor);
 		if (start < 0) return command;
 		result += command.slice(cursor, start);
-		result += rewriteSegment(segment.text, ompCmd, shellCwd) ?? segment.text;
+		result += (cwdKnown && rewriteSegment(segment.text, ompCmd, shellCwd)) || segment.text;
 		cursor = start + segment.text.length;
+		if (DIRECTORY_CHANGES[tokenizeShellSegments(segment.text)[0]?.[0] ?? ""] === true) cwdKnown = false;
 	}
 	return result + command.slice(cursor);
 }
