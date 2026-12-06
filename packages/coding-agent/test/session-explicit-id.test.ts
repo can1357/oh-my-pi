@@ -2,7 +2,8 @@
  * Caller-chosen session ids (`--session-id`, RPC `new_session.sessionId`): the id names the new session, and an id
  * that is malformed or that a session already carries is refused before anything changes.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -13,9 +14,11 @@ import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-codin
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveResumableSession, SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
@@ -46,6 +49,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const manager of opened.splice(0)) await manager.close();
+	vi.restoreAllMocks();
 	temp.removeSync();
 });
 
@@ -62,6 +66,27 @@ async function launch(overrides: Partial<Args>): Promise<SessionManager> {
 	if (!manager) throw new Error("expected a session manager");
 	opened.push(manager);
 	return manager;
+}
+
+/** Writes a saved session `name` in `dir` whose header carries `id`, with `content` as its title and one turn. */
+async function savedSession(dir: string, name: string, id: string, content = name): Promise<string> {
+	const file = path.join(dir, name);
+	await Bun.write(
+		file,
+		`${serializeTitleSlot({ title: content, updatedAt: "2025-02-01T00:00:00Z" })}${[
+			{ type: "session", version: 3, id, timestamp: "2025-02-01T00:00:00Z", cwd },
+			{
+				type: "message",
+				id: "00000001",
+				parentId: null,
+				timestamp: "2025-02-01T00:00:01Z",
+				message: { role: "user", content, timestamp: 1 },
+			},
+		]
+			.map(entry => JSON.stringify(entry))
+			.join("\n")}\n`,
+	);
+	return file;
 }
 
 describe("--session-id", () => {
@@ -159,6 +184,103 @@ describe("--session-id", () => {
 
 describe("--session-id project lookup", () => {
 	useTempAgentDir("omp-explicit-id-project-");
+
+	it.each([
+		{ label: "--resume", flags: { resume: ID } },
+		{ label: "--resume with capitals", flags: { resume: ID.toUpperCase() } },
+	])("$label prefers local current.jsonl without listing other projects", async ({ flags }) => {
+		const local = await savedSession(sessionDirForCwd(cwd), "current.jsonl", ID, "local conversation");
+		const other = temp.join("other");
+		await fsp.mkdir(other);
+		await savedSession(sessionDirForCwd(other), `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID, "other copy");
+		const listed = vi.spyOn(fs.promises, "readdir");
+
+		const reopened = await launch({ ...flags, sessionDir: undefined });
+		expect(reopened.getSessionFile()).toBe(local);
+		expect(reopened.getEntries()).toMatchObject([{ message: { content: "local conversation" } }]);
+		expect(
+			listed.mock.calls
+				.filter(([, options]) => typeof options === "object" && options?.withFileTypes === true)
+				.map(([dir]) => String(dir)),
+		).not.toContain(path.dirname(sessionDirForCwd(cwd)));
+	});
+
+	it("reads only headers before a whole-id match and skips older sessions", async () => {
+		const local = await savedSession(sessionDir, "current.jsonl", ID);
+		const older = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${OTHER_ID}.jsonl`, OTHER_ID);
+		const newer = await savedSession(sessionDir, `2025-01-02T00-00-00-000Z_${OTHER_ID}.jsonl`, OTHER_ID);
+		await fsp.utimes(older, 1, 1);
+		await fsp.utimes(local, 2, 2);
+		await fsp.utimes(newer, 3, 3);
+		const slices = vi.spyOn(FileSessionStorage.prototype, "readTextSlices");
+
+		const match = await resolveResumableSession(ID.toUpperCase(), cwd, sessionDir);
+		expect(match?.session.path).toBe(local);
+		expect(match?.scope).toBe("local");
+		expect(slices.mock.calls.filter(([file]) => file !== local)).toEqual([[newer, 4096, 0]]);
+	});
+
+	it.each([
+		{ currentTime: 2, namedTime: 1, winner: "current" },
+		{ currentTime: 1, namedTime: 2, winner: "named" },
+		{ currentTime: 2, namedTime: 2, winner: "current" },
+	])("keeps local mtime and path precedence: %o", async ({ currentTime, namedTime, winner }) => {
+		const current = await savedSession(sessionDir, "current.jsonl", ID);
+		const named = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		await fsp.utimes(current, currentTime, currentTime);
+		await fsp.utimes(named, namedTime, namedTime);
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(
+			winner === "current" ? current : named,
+		);
+	});
+
+	it("uses header creation time before path when local mtimes tie", async () => {
+		const current = await savedSession(sessionDir, "current.jsonl", ID);
+		const named = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const content = await Bun.file(named).text();
+		await Bun.write(named, content.replaceAll("2025-02-01", "2025-03-01"));
+		await fsp.utimes(current, 2, 2);
+		await fsp.utimes(named, 2, 2);
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(named);
+	});
+
+	it("ties local mtimes that differ only below a millisecond, as listings do", async () => {
+		const current = await savedSession(sessionDir, "current.jsonl", ID);
+		const named = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const content = await Bun.file(named).text();
+		await Bun.write(named, content.replaceAll("2025-02-01", "2025-03-01"));
+		// Both stamps fall in the same millisecond, which `modified` (a Date) keeps; current.jsonl is newer below it.
+		await fsp.utimes(current, 2.0004, 2.0004);
+		await fsp.utimes(named, 2.0001, 2.0001);
+		const [currentStat, namedStat] = await Promise.all([fsp.stat(current), fsp.stat(named)]);
+		expect(currentStat.mtimeMs).toBeGreaterThan(namedStat.mtimeMs);
+		expect(currentStat.mtime.getTime()).toBe(namedStat.mtime.getTime());
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(named);
+	});
+
+	it("keeps matching a whole id in a differently named generated file's header", async () => {
+		const misnamed = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${OTHER_ID}.jsonl`, ID);
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(misnamed);
+	});
+
+	it("--resume keeps global mtime order and explicit-directory exclusions", async () => {
+		const other = temp.join("other");
+		const newest = temp.join("newest");
+		await fsp.mkdir(other);
+		await fsp.mkdir(newest);
+		const named = await savedSession(sessionDirForCwd(other), `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const current = await savedSession(sessionDirForCwd(newest), "current.jsonl", ID, "newest global copy");
+		await fsp.utimes(named, 1, 1);
+		await fsp.utimes(current, 2, 2);
+
+		await expect(launch({ resume: ID })).rejects.toThrow(`Session "${ID}" not found.`);
+		const reopened = await launch({ resume: ID, sessionDir: undefined });
+		expect(reopened.getSessionFile()).toBe(current);
+		expect(reopened.getEntries()).toMatchObject([{ message: { content: "newest global copy" } }]);
+	});
 
 	it.skipIf(!SYMLINKS_USABLE)("reopens a session in the launch project's symlinked bucket", async () => {
 		const file = await persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID }));

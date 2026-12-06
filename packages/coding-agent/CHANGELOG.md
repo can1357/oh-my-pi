@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed `--resume` with a whole session id reading the content of unrelated sessions before it opened the one that carries the id
 
 ## [19.4.7] - 2026-12-06
 
