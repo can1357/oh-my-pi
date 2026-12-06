@@ -43,7 +43,11 @@ function createSession(directory: string): ToolSession {
 type ToolCall = { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> };
 
 /** Runs one agent turn per entry of `batches`, each an assistant message whose tool calls start together. */
-async function runBatches(session: ToolSession, batches: ToolCall[][]): Promise<ToolResultMessage[]> {
+async function runBatches(
+	session: ToolSession,
+	batches: ToolCall[][],
+	onEnd?: (toolCallId: string) => void,
+): Promise<ToolResultMessage[]> {
 	const mock = createMockModel({
 		responses: [...batches.map(content => ({ content })), { content: ["done"] }],
 	});
@@ -61,8 +65,8 @@ async function runBatches(session: ToolSession, batches: ToolCall[][]): Promise<
 		undefined,
 		mock.stream,
 	);
-	for await (const _ of stream) {
-		// Drain.
+	for await (const event of stream) {
+		if (event.type === "tool_execution_end") onEnd?.(event.toolCallId);
 	}
 	const messages = await stream.result();
 	return messages.filter((message): message is ToolResultMessage => message.role === "toolResult");
@@ -114,6 +118,109 @@ describe("conflict:// writes issued together in one message", () => {
 		]);
 		expect(text(reread)).not.toContain("unresolved conflict");
 		expect(session.state?.conflictHistory?.entries() ?? []).toEqual([]);
+	});
+
+	it("orders a conflict:// read after an earlier conflict:// write to the same block or file", async () => {
+		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "conflict-batch-rw-")));
+		temporaryDirectories.push(directory);
+		const file = path.join(directory, "ledger.md");
+		await Bun.write(file, THREE_BLOCKS);
+		const session = createSession(directory);
+
+		const finished: string[] = [];
+		const results = await runBatches(
+			session,
+			[
+				[{ type: "toolCall", id: "read-0", name: "read", arguments: { path: "ledger.md" } }],
+				[
+					{ type: "toolCall", id: "w-1", name: "write", arguments: { path: "conflict://1", content: "@ours" } },
+					{ type: "toolCall", id: "r-1", name: "read", arguments: { path: "conflict://1" } },
+					{ type: "toolCall", id: "r-1-ours", name: "read", arguments: { path: "conflict://1/ours" } },
+					{ type: "toolCall", id: "r-2", name: "read", arguments: { path: "conflict://2" } },
+				],
+			],
+			id => finished.push(id),
+		);
+
+		const w1 = results.find(message => message.toolCallId === "w-1");
+		const r1 = results.find(message => message.toolCallId === "r-1");
+		const r1Ours = results.find(message => message.toolCallId === "r-1-ours");
+		const r2 = results.find(message => message.toolCallId === "r-2");
+		expect(w1?.isError).toBe(false);
+		expect(r1?.isError).toBe(true);
+		expect(text(r1)).toContain("Conflict #1 not found");
+		expect(r1Ours?.isError).toBe(true);
+		expect(text(r1Ours)).toContain("Conflict #1 not found");
+		expect(r2?.isError).toBe(false);
+		expect(text(r2)).toContain("b-ours");
+		// Resolving block #1 (lines 2-6 -> 1 line) shifts block #2 from lines 8-12 up to lines 4-8.
+		expect(text(r2)).toMatch(/^4(?:#[A-Z0-9]{2})?:<<<<<<< HEAD/m);
+		expect(finished.indexOf("w-1")).toBeLessThan(finished.indexOf("r-1"));
+		expect(finished.indexOf("w-1")).toBeLessThan(finished.indexOf("r-1-ours"));
+		expect(finished.indexOf("w-1")).toBeLessThan(finished.indexOf("r-2"));
+	});
+
+	it("orders a conflict:// read after an earlier write to its backing file", async () => {
+		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "conflict-batch-file-rw-")));
+		temporaryDirectories.push(directory);
+		const file = path.join(directory, "ledger.md");
+		await Bun.write(file, THREE_BLOCKS);
+		const session = createSession(directory);
+
+		const finished: string[] = [];
+		const results = await runBatches(
+			session,
+			[
+				[{ type: "toolCall", id: "read-0", name: "read", arguments: { path: "ledger.md" } }],
+				[
+					{
+						type: "toolCall",
+						id: "w-file",
+						name: "write",
+						arguments: { path: "ledger.md", content: "resolved\n" },
+					},
+					{ type: "toolCall", id: "r-1", name: "read", arguments: { path: "conflict://1" } },
+				],
+			],
+			id => finished.push(id),
+		);
+
+		const wFile = results.find(message => message.toolCallId === "w-file");
+		const r1 = results.find(message => message.toolCallId === "r-1");
+		expect(wFile?.isError).toBe(false);
+		expect(r1?.isError).toBe(true);
+		expect(text(r1)).toContain("Conflict #1 not found");
+		expect(finished.indexOf("w-file")).toBeLessThan(finished.indexOf("r-1"));
+	});
+
+	it("orders a conflict:// write after an earlier conflict:// read of the same block", async () => {
+		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "conflict-batch-wr-")));
+		temporaryDirectories.push(directory);
+		const file = path.join(directory, "ledger.md");
+		await Bun.write(file, THREE_BLOCKS);
+		const session = createSession(directory);
+
+		const finished: string[] = [];
+		const results = await runBatches(
+			session,
+			[
+				[{ type: "toolCall", id: "read-0", name: "read", arguments: { path: "ledger.md" } }],
+				[
+					{ type: "toolCall", id: "r-1", name: "read", arguments: { path: "conflict://1" } },
+					{ type: "toolCall", id: "w-1", name: "write", arguments: { path: "conflict://1", content: "@ours" } },
+				],
+			],
+			id => finished.push(id),
+		);
+
+		const r1 = results.find(message => message.toolCallId === "r-1");
+		const w1 = results.find(message => message.toolCallId === "w-1");
+		expect(r1?.isError).toBe(false);
+		expect(text(r1)).toContain("a-ours");
+		expect(text(r1)).toContain("a-theirs");
+		expect(w1?.isError).toBe(false);
+		expect(text(w1)).toContain("Resolved conflict #1");
+		expect(finished.indexOf("r-1")).toBeLessThan(finished.indexOf("w-1"));
 	});
 });
 
