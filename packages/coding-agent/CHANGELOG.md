@@ -10,6 +10,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed tool approval prompts that named nothing: `grep`, `glob`, `ast_grep`, `find` and `read` now show their pattern or query and path, and any other tool without its own details shows its arguments ([#22044](https://github.com/can1357/oh-my-pi/issues/22044))
 
 ## [19.4.7] - 2026-12-06
 
