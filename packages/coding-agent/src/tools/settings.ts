@@ -1435,9 +1435,9 @@ export const cfgWaitIdleTimeout = register({
 		group: "Execution",
 		label: "Wait Idle Timeout",
 		description:
-			"How long `wait` blocks on the agent's own background jobs and services with nothing new before it returns a still-running snapshot. Ladder: 5s, then 4m for back-to-back waits. A duration: that one window every time. None: only a finished job or service, a message, steering, or an interrupt ends it. Waits for a reply keep the ladder",
+			"How long `wait` blocks on the agent's own background jobs and services with nothing new before it returns a still-running snapshot. Ladder: 4m, longer with a long-lived prompt cache (up to 30m). A duration: that one window every time. None: only a finished job or service, a message, steering, or an interrupt ends it. Waits for a reply keep the ladder: 5s, then 4m back-to-back",
 		options: [
-			{ value: "ladder", label: "Ladder", description: "Default; 5s, then 4m back-to-back" },
+			{ value: "ladder", label: "Ladder", description: "Default; 4m, longer with a long-lived prompt cache" },
 			{ value: "1m", label: "1 minute" },
 			{ value: "5m", label: "5 minutes" },
 			{ value: "15m", label: "15 minutes" },

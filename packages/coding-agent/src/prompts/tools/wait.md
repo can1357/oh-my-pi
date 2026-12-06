@@ -5,15 +5,17 @@ Nothing you started running and no answer owed? Returns at once; so does a wait 
 - NEVER wait for another agent's progress or for messages nobody owes you.
 - Agent you wait on is waiting on you? Answer it first.
 - Result in, other jobs still running? SHOULD act on it before waiting again.
-- Waiting on something no job of yours reports (a CI run, a deploy, a set time)? Start one async `bash` watcher that exits once it holds (`until <check>; do sleep 60; done`), its `timeout` the longest wait worth having, then {% if endTurn %}end your turn: its finish starts your next one{% else %}call `wait`: its finish ends the wait{% endif %}. NEVER ask the user to check back later instead.
+- Waiting on something no job of yours reports (a CI run, a deploy, a set time)? Start one async `bash` watcher that exits once it holds (`until <check>; do sleep 60; done`), its `timeout` the longest wait worth having, then {% if resultsWake %}end your turn: its finish starts your next one{% else %}call `wait`: its finish ends the wait{% endif %}. NEVER ask the user to check back later instead.
 {% if endTurn %}
 - Nothing left but waiting on your own jobs/services or an owed reply? End your turn instead: each of their results and messages starts your next turn.
+{% else %}
+{% if resultsWake %}
+- Nothing left but waiting on your own jobs/services? End your turn instead: each of their results starts your next turn.
 {% elif untilNews %}
 - A wait on your own jobs/services returns only once one finishes or a message arrives.
-- A wait for a reply returned with nothing new and nothing else is left? Call `wait` right away with no other tool call.
-{% elif ladder %}
-- A wait returned with nothing new and nothing else is left? Call `wait` right away with no other tool call: it then blocks up to {{longest}}, longer with a long-lived prompt cache.
 {% else %}
-- A wait returned with nothing new and nothing else is left? Call `wait` right away with no other tool call: it then blocks up to {{longest}} on your jobs/services.
+- A wait on your own jobs/services returns once one finishes, a message arrives, or {{longest}} pass{% if ladder %} (longer with a long-lived prompt cache){% endif %}. Still running then and nothing else left? Call `wait` again right away.
+{% endif %}
+- A wait for a reply returned with nothing new and nothing else is left? Call `wait` right away with no other tool call: it then blocks up to {{replyLongest}}, longer with a long-lived prompt cache.
 {% endif %}
 Results and messages auto-deliver. NEVER poll while work remains.
