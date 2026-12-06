@@ -75,7 +75,7 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -1162,7 +1162,10 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await this.#listStoredSessions(params.cwd ?? undefined);
+		// An unprompted session/new stub is not history; load by id still finds it.
+		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
+			session => !isEmptySession(session),
+		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
 		const nextOffset = offset + paged.length;
@@ -1862,7 +1865,8 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			await session.sessionManager.ensureOnDisk();
+			// Loadable by id at once, but gone again on close when never prompted.
+			await session.sessionManager.ensureOnDisk({ dropIfEmptyOnClose: true });
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
