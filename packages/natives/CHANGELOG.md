@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in `grep`, `sed` and `nl` taking a back-reference to a group closed in another alternative of the pattern, such as `\1` in `\(a\)\|\(b\)\1` or in `(a)|(b)\1`: `grep` and `sed` now refuse it with `Invalid back reference`, as GNU grep and sed do, and `nl -bp`, `-hp` and `-fp` refuse such a pattern, as GNU nl does ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
