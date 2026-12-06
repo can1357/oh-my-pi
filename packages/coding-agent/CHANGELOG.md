@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed tool calls that use another harness's argument names (`file_path`, `cmd`, `old_text`) failing validation, and `todo` calls that pass `list` or `items` as a JSON string ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.6] - 2026-12-06
 
 ### Fixed
