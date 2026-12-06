@@ -60,7 +60,9 @@ function header(verb: string, params: Readonly<Record<string, string>> | undefin
 
 /**
  * Encode one message, chunked to `limit` body bytes. Parameter keys must be
- * `[A-Za-z0-9_]+` and values must not contain `;`.
+ * `[A-Za-z0-9_]+` and values must not contain `;`. The body is scrubbed of
+ * lone-surrogate `\udXXX` escapes (see {@link sanitizeSurrogateEscapes}) —
+ * every outbound TSP body goes through here, so the wire never carries one.
  */
 export function encodeTsp(
 	verb: TspVerb | "t",
@@ -68,6 +70,7 @@ export function encodeTsp(
 	params?: Readonly<Record<string, string>>,
 	limit = Number.POSITIVE_INFINITY,
 ): string {
+	body = sanitizeSurrogateEscapes(body);
 	// Every UTF-16 unit is at most 3 UTF-8 bytes: short bodies skip the byte count.
 	if (body.length * 3 <= limit || Buffer.byteLength(body) <= limit) return `${header(verb, params)}${body}${ST}`;
 	const bytes = encoder.encode(body);
@@ -99,7 +102,7 @@ export function encodeTsp(
 
 /** Encode `value` as a JSON-bodied message. */
 export function encodeTspJson(verb: TspVerb | "t", value: unknown, limit?: number): string {
-	return encodeTsp(verb, sanitizeSurrogateEscapes(JSON.stringify(value)), undefined, limit);
+	return encodeTsp(verb, JSON.stringify(value), undefined, limit);
 }
 
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;

@@ -1044,6 +1044,28 @@ describe("native pacing and transport", () => {
 		expect(new Set(h.tern.errors.splice(0))).toEqual(new Set(["frame for unopened surface s:t"]));
 	});
 
+	it("scrubs lone surrogate escapes from real frame bodies, keeping valid pairs intact", async () => {
+		// #21891: JSON.stringify escapes a lone UTF-16 surrogate as `\udXXX`, which
+		// Tern's JSON decoder rejects — dropping the whole frame. The scrub lives in
+		// `encodeTsp`, so every outbound body (frames via `#writeFrame` → `send`,
+		// `sendJson` queries) reaches the wire clean. Exercise the real frame path.
+		const lone = `bad ${String.fromCharCode(0xd800)} tail`;
+		const pair = "good 🙂 pair";
+		const h = await mount(() => ({ main: [<text>{lone}</text>, <text>{pair}</text>] }));
+		const frame = h.tern.received.filter(message => message.verb === "f").at(-1)!;
+		// The wire body parses as JSON (a lone `\ud800` escape would throw here).
+		const body = JSON.parse(frame.body) as { ops: TspOp[] };
+		const texts = body.ops.flatMap(op => {
+			if (op[0] === "text") return [op[3]];
+			const node = op[0] === "add" ? op[4] : undefined;
+			const text = node?.k === "text" ? node.p?.text : undefined;
+			return typeof text === "string" ? [text] : [];
+		});
+		expect(texts.sort()).toEqual(["bad \uFFFD tail", "good \u{1F642} pair"]);
+		// No surrogate escape survives anywhere on the outbound APC stream.
+		for (const apc of h.tern.apc) expect(apc).not.toMatch(/\\ud[89ab][0-9a-f]/i);
+	});
+
 	it("stops sending after a rejected reopen, even across credit resets, until a new surface is requested", async () => {
 		const text = signal("before");
 		const h = await mount(() => ({ main: <text>{text}</text> }), { credits: 1, autoAck: false });
