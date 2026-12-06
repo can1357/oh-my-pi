@@ -16,6 +16,7 @@ import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { statusRow } from "@oh-my-pi/pi-tui/term/painters/status";
+import { hyperlink } from "@oh-my-pi/pi-tui/text/osc";
 import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 
@@ -89,7 +90,7 @@ class LookPainter {
 	}
 
 	link(text: string, href: string | undefined): string {
-		return href && this.#cx.hyperlinks ? `\x1b]8;;${href}\x07${text}\x1b]8;;\x07` : text;
+		return href && this.#cx.hyperlinks ? hyperlink(text, href) : text;
 	}
 
 	glyph(piece: IconPiece): string {

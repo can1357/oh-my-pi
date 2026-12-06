@@ -145,6 +145,10 @@ export interface StatusFacts {
 	readonly activeRepoRoot?: string;
 	/** Linked git worktree of a shared checkout. */
 	readonly worktree?: { readonly projectName: string; readonly worktreeName: string };
+	/** Browser URL of the repository's `origin` remote when it is hosted on GitHub (set while a segment asks for `link: "remote"`). */
+	readonly repoWebUrl?: string;
+	/** GitHub page of the checked-out Git branch; absent for a detached HEAD or a non-GitHub origin. */
+	readonly repoBranchUrl?: string;
 	readonly git?: {
 		readonly branch: string | null;
 		readonly status: { readonly staged: number; readonly unstaged: number; readonly untracked: number } | null;

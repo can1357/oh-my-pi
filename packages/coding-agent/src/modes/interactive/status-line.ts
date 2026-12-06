@@ -31,6 +31,7 @@ import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import { githubBranchUrl, githubWebUrl } from "../../ui/status/format";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -53,6 +54,8 @@ const USAGE_TIMEOUT_MS = 2_000;
 const STREAM_REFRESH_MS = 100;
 /** A pull request lookup is repeated at most this often per branch. */
 const PR_TTL_MS = 60_000;
+/** How long a read `origin` link is trusted before it is read again (a remote can be added or repointed). */
+const REMOTE_TTL_MS = 60_000;
 
 /** Project and worktree directory names of a linked git worktree (the project from its primary checkout). */
 function linkedWorktreeNames(
@@ -115,6 +118,10 @@ interface VcsSnapshot {
 	readonly branch: string | null;
 	readonly status: { staged: number; unstaged: number; untracked: number } | null;
 	readonly pr: { number: number; url: string } | null;
+	/** GitHub page of `origin`, read only while a segment asks for `link: "remote"`. */
+	readonly webUrl?: string | null;
+	/** GitHub page of the checked-out Git branch (structured HEAD, not the display label). */
+	readonly branchUrl?: string | null;
 	readonly worktree?: { projectName: string; worktreeName: string };
 	readonly activeRepoRoot?: string;
 }
@@ -168,10 +175,13 @@ export class SessionStatusLine implements StatusLineModel {
 	#vcsInFlight = false;
 	/** Whether the last git/jj read asked for the branch's pull request. */
 	#vcsReadWantsPr = false;
+	#vcsReadWantsRemote = false;
 	#vcsGeneration = 0;
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
 	readonly #defaultBranches = new Map<string, string>();
+	/** `origin` browser URLs by directory, each kept for {@link REMOTE_TTL_MS}. */
+	readonly #webUrls = new Map<string, { at: number; url: string | null }>();
 	/** Pull request lookups by `cwd\0branch`, each kept for {@link PR_TTL_MS}. */
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
@@ -754,7 +764,9 @@ export class SessionStatusLine implements StatusLineModel {
 	// ─── VCS ────────────────────────────────────────────────────────────────
 
 	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
-	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
+	#vcsFacts(
+		segments: readonly string[],
+	): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot" | "repoWebUrl" | "repoBranchUrl"> {
 		// Tern reads and shows the checkout itself: nothing to read here.
 		if (!this.#live() || this.#checkoutHomed) return {};
 		const wantsGit = segments.includes("git") || segments.includes("pr");
@@ -763,19 +775,30 @@ export class SessionStatusLine implements StatusLineModel {
 		const snapshot = this.#vcs();
 		const cwd = getProjectDir();
 		const wantsPr = segments.includes("pr");
-		// A preset switch can newly show `pr`: the cached snapshot was read without it.
-		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
-		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
-			void this.#readVcs(cwd, true);
+		const options = effectiveStatusSettings(this.settings()).segmentOptions;
+		const wantsRemote =
+			(wantsPath && options.path?.link === "remote") || (segments.includes("git") && options.git?.link === "remote");
+		// A preset switch can newly show `pr`, or a setting newly ask for remote links: the cached
+		// snapshot was read without them. Read again now — the rate-limited stale path would leave
+		// the segment empty (or linked locally) for seconds.
+		if (
+			snapshot &&
+			snapshot.cwd === cwd &&
+			((wantsPr && !this.#vcsReadWantsPr) || (wantsRemote && !this.#vcsReadWantsRemote)) &&
+			!this.#vcsInFlight
+		) {
+			void this.#readVcs(cwd, wantsPr, wantsRemote);
 		}
 		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
-			void this.#readVcs(cwd, wantsPr);
+			void this.#readVcs(cwd, wantsPr, wantsRemote);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
 			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr: snapshot.pr } } : {}),
 			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
 			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
+			...(wantsRemote && snapshot.webUrl ? { repoWebUrl: snapshot.webUrl } : {}),
+			...(wantsRemote && snapshot.branchUrl ? { repoBranchUrl: snapshot.branchUrl } : {}),
 		};
 	}
 
@@ -800,12 +823,13 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#vcsTimer.unref?.();
 	}
 
-	async #readVcs(cwd: string, wantsPr: boolean): Promise<void> {
+	async #readVcs(cwd: string, wantsPr: boolean, wantsRemote: boolean): Promise<void> {
 		this.#vcsInFlight = true;
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
 		this.#vcsOwed = false;
 		this.#vcsReadWantsPr = wantsPr;
+		this.#vcsReadWantsRemote = wantsRemote;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		const generation = this.#vcsGeneration;
@@ -831,11 +855,18 @@ export class SessionStatusLine implements StatusLineModel {
 					wantsPr && prBranch && prBranch !== "detached" && prBranch !== (await this.#defaultBranch(gitCwd))
 						? await this.#lookupPr(gitCwd, prBranch)
 						: null;
+				// Remote links follow Git's own HEAD: a jj label or a detached checkout has no branch page.
+				const webUrl = wantsRemote && operational ? await this.#webUrl(gitCwd, operational) : null;
+				const linkHead = webUrl ? operational?.headSync() : undefined;
+				const branchUrl =
+					webUrl && linkHead?.kind === "ref" && linkHead.branch ? githubBranchUrl(webUrl, linkHead.branch) : null;
 				next = {
 					cwd,
 					branch,
 					status: status && { staged: status.staged, unstaged: status.unstaged, untracked: status.untracked },
 					pr,
+					webUrl,
+					branchUrl,
 					...(worktree ? { worktree } : {}),
 					...(active ? { activeRepoRoot: active.relativeRepoRoot } : {}),
 				};
@@ -870,6 +901,27 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#defaultBranches.set(cwd, branch);
 		}
 		return branch;
+	}
+
+	/**
+	 * GitHub browser URL of the `origin` remote, kept per directory for {@link REMOTE_TTL_MS};
+	 * `null` for other hosts or no remote. A failed read keeps the previous answer uncached.
+	 */
+	async #webUrl(
+		cwd: string,
+		git: { remoteUrl(name: string): Promise<string | undefined | null> },
+	): Promise<string | null> {
+		const cached = this.#webUrls.get(cwd);
+		if (cached && Date.now() - cached.at < REMOTE_TTL_MS) return cached.url;
+		let remote: string | undefined | null;
+		try {
+			remote = await git.remoteUrl("origin");
+		} catch {
+			return cached?.url ?? null;
+		}
+		const url = remote ? githubWebUrl(remote) : null;
+		this.#webUrls.set(cwd, { at: Date.now(), url });
+		return url;
 	}
 
 	async #lookupPr(cwd: string, branch: string): Promise<{ number: number; url: string } | null> {

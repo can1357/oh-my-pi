@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `link: "remote"` to the status line's `path` and `git` segment options: the working directory links to the repository on GitHub and the branch to its GitHub page instead of the local directory, falling back to the local link when `origin` is not on GitHub ([#21911](https://github.com/can1357/oh-my-pi/pull/21911) by [@saforem2](https://github.com/saforem2))
+
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
