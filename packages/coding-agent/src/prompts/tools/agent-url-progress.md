@@ -23,5 +23,5 @@ No final output yet: `agent://{{id}}` shows progress until the run publishes its
 {% endif %}
 {% if empty %}
 
-Nothing produced{% if not main %} yet{% endif %}.
+Nothing produced yet.
 {% endif %}

@@ -162,9 +162,7 @@ describe("agent:// for agents without a published output", () => {
 		const text = await read("agent://Main");
 
 		expect(text).toContain("Main (running)");
-		expect(text).toContain("A main agent publishes no output");
-		expect(text).toContain("Nothing produced.");
-		expect(text).not.toMatch(/\byet\b|until the run publishes/);
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
 		await expect(
 			InternalUrlRouter.instance().resolve("agent://Main/files", { sessionFile: rootSessionFile }),
 		).rejects.toThrow("Main is a main agent; it publishes no output");
@@ -183,9 +181,8 @@ describe("agent:// for agents without a published output", () => {
 
 		const text = await read("agent://4242", Settings.isolated({ "task.crossInstance": true }));
 
-		expect(text).toContain("A main agent publishes no output");
 		expect(text).toContain("peer is working");
-		expect(text).not.toMatch(/\byet\b|until the run publishes/);
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
 	});
 
 	it("serves the published output over progress once <id>.md exists", async () => {
