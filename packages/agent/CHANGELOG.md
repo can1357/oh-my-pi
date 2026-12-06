@@ -6,13 +6,19 @@
 
 - Renamed `OUTPUT_FIT_HEADWAY_TOKENS` to `REQUEST_FRAMING_TOKENS`; it now only pads `countContextOverrun` ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
 
-### Added
-
-- Added `outputFitReserveTokens()`, `MIN_OUTPUT_FIT_RESERVE_TOKENS` and `refitOutputTokensAfterOverflow()`, which sizes the one resend of a request a server rejected for prompt plus output cap: from the server's own prompt count, or by halving the cap the request carried, or the least it could have carried when an auth gateway built it out of sight ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
-
 ### Changed
 
 - `fitOutputTokensToContextWindow` now leaves max(4096, 2% of the window) unused below the context window instead of 64 tokens, and never raises a caller cap below the 1,024-token floor ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Fixed
+
+- Fixed OpenAI remote compaction missing the prompt cache: it now sends the same history and system prompt as a normal turn, including the date/working-directory note, no forced `tool_choice`, and replayed history cleaned the same way ([#14923](https://github.com/can1357/oh-my-pi/issues/14923), [#22025](https://github.com/can1357/oh-my-pi/pull/22025) by [@H4vC](https://github.com/H4vC))
+
+
+### Added
+
+- Added support for a W3C `TRACEPARENT` environment variable: root telemetry spans now join the launching process's trace instead of starting a separate one ([#18494](https://github.com/can1357/oh-my-pi/pull/18494) by [@AlexShum22](https://github.com/AlexShum22))
+- Added `outputFitReserveTokens()`, `MIN_OUTPUT_FIT_RESERVE_TOKENS` and `refitOutputTokensAfterOverflow()`, which sizes the one resend of a request a server rejected for prompt plus output cap: from the server's own prompt count, or by halving the cap the request carried, or the least it could have carried when an auth gateway built it out of sight ([#21972](https://github.com/can1357/oh-my-pi/pull/21972) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.4] - 2026-12-04
 
