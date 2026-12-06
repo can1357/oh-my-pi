@@ -382,6 +382,10 @@ export interface TspRowProps {
 export interface TspCardProps {
 	/** Header content, inline. */
 	head?: TspText;
+	/** Head icon by name, over the one the role implies. */
+	icon?: string;
+	/** Muted text after the head content: a count, a version. */
+	meta?: TspText;
 	status?: TspCardStatus;
 	collapsible?: boolean;
 	collapsed?: boolean;
