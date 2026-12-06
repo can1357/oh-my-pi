@@ -25,6 +25,7 @@ import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
 	type AsyncResultDetails,
 	type AsyncResultEntry,
+	ASYNC_JOBS_DEAD_LETTERED_TYPE,
 	buildAsyncResultBatchMessage,
 	buildTanResultMessages,
 } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
@@ -37,7 +38,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
@@ -1017,5 +1018,45 @@ describe("async result batch messages", () => {
 		}
 		const oldConsumerDetails: { jobs: Array<{ jobId: string; label?: string }> } = completed!.details!;
 		expect(oldConsumerDetails.jobs.map(job => `${job.jobId}:${job.label ?? ""}`)).toEqual(["render-job:render task"]);
+	});
+
+	it("records dead-lettered owned jobs in the transcript when dispose cancels them", async () => {
+		const { manager, sessionManager } = await startSession({ agentId: "SubAgent" });
+		const appendSpy = vi.spyOn(sessionManager, "appendCustomMessageEntry");
+
+		const never = Promise.withResolvers<string>();
+		manager.register(
+			"bash",
+			"long rebuild",
+			({ signal }) => untilAborted(signal, never.promise).then(() => "unreachable"),
+			{ id: "sub-job", ownerId: "SubAgent" },
+		);
+		expect(session.wakeSources !== undefined).toBe(true);
+
+		await session.dispose();
+		never.resolve("too late");
+
+		// The dead-letter record is appended to the transcript manager before
+		// the terminal write barrier seals it — a revived agent reads what was
+		// lost instead of confabulating job state.
+		const deadLetterCalls = appendSpy.mock.calls.filter(call => call[0] === ASYNC_JOBS_DEAD_LETTERED_TYPE);
+		expect(deadLetterCalls.length).toBe(1);
+		const [customType, content, display, details] = deadLetterCalls[0]!;
+		expect(customType).toBe(ASYNC_JOBS_DEAD_LETTERED_TYPE);
+		expect(display).toBe(false);
+		expect(content as string).toContain("1 owned background job(s)");
+		expect(content as string).toContain("sub-job");
+		expect(content as string).toContain("long rebuild");
+		expect(details).toMatchObject({ jobs: [{ id: "sub-job", type: "bash", label: "long rebuild" }] });
+	});
+
+	it("writes no dead-letter record when dispose has no pending owned jobs", async () => {
+		const { sessionManager } = await startSession({ agentId: "SubAgent" });
+		const appendSpy = vi.spyOn(sessionManager, "appendCustomMessageEntry");
+
+		await session.dispose();
+
+		const deadLetterCalls = appendSpy.mock.calls.filter(call => call[0] === ASYNC_JOBS_DEAD_LETTERED_TYPE);
+		expect(deadLetterCalls.length).toBe(0);
 	});
 });
