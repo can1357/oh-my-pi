@@ -1364,14 +1364,53 @@ fn compile_regex(
 	}
 
 	// glibc's `REG_ICASE` reads a range by the upper case of its ends. In the
-	// C locale GNU's dfa reads it as written too, and alone on an address
-	// with `M` ([`crate::bre::RangeCase`]).
-	let case = match (icase, context.utf8, address && multiline) {
-		(false, ..) => crate::bre::RangeCase::Exact,
-		(true, true, _) => crate::bre::RangeCase::Folded,
-		(true, false, true) => crate::bre::RangeCase::Written,
-		(true, false, false) => crate::bre::RangeCase::Filtered,
+	// C locale the `I` flag of GNU sed reads the pattern two ways: as
+	// written, each letter in either case, as POSIX's case-insensitive
+	// matching reads it, and with each range read by the upper case of its
+	// ends. A pattern space holds a match only where the first reading
+	// matches somewhere in it; where it does, the second reading gives the
+	// matches. So `[1-z]` matches no `_`, `[a-\u]` (the range `a`-`\` and the
+	// member `u`) matches the `x` of `xu` and not `x` alone, and
+	// `[A-z]\|[a-~]` matches `_`. An address with `M` reads as written alone
+	// ([`crate::bre::RangeCase`]).
+	let (case, gate) = match (icase, context.utf8, address && multiline) {
+		(false, ..) => (crate::bre::RangeCase::Exact, None),
+		(true, true, _) => (crate::bre::RangeCase::Folded, None),
+		(true, false, true) => (crate::bre::RangeCase::Written, None),
+		(true, false, false) => (crate::bre::RangeCase::FoldedAscii, Some(crate::bre::RangeCase::Written)),
 	};
+	let matches = translate_regex(pattern, context, icase, multiline, case)?;
+	// Compile into engine; the translation has already refused what glibc refuses.
+	let compile = |pattern: &str| {
+		Regex::new(pattern).map_err(|e| match e.downcast_ref::<::regex::Error>() {
+			Some(::regex::Error::CompiledTooBig(_)) => crate::bre::BreError::IntervalTooBig.gnu_message().to_string(),
+			_ => e.to_string(),
+		})
+	};
+	let compiled = match gate {
+		Some(gate) => {
+			let first = translate_regex(pattern, context, icase, multiline, gate)?;
+			if first == matches {
+				compile(&matches)?
+			} else {
+				Regex::Gated(Box::new(compile(&first)?), Box::new(compile(&matches)?))
+			}
+		},
+		None => compile(&matches)?,
+	};
+
+	Ok(Some(compiled))
+}
+
+/// The engine pattern of the parsed `pattern`, its ranges as `case` reads
+/// them, with the flags as inline modifiers.
+fn translate_regex(
+	pattern: &str,
+	context: &ProcessingContext,
+	icase: bool,
+	multiline: bool,
+	case: crate::bre::RangeCase,
+) -> Result<String, String> {
 	let translated = if context.regex_extended {
 		crate::bre::ere_to_rust(pattern, false, case, crate::bre::Encoding::Utf8)
 	} else {
@@ -1379,14 +1418,10 @@ fn compile_regex(
 			.map(std::borrow::Cow::Owned)
 	}
 	.map_err(|e| e.gnu_message().to_string())?;
+	let translated = write_u_escapes(translated, icase);
 	let translated = crate::bre::fold_dotless_i(translated, icase && context.utf8);
-	let multiline_classes;
-	let pattern = if multiline {
-		multiline_classes = exclude_newline_from_negated_classes(translated.as_ref());
-		&multiline_classes
-	} else {
-		translated.as_ref()
-	};
+	let translated =
+		if multiline { std::borrow::Cow::Owned(exclude_newline_from_negated_classes(&translated)) } else { translated };
 
 	let mut modifiers = String::new();
 	if icase {
@@ -1395,21 +1430,34 @@ fn compile_regex(
 	if multiline {
 		modifiers.push('m');
 	}
-	let with_modifiers;
-	let pattern = if modifiers.is_empty() {
-		pattern
-	} else {
-		with_modifiers = format!("(?{modifiers}){pattern}");
-		&with_modifiers
-	};
+	Ok(if modifiers.is_empty() { translated.into_owned() } else { format!("(?{modifiers}){translated}") })
+}
 
-	// Compile into engine; the translation has already refused what glibc refuses.
-	let compiled = Regex::new(pattern).map_err(|e| match e.downcast_ref::<::regex::Error>() {
-		Some(::regex::Error::CompiledTooBig(_)) => crate::bre::BreError::IntervalTooBig.gnu_message().to_string(),
-		_ => e.to_string(),
-	})?;
-
-	Ok(Some(compiled))
+/// Writes the `\u` pairs `parse_regex` leaves for the engines, which would
+/// read `\u0061` as `a`: GNU reads an escaped `u` in a regex as the letter,
+/// and under `I` as nothing at all (measured: `sed 's/\u0061/X/I'` leaves
+/// `u0061` and `U0061`). Every other escape pair is copied as it is.
+fn write_u_escapes(pattern: std::borrow::Cow<'_, str>, icase: bool) -> std::borrow::Cow<'_, str> {
+	if !pattern.contains(r"\u") {
+		return pattern;
+	}
+	let mut written = String::with_capacity(pattern.len() + 8);
+	let mut chars = pattern.chars();
+	while let Some(c) = chars.next() {
+		if c != '\\' {
+			written.push(c);
+			continue;
+		}
+		match chars.next() {
+			Some('u') => written.push_str(if icase { r"(?:\b\B)" } else { "u" }),
+			Some(next) => {
+				written.push('\\');
+				written.push(next);
+			},
+			None => written.push('\\'),
+		}
+	}
+	std::borrow::Cow::Owned(written)
 }
 
 /// Adds `\n` to every negated bracket class of a translated pattern: under
@@ -3935,8 +3983,9 @@ fn create_control_char(x: char) -> Option<char> {
 	char::from_u32(u32::from(transformed))
 }
 
-/// Parse a character escape valid in all contexts (RE pattern, substitution,
-/// transliterarion) and return the corresponding char.
+/// Parse a character escape of a regex, a substitution or a transliteration
+/// and return the corresponding char. In a regex and a bracket `\u` and `\U`
+/// never reach it, nor `\b` in a bracket: GNU reads them as the letters there.
 /// At entry line.current() must have advanced after the `\\`.
 /// Advance line to the first character not part of the escape.
 /// Return `None` if an invalid escape has been specified.
@@ -4122,7 +4171,11 @@ fn parse_character_class(
 			if line.eol() {
 				break;
 			}
-			if let Some(decoded) = parse_char_escape(line) {
+			// `\u`, `\U` and `\b` name no character in a bracket: the
+			// backslash and the letter are members, as GNU reads them, so
+			// `[\b-z]` holds `\` and the range `b`-`z`, and no backspace.
+			let decoded = if matches!(line.current(), 'u' | 'U' | 'b') { None } else { parse_char_escape(line) };
+			if let Some(decoded) = decoded {
 				result.push(decoded);
 			} else {
 				result.push('\\');
@@ -4236,6 +4289,19 @@ pub fn parse_regex(
 					_ => None,
 				} {
 					result.push_str(anchor);
+					line.advance();
+					continue;
+				}
+				// GNU reads `\u` and `\U` in a regex as the letters: in GNU they
+				// convert case in a replacement, and name no character here.
+				// `\U` is its letter; `\u` stays a pair, because under `I` GNU's
+				// escaped `u` matches nothing, and `compile_regex` writes it
+				// once it knows the flags.
+				if matches!(line.current(), 'u' | 'U') {
+					if line.current() == 'u' {
+						result.push('\\');
+					}
+					result.push(line.current());
 					line.advance();
 					continue;
 				}
@@ -7013,6 +7079,9 @@ pub enum Regex {
 	Literal(LiteralMatcher),
 	Unicode(RustRegex, RawRegex),
 	Fancy(FancyRegex, RawRegex),
+	/// The second regex gives the matches of a pattern space that the first
+	/// matches somewhere: the `I` flag in the C locale (`compile_regex`).
+	Gated(Box<Regex>, Box<Regex>),
 }
 
 #[derive(Debug)]
@@ -7108,6 +7177,7 @@ impl Regex {
 			Self::Literal(m) => Ok(m.is_match(chunk.as_bytes())),
 			Self::Unicode(re, _) => Ok(re.is_match(chunk.as_str().unwrap())),
 			Self::Fancy(re, _) => Ok(re.is_match(chunk.as_str().unwrap())?),
+			Self::Gated(gate, re) => Ok(gate.is_match(chunk)? && re.is_match(chunk)?),
 		}
 	}
 
@@ -7159,6 +7229,11 @@ impl Regex {
 					}
 				}
 			},
+			Self::Gated(gate, re) => {
+				if gate.is_match(chunk)? {
+					return re.visit_captures(chunk, visit);
+				}
+			},
 		}
 		Ok(())
 	}
@@ -7169,6 +7244,7 @@ impl Regex {
 			Self::Literal(_) => 1,
 			Self::Unicode(re, _) => re.captures_len(),
 			Self::Fancy(re, _) => re.captures_len(),
+			Self::Gated(_, re) => re.captures_len(),
 		}
 	}
 
@@ -7186,6 +7262,7 @@ impl Regex {
 				.map(|(start, end, text)| Captures::Literal(Match { start, end, text }))),
 			Self::Unicode(re, _) => Ok(re.captures(chunk.as_str().unwrap()).map(Captures::Unicode)),
 			Self::Fancy(re, _) => Ok(re.captures(chunk.as_str().unwrap())?.map(Captures::Fancy)),
+			Self::Gated(gate, re) => if gate.is_match(chunk)? { re.captures(chunk) } else { Ok(None) },
 		}
 	}
 
@@ -7208,6 +7285,7 @@ impl Regex {
 				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })),
 			Self::Fancy(re, _) => Ok(re.find(chunk.as_str().unwrap())?
 				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })),
+			Self::Gated(gate, re) => if gate.is_match(chunk)? { re.find(chunk) } else { Ok(None) },
 		}
 	}
 }
@@ -11172,6 +11250,78 @@ mod tests {
 		);
 	}
 
+	// Failure: `\u` and `\U` in a regex or a bracket were read as Unicode
+	// escapes, so `s/\u007bx/Y/` searched `{x`, `s/\u0028x)/Y/` opened a group
+	// and `[\u003a]` was `[:]`. GNU reads them as the letters there, and in GNU
+	// they convert case only in a replacement.
+	#[test]
+	fn builtin_reads_u_escapes_in_a_regex_as_the_letters() {
+		for (args, stdin, out) in [
+			(&[r"s/\u007bx/Y/"][..], "u007bx\n{x\n", "Y\n{x\n"),
+			(&[r"s/\U0000007bx/Y/"][..], "U0000007bx\n", "Y\n"),
+			(&[r"s/\u0061/Y/"][..], "u0061\na\n", "Y\na\n"),
+			(&["-E", r"s/\u0061/Y/"][..], "u0061\na\n", "Y\na\n"),
+			(&["-n", r"/\u0061/p"][..], "u0061\na\n", "u0061\n"),
+			// Without the decoding there is no bracket to read as a class.
+			(&[r"s/\u005b:alpha:]/X/"][..], "a\nx\n", "a\nx\n"),
+			// In a bracket the backslash and the letter are members.
+			(&[r"s/[\u003a]/X/"][..], "u\n:\n\\\n", "X\n:\nX\n"),
+			(&[r"s/[\U0000003a]/X/"][..], "U\n", "X\n"),
+			(&[r"s/[\u003aa\u003a]/X/"][..], ":\na\nb\n", ":\nX\nb\n"),
+			// Under `I` an escaped `u` matches nothing, and `U` matches either
+			// case.
+			(&[r"s/\u0061/X/I"][..], "u0061\nU0061\na\nA\n", "u0061\nU0061\na\nA\n"),
+			(&[r"s/x\u*/Y/I"][..], "xu\nxU\n", "Yu\nYU\n"),
+			(&["-n", r"/\u0061/Ip"][..], "u0061\na\nb\n", ""),
+			(&[r"s/\U0000007bx/Y/I"][..], "U0000007bx\nu0000007BX\n", "Y\nY\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, out), "{args:?}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", r"s/\u0028x)/Y/"], "u0028x)\n", "/");
+		assert_eq!(
+			(code, capture.out().as_str(), capture.err()),
+			(1, "", "sed: -e expression #1, char 13: Unmatched ) or \\)\n".to_owned())
+		);
+	}
+
+	/// GNU sed 4.9 reads `\b` inside a bracket as a backslash and the letter
+	/// `b`, alone, beside another member, as the start of a range and in a
+	/// negated bracket alike, in C and in C.UTF-8. Regressed: the bracket
+	/// held a backspace in their place, so `[\b]` matched neither `\` nor
+	/// `b`. The C rows run everywhere, the C.UTF-8 rows where that locale is
+	/// installed.
+	#[test]
+	fn builtin_reads_b_in_a_bracket_as_the_letters() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (script, stdin, expected) in [
+				(r"s/[\b]/X/g", "\\\nb\n\x08\na\n", "X\nX\n\x08\na\n"),
+				(r"s/[a\b]/X/g", "\\\nb\n\x08\na\nc\n", "X\nX\n\x08\nX\nc\n"),
+				(r"s/[\b-d]/X/g", "\\\nb\n\x08\nc\na\ne\n", "X\nX\n\x08\nX\na\ne\n"),
+				(r"s/[^\b]/X/g", "\\\nb\n\x08\na\n", "\\\nb\nX\nX\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+				assert_eq!(
+					(status, capture.out().as_str()),
+					(0, expected),
+					"LC_ALL={locale} sed {script:?}: {}",
+					capture.err()
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn builtin_accepts_backslash_as_the_delimiter() {
 		// `s\a\x\` was refused; in GNU every backslash ends the part instead.
@@ -11385,15 +11535,15 @@ mod tests {
 	/// rules, so `[Z-a]` runs backwards. In a UTF-8 locale a character is in
 	/// the range where its upper case is: `[a-Z]` holds `b`, and `[A-z]` and
 	/// `[Z-~]` hold no `_` and no `a`; `ı` is a case of `I`, and on a line that
-	/// is not UTF-8 its two bytes count only together. In the C locale a range
-	/// reads as written, so `[a-~]` holds no `_` and `[A-z]` holds it. A list
-	/// that holds one that runs backwards holds only what it also holds with
-	/// each range read by its upper-cased ends, so `[a-Z]` holds nothing and
-	/// `[@-aa-Z]` no `_`, and a negated one leaves out what either reading
-	/// holds, so `[^a-Z]` leaves out the letters; on an address with `M` the
-	/// first reading alone decides, and `[^a-Z]` leaves out only the newline.
-	/// Such a list that also holds a member outside ASCII is refused here,
-	/// where GNU takes it: `[é@-aa-Z]`. A bracket that holds an equivalence
+	/// is not UTF-8 its two bytes count only together. In the C locale a line
+	/// matches only where the pattern, each range read as written, matches in
+	/// it, and the pattern, each range read by its upper-cased ends, then
+	/// gives the matches: `[a-~]` holds no `_`, `[A-z]\|[a-~]` matches it, as
+	/// `[A-z]` holds it as written and `[a-~]` by its ends, `[a-Z]` holds
+	/// nothing and `[@-aa-Z]` no `_`, and `[^a-Z]` leaves out the letters; on
+	/// an address with `M` the first reading alone decides, and `[^a-Z]`
+	/// leaves out only the newline. A member outside ASCII changes nothing of
+	/// this: `[é@-aa-Z]` leaves `_`. A bracket that holds an equivalence
 	/// class or a collating symbol reads each range by its upper-cased ends,
 	/// so `[[.a.]-Z]` holds `b`.
 	/// Regressed: `[a-Z]` was refused, `[Z-a]` was taken, and `[A-z]` replaced
@@ -11441,7 +11591,7 @@ mod tests {
 			("C", &["s/[@-aa-Z]/x/I"], b"_\n", (0, b"_\n")),
 			("C", &["s/[^a-~a-Z]/x/I"], b"_\n", (0, b"_\n")),
 			("C", &["s/[[:digit:]a-ZA-z]/x/I"], b"_\n", (0, b"_\n")),
-			("C", &["s/[é@-aa-Z]/x/I"], b"_\n", (1, b"")),
+			("C", &["s/[é@-aa-Z]/x/I"], b"_\n", (0, b"_\n")),
 			("C", &["s/[[.a.]-Z]/x/I"], b"b\n", (0, b"x\n")),
 			("C", &["-n", "/[[=a=]a-Z]/IMp"], b"b\n", (0, b"b\n")),
 			("C", &["s/[a-Z]/x/I"], b"b\xff\n", (0, b"b\xff\n")),
@@ -11455,6 +11605,55 @@ mod tests {
 				(status, capture.stdout().as_slice()),
 				expected,
 				"LC_ALL={locale} sed {args:?}: {}",
+				capture.err()
+			);
+		}
+	}
+
+	/// Under `I`, GNU sed 4.9 reads a bracket that holds `\u`, `\U` or `\b`
+	/// as it reads any other: the backslash and the letter are members, and
+	/// each range reads as the locale reads ranges under `I`. In `C.UTF-8`
+	/// that is by the upper case of its ends, so `[a-\u]`, the range `a`-`\`
+	/// and the member `u`, holds `v` and `[`. In the C locale a pattern space
+	/// matches only where the pattern read as written matches in it, and the
+	/// pattern read with each range by the upper case of its ends then gives
+	/// the matches: `[a-\u]` replaces no `a` alone but the `x` of `xu`, and
+	/// `[1-z]` and `[\u0061-z]`, whose range is `1`-`z`, replace no `_`.
+	/// Regressed: the brackets read as `[a-u]` and `[a-z]`, `[v-\u]` was
+	/// refused as `[v-u]`, `[1-z]` replaced `_` in the C locale, and an
+	/// earlier reading of lists alone lost the `x` of `xu` and the `\` that
+	/// `[\b-z]` holds. The C rows run everywhere, the C.UTF-8 rows where that
+	/// locale is installed.
+	#[test]
+	fn the_i_flag_reads_a_bracket_with_u_escapes_as_gnu() {
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for (locale, script, stdin, expected) in [
+			("C.UTF-8", r"s/[a-\u]/X/I", "v\n[\n!\n", "X\nX\n!\n"),
+			("C", r"s/[a-\u]/X/I", "a\nu\n", "a\nX\n"),
+			("C.UTF-8", r"s/[\u0061-z]/X/I", "_\n\\\n6\n", "_\nX\nX\n"),
+			("C", r"s/[\u0061-z]/X/I", "_\n\\\n6\n", "_\nX\nX\n"),
+			("C", r"s/[a-\U]/X/I", "u\n", "X\n"),
+			("C.UTF-8", r"s/[v-\u]/X/I", "u\n", "X\n"),
+			("C", r"s/[v-\u]/X/I", "u\n", "X\n"),
+			("C", "s/[1-z]/X/I", "_\n", "_\n"),
+			("C", r"s/[a-\u00e9]/<&>/gI", "xu\n", "<x><u>\n"),
+			("C", r"s/[\b-z]/<&>/gI", "\\\n", "<\\>\n"),
+		] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!(
+				(status, capture.out().as_str()),
+				(0, expected),
+				"LC_ALL={locale} sed {script:?}: {}",
 				capture.err()
 			);
 		}
