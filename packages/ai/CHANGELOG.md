@@ -128,6 +128,9 @@
 ### Fixed
 
 - Fixed `SqliteAuthCredentialStore.unlock()` and `rekey()` holding the database write lock while waiting on the OS credential vault, which a pending keyring prompt could stretch indefinitely ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+### Added
+
+- Added Mistral to `omp usage`: reports the account's plan and monthly Vibe/API budget usage from Mistral's billing endpoints for every stored Mistral API key
 
 ## [19.4.5] - 2026-12-05
 
