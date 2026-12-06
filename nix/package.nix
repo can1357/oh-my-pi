@@ -142,6 +142,12 @@ stdenv.mkDerivation {
     # through signIfRequired below; the sandbox has no system codesign.
     bun scripts/stamp-native-version.ts --no-sign \
       "packages/natives/native/${platform.addon}"
+    # The addon names its own build output (Linux: the link-time RUNPATH,
+    # which patchelf leaves behind in .dynstr after rewriting it). Nothing
+    # loads from there, but Bun gzip-embeds the addon, and whenever that hash
+    # survives compression intact the output scanner keeps the whole
+    # uncompressed library in the runtime closure.
+    remove-references-to -t ${nativeBuild} "packages/natives/native/${platform.addon}"
     ${lib.optionalString stdenv.hostPlatform.isLinux ''
       # The loader extracts this archived addon at runtime, so fix its
       # interpreter-independent Nix RPATH before Bun embeds it.
@@ -235,7 +241,10 @@ stdenv.mkDerivation {
       --set-default OMP_NATIVE_LIBRARY_PATH "${lib.makeLibraryPath runtimeNativeLibraries}"
   '';
 
-  disallowedReferences = [ bun ];
+  disallowedReferences = [
+    bun
+    nativeBuild
+  ];
 
   # patchelf leaves DT_VERDEF pointing at the pre-relocation `.gnu.version_d`
   # address whenever it grows `.dynamic`: both the `--add-needed libstdc++.so.6`
