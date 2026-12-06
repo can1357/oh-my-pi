@@ -22,7 +22,7 @@ use super::{
 	Cx, Kernel, builtins,
 	command::command_probe,
 	exec::{self, Flow, push_script},
-	imported_function, is_ident, probe,
+	exported_function_name, imported_function, is_ident, probe, shadowed_legacy_export,
 	proc::{
 		Awaited, ExecState, Frame, FrameKind, PendingWrite, Probe, ProbeResult, ScriptKind, Stage,
 		Vproc,
@@ -525,10 +525,10 @@ fn fresh_shell(
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
 	for (name, value) in env {
-		if let Some(func) = name
-			.strip_prefix(b"BASH_FUNC_")
-			.and_then(|n| n.strip_suffix(b"%%"))
-		{
+		if let Some(func) = exported_function_name(name) {
+			if shadowed_legacy_export(env, name, func) {
+				continue;
+			}
 			if let Some(rec) = imported_function(k, func, value) {
 				if let Record::Func { unit, .. } = &rec
 					&& let Some(unit) = k.engine.cached(unit)
