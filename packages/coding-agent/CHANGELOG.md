@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Bash `deny` and `prompt` rules, and the GitHub cache invalidation after `gh` and `git push`, no longer miss a command hidden behind a here-doc body, a comment or `$'...'` text that another shell reads as plain quoting ([#12282](https://github.com/can1357/oh-my-pi/pull/12282) by [@STRML](https://github.com/STRML))
+
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))
 - Fixed raw `read` ranges of text ending in a newline reporting a line number past the returned lines ([#21873](https://github.com/can1357/oh-my-pi/issues/21873))
 - Fixed the daemon staying on an old build after an upgrade when tool steps were open at session start: a newer session now keeps retrying the upgrade with backoff while its connection lives, and deferred upgrades are logged ([#21943](https://github.com/can1357/oh-my-pi/issues/21943))

@@ -100,7 +100,10 @@ import {
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
+	extractHeredocCommandSubstitutions,
 	lexShellCommand,
+	splitShellHeredocs,
+	tokenizeConservativeShellSegments,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -300,20 +303,27 @@ function stripAllowedLeadingEnvAssignments(command: string, allowedEnvNames: rea
 // `deny`/`prompt` rules are matched per segment so a dangerous command buried in
 // a compound line (`cd x && rm -rf /`, `sleep 1 & rm -rf /`) is still caught,
 // including when prefixed by leading `NAME=value` environment assignments.
-function fallbackBashRestrictionSegments(command: string): string[] {
-	const candidates: string[] = [];
-	for (const words of tokenizeShellSegments(command)) {
-		if (words.length === 0) continue;
-		candidates.push(words.join(" "));
-		let firstCmdIndex = 0;
-		while (firstCmdIndex < words.length && isShellEnvironmentAssignment(words[firstCmdIndex]!)) {
-			firstCmdIndex++;
-		}
-		if (firstCmdIndex > 0 && firstCmdIndex < words.length) {
-			candidates.push(words.slice(firstCmdIndex).join(" "));
-		}
+//
+// This is the fallback for commands the shell parser could not analyze completely; it reads the
+// command every way `tokenizeConservativeShellSegments` does, so a dialect or a here-doc body
+// cannot hide a command from a deny or prompt rule. `allow` never uses this: it needs the whole
+// command free of shell control.
+function addSegmentCandidates(words: string[], candidates: Set<string>): void {
+	if (words.length === 0) return;
+	candidates.add(words.join(" "));
+	let firstCmdIndex = 0;
+	while (firstCmdIndex < words.length && isShellEnvironmentAssignment(words[firstCmdIndex]!)) {
+		firstCmdIndex++;
 	}
-	return candidates;
+	if (firstCmdIndex > 0 && firstCmdIndex < words.length) {
+		candidates.add(words.slice(firstCmdIndex).join(" "));
+	}
+}
+
+function fallbackBashRestrictionSegments(command: string): string[] {
+	const candidates = new Set<string>();
+	for (const words of tokenizeConservativeShellSegments(command)) addSegmentCandidates(words, candidates);
+	return [...candidates];
 }
 
 // `deny`/`prompt` matching: the rule fires when its glob matches the whole
@@ -775,9 +785,19 @@ function simpleCommandName(words: readonly string[]): string | undefined {
 /** First session tool command a simple command of `command` starts with. */
 function invokedToolCommand(command: string, names: ReadonlySet<string>): string | undefined {
 	if (names.size === 0) return undefined;
-	for (const words of tokenizeShellSegments(command)) {
-		const name = simpleCommandName(words);
-		if (name !== undefined && names.has(name)) return name;
+	for (const part of splitShellHeredocs(command)) {
+		if (part.kind === "heredoc") {
+			if (part.quoted) continue;
+			for (const nested of extractHeredocCommandSubstitutions(part.text)) {
+				const found = invokedToolCommand(nested, names);
+				if (found !== undefined) return found;
+			}
+			continue;
+		}
+		for (const words of tokenizeShellSegments(part.text)) {
+			const name = simpleCommandName(words);
+			if (name !== undefined && names.has(name)) return name;
+		}
 	}
 	return undefined;
 }
