@@ -170,6 +170,29 @@ describe("pruneSupersededToolResults — prompt cache", () => {
 		expect(JSON.stringify(firstRead)).toBe(sentRead);
 	});
 
+	test("a batch counts as sent when the request that carried it has no recorded reply", () => {
+		const rangeId = `call-range-${idCounter++}`;
+		const wholeId = `call-whole-${idCounter++}`;
+		// The request carrying these results ended in an empty error or a refusal kept out of `entries`.
+		const batch = assistantEntry(
+			[
+				{ type: "toolCall", id: rangeId, name: "read", arguments: { path: "src/foo.ts:10-20" } },
+				{ type: "toolCall", id: wholeId, name: "read", arguments: { path: "src/foo.ts" } },
+			],
+			T0,
+		);
+		const range = messageEntry(toolResult("read", rangeId, F, T0), T0);
+		const whole = messageEntry(toolResult("read", wholeId, F, T0), T0);
+		const entries = [batch, range, whole];
+		const sent = JSON.stringify(entries);
+
+		expect(stalePass(entries, { allEntriesSent: true })).toMatchObject({ prunedCount: 0, tokensSaved: 0 });
+		expect(JSON.stringify(entries)).toBe(sent);
+		// The cache still expires.
+		expect(stalePass(entries, { allEntriesSent: true, now: T0 + 30 * MIN }).prunedCount).toBe(1);
+		expect(texts([range, whole])).toEqual([S, F]);
+	});
+
 	test.each<{ name: string; idleFlushMs?: number; idle: number; expected: string[] }>([
 		{ name: "keeps sent results while the cache may still be warm", idle: 29 * MIN, expected: [F, F] },
 		{ name: "flushes sent results once the cache has expired", idle: 30 * MIN, expected: [S, F] },

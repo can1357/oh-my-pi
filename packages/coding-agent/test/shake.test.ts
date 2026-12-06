@@ -876,6 +876,36 @@ describe("AgentSession shake", () => {
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
 		});
 
+		it("leaves history intact and moves on when it cannot save the recovery artifact", async () => {
+			useShake({ percent: 1 });
+			// Keeps the fallback compaction's kept-tail reclaim off the seeded result.
+			cfgCompactionDropUseless.set(session.settings, false);
+			seedToolResult("X ".repeat(20000));
+			branchToolResults()[0]!.useless = true;
+			syncAgent();
+			const seeded = JSON.stringify(branchToolResults());
+			// A full or read-only artifact directory.
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("EROFS: read-only file system"));
+			vi.spyOn(sessionManager, "saveArtifact").mockResolvedValue(undefined);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "summarized instead of shaken",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			endTurn();
+			await session.waitForIdle();
+
+			expect(JSON.stringify(branchToolResults())).toBe(seeded);
+			expect(findEvent("auto_compaction_end", "shake")).toMatchObject({
+				skipped: true,
+				errorMessage: expect.stringContaining("recovery artifact"),
+			});
+			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
 		it("counts pre-shake prune savings on the billed prompt when deciding whether to fall back to context-full", async () => {
 			useShake({ tokens: 76384, percent: -1 });
 			cfgCompactionDropUseless.set(session.settings, true);

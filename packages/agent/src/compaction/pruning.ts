@@ -112,6 +112,13 @@ export interface SupersedePruneConfig {
 	 */
 	cacheColdFromId?: string;
 	/**
+	 * The latest request already carried every entry: its reply is not in
+	 * `entries` (a caller may keep an empty error or a refusal out of history),
+	 * so the latest assistant turn there does not mark where sent entries end.
+	 * Only `cacheColdFromId` or an idle flush then reaches a result.
+	 */
+	allEntriesSent?: boolean;
+	/**
 	 * Prune all candidates when the last message is at least this old: the
 	 * provider prompt cache is then cold, so re-writing it is free. MUST exceed
 	 * the cache retention (Anthropic "long" = 1h) or a still-warm prefix is busted
@@ -143,11 +150,12 @@ const DEFAULT_IDLE_FLUSH_MS = 30 * 60_000;
  * Index of the first entry the provider prompt cache cannot serve to the next
  * request, so rewriting results from it on costs no cache: 0 once the last
  * message is `idleFlushMs` old (the cache expired), else the first entry after
- * the latest assistant turn (no request has sent it yet), or `cacheColdFromId`
- * when that comes first. A branch without an assistant turn has sent nothing.
+ * the latest assistant turn, which no request has sent yet (`entries.length`
+ * with `allEntriesSent`), or `cacheColdFromId` when that comes first. Without
+ * `allEntriesSent`, a branch with no assistant turn has sent nothing.
  */
 function cacheColdStart(entries: readonly SessionEntry[], config: SupersedePruneConfig): number {
-	let coldStart = 0;
+	let coldStart = config.allEntriesSent ? entries.length : 0;
 	let lastMessage = true;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
@@ -158,6 +166,7 @@ function cacheColdStart(entries: readonly SessionEntry[], config: SupersedePrune
 			const timestamp = message.timestamp;
 			const idleFlushMs = config.idleFlushMs ?? DEFAULT_IDLE_FLUSH_MS;
 			if (typeof timestamp === "number" && (config.now ?? Date.now()) - timestamp >= idleFlushMs) return 0;
+			if (config.allEntriesSent) break;
 		}
 		if (message.role === "assistant") {
 			coldStart = i + 1;

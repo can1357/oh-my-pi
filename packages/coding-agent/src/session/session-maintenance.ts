@@ -56,6 +56,7 @@ import {
 	type PruneResult,
 	pruneSupersededToolResults,
 	readToolSupersedeKey,
+	type SupersedePruneConfig,
 	type SupersedePruneResult,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
@@ -618,7 +619,10 @@ export interface SessionMaintenanceHost {
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
-	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
+	shake(
+		mode: ShakeMode,
+		options?: { config?: ShakeConfig; signal?: AbortSignal; requireArtifact?: boolean },
+	): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
@@ -727,6 +731,14 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  * frames fail their font fit), or `failed` when the render threw.
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
+
+/** A shake that requires a recovery artifact could not save one; it rewrote nothing. */
+class ShakeArtifactUnavailableError extends Error {
+	constructor() {
+		super("shake could not save a recovery artifact");
+		this.name = "ShakeArtifactUnavailableError";
+	}
+}
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
@@ -979,13 +991,13 @@ export class SessionMaintenance {
 	 * Blank superseded `read` results and results their tool flagged contextually useless
 	 * (`compaction.supersedeReads` / `compaction.dropUseless`) wherever the provider prompt cache cannot
 	 * hold them (see `pruneSupersededToolResults`): results no request has sent yet, everything from
-	 * `cacheColdFromId` on, or everything once the session idled past the cache lifetime. Mutates the
-	 * branch in place; the caller persists or undoes the result.
+	 * `cache.cacheColdFromId` on, or everything once the session idled past the cache lifetime. Mutates
+	 * the branch in place; the caller persists or undoes the result.
 	 */
 	#pruneStaleInPlace(
 		entries: readonly SessionEntry[],
 		keepBoundaryId: string | undefined,
-		cacheColdFromId?: string,
+		cache: Pick<SupersedePruneConfig, "cacheColdFromId" | "allEntriesSent">,
 	): SupersedePruneResult | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if ((!supersedeReads && !dropUseless) || this.#usesExperimentalContextManagement()) return undefined;
@@ -994,13 +1006,13 @@ export class SessionMaintenance {
 			entries,
 			this.#tokenizer,
 			this.#withPlanProtection({
+				...cache,
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
 				// Never re-write summarized-away entries.
 				keepBoundaryId,
-				cacheColdFromId,
 				// An idle gap cools only a cache that expires.
 				idleFlushMs: model && isPromptCachePersistent(model) ? Number.POSITIVE_INFINITY : PRUNE_IDLE_FLUSH_MS,
 			}),
@@ -1012,7 +1024,9 @@ export class SessionMaintenance {
 	 * Per-turn stale-result pass. A normal turn never rewrites a result an earlier request already
 	 * sent — that would re-send everything after it uncached — so it only blanks results no request
 	 * has sent yet, or every candidate once the session idled past the cache lifetime. Compactions
-	 * and shakes reclaim the rest when they rebuild the cache anyway.
+	 * and shakes reclaim the rest when they rebuild the cache anyway. `reply` ended the latest
+	 * request; when the journal omits it (an empty error or a refusal), that request still carried
+	 * every entry, so nothing counts as unsent.
 	 *
 	 * Persists via `rewriteEntries` like every other history rewrite — the
 	 * session file must match the live (pruned) context or file-based forks
@@ -1022,10 +1036,12 @@ export class SessionMaintenance {
 	 * Returns the tokens it freed from the prompt the latest response was billed for: results no
 	 * request has sent yet were never part of it, so only an idle flush frees any.
 	 */
-	async #pruneStaleToolResults(): Promise<number> {
+	async #pruneStaleToolResults(reply: AssistantMessage): Promise<number> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const result = this.#pruneStaleInPlace(branchEntries, latestCompaction?.firstKeptEntryId);
+		const result = this.#pruneStaleInPlace(branchEntries, latestCompaction?.firstKeptEntryId, {
+			allEntriesSent: branchEntries.findLastIndex(entry => entry.type === "message" && entry.message === reply) < 0,
+		});
 		if (!result) return 0;
 		const billedTokensFreed = anchoredTokensSaved(
 			result,
@@ -1036,30 +1052,21 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Reclaim stale tool results in a compaction's kept tail, which the next request re-sends
-	 * uncached behind the new summary anyway. A native Anthropic summary instead keeps that tail's
-	 * prefix-bound thinking valid, which rewriting a kept result would void. Best effort: a failed
-	 * rewrite restores the results and the compaction proceeds.
+	 * Blank stale tool results in a compaction's kept tail, which the next request re-sends uncached
+	 * behind the new summary anyway. A native Anthropic summary instead keeps that tail's prefix-bound
+	 * thinking valid, which rewriting a kept result would void. Mutates the branch in place;
+	 * `#commitCompactionEntry` persists it after the compaction entry or undoes it.
 	 */
-	async #reclaimStaleToolResultsAtCompaction(
+	#reclaimStaleToolResultsAtCompaction(
 		firstKeptEntryId: string,
 		preserveData: Record<string, unknown> | undefined,
-	): Promise<void> {
-		if (this.#model?.thinking?.prefixBinding === true && getAnthropicCompactionPayload(preserveData)) return;
-		const result = this.#pruneStaleInPlace(
-			this.#host.sessionManager.getBranchView(),
-			firstKeptEntryId,
-			firstKeptEntryId,
-		);
-		if (!result) return;
-		try {
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			result.undo();
-			logger.warn("Could not persist stale tool-result pruning at a compaction", {
-				error: toError(error).message,
-			});
+	): SupersedePruneResult | undefined {
+		if (this.#model?.thinking?.prefixBinding === true && getAnthropicCompactionPayload(preserveData)) {
+			return undefined;
 		}
+		return this.#pruneStaleInPlace(this.#host.sessionManager.getBranchView(), firstKeptEntryId, {
+			cacheColdFromId: firstKeptEntryId,
+		});
 	}
 
 	/**
@@ -1164,7 +1171,9 @@ export class SessionMaintenance {
 	 *   tokens that stay billed. Kept blocks are reported through
 	 *   {@link ShakeResult.thinkingBlocksKept}.
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
-	 *   with short placeholders that embed a `local://N.log` recovery link.
+	 *   with short placeholders that embed a `local://N.log` recovery link. When
+	 *   that artifact cannot be saved the placeholders carry no link, unless
+	 *   `requireArtifact` makes the pass throw before it rewrites anything.
 	 *
 	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
 	 * rebuilt context through the agent, and tears down provider sessions that
@@ -1292,7 +1301,7 @@ export class SessionMaintenance {
 		try {
 			reservedArtifact = await this.#host.sessionManager.allocateArtifactPath();
 		} catch {
-			if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
+			if (opts.requireArtifact) throw new ShakeArtifactUnavailableError();
 		}
 		let artifactId = reservedArtifact.id;
 		const calculateReplacementState = (id: string | undefined) => {
@@ -1322,7 +1331,7 @@ export class SessionMaintenance {
 					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions));
 					reservationFilled = true;
 				} catch {
-					if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
+					if (opts.requireArtifact) throw new ShakeArtifactUnavailableError();
 					artifactId = undefined;
 					({ replacements, replacementTokenCounts } = calculateReplacementState(artifactId));
 				}
@@ -1330,7 +1339,7 @@ export class SessionMaintenance {
 				artifactId = await this.#saveShakeArtifact(regions);
 				assertCurrent();
 				if (opts.requireArtifact && !artifactId) {
-					throw new Error("shake could not save a recovery artifact");
+					throw new ShakeArtifactUnavailableError();
 				}
 				({ replacements, replacementTokenCounts, savings } = calculateReplacementState(artifactId));
 				if (opts.toolResultsOnly && savings < config.minSavings) {
@@ -1382,7 +1391,9 @@ export class SessionMaintenance {
 		applyShakeRegions(items);
 		// The next request re-sends everything from the first region on uncached, so stale results there
 		// cost the cache nothing more: reclaim them in the same rewrite.
-		const reclaimed = this.#pruneStaleInPlace(branchEntries, latestCompaction?.firstKeptEntryId, regions[0].entry.id);
+		const reclaimed = this.#pruneStaleInPlace(branchEntries, latestCompaction?.firstKeptEntryId, {
+			cacheColdFromId: regions[0].entry.id,
+		});
 		if (reclaimed) anchoredTokensRemoved += anchoredTokensSaved(reclaimed, isAnchored);
 		try {
 			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
@@ -3074,8 +3085,10 @@ export class SessionMaintenance {
 	 * rebuild the display context, swap live agent messages, re-anchor stats,
 	 * reset plan/advisor/todo runtime state derived from the replaced history,
 	 * reset provider sessions, and emit the `session_compact` extension hook.
-	 * The kept tail's stale tool results are reclaimed first, so `tokensAfter`
-	 * and the next request already exclude them.
+	 * The kept tail's stale tool results are blanked first, so `tokensAfter` and
+	 * the next request already exclude them, but written only after the entry: a
+	 * crash between the two writes leaves them as the provider last saw them,
+	 * never blanked without the compaction that makes rewriting them free.
 	 */
 	async #commitCompactionEntry(args: {
 		summary: string;
@@ -3091,24 +3104,41 @@ export class SessionMaintenance {
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
-		await this.#reclaimStaleToolResultsAtCompaction(args.firstKeptEntryId, args.preserveData);
-		const entryId = this.#host.sessionManager.appendCompaction(
-			args.summary,
-			args.shortSummary,
-			args.firstKeptEntryId,
-			args.tokensBefore,
-			{
-				details: args.details,
-				fromExtension: args.fromExtension,
-				preserveData: args.preserveData,
-				method: args.method,
-				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
-			},
-		);
+		const reclaimed = this.#reclaimStaleToolResultsAtCompaction(args.firstKeptEntryId, args.preserveData);
+		let entryId: string;
+		try {
+			entryId = this.#host.sessionManager.appendCompaction(
+				args.summary,
+				args.shortSummary,
+				args.firstKeptEntryId,
+				args.tokensBefore,
+				{
+					details: args.details,
+					fromExtension: args.fromExtension,
+					preserveData: args.preserveData,
+					method: args.method,
+					providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+					tokensAfter:
+						isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+							? this.#projectExperimentalContextRolloverTokens(args)
+							: this.#projectCompactedContextTokens(args),
+				},
+			);
+		} catch (error) {
+			reclaimed?.undo();
+			throw error;
+		}
+		if (reclaimed) {
+			try {
+				await this.#host.sessionManager.rewriteEntries();
+			} catch (error) {
+				// Best effort: memory returns to what the file holds, the compaction over an unchanged kept tail.
+				reclaimed.undo();
+				logger.warn("Could not persist stale tool-result pruning at a compaction", {
+					error: toError(error).message,
+				});
+			}
+		}
 		this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
@@ -4034,7 +4064,7 @@ export class SessionMaintenance {
 		// Stale-result pass runs every turn, before any threshold gating: it is
 		// cheap (bails unless a result is still unsent) and independent of the
 		// compaction setting.
-		const maintenanceTokensFreed = await this.#pruneStaleToolResults();
+		const maintenanceTokensFreed = await this.#pruneStaleToolResults(assistantMessage);
 
 		const compactionSettings = this.#compactionSettings;
 		if (
@@ -7445,7 +7475,12 @@ export class SessionMaintenance {
 		const signal = controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
-			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
+			// Eliding without a recovery artifact would destroy what it replaces; leave that to the next method.
+			const result = await this.#host.shake("elide", {
+				config: DEFAULT_SHAKE_CONFIG,
+				signal,
+				requireArtifact: true,
+			});
 			if (signal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
@@ -7576,7 +7611,12 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const message = error instanceof Error ? error.message : "shake failed";
+			const artifactUnavailable = error instanceof ShakeArtifactUnavailableError;
+			const message = artifactUnavailable
+				? "Auto-shake could not save a recovery artifact; trying the next preferred compaction method."
+				: error instanceof Error
+					? error.message
+					: "shake failed";
 			await this.#emitLifecycleEvent(
 				{
 					type: "auto_compaction_end",
@@ -7585,12 +7625,13 @@ export class SessionMaintenance {
 					aborted: false,
 					willRetry: false,
 					errorMessage: message,
-					skipped: false,
+					skipped: artifactUnavailable,
 				},
 				detachPostCommit,
 			);
-			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
+			// Without its artifact shake rewrote nothing, so the next method still runs; any other failure
+			// falls back only for overflow, which needs recovery regardless.
+			return artifactUnavailable || reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
