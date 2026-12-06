@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, `PowerAssertion` with `idle` or `system` now inhibits `login1` `"sleep"` (falling back to `"idle"` if polkit denies `"sleep"` in non-local sessions) so `swayidle`, KDE PowerDevil, and `hypridle` can still lock and power off displays unless `display` is requested ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners))
+
 ## [19.4.6] - 2026-12-06
 
 ### Added

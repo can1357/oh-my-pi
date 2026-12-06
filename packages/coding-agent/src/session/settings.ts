@@ -80,7 +80,8 @@ export const cfgPowerSleepPrevention = register({
 			{
 				value: "idle",
 				label: "Prevent Idle Sleep",
-				description: "Keep the system awake while the agent is running a turn (macOS `caffeinate -i`)",
+				description:
+					"Keep the system awake while the agent is running a turn (macOS `caffeinate -i`; Linux `login1` `sleep` inhibitor, which can also block manual suspend and lid-close paths that honor sleep inhibitors)",
 			},
 			{
 				value: "display",
