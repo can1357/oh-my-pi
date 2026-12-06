@@ -13,6 +13,7 @@ export interface RunnerFrame {
 	cancelled?: boolean;
 	ename?: string;
 	evalue?: string;
+	traceback?: string[];
 }
 
 export const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
