@@ -2547,6 +2547,7 @@ export class EventController {
 			if (this.ctx.streamingMessage.stopReason !== "aborted" && this.ctx.streamingMessage.stopReason !== "error") {
 				for (const [toolCallId, component] of this.ctx.pendingTools.entries()) {
 					component.setArgsComplete(toolCallId);
+					component.dateCall?.(this.ctx.streamingMessage.timestamp);
 				}
 			} else {
 				// The turn ended without running these calls. What happens next

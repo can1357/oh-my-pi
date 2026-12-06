@@ -551,6 +551,9 @@ export class TranscriptPresenter {
 				: undefined;
 		// A streamed call's id can change once the provider settles it (`rename`): actions name the current one.
 		const presentedId = signal(spec.id);
+		// The time of the message that made the call: a card drawn before its message streamed gets it
+		// once that message ends (`dateCall`), so its actions tell it from a later call reusing its id.
+		let messageAt = spec.timestamp;
 		const call = new ToolCall({
 			id: spec.id,
 			name: spec.name,
@@ -565,7 +568,7 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 			// The built-in `ask` offers Change answer on an answered form.
 			...(spec.name === "ask" && builtIn && this.#host.onToolAction
-				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek(), spec.timestamp) }
+				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek(), messageAt) }
 				: {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
@@ -657,6 +660,9 @@ export class TranscriptPresenter {
 				this.#settle(block);
 			},
 			rename: newId => presentedId.set(newId),
+			dateCall: at => {
+				messageAt ??= at;
+			},
 		};
 	}
 
