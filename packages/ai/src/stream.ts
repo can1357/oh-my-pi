@@ -1896,6 +1896,7 @@ function mapOptionsForApi<TApi extends Api>(
 				onToolResult,
 				externalToolExecutor: options?.cursorExternalToolExecutor,
 				wireModelId: resolveWireModelId(cursorModel, effort),
+				hideThinkingSummary: options?.hideThinkingSummary,
 			});
 		}
 

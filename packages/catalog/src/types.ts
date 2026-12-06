@@ -1735,6 +1735,8 @@ export interface Model<TApi extends Api = Api> {
 	requiresGlyphTokenization?: boolean;
 	/** Whether this model requires Cursor's tool-schema combiner projection. */
 	requiresCursorToolSchemaProjection?: boolean;
+	/** Whether Cursor history rebuilds this model's reasoning from its stored thinking blocks. */
+	replaysCursorThinkingFromContent?: boolean;
 	/** Whether advertised tool schemas occupy every model request's context (false for deferred catalogs). */
 	toolSchemasInContext?: boolean;
 	/** Whether this model requires tool-result images hoisted into sibling user content blocks. */
@@ -2040,6 +2042,7 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "compatConfig"
 	| "requiresGlyphTokenization"
 	| "requiresCursorToolSchemaProjection"
+	| "replaysCursorThinkingFromContent"
 	| "toolSchemasInContext"
 	| "requiresToolResultImageHoisting"
 	| "supportsAssistantPrefill"
