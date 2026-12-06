@@ -21,6 +21,41 @@ describe("InputController tool output expansion", () => {
 		expect(ctx.toolOutputExpanded).toBe(expanded);
 		expect(showStatus).toHaveBeenCalledWith(status);
 	});
+	it("replays terminal history so retired rows follow the toggle", () => {
+		const replayHistory = vi.fn();
+		const showStatus = vi.fn();
+		const ctx = {
+			toolActivity: "detailed",
+			toolOutputExpanded: false,
+			keybindings: KeybindingsManager.inMemory(),
+			shell: { host: { replayHistory } },
+			showStatus,
+		} as unknown as InteractiveModeContext;
+
+		new InputController(ctx).toggleToolOutputExpansion();
+
+		expect(ctx.toolOutputExpanded).toBe(true);
+		expect(replayHistory).toHaveBeenCalledTimes(1);
+		expect(showStatus).toHaveBeenCalledWith("Tool output expansion: enabled");
+	});
+
+	it("does not replay history when hidden tool activity refuses the toggle", () => {
+		const replayHistory = vi.fn();
+		const showStatus = vi.fn();
+		const ctx = {
+			toolActivity: "hidden",
+			toolOutputExpanded: false,
+			keybindings: KeybindingsManager.inMemory(),
+			shell: { host: { replayHistory } },
+			showStatus,
+		} as unknown as InteractiveModeContext;
+
+		new InputController(ctx).toggleToolOutputExpansion();
+
+		expect(ctx.toolOutputExpanded).toBe(false);
+		expect(replayHistory).not.toHaveBeenCalled();
+		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("/settings"));
+	});
 });
 
 describe("InputController tool activity cycle", () => {
