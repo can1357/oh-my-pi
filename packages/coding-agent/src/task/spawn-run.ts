@@ -56,6 +56,7 @@ export class SpawnRun {
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
 	#retainedCleanup: (() => Promise<void>) | undefined;
 	#discarded = false;
+	readonly #retire: (() => Promise<void>) | undefined;
 	/**
 	 * The subagent's finished tool calls with their results, as the `tools`
 	 * source of its job widget; closed once the run settles.
@@ -66,12 +67,17 @@ export class SpawnRun {
 	/** The run's payload; rejects only when `started` does. */
 	readonly result: Promise<AgentToolResult<TaskToolDetails>>;
 
-	/** Acquire a permit, then run `body` and release the permit when it settles. */
+	/**
+	 * Acquire a permit, then run `body` and release the permit when it settles.
+	 * `retire` kills the agent a discarded run registered, once that run settles.
+	 */
 	constructor(
 		permit: SpawnPermit,
 		body: (run: SpawnRunBody) => Promise<AgentToolResult<TaskToolDetails>>,
 		readonly identity: SpawnIdentity,
+		retire?: () => Promise<void>,
 	) {
+		this.#retire = retire;
 		const invokedAt = Date.now();
 		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
 		this.result = this.started.then(async timing => {
@@ -124,12 +130,19 @@ export class SpawnRun {
 		}
 	}
 
-	/** Abort an unadopted run and drop anything it retained; nothing ever consumes its result. */
+	/**
+	 * Abort an unadopted run, drop anything it retained, and retire its agent
+	 * once the run settles: nothing ever consumes its result, so the agent must
+	 * not stay behind as a resumable (later `parked`) agent nobody reports on.
+	 */
 	discard(reason: string): void {
+		if (this.#discarded) return;
 		this.#discarded = true;
 		this.#controller.abort(new Error(reason));
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();
+		const retire = this.#retire;
+		if (retire) void this.result.then(retire, retire);
 	}
 }
