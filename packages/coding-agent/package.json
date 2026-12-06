@@ -535,6 +535,18 @@
 			"types": "./src/web/*.ts",
 			"import": "./src/web/*.ts"
 		},
+		"./web/lookup": {
+			"types": "./src/web/lookup/index.ts",
+			"import": "./src/web/lookup/index.ts"
+		},
+		"./web/lookup/*": {
+			"types": "./src/web/lookup/*.ts",
+			"import": "./src/web/lookup/*.ts"
+		},
+		"./web/lookup/providers/*": {
+			"types": "./src/web/lookup/providers/*.ts",
+			"import": "./src/web/lookup/providers/*.ts"
+		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
