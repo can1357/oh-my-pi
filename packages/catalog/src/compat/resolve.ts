@@ -982,6 +982,10 @@ function resolveAnthropicPolicy(
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");
 	applyCompatOverrides(compat, spec.compat);
+	if (spec.compat?.replayUnsignedThinking === undefined && !("replayUnsignedThinking" in axes.wire)) {
+		compat.replayUnsignedThinking =
+			!compat.signingEndpoint && (compatReasoning(spec, axes) || modelMatchesHost(spec, "deepseekFamily"));
+	}
 	return compat;
 }
 

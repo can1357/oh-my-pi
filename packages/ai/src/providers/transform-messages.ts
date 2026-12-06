@@ -1093,6 +1093,7 @@ export function transformMessages<TApi extends Api>(
 	// `omitDemotedReasoning` retry can leave out; reasoning the other model wrote
 	// into its visible text must be marked the same way.
 	const splitsInbandThinking = preferredDialect(model.id) === "anthropic";
+	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
 	// Origin-scope sets, accumulated by the normalization map itself (below) so
 	// the scope needs no second transcript walk. Only read via `.has`, so
 	// iteration order is inert.
@@ -1194,7 +1195,8 @@ export function transformMessages<TApi extends Api>(
 			// host or account, and an unclassified model's (an opaque proxy may serve
 			// Claude), keep being dropped.
 			const thinkingBound = foreignCredential || invalidBoundThinkingAssistantIndexes.has(index);
-			const sourceClass = thinkingBound
+			const needsSourceClass = thinkingBound || (isClaudeTarget && !isAnthropicReplay && !isSameModel);
+			const sourceClass = needsSourceClass
 				? classifyModel(assistantMsg.provider, assistantMsg.upstreamModel ?? assistantMsg.model, { lenient: true })
 						.class
 				: undefined;
@@ -1340,6 +1342,19 @@ export function transformMessages<TApi extends Api>(
 					// thinking blocks before the cross-model paths.
 					if (!sanitized.thinking || sanitized.thinking.trim() === "") return [];
 					if (isSameModel) return sanitized;
+					// Claude's reasoning from a non-Anthropic wire (e.g. `cursor-agent` or
+					// Bedrock Converse) carries no signature an Anthropic-messages or
+					// cross-API Claude target can verify. Replaying it as `signature: ""`
+					// on an unflagged custom Claude proxy 400s upstream, while demoting
+					// Claude's own unsigned trace to text risks `reasoning_extraction`
+					// refusals (#21933). Unclassified agent/proxy turns without any
+					// signature may also be Claude and drop for the same reason.
+					if (
+						isClaudeTarget &&
+						(sourceClass === "anthropic" || (sourceClass === "unknown" && !sanitized.thinkingSignature?.trim()))
+					) {
+						return [];
+					}
 					// Cross-model + cross-API: preserve native thinking only for
 					// targets proven to read unsigned foreign reasoning (Z.AI-format
 					// OpenAI-compatible targets, plus Anthropic-compatible
