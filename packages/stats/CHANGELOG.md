@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Back-to-back and watcher-driven stats syncs now reuse their parse workers instead of booting a fresh one per pass, so repeat runs start faster ([#15331](https://github.com/can1357/oh-my-pi/pull/15331) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed
@@ -30,9 +34,6 @@
 ### Fixed
 
 - Fixed Spotlight baseline and adjusted-net calculations to use consistent result sets, improving headline and step-row accuracy.
-### Changed
-
-- Back-to-back and watcher-driven stats syncs now reuse their parse workers instead of booting a fresh one per pass, so repeat runs start faster ([#15331](https://github.com/can1357/oh-my-pi/pull/15331) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.0.1] - 2026-11-19
 
