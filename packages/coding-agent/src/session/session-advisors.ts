@@ -2269,6 +2269,9 @@ export class SessionAdvisors {
 		const currentModel = advisor.agent.state.model;
 		const message =
 			AIError.errorClassificationText(assistantFailure) ?? (error instanceof Error ? error.message : String(error));
+		// The fallback notice shows the text the user is shown, which can name a local request
+		// dump; every decision here reads `message`, the classification text.
+		const shownText = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
 					api: currentModel.api,
@@ -2427,7 +2430,7 @@ export class SessionAdvisors {
 					from: currentSelector,
 					to: selector.raw,
 					role,
-					reason: `Advisor request failed: ${message}`,
+					reason: `Advisor request failed: ${shownText}`,
 				});
 				return true;
 			}

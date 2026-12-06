@@ -31,6 +31,9 @@ const ADVISOR_MODEL = buildModel({
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 } satisfies ModelSpec<"openai-responses">);
 
+// A second model on the same server, for the advisor's fallback chain.
+const FALLBACK_MODEL_ID = "local-advisor-fallback";
+
 // A model-side decode fault: a 400 the advisor retries.
 const DECODE_FAULT_BODY = { error: { message: "Floating point NaN detected in generation" } };
 // A request rejection the advisor drops at once; no word in it marks it permanent.
@@ -50,6 +53,10 @@ interface Outcome {
 	usageLimitMarks: number;
 	/** The advisor's status after the last turn. */
 	status: string | undefined;
+	/** The models the advisor's host fell back to; set only with a fallback chain. */
+	fallbacks?: string[];
+	/** Their notices (`retry_fallback_applied`'s reason): what the user, RPC clients and extensions get. */
+	notices?: string[];
 }
 
 describe("local text in omp's request-dump path", () => {
@@ -62,9 +69,15 @@ describe("local text in omp's request-dump path", () => {
 	 * `primaryTurns` primary turns, each reviewed by an advisor whose requests a
 	 * server answers with a 400 carrying `body`, with omp's rejected-request
 	 * dumps (off under the test runner) written under a logs directory whose
-	 * path carries `localText`.
+	 * path carries `localText`. With `fallbackModelId`, the advisor's fallback
+	 * chain names that model, served by the same server.
 	 */
-	async function advisorWithDumpsUnder(localText: string, body: unknown, primaryTurns = 1): Promise<Outcome> {
+	async function advisorWithDumpsUnder(
+		localText: string,
+		body: unknown,
+		primaryTurns = 1,
+		fallbackModelId?: string,
+	): Promise<Outcome> {
 		let requests = 0;
 		const server = Bun.serve({
 			port: 0,
@@ -88,11 +101,12 @@ describe("local text in omp's request-dump path", () => {
 		});
 
 		const baseUrl = server.url.toString().replace(/\/$/, "");
+		const model = { ...ADVISOR_MODEL, baseUrl, contextWindow: 200_000, maxTokens: 8192 };
 		base.registry.registerProvider("openai", {
 			api: "openai-responses",
 			apiKey: "local-test-key",
 			baseUrl,
-			models: [{ ...ADVISOR_MODEL, baseUrl, contextWindow: 200_000, maxTokens: 8192 }],
+			models: fallbackModelId ? [model, { ...model, id: fallbackModelId }] : [model],
 		});
 		base.defer(() => base.registry.unregisterProvider("openai"));
 		const usageLimitMarks = vi
@@ -106,7 +120,18 @@ describe("local text in omp's request-dump path", () => {
 		};
 		const { session } = base.create({
 			advisorStreamFn,
-			settings: { "compaction.enabled": false, "retry.modelFallback": false },
+			settings: {
+				"compaction.enabled": false,
+				"retry.modelFallback": fallbackModelId !== undefined,
+				...(fallbackModelId ? { "retry.fallbackChains": { advisor: [`openai/${fallbackModelId}`] } } : {}),
+			},
+		});
+		const fallbacks: string[] = [];
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type !== "retry_fallback_applied") return;
+			fallbacks.push(event.to);
+			notices.push(event.reason ?? "");
 		});
 		session.settings.setModelRole("advisor", `openai/${ADVISOR_MODEL.id}`);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -132,6 +157,7 @@ describe("local text in omp's request-dump path", () => {
 			providerWaits: providerWaits.mock.calls.map(([delayMs]) => delayMs),
 			usageLimitMarks: usageLimitMarks.mock.calls.length,
 			status: advisor()?.status,
+			...(fallbackModelId ? { fallbacks, notices } : {}),
 		};
 		vi.restoreAllMocks();
 
@@ -181,5 +207,21 @@ describe("local text in omp's request-dump path", () => {
 		expect(plain).toMatchObject({ requests: [1], usageLimitMarks: 0 });
 
 		expect(await advisorWithDumpsUnder("error=402", PAYMENT_REQUIRED_BODY)).toEqual(plain);
+	}, 30_000);
+
+	// The fallback notice reaches the user, RPC clients and extensions, so it shows the text omp
+	// shows, dump path included. The fallback itself is a decision: it reads the classification
+	// text, where an overflow phrase would veto it.
+	it("falls back as the plain path does, with the dump path in the fallback notice, when the logs path carries an overflow phrase", async () => {
+		const plain = await advisorWithDumpsUnder("plain", DECODE_FAULT_BODY, 1, FALLBACK_MODEL_ID);
+		expect(plain).toMatchObject({
+			fallbacks: [`openai/${FALLBACK_MODEL_ID}`],
+			notices: [expect.stringContaining("home-plain")],
+		});
+
+		expect(await advisorWithDumpsUnder("prompt is too long", DECODE_FAULT_BODY, 1, FALLBACK_MODEL_ID)).toEqual({
+			...plain,
+			notices: [expect.stringContaining("home-prompt is too long")],
+		});
 	}, 30_000);
 });
