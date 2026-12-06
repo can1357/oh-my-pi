@@ -302,7 +302,12 @@ export class ToolCall {
 	dispose(): void {
 		this.closeShellInspector();
 		// A block still listed somewhere may be drawn once more: it reads `state` unguarded.
-		untrack(this.state);
+		try {
+			untrack(this.state);
+		} catch {
+			// A state that fails keeps failing for its readers. Disposal runs inside its owner's cleanup
+			// loop, where a throw would skip this scope and every cleanup after it.
+		}
 		this.#scope.dispose();
 	}
 
