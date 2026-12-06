@@ -39,6 +39,8 @@ const API_TIMEOUT_MS = 30_000;
 const MAX_MEDIA_REDIRECTS = 5;
 /** Files one HLS video may name (playlists, segments, keys, maps) before it is refused. */
 const MAX_HLS_FILES = 2000;
+/** Playlists one HLS video may name (master, variant, renditions); Reddit's use three. */
+const MAX_HLS_PLAYLISTS = 32;
 /** Largest HLS playlist read; Reddit's run to a few KiB. */
 const MAX_HLS_PLAYLIST_BYTES = 1024 * 1024;
 /** Local name suffix kept from a media URL: ffmpeg's HLS demuxer checks segment extensions. */
@@ -259,7 +261,9 @@ async function localizeHls(
 ): Promise<string> {
 	const fetchMedia = mediaFetch(post, deps);
 	const localNames = new Map<string, string>();
+	// Every downloaded byte, playlists and media alike, comes out of the one size budget.
 	let budget = maxBytes;
+	let playlists = 0;
 	const localize = async (raw: string, base: string): Promise<string> => {
 		const remote = mediaUrl(post, URL.parse(raw, base)?.href ?? raw);
 		const known = localNames.get(remote);
@@ -280,6 +284,9 @@ async function localizeHls(
 			budget -= (await fs.stat(dest)).size;
 			return name;
 		}
+		if (playlists >= MAX_HLS_PLAYLISTS) throw new Error(`the video of ${post.url} names too many playlists`);
+		playlists++;
+		if (budget <= 0) throw tooLarge(post, maxBytes);
 		const { response, url: served } = await fetchMediaFollowing(
 			post,
 			remote,
@@ -290,8 +297,11 @@ async function localizeHls(
 			await response.body?.cancel().catch(() => undefined);
 			throw new Error(`${new URL(remote).host} answered HTTP ${response.status} for the playlist`);
 		}
-		const bytes = await readPrefix(response.body, MAX_HLS_PLAYLIST_BYTES + 1);
+		const bytes = await readPrefix(response.body, Math.min(MAX_HLS_PLAYLIST_BYTES, budget) + 1);
+		if (bytes.length > budget) throw tooLarge(post, maxBytes);
 		if (bytes.length > MAX_HLS_PLAYLIST_BYTES) throw new Error(`the playlist of ${post.url} is too large`);
+		// Charged before its entries are fetched, so a deep or wide manifest runs out of budget before it descends.
+		budget -= bytes.length;
 		const rewritten: string[] = [];
 		for (const line of selectHlsVariant(new TextDecoder().decode(bytes).split(/\r?\n/))) {
 			const entry = line.trim();

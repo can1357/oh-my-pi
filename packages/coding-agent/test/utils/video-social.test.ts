@@ -367,6 +367,50 @@ describe("resolveSocialVideo", () => {
 		expect(error).toContain("exceeds");
 		expect(await fs.readdir(dir)).toEqual([]);
 	});
+
+	/** A chain of `count` media playlists, each naming the next, padded to about `bytes` bytes each. */
+	const playlistChain = (count: number, bytes = 0) => {
+		const padding = bytes > 0 ? `#${"x".repeat(bytes)}\n` : "";
+		const table: Record<string, () => Response> = { [hlsMaster]: playlistText(`#EXTM3U\n${padding}p1.m3u8\n`) };
+		for (let i = 1; i < count; i++) {
+			table[`https://v.redd.it/abc/p${i}.m3u8`] = playlistText(`#EXTM3U\n${padding}p${i + 1}.m3u8\n`);
+		}
+		return table;
+	};
+	const playlistRequests = (requests: string[]) => requests.filter(url => url.endsWith(".m3u8"));
+
+	it("charges Reddit playlists to the size budget and refuses before fetching past it", async () => {
+		// Each playlist holds about 400 bytes of a 1,024-byte budget: the third no longer fits.
+		const net = routes({ [redditJson]: redditVideo({ hls_url: hlsMaster }), ...playlistChain(10, 400) });
+		const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run");
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("exceeds");
+		expect(playlistRequests(net.requests)).toEqual([
+			hlsMaster,
+			"https://v.redd.it/abc/p1.m3u8",
+			"https://v.redd.it/abc/p2.m3u8",
+		]);
+		expect(await fs.readdir(dir)).toEqual([]);
+	});
+
+	it("refuses a Reddit video that names more than 32 playlists before fetching the next", async () => {
+		const net = routes({ [redditJson]: redditVideo({ hls_url: hlsMaster }), ...playlistChain(40) });
+		const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, 1024 * 1024, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run");
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("too many playlists");
+		expect(playlistRequests(net.requests)).toHaveLength(32);
+	});
+
 	it("refuses a Reddit playlist that names a segment or key off the media host", async () => {
 		for (const entry of [
 			"https://169.254.169.254/seg.ts",
