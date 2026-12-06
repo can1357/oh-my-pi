@@ -117,6 +117,9 @@ pub(super) struct Mpx {
 	master_keyboard: u16,
 	pointer:         UInputDevice,
 	pointer_slave:   u16,
+	/// The hotplug probe of a session that added its pair: plugged before
+	/// that pair existed, so it stays off the pair (see [`Mpx::create`]).
+	probe:           Option<UInputDevice>,
 	keyboard:        Option<VirtualKeyboard>,
 	text_mapping:    TextMapping,
 	/// A timeout can leave kernel events in flight. Never retarget that pair
@@ -251,10 +254,34 @@ impl Mpx {
 		// so a server that never binds the slave must not get one.
 		let pointer_name = format!("{name} uinput pointer");
 		let mut pointer = UInputDevice::pointer(&pointer_name)?;
-		let pointer_slave = wait_for_slave(&conn, &pointer_name, DeviceType::SLAVE_POINTER)?;
-		let (master_pointer, master_keyboard) =
+		let mut pointer_slave =
+			wait_for_slave(&conn, &pointer_name, DeviceType::SLAVE_POINTER, None)?;
+		let ((master_pointer, master_keyboard), added) =
 			claim_pair(&conn, holder, &name, owner.as_ref(), root, park)?;
-		if let Err(error) = attach(&conn, pointer_slave, master_pointer).and_then(|()| {
+		// muffin and GDK look up the master of a slave when they process the
+		// slave's enable event, and crash on a master whose own add event they
+		// have not processed yet. The probe was enabled before a pair this
+		// session added, so that pair gets a pointer plugged after it. The probe
+		// stays plugged on the core pointer until the session ends: the server
+		// gives a freed device id to the next device plugged, which would put
+		// the probe's pending enable event on a slave of the pair.
+		let mut probe = None;
+		let attached = if added {
+			UInputDevice::pointer(&pointer_name).and_then(|fresh| {
+				probe = Some(std::mem::replace(&mut pointer, fresh));
+				pointer_slave = wait_for_slave(
+					&conn,
+					&pointer_name,
+					DeviceType::SLAVE_POINTER,
+					Some(pointer_slave),
+				)?;
+				Ok(())
+			})
+		} else {
+			Ok(())
+		}
+		.and_then(|()| attach(&conn, pointer_slave, master_pointer))
+		.and_then(|()| {
 			select_raw(
 				&conn,
 				root,
@@ -263,8 +290,10 @@ impl Mpx {
 					| XIEventMask::RAW_BUTTON_RELEASE
 					| XIEventMask::RAW_MOTION,
 			)
-		}) {
+		});
+		if let Err(error) = attached {
 			pointer.destroy();
+			drop(probe);
 			release_pair(&conn, holder, root, park, master_pointer, master_keyboard, &[(
 				pointer_slave,
 				&pointer_name,
@@ -283,6 +312,7 @@ impl Mpx {
 			master_keyboard,
 			pointer,
 			pointer_slave,
+			probe,
 			keyboard: None,
 			uncertain: false,
 			sent: false,
@@ -962,7 +992,7 @@ impl Mpx {
 	fn create_keyboard(&self) -> CoreResult<VirtualKeyboard> {
 		let device_name = format!("{} uinput keyboard", self.name);
 		let device = UInputDevice::keyboard(&device_name)?;
-		let slave = wait_for_slave(&self.conn, &device_name, DeviceType::SLAVE_KEYBOARD)?;
+		let slave = wait_for_slave(&self.conn, &device_name, DeviceType::SLAVE_KEYBOARD, None)?;
 		attach(&self.conn, slave, self.master_keyboard)?;
 		select_raw(
 			&self.conn,
@@ -1081,6 +1111,9 @@ impl Drop for Mpx {
 			slaves.push((keyboard.slave, keyboard_name.as_str()));
 		}
 		self.pointer.destroy();
+		if let Some(probe) = &mut self.probe {
+			probe.destroy();
+		}
 		release_pair(
 			&self.conn,
 			self.atoms.mpx_holder,
@@ -1204,8 +1237,13 @@ fn find_masters(conn: &RustConnection, name: &str) -> CoreResult<(u16, u16)> {
 }
 
 /// Polls until the server hot-added the uinput device `name` as a slave
-/// (attached to the core master, or floating).
-fn wait_for_slave(conn: &RustConnection, name: &str, type_: DeviceType) -> CoreResult<u16> {
+/// (attached to the core master, or floating), other than `other`.
+fn wait_for_slave(
+	conn: &RustConnection,
+	name: &str,
+	type_: DeviceType,
+	other: Option<u16>,
+) -> CoreResult<u16> {
 	let deadline = Instant::now() + SLAVE_BIND_TIMEOUT;
 	loop {
 		control::check()?;
@@ -1214,6 +1252,7 @@ fn wait_for_slave(conn: &RustConnection, name: &str, type_: DeviceType) -> CoreR
 			.find(|info| {
 				info.name == name.as_bytes()
 					&& (info.type_ == type_ || info.type_ == DeviceType::FLOATING_SLAVE)
+					&& Some(info.deviceid) != other
 			})
 			.map(|info| info.deviceid)
 		{
@@ -1342,9 +1381,10 @@ fn set_flat_acceleration(conn: &RustConnection, slave: u16) {
 }
 
 /// Takes a master pair for the session named `name`: one no live session
-/// holds, else a new one. Runs under a server grab, so two sessions never
-/// take the same pair. The other pairs of killed holders are parked, unfocused
-/// and freed on the way, since their cursor and focus stay where they died.
+/// holds, else a new one, and says whether it added it. Runs under a server
+/// grab, so two sessions never take the same pair. The other pairs of killed
+/// holders are parked, unfocused and freed on the way, since their cursor and
+/// focus stay where they died.
 fn claim_pair(
 	conn: &RustConnection,
 	holder: Atom,
@@ -1352,7 +1392,7 @@ fn claim_pair(
 	owner: Option<&Owner>,
 	root: Window,
 	park: (i16, i16),
-) -> CoreResult<(u16, u16)> {
+) -> CoreResult<((u16, u16), bool)> {
 	struct Grab<'a>(&'a RustConnection);
 	impl Drop for Grab<'_> {
 		fn drop(&mut self) {
@@ -1412,6 +1452,7 @@ fn claim_pair(
 			release_pair(conn, holder, root, park, info.deviceid, info.attachment, &[]);
 		}
 	}
+	let added = taken.is_none();
 	let pair = if let Some(pair) = taken {
 		unfocus(conn, pair.1);
 		pair
@@ -1450,7 +1491,7 @@ fn claim_pair(
 		.check()
 		.map_err(mpx_failed)?;
 	write_holder(conn, holder, pair.0, name.as_bytes())?;
-	Ok(pair)
+	Ok((pair, added))
 }
 
 /// The server marks its XTEST slaves with a read-only property; names do not
@@ -1795,7 +1836,9 @@ mod tests {
 		let mut pairs = Vec::new();
 		for nonce in 1..=2 {
 			pairs.push(
-				claim_pair(&conn, holder, &owner.master_name(nonce), Some(&owner), root, park).unwrap(),
+				claim_pair(&conn, holder, &owner.master_name(nonce), Some(&owner), root, park)
+					.unwrap()
+					.0,
 			);
 		}
 		let before = query_devices(&conn).unwrap().len();
@@ -1824,7 +1867,9 @@ mod tests {
 		);
 		attach(&conn, foreign.deviceid, foreign.attachment).unwrap();
 		assert_eq!(
-			claim_pair(&conn, holder, &owner.master_name(4), Some(&owner), root, park).unwrap(),
+			claim_pair(&conn, holder, &owner.master_name(4), Some(&owner), root, park)
+				.unwrap()
+				.0,
 			pair,
 			"a free pair remains usable at the cap"
 		);
@@ -1844,8 +1889,9 @@ mod tests {
 			.unwrap()
 			.atom;
 		let owner = Owner::current().unwrap();
-		let pair =
-			claim_pair(&conn, holder, &owner.master_name(1), Some(&owner), root, park).unwrap();
+		let pair = claim_pair(&conn, holder, &owner.master_name(1), Some(&owner), root, park)
+			.unwrap()
+			.0;
 		// An XTEST slave stays present until X exits, modeling delayed
 		// hot-unplug.
 		let slave = query_devices(&conn)
@@ -1944,6 +1990,12 @@ mod tests {
 		assert!(!after.contains(&slave), "its slave is gone before the pair is free");
 		let second = Mpx::create().unwrap();
 		assert_eq!(second.master_pointer, pair, "the next session takes the free pair");
+		let plugged = query_devices(&conn)
+			.unwrap()
+			.iter()
+			.filter(|info| info.name.starts_with(second.name.as_bytes()))
+			.count();
+		assert_eq!(plugged, 1, "a reused pair takes the probe as its pointer, plugging nothing else");
 		let state = conn
 			.xkb_get_state(second.master_keyboard)
 			.unwrap()
@@ -1976,7 +2028,9 @@ mod tests {
 		let dead = Owner { pid: u32::MAX - 1, start: u64::from(std::process::id()), ..owner };
 		let pairs: Vec<(u16, u16)> = (1..=2)
 			.map(|nonce| {
-				claim_pair(&conn, holder, &owner.master_name(nonce), Some(&owner), root, park).unwrap()
+				claim_pair(&conn, holder, &owner.master_name(nonce), Some(&owner), root, park)
+					.unwrap()
+					.0
 			})
 			.collect();
 		for &(pointer, _) in &pairs {
@@ -2003,8 +2057,9 @@ mod tests {
 			.unwrap()
 			.check()
 			.unwrap();
-		let other =
-			claim_pair(&conn, holder, &owner.master_name(3), Some(&owner), root, park).unwrap();
+		let other = claim_pair(&conn, holder, &owner.master_name(3), Some(&owner), root, park)
+			.unwrap()
+			.0;
 		assert_eq!(other, pairs[1], "the lingering slave still prevents reuse");
 		let focus = conn
 			.xinput_xi_get_focus(pairs[0].1)
@@ -2015,8 +2070,9 @@ mod tests {
 		attach(&conn, slave.deviceid, slave.attachment).unwrap();
 		release_pair(&conn, holder, root, park, other.0, other.1, &[]);
 		assert_eq!(focus, NONE, "a dead holder's focus clears before its slave disappears");
-		let session =
-			claim_pair(&conn, holder, &owner.master_name(3), Some(&owner), root, park).unwrap();
+		let session = claim_pair(&conn, holder, &owner.master_name(3), Some(&owner), root, park)
+			.unwrap()
+			.0;
 		for (pointer, _) in pairs
 			.into_iter()
 			.filter(|&(pointer, _)| pointer != session.0)
@@ -2030,6 +2086,67 @@ mod tests {
 			assert_eq!((at.root_x >> 16, at.root_y >> 16), (i32::from(park.0), i32::from(park.1)));
 		}
 		release_pair(&conn, holder, root, park, session.0, session.1, &[]);
+	}
+
+	/// muffin and GDK look up the master of a slave when they process the
+	/// slave's enable event, and crash on a master whose add event they have
+	/// not processed yet. Replays a session's hierarchy events as such a client
+	/// does when it catches up only after the session's first pointer and
+	/// keyboard use: every slave it finds enabled sits on a master announced
+	/// before it. Needs a fresh Xorg with uinput hotplug, where the session
+	/// adds its pair; run with `--ignored`.
+	#[test]
+	#[ignore = "needs a fresh Xorg with uinput hotplug"]
+	fn a_client_catching_up_late_finds_no_slave_on_an_unannounced_master() {
+		let (conn, root, _) = display();
+		conn
+			.xinput_xi_select_events(root, &[xinput::EventMask {
+				deviceid: Device::ALL.into(),
+				mask:     vec![XIEventMask::HIERARCHY],
+			}])
+			.unwrap()
+			.check()
+			.unwrap();
+		let mut announced: Vec<u16> = query_devices(&conn)
+			.unwrap()
+			.iter()
+			.filter(|info| {
+				matches!(info.type_, DeviceType::MASTER_POINTER | DeviceType::MASTER_KEYBOARD)
+			})
+			.map(|info| info.deviceid)
+			.collect();
+		let mut mpx = Mpx::create().unwrap();
+		assert!(!announced.contains(&mpx.master_pointer), "the session adds its pair");
+		mpx.ensure_keyboard().unwrap();
+		let now = query_devices(&conn).unwrap();
+		while let Some(event) = conn.poll_for_event().unwrap() {
+			let Event::XinputHierarchy(event) = event else {
+				continue;
+			};
+			for info in event.infos.iter().filter(|info| {
+				info.flags.intersects(
+					HierarchyMask::MASTER_ADDED
+						| HierarchyMask::SLAVE_ADDED
+						| HierarchyMask::DEVICE_ENABLED,
+				)
+			}) {
+				let Some(device) = now.iter().find(|device| device.deviceid == info.deviceid) else {
+					continue;
+				};
+				match device.type_ {
+					DeviceType::MASTER_POINTER | DeviceType::MASTER_KEYBOARD => {
+						announced.push(device.deviceid);
+					},
+					DeviceType::SLAVE_POINTER | DeviceType::SLAVE_KEYBOARD => assert!(
+						announced.contains(&device.attachment),
+						"'{}' is found on master {} before that master's add event",
+						String::from_utf8_lossy(&device.name),
+						device.attachment
+					),
+					_ => {},
+				}
+			}
+		}
 	}
 
 	/// Without hotplug the slave never binds; `main` added a pair, waited and
@@ -2395,6 +2512,7 @@ mod tests {
 			master_keyboard: keyboard,
 			pointer: UInputDevice::test_sink(),
 			pointer_slave: 0,
+			probe: None,
 			keyboard: Some(VirtualKeyboard {
 				device: UInputDevice::test_sink(),
 				slave:  keyboard,
