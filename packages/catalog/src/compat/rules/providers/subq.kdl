@@ -72,11 +72,30 @@ provider "subq" {
 	}
 
 	models "subq-savant-*" {
+		// Discovery reports only ids and names, so the reviewed families carry
+		// the list price and limits for rows the key exposes. The seed rows
+		// above repeat this card for offline use; keep both layers in sync.
+		input-modalities "text" "image"
+		cost-patch {
+			input 0.1
+			output 0.5
+			cache-read 0.01
+			cache-write 0
+		}
+		limits-patch {
+			context-window 4000000
+			max-tokens 128000
+		}
 		thinking-mode "effort"
 		thinking-format "openai"
 		// https://docs.subq.ai/endpoints/chat-completions-api/#reasoning-effort.
 		// minimal/medium/xhigh are compatibility aliases for low/high/max.
 		thinking-efforts "low" "high" "max"
+		thinking-effort-map {
+			minimal "low"
+			medium "high"
+			xhigh "max"
+		}
 		thinking-requires-effort #true
 	}
 
@@ -85,6 +104,16 @@ provider "subq" {
 	// discovered rows out of the chat/model picker surface.
 	models "subq-snap-*" {
 		kind "judge"
+		input-modalities "text" "image"
+		cost-patch {
+			input 0.04
+			output 0
+			cache-read 0
+			cache-write 0
+		}
+		limits-patch {
+			context-window 393216
+		}
 	}
 
 	// Snap 1.3 raised the request cap from 4 images to 16. The retired ids it

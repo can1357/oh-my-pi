@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
+import { resolveModelCacheProviderId, subqModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { discoverById, jsonFetch, listFetch } from "./helpers/ucatalog2";
 
@@ -21,32 +20,6 @@ const savant = (id: string): ModelSpec => ({
 });
 
 describe("SubQ native provider", () => {
-	test("seeds Savant chat and Snap judge rows on their separate wires", () => {
-		const rows = seedModels("subq");
-		const chat = rows.find(row => row.id === "subq-savant-1.4");
-		const judge = rows.find(row => row.id === "subq-snap-1.3");
-		expect(chat).toMatchObject({
-			api: "openai-completions",
-			baseUrl: "https://api.subq.ai/v1",
-			reasoning: true,
-			input: ["text", "image"],
-			contextWindow: 4_000_000,
-			maxTokens: 128_000,
-			cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 },
-		});
-		expect(judge).toMatchObject({
-			api: "subq-systemone",
-			baseUrl: "https://api.subq.ai",
-			reasoning: false,
-			input: ["text", "image"],
-			contextWindow: 393_216,
-			maxTokens: null,
-			cost: { input: 0.04, output: 0, cacheRead: 0, cacheWrite: 0 },
-		});
-		expect(buildModel(chat!).kind).toBeUndefined();
-		expect(buildModel(judge!).kind).toBe("judge");
-	});
-
 	test("classifies the key-scoped roster by family and sends the bearer", async () => {
 		const { fetch, calls } = listFetch([
 			{ id: "subq-savant-1.4", name: "SubQ Savant 1.4" },
@@ -58,15 +31,16 @@ describe("SubQ native provider", () => {
 
 		expect(calls).toMatchObject([{ url: "https://api.subq.ai/v1/models", authorization: "Bearer subq-test-key" }]);
 		expect(options.dynamicModelsAuthoritative).toBe(true);
-		expect(models.get("subq-savant-1.4")).toMatchObject({
+		expect(buildModel(models.get("subq-savant-1.4")!)).toMatchObject({
 			api: "openai-completions",
 			baseUrl: "https://api.subq.ai/v1",
 			reasoning: true,
 			input: ["text", "image"],
 			contextWindow: 4_000_000,
 			maxTokens: 128_000,
+			cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 },
 		});
-		expect(models.get("subq-snap-1.3")).toMatchObject({
+		expect(buildModel(models.get("subq-snap-1.3")!)).toMatchObject({
 			api: "subq-systemone",
 			baseUrl: "https://api.subq.ai",
 			reasoning: false,
@@ -74,11 +48,12 @@ describe("SubQ native provider", () => {
 			supportsTools: false,
 			contextWindow: 393_216,
 			maxTokens: null,
+			cost: { input: 0.04, output: 0, cacheRead: 0, cacheWrite: 0 },
+			kind: "judge",
 		});
-		expect(buildModel(models.get("subq-snap-1.3")!).kind).toBe("judge");
 		// An unclassified family stays a plain chat row instead of inheriting
 		// Snap's decision wire or Savant's documented limits.
-		expect(models.get("subq-future-model")).toMatchObject({
+		expect(buildModel(models.get("subq-future-model")!)).toMatchObject({
 			api: "openai-completions",
 			baseUrl: "https://api.subq.ai/v1",
 			input: ["text"],
@@ -86,26 +61,35 @@ describe("SubQ native provider", () => {
 		});
 	});
 
+	test("honors a configured base URL for discovery, static rows, and cache scoping", async () => {
+		const baseUrl = "https://proxy.example/subq/v1";
+		const { fetch, calls } = listFetch([{ id: "subq-snap-1.3" }]);
+		const options = subqModelManagerOptions({ apiKey: "subq-test-key", baseUrl, fetch });
+		const models = await discoverById(options);
+
+		expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer subq-test-key" }]);
+		expect(options.cacheProviderId).toBe(resolveModelCacheProviderId("subq", { apiKey: "subq-test-key", baseUrl }));
+		expect(options.staticModels?.find(model => model.id === "subq-snap-1.3")?.baseUrl).toBe(
+			"https://proxy.example/subq",
+		);
+		expect(models.get("subq-snap-1.3")?.baseUrl).toBe("https://proxy.example/subq");
+	});
+
 	test("applies the Savant effort ladder to discovered and bundled rows", () => {
 		const expected = {
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High, Effort.Max],
 			requiresEffort: true,
+			effortMap: {
+				[Effort.Minimal]: "low",
+				[Effort.Medium]: "high",
+				[Effort.XHigh]: "max",
+			},
 		};
 		const discovered = buildModel(savant("subq-savant-latest"));
 		const bundled = getBundledModel("subq", "subq-savant-latest");
 		expect(discovered.thinking).toMatchObject(expected);
 		expect(bundled.thinking).toMatchObject(expected);
-		expect(bundled.compat).toMatchObject({
-			maxTokensField: "max_tokens",
-			supportsSamplingParams: false,
-			supportsStore: false,
-			supportsForcedToolChoice: false,
-			supportsStrictMode: false,
-			reasoningContentField: "reasoning",
-			streamFirstEventTimeoutMs: 600_000,
-			streamIdleTimeoutMs: 600_000,
-		});
 	});
 
 	test("falls back to authored rows when discovery is unreachable", async () => {

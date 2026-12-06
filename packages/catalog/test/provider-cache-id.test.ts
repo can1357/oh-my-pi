@@ -51,11 +51,12 @@ test.each([
 test("SubQ cache scope isolates credentials and endpoints without exposing the key", () => {
 	expect(isCredentialScopedModelCacheProvider("subq")).toBe(true);
 	const key = "subq-cache-test-key";
-	const scoped = scope("subq", key);
-	expect(scoped).toBe(resolveModelCacheProviderId("subq", { apiKey: key }));
-	expect(subqModelManagerOptions({ apiKey: key }).cacheProviderId).toBe(scoped);
-	expect(scoped).not.toBe(scope("subq", "other-key"));
-	expect(scoped).not.toBe(scope("subq", key, "https://proxy.example/v1"));
+	const baseUrl = "https://proxy.example/subq/v1";
+	const scoped = scope("subq", key, baseUrl);
+	expect(scoped).toBe(resolveModelCacheProviderId("subq", { apiKey: key, baseUrl }));
+	expect(subqModelManagerOptions({ apiKey: key, baseUrl }).cacheProviderId).toBe(scoped);
+	expect(scoped).not.toBe(scope("subq", "other-key", baseUrl));
+	expect(scoped).not.toBe(scope("subq", key));
 	expect(scoped).not.toContain(key);
 });
 
