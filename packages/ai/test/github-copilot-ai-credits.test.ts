@@ -347,7 +347,7 @@ describe("Chat Completions on Copilot: reports-aiu scope", () => {
 	it.each([
 		["gemini-4-carbon", true],
 		["gemini-3.8-flash", true],
-		["kimi-k2.5", true],
+		["kimi-k2.5", false],
 		["gpt-4.1", false],
 		["gpt-4o", false],
 		["grok-code-fast-1", false],
@@ -419,6 +419,98 @@ describe("Chat Completions on Copilot: copilot_usage on the finish chunk", () =>
 		}
 	});
 
+	it("ends the wait for a missing frame on a late error chunk without failing the finished reply", async () => {
+		const output = await chatReply(geminiModel(), [
+			chatChunk("stop", { usage: geminiUsage }),
+			{ id: "chatcmpl_1", choices: [], error: "upstream closed the stream" },
+		]);
+
+		// The reply had already finished; only its billing frame was outstanding.
+		expect(output.stopReason).toBe("stop");
+		expect(output.usage.aiu).toBeUndefined();
+		expect(output.usage.aiuMissing).toBe(true);
+
+		// The same chunk before any finish reason is still an error.
+		const early = await chatReply(geminiModel(), [
+			chatChunk(null, { usage: zeroUsage, copilot_usage: GEMINI_PLACEHOLDER }),
+			{ id: "chatcmpl_1", choices: [], error: "upstream closed the stream" },
+		]);
+		expect(early.stopReason).toBe("error");
+	});
+
+	/** SSE frames already parsed, then the response body itself fails before `[DONE]`. */
+	const bodyFailsAfter = (frames: readonly Record<string, unknown>[], failure: () => void): Response => {
+		const encoder = new TextEncoder();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const frame of frames) controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+				setTimeout(() => {
+					try {
+						controller.error(new Error("response body reset"));
+					} catch {}
+					failure();
+				}, 20);
+			},
+		});
+		return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+	};
+
+	it("keeps a finished reply when the response body fails while only the billing frame is outstanding", async () => {
+		const output = await streamOpenAICompletions(geminiModel(), context, {
+			apiKey: "ghu_c...en",
+			fetch: respond(() =>
+				bodyFailsAfter(
+					[
+						chatChunk(null, { usage: zeroUsage, copilot_usage: GEMINI_PLACEHOLDER }),
+						chatChunk("stop", { usage: geminiUsage }),
+					],
+					() => {},
+				),
+			),
+		}).result();
+
+		// The reply was complete; only its billing frame never arrived.
+		expect(output.stopReason).toBe("stop");
+		expect(output.errorMessage).toBeUndefined();
+		expect(output.content.map(block => (block.type === "text" ? block.text : block.type))).toEqual(["ok"]);
+		expect(output.usage.aiu).toBeUndefined();
+		expect(output.usage.aiuMissing).toBe(true);
+
+		// The same failure before the finish chunk is still an error.
+		const early = await streamOpenAICompletions(geminiModel(), context, {
+			apiKey: "ghu_c...en",
+			fetch: respond(() =>
+				bodyFailsAfter([chatChunk(null, { usage: zeroUsage, copilot_usage: GEMINI_PLACEHOLDER })], () => {}),
+			),
+		}).result();
+		expect(early.stopReason).toBe("error");
+	});
+
+	it("still aborts a finished reply the caller cancelled while its billing frame was outstanding", async () => {
+		const controller = new AbortController();
+		const output = await streamOpenAICompletions(geminiModel(), context, {
+			apiKey: "ghu_c...en",
+			signal: controller.signal,
+			fetch: respond(() => bodyFailsAfter([chatChunk("stop", { usage: geminiUsage })], () => controller.abort())),
+		}).result();
+
+		expect(output.stopReason).toBe("aborted");
+	});
+
+	it("keeps the status of a structured rate limit that follows a failed finish", async () => {
+		const throttled = { id: "chatcmpl_1", choices: [], error: { message: "rate limit exceeded", code: 429 } };
+
+		const output = await chatReply(geminiModel(), [chatChunk("error", { usage: zeroUsage }), throttled]);
+		// The reply did not finish: the late error is the turn's failure, status included.
+		expect(output.stopReason).toBe("error");
+		expect(output.errorStatus).toBe(429);
+
+		// The same chunk after a successful finish leaves the finished reply alone.
+		const finished = await chatReply(geminiModel(), [chatChunk("stop", { usage: geminiUsage }), throttled]);
+		expect(finished.stopReason).toBe("stop");
+		expect(finished.usage.aiuMissing).toBe(true);
+	});
+
 	it("marks a reply that streamed placeholders and then dropped before its finish chunk", async () => {
 		// No `[DONE]`: the transport ends without a `finish_reason` chunk.
 		const output = await chatReply(
@@ -458,12 +550,21 @@ describe("Chat Completions on Copilot: copilot_usage on the finish chunk", () =>
 		expect(output.usage.aiuMissing).toBeUndefined();
 	});
 
-	it("ignores the field on other providers", async () => {
+	it("reads the field on any provider whose host sends it and leaves a frameless unmarked reply unmarked", async () => {
 		const model = copilotModel({ api: "openai-completions", provider: "openai", id: "gemini-4-carbon" });
 		const framed = await chatReply(model, [
 			chatChunk("stop", { usage: geminiUsage, copilot_usage: GEMINI_TERMINAL }),
 		]);
-		expect(framed.usage.aiu).toBeUndefined();
+		expect(framed.usage.aiu?.nano).toBe(4_285_520_000);
+
+		// No cached-token field on the finish chunk leaves the existing token-usage drain open.
+		// The unmarked row adds no billing wait, but reads a trailer that drain reaches.
+		const trailed = await chatReply(model, [
+			chatChunk("stop", { usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }),
+			{ id: "chatcmpl_1", choices: [], usage: geminiUsage, copilot_usage: GEMINI_TERMINAL },
+		]);
+		expect(trailed.stopReason).toBe("stop");
+		expect(trailed.usage.aiu?.nano).toBe(4_285_520_000);
 
 		const frameless = await chatReply(model, [chatChunk("stop", { usage: geminiUsage })]);
 		expect(frameless.usage.aiuMissing).toBeUndefined();

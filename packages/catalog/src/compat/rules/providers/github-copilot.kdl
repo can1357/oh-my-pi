@@ -104,11 +104,12 @@ provider "github-copilot" {
 	}
 	// Gemini's captured `/chat/completions` frame rides the chunk with
 	// `finish_reason` and final `usage`; earlier frames are placeholders (#21875).
-	// Kimi is named in the report but was not captured. The rule declares
-	// where missing frames count as unknown; legacy models have different
-	// frame availability on Copilot Business and Enterprise.
+	// Kimi is named in the report but no frame was captured, so it is not
+	// marked until one is. The rule declares where missing frames count as
+	// unknown; legacy models have different frame availability on Copilot
+	// Business and Enterprise.
 	on-api "openai-completions" {
-		models "gemini-*" "kimi-*" {
+		models "gemini-*" {
 			reports-aiu #true
 		}
 	}

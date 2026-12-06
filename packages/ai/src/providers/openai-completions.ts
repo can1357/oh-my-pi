@@ -1538,13 +1538,17 @@ const streamOpenAICompletionsOnce = (
 			let repetitionStop: string | undefined;
 			let nativeFinishError: string | undefined;
 			const reportsCopilotAiu = resolveCatalogPolicy(model).reportsAiu === true;
-			// A frame the host does send is recorded for every Copilot row; `reports-aiu` only decides
-			// whether a finished reply without one counts as unknown spend.
-			const readsCopilotUsageFrame = reportsCopilotAiu || model.provider === "github-copilot";
 			let sawFinishReason = false;
 			/** Copilot billing frame read so far: a later usage payload replaces `output.usage`, so it is re-attached. */
 			let copilotAiu: AssistantMessage["usage"]["aiu"];
-			const awaitingCopilotUsage = () => reportsCopilotAiu && sawFinishReason && !copilotAiu;
+			// Only a reply that finished successfully is complete without its frame. After a failed finish
+			// nothing is swallowed: a late error chunk still carries its status to the retry logic.
+			const awaitingCopilotUsage = () =>
+				reportsCopilotAiu &&
+				sawFinishReason &&
+				!copilotAiu &&
+				output.stopReason !== "error" &&
+				output.stopReason !== "aborted";
 			const applyUsagePayload = (rawUsage: object): void => {
 				output.usage = parseChunkUsage(
 					rawUsage,
@@ -1561,9 +1565,11 @@ const streamOpenAICompletionsOnce = (
 			// chunk that finishes the response (or of the trailing usage-only chunk). Gemini repeats an
 			// all-zero placeholder on every earlier chunk, so the frame is only read once the reply is
 			// complete: taken earlier, a reply cut off mid-stream would record zero credits instead of an
-			// unknown charge.
+			// unknown charge. The field is Copilot-specific, so a finish-chunk frame is recorded on any
+			// row whose host sends one; `reports-aiu` only decides whether a finished reply without one
+			// counts as unknown spend and waits for a trailing usage-only chunk. Unmarked rows add no
+			// billing wait, but still read a trailing frame if the existing token-usage drain reaches it.
 			const applyCopilotUsage = (source: unknown): void => {
-				if (!readsCopilotUsageFrame) return;
 				applyCopilotUsageFrame(output.usage, source);
 				copilotAiu = output.usage.aiu ?? copilotAiu;
 			};
@@ -1587,7 +1593,28 @@ const streamOpenAICompletionsOnce = (
 				onGraceEnd: () => requestAbortController.abort(),
 				awaitDrainOnReturn: options?.waitForTerminalDrain,
 			});
-			for await (const chunk of terminalAwareStream) {
+			// A read failure while only the billing frame is outstanding (response body reset, a
+			// stalled read) ends the wait instead of failing a reply that is already complete; the
+			// reply is then reported as unknown spend, exactly as when the frame never arrives. This is
+			// the rejected-`next()` twin of the late error chunk below. Before a finish, after a failed
+			// finish, and for a caller cancellation the failure is rethrown.
+			const billingWaitAwareStream = {
+				async next() {
+					try {
+						return await terminalAwareStream.next();
+					} catch (error) {
+						if (!awaitingCopilotUsage() || abortTracker.getLocalAbortReason() || abortTracker.wasCallerAbort()) {
+							throw error;
+						}
+						return { done: true as const, value: undefined };
+					}
+				},
+				return: (value?: undefined) => terminalAwareStream.return(value),
+				[Symbol.asyncIterator]() {
+					return this;
+				},
+			};
+			for await (const chunk of billingWaitAwareStream) {
 				if (!chunk || typeof chunk !== "object") continue;
 				// Rate-limit/overload bodies sent inside an HTTP 200 stream (Azure,
 				// LiteLLM-style aggregators, some gates) arrive as an `error` member or
@@ -1603,9 +1630,15 @@ const streamOpenAICompletionsOnce = (
 				// a credential. Envelopes that are not a recognised throttle return
 				// `undefined` and keep their pre-existing handling.
 				const inBand = AIError.createInBandProviderError(chunk);
-				if (inBand) throw inBand;
-				const streamError = createOpenAICompletionsStreamError(chunk, model.provider);
-				if (streamError) throw streamError;
+				const streamError = inBand ?? createOpenAICompletionsStreamError(chunk, model.provider);
+				// A reply that already finished and is only waiting for its billing frame is
+				// complete: a late error chunk ends that wait instead of failing the turn (the
+				// reply is then reported as unknown spend). An error before the finish, or after a
+				// failed one, still throws.
+				if (streamError) {
+					if (awaitingCopilotUsage()) break;
+					throw streamError;
+				}
 
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,
 				// and each chunk in a streamed completion carries the same id.
@@ -1634,6 +1667,7 @@ const streamOpenAICompletionsOnce = (
 					// compliant hosts still get to relay `[DONE]` before the socket closes.
 					// The usage payload is already applied above. Only an explicit finish
 					// makes a no-choice chunk eligible for Copilot billing.
+					// A frame is never expected after the trailing usage chunk: that chunk closes the stream.
 					if (sawFinishReason) applyCopilotUsage(chunk);
 					if (streamFinishedAt !== undefined && sawUsagePayload && (chunk.usage || !awaitingCopilotUsage())) break;
 					continue;
