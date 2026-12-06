@@ -26,6 +26,30 @@ const login: AuthCredential = {
 };
 const rotated: AuthCredential = { ...login, access: "ya29.rotated", refresh: "1//rotated" };
 
+for (const scenario of ["create", "rekey"]) {
+	it(`keeps the WAL writer available during vault ${scenario}`, async () => {
+		using home = TempDir.createSync("@pi-auth-vault-lock-");
+		if (process.platform === "darwin") {
+			await Bun.write(home.join("Library", "Keychains", "login.keychain-db"), "");
+		}
+		const child = Bun.spawnSync(
+			[process.execPath, path.join(import.meta.dir, "fixtures", "auth-vault-lock.ts"), home.path(), scenario],
+			{
+				env: {
+					...Bun.env,
+					HOME: home.path(),
+					USERPROFILE: home.path(),
+					NODE_ENV: "production",
+					BUN_ENV: "production",
+					PI_TEST_RUNTIME: "0",
+				},
+				timeout: 3000,
+			},
+		);
+		if (child.exitCode !== 0) throw new Error(child.stderr.toString() || `Vault fixture exited ${child.exitCode}`);
+	});
+}
+
 describe("sealed credential rows", () => {
 	let dir: TempDir;
 	let dbPath: string;

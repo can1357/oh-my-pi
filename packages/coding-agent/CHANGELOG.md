@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed pending keychain prompts blocking other omp sessions from writing to `agent.db`; if an older session still holds the lock, startup now tells you how to recover ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
 
 ## [19.4.5] - 2026-12-05
 

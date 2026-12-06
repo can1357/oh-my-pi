@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed pending OS credential vault operations blocking writes from other omp processes ([#21953](https://github.com/can1357/oh-my-pi/issues/21953))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

@@ -3,14 +3,14 @@ import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import { generateEphemeralSecretId, normalizeSecretId } from "../src/secrets/id";
 import { UserSecretStore } from "../src/secrets/store";
 
 let root: string;
 let agentDir: string;
-const cipher = new CredentialCipher(Buffer.alloc(32, 7));
+const cipher = new vault.CredentialCipher(Buffer.alloc(32, 7));
 
 beforeEach(() => {
 	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-secrets-store-"));
@@ -133,6 +133,33 @@ test("falls back to owner-only agent.db when OS keychain is unavailable and keep
 		expect(withCipher.get("sealed-secret")).toBe("encrypted value");
 	} finally {
 		withCipher.close();
+	}
+});
+
+test("a pending named-secret vault call does not block another database writer", async () => {
+	const vaultEntered = Promise.withResolvers<void>();
+	const vaultResult = Promise.withResolvers<vault.CredentialCipher>();
+	vi.spyOn(vault, "credentialVaultAvailable").mockResolvedValue(true);
+	vi.spyOn(vault, "loadCredentialCipher").mockImplementation(async ({ create } = {}) => {
+		if (!create) return undefined;
+		vaultEntered.resolve();
+		return vaultResult.promise;
+	});
+
+	const opening = UserSecretStore.open(agentDir);
+	try {
+		await Promise.race([
+			vaultEntered.promise,
+			opening.then(() => {
+				throw new Error("Secret store opened without reaching the vault");
+			}),
+		]);
+		using peer = new Database(getAgentDbPath(agentDir));
+		peer.run("CREATE TABLE peer_write (id INTEGER)");
+	} finally {
+		vaultResult.resolve(cipher);
+		const store = await opening;
+		store.close();
 	}
 });
 

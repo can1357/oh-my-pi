@@ -20,9 +20,10 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";
+import { getBaseConfigRoot, isBunTestRuntime, logger, withFileLock } from "@oh-my-pi/pi-utils";
 
 /** The master key's vault entry, shared by every agent dir and profile on this machine. */
 const VAULT_ENTRY = { service: "sh.omp.agent", name: "credential-key" } as const;
@@ -45,17 +46,21 @@ export interface SealedCredential {
 /** AES-256-GCM sealing of credential rows under one master key. */
 export class CredentialCipher {
 	readonly #key: Buffer;
+	readonly #fallback: Buffer | undefined;
 
-	/** @throws {Error} when `masterKey` is not 32 bytes. */
-	constructor(masterKey: Uint8Array) {
-		if (masterKey.byteLength !== KEY_BYTES) throw new Error(`Credential master key must be ${KEY_BYTES} bytes`);
+	/** @throws {Error} when either key is not 32 bytes. */
+	constructor(masterKey: Uint8Array, fallbackKey?: Uint8Array) {
+		if (masterKey.byteLength !== KEY_BYTES || (fallbackKey && fallbackKey.byteLength !== KEY_BYTES)) {
+			throw new Error(`Credential master key must be ${KEY_BYTES} bytes`);
+		}
 		this.#key = Buffer.from(masterKey);
+		this.#fallback = fallbackKey && Buffer.from(fallbackKey);
 	}
 
 	/** Seal `plaintext` under a fresh salt. */
 	seal(plaintext: string): SealedCredential {
 		const salt = randomBytes(SALT_BYTES);
-		const { key, nonce } = this.#derive(salt);
+		const { key, nonce } = this.#derive(this.#key, salt);
 		const cipher = createCipheriv("aes-256-gcm", key, nonce);
 		const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final(), cipher.getAuthTag()]);
 		return { data: data.toString("base64"), salt: salt.toString("base64") };
@@ -66,9 +71,18 @@ export class CredentialCipher {
 	 * @throws {Error} when the row was sealed under another master key or altered.
 	 */
 	open(sealed: SealedCredential): string {
+		try {
+			return this.#open(sealed, this.#key);
+		} catch (error) {
+			if (!this.#fallback) throw error;
+			return this.#open(sealed, this.#fallback);
+		}
+	}
+
+	#open(sealed: SealedCredential, masterKey: Buffer): string {
 		const bytes = Buffer.from(sealed.data, "base64");
 		if (bytes.length < TAG_BYTES) throw new Error("Sealed credential is truncated");
-		const { key, nonce } = this.#derive(Buffer.from(sealed.salt, "base64"));
+		const { key, nonce } = this.#derive(masterKey, Buffer.from(sealed.salt, "base64"));
 		const decipher = createDecipheriv("aes-256-gcm", key, nonce);
 		decipher.setAuthTag(bytes.subarray(bytes.length - TAG_BYTES));
 		return Buffer.concat([decipher.update(bytes.subarray(0, bytes.length - TAG_BYTES)), decipher.final()]).toString(
@@ -76,8 +90,8 @@ export class CredentialCipher {
 		);
 	}
 
-	#derive(salt: Buffer): { key: Buffer; nonce: Buffer } {
-		const okm = Buffer.from(hkdfSync("sha256", this.#key, salt, HKDF_INFO, KEY_BYTES + NONCE_BYTES));
+	#derive(masterKey: Buffer, salt: Buffer): { key: Buffer; nonce: Buffer } {
+		const okm = Buffer.from(hkdfSync("sha256", masterKey, salt, HKDF_INFO, KEY_BYTES + NONCE_BYTES));
 		return { key: okm.subarray(0, KEY_BYTES), nonce: okm.subarray(KEY_BYTES) };
 	}
 }
@@ -127,38 +141,91 @@ async function vaultWritable(): Promise<boolean> {
 	return Bun.file(path.join(os.homedir(), "Library", "Keychains", "login.keychain-db")).exists();
 }
 
+interface VaultKeys {
+	current: string;
+	pending?: string;
+}
+
+async function readVaultKeys(): Promise<VaultKeys | null> {
+	const stored = await Bun.secrets.get(VAULT_ENTRY);
+	if (stored === null) return null;
+	// A staged rotation stores both keys in one vault entry so either set of
+	// rows is readable if the process stops before or after the SQLite commit.
+	if (!stored.startsWith("{")) return { current: stored };
+	const value: unknown = JSON.parse(stored);
+	if (
+		!value ||
+		typeof value !== "object" ||
+		!("current" in value) ||
+		typeof value.current !== "string" ||
+		!("pending" in value) ||
+		typeof value.pending !== "string"
+	) {
+		throw new Error("The credential master key in the OS vault is malformed");
+	}
+	return { current: value.current, pending: value.pending };
+}
+
+function cipherFromKeys(keys: VaultKeys): CredentialCipher {
+	return keys.pending
+		? new CredentialCipher(Buffer.from(keys.pending, "base64"), Buffer.from(keys.current, "base64"))
+		: new CredentialCipher(Buffer.from(keys.current, "base64"));
+}
+
+async function withVaultKeyLock<T>(fn: () => Promise<T>): Promise<T> {
+	// The vault entry is shared across profiles; its lock must be too. Vault
+	// prompts may stall key changes, but must never pin an agent.db writer.
+	const root = getBaseConfigRoot();
+	await fs.mkdir(root, { recursive: true, mode: 0o700 });
+	return withFileLock(path.join(root, "credential-key"), fn);
+}
+
+async function tryReadVaultKeys(): Promise<VaultKeys | null | undefined> {
+	try {
+		return await readVaultKeys();
+	} catch (error) {
+		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
+		return undefined;
+	}
+}
+
+async function createVaultKeys(): Promise<VaultKeys | null | undefined> {
+	const existing = await tryReadVaultKeys();
+	if (existing !== null) return existing;
+	try {
+		await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
+	} catch (error) {
+		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
+		return undefined;
+	}
+	// Seal under what the vault returns, not what was handed to it.
+	return tryReadVaultKeys();
+}
+
 /**
  * The cipher for the master key in the OS credential vault; with `create`, a
  * missing key is generated and stored first. Memoized once found. `undefined`
- * when the vault is unavailable or, without `create`, holds no key. Callers that
- * create serialize across processes themselves (`SqliteAuthCredentialStore.unlock`
- * holds the database write lock), or two first runs could each seal rows under a
- * key the other overwrote. Test processes and {@link vaultTrusted untrusted}
- * builds get no cipher.
+ * when the vault is unavailable or, without `create`, holds no key. Creation is
+ * serialized across processes without locking their SQLite databases. Test
+ * processes and {@link vaultTrusted untrusted} builds get no cipher.
  */
 export async function loadCredentialCipher(options: { create?: boolean } = {}): Promise<CredentialCipher | undefined> {
 	if (unlocked) return unlocked;
 	if (TEST_PROCESS || !vaultTrusted()) return undefined;
+	let keys = await tryReadVaultKeys();
+	if (keys === null && options.create && (await vaultWritable())) {
+		keys = await withVaultKeyLock(createVaultKeys);
+	}
+	if (!keys) return undefined;
 	try {
-		let stored = await Bun.secrets.get(VAULT_ENTRY);
-		if (stored === null && options.create && (await vaultWritable())) {
-			await Bun.secrets.set({ ...VAULT_ENTRY, value: randomBytes(KEY_BYTES).toString("base64") });
-			// Seal under what the vault returns, not what was handed to it.
-			stored = await Bun.secrets.get(VAULT_ENTRY);
-		}
-		if (stored === null) return undefined;
-		const key = Buffer.from(stored, "base64");
-		if (key.length !== KEY_BYTES) {
-			logger.warn("The credential master key in the OS vault is malformed; credentials stay unencrypted", {
-				service: VAULT_ENTRY.service,
-				name: VAULT_ENTRY.name,
-			});
-			return undefined;
-		}
-		unlocked = new CredentialCipher(key);
+		unlocked ??= cipherFromKeys(keys);
 		return unlocked;
 	} catch (error) {
-		logger.debug("OS credential vault unavailable; credentials stay unencrypted", { error });
+		logger.warn("The credential master key in the OS vault is malformed; credentials stay unencrypted", {
+			service: VAULT_ENTRY.service,
+			name: VAULT_ENTRY.name,
+			error,
+		});
 		return undefined;
 	}
 }
@@ -187,24 +254,54 @@ export async function credentialVaultAvailable(): Promise<boolean> {
 /**
  * The master key in the OS vault, base64, for moving it to another machine
  * (`omp auth key`); `null` when the vault holds none.
- * @throws {Error} when the vault is unavailable, or in a test process.
+ * @throws {Error} when the vault is unavailable, a rotation is pending, or in a test process.
  */
 export async function readCredentialMasterKey(): Promise<string | null> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
-	return Bun.secrets.get(VAULT_ENTRY);
+	const keys = await readVaultKeys();
+	if (keys?.pending) throw new Error("Finish the pending credential key rotation before exporting the key");
+	return keys?.current ?? null;
 }
 
 /**
- * Replace the master key in the OS vault and use it for the rest of this process.
- * `SqliteAuthCredentialStore.rekey` calls it while holding re-sealed rows uncommitted.
- * @throws {Error} when the vault is unavailable, or in a test process.
+ * Stage `masterKey` alongside the current vault key, run the synchronous
+ * reseal, then discard the old key. Callbacks run under the vault key lock.
+ * The pending key seals new writes immediately, with the old key kept for
+ * reads. If promotion fails, either key remains readable and the same
+ * rotation can be retried.
  */
-export async function storeCredentialMasterKey(masterKey: Uint8Array): Promise<CredentialCipher> {
+export async function rotateCredentialMasterKey(
+	masterKey: Uint8Array,
+	validate: (current: CredentialCipher | undefined, next: CredentialCipher) => void,
+	reseal: (current: CredentialCipher | undefined, next: CredentialCipher) => void,
+): Promise<void> {
 	if (TEST_PROCESS) throw new Error("The OS credential vault is off limits to tests");
-	const cipher = new CredentialCipher(masterKey);
-	await Bun.secrets.set({ ...VAULT_ENTRY, value: Buffer.from(masterKey).toString("base64") });
-	unlocked = cipher;
-	return cipher;
+	const next = new CredentialCipher(masterKey);
+	const key = Buffer.from(masterKey).toString("base64");
+	return withVaultKeyLock(async () => {
+		const keys = await readVaultKeys();
+		if (keys?.pending && keys.pending !== key) {
+			throw new Error("A credential key rotation is pending; retry it with the same replacement key first");
+		}
+		const current = keys ? cipherFromKeys(keys) : undefined;
+		validate(current, next);
+		if (!keys) {
+			// Validation proved that all existing sealed rows already use this key.
+			await Bun.secrets.set({ ...VAULT_ENTRY, value: key });
+		} else if (keys.current !== key && !keys.pending) {
+			const staged = { current: keys.current, pending: key };
+			// Publish both keys before SQLite writes any row with the replacement.
+			await Bun.secrets.set({ ...VAULT_ENTRY, value: JSON.stringify(staged) });
+			unlocked = cipherFromKeys(staged);
+		} else if (keys.pending) {
+			unlocked = current;
+		}
+		reseal(current, next);
+		if (keys && (keys.current !== key || keys.pending)) {
+			await Bun.secrets.set({ ...VAULT_ENTRY, value: key });
+		}
+		unlocked = next;
+	});
 }
 
 /** The cipher an earlier {@link loadCredentialCipher} found in this process; lets synchronous openers read sealed rows. */

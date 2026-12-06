@@ -23,10 +23,10 @@ import {
 	readSalvageableRows,
 } from "@oh-my-pi/pi-utils";
 import {
-	CredentialCipher,
+	type CredentialCipher,
 	credentialVaultAvailable,
 	loadCredentialCipher,
-	storeCredentialMasterKey,
+	rotateCredentialMasterKey,
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
 import type {
@@ -716,17 +716,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					(await credentialVaultAvailable()));
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
-			this.#cipher = await loadCredentialCipher();
-			if (!this.#cipher && encrypt) {
-				// Concurrent first runs would each store a key and seal rows the other cannot
-				// open; the write lock lets the second find the first one's key.
-				this.#db.run("BEGIN IMMEDIATE");
-				try {
-					this.#cipher = await loadCredentialCipher({ create: true });
-				} finally {
-					this.#db.run("COMMIT");
-				}
-			}
+			this.#cipher = await loadCredentialCipher({ create: encrypt });
 		}
 		this.#encrypt = encrypt && this.#cipher !== undefined;
 		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
@@ -776,78 +766,62 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * Make `masterKey` this machine's credential master key: every sealed row is
-	 * re-sealed under it and the OS vault stores it, together or not at all. A row
-	 * already sealed under `masterKey` (a database copied with its key) is kept.
+	 * Re-seal credentials and named secrets under `masterKey`. The vault keeps
+	 * both keys until the transaction commits, so a failed rotation can be retried.
 	 * @returns the number of rows re-sealed
-	 * @throws {Error} when a sealed row opens under neither the current key nor
-	 * `masterKey`, or the vault refuses the key; nothing changes then.
+	 * @throws {Error} when neither key can open a sealed row or the vault refuses the key.
 	 */
 	async rekey(masterKey: Uint8Array): Promise<number> {
-		const next = new CredentialCipher(masterKey);
-		this.#cipher ??= await loadCredentialCipher();
+		const inTransaction = this.#db.transaction((current: CredentialCipher | undefined, next: CredentialCipher) =>
+			this.#reseal(current, next, true),
+		);
 		let resealed = 0;
-		this.#db.run("BEGIN IMMEDIATE");
-		try {
-			const rows = this.#db
-				.query("SELECT id, data, salt FROM auth_credentials WHERE salt IS NOT NULL")
-				.all() as Array<{ id: number; data: string; salt: string }>;
-			for (const row of rows) {
-				let plaintext: string | undefined;
-				for (const cipher of [this.#cipher, next]) {
-					if (!cipher || plaintext !== undefined) continue;
-					try {
-						plaintext = cipher.open(row);
-					} catch {}
-				}
-				if (plaintext === undefined) {
-					throw new Error(
-						`Credential ${row.id} is sealed under a key that is neither the current nor the new one`,
-					);
-				}
-				const sealed = next.seal(plaintext);
-				this.#db.run("UPDATE auth_credentials SET data = ?, salt = ? WHERE id = ?", [
-					sealed.data,
-					sealed.salt,
-					row.id,
-				]);
-				resealed++;
-			}
-			if (this.#hasUserSecretsTable()) {
-				const secretRows = this.#db
-					.query<{ id: string; data: string; salt: string }, []>(
-						"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
-					)
-					.all();
-				for (const row of secretRows) {
-					let plaintext: string | undefined;
-					for (const cipher of [this.#cipher, next]) {
-						if (!cipher || plaintext !== undefined) continue;
-						try {
-							plaintext = cipher.open(row);
-						} catch {}
-					}
-					if (plaintext === undefined) {
-						throw new Error(
-							`Named secret ${row.id} is sealed under a key that is neither the current nor the new one`,
-						);
-					}
-					const sealed = next.seal(plaintext);
-					this.#db.run("UPDATE user_secrets SET data = ?, salt = ? WHERE id = ?", [
-						sealed.data,
-						sealed.salt,
-						row.id,
-					]);
-					resealed++;
-				}
-			}
-			this.#cipher = await storeCredentialMasterKey(masterKey);
-			this.#db.run("COMMIT");
-		} catch (error) {
-			this.#db.run("ROLLBACK");
-			throw error;
-		}
+		await rotateCredentialMasterKey(
+			masterKey,
+			(current, next) => this.#reseal(current, next, false),
+			(current, next) => {
+				resealed = inTransaction.immediate(current, next);
+				this.#cipher = next;
+			},
+		);
 		return resealed;
+	}
+
+	#reseal(current: CredentialCipher | undefined, next: CredentialCipher, write: boolean): number {
+		let count = 0;
+		const resealTable = (table: "auth_credentials" | "user_secrets", label: string) => {
+			using select = this.#db.prepare<{ id: number | string; data: string; salt: string }, []>(
+				`SELECT id, data, salt FROM ${table} WHERE salt IS NOT NULL`,
+			);
+			using update = write
+				? this.#db.prepare<void, [string, string, number | string]>(
+						`UPDATE ${table} SET data = ?, salt = ? WHERE id = ?`,
+					)
+				: undefined;
+			for (const row of select.all()) {
+				try {
+					next.open(row);
+					continue;
+				} catch {
+					// A copied database or interrupted rotation may already use the new key.
+				}
+				let data: string | undefined;
+				try {
+					data = current?.open(row);
+				} catch {}
+				if (data === undefined) {
+					throw new Error(`${label} ${row.id} is sealed under a key that is neither the current nor the new one`);
+				}
+				if (update) {
+					const sealed = next.seal(data);
+					update.run(sealed.data, sealed.salt, row.id);
+					count++;
+				}
+			}
+		};
+		resealTable("auth_credentials", "Credential");
+		if (this.#hasUserSecretsTable()) resealTable("user_secrets", "Named secret");
+		return count;
 	}
 
 	/** `row` with sealed `data` opened; a row this machine cannot open reads as unparsable, like a corrupt one. */

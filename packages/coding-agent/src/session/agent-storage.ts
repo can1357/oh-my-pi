@@ -16,6 +16,7 @@ import {
 	initializeSqliteConnection,
 	initializeSqliteSchema,
 	isRecord,
+	isSqliteBusyError,
 	logger,
 	openSqliteDatabase,
 	openSqliteDatabaseSync,
@@ -649,7 +650,14 @@ FROM model_usage_legacy
 			if (identity === undefined || identity === this.#active.identity) return;
 			this.#detach(false);
 		}
-		const opening = openSqliteDatabase(this.#dbPath, this.#attach, this.#attached ? undefined : this.#recovery);
+		const opening = openSqliteDatabase(this.#dbPath, this.#attach, this.#attached ? undefined : this.#recovery).catch(
+			error => {
+				if (error instanceof Error && isSqliteBusyError(error)) {
+					error.message += `. Close other omp sessions using this database, then restart omp to open storage schema ${SCHEMA_VERSION}.`;
+				}
+				throw error;
+			},
+		);
 		this.#opening = opening;
 		try {
 			await opening;

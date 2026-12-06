@@ -4,6 +4,7 @@ import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/
 import { AgentStorage, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { UsageCounter } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as dbEnv from "@oh-my-pi/pi-utils/env";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
 const LEGACY_TIMESTAMP = 1_700_000_000;
@@ -231,3 +232,25 @@ it("opens a current AgentStorage and memory schema under a peer's write lock wit
 		peer.close();
 	}
 }, 20_000);
+
+it("tells the user how to recover if another session blocks a schema upgrade", async () => {
+	const path = dbPath();
+	await AgentStorage.open(path);
+	AgentStorage.close();
+
+	using peer = new Database(path);
+	peer.run("UPDATE schema_version SET version = ?", [SCHEMA_VERSION - 1]);
+	peer.run("BEGIN IMMEDIATE");
+	const busyTimeout = spyOn(dbEnv, "getDbBusyTimeoutMs").mockReturnValue(0);
+	try {
+		await expect(AgentStorage.open(path)).rejects.toMatchObject({
+			code: "SQLITE_BUSY",
+			message: expect.stringContaining("Close other omp sessions"),
+		});
+	} finally {
+		busyTimeout.mockRestore();
+		peer.run("ROLLBACK");
+	}
+	await AgentStorage.open(path);
+	expectPortableSchema(path);
+});
