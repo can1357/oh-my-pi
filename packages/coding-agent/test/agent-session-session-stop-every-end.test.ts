@@ -1017,7 +1017,7 @@ it("passes the compacted history to stop handlers when compaction blocks continu
 	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 });
 
-for (const route of ["successful yield", "background wait"] as const) {
+for (const route of ["successful yield", "background wait", "normal stop"] as const) {
 	it(`passes the compacted history to stop handlers after a ${route}`, async () => {
 		const messagesAtStop: AgentMessage[][] = [];
 		const jobs = route === "background wait" ? new AsyncJobManager({}) : undefined;
@@ -1055,6 +1055,9 @@ for (const route of ["successful yield", "background wait"] as const) {
 			held.result.resolve("Background result");
 			await held.job.promise;
 			await idle(f);
+		} else if (route === "normal stop") {
+			// Nothing holds this stop, so its pass ran at the settle that compacted.
+			expect(f.events).toEqual([stop(TARGET), end(TARGET)]);
 		}
 
 		const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
@@ -1064,6 +1067,43 @@ for (const route of ["successful yield", "background wait"] as const) {
 		expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 	});
 }
+
+it("passes the compacted history to stop handlers when the compaction's continuation prompt is dropped", async () => {
+	const messagesAtStop: AgentMessage[][] = [];
+	const f = await setup([reply(SEED), reply(TARGET, GRACE_BAND), reply(FOLLOW_UP)], "observe", {
+		family: "anthropic-messages",
+		settings: {
+			"compaction.methodOrder": ["soft"],
+			"compaction.asyncEnabled": false,
+			"compaction.autoContinue": true,
+			"session.maxCost": 1,
+		},
+		onStop: messages => messagesAtStop.push(messages),
+	});
+	const removed = "Earlier context to summarize.";
+	await prompt(f, `${removed} `.repeat(400));
+	f.events.length = 0;
+	// An active goal lets the compaction schedule its continuation after a text answer.
+	setActiveGoal(f);
+	const compact = holdSoftCompaction();
+	const turn = prompt(f);
+	try {
+		await reached(compact.started.promise, "the threshold compaction request");
+		// The continuation prompt is admitted, then the cost cap drops it before its loop starts.
+		f.session.costGate.record(1);
+	} finally {
+		compact.finish.resolve();
+		await turn;
+	}
+
+	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
+	expect(f.session.messages).toContainEqual(summary);
+	expect(f.mock.calls).toHaveLength(2);
+	expect(f.events).toEqual([end(TARGET, true), stop(TARGET), end(TARGET)]);
+	expect(messagesAtStop).toHaveLength(1);
+	expect(messagesAtStop[0]).toContainEqual(summary);
+	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
 
 register({
 	name: "provider abort with tool call refuses continuation but notifies",

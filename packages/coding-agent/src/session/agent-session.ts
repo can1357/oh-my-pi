@@ -7053,17 +7053,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionStopPasses.add(event);
 		const refused = continuation === "refused" || superseded;
 		const promptSequence = this.#promptSequence;
-		// These routes can reach the hook after compaction replaced the loop's captured history.
-		const stopMessages =
-			!superseded &&
-			(route === "compaction-blocked" ||
-				route === "active-goal-compaction-blocked" ||
-				route === "trailing-tool-call" ||
-				route === "continuation-dropped" ||
-				route === "successful-yield" ||
-				route === "async-wait-ended")
-				? this.agent.state.messages
-				: messages;
+		// While its loop is the current one, a pass reads the live history, which a compaction during the settle may
+		// have replaced; a newer prompt's messages enter that history only once its own loop starts. A superseded
+		// pass reads the history captured for its loop.
+		const stopMessages = superseded ? messages : this.agent.state.messages;
 		const result = await this.#extensionRunner.emitSessionStop(
 			{
 				messages: stopMessages,
