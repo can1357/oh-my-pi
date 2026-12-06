@@ -11,6 +11,9 @@
 ### Added
 
 - Added `stringifyJsonLine` and `escapeJsonLineBreakers` to `@oh-my-pi/pi-utils/json` to keep each JSON Lines record on a single line, even for readers that recognize extra line separators, such as Python’s `str.splitlines()` ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens)).
+### Added
+
+- Added `getDocsCacheDir()` to locate the materialized `omp://` documentation cache directory, honoring the `OMP_DOCS_CACHE_DIR` override ([#18647](https://github.com/can1357/oh-my-pi/pull/18647) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.4] - 2026-12-04
 
