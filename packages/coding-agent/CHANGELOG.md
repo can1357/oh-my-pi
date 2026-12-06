@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The `task` tool now uses restrained delegation guidance when no `smol` model distinct from the active model is configured, so subagents stop paying cold-cache prefill on the same model ([#21970](https://github.com/can1357/oh-my-pi/pull/21970) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes

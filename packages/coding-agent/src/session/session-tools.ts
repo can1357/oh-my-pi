@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -39,6 +38,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
+import { effectiveDelegationBias } from "../task/prompt-policy";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
@@ -1300,10 +1300,13 @@ export class SessionTools {
 	#currentPromptModelKey(): string | undefined {
 		const activeModel = this.#host.model();
 		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
+		// The bias also follows the `smol` role (`effectiveDelegationBias`), which no model id captures.
+		const delegationBias = `delegation-bias:${effectiveDelegationBias(activeModel, this.#host.settings)}`;
+		if (cfgIncludeModelInPrompt.get(this.#host.settings))
+			return `${formatModelString(activeModel)}|${delegationBias}`;
 		// The inline-descriptor decision is per model and selects both the prompt's
 		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		return `${delegationBias}|inline-descriptors:${this.#currentInlineDescriptors()}`;
 	}
 
 	/**
@@ -1334,6 +1337,14 @@ export class SessionTools {
 		if (editModeChanged || modelChanged || templateChanged) {
 			await this.refreshBaseSystemPrompt();
 		}
+	}
+
+	/**
+	 * Rebuilds the base prompt after a `modelRoles` edit changed the delegation bias it rendered:
+	 * the `smol` role gained or lost a model distinct from the active one.
+	 */
+	async syncAfterModelRolesChange(): Promise<void> {
+		if (this.#currentPromptModelKey() !== this.#promptModelKey) await this.refreshBaseSystemPrompt();
 	}
 
 	/** Enabled MCP tools in their current presentation partition. */

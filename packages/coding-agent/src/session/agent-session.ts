@@ -3584,7 +3584,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
-		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		cfgModelRoles.listen(this, async () => {
+			this.#advisors.reconcileModelRoles();
+			// The delegation bias follows the `smol` role (see `effectiveDelegationBias`).
+			if (this.#isDisposed) return;
+			try {
+				await this.#tools.syncAfterModelRolesChange();
+			} catch (error) {
+				this.emitNotice("error", `Failed to apply model roles: ${error}`);
+			}
+		});
 		// Re-derive the active model's effective context window when the
 		// extended-context setting flips at runtime, or a per-model compaction
 		// point moves past (or back inside) a standard window or is switched on/off: the registry
