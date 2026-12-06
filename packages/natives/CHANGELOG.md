@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed the built-in `grep`, `sed` and `nl` reading simple ordinary escapes as regex engine escapes: `\d` matches `d` in `grep`, and `\A` matches `A` in `sed`. In `grep` and `nl`, `` \` `` and `\'` can match the start and end of a line instead of a backtick and a quote ([#20938](https://github.com/can1357/oh-my-pi/pull/20938) by [@sjawhar](https://github.com/sjawhar))
-- Fixed builtin `sed` substitutions to step one byte after an empty match inside a multibyte character, as GNU sed does, for most patterns; a pattern with an alternation, a repeated group, a back-reference, `\p`, `\P`, a buffer anchor, a character outside ASCII or an equivalence class still steps a whole character ([#20961](https://github.com/can1357/oh-my-pi/pull/20961) by [@sjawhar](https://github.com/sjawhar))
+- Fixed builtin `sed` reading a line by characters where GNU sed 4.9 reads its bytes: after an empty match it steps one byte inside a multibyte character for most patterns; in the C locale every byte is a unit; on a line that is not UTF-8, `.` and bracket expressions take only valid characters; a numeric escape such as `\xC3` takes its byte, also inside a valid character; and the POSIX classes, `\w`, `\W`, `\s`, `\S`, the word anchors and `I` read a UTF-8 locale's characters as GNU sed does ([#20961](https://github.com/can1357/oh-my-pi/pull/20961) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 

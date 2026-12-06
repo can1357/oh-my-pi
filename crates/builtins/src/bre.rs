@@ -267,6 +267,76 @@ fn skip_bracket(chars: &mut Peekable<Chars<'_>>) {
 	}
 }
 
+/// `pattern`, sed's BRE or ERE, with each repetition operator right after a
+/// run of word anchors (`\<`, `\>`, `\b` and `\B`, with `^` and `$`) read as
+/// GNU sed 4.9 reads it. Measured: in a BRE `*`, `\+` and `\?` there are the
+/// characters `*`, `+` and `?` (`s/a\>*/X/` gives `X` on `a*` and changes
+/// nothing on `a`), and an interval there, as every operator there in an ERE,
+/// is refused as an operator with nothing to repeat. A run that holds `` \` ``
+/// or `\'` keeps the reading [`Reading::for_patterns`] chooses for it.
+#[cfg(feature = "util.sed")]
+pub(crate) fn word_anchors_before_repetition(pattern: &str, syntax: Syntax) -> Result<Cow<'_, str>, BreError> {
+	// The byte offset in `pattern` where `chars` stands.
+	let offset = |chars: &Peekable<Chars<'_>>| pattern.len() - chars.clone().map(char::len_utf8).sum::<usize>();
+	let mut written = String::new();
+	let mut copied = 0;
+	// Whether the run of anchors read so far holds `` \` `` or `\'`.
+	let mut buffer_anchor = false;
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		let escaped = match c {
+			'\\' => chars.next(),
+			'^' | '$' => continue,
+			'[' => {
+				skip_bracket(&mut chars);
+				None
+			},
+			_ => None,
+		};
+		match escaped {
+			Some('`' | '\'') => buffer_anchor = true,
+			Some('<' | '>' | 'b' | 'B') if !buffer_anchor => {
+				let mut after = chars.clone();
+				let character = match (syntax, after.next()) {
+					(Syntax::Extended, Some('*' | '+' | '?')) => return Err(BreError::RepetitionOperandMissing),
+					(Syntax::Extended, Some('{'))
+						if matches!(classify_brace(&mut after.clone()), Brace::Interval | Brace::Invalid(BreError::IntervalTooBig)) =>
+					{
+						return Err(BreError::RepetitionOperandMissing);
+					},
+					(Syntax::Basic, Some('*')) => r"\*",
+					(Syntax::Basic, Some('\\')) => match after.next() {
+						Some('+') => "+",
+						Some('?') => "?",
+						Some('{')
+							if matches!(
+								read_bre_interval(&mut after.clone()).and_then(BreInterval::validate),
+								Ok(_) | Err(BreError::IntervalTooBig)
+							) =>
+						{
+							return Err(BreError::RepetitionOperandMissing);
+						},
+						_ => continue,
+					},
+					_ => continue,
+				};
+				written.push_str(&pattern[copied..offset(&chars)]);
+				written.push_str(character);
+				copied = offset(&after);
+				chars = after;
+			},
+			Some('<' | '>' | 'b' | 'B') => {},
+			_ => buffer_anchor = false,
+		}
+	}
+	Ok(if copied == 0 {
+		pattern.into()
+	} else {
+		written.push_str(&pattern[copied..]);
+		written.into()
+	})
+}
+
 /// A pattern the BRE dialect cannot express.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
