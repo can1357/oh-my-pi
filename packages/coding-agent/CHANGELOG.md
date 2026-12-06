@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+
 ### Changed
 
 - `--mode json` `tool_execution_update` events now carry only the new output in `outputDelta` instead of repeating the whole output on every progress tick ([#21975](https://github.com/can1357/oh-my-pi/pull/21975) by [@abilliontokens](https://github.com/abilliontokens))
