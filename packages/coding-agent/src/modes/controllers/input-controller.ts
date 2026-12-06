@@ -386,12 +386,12 @@ export class InputController {
 	}
 
 	/**
-	 * Whether typed input becomes the loop prompt: only while an active loop has none yet. Once
-	 * captured, the prompt belongs to the loop; typed input steers once and `/loop <prompt>`
-	 * replaces it (#7348). A paused loop captures nothing, and input never resumes it.
+	 * Whether typed input becomes the loop prompt: only while an enabled loop has none (fresh, or
+	 * paused, which clears it). Once captured, the prompt belongs to the loop; typed input steers
+	 * once and `/loop <prompt>` replaces it (#7348).
 	 */
 	#capturesLoopPrompt(): boolean {
-		return this.ctx.loopModeEnabled && !this.ctx.loopModePaused && !this.ctx.loopPrompt;
+		return this.ctx.loopModeEnabled && !this.ctx.loopPrompt;
 	}
 
 	#abortStreamingTurn(): void {
@@ -1796,8 +1796,8 @@ export class InputController {
 				return;
 			}
 			// Normal message submission
-			// While loop mode is on, an idle user-typed prompt becomes the new loop
-			// prompt that auto-resubmits after each yield. This arms synchronously,
+			// While loop mode is on without a captured prompt (fresh or paused), an idle
+			// user-typed prompt becomes the loop prompt that auto-resubmits after each yield. This arms synchronously,
 			// before any await: arming after a turn-length dispatch would race the
 			// reschedule timer and strand the waiter. Non-forward outcomes (local
 			// consume, rejection) park the loop at their own dispatch sites, so a

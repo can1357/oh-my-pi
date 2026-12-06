@@ -2627,7 +2627,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skills = discovered.skills;
 		skillWarnings = discovered.warnings;
 	}
-	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(loadSkillPath));
+	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath, cwd)));
 	const explicitSkills = explicitLoads.flatMap(load => load.skills);
 	if (explicitLoads.length > 0) {
 		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];

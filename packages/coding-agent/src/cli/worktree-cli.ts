@@ -118,10 +118,11 @@ async function insideGitDir(dir: string, repoRoot: string): Promise<boolean> {
 			() => true,
 			() => false,
 		);
-	for (let current = dir; ; current = path.dirname(current)) {
+	const root = path.resolve(repoRoot);
+	for (let current = path.resolve(dir); ; current = path.dirname(current)) {
 		const markers = await Promise.all(["HEAD", "objects", "refs"].map(entry => exists(path.join(current, entry))));
 		if (markers.every(Boolean)) return true;
-		if (current === repoRoot || current === path.dirname(current)) return false;
+		if (current === root || current === path.dirname(current)) return false;
 	}
 }
 

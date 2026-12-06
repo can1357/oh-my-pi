@@ -153,13 +153,12 @@ describe("loop mode interjections", () => {
 		else expect(t.session.prompt).toHaveBeenCalledTimes(1);
 	});
 
-	it("keeps input one-off while the loop is paused, without resuming it", async () => {
+	// Esc pauses by clearing the prompt; the next typed prompt resumes the loop with it.
+	it("captures input as the new loop prompt while the loop is paused", async () => {
 		const t = createLoopContext({ onInput: true, prompt: undefined });
 		t.ctx.loopModePaused = true;
-		submitDraft(t.editor, "diagnostic message");
+		submitDraft(t.editor, "resume with this");
 		await t.controller.waitForSubmissionDispatches();
-		expect(t.setLoopPrompt).not.toHaveBeenCalled();
-		expect(t.ctx.loopPrompt).toBeUndefined();
-		expect(t.ctx.onInputCallback).toHaveBeenCalledTimes(1);
+		expect(t.setLoopPrompt).toHaveBeenCalledWith("resume with this");
 	});
 });
