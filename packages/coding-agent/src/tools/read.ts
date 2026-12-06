@@ -76,6 +76,7 @@ import {
 	resolveVideoQuestionModel,
 	splitYouTubeQuestionTarget,
 	type VideoQuestionSource,
+	withVideoQuestionDeadline,
 } from "../utils/video-question";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import { isSampleProfilePath, renderSampleProfile } from "../utils/sample-profile";
@@ -1446,7 +1447,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		question: string | undefined,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		if (question !== undefined) return this.#answerVideoFileQuestion(absolutePath, sel, fileSize, question, signal);
+		if (question !== undefined) {
+			// One read.videoQuestionTimeoutMs deadline covers the whole question, frame extraction included.
+			return withVideoQuestionDeadline(this.session, signal, deadline =>
+				this.#answerVideoFileQuestion(absolutePath, sel, fileSize, question, deadline),
+			);
+		}
 		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const mimeType = videoMimeForPath(absolutePath);
 		const selector = parseVideoSelector(sel);
@@ -2090,7 +2096,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				throw new ToolError("URL reads are disabled by settings.");
 			}
 			const resolved = resolveVideoQuestionModel(this.session);
-			return this.#videoQuestionResult(resolved, youTubeQuestion.source, youTubeQuestion.question, {}, signal);
+			return withVideoQuestionDeadline(this.session, signal, deadline =>
+				this.#videoQuestionResult(resolved, youTubeQuestion.source, youTubeQuestion.question, {}, deadline),
+			);
 		}
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);

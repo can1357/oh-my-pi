@@ -3,7 +3,7 @@
  * preview grid plus a metadata text block, while `:frame` / `:timestamp`
  * selectors extract a single frame. Requires ffmpeg + ffprobe on PATH.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
@@ -210,6 +211,30 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(textOf(result)).toBe("A test pattern frame.");
 		const content = stub.calls[0]!.context.messages[0]!.content as { type: string; mimeType?: string }[];
 		expect(content.find(part => part.type === "image")?.mimeType).toBe("image/png");
+	});
+
+	it("ends a frame question with the timeout error when the frame extraction never finishes", async () => {
+		const stub = recordingCompletion("never asked");
+		// A frame decode that never finishes on its own; only the question's signal stops it.
+		const extract = spyOn(videoModule, "extractVideoFramePng").mockImplementation((_path, _selector, signal) => {
+			const { promise, reject } = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => reject(new videoModule.VideoError("Video operation aborted.")));
+			return promise;
+		});
+		try {
+			const session = {
+				...makeQuestionSession(testDir),
+				settings: Settings.isolated({ "images.noAutoResize": true, "read.videoQuestionTimeoutMs": 20 }),
+			};
+			const error = await new ReadTool(session, stub.fn)
+				.execute("call", { path: `${clipPath}:0:05?q=What is shown?` })
+				.catch((e: unknown) => String(e));
+			expect(extract).toHaveBeenCalled();
+			expect(error).toContain("Video question timed out");
+			expect(stub.calls).toHaveLength(0);
+		} finally {
+			extract.mockRestore();
+		}
 	});
 
 	it("returns metadata without pixels for text-only models", async () => {
