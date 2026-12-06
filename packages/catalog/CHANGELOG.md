@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added UncensoredLabs (`uncensoredlabs`) with seeded abliterated and standard open-weight models and live per-key `/v1/models` discovery ([#21951](https://github.com/can1357/oh-my-pi/pull/21951) by [@xenxenxen00](https://github.com/xenxenxen00))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
