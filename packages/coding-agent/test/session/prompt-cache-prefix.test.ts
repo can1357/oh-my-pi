@@ -850,6 +850,8 @@ it("a prompt that takes no tool call starts no speculative tool work or subagent
 		started: subagents.mock.calls.length,
 		prewarmed: prewarmed.mock.calls.length,
 	}).toEqual({ fed: 0, started: 0, prewarmed: 0 });
+	// The reply ended on the declined call, so the turn made its one continuation: three requests in all.
+	expect(requests).toHaveLength(3);
 }, 60_000);
 
 // The same for an `edit` call the reply streams, whose patch does not apply: its arguments must reach no preview while
