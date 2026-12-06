@@ -573,16 +573,17 @@ async fn commands_run_through_a_wrapper_receive_host_paths_for_url_arguments() {
 #[cfg(unix)]
 #[tokio::test]
 async fn omp_receives_its_url_arguments_as_written() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let directory = tempfile::tempdir().expect("isolated provider filesystem");
 	let docs = directory.path().join("docs");
 	fs::create_dir(&docs).expect("provider directory");
 	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
 	let bin = tempfile::tempdir().expect("program directory");
 	let omp = bin.path().join("omp");
-	fs::write(&omp, b"#!/bin/sh\nprintf '%s\\n' \"$@\" \"ref=$REF\"\n").expect("stand-in omp");
-	fs::set_permissions(&omp, fs::Permissions::from_mode(0o755)).expect("executable stand-in");
+	omp_shell::testkit::program::write(
+		&omp,
+		"#!/bin/sh\nprintf '%s\\n' \"$@\" \"ref=$REF\"\n",
+		0o755,
+	);
 	let script = format!(
 		"PATH='{bin}':$PATH; REF=virtual://docs/a.txt omp read virtual://docs/a.txt:1-2 \
 		 --from=virtual://docs/a.txt; nice omp read virtual://docs; '{omp}' read \
@@ -660,12 +661,9 @@ async fn external_commands_start_in_backed_working_directories_only() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_executable_url_runs_as_the_file_it_aliases() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let directory = tempfile::tempdir().expect("isolated provider filesystem");
 	let tool = directory.path().join("tool");
-	fs::write(&tool, b"#!/bin/sh\nprintf tool-ran\n").expect("provider script");
-	fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("executable script");
+	omp_shell::testkit::program::write(&tool, "#!/bin/sh\nprintf tool-ran\n", 0o755);
 	let run = run_virtual(directory.path(), "virtual://tool").await;
 	assert_eq!(run.status, Some(0), "{}", run.stderr);
 	assert_eq!(run.stdout, "tool-ran");

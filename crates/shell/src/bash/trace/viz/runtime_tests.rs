@@ -432,16 +432,10 @@ async fn executed_script_files_are_drawn_by_their_command() {
 	                    true \"$@\"\nfi\n";
 	let root = tempfile::tempdir().unwrap();
 	let shim = root.path().join("shim");
-	if cfg!(windows) {
-		std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
-	} else {
-		std::fs::write(&shim, SHIM).unwrap();
-	}
+	#[cfg(windows)]
+	std::fs::write(&shim, format!("#!/bin/sh\n{SHIM}")).unwrap();
 	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-	}
+	crate::testkit::program::write(&shim, SHIM, 0o755);
 	let shell = Shell::new(None);
 	let command = format!("'{}' --version", shim.display());
 	let trace = run(&shell, &command).await;
