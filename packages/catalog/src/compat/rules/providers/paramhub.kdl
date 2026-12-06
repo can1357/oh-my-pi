@@ -1,0 +1,38 @@
+provider "paramhub" {
+	default-model "kimi-k3.1-pro"
+	env "PARAMHUB_API_KEY"
+	base-url "https://api.paramhub.com/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="ParamHub"
+
+	// `/v1/models` lists bare ids only, and a key can be limited to some of
+	// them, so the seed carries the published prices and limits and each live
+	// row merges onto it.
+	seed api="openai-completions" base-url="https://api.paramhub.com/v1" bundle="always" precedence="seed" {
+		model "kimi-k3.1-pro" name="Kimi K3.1 Pro" {
+			reasoning #true
+			input "text"
+			cost input=1.7 output=8.5 cache-read=0.17 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "GLM-5.3" name="GLM-5.3" {
+			reasoning #true
+			input "text"
+			cost input=0.91 output=2.86 cache-read=0.17 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "GLM-5.2" name="GLM-5.2" {
+			reasoning #true
+			input "text"
+			cost input=0.84 output=2.64 cache-read=0.16 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "candid" name="Candid" {
+			reasoning #false
+			input "text"
+			cost input=0.15 output=0.6 cache-read=0.03 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+	}
+}
