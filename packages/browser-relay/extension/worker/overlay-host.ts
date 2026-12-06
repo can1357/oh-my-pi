@@ -3,7 +3,14 @@
  * and `input` pushes, panel activity (edge, tag, favicon, group pill), and the overlay's Stop/Open/Dismiss events.
  */
 import type { OverlayAction, OverlayInput } from "../../../coding-agent/src/tools/browser/relay/protocol";
-import type { OverlayCommand, OverlayEvent, PanelEvent, PanelRequestMap, RpcSessionInfo, TabActivity } from "../messages";
+import type {
+	OverlayCommand,
+	OverlayEvent,
+	PanelEvent,
+	PanelRequestMap,
+	RpcSessionInfo,
+	TabActivity,
+} from "../messages";
 import { setBusy } from "./relay";
 import { RPC_ABORT_LINE, type RpcSessions } from "./rpc-sessions";
 import { SessionValue } from "./session-store";
@@ -121,7 +128,11 @@ export async function unmountAll(): Promise<void> {
  * its group. Pages no extension may script (chrome://, the Web Store) show nothing: the overlay is decoration.
  */
 export async function setActivity(tabId: number, activity: TabActivity): Promise<void> {
-	const [stored, dismissed, tab] = await Promise.all([activities.get(), dismissedGroups.get(), chrome.tabs.get(tabId)]);
+	const [stored, dismissed, tab] = await Promise.all([
+		activities.get(),
+		dismissedGroups.get(),
+		chrome.tabs.get(tabId),
+	]);
 	const peers =
 		tab.groupId === -1
 			? []
@@ -219,8 +230,11 @@ export function installOverlayEvents(
 		const sessionKey = await sessions.withTabOwner(tabId, session => session.sessionKey);
 		const panel = deps.panelConnected(windowId);
 		if (sessionKey === undefined) {
+			// No RPC owner: the panel that owns a collab chat for this tab may act on
+			// this broadcast, but we cannot confirm delivery. Report false so the
+			// overlay can show the retry hint instead of a false success.
 			if (panel) deps.emit({ event: "overlay", windowId, tabId, action: "stop" });
-			return panel;
+			return false;
 		}
 		if (panel) {
 			const token = crypto.randomUUID();
@@ -241,11 +255,13 @@ export function installOverlayEvents(
 		// The owner may have changed while the panel had its chance to stop it.
 		// Never abort a replacement chat: the badge the user clicked belonged to
 		// the session we offered, not to whoever holds the tab now.
-		return (await sessions.withTabOwner(tabId, session => {
-			if (session.sessionKey !== sessionKey) return false;
-			sessions.send(session.sessionKey, RPC_ABORT_LINE);
-			return true;
-		})) ?? false;
+		return (
+			(await sessions.withTabOwner(tabId, session => {
+				if (session.sessionKey !== sessionKey) return false;
+				sessions.send(session.sessionKey, RPC_ABORT_LINE);
+				return true;
+			})) ?? false
+		);
 	};
 	// Activity stored before a worker restart is still on screen.
 	void activities.get().then(reportWorking);
@@ -295,14 +311,16 @@ export function installOverlayEvents(
 		async acceptStop({ token, sessionKey, commandId }) {
 			const offer = offers.get(token);
 			if (offer?.sessionKey !== sessionKey) return false;
-			return (await sessions.withTabOwner(offer.tabId, owner => {
-				if (offers.get(token) !== offer || owner.sessionKey !== sessionKey) return false;
-				// Acknowledge only after posting the exact panel RPC to the owner's native port.
-				sessions.send(sessionKey, JSON.stringify({ id: commandId, type: "abort_and_restore_queue" }));
-				offers.delete(token);
-				offer.accept();
-				return true;
-			})) ?? false;
+			return (
+				(await sessions.withTabOwner(offer.tabId, owner => {
+					if (offers.get(token) !== offer || owner.sessionKey !== sessionKey) return false;
+					// Acknowledge only after posting the exact panel RPC to the owner's native port.
+					sessions.send(sessionKey, JSON.stringify({ id: commandId, type: "abort_and_restore_queue" }));
+					offers.delete(token);
+					offer.accept();
+					return true;
+				})) ?? false
+			);
 		},
 	};
 }
