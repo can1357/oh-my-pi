@@ -158,6 +158,24 @@ function findBindingLimit(limit: UsageLimit, limits: readonly UsageLimit[]): Usa
 	return binding;
 }
 
+/** Trailing limit-id segment naming the response slot a window arrived in, not the quota itself. */
+const POSITIONAL_SLOT = /:(?:primary|secondary)$/;
+
+/**
+ * Cross-account row key of a limit in usage views: the shared group, else
+ * title + window + id. Distinct buckets may share a title and window, so the
+ * id stays in the key — minus a positional slot: Codex reports a weekly-only
+ * account's 7-day window as `primary` and a 5-hour account's as `secondary`,
+ * and both must land in one "7 days" row (issue #22003). A slot-fallback
+ * window (no duration reported) keeps the slot as its window id, so it never
+ * merges across slots.
+ */
+export function usageBucketKey(limit: UsageLimit): string {
+	if (limit.scope.sharedGroup) return limit.scope.sharedGroup;
+	const windowId = limit.window?.id ?? limit.scope.windowId ?? "default";
+	return `${formatLimitTitle(limit)}|${windowId}|${limit.id.replace(POSITIONAL_SLOT, "")}`;
+}
+
 /**
  * Project each account's exhausted windows onto the windows they gate, for
  * views that aggregate quota across accounts. A weekly allowance is worthless

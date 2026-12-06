@@ -20,6 +20,7 @@ import {
 	collapseSharedUsageReports,
 	formatLimitTitle,
 	summarizeUsageResetCredits,
+	usageBucketKey,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
 import { rowsRole } from "../sheet";
@@ -32,7 +33,6 @@ import {
 	activityTotals,
 	addDays,
 	amountText,
-	bucketKey,
 	buildCalendar,
 	CARD_MAX_WINDOWS,
 	type Calendar,
@@ -641,7 +641,7 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 	for (const [index, report] of reports.entries()) {
 		for (const limit of report.limits) {
 			const label = sanitizeDisplayLine(formatLimitTitle(limit));
-			const key = bucketKey(label, limit);
+			const key = usageBucketKey(limit);
 			let bucket = buckets.get(key);
 			if (!bucket) {
 				const windowLabel = limit.window?.label ?? limit.window?.id ?? limit.scope.windowId;

@@ -143,6 +143,29 @@ describe("renderUsageReports (#3268 TUI aggregate)", () => {
 		expect(text).toContain("100% free");
 		expect(text).not.toContain("50% free");
 	});
+
+	it("merges a Codex weekly window reported under different slots into one row (#22003)", () => {
+		// A weekly-only Codex account reports its 7-day window as `primary`; one with a 5-hour window reports it as `secondary`.
+		const codex = (slot: "primary" | "secondary", windowId: "5h" | "7d", frac: number) => ({
+			...limit(windowId === "5h" ? "5 hours" : "7 days", windowId, windowId === "5h" ? 5 * HOUR : 168 * HOUR, frac),
+			id: `openai-codex:${slot}`,
+			scope: { provider: "openai-codex", windowId, shared: true },
+		});
+		const reports: UsageReport[] = [
+			report("openai-codex", "both@example.test", [codex("primary", "5h", 0.5), codex("secondary", "7d", 0.2)]),
+			report("openai-codex", "weekly-a@example.test", [codex("primary", "7d", 0.4)]),
+			report("openai-codex", "weekly-b@example.test", [codex("primary", "7d", 0.6)]),
+		];
+
+		const lines = render(reports, 200).split("\n");
+
+		expect(lines.filter(line => line.endsWith("7 days"))).toHaveLength(1);
+		const weeklyAccounts = lines[lines.findIndex(line => line.endsWith("7 days")) + 1]!;
+		expect(weeklyAccounts).toContain("both@example.test");
+		expect(weeklyAccounts).toContain("weekly-a@example.test");
+		expect(weeklyAccounts).toContain("weekly-b@example.test");
+		expect(lines.join("\n")).toContain("60% free");
+	});
 });
 
 it.each([undefined, "Team Org"])("shows the active org suffix only when present (#5691, org: %s)", orgName => {
