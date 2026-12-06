@@ -4,6 +4,16 @@
 
 ### Added
 
+- Added `--no-web-search` to turn off the `web_search` tool for a run ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
+
+### Changed
+
+- The `web_search` tool now tells the model to check repo files, installed docs and package sources before searching the web ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
+
+## [19.4.7] - 2026-12-06
+
+### Added
+
 - Added `completionPercent` to running task jobs in `ctx.getAsyncJobSnapshot()`, so extensions can show a subagent's latest completion estimate ([#15338](https://github.com/can1357/oh-my-pi/pull/15338) by [@ff-zeno](https://github.com/ff-zeno))
 - Added `functions.<name>(…)` as an alias of `tool.<name>(…)` in Python and JavaScript eval cells, the spelling OpenAI models write unprompted ([#21212](https://github.com/can1357/oh-my-pi/pull/21212) by [@aktanazat](https://github.com/aktanazat))
 - Added `renderGuidedGoalInterview()` (`goals/guided-interview`) so RPC and SDK hosts can start the `/guided-goal` interview without the TUI ([#16073](https://github.com/can1357/oh-my-pi/pull/16073) by [@oyty](https://github.com/oyty))
@@ -11,16 +21,15 @@
 - Extensions can await `ctx.getContextBreakdown()` to read the session's per-category context usage, including free space, the auto-compaction buffer, and the snapcompact wire savings ([#14208](https://github.com/can1357/oh-my-pi/pull/14208) by [@listellm](https://github.com/listellm)).
 - Added a repeatable `--skill <path>` flag (SDK `skillPaths`) that loads a skill file or directory outside the discovery roots, also under `--no-skills`; it replaces a discovered skill of the same name ([#8766](https://github.com/can1357/oh-my-pi/issues/8766), [#21563](https://github.com/can1357/oh-my-pi/pull/21563) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Added a `skills` allowlist to agent definitions: subagents receive only the parent skills whose names match its entries (exact names or globs); `skills: []` passes none ([#21665](https://github.com/can1357/oh-my-pi/pull/21665) by [@alphastorm](https://github.com/alphastorm))
-- Added `--no-web-search` to turn off the `web_search` tool for a run ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
 
 - Exa web search with an API key now defaults to Exa's low-latency `lite` search with query-relevant highlights as snippets, instead of billed per-result summaries; set `exa.searchMode: full` for the previous summaries and synthesized answer ([#21444](https://github.com/can1357/oh-my-pi/pull/21444) by [@Xytronix](https://github.com/Xytronix))
 - Running subagent rows in `wait` and `read proc://` now show an automatic retry in progress, such as `retrying 7/10 in 45s: <provider error>`, so a subagent that is only re-sending a failed request no longer reads as working ([#19015](https://github.com/can1357/oh-my-pi/pull/19015) by [@wolfiesch](https://github.com/wolfiesch))
-- The `web_search` tool now tells the model to check repo files, installed docs and package sources before searching the web ([#21968](https://github.com/can1357/oh-my-pi/pull/21968) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
+- Fixed ACP clients (such as Zed) listing an empty history entry for every new session that was never prompted; such sessions are now hidden from `session/list` and deleted on `session/close` ([#22033](https://github.com/can1357/oh-my-pi/pull/22033))
 - Fixed closing the `/btw`, `/omfg`, cleanse or command-report panel leaving a blank gap above the composer until the screen was redrawn
 - Eval `commit` accepts `allowEmpty: true` (`allow_empty=True` in Python) to create a new commit with HEAD's tree when nothing is selected; other staged work stays staged ([#21558](https://github.com/can1357/oh-my-pi/pull/21558) by [@JamieJ5926](https://github.com/JamieJ5926), fixes [#21463](https://github.com/can1357/oh-my-pi/issues/21463)).
 - Fixed `git worktree add` against a bare repository failing with `not a repository` when run through the bash tool: `omp worktree add` now finds a bare repository the way git does (also when it sits inside a checkout) and gives its worktrees a plain checkout ([#21995](https://github.com/can1357/oh-my-pi/pull/21995) by [@Xytronix](https://github.com/Xytronix))
@@ -1385,40 +1394,4 @@
 
 - Added the `antigravity-cli` provider for Google Antigravity over ACP, with managed binary installation, `/login antigravity-cli` Google sign-in, host tool execution, and retained conversations across tool steps and history changes.
 
-## [18.20.1] - 2026-11-14
-
-### Added
-
-- Added `/commit` to create commits containing only changes made by the agent or a selected subagent, while preserving other agents’ and the user’s work. The workflow is also available through the eval `commit` namespace, supports targeting repositories outside the session directory, handles binary and non-UTF-8 files, symlinks, file mode changes, and initial commits, and can optionally skip commit hooks with `no_verify`; use `commit.enabled` to disable it.
-- Added `auth.unpausedProviders` (the **Unpaused Providers** setting) to re-enable paused providers such as Google Antigravity at your own risk while preserving their stored login state.
-- Added configurable long-turn todo reminders through `todo.midRunNudges`, including options to disable reminders, limit them to two, or continue with increasing intervals.
-- Pasting styled content into the composer now preserves Markdown formatting and places embedded images at their original positions, while code copied from editors remains plain text.
-- Added the `session_clear` hook and extension event, emitted when `/clear` resets the current session context without changing its session ID.
-- Added path-scoped Bash allow rules, project and configuration overlay precedence, and environment-variable controls through `bash.allowedEnvVars` and per-rule `env` settings.
-- Subagents now preserve `@upstream` provider pinning when inheriting models.
-- Added deletion of individual prompts from Ctrl+R history with the Delete key.
-- Added `--no-judge`, `--no-spotlight`, and `--offline` options to restrict or disable auxiliary services outside the active model’s provider.
-- Added per-rule TTSR `repeatMode` settings (`once`, `after-gap`, or `always`) to control reminder repetition.
-- Bash approval prompts now show compound command segments individually and identify which segments are allowed or require approval.
-- Todo `done`, `drop`, and `rm` operations now accept multiple tasks in a single request, including newline-, semicolon-, comma-, or space-separated input without splitting exact task-name matches.
-- Todo status lines now display task counts when multiple targets are involved.
-
-### Changed
-
-- `/fork` and fork-from-transcript now abort an active response and fork immediately.
-- Reduced default `grep` output by showing only matching lines and limiting matches per file; configure `grep.contextBefore` and `grep.contextAfter` to include surrounding context.
-- Changed the default `spotlight.thinking` level from `low` to `med` for deeper result analysis and improved ranking, at a higher request cost.
-- When Spotlight is enabled, commonly reread source and issue or pull-request content is shown more completely before outlining, including support for additional source file types.
-
-### Fixed
-
-- `/loop` now pauses after a provider error such as a rate limit instead of resubmitting the same prompt and attaching its `@file` mentions again ([#19272](https://github.com/can1357/oh-my-pi/issues/19272)).
-- Resuming a session whose directory was deleted now continues in the current directory with a warning instead of failing.
-- Model mentions and `/switch` completions now recover discovered models after provider discovery fails at startup, retrying discovery when needed.
-- Background job results that arrive after an ACP prompt ends are now carried into the next prompt instead of starting an invisible turn.
-- OpenAI server compaction failures now proceed to the next available compaction method instead of retrying server compaction on another model.
-- Language servers now recognize edits made shortly after a file is created, including on macOS.
-- Bash commands displayed in the Pseudo shell view now remain accurate while streaming through heredocs, substitutions, loops, continuations, arithmetic expressions, and background execution.
-- Resuming a session or reviving a subagent after a retry fallback with a thinking suffix (e.g. `:xhigh`) now restores the primary model's own thinking level instead of keeping the fallback's ([#19273](https://github.com/can1357/oh-my-pi/issues/19273)).
-
-Older entries are archived in [packages/coding-agent/CHANGELOG.md@a6c8feb636c6](https://github.com/can1357/oh-my-pi/blob/a6c8feb636c69c0f1ecbeba33154a9331ee00d51/packages/coding-agent/CHANGELOG.md).
+Older entries are archived in [packages/coding-agent/CHANGELOG.md@be7f6fec4c6b](https://github.com/can1357/oh-my-pi/blob/be7f6fec4c6b9bc417fc78f3406cf8bd30c4c651/packages/coding-agent/CHANGELOG.md).
