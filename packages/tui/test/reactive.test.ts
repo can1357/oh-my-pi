@@ -344,4 +344,27 @@ describe("reactive errors", () => {
 		count.set(2);
 		expect(runs).toBe(1);
 	});
+
+	it("does not run an effect that its root's epoch read disposed", () => {
+		const tick = signal(0);
+		let runs = 0;
+		let disposeRoot = (): void => {};
+		createRoot(
+			dispose => {
+				disposeRoot = dispose;
+				effect(() => {
+					runs++;
+				});
+			},
+			() => {
+				const now = tick();
+				if (now === 1) disposeRoot();
+				return now;
+			},
+		);
+		expect(runs).toBe(1);
+		tick.set(1);
+		tick.set(2);
+		expect(runs).toBe(1);
+	});
 });
