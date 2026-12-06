@@ -517,7 +517,7 @@ export interface AcpSessionFactoryOptions {
 	modelRegistry: ModelRegistry;
 	parsedArgs: Pick<
 		Args,
-		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking"
+		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking" | "noWebSearch"
 	>;
 	rawArgs: string[];
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
@@ -586,6 +586,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 	};
 	return async (cwd, factoryOptions) => {
 		const nextSettings = await args.settings.cloneForCwd(cwd);
+		// Undone below when an extension's same-named flag shadows the built-in `--no-web-search`.
+		if (args.parsedArgs.noWebSearch) cfgWebSearchEnabled.override(nextSettings, false);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
@@ -644,6 +646,10 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			const effectiveArgs = reparsedArgs ?? args.parsedArgs;
 			if (effectiveArgs.invalidFlagValues.length > 0) {
 				throw new CliUsageError(effectiveArgs.invalidFlagValues.join("\n"));
+			}
+			if (args.parsedArgs.noWebSearch && reparsedArgs && !reparsedArgs.noWebSearch) {
+				cfgWebSearchEnabled.clearOverride(nextSettings);
+				await nextSession.reconcileBuiltinTools();
 			}
 			const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
 			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
@@ -1760,6 +1766,7 @@ export async function runRootCommand(
 ): Promise<void> {
 	logger.startTiming();
 	startStartupWatchdog();
+	let releaseCapabilityBinding: (() => void) | undefined;
 	try {
 		// Non-prepaint commands still need a default theme; an existing Composer already initialized one.
 		logger.time("initTheme:initial", ensureTheme);
@@ -1882,7 +1889,6 @@ export async function runRootCommand(
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
-		if (parsedArgs.noWebSearch) cfgWebSearchEnabled.override(settingsInstance, false);
 		if (isRpcMode(parsedArgs.mode)) applyProtocolDefaults("rpc", settingsInstance);
 		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
 
@@ -1894,7 +1900,7 @@ export async function runRootCommand(
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
 		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
 
-		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
+		releaseCapabilityBinding = logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
 		let presetThinkingLevel: ConfiguredThinkingLevel | undefined;
 		if (parsedArgs.preset !== undefined) {
@@ -2312,6 +2318,8 @@ export async function runRootCommand(
 			},
 		};
 		const initialArgs = applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs;
+		// Only now: an extension that registers `no-web-search` shadows the built-in flag.
+		if (initialArgs.noWebSearch) cfgWebSearchEnabled.override(settingsInstance, false);
 		normalizeContinueSessionArgs(initialArgs, rawArgs);
 		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
 		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);
@@ -2702,6 +2710,8 @@ export async function runRootCommand(
 			await postmortem.quit(exitCode);
 		}
 	} catch (error) {
+		// A failed startup must not leave the capability system bound to its settings (cf. `createAgentSession`).
+		releaseCapabilityBinding?.();
 		stopPendingStartupComposer();
 		stopStartupWatchdog();
 		throw error;
