@@ -56,6 +56,7 @@ import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { ContextBreakdown } from "../../session/context-usage";
 import type {
 	Api,
 	AssistantMessage,
@@ -582,7 +583,7 @@ export interface ExtensionUIContext {
 // Extension Context
 // ============================================================================
 
-export type { ContextUsage };
+export type { ContextBreakdown, ContextUsage };
 
 /** One invocation's history-rewrite options and lifecycle callbacks. */
 export interface CompactOptions {
@@ -878,6 +879,8 @@ export interface ExtensionContext {
 	mode: ExtensionMode;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	/** Get the `/context` breakdown by category, plus free space and auto-compaction buffer. */
+	getContextBreakdown(): Promise<ContextBreakdown | undefined>;
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
 	/**
@@ -2698,6 +2701,7 @@ export interface ExtensionContextActions {
 	getSystemPrompt: () => string[];
 	getSkills: () => readonly Skill[];
 	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
+	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }
