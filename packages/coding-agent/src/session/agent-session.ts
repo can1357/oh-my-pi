@@ -91,7 +91,7 @@ import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthro
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
-import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isEmptyErrorTurn, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -483,7 +483,6 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
-	isEmptyErrorTurn,
 	isInterruptReason,
 	kPersistedSessionEntryId,
 	type PersistedAssistantMessage,

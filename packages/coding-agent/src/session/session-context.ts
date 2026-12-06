@@ -14,6 +14,7 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import { isEmptyErrorTurn } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -23,7 +24,6 @@ import {
 	createCustomMessage,
 	getLeftOutTurns,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isEmptyErrorTurn,
 	isUserWrittenPrompt,
 	kPersistedSessionEntryId,
 	type LeftOutTurn,

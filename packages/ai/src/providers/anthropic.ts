@@ -162,7 +162,12 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	hasAnthropicMessageControls,
+	isEmptyErrorTurn,
+	redactSensitiveCredentials,
+	transformMessages,
+} from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -3611,28 +3616,6 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-// Keep this rule identical to coding-agent's session/messages.ts isEmptyErrorTurn.
-function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
-	if (message.stopReason !== "error") return false;
-	return !message.content.some(block => {
-		switch (block.type) {
-			case "text":
-				return block.text.trim().length > 0;
-			case "thinking":
-				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
-			case "redactedThinking":
-				return block.data.trim().length > 0;
-			case "toolCall":
-				return true;
-			case "fallback":
-				return false;
-			// Unknown/new block kinds count as content: never silently discard a turn.
-			default:
-				return true;
-		}
-	});
-}
-
 /**
  * Read controls from every assistant message, including empty error turns.
  * Session rebuild omits those turns, so do not advance the count for them.
@@ -3650,7 +3633,7 @@ function collectAnthropicControlRecords(messages: readonly Message[]): Anthropic
 					controls: message.requestControls,
 				});
 			}
-			if (isEmptyAnthropicErrorTurn(message)) continue;
+			if (isEmptyErrorTurn(message)) continue;
 		}
 		nextIndex++;
 	}

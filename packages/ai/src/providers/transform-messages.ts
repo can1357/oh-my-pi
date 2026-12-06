@@ -544,6 +544,33 @@ export function shouldDropTruncatedThinkingOnlyAssistant(msg: AssistantMessage):
 	return isTruncatedStop && !msg.content.some(block => block.type === "toolCall" || block.type === "text");
 }
 
+/** A provider-rejection turn carrying nothing but the error flag: stopReason
+ *  "error" with no text, thinking, or tool calls — e.g. a request the provider
+ *  rejected before any output (an oversized 413 payload). Persisting it writes an
+ *  empty assistant turn that replays on reload and re-sends the rejected context;
+ *  the error is surfaced live (pinned) instead. A turn that streamed partial text,
+ *  reasoning, or tool calls is NOT empty and stays in history. */
+export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+	if (message.stopReason !== "error") return false;
+	return !message.content.some(block => {
+		switch (block.type) {
+			case "text":
+				return block.text.trim().length > 0;
+			case "thinking":
+				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
+			case "redactedThinking":
+				return block.data.trim().length > 0;
+			case "toolCall":
+				return true;
+			case "fallback":
+				return false;
+			// Unknown/new block kinds count as content: never silently discard a turn.
+			default:
+				return true;
+		}
+	});
+}
+
 /**
  * Whether `msg` reaches a replay as an assistant turn, so it can be the latest
  * surviving one: {@link sanitizeMalformedToolCalls} drops its malformed tool
