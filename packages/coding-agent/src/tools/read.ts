@@ -102,6 +102,7 @@ import { type LineRange } from "./line-ranges";
 import { splitPathAndSel } from "./details/read";
 import { resolveArchiveReadPath } from "./read-archive-path";
 import {
+	appendReadBoundsNotice,
 	appendReadNotice,
 	BRACKET_CONTEXT_ELLIPSIS,
 	buildInMemoryMultiRangeResult,
@@ -1699,6 +1700,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
 		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
@@ -1777,6 +1779,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			const bound = rangeBound(range);
 			if (rangeStart >= totalFileLines) {
+				skippedRanges++;
 				notices.push(`[Range ${bound} is beyond end of file (${totalFileLines} lines total); skipped]`);
 				continue;
 			}
@@ -1862,7 +1865,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
 			raw: rawSelector || undefined,
 		};
-		if (notices.length > 0) outputText = appendReadNotice(outputText, notices.join("\n"), details);
+		if (notices.length > 0) {
+			const notice = notices.join("\n");
+			const allRangesSkipped = skippedRanges === ranges.length;
+			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
+		}
 		return { outputText, columnCut: cuts.cut, details };
 	}
 
@@ -1954,6 +1961,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		toolContext?: AgentToolContext,
 		plainWindow?: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
@@ -2007,6 +2015,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						details: { ...entry.details },
 						sourceUrl: entry.details.finalUrl,
 						entityLabel: "URL output",
+						programmatic,
 						immutable: true,
 					});
 				if (urlSel.kind === "lines" && urlSel.ranges[0].startLine > entry.content.split("\n").length) {
@@ -2030,10 +2039,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const normalizedScheme = extractUriScheme(normalizedPath);
 		const schemeSpec = normalizedScheme ? internalRouter.spec(normalizedScheme) : undefined;
 		const selectorFreeRaw =
-			toolContext?.programmatic === true &&
-			/:raw$/i.test(normalizedPath) &&
-			schemeSpec !== undefined &&
-			schemeSpec.selectors !== "lines";
+			programmatic && /:raw$/i.test(normalizedPath) && schemeSpec !== undefined && schemeSpec.selectors !== "lines";
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
@@ -2067,7 +2073,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						throw new ToolError("JSON selectors require a regular SSH file, not a directory.");
 					const content =
 						typeof resource.content === "string" ? resource.content : resource.content.toString("utf-8");
-					return readJson(this.session, { url: peeled.path, content, selector: sshSelector }, peeled.sel, signal);
+					return readJson(
+						this.session,
+						{ url: peeled.path, content, selector: sshSelector },
+						peeled.sel,
+						signal,
+						programmatic,
+					);
 				}
 				if (target.kind === "resource") {
 					try {
@@ -2200,6 +2212,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						return toolResult(details).content(content).sourcePath(sourcePath).done();
 					},
 					signal,
+					programmatic,
 				);
 			}
 
@@ -2225,7 +2238,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				if (jsonPath.suffixResolution) {
 					markRawSuffixResolution(jsonPath.suffixResolution, isRawSelector(parseSel(literalSplit.sel)));
 				}
-				return readJson(this.session, jsonPath, literalSplit.sel, signal);
+				return readJson(this.session, jsonPath, literalSplit.sel, signal, programmatic);
 			}
 
 			// JSON admission has ruled out this target (for example, raster image
@@ -2579,6 +2592,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					},
 					sourcePath: absolutePath,
 					entityLabel: "document",
+					programmatic,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -2620,6 +2634,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// Unbounded schemes (instruction documents) read whole: no summary, no result limits.
 			// So does a program's `:raw` read: it parses the bytes, so a page or a cut line would corrupt them.
+			// Only model-facing raw calls reach the disk range formatters below.
 			if (located?.spec.unbounded || (programmatic && isRawSelector(parsed))) {
 				const text = buffered?.strippedText ?? (await Bun.file(absolutePath).text());
 				return buildInMemorySelectorResult(this.session, text, parsed, {
@@ -2627,6 +2642,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "file",
 					ignoreResultLimits: true,
+					programmatic,
 					immutable,
 				});
 			}
@@ -2865,7 +2881,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						};
 						const notice = `Line ${requestedStart + 1} is beyond end of file (${totalFileLines} lines total). ${suggestion}`;
 						return toolResult(boundsDetails)
-							.text(appendReadNotice("", notice, boundsDetails))
+							.text(appendReadBoundsNotice("", notice, boundsDetails, fileSize > 0))
 							.done();
 					}
 
@@ -3393,6 +3409,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			entityLabel: notebook ? "notebook" : "resource",
 			ignoreResultLimits:
 				(resource.unbounded ?? spec.unbounded === true) || (programmatic && isRawSelector(parsedSel)),
+			programmatic,
 			immutable: resource.immutable,
 		});
 	}
