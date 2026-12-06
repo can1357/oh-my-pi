@@ -123,18 +123,17 @@ export class LeftoverProcessTracker {
 
 	/**
 	 * Leftover roots outside `excludedPids` and the running jobs' processes. A running job keeps starting externals (a
-	 * watcher loop's `sleep`), so its pids are read right before the scan and again after it: one it started in
-	 * between is left out too.
+	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
+	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
 	 */
 	#listOutsideJobs(excludedPids: readonly number[]): LeftoverProcess[] {
 		const sessionId = this.#host.sessionManager.getSessionId();
-		const leftovers = listLeftoverProcesses(sessionId, heldShellProcesses(sessionId), [
-			...excludedPids,
-			...this.#runningJobPids(),
-		]);
-		if (leftovers.length === 0) return leftovers;
-		const started = new Set(this.#runningJobPids());
-		return leftovers.filter(proc => !started.has(proc.pid));
+		return listLeftoverProcesses(
+			sessionId,
+			heldShellProcesses(sessionId),
+			[...excludedPids, ...this.#runningJobPids()],
+			() => this.#runningJobPids(),
+		);
 	}
 
 	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
