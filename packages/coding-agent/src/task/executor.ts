@@ -5185,9 +5185,9 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 }
 
 /**
- * The parent skills the child session gets: `options.skills` as passed when the agent declares no `skills`
- * allowlist; otherwise the skills it admits, plus each autoloaded skill it leaves out, kept unlisted (`hide`)
- * so the injected body's `skill://` references still resolve.
+ * The parent skills the child session gets. Without an agent `skills` allowlist, `options.skills` unchanged; with
+ * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
+ * `skill://` references still resolve.
  */
 function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
@@ -5200,9 +5200,9 @@ function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 }
 
 /**
- * What `session_init` records of a skill list the agent's `skills` allowlist narrowed, so cold revival restores it:
- * the names in the list and those it keeps unlisted. Nothing for a list the agent did not narrow; a revived child
- * rediscovers that one.
+ * The `session_init` fields for an agent that declares a `skills` allowlist: the names of the skills the child got,
+ * and which of them stay unlisted, so cold revival restores the same list. Empty when the agent declares none; a
+ * revived child then rediscovers its skills.
  */
 function narrowedSkillsInit(
 	agent: AgentDefinition,

@@ -244,9 +244,10 @@ export function createPersistedSubagentReviverFactory(
 
 /**
  * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
- * discovery finds under the names `session_init.skills` recorded, each in `hiddenSkills` kept unlisted. A skill
- * removed since is gone. The discovery runs outside createAgentSession's extension-root scope, so it takes the live
- * owner's roots, as `rediscoverHostSkills` does, to find skills of explicit and configured extension packages.
+ * fresh discovery finds under the names recorded in `session_init.skills`, with those in `hiddenSkills` kept
+ * unlisted. A skill removed since the spawn is dropped. The discovery runs outside createAgentSession's
+ * extension-root scope, so it takes the live owner's roots, as `rediscoverHostSkills` does, to find skills of
+ * explicit and configured extension packages.
  */
 async function narrowedSkills(
 	names: readonly string[],
