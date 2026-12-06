@@ -734,7 +734,7 @@ function formatPayloadValue(value: unknown, indent: number): string {
 }
 
 /**
- * Layout a decoded tool-command or MCP argument payload:
+ * Layout a decoded tool argument payload (MCP calls, tools without their own approval details):
  * - standard JSON layout with 2-space indentation
  * - multiline strings (manifests, scripts, policy documents) expanded into quoted blocks
  * - tabs sanitized to spaces
@@ -764,16 +764,14 @@ function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
 	return lines;
 }
 
-/** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
+/**
+ * The tool's own detail rows for `args` (command, path, content), blanks dropped. A tool without its
+ * own formatter shows its arguments, so no prompt asks for approval without naming what it allows.
+ */
 function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
 	const details = tool.formatApprovalDetails?.(args);
-	if (details !== undefined) {
-		return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
-	}
-	if (tool.name.startsWith("mcp__")) {
-		return formatApprovalArguments(args);
-	}
-	return [];
+	if (details === undefined) return formatApprovalArguments(args);
+	return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
 }
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */

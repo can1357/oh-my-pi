@@ -84,6 +84,7 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
+import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
@@ -1243,6 +1244,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// subfolder's contents.
 		if (path.isAbsolute(key) && !approvalTargetNamesFile(key)) return [approvalDirectoryKey(key)];
 		return [key];
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		return [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
 	};
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
