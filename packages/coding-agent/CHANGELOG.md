@@ -33,6 +33,7 @@
 - Fixed local memory consolidation keeping the oldest raw memories and cutting mid-age entries in half when the corpus exceeds its prompt budget; it now keeps the newest whole entries and drops the oldest ([#23681](https://github.com/can1357/oh-my-pi/issues/23681)).
 - `omp usage` and `omp usage --json` now fail with an error when the auth broker's usage fetch fails, instead of exiting 0 with every account listed as having no usage data ([#23725](https://github.com/can1357/oh-my-pi/pull/23725) by [@baekjosh](https://github.com/baekjosh)).
 - `ast_grep` reports when a URL could not be fetched instead of saying no matches were found ([#23428](https://github.com/can1357/oh-my-pi/pull/23428) by [@will-bogusz](https://github.com/will-bogusz))
+- On Linux, `power.sleepPrevention: "display"` now also holds a `login1` `idle` inhibitor, so compositors without `org.freedesktop.ScreenSaver` (Sway, Hyprland, niri, river) keep displays awake ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners)).
 
 ## [19.8.9] - 2026-12-22
 

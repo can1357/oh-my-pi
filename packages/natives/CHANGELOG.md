@@ -6,6 +6,7 @@
 
 - Fixed a background job that outlives the command that started it sometimes finishing with its last output missing.
 - Fixed an EXIT trap set at the start of a `;` / `&&` command list running before the rest of the list when shell output minimization is on ([#23554](https://github.com/can1357/oh-my-pi/issues/23554), [#23741](https://github.com/can1357/oh-my-pi/pull/23741) by [@woustachemaxd](https://github.com/woustachemaxd)).
+- On Linux, `PowerAssertion` with `display` now also inhibits `login1` `"idle"` (best-effort, so `ScreenSaver` still works when `login1` fails), and a `"sleep"` or `"idle:sleep"` inhibit denied by polkit outside a local seat falls back to `"idle"` instead of failing ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners)).
 
 ## [19.8.9] - 2026-12-22
 
