@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `web/serpapi` search engine model and SerpApi API-key login (`/login serpapi` or `SERPAPI_API_KEY`)
+
 ### Fixed
 
 - Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))

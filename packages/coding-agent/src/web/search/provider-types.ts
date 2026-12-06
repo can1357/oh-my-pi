@@ -26,6 +26,7 @@ export const SEARCH_PROVIDER_LABELS = {
 	jina: "Jina",
 	kagi: "Kagi",
 	tavily: "Tavily",
+	serpapi: "SerpApi",
 	firecrawl: "Firecrawl",
 	brave: "Brave",
 	deepseek: "DeepSeek",
