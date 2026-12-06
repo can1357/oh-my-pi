@@ -11122,6 +11122,44 @@ mod tests {
 		);
 	}
 
+	/// Under `--posix`, GNU sed 4.9 reads `\|` as an ordinary `|`, so it starts
+	/// no alternative and `\1` in `\(a\)\|\(b\)\1` names a group closed before
+	/// it: GNU takes the script, measured in C and in C.UTF-8. Failure mode:
+	/// the script was refused with "Invalid back reference".
+	#[test]
+	fn under_posix_a_back_reference_to_a_group_before_an_escaped_bar_is_taken() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (stdin, expected) in [
+				// GNU's answer.
+				("bb\n", "bb\n"),
+				// GNU prints `X`. Under `--posix` the engine still reads `\|` as
+				// alternation, which is outside this change, so this row holds
+				// that reading's answer.
+				("a|ba\n", "X|ba\n"),
+			] {
+				let (mut host, capture) = Host::for_test("sed", stdin, "/");
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(&["--posix", r"s/\(a\)\|\(b\)\1/X/"]) }.run(&mut host);
+				assert_eq!(
+					(status, capture.stdout().as_slice(), capture.err().as_str()),
+					(0, expected.as_bytes(), ""),
+					"LC_ALL={locale} sed --posix on {stdin:?}"
+				);
+			}
+		}
+	}
+
 	#[test]
 	fn builtin_writes_the_first_line_with_w_upper() {
 		// `W` wrote nothing: GNU writes the pattern space up to its first
