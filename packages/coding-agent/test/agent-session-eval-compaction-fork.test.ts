@@ -86,7 +86,7 @@ it("keeps the compacted eval context in the fork's provider prefix", async () =>
 	expect(roleAndContent(fork)).toEqual(roleAndContent(session));
 });
 
-// Counting the eval snapshot up front spares a whole-file rewrite, also when the summary keeps no tail (native compaction).
+// Counting the eval snapshot up front spares a whole-file rewrite, also with no kept tail or a session_compact message.
 it("counts the eval snapshot in an auto-compaction's tokensAfter without rewriting the session file", async () => {
 	const model = pinnedModel("anthropic", "claude-haiku-5-5", 100_000);
 	const settings = Settings.isolated({
@@ -102,11 +102,25 @@ it("counts the eval snapshot in an auto-compaction's tokensAfter without rewriti
 		appendEvalTurn(manager);
 		manager.appendMessage({ role: "user", content: "abc".repeat(12_000), timestamp: Date.now() });
 		manager.appendMessage(assistant(model, "abc".repeat(12_000), 27_000, 9_000));
+		let committed = 0;
+		const extensionRunner = await h.extensions(
+			pi =>
+				pi.on("session_compact", async () => {
+					committed =
+						computeNonMessageTokens(session, session.agent.tokenizer, session.settings.revision) +
+						session.agent.tokenizer.countMessages(convertToLlm(session.messages), {
+							excludeEncryptedReasoning: true,
+						});
+					await session.sendCustomMessage({ customType: "carry-forward", content: "Noted.", display: false });
+				}),
+			manager,
+		);
 		const { session } = h.create({
 			model,
 			messages: manager.buildSessionContext().messages,
 			sessionManager: manager,
 			settings,
+			extensionRunner,
 			evalToolSession: evalToolSessionFor(manager, settings),
 		});
 		const summarize = spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
@@ -117,14 +131,10 @@ it("counts the eval snapshot in an auto-compaction's tokensAfter without rewriti
 		h.defer(() => summarize.mockRestore());
 		const rewrite = spyOn(manager, "rewriteEntries");
 		await endTurn(session, assistant(model, "abc".repeat(4_000), 45_000, 3_000), { untilResult: true });
-		const [entry] = compactions(session);
 		expect(rewrite).not.toHaveBeenCalled();
-		expect(entry.tokensAfter).toBe(
-			computeNonMessageTokens(session, session.agent.tokenizer, session.settings.revision) +
-				session.agent.tokenizer.countMessages(convertToLlm(session.messages), { excludeEncryptedReasoning: true }),
-		);
+		expect(compactions(session)[0].tokensAfter).toBe(committed);
 		await manager.flush();
 		const resumed = (await SessionManager.open(manager.getSessionFile()!, sessionDir)).getBranch();
-		expect(resumed.findLast(saved => saved.type === "compaction")).toMatchObject({ tokensAfter: entry.tokensAfter });
+		expect(resumed.findLast(saved => saved.type === "compaction")).toMatchObject({ tokensAfter: committed });
 	}
 });
