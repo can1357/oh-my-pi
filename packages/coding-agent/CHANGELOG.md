@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
-- Fixed sessions that run many subagents re-reading their whole session file after each subagent finished, on the next subagent launch, `agent://` or `history://` read, or Agent Hub open
+- Fixed sessions that run many subagents re-reading their whole session file after each subagent finished, on the next subagent launch, `agent://` or `history://` read, or Agent Hub open ([#21921](https://github.com/can1357/oh-my-pi/pull/21921) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
