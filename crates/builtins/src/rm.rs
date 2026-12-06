@@ -86,8 +86,8 @@ use uucore::{display::Quotable, safe_traversal::{DirFd, SymlinkBehavior}};
 
 use super::{
 	Host,
-	InteractiveMode, Options, denial_text, handle_error_with_force, is_dir_empty, is_missing_under_force,
-	prompt_descend, remove_dir_with_special_cases, remove_file, show_removal_error,
+	InteractiveMode, Options, handle_error_with_force, is_dir_empty, is_missing_under_force, prompt_descend,
+	remove_dir_with_special_cases, remove_file, show_removal_error,
 	verbose_removed_directory, verbose_removed_file,
 };
 
@@ -273,11 +273,7 @@ pub fn safe_remove_file(host: &mut Host,
 		},
 		Err(e) if is_missing_under_force(&e, options) => Some(false),
 		Err(e) => {
-			if e.kind() == std::io::ErrorKind::PermissionDenied {
-				show_error!(host, "cannot remove {}: {}", path.quote(), denial_text(&e));
-			} else {
-				let _ = show_removal_error(host, e, path);
-			}
+			let _ = show_removal_error(host, e, path);
 			Some(true)
 		},
 	}
