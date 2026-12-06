@@ -851,10 +851,26 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts[2]).toEqual(systemPrompts[0]);
 	});
 
-	it.each([true, false])("withdraws a judge-gated find (prefixBound: %p)", async prefixBound => {
+	it.each([
+		{ prefixBound: true, inFlight: false },
+		{ prefixBound: true, inFlight: true },
+		{ prefixBound: false, inFlight: false },
+		{ prefixBound: false, inFlight: true },
+	])("withdraws a judge-gated find (%o)", async ({ prefixBound, inFlight }) => {
 		let findAllowed = true;
+		const reject = async () => {
+			findAllowed = false;
+			await session.reconcileBuiltinTools({ refreshPrompt: false });
+		};
 		const { session, systemPrompts, toolRegistry, isToolActive } = newSession({
-			responses: 2,
+			// In flight: the rejection lands after the first request captured its prompt, before its reply.
+			responses: [
+				async () => {
+					if (inFlight) await reject();
+					return { content: ["ok"] };
+				},
+				{ content: ["ok"] },
+			],
 			prefixBound,
 			extraTools: [basicTool("find", "Find"), basicTool("glob", "Glob")],
 			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
@@ -875,12 +891,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		} as ToolSession);
 		toolRegistry.set("glob", glob as AgentTool);
 		await session.setActiveToolsByName(session.getActiveToolNames());
-		await session.prompt("hi");
 		const boundDescription = glob.description;
 		expect(boundDescription).toContain(FIND_HINT);
+		await session.prompt("hi");
 
-		findAllowed = false;
-		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		if (!inFlight) await reject();
 		await session.prompt("again");
 
 		expect(session.getActiveToolNames()).not.toContain("find");
