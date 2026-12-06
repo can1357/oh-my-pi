@@ -145,4 +145,74 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 		expect(wire!.filter(b => b.type === "thinking")).toEqual([]);
 		expect(JSON.stringify(wire)).toContain("Non-Claude foreign reasoning.");
 	});
+
+	it("preserves unclassified direct-API reasoning as demoted text on official Claude targets", () => {
+		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
+			baseUrl: "https://api.anthropic.com",
+		});
+		const messages: Message[] = [
+			{ role: "user", content: "Summarize", timestamp: 1 },
+			assistantMessage(
+				[
+					{ type: "thinking", thinking: "Local custom model reasoning." },
+					{ type: "text", text: "Done." },
+				],
+				{
+					api: "openai-completions",
+					provider: "local-vllm",
+					model: "my-custom-finetune-7b",
+					stopReason: "stop",
+					timestamp: 2,
+				},
+			),
+			{ role: "user", content: "Next", timestamp: 3 },
+		];
+
+		const [wire] = assistantMessagesOnWire(messages, claudeTarget);
+		expect(wire).toBeDefined();
+		expect(wire!.filter(b => b.type === "thinking")).toEqual([]);
+		expect(JSON.stringify(wire)).toContain("Local custom model reasoning.");
+	});
+
+	it("converts narration thinking blocks to plain text when filtering cross-wire Claude thinking", () => {
+		const claudeTarget = testModel("anthropic-messages", "anthropic", "claude-opus-5-5", {
+			baseUrl: "https://api.anthropic.com",
+		});
+		const messages: Message[] = [
+			{ role: "user", content: "Inspect", timestamp: 1 },
+			assistantMessage(
+				[
+					{
+						type: "thinking",
+						thinking: "Internal Bedrock Claude reasoning.",
+						thinkingSignature: "sig_bedrock_cot",
+					},
+					{
+						type: "thinking",
+						thinking: "I'll inspect the configuration next.",
+						thinkingSignature: "sig_bedrock_narration",
+						narration: true,
+					},
+					{ type: "text", text: "Configuration looks valid." },
+				],
+				{
+					api: "bedrock-converse-stream",
+					provider: "amazon-bedrock",
+					model: "us.anthropic.claude-opus-4-6-v1",
+					stopReason: "stop",
+					timestamp: 2,
+				},
+			),
+			{ role: "user", content: "Continue", timestamp: 3 },
+		];
+
+		const [wire] = assistantMessagesOnWire(messages, claudeTarget);
+		expect(wire).toBeDefined();
+		expect(wire!.filter(b => b.type === "thinking")).toEqual([]);
+		expect(JSON.stringify(wire)).not.toContain("Internal Bedrock Claude reasoning.");
+		expect(wire!).toEqual([
+			{ type: "text", text: "I'll inspect the configuration next." },
+			{ type: "text", text: "Configuration looks valid." },
+		]);
+	});
 });
