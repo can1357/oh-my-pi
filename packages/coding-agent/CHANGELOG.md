@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Fixed an extension shortcut whose async handler rejects crashing omp with an unhandled rejection; the failure is now reported like any other extension error
+- Fixed an extension shortcut whose async handler rejects crashing omp with an unhandled rejection; the failure is now reported like any other extension error ([#22052](https://github.com/can1357/oh-my-pi/pull/22052) by [@jorgoose](https://github.com/jorgoose))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06
