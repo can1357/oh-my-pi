@@ -238,8 +238,18 @@ pub(super) fn compile(text: &str, extended: bool, case_sensitive: bool) -> Resul
 	let pattern = if extended {
 		Some(text)
 	} else {
-		translated =
-			bre::bre_to_ere(text, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, bre::RangeCase::Exact, bre::Encoding::Utf8).ok();
+		let search = bre::Search { ignore_case: !case_sensitive, ..bre::Search::default() };
+		let reading = bre::Reading::for_patterns(&[text], bre::Syntax::Basic, search);
+		translated = bre::bre_to_ere(
+			text,
+			bre::Backrefs::Unsupported,
+			bre::StackedRepeats::Allowed,
+			bre::RangeCase::Exact,
+			bre::Encoding::Utf8,
+			bre::Haystack::Lines,
+			reading,
+		)
+		.ok();
 		translated.as_deref()
 	};
 	pattern
