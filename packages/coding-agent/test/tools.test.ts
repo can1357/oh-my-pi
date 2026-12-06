@@ -1376,13 +1376,13 @@ describe("Coding Agent Tools", () => {
 			expect(deliveries).toEqual([]);
 		});
 
-		it("should auto-background at the threshold even with a longer timeout", async () => {
+		it("should auto-background a call without timeout at the threshold", async () => {
 			const { tool, asyncJobManager, deliveries } = autoBackgroundBash(10);
 			const updates: Array<{ text: string; state?: string }> = [];
 
 			const result = await tool.execute(
 				"bash",
-				{ command: "printf 'start\\n'; sleep 0.03; printf 'done\\n'", timeout: 3_600 },
+				{ command: "printf 'start\\n'; sleep 0.03; printf 'done\\n'" },
 				undefined,
 				update => {
 					const text = update.content?.find(block => block.type === "text")?.text ?? "";
@@ -1394,8 +1394,8 @@ describe("Coding Agent Tools", () => {
 			// Auto-backgrounded after its foreground wait: the deadline counts the job's whole run, not time left.
 			expect(getTextOutput(result)).toContain("[backgrounded as ");
 			// The job is still running here, so the notice states its deadline, never a kill that already happened (#21227).
-			expect(getTextOutput(result)).toContain("deadline 3600s total");
-			expect(getTextOutput(result)).not.toContain("killed at 3600s total");
+			expect(getTextOutput(result)).toContain("deadline 300s total");
+			expect(getTextOutput(result)).not.toContain("killed at 300s total");
 
 			const updatesAtBackground = updates.length;
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
@@ -1406,6 +1406,31 @@ describe("Coding Agent Tools", () => {
 			expect(jobFrames.at(-1)?.state).toBe("completed");
 			expect(jobFrames.at(-1)?.text).toContain("done");
 		});
+
+		// An explicit `timeout` asks for the result in this call; `tools.maxTimeout` still caps its deadline.
+		it.each([
+			{ timeout: 3_600, maxTimeout: 0, deadline: 3_600 },
+			{ timeout: 0, maxTimeout: 0, deadline: undefined },
+			{ timeout: 3_600, maxTimeout: 7, deadline: 7 },
+		])(
+			"keeps a call with explicit timeout $timeout (cap $maxTimeout) in the foreground past the threshold",
+			async ({ timeout, maxTimeout, deadline }) => {
+				const { tool, asyncJobManager, deliveries } = autoBackgroundBash(10, maxTimeout);
+
+				const result = await tool.execute("bash", {
+					command: "printf 'start\\n'; sleep 0.03; printf 'done\\n'",
+					timeout,
+				});
+				expect(result.details?.async).toBeUndefined();
+				expect(getTextOutput(result)).toMatch(/start[\s\S]*done/);
+				expect(result.details?.timeoutSeconds).toBe(deadline);
+				await asyncJobManager.waitForAll();
+				await asyncJobManager.drainDeliveries({ timeoutMs: 1 });
+				// It never became a background job, so no follow-up delivers it a second time.
+				expect(asyncJobManager.getAllJobs()).toEqual([]);
+				expect(deliveries).toEqual([]);
+			},
+		);
 
 		it.each([
 			{ maxTimeout: 0, deadline: "no deadline" },
@@ -1443,15 +1468,14 @@ describe("Coding Agent Tools", () => {
 			},
 		);
 
-		it("should background instead of timing out when auto-background wait exceeds the effective timeout", async () => {
+		it("should background a call without timeout instead of timing out when its deadline undercuts the wait", async () => {
 			const { tool, asyncJobManager, deliveries } = autoBackgroundBash(60_000);
-			// Undercut the effective timeout through the production clamp seam so the backgrounded
-			// job times out in ~0.1s; the auto-background-on-timeout decision path is unchanged.
+			// Undercut the default deadline through the production clamp seam, as a low tools.maxTimeout
+			// would, so the backgrounded job times out in ~0.05s.
 			vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
 
 			const result = await tool.execute("bash", {
 				command: "printf 'start\\n'; sleep 0.5; printf 'done\\n'",
-				timeout: 1,
 			});
 			expect(result.details?.timeoutSeconds).toBe(0.05);
 			expect(result.details?.async?.state).toBe("running");

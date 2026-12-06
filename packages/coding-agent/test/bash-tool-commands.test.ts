@@ -25,6 +25,7 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
+import { flush } from "./helpers/fake-clock";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -384,6 +385,68 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			const { result, text } = await pending;
 			expect(result.details?.async).toBeUndefined();
 			expect(text).toContain("decided");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it.each([
+		{ label: "a supplied timeout", timeout: 60 },
+		{ label: "the default timeout", timeout: undefined },
+	])("holds a proposal's verdict in the foreground past a queued message with $label", async ({ timeout }) => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const steering = new AbortController();
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					asked.resolve();
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = tool.execute(
+				"bash-tool-commands",
+				{ command: "propose my-plan", timeout },
+				undefined,
+				undefined,
+				{
+					...agentContext(),
+					toolCall: {
+						batchId: "batch-1",
+						index: 0,
+						total: 1,
+						toolCalls: [{ id: "bash-tool-commands", name: "bash" }],
+						steeringSignal: steering.signal,
+					},
+				},
+			);
+			let returned = false;
+			void pending.then(
+				() => {
+					returned = true;
+				},
+				() => {
+					returned = true;
+				},
+			);
+			await asked.promise;
+			steering.abort();
+			// The call reacts to the message in already-runnable work; backgrounding the run while the user
+			// decides would end the turn with the plan undecided (#21296).
+			await flush();
+			expect(returned).toBe(false);
+			verdict.resolve();
+			const result = await pending;
+			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			// Once the verdict is in, the queued message still moves the run aside so it injects promptly.
+			expect(text).toContain("(incoming message)");
+			await manager.waitForAll();
 		} finally {
 			await manager.dispose();
 		}

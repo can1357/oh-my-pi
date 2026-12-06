@@ -1144,12 +1144,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
+		// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
+		const defaultTimeoutSec = clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings));
 		return prompt.render(bashDescription, {
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
-			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
+			defaultTimeoutSec,
 			autoBackgroundEnabled: cfgBashAutoBackgroundEnabled.get(this.session.settings),
-			autoBackgroundSeconds: cfgBashAutoBackgroundThresholdMs.get(this.session.settings) / 1000,
+			// Only a call without `timeout` moves to the background; it runs to the default deadline.
+			autoBackgroundSeconds: this.#autoBackgroundWaitMs(defaultTimeoutSec * 1000) / 1000,
 			approvalPatternsActive,
 			allowCompoundCommands:
 				cfgBashAllowCompoundCommands.get(this.session.settings) && bashApprovalDialect(shellConfig.shell) !== null,
@@ -1397,6 +1399,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	/** Service launch mode: live `launch.enabled` while `bash` itself is an active tool. */
 	get #launchEnabled(): boolean {
 		return cfgLaunchEnabled.get(this.session.settings) === true && (this.session.isToolActive?.("bash") ?? true);
+	}
+
+	/**
+	 * How long a call whose deadline is `timeoutMs` waits in the foreground before it moves to a
+	 * background job. A call with a `timeout` the model chose never does.
+	 */
+	#autoBackgroundWaitMs(timeoutMs: number | undefined): number {
+		return resolveAutoBackgroundWaitMs(
+			Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
+			timeoutMs,
+		);
 	}
 
 	#formatResultOutput(result: BashResult | BashInteractiveResult): string {
@@ -2326,10 +2339,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			autoBgManager &&
 			!autoBgManager.atCapacity
 		) {
-			const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
-				Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
-				timeoutMs,
-			);
+			// A `timeout` the model chose asks for the result in this call: no threshold moves it to the
+			// background, only an incoming message or a tool command's approval prompt does. One a bridge
+			// derived from its own protocol (`derivedTimeout`) sets the deadline only.
+			const autoBackgroundWaitMs =
+				rawTimeout === undefined || ctx?.derivedTimeout === true
+					? this.#autoBackgroundWaitMs(timeoutMs)
+					: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
@@ -2370,8 +2386,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
 			// wait holds, and once the verdict is in a fresh window starts.
 			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
-			// ends the turn undecided.
-			while (waitResult.kind === "running" && verdictHold.held) {
+			// ends the turn undecided. Its signal stays raised, so the fresh window backgrounds the run at once.
+			while ((waitResult.kind === "running" || waitResult.kind === "steer") && verdictHold.held) {
 				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
 				waitResult =
 					held.kind === "released"
