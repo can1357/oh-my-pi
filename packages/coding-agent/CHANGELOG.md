@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sessions whose `hashline` edits keep failing (3 in a row, or more than a quarter of the last 8) now switch the `edit` tool to the replace format for the rest of the session; `PI_EDIT_VARIANT`, `PI_STRICT_EDIT_MODE` and `edit.modelVariants` keep hashline ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+- `hashline` edits whose body restates the unchanged line just above or below the range once now drop that line with a warning instead of being rejected or writing it twice ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes

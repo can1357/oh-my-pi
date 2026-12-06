@@ -1,5 +1,6 @@
 import type { EditStore, SummaryResult } from "@oh-my-pi/pi-natives";
 import type { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import type { HashlineFallback } from "../edit/hashline-fallback";
 import type { DiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ConflictHistory } from "./conflict-detect";
 import type { ToolSession } from "./index";
@@ -11,6 +12,8 @@ import type { ToolSession } from "./index";
 export class ToolConversationState {
 	/** Native snapshots, clipboard registers, and no-op guard shared by edit calls. */
 	editStore?: EditStore;
+	/** Outcomes of hashline edits, and whether they switched the edit tool to `replace`. */
+	hashlineFallback?: HashlineFallback;
 	/** Unresolved merge conflict regions surfaced by `read`; `write conflict://N` splices entry N. */
 	conflictHistory?: ConflictHistory;
 	/** Post-edit LSP diagnostics already surfaced to the model for each file. */

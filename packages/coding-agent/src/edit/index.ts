@@ -62,11 +62,14 @@ import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode } from "../tools/details/edit";
-import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
+import { hashlineFallbackApplies, resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
 import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
+import { getHashlineFallback, type HashlineFallbackTrigger, isHashlineRejection } from "./hashline-fallback";
+import hashlineFallbackPrompt from "./hashline-fallback.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
@@ -401,6 +404,8 @@ interface InspectedArgs {
 interface OpenEditSession {
 	native: EditSession;
 	resolveContext: ResolveContext;
+	/** The grammar the native session reads the arguments in. */
+	mode: EditMode;
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
 	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
@@ -550,6 +555,35 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 */
 	get #magic(): boolean {
 		return this.#editMode === undefined && resolveEditMode(this.session) === "magic";
+	}
+
+	/**
+	 * The grammar a call's arguments were written in. A session that falls back from hashline to
+	 * `replace` mid-response still owes that response's later calls, which the model wrote, and the
+	 * loop validated, under the hashline schema: their `input` keeps the hashline grammar.
+	 */
+	#modeOf(args: unknown): EditMode {
+		const mode = this.mode;
+		return mode === "replace" &&
+			this.#editMode === undefined &&
+			this.session.state?.hashlineFallback?.engaged === true &&
+			isRecord(args) &&
+			typeof args.input === "string"
+			? "hashline"
+			: mode;
+	}
+
+	/**
+	 * The session just switched from hashline to `replace`: rebuild its base prompt, which may carry
+	 * the edit and read tools' hashline descriptions (inline tool descriptors).
+	 */
+	#onHashlineFallback(trigger: HashlineFallbackTrigger): void {
+		logger.info("Edit tool switched from hashline to replace for the rest of the session", { ...trigger });
+		const agentSession = this.session.getAgentSession?.();
+		if (!agentSession || !isLocalAgentSession(agentSession)) return;
+		agentSession.refreshBaseSystemPrompt().catch(error => {
+			logger.warn("System prompt rebuild after the hashline edit fallback failed", { error: String(error) });
+		});
 	}
 
 	get description(): string {
@@ -756,9 +790,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		context?: AgentToolContext,
 		rawSnapshot?: string,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		const mode = this.#modeOf(params);
+		// Hashline whose outcomes may still switch the session to `replace`.
+		const tracked = mode === "hashline" && this.#editMode === undefined && hashlineFallbackApplies(this.session);
 		let open = this.#sessions.get(toolCallId);
 		const argsJson = JSON.stringify(params);
-		if (open && open.finalArgsJson !== argsJson) {
+		if (open && (open.finalArgsJson !== argsJson || open.mode !== mode)) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
 			open = undefined;
@@ -771,7 +808,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			// No deltas were streamed (non-streaming provider, inline recovery,
 			// Cursor batch frames), or a pre-execution hook revised the arguments:
 			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, signal);
+			open = this.#openSession(false, signal, undefined, mode);
 			open.native.setArgsJson(argsJson);
 			open.native.finish();
 		}
@@ -817,19 +854,29 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		if (outcome.isError) {
-			return {
+			const failed: AgentToolResult<EditToolDetails, TInput> = {
 				content: [{ type: "text", text: outcome.text }],
 				details: { diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};
+			const trigger =
+				tracked && isHashlineRejection(outcome.errorKind)
+					? getHashlineFallback(this.session).record(true)
+					: undefined;
+			if (trigger) {
+				failed.content.push({ type: "text", text: prompt.render(hashlineFallbackPrompt, { ...trigger }) });
+				this.#onHashlineFallback(trigger);
+			}
+			return failed;
 		}
+		if (tracked) getHashlineFallback(this.session).record(false);
 
-		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		const details = aggregateDetails(outcome.files, mode, checkoutNotices);
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
 		};
-		const record = createEditBlackboxRecorder(this.session, this.mode, params);
+		const record = createEditBlackboxRecorder(this.session, mode, params);
 		const notes: string[] = [];
 		if (details?.checkoutNotice) notes.push(details.checkoutNotice);
 		for (const file of details?.perFileResults ?? []) {
@@ -890,19 +937,20 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const input = (args as { input?: unknown } | null | undefined)?.input;
 			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
 		}
+		const mode = this.#modeOf(args);
 		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
 		const cached = tagged?.[kInspection];
-		if (cached?.mode === this.mode) return cached.inspection;
+		if (cached?.mode === mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}));
+			inspection = editInspect(mode, JSON.stringify(args ?? {}));
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
 		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
 		if (tagged) {
 			Object.defineProperty(tagged, kInspection, {
-				value: { mode: this.mode, inspection },
+				value: { mode, inspection },
 				configurable: true,
 				writable: true,
 			});
@@ -918,10 +966,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		rawInput: boolean,
 		signal?: AbortSignal,
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
+		mode: EditMode = this.mode,
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
 		const call: EditCall = {
 			resolveContext,
+			mode,
 			argsJson: () => "{}",
 			argsVersion: 0,
 			applying: false,
@@ -930,21 +980,21 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		};
 		const native = new EditSession(
 			getEditStore(this.session),
-			this.#policy(rawInput, resolveContext),
+			this.#policy(rawInput, resolveContext, mode),
 			onPreview,
 			(_error, url) => this.#resolveUrl(url, call),
 		);
 		return Object.assign(call, { native });
 	}
 
-	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {
+	#policy(rawInput: boolean, context: ResolveContext, mode: EditMode): EditPolicy {
 		const router = InternalUrlRouter.instance();
 		const specs = router.specs();
 		const urlAliasSchemes: string[] = [];
 		for (const [scheme, spec] of specs) if (spec.singleSlashAlias) urlAliasSchemes.push(scheme);
 		return {
 			cwd: this.session.cwd,
-			mode: this.mode,
+			mode,
 			allowFuzzy: cfgEditFuzzyMatch.get(this.session.settings),
 			fuzzyThreshold: cfgEditFuzzyThreshold.get(this.session.settings),
 			enforceSeenLines: cfgEditEnforceSeenLines.get(this.session.settings),
@@ -1029,7 +1079,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const argsJson = call.argsJson();
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, argsJson);
+			inspection = editInspect(call.mode, argsJson);
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
@@ -1133,7 +1183,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const native = new EditSession(
 			getEditStore(this.session),
 			// The pass is fed JSON (`setArgsJson`), never the raw custom-wire payload.
-			this.#policy(false, call.resolveContext),
+			this.#policy(false, call.resolveContext, call.mode),
 			(error, batch) => {
 				if (error) final.resolve(undefined);
 				else if (!batch.streaming) final.resolve(batch.files);

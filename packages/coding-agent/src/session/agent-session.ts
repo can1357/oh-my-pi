@@ -3106,6 +3106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			toolState: () => this.#evalToolSession?.state,
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,

@@ -196,18 +196,93 @@ fn keeps_the_placement_rejection_when_dropping_the_comma_does_not_parse() {
 	}
 }
 
-/// Both readings parse (the duplicates are valid statements), so the echo is
-/// rejected rather than dropped.
+/// A body that restates the unchanged line on each side of its range, once
+/// each and unlike the range's own edge lines: both readings parse (the
+/// duplicates are valid statements), and only dropping the restated rows
+/// neither writes those lines twice nor loses range content.
 #[test]
-fn rejects_a_body_that_restates_both_neighbours_of_its_range() {
+fn drops_the_rows_restating_both_neighbours_of_its_range() {
 	let file = "function f() {\n  keepA();\n  old1();\n  old2();\n  keepB();\n}";
-	let error = rejection(
+	let result = apply(
 		file,
 		&replacement(3, 4, &["  keepA();", "  new1();", "  new2();", "  keepB();"], 1),
-		"x.ts",
+		Some("x.ts"),
 	);
-	assert!(error.contains("write line 2 (just above the range) a second time"), "{error}");
-	assert!(error.contains("write line 5 (just below the range) a second time"), "{error}");
+	assert_eq!(result.text, "function f() {\n  keepA();\n  new1();\n  new2();\n  keepB();\n}");
+	assert_eq!(result.warnings, ["`PUT 3.=4:` dropped its first and last body rows, which \
+	                              restated line 2 just above and line 5 just below the range, \
+	                              instead of writing those lines twice. Body rows are only the \
+	                              range's final content; to repeat a neighbouring line, include \
+	                              it in the range.",]);
+}
+
+/// One restated neighbour is dropped, also when it differs from the line only
+/// by trailing whitespace, with or without a parser. The same echo stays
+/// refused where it reads two ways: in a body too short for the range (the
+/// range may be off by that line, so the body would delete line 3), or
+/// restated twice.
+#[test]
+fn drops_one_restated_neighbour_and_still_refuses_ambiguous_echoes() {
+	let file = "start();\nold1();\nold2();\nend();\n";
+	let result =
+		apply(file, &replacement(2, 3, &["start();  ", "new1();", "new2();"], 1), Some("x.ts"));
+	assert_eq!(result.text, "start();\nnew1();\nnew2();\nend();\n");
+	assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+	assert!(
+		result.warnings[0].contains("dropped its first body row, which restated line 1 just above"),
+		"{:?}",
+		result.warnings
+	);
+	let result = apply(file, &replacement(2, 3, &["new1();", "new2();", "end();"], 1), None);
+	assert_eq!(result.text, "start();\nnew1();\nnew2();\nend();\n");
+	assert!(
+		result.warnings[0].contains("dropped its last body row, which restated line 4 just below"),
+		"{:?}",
+		result.warnings
+	);
+
+	let error = rejection(file, &replacement(2, 3, &["start();", "new1();"], 1), "x.ts");
+	assert!(
+		error.contains("opens by restating the 1 line(s) just above the range")
+			&& error.contains("leaves out line 3"),
+		"{error}"
+	);
+	let error = rejection(file, &replacement(2, 3, &["start();", "start();", "new2();"], 1), "x.ts");
+	assert!(error.contains("just above the range more than once"), "{error}");
+}
+
+/// A paste writes the lines its register captured: a moved block whose first
+/// line repeats the line above the target span keeps every moved line.
+#[test]
+fn keeps_a_pasted_row_that_repeats_the_line_above_its_span() {
+	let cut = Edit::Cut {
+		range:    ParsedRange { start: Anchor { line: 4 }, end: Anchor { line: 5 } },
+		register: Some("r".into()),
+		line_num: 1,
+		index:    0,
+	};
+	let paste = Edit::Paste {
+		at:          PasteTarget::Span {
+			range: ParsedRange { start: Anchor { line: 2 }, end: Anchor { line: 2 } },
+		},
+		register:    Some("r".into()),
+		line_num:    2,
+		index:       1,
+		block_start: None,
+	};
+	let mut clipboard = Clipboard::default();
+	let result = apply_edits(
+		"keep\nold\ntail\nkeep\nnew\n",
+		&[cut, delete(4, 1), delete(5, 1), paste],
+		ApplyOptions {
+			clipboard:      Some(&mut clipboard),
+			path:           None,
+			on_empty_paste: EmptyPaste::Throw,
+		},
+	)
+	.unwrap();
+	assert_eq!(result.text, "keep\nkeep\nnew\ntail\n");
+	assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
 
 /// A body row equal to the line just outside its range is content when
@@ -433,11 +508,12 @@ fn refuses_a_too_short_echo_a_dropped_copy_exposed() {
 /// A body that opens by restating the line above its range (or ends with the
 /// line below) where the file parses both with and without that row: a
 /// `break;` above a new `case`, a second `@property`, a second `#[test]` or
-/// `#[napi]` on a one-row range. Nothing tells a context row from a new copy,
-/// so the edit is refused naming the repeated line; the row is never dropped.
+/// `#[napi]` on a one-row range. The row restates its neighbour alone and is
+/// not the range's own edge line, so it is context: dropped with a warning,
+/// never refused or written as a second copy.
 #[test]
-fn refuses_an_echo_when_both_readings_parse() {
-	// (path, file, start, end, body, repeated)
+fn drops_an_unambiguous_echo_when_both_readings_parse() {
+	// (path, file, start, end, body, expected)
 	type Case<'a> = (&'a str, &'a str, u32, u32, &'a [&'a str], &'a str);
 	let cases: [Case; 4] = [
 		(
@@ -446,7 +522,8 @@ fn refuses_an_echo_when_both_readings_parse() {
 			5,
 			6,
 			&["\t\tbreak;", "\tcase 2:", "\t\tc();", "\t\tbreak;", "\tdefault:", "\t\tb();"],
-			"write line 4 (just above the range) a second time",
+			"switch (x) {\n\tcase 1:\n\t\ta();\n\t\tbreak;\n\tcase \
+			 2:\n\t\tc();\n\t\tbreak;\n\tdefault:\n\t\tb();\n}\n",
 		),
 		(
 			"c.py",
@@ -462,7 +539,8 @@ fn refuses_an_echo_when_both_readings_parse() {
 				"    def b(self):",
 				"        return 3",
 			],
-			"write line 2 (just above the range) a second time",
+			"class C:\n    @property\n    def a(self):\n        return 2\n\n    @property\n    def \
+			 b(self):\n        return 3\n",
 		),
 		(
 			"t.rs",
@@ -470,7 +548,7 @@ fn refuses_an_echo_when_both_readings_parse() {
 			2,
 			2,
 			&["#[test]", "fn a() { x(); }", "", "#[test]", "fn b() {}"],
-			"write line 1 (just above the range) a second time",
+			"#[test]\nfn a() { x(); }\n\n#[test]\nfn b() {}\n",
 		),
 		(
 			"x.rs",
@@ -478,20 +556,32 @@ fn refuses_an_echo_when_both_readings_parse() {
 			1,
 			1,
 			&["/// New summary.", "#[napi]"],
-			"write line 2 (just below the range) a second time",
+			"/// New summary.\n#[napi]\npub fn f() {}",
 		),
 	];
-	for (path, file, start, end, body, repeated) in cases {
-		let error = rejection(file, &replacement(start, end, body, 1), path);
-		assert!(error.contains(repeated), "{path}: {error}");
+	for (path, file, start, end, body, expected) in cases {
+		let result = apply(file, &replacement(start, end, body, 1), Some(path));
+		assert_eq!(result.text, expected, "{path}");
+		assert_eq!(result.warnings.len(), 1, "{path}: {:?}", result.warnings);
+		assert!(
+			result.warnings[0].contains("instead of writing that line twice"),
+			"{path}: {:?}",
+			result.warnings
+		);
 	}
 }
 
+/// A one-row range drops a trailing echo too, instead of writing the line
+/// below a second time.
 #[test]
-fn keeps_a_trailing_statement_echo_literal_on_a_single_line_range() {
+fn drops_a_trailing_statement_echo_on_a_single_line_range() {
 	let result =
-		apply("foo();\nold();\nbar();", &replacement(2, 2, &["new();", "bar();"], 1), Some("x.ts"));
-	assert_eq!(result.text, "foo();\nnew();\nbar();\nbar();");
+		apply("foo();\nold();\nbar();", &replacement(2, 2, &["run();", "bar();"], 1), Some("x.ts"));
+	assert_eq!(result.text, "foo();\nrun();\nbar();");
+	assert_eq!(result.warnings, ["`PUT 2.=2:` dropped its last body row, which restated line 3 \
+	                              just below the range, instead of writing that line twice. Body \
+	                              rows are only the range's final content; to repeat a \
+	                              neighbouring line, include it in the range.",]);
 }
 
 /// `PUT >N:` inserts after line N whatever the body's indentation; it used to

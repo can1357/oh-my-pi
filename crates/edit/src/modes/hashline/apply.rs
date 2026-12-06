@@ -1,8 +1,10 @@
 //! Edit application (`packages/hashline/src/apply.ts`).
 //!
-//! Body rows are applied verbatim. The boundary, echo and landing checks below
-//! never rewrite a patch: each either lets it apply as written or rejects it
-//! with the change that would make it read as intended.
+//! Body rows are applied verbatim, with one exception: an edge row that
+//! unambiguously restates the unchanged line just outside its range is
+//! dropped, with a warning (`echo_drops`). The boundary, echo and landing
+//! checks below never rewrite a patch: each either lets it apply as written or
+//! rejects it with the change that would make it read as intended.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,8 +14,8 @@ use super::{
 		BoundaryFix, BoundarySide, UNRESOLVED_BLOCK_INTERNAL, UNRESOLVED_CLIPBOARD_INTERNAL,
 		after_insert_landing_message, after_insert_opener_message, ambiguous_boundary_echo_message,
 		ambiguous_boundary_placement_message, block_insert_landing_message,
-		boundary_echo_outcome_message, boundary_fix_message, edit_broke_parse_warning,
-		repeated_boundary_echo_message, trailing_comma_replacement_message,
+		boundary_echo_dropped_warning, boundary_echo_outcome_message, boundary_fix_message,
+		edit_broke_parse_warning, repeated_boundary_echo_message, trailing_comma_replacement_message,
 		two_sided_boundary_echo_message,
 	},
 	syntax::{
@@ -212,7 +214,7 @@ fn duplicate_leading(group: &ReplacementGroup, edits: &[Edit], lines: &[&str]) -
 	if group.start > 1 && source_deleted(edits, group.start - 1) {
 		return 0;
 	}
-	restated_above(&group.payload, group.start, lines)
+	restated_above(&group.payload, group.start, lines, exact_row)
 }
 /// How many of `group`'s last body rows restate the lines just below its
 /// range; none when an edit in the batch deletes the line just below.
@@ -220,10 +222,24 @@ fn duplicate_trailing(group: &ReplacementGroup, edits: &[Edit], lines: &[&str]) 
 	if source_deleted(edits, group.end + 1) {
 		return 0;
 	}
-	restated_below(&group.payload, group.end, lines)
+	restated_below(&group.payload, group.end, lines, exact_row)
 }
-/// How many of `rows`' first rows restate the lines just above line `start`.
-fn restated_above(rows: &[String], start: u32, lines: &[&str]) -> usize {
+fn exact_row(row: &str, line: &str) -> bool {
+	row == line
+}
+/// Whether a body row restates a file line once trailing whitespace is set
+/// aside.
+fn same_row(row: &str, line: &str) -> bool {
+	row.trim_end() == line.trim_end()
+}
+/// How many of `rows`' first rows restate the lines just above line `start`,
+/// each row compared by `same`.
+fn restated_above(
+	rows: &[String],
+	start: u32,
+	lines: &[&str],
+	same: fn(&str, &str) -> bool,
+) -> usize {
 	let max = rows.len().min(start.saturating_sub(1) as usize);
 	for count in (1..=max).rev() {
 		let source_start = start as usize - 1 - count;
@@ -231,7 +247,7 @@ fn restated_above(rows: &[String], start: u32, lines: &[&str]) -> usize {
 		if candidate
 			.iter()
 			.zip(&lines[source_start..source_start + count])
-			.all(|(a, b)| a == b)
+			.all(|(row, line)| same(row, line))
 			&& candidate.iter().any(|line| has_content(line))
 		{
 			return count;
@@ -239,13 +255,22 @@ fn restated_above(rows: &[String], start: u32, lines: &[&str]) -> usize {
 	}
 	0
 }
-/// How many of `rows`' last rows restate the lines just below line `end`.
-fn restated_below(rows: &[String], end: u32, lines: &[&str]) -> usize {
+/// How many of `rows`' last rows restate the lines just below line `end`, each
+/// row compared by `same`.
+fn restated_below(
+	rows: &[String],
+	end: u32,
+	lines: &[&str],
+	same: fn(&str, &str) -> bool,
+) -> usize {
 	let max = rows.len().min(lines.len().saturating_sub(end as usize));
 	for count in (1..=max).rev() {
 		let payload = &rows[rows.len() - count..];
 		let source = &lines[end as usize..end as usize + count];
-		if payload.iter().zip(source).all(|(a, b)| a == b)
+		if payload
+			.iter()
+			.zip(source)
+			.all(|(row, line)| same(row, line))
 			&& payload.iter().any(|line| has_content(line))
 		{
 			return count;
@@ -262,8 +287,8 @@ fn restated_edges(rows: &[String], lines: &[&str], start: u32, end: u32) -> (usi
 			.zip(&lines[at.min(lines.len())..])
 			.all(|(row, line)| row == line)
 	};
-	let leading = restated_above(rows, start, lines);
-	let trailing = restated_below(rows, end, lines);
+	let leading = restated_above(rows, start, lines, exact_row);
+	let trailing = restated_below(rows, end, lines, exact_row);
 	(
 		if lands_on(&rows[..leading], (start - 1) as usize) {
 			0
@@ -1256,6 +1281,179 @@ fn render(
 	(lines.join("\n"), first)
 }
 
+/// How a replacement body's first or last row relates to the line just
+/// outside the range on its side.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+	/// The row restates no line that stays there: it is content.
+	Distinct,
+	/// The row restates that line, and nothing else on its side restates a
+	/// neighbour: it is context the body repeats.
+	Echo,
+	/// The side restates more than that one line, the row may as well be the
+	/// range's own edge line, or the batch inserts between that line and the
+	/// body.
+	Unclear,
+}
+
+/// Whether an insert in the batch lands between line `above` and line `below`.
+fn lands_between(edits: &[Edit], above: u32, below: u32) -> bool {
+	edits.iter().any(|edit| match edit {
+		Edit::Insert { cursor: Cursor::AfterAnchor(anchor), .. } => anchor.line == above,
+		Edit::Insert { cursor: Cursor::BeforeAnchor(anchor), replacement: false, .. } => {
+			anchor.line == below
+		},
+		_ => false,
+	})
+}
+
+/// How `group`'s first body row relates to the line just above its range.
+fn leading_edge(group: &ReplacementGroup, edits: &[Edit], lines: &[&str]) -> Edge {
+	let Some((first, rest)) = group.payload.split_first() else {
+		return Edge::Distinct;
+	};
+	if group.start == 1 || source_deleted(edits, group.start - 1) {
+		return Edge::Distinct;
+	}
+	match restated_above(&group.payload, group.start, lines, same_row) {
+		0 => Edge::Distinct,
+		1 if !same_row(first, lines[(group.start - 1) as usize])
+			&& restated_above(rest, group.start, lines, same_row) == 0
+			&& !lands_between(edits, group.start - 1, group.start) =>
+		{
+			Edge::Echo
+		},
+		_ => Edge::Unclear,
+	}
+}
+
+/// How `group`'s last body row relates to the line just below its range.
+fn trailing_edge(group: &ReplacementGroup, edits: &[Edit], lines: &[&str]) -> Edge {
+	let Some((last, rest)) = group.payload.split_last() else {
+		return Edge::Distinct;
+	};
+	if source_deleted(edits, group.end + 1) {
+		return Edge::Distinct;
+	}
+	match restated_below(&group.payload, group.end, lines, same_row) {
+		0 => Edge::Distinct,
+		1 if !same_row(last, lines[(group.end - 1) as usize])
+			&& restated_below(rest, group.end, lines, same_row) == 0
+			&& !lands_between(edits, group.end, group.end + 1) =>
+		{
+			Edge::Echo
+		},
+		_ => Edge::Unclear,
+	}
+}
+
+/// Opening minus closing delimiters (`(`, `[`, `{`) across `rows`.
+fn delimiter_balance<S: AsRef<str>>(rows: &[S]) -> i64 {
+	rows
+		.iter()
+		.flat_map(|row| row.as_ref().bytes())
+		.map(|byte| match byte {
+			b'(' | b'[' | b'{' => 1,
+			b')' | b']' | b'}' => -1,
+			_ => 0,
+		})
+		.sum()
+}
+
+/// Whether a body without its echo rows (`kept`) balances delimiters no worse
+/// against the range it replaces than the whole `payload` does: the rows
+/// dropped are not closers (or openers) the body's own content needs.
+fn drop_keeps_balance(payload: &[String], kept: &[String], range: &[&str]) -> bool {
+	let drift = delimiter_balance(kept) - delimiter_balance(range);
+	let echoed = delimiter_balance(payload) - delimiter_balance(kept);
+	drift.abs() <= (drift + echoed).abs()
+}
+
+/// One replacement group's edge rows dropped as echoes of its neighbours.
+struct EchoDrop {
+	start:    u32,
+	end:      u32,
+	/// Batch index of the dropped first body row.
+	leading:  Option<usize>,
+	/// Batch index of the dropped last body row.
+	trailing: Option<usize>,
+}
+
+/// Replacement bodies that open or end by restating the unchanged line just
+/// outside their range, where dropping that row is the only reading that
+/// neither writes the line twice nor loses range content: the row matches the
+/// line once trailing whitespace is set aside, nothing else on its side
+/// restates a neighbour, the row is not also the range's own edge line, and the
+/// body still covers the range without it. The row stays when dropping it
+/// would leave the range as it is (the body adds a copy of the line), in a
+/// paste (`pasted` holds the op lines of pastes, whose rows are captured
+/// lines), and when the file speaks against the drop: with a parser, the file
+/// must parse without the row unless it parsed neither before the edit nor as
+/// written; with no parse to go by, the drop must not unbalance the body's
+/// delimiters.
+fn echo_drops(
+	edits: &[Edit],
+	lines: &[&str],
+	path: Option<&str>,
+	baseline: bool,
+	authored_parses: bool,
+	pasted: &HashSet<u32>,
+) -> Vec<EchoDrop> {
+	let oracle = path.is_some_and(has_syntax_oracle);
+	let mut drops = Vec::new();
+	let mut i = 0;
+	while i < edits.len() {
+		let Some(group) = replacement_group(edits, i) else {
+			i += 1;
+			continue;
+		};
+		i = group.delete_indices.last().copied().unwrap() + 1;
+		if pasted.contains(&edits[group.insert_indices[0]].line_num()) {
+			continue;
+		}
+		let (leading, trailing) =
+			(leading_edge(&group, edits, lines), trailing_edge(&group, edits, lines));
+		if leading == Edge::Unclear || trailing == Edge::Unclear {
+			continue;
+		}
+		let drop_l = usize::from(leading == Edge::Echo);
+		let drop_t = usize::from(trailing == Edge::Echo);
+		let range = &lines[(group.start - 1) as usize..group.end as usize];
+		if drop_l + drop_t == 0 || group.payload.len() < drop_l + drop_t + range.len() {
+			continue;
+		}
+		let kept = &group.payload[drop_l..group.payload.len() - drop_t];
+		if kept.len() == range.len()
+			&& kept
+				.iter()
+				.zip(range)
+				.all(|(row, line)| same_row(row, line))
+		{
+			continue;
+		}
+		let parses = oracle
+			&& parses_cleanly(
+				path,
+				&materialize(lines, &without_echo(edits, &group, drop_l, drop_t)).0,
+			);
+		if parses
+			|| (!baseline && !authored_parses && drop_keeps_balance(&group.payload, kept, range))
+		{
+			drops.push(EchoDrop {
+				start:    group.start,
+				end:      group.end,
+				leading:  group
+					.insert_indices
+					.first()
+					.copied()
+					.filter(|_| drop_l == 1),
+				trailing: group.insert_indices.last().copied().filter(|_| drop_t == 1),
+			});
+		}
+	}
+	drops
+}
+
 /// Apply parsed edits to LF-normalized text.
 pub fn apply_edits(
 	text: &str,
@@ -1303,9 +1501,41 @@ pub fn apply_edits(
 	validate_bounds(&target, &lines)?;
 	let mut warnings = clipboard_warnings;
 	let mut changed = Vec::new();
-	let (result, first_changed_line) = render(&lines, &target, Some(&mut changed));
+	let (mut result, mut first_changed_line) = render(&lines, &target, Some(&mut changed));
 	let baseline = parses_cleanly(options.path, text);
-	let authored_parses = parses_cleanly(options.path, &result);
+	let mut authored_parses = parses_cleanly(options.path, &result);
+	let pasted: HashSet<u32> = edits
+		.iter()
+		.filter(|edit| matches!(edit, Edit::Paste { .. }))
+		.map(Edit::line_num)
+		.collect();
+	let drops = echo_drops(&target, &lines, options.path, baseline, authored_parses, &pasted);
+	if !drops.is_empty() {
+		let dropped: HashSet<usize> = drops
+			.iter()
+			.flat_map(|echo| echo.leading.into_iter().chain(echo.trailing))
+			.collect();
+		target = target
+			.into_iter()
+			.enumerate()
+			.filter(|(index, _)| !dropped.contains(index))
+			.map(|(_, edit)| edit)
+			.collect();
+		for (index, edit) in target.iter_mut().enumerate() {
+			set_index(edit, index as u32);
+		}
+		changed.clear();
+		(result, first_changed_line) = render(&lines, &target, Some(&mut changed));
+		authored_parses = parses_cleanly(options.path, &result);
+		warnings.extend(drops.iter().map(|echo| {
+			boundary_echo_dropped_warning(
+				echo.start,
+				echo.end,
+				echo.leading.is_some(),
+				echo.trailing.is_some(),
+			)
+		}));
+	}
 	let (ambiguities, literal) = classify_echoes(&target, &lines, options.path, authored_parses);
 	if let Some(ambiguity) = ambiguities.first() {
 		return Err(ambiguity.refusal());

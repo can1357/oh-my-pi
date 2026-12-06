@@ -587,6 +587,38 @@ pub fn boundary_echo_outcome_message(
 	)
 }
 
+/// A replacement body's first (`leading`) or last (`trailing`) row restated
+/// the unchanged line just outside the range and was dropped.
+pub fn boundary_echo_dropped_warning(
+	start_line: u32,
+	end_line: u32,
+	leading: bool,
+	trailing: bool,
+) -> String {
+	let (rows, restated, lines) = match (leading, trailing) {
+		(true, true) => (
+			"first and last body rows",
+			format!(
+				"line {} just above and line {} just below the range",
+				start_line - 1,
+				end_line + 1
+			),
+			"those lines",
+		),
+		(true, false) => {
+			("first body row", format!("line {} just above the range", start_line - 1), "that line")
+		},
+		(false, _) => {
+			("last body row", format!("line {} just below the range", end_line + 1), "that line")
+		},
+	};
+	format!(
+		"`PUT {start_line}{HL_RANGE_SEP}{end_line}:` dropped its {rows}, which restated {restated}, \
+		 instead of writing {lines} twice. Body rows are only the range's final content; to repeat \
+		 a neighbouring line, include it in the range."
+	)
+}
+
 fn line_span((first, last): (u32, u32)) -> String {
 	if first == last {
 		format!("line {first}")
