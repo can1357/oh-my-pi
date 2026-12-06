@@ -1431,6 +1431,7 @@ Mistral AI provides access to Mistral, Codestral, Devstral, Ministral, and Pixtr
 ### Auth & usage
 
 - **Authentication**: Authenticates using bearer tokens from the `MISTRAL_API_KEY` environment variable (`packages/catalog/src/compat/rules/providers/mistral.kdl`: `mistral`).
+- **Plan budgets**: `mistralUsageProvider` (`packages/ai/src/usage/mistral.ts`) reads `GET {baseUrl}/billing/budget` and `GET {baseUrl}/billing/subscription` as the Mistral Vibe CLI does, plus the Vibe `whoami` (`console.mistral.ai/api/vibe/whoami`) for `customer_id`. `vibe_budget` and `api_budget` become monthly limits (`mistral:vibe-budget`, `mistral:api-budget`) marked shared; absolute amounts only when that bucket's `currency` is `USD`, otherwise percent with the budget named in a sanitized note. Buckets without a positive `initial_budget` or a numeric `usage_percentage` are skipped. Pay-as-you-go (`payg_enabled` per bucket, falling back to the subscription's `vibe_payg_enabled`/`payg_enabled`) keeps a budget past 100% at `warning` instead of `exhausted`. `plan_name` maps to `metadata.subscriptionPlan` (`EDU` → Student, `INDIVIDUAL` → Pro) and `customer_id` to `metadata.accountId`, so same-workspace keys dedupe. `/budget` needs the `see_org_inference_usage` permission: 403 reads as no report, only 401 invalidates the key, and failed refreshes are not retained (`retainLastGoodOnFailure: false`).
 - **Usage Tracking**: Standard OpenAI chat completions usage parsing (`packages/ai/src/providers/openai-completions.ts`).
 
 ### Catalog model handling
