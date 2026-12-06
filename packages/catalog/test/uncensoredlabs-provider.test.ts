@@ -248,6 +248,12 @@ describe("UncensoredLabs provider", () => {
 				name: "Kimi K3 Medium Only",
 				reasoning_efforts: ["low", "medium"],
 			},
+			{
+				...GLM_ABLITERATED_ROW,
+				id: "uncensoredlabs-medium-max",
+				name: "Medium And Max",
+				reasoning_efforts: ["low", "medium", "max"],
+			},
 		]);
 
 		for (const id of [DEEPSEEK_ABLITERATED_ROW.id, GLM_ABLITERATED_ROW.id]) {
@@ -264,6 +270,12 @@ describe("UncensoredLabs provider", () => {
 			const body = await captureWireBody(model, { reasoning: Effort.Medium });
 			expect(body.reasoning_effort).toBe("medium");
 		}
+
+		const mediumMax = models.find(candidate => candidate.id === "uncensoredlabs-medium-max")!;
+		expect(clampThinkingLevelForModel(mediumMax, Effort.Medium)).toBe(Effort.Medium);
+		expect(clampThinkingLevelForModel(mediumMax, Effort.XHigh)).toBe(Effort.Max);
+		expect((await captureWireBody(mediumMax, { reasoning: Effort.Medium })).reasoning_effort).toBe("medium");
+		expect((await captureWireBody(mediumMax, { reasoning: Effort.XHigh })).reasoning_effort).toBe("max");
 	});
 
 	test("Qwen emits OpenAI reasoning_effort on the wire and DeepSeek disables with none", async () => {
