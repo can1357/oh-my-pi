@@ -83,16 +83,23 @@ export const hindsightBackend: MemoryBackend = {
 
 		const state = session?.getHindsightSessionState();
 		const primary = state?.aliasOf ?? state;
-		const recallSnippet = primary?.lastRecallSnippet;
 		const mentalModelsSnippet = primary?.mentalModelsSnippet;
 
-		// Order: static instructions → mental models (stable, curated) → recall
-		// (volatile per turn). Stable context first so the LLM's prior is
-		// anchored on curated knowledge.
+		// Static instructions + curated mental models live inside `<project-context>`.
+		// Recalled `<memories>` is returned separately by `buildRecallPromptBlock` so
+		// rebuilds preserve the trailing-block layout promoted by `beforeAgentStartPrompt`.
 		const parts = [prompt.render(hindsightInstructions)];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
-		if (recallSnippet) parts.push(recallSnippet);
 		return parts.join("\n\n");
+	},
+
+	buildRecallPromptBlock(settings, session): string | undefined {
+		const config = loadHindsightConfig(settings);
+		if (!isHindsightConfigured(config)) return undefined;
+
+		const state = session?.getHindsightSessionState();
+		const primary = state?.aliasOf ?? state;
+		return primary?.lastRecallSnippet || undefined;
 	},
 
 	async beforeAgentStartPrompt(
