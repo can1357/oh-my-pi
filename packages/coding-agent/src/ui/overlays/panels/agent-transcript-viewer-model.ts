@@ -498,8 +498,13 @@ export class AgentTranscriptViewerModel {
 				else this.touch();
 			})
 			.catch((error: unknown) => {
-				if (token === this.#remoteToken) this.#remoteInFlight = false;
+				if (token !== this.#remoteToken) return;
+				this.#remoteInFlight = false;
 				logger.warn("transcript viewer: remote fetch failed", { id: this.deps.agentId, error: String(error) });
+				if (this.#disposed) return;
+				// Unlike a returned `error`, a rejection may be transient: show it and keep polling; a good page clears it.
+				this.remoteError = `Transcript read failed: ${error instanceof Error ? error.message : String(error)}`;
+				this.touch();
 			});
 	}
 

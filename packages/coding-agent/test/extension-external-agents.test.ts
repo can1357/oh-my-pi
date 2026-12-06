@@ -12,7 +12,12 @@ import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub
 import { RpcSubagentRegistry, readRpcExternalTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type ExternalTranscriptPage } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	AgentRegistry,
+	type ExternalAgentControls,
+	type ExternalTranscriptPage,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { readExternalTranscriptMessages } from "@oh-my-pi/pi-coding-agent/registry/external-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
@@ -233,6 +238,58 @@ describe("ExtensionContext.agents.registerExternal", () => {
 		await until(() => reads.length === 3, "read after the reset");
 		expect(reads).toEqual([0, Buffer.byteLength(first), Buffer.byteLength(rebuilt)]);
 		viewer.dispose();
+	});
+
+	it("shows a rejected transcript read in the viewer and clears it on the next good page", async () => {
+		const ctx = await extensionContext();
+		const transcript = reply("a", "recovered");
+		let calls = 0;
+		const agent = ctx.agents!.registerExternal(
+			remoteAgent({
+				readTranscript: async fromByte => {
+					if (calls++ === 0) throw new Error("host unreachable");
+					return { text: transcript.slice(fromByte), newSize: Buffer.byteLength(transcript) };
+				},
+			}),
+		);
+		const viewer = new AgentTranscriptViewerModel({
+			agentId: agent.id,
+			transcript: agentTranscriptSource,
+			registry: AgentRegistry.global(),
+			terminalRows: () => 40,
+			expandKeys: [],
+			hubKeys: [],
+			onClose: () => {},
+			onHubClose: () => {},
+			pollMs: 60_000,
+		});
+
+		await until(() => viewer.placeholder().includes("host unreachable"), "rejected read shown");
+		viewer.poll();
+		await until(() => untrack(viewer.blocks).length > 0, "next page read");
+		expect(viewer.remoteError).toBe("");
+		viewer.dispose();
+	});
+
+	it("stops a transcript read at its byte budget inside an oversized page", async () => {
+		const transcript = reply("a", "kept") + reply("b", "past the budget");
+		const reads: number[] = [];
+		const external: ExternalAgentControls = {
+			readTranscript: async fromByte => {
+				reads.push(fromByte);
+				return { text: transcript.slice(fromByte), newSize: Buffer.byteLength(transcript) };
+			},
+		};
+
+		const messages = await readExternalTranscriptMessages(
+			external,
+			undefined,
+			Buffer.byteLength(reply("a", "kept")) + 5,
+		);
+		expect(messages.map(message => (message.role === "assistant" ? message.content : undefined))).toEqual([
+			[{ type: "text", text: "kept" }],
+		]);
+		expect(reads).toEqual([0]);
 	});
 
 	it("reads its whole transcript for agent://<id>, page by page", async () => {

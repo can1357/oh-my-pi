@@ -252,26 +252,37 @@ const MAX_EXTERNAL_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 
 /**
  * An external agent's whole transcript, as `read agent://<id>` and `history://<id>` show it: paged from byte 0 until
- * a page adds no complete line. A reset page replaces what was read; a returned `error` fails the read like a thrown one.
+ * a page adds no complete line, or until `maxBytes` are read; a page past the budget keeps only the complete lines
+ * that fit. A reset page replaces what was read; a returned `error` fails the read like a thrown one.
  * Every page gets the reader's `signal`, and its abort fails the read at once, also while a page is pending.
  */
 export async function readExternalTranscriptMessages(
 	external: ExternalAgentControls,
 	signal?: AbortSignal,
+	maxBytes = MAX_EXTERNAL_TRANSCRIPT_BYTES,
 ): Promise<AgentMessage[]> {
 	let text = "";
 	let cursor = 0;
 	let read = 0;
-	while (read < MAX_EXTERNAL_TRANSCRIPT_BYTES) {
+	while (read < maxBytes) {
 		const page = await untilAborted(signal, () => external.readTranscript(cursor, signal));
 		if (page.error) throw new Error(page.error);
-		const complete = page.text.slice(0, page.text.lastIndexOf("\n") + 1);
+		let complete = page.text.slice(0, page.text.lastIndexOf("\n") + 1);
 		if (page.reset) text = "";
+		let bytes = Buffer.byteLength(complete, "utf-8");
+		const remaining = maxBytes - read;
+		const overBudget = bytes > remaining;
+		if (overBudget) {
+			// A char is at least one byte, so `remaining` chars cover the budget; "\n" never occurs inside a UTF-8 sequence.
+			const head = Buffer.from(complete.slice(0, remaining), "utf-8").subarray(0, remaining);
+			bytes = head.lastIndexOf(0x0a) + 1;
+			complete = head.subarray(0, bytes).toString("utf-8");
+		}
 		if (!complete) break;
-		const bytes = Buffer.byteLength(complete, "utf-8");
 		text += complete;
 		cursor = (page.reset ? 0 : cursor) + bytes;
 		read += bytes;
+		if (overBudget) break;
 	}
 	return parseSessionEntries(text).flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
