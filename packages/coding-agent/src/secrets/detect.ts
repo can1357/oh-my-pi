@@ -27,6 +27,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
+// Explorer's "Copy as path" and shell quoting wrap a pasted value in one pair of quotes.
+const QUOTED_RE = /^(["'])(.*)\1$/;
 /**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
  * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
@@ -97,7 +99,9 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 }
 
 function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
-	const value = text.trim();
+	const trimmed = text.trim();
+	const quoted = QUOTED_RE.exec(trimmed);
+	const value = quoted ? quoted[2] : trimmed;
 	const length = value.length;
 	if (length < 20 || length > 512 || !TOKEN_CHARS_RE.test(value)) return;
 	if (
@@ -135,7 +139,7 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		entropy -= probability * Math.log2(probability);
 	}
 	if (entropy < 3.6) return;
-	const start = text.length - text.trimStart().length;
+	const start = text.length - text.trimStart().length + (quoted ? 1 : 0);
 	return { start, end: start + length, value, kind: "high-entropy", label: "High-entropy token" };
 }
 
