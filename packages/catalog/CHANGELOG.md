@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models discovered from `https://api.stav.ai/v1/models`, plus the `auto:eu` and `auto:eea` Routers
+- Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models and Routers (`auto`, `auto:eea`, `@workspace/router`) discovered from `https://api.stav.ai/v1/models` ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
 
 ## [19.4.5] - 2026-12-05
 
