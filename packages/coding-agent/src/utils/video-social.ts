@@ -171,18 +171,29 @@ function mediaUrl(post: SocialVideoPost, raw: string): string {
  * checked before it is requested; letting fetch follow them would reach the target before its URL could be refused.
  */
 function mediaFetch(post: SocialVideoPost, deps: SocialVideoDeps): FetchImpl {
+	return async (input, init) => (await fetchMediaFollowing(post, input, init, deps)).response;
+}
+
+/**
+ * {@link mediaFetch}'s response together with the URL that served it, after every checked redirect: relative
+ * references in the body (an HLS playlist's entries) resolve against that URL, not the one first requested.
+ */
+async function fetchMediaFollowing(
+	post: SocialVideoPost,
+	input: Parameters<FetchImpl>[0],
+	init: RequestInit | undefined,
+	deps: SocialVideoDeps,
+): Promise<{ response: Response; url: string }> {
 	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-	return async (input, init) => {
-		let current = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		for (let hops = 0; ; hops++) {
-			const response = await fetchImpl(current, { ...init, redirect: "manual" });
-			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
-			if (location === null) return response;
-			await response.body?.cancel().catch(() => undefined);
-			if (hops >= MAX_MEDIA_REDIRECTS) throw new Error(`the media of ${post.url} redirects too many times`);
-			current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
-		}
-	};
+	let current = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+	for (let hops = 0; ; hops++) {
+		const response = await fetchImpl(current, { ...init, redirect: "manual" });
+		const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+		if (location === null) return { response, url: current };
+		await response.body?.cancel().catch(() => undefined);
+		if (hops >= MAX_MEDIA_REDIRECTS) throw new Error(`the media of ${post.url} redirects too many times`);
+		current = mediaUrl(post, URL.parse(location, current)?.href ?? location);
+	}
 }
 
 async function download(
@@ -269,7 +280,12 @@ async function localizeHls(
 			budget -= (await fs.stat(dest)).size;
 			return name;
 		}
-		const response = await fetchMedia(remote, { headers: { "User-Agent": SOCIAL_USER_AGENT }, signal });
+		const { response, url: served } = await fetchMediaFollowing(
+			post,
+			remote,
+			{ headers: { "User-Agent": SOCIAL_USER_AGENT }, signal },
+			deps,
+		);
 		if (!response.ok || !response.body) {
 			await response.body?.cancel().catch(() => undefined);
 			throw new Error(`${new URL(remote).host} answered HTTP ${response.status} for the playlist`);
@@ -282,11 +298,11 @@ async function localizeHls(
 			if (entry === "") {
 				rewritten.push(line);
 			} else if (!entry.startsWith("#")) {
-				rewritten.push(await localize(entry, remote));
+				rewritten.push(await localize(entry, served));
 			} else {
 				let tag = line;
 				for (const match of line.matchAll(/URI="([^"]*)"/g)) {
-					tag = tag.replace(match[0], `URI="${await localize(match[1]!, remote)}"`);
+					tag = tag.replace(match[0], `URI="${await localize(match[1]!, served)}"`);
 				}
 				rewritten.push(tag);
 			}

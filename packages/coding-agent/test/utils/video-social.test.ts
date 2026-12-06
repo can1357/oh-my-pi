@@ -330,6 +330,25 @@ describe("resolveSocialVideo", () => {
 		expect(await fs.readdir(dir)).toEqual([]);
 	});
 
+	it("resolves a redirected Reddit playlist's entries against the URL that served it", async () => {
+		const net = routes({
+			[redditJson]: redditVideo({ hls_url: hlsMaster }),
+			[hlsMaster]: () => new Response(null, { status: 302, headers: { location: "/new/master.m3u8" } }),
+			"https://v.redd.it/new/master.m3u8": playlistText("#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n"),
+			"https://v.redd.it/new/seg.ts": bytes(MP4),
+		});
+		const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async args => {
+				await Bun.write(args.at(-1)!, MP4);
+			},
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+		expect(net.requests).toContain("https://v.redd.it/new/seg.ts");
+		expect(net.requests).not.toContain("https://v.redd.it/abc/seg.ts");
+	});
+
 	it("refuses a Reddit HLS video whose segments together outgrow the limit, before ffmpeg runs", async () => {
 		const half = new Uint8Array(MAX / 2 + 1).fill(1);
 		const net = routes({
