@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `autolearn.captureTools` so the Auto-Learn capture turn can check a lesson with `read`, `grep`, `glob` or `ast_grep` before saving it; a notice lists the reads it ran ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
+
+### Changed
+
+- An Auto-Learn capture now reports what it changed in one notice when it ends ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

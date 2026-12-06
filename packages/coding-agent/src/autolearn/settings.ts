@@ -38,3 +38,16 @@ export const cfgAutolearnAutoContinue = register({
 export const cfgAutolearnMinToolCalls = register({ id: "autolearn.minToolCalls", type: "number", default: 5 });
 // Config-file-only bound on one detached capture run: model requests before it is stopped.
 export const cfgAutolearnMaxTurns = register({ id: "autolearn.maxTurns", type: "number", default: 10 });
+
+/** Read-only built-ins a capture turn may be given to check a lesson against current files. */
+export const AUTOLEARN_CAPTURE_READ_TOOLS = ["read", "grep", "glob", "ast_grep"] as const;
+export type AutolearnCaptureReadTool = (typeof AUTOLEARN_CAPTURE_READ_TOOLS)[number];
+
+// Config-file-only: the capture turn runs hidden, so these tools send file, URL, and internal-resource
+// content to the model without a visible request. Unknown names warn at load and are ignored.
+export const cfgAutolearnCaptureTools = register({
+	id: "autolearn.captureTools",
+	type: "array",
+	default: [] as readonly string[],
+	items: { values: AUTOLEARN_CAPTURE_READ_TOOLS, label: "Auto-Learn capture tool" },
+});
