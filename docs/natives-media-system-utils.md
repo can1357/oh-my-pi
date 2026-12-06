@@ -155,8 +155,8 @@ To add a counter for a model without a published tokenizer, see [How to implemen
 
 - `detectMacOSAppearance()` returns `"dark"`, `"light"`, or `null` on non-macOS.
 - `MacAppearanceObserver.start(callback)` returns a handle with `stop()`; on macOS it reports the initial appearance, then changes via distributed notifications plus a 2-second polling fallback, deduplicating repeated values. On non-macOS it is a no-op observer.
-- `PowerAssertion.start(options?)` returns a handle with idempotent `stop()` and drop-time release. It uses IOKit on macOS, login1 inhibition on Linux (plus best-effort ScreenSaver inhibition for `display`), and thread-affine execution state on Windows. Unsupported platforms receive a no-op handle.
-- Options are `{ reason?, idle?, system?, user?, display? }`; the default reason is `"omp agent session"`. If no boolean is true, idle-sleep prevention is enabled even when `idle: false` was supplied. `user` is macOS-only. Linux login1 failures reject, while display-inhibitor failures are soft.
+- `PowerAssertion.start(options?)` returns a handle with idempotent `stop()` and drop-time release. It uses IOKit on macOS, login1 `block` inhibition on Linux (`"sleep"` for `idle`/`system` — which prevents suspend without blocking screen lock/DPMS and can also block manual suspend and lid-close paths that honor sleep inhibitors while held, falling back to `"idle"` when polkit denies `"sleep"` outside a local seat; `display` adds best-effort `"idle"` and `ScreenSaver` inhibition), and thread-affine execution state on Windows. Before systemd 257, logind ignores your own `sleep` lock, so a suspend timer run as you (such as swayidle's `systemctl suspend`) still suspends. Unsupported platforms receive a no-op handle.
+- Options are `{ reason?, idle?, system?, user?, display? }`; the default reason is `"omp agent session"`. If no boolean is true, idle-sleep prevention is enabled even when `idle: false` was supplied. `user` is macOS-only. Linux login1 sleep-inhibitor failures reject, while display-only `login1` `"idle"` and `ScreenSaver` failures are soft.
 
 ### Work profiling (`prof`)
 

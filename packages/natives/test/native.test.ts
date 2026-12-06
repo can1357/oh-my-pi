@@ -827,8 +827,13 @@ console.log("ok");
 			"registers a login1 inhibitor for the handle's lifetime",
 			() => {
 				const reason = `omp-natives ${crypto.randomUUID()}`;
-				const held = () =>
-					Bun.spawnSync(["systemd-inhibit", "--list", "--no-pager"]).stdout.toString().includes(reason);
+				const inhibitorWhat = () => {
+					const line = Bun.spawnSync(["systemd-inhibit", "--list", "--no-pager"])
+						.stdout.toString()
+						.split("\n")
+						.find(entry => entry.includes(reason));
+					return line?.match(/\b(sleep:idle|idle:sleep|sleep|idle)\b/)?.[1];
+				};
 				let assertion: PowerAssertion;
 				try {
 					assertion = PowerAssertion.start({ reason, idle: true });
@@ -836,11 +841,28 @@ console.log("ok");
 					return; // No system bus here; the failure vocabulary is covered above.
 				}
 				try {
-					expect(held()).toBe(true);
+					// Local seat gets "sleep"; non-local/SSH polkit fallback gets "idle".
+					expect<Array<string | undefined>>(["sleep", "idle"]).toContain(inhibitorWhat());
 				} finally {
 					assertion.stop();
 				}
-				expect(held()).toBe(false);
+				expect(inhibitorWhat()).toBeUndefined();
+
+				const displayAssertion = PowerAssertion.start({ reason, idle: true, display: true });
+				try {
+					expect<Array<string | undefined>>(["sleep:idle", "idle:sleep", "idle"]).toContain(inhibitorWhat());
+				} finally {
+					displayAssertion.stop();
+				}
+				expect(inhibitorWhat()).toBeUndefined();
+
+				const displayOnlyAssertion = PowerAssertion.start({ reason, display: true });
+				try {
+					expect(inhibitorWhat()).toBe("idle");
+				} finally {
+					displayOnlyAssertion.stop();
+				}
+				expect(inhibitorWhat()).toBeUndefined();
 			},
 		);
 	});

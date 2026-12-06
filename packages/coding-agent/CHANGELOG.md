@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, the default `power.sleepPrevention: "idle"` now lets displays lock and power off during a turn while holding a `login1` `sleep` inhibitor that may also block manual suspend ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners))
+
 ## [19.8.4] - 2026-12-19
 
 ### Changed
