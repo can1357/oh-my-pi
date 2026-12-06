@@ -3895,6 +3895,8 @@ export interface ObserveSubagentRunOptions {
 
 /** A run {@link observeSubagentRun} reports until {@link ObservedSubagentRun.end}. */
 export interface ObservedSubagentRun {
+	/** The run's report so far: its last report turn, as a message-result subagent's result is. */
+	report(): string | undefined;
 	/** Publish the run's final progress and settled lifecycle frame, then stop reporting it. */
 	end(status: SubagentRunEnd): void;
 }
@@ -3927,6 +3929,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
+		report: () => monitor.lastReportTurnText(),
 		end: status => {
 			detach();
 			monitor.takeActiveSession();

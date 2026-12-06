@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed `agent://` for a finished `/tan` showing its progress and "No final output yet" instead of its report
 
 ## [19.4.5] - 2026-12-05
 
