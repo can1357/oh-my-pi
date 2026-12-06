@@ -723,12 +723,13 @@ function holdOwnedJob(jobs: AsyncJobManager, suppressDelivery: boolean) {
 	return { job, result };
 }
 
-function holdCompactionCheck(result: CompactionCheckResult) {
+function holdCompactionCheck(result: CompactionCheckResult | Error) {
 	const entered = Promise.withResolvers<void>();
 	const release = gate<void>(undefined);
 	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
 		entered.resolve();
 		await release.promise;
+		if (result instanceof Error) throw result;
 		return result;
 	});
 	return { entered, release };
@@ -922,6 +923,72 @@ it("keeps a late stop pass on the older loop's history when the newer loop start
 	expect(messagesAtStop).toEqual([[TARGET]]);
 });
 
+it("keeps a failed maintenance stop pass and end on the older loop's history after a newer prompt runs", async () => {
+	const messagesAtStop: string[][] = [];
+	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
+		onStop: messages => messagesAtStop.push(replies(messages)),
+	});
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck(new Error("Compaction check failed"));
+	const newerEnd = Promise.withResolvers<void>();
+	cleanups.push(
+		f.session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.messages.some(message => assistantText(message) === NEXT)) {
+				newerEnd.resolve();
+			}
+		}),
+	);
+
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	try {
+		await reached(checkEntered.promise, "the older loop's compaction check");
+		next = f.session.prompt("Answer a new user request.");
+		await reached(newerEnd.promise, "the newer core reply's end");
+	} finally {
+		checkRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+
+	expect(messagesAtStop).toEqual([[TARGET]]);
+	expect(f.events.filter(event => event.kind === "end")).toContainEqual(end(TARGET, true));
+	expect(runEndEvents(f)).toEqual([["agent_end", NEXT]]);
+});
+
+it("keeps a failed maintenance stop pass and end on the older loop's history when the newer loop starts without a prompt", async () => {
+	const messagesAtStop: string[][] = [];
+	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
+		onStop: messages => messagesAtStop.push(replies(messages)),
+	});
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck(new Error("Compaction check failed"));
+	const newerEnd = Promise.withResolvers<void>();
+	cleanups.push(
+		f.session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.messages.some(message => assistantText(message) === NEXT)) {
+				newerEnd.resolve();
+			}
+		}),
+	);
+
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<void> | undefined;
+	try {
+		await reached(checkEntered.promise, "the older loop's compaction check");
+		await reached(turn, "the older core loop");
+		// Starting directly at the core changes the run epoch without admitting another session prompt.
+		next = f.session.agent.prompt("Answer a new user request.");
+		await reached(newerEnd.promise, "the newer core reply's end");
+	} finally {
+		checkRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+
+	expect(messagesAtStop).toEqual([[TARGET]]);
+	expect(f.events.filter(event => event.kind === "end")).toContainEqual(end(TARGET, true));
+	expect(runEndEvents(f)).toEqual([["agent_end", NEXT]]);
+});
+
 const bashNote = {
 	output: "note",
 	exitCode: 0,
@@ -934,8 +1001,10 @@ const bashNote = {
 };
 
 /** Run the first request's stop pass while a newer prompt waits in its setup, after it took the pending context. */
-async function runPassBehindNewerPrompt(f: Fixture, passed: Promise<void>): Promise<void> {
-	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck({ continuationScheduled: false });
+async function runPassBehindNewerPrompt(f: Fixture, passed: Promise<void>, checkError?: Error): Promise<void> {
+	const { entered: checkEntered, release: checkRelease } = holdCompactionCheck(
+		checkError ?? { continuationScheduled: false },
+	);
 	// Hold the newer prompt after its setup flushed recorded results, before its loop starts.
 	const setupEntered = Promise.withResolvers<void>();
 	const setupRelease = gate<void>(undefined);
@@ -998,6 +1067,42 @@ it("keeps a stop pass off the history a newer prompt's setup writes", async () =
 	expect(seen[0]?.liveRoles).toContain("bashExecution");
 	expect(seen[0]?.roles).not.toContain("bashExecution");
 	expect(seen[0]?.replies).toEqual([TARGET]);
+});
+
+it("keeps a failed maintenance stop pass and end off the history a newer prompt's setup writes", async () => {
+	const seen: Array<{ roles: string[]; liveRoles: string[]; replies: string[] }> = [];
+	const stopped = Promise.withResolvers<void>();
+	const f = await setup(
+		[
+			() => {
+				f.session.recordBashResult("echo note", bashNote);
+				return reply(TARGET);
+			},
+			reply(NEXT),
+		],
+		"observe",
+		{
+			onStop: messages => {
+				seen.push({
+					roles: messages.map(message => message.role),
+					liveRoles: f.session.agent.state.messages.map(message => message.role),
+					replies: replies(messages),
+				});
+				stopped.resolve();
+			},
+		},
+	);
+	await runPassBehindNewerPrompt(f, stopped.promise, new Error("Compaction check failed"));
+
+	expect(seen).toHaveLength(1);
+	expect(seen[0]?.liveRoles).toContain("bashExecution");
+	expect(seen[0]?.roles).not.toContain("bashExecution");
+	expect(seen[0]?.replies).toEqual([TARGET]);
+	expect(f.events.filter(event => event.kind === "end")).toContainEqual(end(TARGET, true));
+	expect(runEndEvents(f)).toEqual([
+		["agent_pause", TARGET],
+		["agent_end", NEXT],
+	]);
 });
 
 it("drops a stop hook's continuation when a newer prompt was admitted before the pass", async () => {
