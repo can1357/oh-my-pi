@@ -113,6 +113,10 @@ export const eventDefs = {
 		maxAttempts: "number.integer",
 		delayMs: "number.integer",
 		errorMessage: "string",
+		"errorClassificationMessage?": doc(
+			"string",
+			"The failed turn's classification text, present when `errorMessage` adds display-only diagnostics (a local request-dump path, a provider's explanation).",
+		),
 		"errorId?": "number.integer",
 	},
 	AutoRetryEndEvent: {

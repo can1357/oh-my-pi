@@ -302,10 +302,17 @@ export async function requestAnthropicNativeCompaction(
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}
 	if (response.stopReason === "error") {
-		const message = `Anthropic compaction failed: ${AIError.errorClassificationText(response) ?? "unknown error"}`;
-		throw response.errorStatus === undefined
-			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+		// The message is what the user is shown; decisions read the classification text it carries.
+		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
+		const error =
+			response.errorStatus === undefined
+				? new Error(message)
+				: new AIError.ProviderHttpError(message, response.errorStatus);
+		throw response.errorClassificationMessage === undefined
+			? error
+			: Object.assign(error, {
+					errorClassificationMessage: `Anthropic compaction failed: ${response.errorClassificationMessage}`,
+				});
 	}
 	const payload = response.providerPayload;
 	if (

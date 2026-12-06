@@ -227,7 +227,7 @@ Client helpers:
 
 Session-level retry events:
 
-- `auto_retry_start { attempt, maxAttempts, delayMs, errorMessage, errorId? }`
+- `auto_retry_start { attempt, maxAttempts, delayMs, errorMessage, errorClassificationMessage?, errorId? }`: `errorClassificationMessage` is the failed turn's classification text, present when `errorMessage` adds display-only diagnostics; the retry row's usage-limit label reads it
 - `auto_retry_end { success, attempt, finalError?, retryErrors? }`
 - `retry_fallback_applied { from, to, role, reason? }`
 - `retry_fallback_succeeded { model, role }`

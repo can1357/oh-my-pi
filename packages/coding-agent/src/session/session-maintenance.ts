@@ -6922,7 +6922,11 @@ export class SessionMaintenance {
 								break;
 							}
 
-							const retryAfterMs = this.#host.parseRetryAfterMsFromError(message);
+							// `message` is the text the user is shown, which can name a local request dump;
+							// the retry hint is read from the error's classification text.
+							const retryAfterMs = this.#host.parseRetryAfterMsFromError(
+								error instanceof Error ? AIError.errorClassificationText(error) : message,
+							);
 							// An input the summarizer cannot fit is deterministic: the same
 							// prompt fails identically every attempt, so the retry budget is
 							// pure latency and the next candidate (a larger window) is the

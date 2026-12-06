@@ -200,6 +200,7 @@ export function extensionEventFromSessionEvent(
 				maxAttempts: event.maxAttempts,
 				delayMs: event.delayMs,
 				errorMessage: event.errorMessage,
+				errorClassificationMessage: event.errorClassificationMessage,
 				errorId: event.errorId,
 			};
 		case "auto_retry_end":

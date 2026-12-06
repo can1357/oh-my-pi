@@ -1,13 +1,21 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import {
 	type CompactionPreparation,
 	compact,
 	generateHandoff,
 	generateSummary,
+	NativeCompactionError,
+	requestAnthropicNativeCompaction,
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import type { ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers";
 import {
 	HISTORY_TEXT,
@@ -21,8 +29,9 @@ import {
 } from "./helpers/tagent2";
 
 // A provider 401/403 resolves with `stopReason: "error"` and `errorStatus`; compaction must surface
-// that status on the thrown Error so `AgentSession.#isCompactionAuthFailure` can route to the
-// authenticated fallback model. Every throw site shares `createSummarizationError`.
+// that status on the thrown Error so the compaction model fallback in `SessionMaintenance`, which
+// classifies the error with `AIError.classify`, can route to the authenticated fallback model. Every
+// throw site shares `createSummarizationError`.
 
 function errorReply(errorStatus: number | undefined, errorMessage: string): AssistantMessage {
 	return {
@@ -141,6 +150,118 @@ describe("compaction error-status propagation", () => {
 		expect(e.status).toBeUndefined();
 		expect(e.message).toContain("auth_unavailable");
 	});
+});
+
+// omp names a rejected request's dump file in the error it shows, and a HOME or logs directory can
+// hold a phrase the error classifiers key on. Each row drives a compaction request against a local
+// Anthropic server that rejects it, with omp's request dumps written under a path holding the phrase:
+// the thrown error keeps the dump path for the user, and every decision its callers take from the
+// error is the plain path's.
+
+const ANTHROPIC_REJECTION = JSON.stringify({
+	type: "error",
+	error: { type: "invalid_request_error", message: "messages: text content blocks must be non-empty" },
+	request_id: "req_local",
+});
+
+/** A local Anthropic model; its 40k window puts the summarizer's window floor at 5k tokens. */
+function localAnthropic(baseUrl: string): Model {
+	return buildModel({
+		api: "anthropic-messages",
+		name: "Local Anthropic",
+		id: "claude-local-test",
+		provider: "anthropic",
+		baseUrl,
+		contextWindow: 40_000,
+		maxTokens: 8192,
+		input: ["text"],
+		reasoning: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} satisfies ModelSpec<"anthropic-messages">);
+}
+
+/** About 8k tokens: above the 5k floor, so an overflow verdict would halve the window and ask again. */
+const LONG_CONVERSATION = [userMessage(`audit ${"work ".repeat(8_000)}`, 1), textReply("audited")];
+
+const summarize = (model: Model) => generateSummary(LONG_CONVERSATION, model, 16_384, "local-test-key");
+
+/** The native request, wrapped as `compact()` wraps it when no native protocol succeeds. */
+const compactNatively = (model: Model) =>
+	requestAnthropicNativeCompaction(
+		model,
+		"local-test-key",
+		{
+			context: {
+				systemPrompt: ["Test"],
+				messages: [{ role: "user", content: "Audit the handlers.", timestamp: 1 }],
+			},
+			instructions: "Summarize.",
+			maxTokens: 1024,
+		},
+		undefined,
+		{},
+	).catch((error: unknown) => {
+		throw new NativeCompactionError(error);
+	});
+
+/** Runs `request` against a server that rejects every call, with omp's request dumps under a path holding `localText`. */
+async function failWithDumpsUnder(localText: string, request: (model: Model) => Promise<unknown>) {
+	let requests = 0;
+	const server = Bun.serve({
+		port: 0,
+		fetch: async incoming => {
+			await incoming.text();
+			requests++;
+			return new Response(ANTHROPIC_REJECTION, { status: 400, headers: { "content-type": "application/json" } });
+		},
+	});
+	const root = TempDir.createSync("@pi-compaction-dump-path-");
+	try {
+		const logsDir = path.join(root.path(), `home-${localText}`, ".omp", "logs");
+		// Dumps are off under the test runner; turn them on for this request only.
+		vi.spyOn(piUtils, "isBunTestRuntime").mockReturnValue(false);
+		vi.spyOn(piUtils, "getLogsDir").mockReturnValue(logsDir);
+		const error = await request(localAnthropic(server.url.toString().replace(/\/$/, ""))).then(
+			() => {
+				throw new Error("expected the compaction request to fail");
+			},
+			(caught: unknown) => caught,
+		);
+		vi.restoreAllMocks();
+
+		// The instrument: omp dumped the rejected request under the path.
+		expect((await fs.readdir(path.join(logsDir, "http-400-requests"))).length).toBeGreaterThan(0);
+		expect(error).toBeInstanceOf(Error);
+		return {
+			shown: (error as Error).message,
+			decisions: { requests, errorId: AIError.classify(error), status: AIError.status(error) },
+		};
+	} finally {
+		server.stop(true);
+		root.removeSync();
+	}
+}
+
+describe("a compaction failure with local text in omp's request-dump path", () => {
+	test.each([
+		// SessionMaintenance moves to the next compaction model when the error classifies as an auth failure.
+		{ source: "a summarization", localText: "auth_unavailable", request: summarize },
+		// generateSummary halves the window and asks again when the error classifies as a context overflow.
+		{ source: "a summarization", localText: "prompt is too long", request: summarize },
+		// The native failure is classified through its NativeCompactionError wrapper.
+		{ source: "an Anthropic native compaction", localText: "auth_unavailable", request: compactNatively },
+	])(
+		"$source keeps the dump path in its error and decides as the plain path does when the path holds $localText",
+		async ({ localText, request }) => {
+			const plain = await failWithDumpsUnder("plain", request);
+			const hostile = await failWithDumpsUnder(localText, request);
+
+			// The error the user is shown names the dump under the path.
+			expect(hostile.shown).toContain(`home-${localText}`);
+			expect(hostile.decisions).toEqual(plain.decisions);
+		},
+		30_000,
+	);
 });
 
 describe("incomplete local summaries", () => {

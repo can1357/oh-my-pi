@@ -6,6 +6,7 @@ import type { AssistantMessage, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -93,10 +94,10 @@ describe("local text in omp's request-dump path", () => {
 			model: { ...MODEL, baseUrl: server.url.toString().replace(/\/$/, "") },
 			streamFn: streamSimple,
 		});
-		const retryDelays: number[] = [];
+		const retryStarts: Extract<AgentSessionEvent, { type: "auto_retry_start" }>[] = [];
 		const turns: AssistantMessage[] = [];
 		session.subscribe(event => {
-			if (event.type === "auto_retry_start") retryDelays.push(event.delayMs);
+			if (event.type === "auto_retry_start") retryStarts.push(event);
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				turns.push(structuredClone(event.message));
 			}
@@ -109,8 +110,14 @@ describe("local text in omp's request-dump path", () => {
 		expect((await fs.readdir(path.join(logsDir, "http-400-requests"))).length).toBeGreaterThan(0);
 		const failed = turns.find(turn => turn.stopReason === "error");
 		expect(failed?.errorMessage).toContain(`home-${localText}`);
+		// The retry row's label reads the failed turn's classification text from the event it gets.
+		for (const start of retryStarts) {
+			expect(start.errorMessage).toContain(`home-${localText}`);
+			expect(start.errorClassificationMessage).toBeDefined();
+			expect(start.errorClassificationMessage).toBe(failed?.errorClassificationMessage);
+		}
 
-		return { requests, retryDelays, stopReason: turns.at(-1)?.stopReason };
+		return { requests, retryDelays: retryStarts.map(start => start.delayMs), stopReason: turns.at(-1)?.stopReason };
 	}
 
 	it.each([

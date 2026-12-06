@@ -12,6 +12,7 @@
 - `/tree` has a Branches graph of where the session's branches part and end, and opens on it once a session has branched; Alt+B (`app.tree.graph`) swaps between it and the entry list, keeping the selection, and Tern shows the graph beside every tab ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - In Tern, `/rewind` docks a clickable map of the current branch's split points, each counting the branches (and forked sessions) that leave it; fork columns count the branches under them ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- `auto_retry_start` events (extensions, hooks, RPC and the SDKs) carry an optional `errorClassificationMessage`: the failed turn's provider text without a local request-dump path or display rewrite, present when it differs from `errorMessage` ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -19,7 +20,7 @@
 
 ### Fixed
 
-- Fixed a `HOME` or logs directory whose name contains phrases such as `retry-after-ms=3600000`, `prompt is too long`, or `MODEL_CAPACITY_EXHAUSTED` steering whether and when omp retries a failed turn, whether an advisor retries, pauses for quota or halts, and which stop reason ACP reports, and redacted `errorClassificationMessage` in `/share` exports ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a `HOME` or logs directory whose name contains phrases such as `retry-after-ms=3600000`, `prompt is too long`, or `MODEL_CAPACITY_EXHAUSTED` steering whether and when omp retries a failed turn, whether an advisor retries, pauses for quota or halts, and which stop reason ACP reports, and `/share` exports leaving a failed turn's error text unredacted in `errorClassificationMessage` or its stop details ([#21932](https://github.com/can1357/oh-my-pi/pull/21932) by [@sjawhar](https://github.com/sjawhar))
 - Fixed pasting a Chinese or other non-Latin sentence with an English word in it (`为什么我的Docker容器启动之后马上就退出了`) opening the "Secret detected" dialog as a high-entropy token ([#21845](https://github.com/can1357/oh-my-pi/issues/21845))
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`

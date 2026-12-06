@@ -1027,6 +1027,8 @@ export interface AutoRetryStartEvent {
 	maxAttempts: number;
 	delayMs: number;
 	errorMessage: string;
+	/** The failed turn's classification text, present when `errorMessage` adds display-only diagnostics (a local request-dump path, a provider's explanation). */
+	errorClassificationMessage?: string;
 	errorId?: number;
 }
 

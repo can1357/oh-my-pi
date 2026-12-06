@@ -2872,11 +2872,9 @@ export class EventController {
 		// its error when the saga fails without accounting for it.
 		const model = this.ctx.viewSession.model;
 		const provider = this.#pinnedErrorMessage?.provider ?? model?.provider;
-		const pinnedClassification =
-			this.#pinnedErrorMessage?.errorMessage === event.errorMessage
-				? AIError.errorClassificationText(this.#pinnedErrorMessage)
-				: undefined;
-		const classificationText = pinnedClassification ?? event.errorMessage;
+		// The session sends the failed turn's classification text with the event when its shown text
+		// adds display-only diagnostics (a dump path, a provider's explanation).
+		const classificationText = event.errorClassificationMessage ?? event.errorMessage;
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;

@@ -1225,6 +1225,8 @@ class AutoRetryStartEvent:
     max_attempts: int
     delay_ms: int
     error_message: str
+    error_classification_message: str | None = None
+    """The failed turn's classification text, present when `errorMessage` adds display-only diagnostics (a local request-dump path, a provider's explanation)."""
     error_id: int | None = None
 
 
@@ -2771,6 +2773,7 @@ def parse_auto_retry_start_event(value: object, path: str = "AutoRetryStartEvent
         max_attempts=required(payload, "maxAttempts", decode_int, path),
         delay_ms=required(payload, "delayMs", decode_int, path),
         error_message=required(payload, "errorMessage", decode_str, path),
+        error_classification_message=optional(payload, "errorClassificationMessage", decode_str, path),
         error_id=optional(payload, "errorId", decode_int, path),
     )
 

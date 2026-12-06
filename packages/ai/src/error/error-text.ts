@@ -6,11 +6,16 @@ type ErrorTextFields = Pick<AssistantMessage, "errorMessage" | "errorClassificat
  * Recovery-classification text for a failed turn: `errorClassificationMessage`
  * when the producer kept display-only diagnostics (such as a local
  * request-dump path or provider explanation) out of decisions, else
- * `errorMessage`. Every decision about a failed turn reads this rather than
- * `errorMessage` directly.
+ * `errorMessage`. A thrown error keeps its shown text in `message` and, when
+ * that text adds such diagnostics, its classification text on its own
+ * `errorClassificationMessage`. Every decision about a failed turn or such an
+ * error reads this rather than the shown text directly.
  */
+export function errorClassificationText(error: Error & ErrorTextFields): string;
+export function errorClassificationText(message: ErrorTextFields | undefined | null): string | undefined;
 export function errorClassificationText(message: ErrorTextFields | undefined | null): string | undefined {
 	if (!message) return undefined;
+	if (message instanceof Error) return message.errorClassificationMessage ?? message.message;
 	return message.errorClassificationMessage ?? message.errorMessage;
 }
 

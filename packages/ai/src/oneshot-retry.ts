@@ -190,15 +190,21 @@ export async function retryTransientCompletion(
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;
 		}
+		// `errorMessage` is what the caller's user sees; the decision and the wait read the
+		// classification text, which leaves out display-only diagnostics such as a dump path.
 		const errorMessage =
 			thrown !== undefined
 				? thrown instanceof Error
 					? thrown.message
 					: String(thrown)
+				: ((message as AssistantMessage).errorMessage ?? "unknown error");
+		const classificationText =
+			thrown !== undefined
+				? errorMessage
 				: (AIError.errorClassificationText(message as AssistantMessage) ?? "unknown error");
 		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
+		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, classificationText)) {
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;
 		}
@@ -209,8 +215,8 @@ export async function retryTransientCompletion(
 		// errors (e.g. AnthropicApiError) carry their own headers.
 		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
 		const headerHintMs = getRetryAfterMsFromHeaders(headers);
-		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage, options?.baseUrl);
-		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(errorMessage)?.[1];
+		const extractedTextHintMs = extractProviderRetryHint(options?.provider, classificationText, options?.baseUrl);
+		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(classificationText)?.[1];
 		const parsedSuffixMs = suffixValue === undefined ? undefined : Number(suffixValue);
 		const suffixHintMs =
 			parsedSuffixMs !== undefined && Number.isFinite(parsedSuffixMs) && parsedSuffixMs > 0

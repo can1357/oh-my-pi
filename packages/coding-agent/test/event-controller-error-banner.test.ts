@@ -140,12 +140,40 @@ describe("EventController error banner", () => {
 			maxAttempts: 3,
 			delayMs: 5_000,
 			errorMessage,
+			errorClassificationMessage,
 			errorId: message.errorId,
 		});
 		const expectedReason = "Anthropic account usage limit reached";
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"retry",
 			expect.objectContaining({ variant: expect.objectContaining({ reason: expectedReason }) }),
+		);
+	});
+
+	it("reads the retry row's reset hint from the event's classification text after a focus change", async () => {
+		const errorClassificationMessage = "Usage limit reached";
+		const dumpLine = "raw-http-request=/home/retry-after-ms=3600000/.omp/logs/1.json";
+		const errorMessage = `${errorClassificationMessage}\n${dumpLine}`;
+		const message = errorReply(errorMessage, {
+			provider: "anthropic",
+			errorClassificationMessage,
+			errorId: AIError.create(AIError.Flag.UsageLimit),
+		});
+		const { controller, ctx } = await endedOn(message);
+		// Focusing a session resets the transcript anchors, which drops the pinned failed message.
+		controller.resetTranscriptAnchors();
+		await emit(controller, "auto_retry_start", {
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 5_000,
+			errorMessage,
+			errorClassificationMessage,
+			errorId: message.errorId,
+		});
+		// The fixture's view session has no model, so the row names no provider after the reset; nor a reset.
+		expect(ctx.showWorking).toHaveBeenCalledWith(
+			"retry",
+			expect.objectContaining({ variant: expect.objectContaining({ reason: "Account usage limit reached" }) }),
 		);
 	});
 

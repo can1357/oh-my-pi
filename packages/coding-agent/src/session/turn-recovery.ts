@@ -3502,6 +3502,7 @@ export class TurnRecovery {
 			maxAttempts: maxRetries,
 			delayMs,
 			errorMessage,
+			errorClassificationMessage: message.errorClassificationMessage,
 			errorId: message.errorId,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {

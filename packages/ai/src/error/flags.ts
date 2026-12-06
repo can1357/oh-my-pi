@@ -150,7 +150,7 @@ function hasCauseTokenContextOverflowEvidence(error: unknown): boolean {
 		if (seen.has(link)) break;
 		seen.add(link);
 		if ("message" in link) {
-			const message: unknown = link.message;
+			const message: unknown = link instanceof Error ? errorClassificationText(link) : link.message;
 			if (typeof message === "string" && hasTokenContextOverflowEvidence(message)) return true;
 		}
 		if ("code" in link && typeof link.code === "string" && CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code)) return true;
@@ -619,7 +619,7 @@ function statusInternal(error: unknown, depth: number): number | undefined {
 	}
 
 	if (error instanceof Error || (typeof error === "object" && error !== null && "message" in error)) {
-		const message = (error as { message: string }).message;
+		const message = error instanceof Error ? errorClassificationText(error) : (error as { message: string }).message;
 		if (typeof message === "string") {
 			for (const pattern of STATUS_MESSAGE_PATTERNS) {
 				const match = pattern.exec(message);
@@ -887,13 +887,14 @@ export function classify(error: unknown, api?: Api): number {
 		) {
 			kinds |= Flag.Transient;
 		} else if (link instanceof ProviderHttpError) {
+			const linkText = errorClassificationText(link);
 			let linkKinds = 0;
 			const { status: codeStatus, code } = link;
 			if (
 				code === "usage_limit_reached" ||
-				(code === "insufficient_quota" && !isDashScopeTokenLimitText(link.message)) ||
+				(code === "insufficient_quota" && !isDashScopeTokenLimitText(linkText)) ||
 				(codeStatus === 402 &&
-					(is402BillingCapBody(link.message) ||
+					(is402BillingCapBody(linkText) ||
 						(code !== undefined && !isOpaqueStatusBody(code) && is402BillingCapBody(code))))
 			) {
 				linkKinds |= Flag.UsageLimit;
@@ -904,13 +905,13 @@ export function classify(error: unknown, api?: Api): number {
 			if (
 				code === "oauth_not_allowed_for_organization" ||
 				code === "permission_error" ||
-				(codeStatus === 403 && ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.message))
+				(codeStatus === 403 && ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(linkText))
 			) {
 				linkKinds |= Flag.AccountPolicy;
 			}
 			if (
 				(codeStatus === 401 || codeStatus === 403) &&
-				!(codeStatus === 403 && parseRateLimitReason(link.message) === "CONCURRENT_LIMIT")
+				!(codeStatus === 403 && parseRateLimitReason(linkText) === "CONCURRENT_LIMIT")
 			) {
 				linkKinds |= Flag.AuthFailed;
 			} else if (codeStatus === 429) {
@@ -925,7 +926,7 @@ export function classify(error: unknown, api?: Api): number {
 
 		let linkMessage: string | undefined;
 		if (link instanceof Error) {
-			linkMessage = link.message;
+			linkMessage = errorClassificationText(link);
 		} else if (typeof link === "string") {
 			linkMessage = link;
 		} else if (typeof link === "object") {

@@ -707,18 +707,25 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
 
 /**
  * Build the error thrown when an LLM summarization call ends with
- * `stopReason === "error"`. Carries the provider's HTTP `errorStatus`
- * onto a top-level `.status` field so callers (notably
- * `AgentSession.#isCompactionAuthFailure`) can branch on 401/403 without
- * regex-scraping `error.message`. The `auth_unavailable` synthetic
- * (pi-native gateway) does not populate `errorStatus`, hence the legacy
- * message-based check is still required upstream — see issue #986.
+ * `stopReason === "error"`. Its `message` is the text the user is shown
+ * (`errorMessage`, which can name a local request dump or carry a provider's
+ * explanation); when that differs from the response's classification text, the
+ * error carries the latter as its own `errorClassificationMessage`, which
+ * `AIError.classify` and `AIError.status` read. The provider's HTTP
+ * `errorStatus` goes on a top-level `.status` field so the compaction model
+ * fallback in coding-agent's `SessionMaintenance` can branch on 401/403
+ * without regex-scraping the text. The `auth_unavailable` synthetic (pi-native
+ * gateway) does not populate `errorStatus`, hence the text-based check in
+ * `AIError.classify` is still required upstream — see issue #986.
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
-	const text = `${prefix}: ${AIError.errorClassificationText(response) || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	if (response.errorClassificationMessage === undefined) return error;
+	return Object.assign(error, {
+		errorClassificationMessage: `${prefix}: ${response.errorClassificationMessage || "Unknown error"}`,
+	});
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {

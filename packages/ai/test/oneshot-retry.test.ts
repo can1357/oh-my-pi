@@ -1,6 +1,12 @@
-import { describe, expect, it } from "bun:test";
-import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type OneshotRetryInfo, retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
+import { completeSimple } from "@oh-my-pi/pi-ai/stream";
+import type { AssistantMessage, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { assistant } from "./helpers/tai7";
 
@@ -228,4 +234,85 @@ describe("retryTransientCompletion", () => {
 			Date.now = realNow;
 		}
 	});
+});
+
+// omp names a rejected request's dump file in the error it shows, and a HOME or logs directory can hold
+// a retry hint. A local Anthropic server answers every request with a model-side decode fault, a 400 the
+// helper retries, and omp's request dumps are written under a path holding a one-hour hint: the retry
+// decision and its wait are the plain path's, and `onRetry` reports the text the user is shown.
+describe("retryTransientCompletion with local text in omp's request-dump path", () => {
+	const decodeFault = JSON.stringify({
+		type: "error",
+		error: { type: "invalid_request_error", message: "Floating point NaN detected in generation" },
+		request_id: "req_local",
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** Two attempts of one completion, with omp's request dumps written under a path holding `localText`. */
+	async function retriedWithDumpsUnder(localText: string) {
+		let requests = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch: async request => {
+				await request.text();
+				requests++;
+				return new Response(decodeFault, { status: 400, headers: { "content-type": "application/json" } });
+			},
+		});
+		const root = TempDir.createSync("@pi-oneshot-dump-path-");
+		try {
+			const logsDir = path.join(root.path(), `home-${localText}`, ".omp", "logs");
+			// Dumps are off under the test runner; turn them on for this completion only.
+			vi.spyOn(piUtils, "isBunTestRuntime").mockReturnValue(false);
+			vi.spyOn(piUtils, "getLogsDir").mockReturnValue(logsDir);
+			const model = buildModel({
+				api: "anthropic-messages",
+				name: "Local Anthropic",
+				id: "claude-local-test",
+				provider: "anthropic",
+				baseUrl: server.url.toString().replace(/\/$/, ""),
+				contextWindow: 200_000,
+				maxTokens: 8192,
+				input: ["text"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			} satisfies ModelSpec<"anthropic-messages">);
+			const retries: OneshotRetryInfo[] = [];
+			const outcome = await retryTransientCompletion(
+				() =>
+					completeSimple(
+						model,
+						{ systemPrompt: ["Test"], messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
+						{ apiKey: "local-test-key" },
+					),
+				{ ...fast, maxAttempts: 2, onRetry: info => retries.push(info) },
+			);
+			vi.restoreAllMocks();
+
+			// The instrument: omp dumped the rejected request under the path and named it in the error it shows.
+			expect((await fs.readdir(path.join(logsDir, "http-400-requests"))).length).toBeGreaterThan(0);
+			expect(outcome.errorMessage).toContain(`home-${localText}`);
+			return { requests, retries };
+		} finally {
+			server.stop(true);
+			root.removeSync();
+		}
+	}
+
+	it("retries and waits as the plain path does, and hands onRetry the shown text", async () => {
+		const plain = await retriedWithDumpsUnder("plain");
+		const hostile = await retriedWithDumpsUnder("retry-after-ms=3600000");
+		const decisions = ({ requests, retries }: typeof plain) => ({
+			requests,
+			retries: retries.map(({ errorMessage: _shown, ...decision }) => decision),
+		});
+
+		expect(plain.retries).toHaveLength(1);
+		expect(decisions(hostile)).toEqual(decisions(plain));
+		// `onRetry` gets the text the user is shown, dump path included.
+		expect(hostile.retries[0]?.errorMessage).toContain("home-retry-after-ms=3600000");
+	}, 30_000);
 });

@@ -90,9 +90,14 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					: new AIError.AbortError("judgment: completion aborted");
 			}
 			if (response.stopReason === "error") {
-				throw new AIError.ProviderResponseError(AIError.errorClassificationText(response) ?? "unknown error", {
+				// The message is what the judgment's caller shows; the classification text, which
+				// decides whether to skip this judge, rides on the error when the two differ.
+				const error = new AIError.ProviderResponseError(response.errorMessage ?? "unknown error", {
 					provider: model.provider,
 				});
+				throw response.errorClassificationMessage === undefined
+					? error
+					: Object.assign(error, { errorClassificationMessage: response.errorClassificationMessage });
 			}
 			let text = "";
 			for (const block of response.content) {

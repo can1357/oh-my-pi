@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ChatUsageEvent } from "@oh-my-pi/pi-agent-core";
 import type {
@@ -13,6 +14,8 @@ import type {
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import type { ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -32,6 +35,7 @@ import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { FindTool, isFindEnabled } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -279,6 +283,74 @@ function hangNativeSetup(registry: ModelRegistry, stage: "credentials" | "header
 	};
 }
 
+/**
+ * Two judgments on a chat judge whose loopback Anthropic server rejects every request, with omp's request
+ * dumps written under a path holding `localText`: the error each judgment caller got, the requests the
+ * server saw, and how many rejection notices fired.
+ */
+async function failingChatJudge(localText: string) {
+	let requests = 0;
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			await request.text();
+			requests++;
+			return Response.json(
+				{
+					type: "error",
+					error: { type: "invalid_request_error", message: "messages: text content blocks must be non-empty" },
+					request_id: "req_local",
+				},
+				{ status: 400 },
+			);
+		},
+	});
+	const root = TempDir.createSync("@pi-judge-dump-path-");
+	try {
+		const logsDir = path.join(root.path(), `home-${localText}`, ".omp", "logs");
+		// Dumps are off under the test runner; turn them on for these judgments only.
+		vi.spyOn(piUtils, "isBunTestRuntime").mockReturnValue(false);
+		vi.spyOn(piUtils, "getLogsDir").mockReturnValue(logsDir);
+		const model = buildModel({
+			api: "anthropic-messages",
+			name: "Loopback chat judge",
+			id: "claude-loopback-judge",
+			provider: "anthropic",
+			baseUrl: `http://127.0.0.1:${server.port}`,
+			contextWindow: 200_000,
+			maxTokens: 8192,
+			input: ["text"],
+			reasoning: false,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} satisfies ModelSpec<"anthropic-messages">);
+		const { registry, judge } = setup([model], [model], { anthropic: "loopback-key" });
+		const onRejection = vi.fn();
+		onJudgeRejection(registry, onRejection);
+		const errors: string[] = [];
+		for (let call = 0; call < 2; call++) {
+			const error = await judge()
+				.judge(LEVEL_REQUEST)
+				.then(
+					() => {
+						throw new Error("expected the judgment to fail");
+					},
+					(caught: unknown) => caught,
+				);
+			errors.push(error instanceof Error ? error.message : String(error));
+		}
+		const rejections = onRejection.mock.calls.length;
+		vi.restoreAllMocks();
+
+		// The instrument: omp dumped the rejected request under the path.
+		expect((await fs.readdir(path.join(logsDir, "http-400-requests"))).length).toBeGreaterThan(0);
+		return { errors, requests, rejections };
+	} finally {
+		server.stop(true);
+		root.removeSync();
+	}
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -496,6 +568,21 @@ describe("ChainJudge", () => {
 			expect.objectContaining({ provider: "typesafe", model: "jev-preview", stopReason: "error" }),
 		);
 	});
+
+	it("keeps a chat judge's dump path in the caller's error and bans no judge for a status in that path", async () => {
+		const plain = await failingChatJudge("plain");
+		const hostile = await failingChatJudge("error=402");
+
+		// The error each judgment caller gets names the dump under the path, as on main.
+		expect(hostile.errors).toHaveLength(2);
+		for (const error of hostile.errors) expect(error).toContain("home-error=402");
+		// A 402 read from the path would ban the judge for the session, and the second call would send nothing.
+		expect(plain.rejections).toBe(0);
+		expect({ requests: hostile.requests, rejections: hostile.rejections }).toEqual({
+			requests: plain.requests,
+			rejections: plain.rejections,
+		});
+	}, 30_000);
 
 	it.each([
 		{

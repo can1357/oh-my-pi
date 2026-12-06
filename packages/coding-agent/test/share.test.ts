@@ -221,8 +221,10 @@ describe("buildShareSnapshot", () => {
 					},
 				],
 				{
+					// A failed turn's text in all three copies: shown, classification and stop-detail explanation.
 					errorMessage: `boom ${secret}\nraw-http-request=/tmp/dump.json`,
 					errorClassificationMessage: `boom ${secret}`,
+					stopDetails: { type: "stream_interrupted_after_content", category: null, explanation: `boom ${secret}` },
 					providerPayload: { type: "openaiResponsesHistory", items: [{ note: "OPAQUE_REPLAY" }] },
 				},
 			),
@@ -327,6 +329,19 @@ describe("buildShareSnapshot", () => {
 			field: "opaque replay",
 			entry: assistant([], { providerPayload: { items: [{ note: regexSecret }] } }),
 			collision: false,
+			retained: false,
+		},
+		{
+			field: "a stop-detail explanation",
+			entry: assistant([], {
+				stopReason: "error",
+				stopDetails: {
+					type: "stream_interrupted_after_content",
+					category: null,
+					explanation: `token is ${regexSecret}`,
+				},
+			}),
+			collision: true,
 			retained: false,
 		},
 		{

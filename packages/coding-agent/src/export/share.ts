@@ -157,6 +157,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 			case "assistant":
 				add(message.errorMessage);
 				add(message.errorClassificationMessage);
+				add(message.stopDetails?.explanation ?? undefined);
 				for (const block of message.content) {
 					if (block.type === "text") add(block.text);
 					else if (block.type === "thinking") add(block.thinking);
@@ -439,6 +440,14 @@ function redactShareMessage(
 					message.errorClassificationMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorClassificationMessage, sharedRegexSecretValues),
+				// A failed turn's stop detail can carry a third copy of its error text.
+				stopDetails:
+					typeof message.stopDetails?.explanation === "string"
+						? {
+								...message.stopDetails,
+								explanation: o.obfuscate(message.stopDetails.explanation, sharedRegexSecretValues),
+							}
+						: message.stopDetails,
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];

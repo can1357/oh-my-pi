@@ -4009,6 +4009,9 @@ pub struct AutoRetryStartEvent {
 	pub delay_ms: i64,
 	#[serde(rename = "errorMessage")]
 	pub error_message: String,
+	/// The failed turn's classification text, present when `errorMessage` adds display-only diagnostics (a local request-dump path, a provider's explanation).
+	#[serde(rename = "errorClassificationMessage", default, skip_serializing_if = "Option::is_none")]
+	pub error_classification_message: Option<String>,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
 }

@@ -3,8 +3,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
-import type { AgentContext, AgentEvent, AgentMessage, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { AgentContext, AgentEvent, AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { crc32 } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -12,6 +11,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createUserMessage } from "./helpers";
+import { toLlm } from "./helpers/uagent2";
 
 // omp names a rejected request's dump file in the error it shows. The path is
 // local text: a HOME or logs directory can hold the phrase the transient
@@ -155,8 +155,7 @@ async function runWithDumpsUnder(localText: string): Promise<Outcome> {
 		{
 			model,
 			apiKey: "local-test-key",
-			convertToLlm: (messages: AgentMessage[]) =>
-				messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[],
+			convertToLlm: toLlm,
 		},
 		undefined,
 		streamFn,

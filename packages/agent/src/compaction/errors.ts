@@ -1,3 +1,5 @@
+import { errorClassificationText } from "@oh-my-pi/pi-ai/error";
+
 /**
  * Compaction error types.
  *
@@ -25,12 +27,17 @@ export class CompactionCancelledError extends Error {
  * The cause stays attached so AI error classification can still recognize
  * authentication failures. Non-auth failures remain distinguishable from
  * ordinary summarization errors and must not fall through to another provider.
+ * The message is the cause's shown text; the cause's classification text, when
+ * it differs, is kept as `errorClassificationMessage` for the classifiers.
  */
 export class NativeCompactionError extends Error {
 	override readonly name = "NativeCompactionError" as const;
+	readonly errorClassificationMessage: string | undefined;
 
 	constructor(cause: unknown) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		const classification = cause instanceof Error ? errorClassificationText(cause) : undefined;
+		this.errorClassificationMessage = classification === this.message ? undefined : classification;
 	}
 }
 

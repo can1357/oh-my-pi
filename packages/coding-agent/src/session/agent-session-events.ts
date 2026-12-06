@@ -80,6 +80,8 @@ export type AgentSessionEvent =
 			maxAttempts: number;
 			delayMs: number;
 			errorMessage: string;
+			/** The failed turn's classification text, when `errorMessage` adds display-only diagnostics. */
+			errorClassificationMessage?: string;
 			errorId?: number;
 	  }
 	| {

@@ -4326,7 +4326,9 @@ type AutoRetryStartEvent struct {
 	MaxAttempts  int64  `json:"maxAttempts"`
 	DelayMs      int64  `json:"delayMs"`
 	ErrorMessage string `json:"errorMessage"`
-	ErrorID      *int64 `json:"errorId,omitempty"`
+	// The failed turn's classification text, present when `errorMessage` adds display-only diagnostics (a local request-dump path, a provider's explanation).
+	ErrorClassificationMessage *string `json:"errorClassificationMessage,omitempty"`
+	ErrorID                    *int64  `json:"errorId,omitempty"`
 }
 
 func (v *AutoRetryStartEvent) UnmarshalJSON(data []byte) error {
@@ -4341,6 +4343,7 @@ func (v *AutoRetryStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("maxAttempts", &out.MaxAttempts)
 	d.required("delayMs", &out.DelayMs)
 	d.required("errorMessage", &out.ErrorMessage)
+	d.optional("errorClassificationMessage", &out.ErrorClassificationMessage)
 	d.optional("errorId", &out.ErrorID)
 	if d.err != nil {
 		return d.err
