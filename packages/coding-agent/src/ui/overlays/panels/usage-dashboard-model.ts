@@ -19,6 +19,7 @@ import {
 	formatLimitTitle,
 	summarizeUsageResetCredits,
 	type UsageResetSummary,
+	usageBucketKey,
 } from "../../../session/usage-display";
 import type { AiuTotals } from "../../../session/aiu-billing";
 import { listKeyId } from "../../../config/keybindings/matchers";
@@ -134,11 +135,6 @@ export function absoluteAmount(limits: readonly UsageLimit[]): string | undefine
 	return formatRemainingOnlyTotal(limits);
 }
 
-/** Bucket key: the shared group, else label + window + id (distinct buckets may share label and window). */
-export function bucketKey(label: string, limit: UsageLimit): string {
-	return limit.scope.sharedGroup ?? `${label}|${limit.window?.id ?? limit.scope.windowId ?? "default"}|${limit.id}`;
-}
-
 function accountIdentity(report: UsageReport, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
@@ -191,7 +187,7 @@ export function buildProviderCards(
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
 				const label = formatLimitTitle(limit);
-				const key = bucketKey(label, limit);
+				const key = usageBucketKey(limit);
 				let bucket = buckets.get(key);
 				if (!bucket) buckets.set(key, (bucket = { label, limits: [] }));
 				bucket.limits.push(limit);
