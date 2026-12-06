@@ -397,6 +397,7 @@ class RemoteUsage
 			providerFor: "callSync",
 			authRejection: "callSync",
 			reportingModelIds: "callSync",
+			setRefreshInterval: "notify",
 			removeProvider: "notify",
 		},
 		"usage.",

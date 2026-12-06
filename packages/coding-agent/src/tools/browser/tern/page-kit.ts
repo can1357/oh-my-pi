@@ -92,6 +92,8 @@ export interface TernFrameInfo {
 	name: string | null;
 	id: string | null;
 	src: string | null;
+	/** `src` resolved against the owning document, as the frame loaded it. */
+	resolvedSrc: string | null;
 	url: string | null;
 	sameOrigin: boolean;
 }
@@ -720,11 +722,15 @@ const listFrames = (win, prefix, out) => {
 			sameOrigin = false;
 		}
 		const owner = frameElementFor(win, child);
+		const src = owner ? owner.getAttribute("src") : null;
 		out.push({
 			path,
 			name: owner ? owner.getAttribute("name") : null,
 			id: owner ? owner.getAttribute("id") : null,
-			src: owner ? owner.getAttribute("src") : null,
+			src,
+			// The reflected src property resolves an empty attribute to this document's URL, and srcdoc overrides src:
+			// the frame loads neither.
+			resolvedSrc: src && !owner.hasAttribute("srcdoc") ? owner.src : null,
 			url: sameOrigin ? url : null,
 			sameOrigin,
 		});
