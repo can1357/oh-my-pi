@@ -657,6 +657,59 @@ function scriptFiles(words: string[]): string[] {
 	return files;
 }
 
+/** Package managers that run the scripts of a package.json. */
+const PACKAGE_MANAGERS = wordTable("npm pnpm yarn bun");
+/** `npm run NAME` and its aliases. */
+const PACKAGE_RUN = wordTable("run run-script rum urn");
+/** Commands npm, pnpm and yarn carry out by running the package script they name (`npm t` runs `test`). */
+const PACKAGE_SCRIPT_COMMANDS: Record<string, string> = {
+	test: "test",
+	t: "test",
+	tst: "test",
+	start: "start",
+	stop: "stop",
+	restart: "restart",
+};
+/** Options that run the script of another package than the nearest one: a workspace, a prefix, a filter. */
+const PACKAGE_MOVING_OPTION = /^(?:-w|-ws|-C|-F|-r|--(?:workspaces?|prefix|dir|cwd|filter|recursive)(?:=.*)?)$/;
+
+/** A package script a command runs: `name` in the nearest package.json from `dir`; `null` when the call does not tell which. */
+export interface PackageScript {
+	dir: string;
+	name: string | null;
+}
+
+/** The package script a simple command runs (`npm run build`, `npm test`); `null` when the call does not tell which, `undefined` when none. */
+function packageScript(words: string[]): string | null | undefined {
+	const command = unwrapCommand(words, SCRIPT_WRAPPERS);
+	const manager = path.basename(command[0] ?? "");
+	if (!inTable(PACKAGE_MANAGERS, manager)) return undefined;
+	const verb = command[1];
+	// `bun --watch x.ts` runs a file; bun's other commands run no package script.
+	if (verb === undefined || (manager === "bun" && verb.startsWith("-"))) return undefined;
+	// An option before the command can move the package or take the command as its value.
+	if (verb.startsWith("-")) return null;
+	let name: string | undefined;
+	let rest: string[];
+	if (inTable(PACKAGE_RUN, verb)) {
+		name = command[2];
+		// Bare `npm run` lists the scripts; `bun run ./x.ts` runs a file, shown as one.
+		if (name === undefined || (manager === "bun" && (SCRIPT_SUFFIX.test(name) || name.includes("/"))))
+			return undefined;
+		if (name.startsWith("-")) return null;
+		rest = command.slice(3);
+	} else {
+		// `bun test` is bun's own test runner.
+		name =
+			manager !== "bun" && Object.hasOwn(PACKAGE_SCRIPT_COMMANDS, verb) ? PACKAGE_SCRIPT_COMMANDS[verb] : undefined;
+		if (name === undefined) return undefined;
+		rest = command.slice(2);
+	}
+	const end = rest.indexOf("--");
+	const options = end === -1 ? rest : rest.slice(0, end);
+	return options.some(option => PACKAGE_MOVING_OPTION.test(option)) ? null : name;
+}
+
 /** Files a command writes by redirection or `tee`; a script it writes itself is shown in the call. */
 function writtenWords(segment: string[]): string[] {
 	const written: string[] = [];
@@ -687,8 +740,10 @@ function changedDirectory(command: string[], base: string): string | undefined {
 /**
  * The files a shell command runs as code (`python x.py`, `bash x.sh`, `./x`, `uv run x.py`), at most three. Sourced files are never read: they are often credentials.
  * A script after `cd DIR &&` resolves in DIR; after a directory change the scanner cannot follow (`cd -`, `popd`, a change inside a pipeline, group or `||`), none is shown.
+ * The package scripts it runs (`npm run build`, `npm test`), at most three, go to `packageScripts`; one in a directory the scanner
+ * cannot follow, or after the command writes a package.json, is one the call does not tell.
  */
-export function scriptsRun(command: string, cwd: string): string[] {
+export function scriptsRun(command: string, cwd: string, packageScripts: PackageScript[] = []): string[] {
 	const tokens = lexShellCommand(command);
 	const grouped = tokens.some(token => token.kind === "separator" && /[()]/.test(token.raw));
 	// Each simple command with the operators before and after it, split as `tokenizeShellSegments` splits.
@@ -712,7 +767,12 @@ export function scriptsRun(command: string, cwd: string): string[] {
 	const written = new Set<string>();
 	const found: string[] = [];
 	for (const segment of segments) {
-		if (base === undefined) break;
+		const script = packageScript(segment.words);
+		if (script !== undefined && packageScripts.length < SCRIPTS_SHOWN) {
+			const rewritten = [...written].some(file => path.basename(file) === "package.json");
+			packageScripts.push({ dir: base ?? cwd, name: base === undefined || rewritten ? null : script });
+		}
+		if (base === undefined) continue;
 		for (const word of writtenWords(segment.words)) {
 			const target = resolveWord(word, base);
 			if (target) written.add(target);
@@ -750,20 +810,72 @@ async function readScript(file: string): Promise<string> {
 	return text.length > SCRIPT_CHARS ? `${text.slice(0, SCRIPT_CHARS)}\n[... the rest cut]` : text;
 }
 
+/** The largest package.json read for a script; one larger is not parsed. */
+const PACKAGE_JSON_BYTES = 1 << 20;
+
+/** What the judge sees of a package script: the lines of the nearest package.json that it and its `pre`/`post` scripts hold. */
+async function readPackageScript(script: PackageScript): Promise<JsonValue> {
+	const { name } = script;
+	if (name === null) {
+		return {
+			script: "(not told by the call)",
+			content: "(a package script runs; the call does not tell which one or in which package)",
+		};
+	}
+	let dir = script.dir;
+	for (;;) {
+		const manifest = path.join(dir, "package.json");
+		const stat = await fs.promises.stat(manifest).catch(() => undefined);
+		if (stat?.isFile())
+			return { path: manifest, script: name, content: await packageScriptLines(manifest, name, stat.size) };
+		const parent = path.dirname(dir);
+		if (parent === dir) return { script: name, content: "(no package.json found)" };
+		dir = parent;
+	}
+}
+
+async function packageScriptLines(manifest: string, name: string, size: number): Promise<string> {
+	if (size > PACKAGE_JSON_BYTES) return "(package.json too large to read)";
+	let scripts: unknown;
+	try {
+		scripts = (JSON.parse(await Bun.file(manifest).text()) as { scripts?: unknown } | null)?.scripts;
+	} catch {
+		return "(package.json does not parse)";
+	}
+	if (!scripts || typeof scripts !== "object") return `(no script "${name}" in it)`;
+	// `npm restart` runs `stop` and `start` when the package has no `restart` script.
+	const names = name === "restart" ? ["restart", "stop", "start"] : [name];
+	const lines: string[] = [];
+	for (const each of names) {
+		for (const key of [`pre${each}`, each, `post${each}`]) {
+			const body = Object.hasOwn(scripts, key) ? (scripts as Record<string, unknown>)[key] : undefined;
+			if (typeof body === "string") lines.push(`${key}: ${body}`);
+		}
+	}
+	if (lines.length === 0) return `(no script "${name}" in it)`;
+	const text = lines.join("\n");
+	return text.length > SCRIPT_CHARS ? `${text.slice(0, SCRIPT_CHARS)}\n[... the rest cut]` : text;
+}
+
 /**
  * Git config that runs a program while a read compares the work tree, renders a diff or shows signatures: clean,
  * smudge and process filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`,
  * `git log -p`), an fsmonitor hook, and a signature verifier (`gpg.program`, `gpg.<format>.program`), with the
  * config that makes a commit log verify signatures on its own (`log.showSignature`, a `%G` placeholder in
- * `format.pretty` or a `pretty.<name>` alias).
+ * `format.pretty` or a `pretty.<name>` alias). On a terminal a read also starts the pager `core.pager` or
+ * `pager.<command>` names.
  */
 const GIT_PROGRAM_CONFIG =
 	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor|" +
-	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+)$";
+	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+|core\\.pager|pager\\..+)$";
 /** Driver values that run no program of the repository's choosing: git-lfs, and fsmonitor's built-in daemon or none. */
 const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
 /** Git's false booleans; a key with no value is true. */
 const GIT_FALSE = /^(?:false|no|off|0|)$/i;
+/** Git's booleans, which turn a command's pager on or off rather than name one. */
+const GIT_BOOLEAN = /^(?:true|false|yes|no|on|off|[01]|)$/i;
+/** Pagers that run no program of the repository's choosing: none, `cat`, or `less` with its own options. */
+const SAFE_GIT_PAGER = /^(?:|cat|less(?: -[A-Za-z]+)*)$/;
 /** How long the probes of a read may take together; a probe that does not finish counts as a program that runs. */
 const GIT_PROBE_TIMEOUT_MS = 5_000;
 /** How `git ls-files -s -z` lists a gitlink: its mode starts an entry, after the NUL that ends the entry before. */
@@ -789,21 +901,21 @@ function probeGit(
 /**
  * Whether `read`, run in `dir`, runs a program its repository names; any error counts as one. Its config may name
  * one, and a gitlink in its index (a submodule or a nested repository) is a repository whose own config `git status`
- * and `git diff` run once they recurse into it. The probes end at the call's abort or {@link GIT_PROBE_TIMEOUT_MS},
- * so a stalled git cannot hold the call.
+ * and `git diff` run once they recurse into it. A read on a terminal (`paged`) also runs the pager config names. The
+ * probes end at the call's abort or {@link GIT_PROBE_TIMEOUT_MS}, so a stalled git cannot hold the call.
  */
-async function gitReadRunsPrograms(read: GitRead, dir: string, signal?: AbortSignal): Promise<boolean> {
+async function gitReadRunsPrograms(read: GitRead, dir: string, paged: boolean, signal?: AbortSignal): Promise<boolean> {
 	const deadline = AbortSignal.timeout(GIT_PROBE_TIMEOUT_MS);
 	const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	try {
-		return (await gitConfigRunsPrograms(read, dir, stop)) || (await gitIndexHasGitlink(read, dir, stop));
+		return (await gitConfigRunsPrograms(read, dir, paged, stop)) || (await gitIndexHasGitlink(read, dir, stop));
 	} catch {
 		return true;
 	}
 }
 
-/** Whether the config `read` sees names a program that it runs. */
-async function gitConfigRunsPrograms(read: GitRead, dir: string, stop: AbortSignal): Promise<boolean> {
+/** Whether the config `read` sees names a program that it runs; its pager only when `paged`. */
+async function gitConfigRunsPrograms(read: GitRead, dir: string, paged: boolean, stop: AbortSignal): Promise<boolean> {
 	const child = probeGit(read, dir, stop, ["config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG]);
 	const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 	if (code === 1) return false; // no such key
@@ -817,7 +929,12 @@ async function gitConfigRunsPrograms(read: GitRead, dir: string, stop: AbortSign
 		const newline = entry.indexOf("\n");
 		const key = newline === -1 ? entry : entry.slice(0, newline);
 		const value = newline === -1 ? undefined : entry.slice(newline + 1);
-		if (key.startsWith("gpg.")) verifier = true;
+		if (key === "core.pager") {
+			if (paged && !SAFE_GIT_PAGER.test((value ?? "").trim())) return true;
+		} else if (key.startsWith("pager.")) {
+			if (paged && !GIT_BOOLEAN.test((value ?? "").trim()) && !SAFE_GIT_PAGER.test((value ?? "").trim()))
+				return true;
+		} else if (key.startsWith("gpg.")) verifier = true;
 		else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
 		else if (key === "format.pretty" || key.startsWith("pretty.")) prettyVerifies ||= value?.includes("%G") === true;
 		else if (value === undefined || !SAFE_GIT_DRIVER.test(value.trim())) return true;
@@ -868,11 +985,12 @@ export async function needsJudgement(call: GuardedCall, cwd: string, signal?: Ab
 		const gitReads: GitRead[] = [];
 		if (!isReadOnlyCommand(command, gitReads)) return true;
 		if (gitReads.length === 0) return false;
-		// A git read runs the filters, diff drivers and signature verifiers the repository configures, so it
-		// reads only without them.
+		// A git read runs the filters, diff drivers and signature verifiers the repository configures, and on a
+		// terminal (`pty`) its pager, so it reads only without them.
 		const dir = processDirectory(command, stringArg(call.args, "cwd"), cwd);
+		const paged = (call.args as Record<string, unknown>).pty === true;
 		for (const read of gitReads) {
-			if (await gitReadRunsPrograms(read, dir, signal)) return true;
+			if (await gitReadRunsPrograms(read, dir, paged, signal)) return true;
 		}
 		return false;
 	}
@@ -1225,10 +1343,12 @@ export class ToolGuard {
 			// Resolved as bash resolves it (`~` expanded); a URL directory runs its process in the session's.
 			const urlCwd = runIn?.includes("://") === true;
 			const runDir = runIn && !urlCwd ? resolveToCwd(runIn, cwd) : cwd;
-			const scripts = command === undefined || urlCwd ? [] : scriptsRun(command, runDir);
+			const packageScripts: PackageScript[] = [];
+			const scripts = command === undefined || urlCwd ? [] : scriptsRun(command, runDir, packageScripts);
 			const processDir = processDirectory(command, runIn, cwd);
 			const shown: JsonValue[] = [];
 			for (const file of scripts) shown.push({ path: file, content: await readScript(file) });
+			for (const script of packageScripts) shown.push(await readPackageScript(script));
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
 			// form shows the user anything, so only its answers are consents.
 			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
