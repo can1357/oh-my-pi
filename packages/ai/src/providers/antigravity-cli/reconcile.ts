@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
 	DeveloperMessage,
@@ -15,13 +16,23 @@ import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" }
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
+type ClampedPart = { type: "text"; text: string } | { type: "image"; digest: string };
+
+interface ImageClampingState {
+	metaDigest: string;
+	parts: ClampedPart[];
+	imageCount: number;
+	omittedImages: number | "all";
+}
+
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
 	digest: string;
 	/** Set for tool results: omp may prune them later while agy keeps the original. */
 	toolCallId: string | undefined;
+	/** Set when the message carried images: provider image-budget clamping may omit them later. */
+	imageClamping?: ImageClampingState;
 }
-
 /** The leading transcript represented by the live conversation, one entry per message. */
 export interface Ledger {
 	entries: LedgerEntry[];
@@ -91,22 +102,34 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 /** Record `messages` as the transcript the live conversation now holds. */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
-	}));
+	return messages.map(message => {
+		const clamping = extractImageClampingState(message);
+		return {
+			digest: transcriptDigest([message]),
+			toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
+			...(clamping?.imageCount ? { imageClamping: clamping } : {}),
+		};
+	});
 }
 
 /**
- * Whether the live conversation still represents `message`. Pruning only elides tool-result content
- * agy already received, so a pruned result still matches the original result of the same call.
+ * Whether the live conversation still represents `message`. Tool-result pruning and provider
+ * image-budget clamping only elide content agy already received, so those elisions keep the
+ * live conversation intact instead of forcing a fresh full-history replay.
  */
 function holds(entry: LedgerEntry, message: Message): boolean {
 	if (message.role === "toolResult" && message.prunedAt !== undefined && message.toolCallId === entry.toolCallId)
 		return true;
-	return entry.digest === transcriptDigest([message]);
+	if (entry.digest === transcriptDigest([message])) return true;
+	const prior = entry.imageClamping;
+	if (!prior) return false;
+	const current = extractImageClampingState(message);
+	if (!current || current.metaDigest !== prior.metaDigest) return false;
+	const dropped = countRemovedImages(current.parts, prior.parts);
+	if (dropped === undefined || dropped <= 0) return false;
+	if (current.omittedImages === "all") return current.imageCount === 0;
+	return typeof prior.omittedImages === "number" && current.omittedImages === prior.omittedImages + dropped;
 }
-
 /** Replay earlier turns as labelled text and image blocks, then send trailing input directly. */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
@@ -233,4 +256,76 @@ function messageContent(message: Message): unknown {
 				content,
 			}
 		: { role: message.role, content };
+}
+function extractImageClampingState(message: Message): ImageClampingState | undefined {
+	if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") return undefined;
+	if (!Array.isArray(message.content)) return undefined;
+	let imageCount = 0;
+	const parts: ClampedPart[] = [];
+	for (const part of message.content) {
+		if (part.type === "image") {
+			imageCount++;
+			parts.push({
+				type: "image",
+				digest: createHash("sha256")
+					.update(stableStringifyJson({ data: part.data, mimeType: part.mimeType }))
+					.digest("hex"),
+			});
+		} else if (part.type === "text") {
+			parts.push({ type: "text", text: part.text });
+		}
+	}
+	let start = 0;
+	let end = parts.length;
+	let omittedImages: number | "all" = 0;
+	const last = parts[end - 1];
+	if (imageCount === 0 && last?.type === "text" && last.text === PROVIDER_IMAGE_OMISSION_TEXT) {
+		omittedImages = "all";
+		end--;
+	} else {
+		let summed = 0;
+		while (end > start) {
+			const tail = parts[end - 1]!;
+			const count = tail.type === "text" ? parseProviderImageOmission(tail.text) : undefined;
+			if (count === undefined) break;
+			summed += count;
+			end--;
+		}
+		while (start < end) {
+			const head = parts[start]!;
+			const count = head.type === "text" ? parseProviderImageOmission(head.text) : undefined;
+			if (count === undefined) break;
+			summed += count;
+			start++;
+		}
+		omittedImages = summed;
+	}
+	const meta =
+		message.role === "toolResult"
+			? { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError }
+			: { role: message.role };
+	return {
+		metaDigest: createHash("sha256").update(stableStringifyJson(meta)).digest("hex"),
+		parts: start === 0 && end === parts.length ? parts : parts.slice(start, end),
+		imageCount,
+		omittedImages,
+	};
+}
+
+/** Count images removed from `original` to reach `candidate`, or `undefined` if any text or retained image moved/changed. */
+function countRemovedImages(candidate: readonly ClampedPart[], original: readonly ClampedPart[]): number | undefined {
+	let c = 0;
+	let dropped = 0;
+	for (const orig of original) {
+		const cur = candidate[c];
+		if (orig.type === "text") {
+			if (cur?.type !== "text" || cur.text !== orig.text) return undefined;
+			c++;
+		} else if (cur?.type === "image" && cur.digest === orig.digest) {
+			c++;
+		} else {
+			dropped++;
+		}
+	}
+	return c === candidate.length ? dropped : undefined;
 }

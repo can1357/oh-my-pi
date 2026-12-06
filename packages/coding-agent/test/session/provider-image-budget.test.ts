@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
@@ -873,5 +874,40 @@ describe("provider context image budgets", () => {
 		expect(Array.isArray(summary) && summary.map(block => block.type)).toEqual(["text", "text", "image", "text"]);
 		expect(textData(capped)).toContainEqual(expect.stringContaining("2 archived image frames could not be included"));
 		expect(capArchiveFrameBytes(context, ANTHROPIC_MODEL)).toBe(context);
+	});
+
+	it("keeps antigravity-cli live conversation resumable when provider image-count clamping drops older screenshots", () => {
+		const agyModel = testModel(
+			"antigravity-acp",
+			"antigravity-cli",
+			"gemini-4-neon",
+			"https://antigravity.google",
+			1_000_000,
+		);
+		const messages: Message[] = [user([text("debug ui")], 0)];
+		for (let i = 0; i < 5; i++) {
+			const id = `agy_${i}`;
+			messages.push(
+				assistant([{ type: "toolCall", id, name: "read", arguments: { path: `shot-${i}.png` } }], {
+					stopReason: "toolUse",
+				}),
+				toolResult(i + 1, [text(`Read shot-${i}.png`), image(`PNG_${i}`)], { toolCallId: id, toolName: "read" }),
+			);
+		}
+		messages.push(
+			assistant([{ type: "toolCall", id: "agy_5", name: "read", arguments: { path: "shot-5.png" } }], {
+				stopReason: "toolUse",
+			}),
+		);
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "agy_5" };
+		const sixth = toolResult(6, [text("Read shot-5.png"), image("PNG_5")], { toolCallId: "agy_5", toolName: "read" });
+
+		const clamped = clampProviderContextImages(ctx([...messages, sixth]), agyModel);
+		expect(imageData(clamped)).toEqual(["PNG_1", "PNG_2", "PNG_3", "PNG_4", "PNG_5"]);
+		expect(planTurn(clamped.messages, ledger)).toEqual({
+			kind: "resume",
+			toolResult: sixth,
+			input: [],
+		});
 	});
 });
