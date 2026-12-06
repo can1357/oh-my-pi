@@ -7302,6 +7302,8 @@ export class SessionMaintenance {
 		let noProgressDeadEnd = false;
 		let retryFits = false;
 		let hasHeadroom = false;
+		// The committed entry already counts the context it commits; only a rescue tier changes that context.
+		let rescueRan = false;
 
 		if (willRetry) {
 			if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
@@ -7313,6 +7315,7 @@ export class SessionMaintenance {
 			// so use the looser fit budget.
 			retryFits = this.#compactionCreatedRetryFit();
 			if (!retryFits) {
+				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedRetryFit(),
@@ -7332,6 +7335,7 @@ export class SessionMaintenance {
 			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom) {
+				rescueRan = true;
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					pendingTokens,
@@ -7344,6 +7348,7 @@ export class SessionMaintenance {
 		}
 
 		if (
+			rescueRan &&
 			savedCompactionEntry &&
 			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
 		) {
