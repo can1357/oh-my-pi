@@ -85,7 +85,7 @@ describe("auth-gateway POST /v1/spotlight", () => {
 		expect(response.status).toBe(401);
 		expect(await response.json()).toEqual({
 			error: "authentication_error",
-			message: "No credential available for provider stencil",
+			message: "No Spotlight Cloud credential available",
 		});
 		expect(harness.calls).toHaveLength(0);
 	});
