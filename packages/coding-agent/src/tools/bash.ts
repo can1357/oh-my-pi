@@ -100,7 +100,9 @@ import {
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
+	extractHeredocCommandSubstitutions,
 	lexShellCommand,
+	splitShellHeredocs,
 	tokenizeConservativeShellSegments,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
@@ -783,9 +785,19 @@ function simpleCommandName(words: readonly string[]): string | undefined {
 /** First session tool command a simple command of `command` starts with. */
 function invokedToolCommand(command: string, names: ReadonlySet<string>): string | undefined {
 	if (names.size === 0) return undefined;
-	for (const words of tokenizeShellSegments(command)) {
-		const name = simpleCommandName(words);
-		if (name !== undefined && names.has(name)) return name;
+	for (const part of splitShellHeredocs(command)) {
+		if (part.kind === "heredoc") {
+			if (part.quoted) continue;
+			for (const nested of extractHeredocCommandSubstitutions(part.text)) {
+				const found = invokedToolCommand(nested, names);
+				if (found !== undefined) return found;
+			}
+			continue;
+		}
+		for (const words of tokenizeShellSegments(part.text)) {
+			const name = simpleCommandName(words);
+			if (name !== undefined && names.has(name)) return name;
+		}
 	}
 	return undefined;
 }
