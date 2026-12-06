@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed macOS `computer.focusedWindow()` and the `focused` flag of `windows()` following the app that was in front earlier in the omp session instead of the one in front now: after you switched apps they returned that app's window, or `null` once it showed none. They now follow the app in front, as do `display("active")` and the `foreground` takeover mode
+- Fixed macOS `computer.focusedWindow()` and the `focused` flag of `windows()` following the app that was in front earlier in the omp session instead of the one in front now: after you switched apps they returned that app's window, or `null` when it had no listed window. They now follow the app in front, as do `display("active")` and the `foreground` takeover mode
 
 ## [19.4.5] - 2026-12-05
 
