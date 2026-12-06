@@ -143,6 +143,7 @@ export class HostLink implements MCPTransport {
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
+	#closing: Promise<void> | void = undefined;
 
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
@@ -276,7 +277,7 @@ export class HostLink implements MCPTransport {
 	}
 
 	async close(): Promise<void> {
-		if (this.#closed) return;
+		if (this.#closed) return this.#closing;
 		this.#closed = true;
 		this.#generation++;
 		this.#retaking = undefined;
@@ -285,8 +286,9 @@ export class HostLink implements MCPTransport {
 		const attached = this.#attached;
 		this.#attached = undefined;
 		attached?.host.tunnel.close();
-		attached?.host.release();
 		this.#failPending(this.#closedError("Transport closed"));
+		this.#closing = attached?.host.release();
+		return this.#closing;
 	}
 
 	get #kind(): MCPTransportKind {
