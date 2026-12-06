@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `read clip.mp4?q=<question>` asks a Gemini model about a local video and returns its text answer; `clip.mp4:10m-12m?q=` asks about a clip, and `:<timestamp>?q=` asks about one frame. Clips are cut and, where a wire takes only inline video, downscaled with ffmpeg; on an AI Studio key the video is uploaded, waited on until Gemini finishes processing it, and deleted afterwards. A video that cannot be attached fails instead of being answered blind ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+- `read https://www.youtube.com/watch?v=ID&q=<question>` (also `youtu.be` and Shorts links) asks a Gemini model that watches the video; `t=`/`start=` and `end=` bound the clip ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+- Added the built-in `video` model role for video questions. It accepts Gemini chat models on `google` and `google-vertex` and otherwise falls back to `vision`, `default`, the active model, then any video-capable model ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+- Long unclipped local videos (10 min or more) and unclipped YouTube links use Gemini's agentic video processing on the Interactions API when an AI Studio key (`GEMINI_API_KEY`) is configured, which reads the transcript first and loads only the segments it needs; a role or the active model keeps the video on its own provider ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+- Added the `read.videoQuestionTimeoutMs` setting (default 10 minutes) for video questions ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+- `read <post-url>?q=<question>` asks a Gemini model about the video in an X/Twitter, TikTok or Reddit post; X and Reddit work out of the box (falling back to `yt-dlp` when installed), TikTok needs `yt-dlp`, and post questions take no clip range ([#21533](https://github.com/can1357/oh-my-pi/pull/21533) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
