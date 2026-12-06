@@ -540,10 +540,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
 		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
 		// else, and an open native session roots the resolver that captures this tool and its session.
-		session.registerDisposeCallback?.(() => {
-			for (const open of this.#sessions.values()) open.native.close();
-			this.#sessions.clear();
-		});
+		// Held weakly: the session keeps this callback until it ends, and must not keep a tool the
+		// registry retired (an `edit.mode` change builds a new one) alive with it.
+		const self = new WeakRef(this);
+		session.registerDisposeCallback?.(() => self.deref()?.#closeOpenSessions());
+	}
+
+	#closeOpenSessions(): void {
+		for (const open of this.#sessions.values()) open.native.close();
+		this.#sessions.clear();
 	}
 
 	get mode(): EditMode {
