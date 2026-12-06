@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -338,7 +341,7 @@ def test_guarded_push_branch_rev_parse_runs_via_repo_command_and_passes_slot_uid
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(host_tools, "_run_repo_command", fake_run_repo_command)
-    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr(host_tools, "_share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
     try:
         head = host_tools._guarded_push_branch(bindings, {}, "gh_push_branch", bindings.workspace.branch)
     finally:
@@ -584,11 +587,17 @@ def test_repro_record_advances_needs_info_when_cleanup_transport_fails(db: Datab
 
 
 def test_repro_record_chowns_to_slot_when_root(db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    chowns: list[tuple[Path, int, int]] = []
+    # (inode, uid, gid) per hand-over, whether it goes by path or by descriptor.
+    chowns: list[tuple[int, int, int]] = []
     monkeypatch.setattr(host_tools, "_slot_permissions_active", lambda slot_uid: slot_uid is not None)
     monkeypatch.setattr(
         "robomp.host_tools.os.chown",
-        lambda path, uid, gid: chowns.append((Path(path), uid, gid)),
+        lambda path, uid, gid: chowns.append((os.stat(path).st_ino, uid, gid)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "robomp.host_tools.os.fchown",
+        lambda fd, uid, gid: chowns.append((os.fstat(fd).st_ino, uid, gid)),
         raising=False,
     )
 
@@ -607,9 +616,185 @@ def test_repro_record_chowns_to_slot_when_root(db: Database, tmp_path: Path, mon
         assert result == "recorded"
         files = list(bindings.workspace.repro_dir.iterdir())
         assert len(files) == 1
-        assert chowns == [(files[0], 2001, 2001)]
+        assert chowns == [(files[0].stat().st_ino, 2001, 2001)]
     finally:
         _stop_loop(loop, t)
+
+
+_REPRO_ARGS = {
+    "title": "panic on empty input",
+    "command": "bun test foo.test.ts",
+    "output": "Error: boom",
+    "exit_code": 1,
+}
+
+
+def test_repro_record_writes_nothing_through_a_planted_repro_dir_link(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The slot is the test user itself, so the real chown succeeds unprivileged.
+    # Root takes the same path with the slot's uid: a file appearing in
+    # `outside` is one root wrote there and handed to the slot.
+    monkeypatch.setattr(host_tools, "_slot_permissions_active", lambda slot_uid: slot_uid is not None)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda r: httpx.Response(500)), slot_uid=os.getuid()
+    )
+    bindings.workspace.repro_dir.rmdir()
+    bindings.workspace.repro_dir.symlink_to(outside, target_is_directory=True)
+    refused = False
+    try:
+        tool = next(x for x in build(bindings) if x.name == "repro_record")
+        try:
+            tool.execute(dict(_REPRO_ARGS), _ctx())
+        except RpcCommandError:
+            refused = True
+    finally:
+        _stop_loop(loop, t)
+
+    assert list(outside.iterdir()) == []
+    assert refused
+
+
+def test_repro_record_replaces_a_planted_transcript_link(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same unprivileged stand-in as above: overwriting or re-owning `secret`
+    # here is root writing the transcript into, and handing over, the file a
+    # slot linked at the predictable `<ts>-<slug>.md` name.
+    monkeypatch.setattr(host_tools, "_slot_permissions_active", lambda slot_uid: slot_uid is not None)
+    monkeypatch.setattr(host_tools.time, "time", lambda: 1_700_000_000.0)
+    secret = tmp_path / "outside" / "secret"
+    secret.parent.mkdir()
+    secret.write_text("secret\n", encoding="utf-8")
+    secret.chmod(0o600)
+    bindings, loop, t = _bindings(
+        db, tmp_path, httpx.MockTransport(lambda r: httpx.Response(500)), slot_uid=os.getuid()
+    )
+    planted = bindings.workspace.repro_dir / "1700000000-panic-on-empty-input.md"
+    planted.symlink_to(secret)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "repro_record")
+        result = tool.execute(dict(_REPRO_ARGS), _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert secret.read_text(encoding="utf-8") == "secret\n"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
+    assert result == "recorded"
+    assert not planted.is_symlink()
+    assert "exit_code: 1" in planted.read_text(encoding="utf-8")
+
+
+def _skip_open_pr_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+    for gate in (
+        "_enforce_impl_authorization",
+        "_run_pre_publish_bun_fix",
+        "_run_pre_publish_bun_check",
+        "_run_pre_publish_bun_test",
+        "_guarded_push_branch",
+    ):
+        monkeypatch.setattr(host_tools, gate, lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(host_tools, "_publish_base", lambda *_args: "main")
+
+
+def _opened_pr(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        201,
+        json={
+            "number": 7,
+            "html_url": "https://github.com/octo/widget/pull/7",
+            "head": {"ref": "farm/abc12345/some-issue"},
+            "base": {"ref": "main"},
+            "state": "open",
+        },
+    )
+
+
+_OPEN_PR_ARGS = {
+    "title": "fix: x",
+    "body": "## Repro\nrepro\n\n## Cause\ncause\n\n## Fix\nfix\n\n## Verification\nran tests\n\nFixes #42\n",
+}
+
+
+def test_gh_open_pr_replaces_a_planted_pr_record_link(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unprivileged stand-in: `secret` changing here is root truncating and
+    # rewriting whatever file a slot linked at `artifacts/pr.json`.
+    _skip_open_pr_gates(monkeypatch)
+    secret = tmp_path / "outside" / "secret"
+    secret.parent.mkdir()
+    secret.write_text("secret\n", encoding="utf-8")
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(_opened_pr))
+    planted = bindings.workspace.artifacts_dir / "pr.json"
+    planted.symlink_to(secret)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        result = tool.execute(dict(_OPEN_PR_ARGS), _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert secret.read_text(encoding="utf-8") == "secret\n"
+    assert "opened #7" in result
+    assert not planted.is_symlink()
+    assert json.loads(planted.read_text(encoding="utf-8"))["number"] == 7
+
+
+def test_gh_open_pr_reports_the_pr_it_opened_when_a_slot_links_artifacts(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The PR exists once GitHub opens it; `artifacts/pr.json` is only a local
+    # record. A slot's link at `artifacts` makes that write refuse, and the
+    # tool still reports the PR and writes its audit row.
+    _skip_open_pr_gates(monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(_opened_pr))
+    artifacts = bindings.workspace.artifacts_dir
+    shutil.rmtree(artifacts)
+    artifacts.symlink_to(outside, target_is_directory=True)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        result = tool.execute(dict(_OPEN_PR_ARGS), _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert "opened #7" in result
+    assert db.has_successful_tool_call(bindings.issue_key, "gh_open_pr")
+    assert list(outside.iterdir()) == []
+
+
+def test_workspace_writes_work_under_a_symlinked_root_and_refuse_links_below(
+    db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The configured workspace root is itself a link here (macOS `/tmp`, a
+    # linked `/home`): the operator's. A link below it is the slot's.
+    _skip_open_pr_gates(monkeypatch)
+    (tmp_path / "real").mkdir()
+    (tmp_path / "linked").symlink_to(tmp_path / "real", target_is_directory=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bindings, loop, t = _bindings(db, tmp_path / "linked", httpx.MockTransport(_opened_pr))
+    repro_dir = bindings.workspace.repro_dir
+    try:
+        tools = {x.name: x for x in build(bindings)}
+        recorded = tools["repro_record"].execute(dict(_REPRO_ARGS), _ctx())
+        opened = tools["gh_open_pr"].execute(dict(_OPEN_PR_ARGS), _ctx())
+        records = [path.name for path in repro_dir.iterdir()]
+        shutil.rmtree(repro_dir)
+        repro_dir.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(RpcCommandError):
+            tools["repro_record"].execute(dict(_REPRO_ARGS), _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert recorded == "recorded"
+    assert len(records) == 1
+    assert "opened #7" in opened
+    assert json.loads((bindings.workspace.artifacts_dir / "pr.json").read_text(encoding="utf-8"))["number"] == 7
+    assert list(outside.iterdir()) == []
 
 
 def test_repro_record_rejects_bad_args(db: Database, tmp_path: Path) -> None:

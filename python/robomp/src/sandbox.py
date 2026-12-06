@@ -49,11 +49,12 @@ import signal
 import stat
 import subprocess
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from robomp.fs_safety import pinned_directory
 from robomp.git_ops import (
     GitCommandError,
     PushResult,
@@ -120,6 +121,11 @@ def _short_hex(seed: str | None = None) -> str:
 
 def workspace_key(repo: str, number: int | str) -> str:
     return f"{repo.replace('/', '__')}__{number}"
+
+
+def pool_clone(root: Path, repo: str) -> Path:
+    """Return ``repo``'s shared clone below the workspace root ``root``: ``<root>/_pool/<owner>__<repo>``."""
+    return root / "_pool" / repo.replace("/", "__")
 
 
 def _safe_directory_env(repo_dir: Path) -> dict[str, str]:
@@ -212,7 +218,7 @@ def rename_workspace_branch(
             proc.stdout,
             proc.stderr,
         )
-    _share_git_metadata_with_slots(workspace.repo_dir, slot_uid)
+    _share_git_metadata_with_slots(workspace.repo_dir, slot_uid, repo=workspace.repo_full_name)
     workspace.branch = new_branch
     return new_branch
 
@@ -598,10 +604,7 @@ def _prepare_slot_runtime_env(workspace: Workspace, slot_uid: int | None) -> dic
     xdg_cache = xdg_root / "cache"
     bun_cache = xdg_cache / "bun-install"
 
-    for base in (xdg_data, xdg_state, xdg_cache):
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "omp").mkdir(parents=True, exist_ok=True)
-    bun_cache.mkdir(parents=True, exist_ok=True)
+    _make_xdg_dirs(workspace.root)
 
     return {
         "TMPDIR": str(tmpdir),
@@ -623,7 +626,8 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
     process — leaving root-owned cache roots that bun/biome/cargo cannot
     chmod/utime, the original source of the recurring permission failures.
 
-    Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place).
+    Symlink-safe on ``.omp-tmp`` (replaces a planted non-directory in place)
+    and on the XDG tree (see ``_make_xdg_dirs``).
     """
     tmpdir = ws_root / ".omp-tmp"
     try:
@@ -634,94 +638,196 @@ def _provision_runtime_dirs(ws_root: Path) -> None:
         if not stat.S_ISDIR(st.st_mode):
             tmpdir.unlink()
     tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _make_xdg_dirs(ws_root)
 
+
+def _make_workspace_dirs(ws_root: Path, *dirs: Path) -> None:
+    """Create each of ``dirs``, which lie below ``ws_root``, through no link.
+
+    The slot owns ``ws_root``; its parent, the configured workspace root, is
+    the trusted root `pinned_directory` pins from. Each directory below it is
+    opened without following a link: a link the slot planted makes this
+    raise instead of creating directories where the link points.
+    """
+    for path in dirs:
+        with pinned_directory(path, root=ws_root.parent, create=True):
+            pass
+
+
+def _make_xdg_dirs(ws_root: Path) -> None:
+    """Create the per-workspace XDG dirs under ``ws_root/.omp-xdg`` through no link."""
     xdg_root = ws_root / ".omp-xdg"
-    for sub in ("data", "state", "cache"):
-        base = xdg_root / sub
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "omp").mkdir(parents=True, exist_ok=True)
-    (xdg_root / "cache" / "bun-install").mkdir(parents=True, exist_ok=True)
+    _make_workspace_dirs(
+        ws_root, xdg_root / "data/omp", xdg_root / "state/omp", xdg_root / "cache/omp", xdg_root / "cache/bun-install"
+    )
 
 
-def _grant_group_bits(path: Path, *, gid: int, bits: int) -> None:
+# A `.git` file or a `commondir` holds one path; read no more than that.
+_GIT_POINTER_MAX_BYTES = 8192
+
+
+def _open_single_link_file(name: str, *, dir_fd: int) -> int | None:
+    """Open ``name`` in ``dir_fd`` if it is a regular file with one link; else return None.
+
+    ``O_NOFOLLOW`` refuses a symlink, and the checks run on the inode that is
+    open, so a later swap of ``name`` cannot redirect the caller. A file with
+    a second hard link is refused: the other link can be outside the tree the
+    caller walks.
+    """
     try:
-        st = path.lstat()
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+        return fd
+    os.close(fd)
+    return None
+
+
+def _read_git_pointer(name: str, *, dir_fd: int) -> str | None:
+    """Return the stripped text of the regular file ``name`` in ``dir_fd``, or None."""
+    fd = _open_single_link_file(name, dir_fd=dir_fd)
+    if fd is None:
+        return None
+    try:
+        data = os.read(fd, _GIT_POINTER_MAX_BYTES)
+    finally:
+        os.close(fd)
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+def _add_mode_bits(bits: int) -> Callable[[int], int]:
+    return lambda mode: mode | bits
+
+
+def _set_group_and_mode(fd: int, *, gid: int, mode: Callable[[int], int]) -> None:
+    os.fchown(fd, -1, gid)
+    os.fchmod(fd, mode(stat.S_IMODE(os.fstat(fd).st_mode)))
+
+
+def _grant_group_file(name: str, *, dir_fd: int, gid: int, mode: Callable[[int], int]) -> None:
+    fd = _open_single_link_file(name, dir_fd=dir_fd)
+    if fd is None:
+        return
+    try:
+        _set_group_and_mode(fd, gid=gid, mode=mode)
+    finally:
+        os.close(fd)
+
+
+def _grant_group_tree(
+    top: str | Path,
+    *,
+    dir_fd: int | None,
+    gid: int,
+    dir_mode: Callable[[int], int],
+    file_mode: Callable[[int], int],
+) -> None:
+    """Set group ``gid`` and a new mode on ``top`` and each directory and file below it.
+
+    ``dir_mode`` and ``file_mode`` map an entry's current mode to its new one.
+    The walk holds a descriptor for each directory and follows no link: a
+    link at ``top`` or below it is skipped, and so is a directory swapped for
+    a link while the walk runs. Every change goes through a descriptor, so a
+    link a slot plants before or during the walk never leads root out of the
+    tree. Entries that ``_open_single_link_file`` refuses keep their group and
+    mode. A missing ``top`` is a no-op.
+    """
+    try:
+        for _, _, filenames, walk_fd in os.fwalk(top, dir_fd=dir_fd, follow_symlinks=False):
+            _set_group_and_mode(walk_fd, gid=gid, mode=dir_mode)
+            for name in filenames:
+                _grant_group_file(name, dir_fd=walk_fd, gid=gid, mode=file_mode)
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(st.st_mode):
-        return
-    os.chown(path, -1, gid)
-    path.chmod(stat.S_IMODE(st.st_mode) | bits)
 
 
-def _grant_tree(path: Path, *, gid: int, files_group_writable: bool) -> None:
-    if not path.exists():
-        return
-    if path.is_file():
-        bits = stat.S_IRGRP | (stat.S_IWGRP if files_group_writable else 0)
-        _grant_group_bits(path, gid=gid, bits=bits)
-        return
-    for root, dirs, files in os.walk(path, followlinks=False):
-        root_path = Path(root)
-        _grant_group_bits(root_path, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
-        for dirname in dirs:
-            _grant_group_bits(root_path / dirname, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
-        file_bits = stat.S_IRGRP | (stat.S_IWGRP if files_group_writable else 0)
-        for filename in files:
-            _grant_group_bits(root_path / filename, gid=gid, bits=file_bits)
+def _pool_common_dir(repo_dir: Path, repo: str) -> tuple[Path, Path] | None:
+    """Return the trusted root and ``repo``'s pool clone ``.git`` if ``repo_dir`` is registered there.
 
+    ``repo_dir`` is a checkout of ``repo``, ``<root>/<workspace>/repo``, where
+    ``<root>`` is the configured workspace root. The caller names ``repo``,
+    so its clone is ``pool_clone(<root>, repo)``, the same path as
+    ``SandboxManager.pool_path``, not one read back from a name. The slot owns
+    ``repo_dir/.git`` and can rewrite any registration in the pool, so the
+    checkout is accepted only when ``repo_dir/.git`` names a registration
+    ``<clone>/.git/worktrees/<name>`` whose ``commondir`` names
+    ``<clone>/.git`` and whose ``gitdir`` names this checkout's ``.git``.
 
-def _resolve_worktree_git_dirs(repo_dir: Path) -> tuple[Path, Path] | None:
-    marker = repo_dir / ".git"
-    if marker.is_dir():
-        return marker, marker
+    ``<root>`` is resolved with ``os.path.realpath``, since git writes real
+    paths into these files; below it, each file is read through directories
+    opened without following a link (see `pinned_directory`).
+    """
+    repo_dir = Path(os.path.abspath(repo_dir))
+    root = Path(os.path.realpath(repo_dir.parent.parent))
+    checkout = root / repo_dir.parent.name / repo_dir.name
+    clone_git = pool_clone(root, repo) / ".git"
     try:
-        text = marker.read_text(encoding="utf-8").strip()
-    except OSError:
+        with pinned_directory(checkout, root=root) as checkout_fd:
+            pointer = _read_git_pointer(".git", dir_fd=checkout_fd)
+        if pointer is None or not pointer.startswith("gitdir:"):
+            log.warning("not sharing git metadata: %s/.git is not a worktree's gitdir file", checkout)
+            return None
+        git_dir = Path(os.path.normpath(checkout / pointer.removeprefix("gitdir:").strip()))
+        if git_dir.parent != clone_git / "worktrees":
+            log.warning(
+                "not sharing git metadata: %s/.git names %s, not a worktree of %s", checkout, git_dir, clone_git
+            )
+            return None
+        with pinned_directory(git_dir, root=root) as git_fd:
+            raw_common_dir = _read_git_pointer("commondir", dir_fd=git_fd)
+            raw_gitdir = _read_git_pointer("gitdir", dir_fd=git_fd)
+    except (OSError, ValueError) as exc:
+        log.warning("not sharing git metadata for %s: %s", checkout, exc)
         return None
-    prefix = "gitdir:"
-    if not text.startswith(prefix):
+    if raw_common_dir is None or Path(os.path.normpath(git_dir / raw_common_dir)) != clone_git:
+        log.warning("not sharing git metadata: %s/commondir does not name %s", git_dir, clone_git)
         return None
-    raw_git_dir = text[len(prefix) :].strip()
-    git_dir = Path(raw_git_dir)
-    if not git_dir.is_absolute():
-        git_dir = (repo_dir / git_dir).resolve()
-    try:
-        raw_common_dir = (git_dir / "commondir").read_text(encoding="utf-8").strip()
-    except OSError:
-        return git_dir, git_dir
-    common_dir = Path(raw_common_dir)
-    if not common_dir.is_absolute():
-        common_dir = (git_dir / common_dir).resolve()
-    return git_dir, common_dir
+    if raw_gitdir is None or Path(os.path.normpath(git_dir / raw_gitdir)) != checkout / ".git":
+        log.warning("not sharing git metadata: %s/gitdir does not name %s/.git", git_dir, checkout)
+        return None
+    return root, clone_git
 
 
-def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None) -> None:
+def _share_git_metadata_with_slots(repo_dir: Path, slot_uid: int | None, *, repo: str) -> None:
     """Keep shared Git metadata writable by whichever slot gets the retry.
 
     The worktree checkout itself is slot-private, but `.git` in a Git worktree
     points back into the shared clone pool. A retry may run as a different
     `omp-N` user, so the pool-side worktree gitdir, refs, reflogs, and object
     directories must stay writable through the shared `omp` group.
+
+    This runs as root on paths that slots can write. `_pool_common_dir`
+    grants only the pool clone of ``repo``, the repository the caller checked
+    out at ``repo_dir``, and only when the checkout is registered there; each
+    change goes through a descriptor for a directory or file reached without
+    following a link.
     """
     if not _slot_permissions_active(slot_uid):
         return
-    dirs = _resolve_worktree_git_dirs(repo_dir)
-    if dirs is None:
+    found = _pool_common_dir(repo_dir, repo)
+    if found is None:
         return
-    git_dir, common_dir = dirs
+    root, common_dir = found
     gid = _SHARED_OMP_GID
-    _grant_tree(git_dir, gid=gid, files_group_writable=True)
-    _grant_group_bits(common_dir, gid=gid, bits=stat.S_IRWXG | stat.S_ISGID)
-    for rel, files_group_writable in (
-        ("objects", False),
-        ("refs", True),
-        ("logs", True),
-        ("worktrees", True),
-    ):
-        _grant_tree(common_dir / rel, gid=gid, files_group_writable=files_group_writable)
-    for rel in ("config", "packed-refs", "HEAD", "FETCH_HEAD", "ORIG_HEAD"):
-        _grant_tree(common_dir / rel, gid=gid, files_group_writable=True)
+    dir_mode = _add_mode_bits(stat.S_IRWXG | stat.S_ISGID)
+    with pinned_directory(common_dir, root=root) as common_fd:
+        _set_group_and_mode(common_fd, gid=gid, mode=dir_mode)
+        # `worktrees` holds the checkout's own gitdir.
+        for rel, files_group_writable in (
+            ("objects", False),
+            ("refs", True),
+            ("logs", True),
+            ("worktrees", True),
+        ):
+            file_bits = stat.S_IRGRP | (stat.S_IWGRP if files_group_writable else 0)
+            _grant_group_tree(rel, dir_fd=common_fd, gid=gid, dir_mode=dir_mode, file_mode=_add_mode_bits(file_bits))
+        for rel in ("config", "packed-refs", "HEAD", "FETCH_HEAD", "ORIG_HEAD"):
+            _grant_group_file(rel, dir_fd=common_fd, gid=gid, mode=_add_mode_bits(stat.S_IRGRP | stat.S_IWGRP))
 
 
 def _chown_workspace(ws_root: Path, slot_uid: int | None) -> None:
@@ -855,11 +961,14 @@ class SandboxManager:
         transport: GitTransport | None = None,
         natives_cache: NativesCache | None = None,
     ) -> None:
-        self.root = root
-        self.pool = root / "_pool"
+        root.mkdir(parents=True, exist_ok=True)
+        # Operator-configured, so resolved once: workspace and pool paths are
+        # then the real paths git writes into a worktree's `.git` file and
+        # registration, and `pinned_directory` pins from this root.
+        self.root = Path(os.path.realpath(root))
+        self.pool = self.root / "_pool"
         self.transport: GitTransport = transport or LocalGitTransport(token=None)
         self.natives_cache = natives_cache
-        root.mkdir(parents=True, exist_ok=True)
         self.pool.mkdir(parents=True, exist_ok=True)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
@@ -874,7 +983,7 @@ class SandboxManager:
 
     # ---- pool ----
     def pool_path(self, repo: str) -> Path:
-        return self.pool / repo.replace("/", "__")
+        return pool_clone(self.root, repo)
 
     def ensure_clone(
         self,
@@ -956,8 +1065,7 @@ class SandboxManager:
             session_dir = ws_root / ".omp-session"
             context_dir = ws_root / "context"
             artifacts_dir = ws_root / "artifacts"
-            for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
-                path.mkdir(parents=True, exist_ok=True)
+            _make_workspace_dirs(ws_root, session_dir, context_dir / "repro", artifacts_dir)
 
             branch = (
                 f"review/pr-{pr_head}"
@@ -979,7 +1087,7 @@ class SandboxManager:
                 # Refresh pool-side group bits, then hand the tree to the current
                 # slot before running any git command inside the worktree; root's
                 # uid-0 bypass does not bypass git's safe.directory ownership check.
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
                 _provision_runtime_dirs(ws_root)
                 _chown_workspace(ws_root, slot_uid)
                 workspace_prepared = True
@@ -1056,7 +1164,7 @@ class SandboxManager:
                             branch,
                         )
             if not workspace_prepared:
-                _share_git_metadata_with_slots(repo_dir, slot_uid)
+                _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
                 _provision_runtime_dirs(ws_root)
                 _chown_workspace(ws_root, slot_uid)
             if slot_git_env is None:
@@ -1067,7 +1175,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1107,8 +1215,7 @@ class SandboxManager:
             session_dir = ws_root / f".omp-session-{tag}"
             context_dir = ws_root / "context"
             artifacts_dir = ws_root / "artifacts"
-            for path in (ws_root, session_dir, context_dir, context_dir / "repro", artifacts_dir):
-                path.mkdir(parents=True, exist_ok=True)
+            _make_workspace_dirs(ws_root, session_dir, context_dir / "repro", artifacts_dir)
 
             detach = ["git", "checkout", "--detach"]
             detached = _safe_run(detach, cwd=pool)
@@ -1130,7 +1237,7 @@ class SandboxManager:
                     repo_dir=repo_dir,
                 )
 
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             _provision_runtime_dirs(ws_root)
             _chown_workspace(ws_root, slot_uid)
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
@@ -1146,7 +1253,7 @@ class SandboxManager:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
-            _share_git_metadata_with_slots(repo_dir, slot_uid)
+            _share_git_metadata_with_slots(repo_dir, slot_uid, repo=repo)
             workspace = Workspace(
                 root=ws_root,
                 repo_dir=repo_dir,
@@ -1181,7 +1288,9 @@ class SandboxManager:
             return
         try:
             owner = (slot_uid, slot_uid) if _slot_permissions_active(slot_uid) and slot_uid is not None else None
-            hit = cache.populate_workspace(workspace.repo_full_name, key, native_dir, owner=owner)
+            hit = cache.populate_workspace(
+                workspace.repo_full_name, key, native_dir, trusted_root=workspace.root.parent, owner=owner
+            )
         except OSError as exc:
             log.warning(
                 "natives_cache populate failed",
