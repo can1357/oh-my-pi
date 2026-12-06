@@ -1946,7 +1946,7 @@ export class ComputerWorkerCore {
 					);
 					if (application.inFrontOf) {
 						const [app, user] = [application.name, application.inFrontOf.name].map(name =>
-							sanitizeText(name).replace(/[\t\n]/g, " "),
+							sanitizeText(name).replace(/[\t\n`]/g, " "),
 						);
 						context.output.push({ type: "text", text: prompt.render(openInFrontNote, { app, user }).trim() });
 					}
