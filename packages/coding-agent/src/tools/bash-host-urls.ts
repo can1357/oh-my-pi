@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
 import { isCmdShell } from "@oh-my-pi/pi-utils/procmgr";
 import type { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
-import { lexShellCommand } from "./shell-tokenize";
+import { lexShellCommand, shellLexOptionsForShell, splitShellHeredocs } from "./shell-tokenize";
 
 /** The host path backing `url`, or `undefined` when nothing backs it or it cannot be resolved. */
 export type UrlBacking = (url: string) => Promise<string | undefined>;
@@ -25,8 +25,6 @@ export function urlBacking(filesystem: InternalUrlFilesystem): UrlBacking {
 const URL_ROOT = /^[A-Za-z][A-Za-z0-9+.-]+:\/\//;
 /** An unquoted redirection operator attached to its target (`<local://in`, `2>>local://log`). */
 const REDIRECT = /^\d*(?:<>|>>|<|>)/;
-/** `<<WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`: a here-document and its delimiter. */
-const HEREDOC = /(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/g;
 const WORD_SAFE = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const GLOB_RUN = /([*?[\]{}]+)/;
 
@@ -102,6 +100,7 @@ function substitutionEnd(text: string, start: number): number {
 export async function hostCommandUrls(command: string, backing: UrlBacking, shell?: string): Promise<string> {
 	if (!command.includes("://")) return command;
 	const cmd = shell !== undefined && isCmdShell(shell);
+	const lexOptions = shellLexOptionsForShell(shell);
 	const resolved = new Map<string, Promise<string | undefined>>();
 	const resolveHost = (url: string): Promise<string | undefined> => {
 		let host = resolved.get(url);
@@ -120,12 +119,14 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 		// names it ahead of any URL, the rest of that command is its own.
 		let omp = false;
 		let sawUrl = false;
-		for (const token of lexShellCommand(text)) {
+		for (const token of lexShellCommand(text, lexOptions)) {
 			if (token.kind === "separator") {
 				if (/[\n;&|()]/.test(token.raw)) {
 					omp = false;
 					sawUrl = false;
 				}
+				out += token.raw;
+			} else if (token.comment) {
 				out += token.raw;
 			} else if (!token.value.includes("://")) {
 				omp ||= !sawUrl && isOmp(token.value);
@@ -187,25 +188,8 @@ export async function hostCommandUrls(command: string, backing: UrlBacking, shel
 
 	// Here-document bodies are input rather than command text: left alone.
 	const out: string[] = [];
-	const pending: { delimiter: string; tabs: boolean }[] = [];
-	let chunk: string[] = [];
-	const flush = async () => {
-		if (chunk.length > 0) out.push(await code(chunk.join("\n")));
-		chunk = [];
-	};
-	for (const line of command.split("\n")) {
-		const open = pending[0];
-		if (open) {
-			out.push(line);
-			if ((open.tabs ? line.replace(/^\t+/, "") : line) === open.delimiter) pending.shift();
-			continue;
-		}
-		chunk.push(line);
-		for (const match of line.matchAll(HEREDOC)) {
-			pending.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: match[1] === "-" });
-		}
-		if (pending.length > 0) await flush();
+	for (const part of splitShellHeredocs(command, lexOptions)) {
+		out.push(part.kind === "code" ? await code(part.text) : part.text);
 	}
-	await flush();
 	return out.join("\n");
 }

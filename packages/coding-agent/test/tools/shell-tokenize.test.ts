@@ -1,8 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
+	extractHeredocCommandSubstitutions,
 	extractLeadingCdTarget,
 	lexShellCommand,
 	readShellWord,
+	shellLexOptionsForShell,
+	splitShellHeredocs,
 	tokenizeShellSegments,
 } from "@oh-my-pi/pi-coding-agent/tools/shell-tokenize";
 
@@ -196,14 +199,73 @@ describe("tokenizeShellSegments", () => {
 		]);
 	});
 
-	it("does not open a quote inside a comment", () => {
+	it("does not open a quote inside a comment and excludes comment words from segments", () => {
 		// Codex review: a `#` comment runs to end of line and the `$'\'`
 		// inside it opens nothing, so `sudo whoami` on the next line stays a
-		// command of its own. Probed against bash: `ok`, then sudo runs.
+		// command of its own, and comment words are never mistaken for executable commands.
 		const command = "echo ok # $'\\'\nsudo whoami";
 		expect(tokenizeShellSegments(command)).toEqual([
-			["echo", "ok", "$'\\'"],
+			["echo", "ok"],
 			["sudo", "whoami"],
 		]);
+		expect(tokenizeShellSegments("# read the docs\nprintf ok")).toEqual([["printf", "ok"]]);
+		const commentWords = lexShellCommand("# read the docs\nprintf ok").filter(t => t.kind === "word");
+		expect(commentWords.map(t => [t.value, Boolean(t.comment)])).toEqual([
+			["#", true],
+			["read", true],
+			["the", true],
+			["docs", true],
+			["printf", false],
+			["ok", false],
+		]);
+	});
+
+	it("splits heredoc bodies out of code chunks without being fooled by quoted delimiters", () => {
+		const command = "wc -c <<EOF\n$'\\'\nEOF\nread file";
+		const parts = splitShellHeredocs(command);
+		expect(parts.map(p => p.text).join("\n")).toBe(command);
+		const codeSegments = parts.filter(p => p.kind === "code").flatMap(p => tokenizeShellSegments(p.text));
+		expect(codeSegments).toEqual([
+			["wc", "-c", "<<EOF"],
+			["read", "file"],
+		]);
+
+		// Quoted `<<EOF` is plain text, not a heredoc opener (single-line and multi-line).
+		const quoted = 'echo "<<EOF"\nread file';
+		expect(splitShellHeredocs(quoted)).toEqual([{ kind: "code", text: quoted }]);
+		const multilineQuoted = "echo 'example:\n<<EOF\n'\nread file";
+		const multilineParts = splitShellHeredocs(multilineQuoted);
+		expect(multilineParts).toEqual([{ kind: "code", text: multilineQuoted }]);
+		expect(tokenizeShellSegments(multilineParts[0]!.text)).toEqual([
+			["echo", "example:\n<<EOF\n"],
+			["read", "file"],
+		]);
+
+		// Complete delimiter words (including hyphens) close the heredoc rather than matching only a prefix.
+		const hyphenDelim = "cat <<END-TEXT\nhello\nEND-TEXT\nread file";
+		const hyphenParts = splitShellHeredocs(hyphenDelim);
+		expect(hyphenParts.map(p => p.text).join("\n")).toBe(hyphenDelim);
+		expect(hyphenParts.filter(p => p.kind === "code").flatMap(p => tokenizeShellSegments(p.text))).toEqual([
+			["cat", "<<END-TEXT"],
+			["read", "file"],
+		]);
+
+		// Unquoted heredocs mark quoted=false and expose $(...) substitutions; quoted delimiters mark quoted=true.
+		const unquotedSubst = "cat <<EOF\n$(read file)\nEOF";
+		const unquotedParts = splitShellHeredocs(unquotedSubst);
+		const body = unquotedParts.find(p => p.kind === "heredoc" && !p.delimiter);
+		expect(body?.kind === "heredoc" && body.quoted).toBe(false);
+		expect(body ? extractHeredocCommandSubstitutions(body.text) : []).toEqual(["read file"]);
+
+		const quotedSubst = "cat <<'EOF'\n$(read file)\nEOF";
+		const quotedBody = splitShellHeredocs(quotedSubst).find(p => p.kind === "heredoc" && !p.delimiter);
+		expect(quotedBody?.kind === "heredoc" && quotedBody.quoted).toBe(true);
+	});
+
+	it("disables ANSI-C quoting for shells that lack it", () => {
+		expect(shellLexOptionsForShell("/bin/dash")).toEqual({ ansiC: false });
+		expect(shellLexOptionsForShell("C:\\Windows\\System32\\cmd.exe")).toEqual({ ansiC: false });
+		expect(shellLexOptionsForShell("/bin/bash")).toEqual({});
+		expect(shellLexOptionsForShell("/bin/zsh")).toEqual({});
 	});
 });

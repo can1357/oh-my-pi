@@ -17,8 +17,8 @@ export function tokenizeShellSegments(command: string, options?: ShellLexOptions
 	let current: string[] = [];
 	for (const token of lexShellCommand(command, options)) {
 		if (token.kind === "word") {
-			// Empty quoted words (`''`) carry no argument text.
-			if (token.value.length > 0) current.push(token.value);
+			// Comment words are not executable command tokens; empty quoted words (`''`) carry no argument text.
+			if (!token.comment && token.value.length > 0) current.push(token.value);
 		} else if (/[\n;&|()]/.test(token.raw) && current.length > 0) {
 			segments.push(current);
 			current = [];
@@ -73,15 +73,281 @@ export function tokenizeConservativeShellSegments(command: string): string[][] {
 	return [...segments.values()];
 }
 
+/** Lexer dialect options for a resolved host shell executable path (e.g. dash lacks ANSI-C `$'...'` quoting). */
+export function shellLexOptionsForShell(shell?: string): ShellLexOptions {
+	if (!shell) return {};
+	const base = shell.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+	if (
+		base === "dash" ||
+		base === "dash.exe" ||
+		base === "cmd" ||
+		base === "cmd.exe" ||
+		base === "powershell" ||
+		base === "powershell.exe" ||
+		base === "pwsh" ||
+		base === "pwsh.exe"
+	) {
+		return { ansiC: false };
+	}
+	return {};
+}
+
+const HEREDOC_WORD_DELIMITERS = new Set([" ", "\t", ";", "&", "|", "(", ")", "<", ">"]);
+
+interface HeredocOpener {
+	delimiter: string;
+	tabs: boolean;
+	quoted: boolean;
+}
+
+/**
+ * Reads the complete POSIX shell delimiter word immediately after `<<` / `<<-` starting at `start`.
+ * Returns `null` when no complete word follows (e.g. EOL, operator, or unterminated quote).
+ */
+function readHeredocDelimiter(line: string, start: number): { delimiter: string; quoted: boolean; end: number } | null {
+	let i = start;
+	while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+	if (i >= line.length || HEREDOC_WORD_DELIMITERS.has(line[i])) return null;
+	let delimiter = "";
+	let quoted = false;
+	let hasText = false;
+	while (i < line.length && !HEREDOC_WORD_DELIMITERS.has(line[i])) {
+		const ch = line[i];
+		if (ch === "'") {
+			quoted = true;
+			hasText = true;
+			i++;
+			while (i < line.length && line[i] !== "'") {
+				delimiter += line[i++];
+			}
+			if (i >= line.length) return null;
+			i++;
+		} else if (ch === '"') {
+			quoted = true;
+			hasText = true;
+			i++;
+			while (i < line.length && line[i] !== '"') {
+				if (line[i] === "\\" && i + 1 < line.length) {
+					const next = line[i + 1];
+					if (next === '"' || next === "\\" || next === "$" || next === "`") {
+						delimiter += next;
+						i += 2;
+						continue;
+					}
+				}
+				delimiter += line[i++];
+			}
+			if (i >= line.length) return null;
+			i++;
+		} else if (ch === "\\" && i + 1 < line.length) {
+			quoted = true;
+			hasText = true;
+			delimiter += line[i + 1];
+			i += 2;
+		} else {
+			hasText = true;
+			delimiter += ch;
+			i++;
+		}
+	}
+	return hasText ? { delimiter, quoted, end: i } : null;
+}
+
+interface QuoteScanState {
+	inSingle: boolean;
+	inDouble: boolean;
+	ansi: boolean;
+}
+
+/**
+ * Finds unquoted `<<WORD` / `<<-WORD` openers on one command line while updating cross-line quote state,
+ * honoring `options` (dialect `ansiC` and `comments`).
+ */
+function scanLineHeredocOpeners(line: string, state: QuoteScanState, options: ShellLexOptions): HeredocOpener[] {
+	const ansiC = options.ansiC !== false;
+	const comments = options.comments !== false;
+	const openers: HeredocOpener[] = [];
+	let escapedAt = -1;
+	let atWordStart = !state.inSingle && !state.inDouble;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (state.inSingle) {
+			if (state.ansi && ch === "\\" && i + 1 < line.length) {
+				i++;
+				continue;
+			}
+			if (ch === "'") {
+				state.inSingle = false;
+				state.ansi = false;
+			}
+			continue;
+		}
+		if (state.inDouble) {
+			if (ch === "\\" && i + 1 < line.length) {
+				i++;
+				continue;
+			}
+			if (ch === '"') state.inDouble = false;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || SHELL_OPERATOR_CHARS.has(ch)) {
+			atWordStart = true;
+			continue;
+		}
+		if (ch === "#" && comments && atWordStart) break;
+		if (ch === "'") {
+			state.inSingle = true;
+			state.ansi = ansiC && line[i - 1] === "$" && escapedAt !== i - 1;
+			atWordStart = false;
+			continue;
+		}
+		if (ch === '"') {
+			state.inDouble = true;
+			atWordStart = false;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < line.length) {
+			escapedAt = i + 1;
+			i++;
+			atWordStart = false;
+			continue;
+		}
+		if (ch === "<" && line[i + 1] === "<" && line[i - 1] !== "<" && line[i + 2] !== "<") {
+			const tabs = line[i + 2] === "-";
+			const parsed = readHeredocDelimiter(line, i + (tabs ? 3 : 2));
+			if (parsed) {
+				openers.push({ delimiter: parsed.delimiter, tabs, quoted: parsed.quoted });
+				i = parsed.end - 1;
+				atWordStart = false;
+				continue;
+			}
+		}
+		atWordStart = false;
+	}
+	return openers;
+}
+
+/**
+ * Extracts inner command text from unescaped `$(...)` and backtick command substitutions inside an
+ * expandable (unquoted) here-document body so tool-command routing sees nested invocations.
+ */
+export function extractHeredocCommandSubstitutions(body: string): string[] {
+	if (!body.includes("$(") && !body.includes("`")) return [];
+	const commands: string[] = [];
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i];
+		if (ch === "\\" && i + 1 < body.length) {
+			i++;
+			continue;
+		}
+		if (ch === "$" && body[i + 1] === "(" && body[i + 2] !== "(") {
+			let depth = 1;
+			let quote = "";
+			let j = i + 2;
+			for (; j < body.length; j++) {
+				const c = body[j];
+				if (quote === "'") {
+					if (c === "'") quote = "";
+				} else if (c === "\\") {
+					j++;
+				} else if (quote === '"') {
+					if (c === '"') quote = "";
+				} else if (c === "'" || c === '"') {
+					quote = c;
+				} else if (c === "(") {
+					depth++;
+				} else if (c === ")" && --depth === 0) {
+					break;
+				}
+			}
+			const inner = body.slice(i + 2, j);
+			if (inner.trim().length > 0) commands.push(inner);
+			i = j;
+			continue;
+		}
+		if (ch === "`") {
+			let j = i + 1;
+			let inner = "";
+			for (; j < body.length; j++) {
+				if (body[j] === "\\" && j + 1 < body.length) {
+					const next = body[j + 1];
+					if (next === "`" || next === "\\" || next === "$") {
+						inner += next;
+						j++;
+						continue;
+					}
+				}
+				if (body[j] === "`") break;
+				inner += body[j];
+			}
+			if (inner.trim().length > 0) commands.push(inner);
+			i = j;
+		}
+	}
+	return commands;
+}
+
+/** One slice of a shell command produced by {@link splitShellHeredocs}. */
+export type ShellHeredocPart =
+	| { kind: "code"; text: string }
+	| { kind: "heredoc"; text: string; quoted: boolean; delimiter?: true };
+
+/**
+ * Splits a multi-line shell command into `"code"` chunks and `"heredoc"` body/delimiter parts
+ * while preserving quote state across code lines and honoring `options` (host shell dialect).
+ * Joining the returned `text` fields with `"\n"` reproduces `command` verbatim.
+ */
+export function splitShellHeredocs(command: string, options: ShellLexOptions = {}): ShellHeredocPart[] {
+	if (!command.includes("<<")) return [{ kind: "code", text: command }];
+	const parts: ShellHeredocPart[] = [];
+	const pending: HeredocOpener[] = [];
+	const quoteState: QuoteScanState = { inSingle: false, inDouble: false, ansi: false };
+	let codeChunk: string[] = [];
+	let bodyChunk: string[] = [];
+	const flushCode = () => {
+		if (codeChunk.length > 0) {
+			parts.push({ kind: "code", text: codeChunk.join("\n") });
+			codeChunk = [];
+		}
+	};
+	const flushBody = (quoted: boolean) => {
+		if (bodyChunk.length > 0) {
+			parts.push({ kind: "heredoc", text: bodyChunk.join("\n"), quoted });
+			bodyChunk = [];
+		}
+	};
+	for (const line of command.split("\n")) {
+		const open = pending[0];
+		if (open) {
+			if ((open.tabs ? line.replace(/^\t+/, "") : line) === open.delimiter) {
+				flushBody(open.quoted);
+				parts.push({ kind: "heredoc", text: line, quoted: true, delimiter: true });
+				pending.shift();
+			} else {
+				bodyChunk.push(line);
+			}
+			continue;
+		}
+		codeChunk.push(line);
+		for (const opener of scanLineHeredocOpeners(line, quoteState, options)) pending.push(opener);
+		if (pending.length > 0) flushCode();
+	}
+	if (pending[0]) flushBody(pending[0].quoted);
+	flushCode();
+	return parts;
+}
+
 /** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
-export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
+export type ShellToken =
+	| { kind: "word"; raw: string; value: string; comment?: true }
+	| { kind: "separator"; raw: string };
 
 /**
  * Lex a command into words and separators with their source text, so callers can rewrite words
  * and reassemble the command. Word boundaries match {@link tokenizeShellSegments}: `value` is the
  * quote/escape-removed word, `raw` its verbatim spelling; separators are runs of spaces, tabs, and
- * the operator characters `\n ; & | ( )`. A `#` comment is part of its words: operators inside it
- * do not split, and a newline ends it.
+ * the operator characters `\n ; & | ( )`. Words inside a `#` comment carry `comment: true`:
+ * operators inside a comment do not split, and a newline ends it.
  */
 export function lexShellCommand(command: string, options: ShellLexOptions = {}): ShellToken[] {
 	const ansiC = options.ansiC !== false;
@@ -89,6 +355,7 @@ export function lexShellCommand(command: string, options: ShellLexOptions = {}):
 	const tokens: ShellToken[] = [];
 	let value = "";
 	let wordStart = -1;
+	let wordComment = false;
 	let separatorStart = -1;
 	let inSingle = false;
 	let inDouble = false;
@@ -102,12 +369,18 @@ export function lexShellCommand(command: string, options: ShellLexOptions = {}):
 			separatorStart = -1;
 		}
 		wordStart = index;
+		wordComment = inComment;
 	};
 	const endWord = (index: number) => {
 		if (wordStart < 0) return;
-		tokens.push({ kind: "word", raw: command.slice(wordStart, index), value });
+		tokens.push(
+			wordComment
+				? { kind: "word", raw: command.slice(wordStart, index), value, comment: true }
+				: { kind: "word", raw: command.slice(wordStart, index), value },
+		);
 		value = "";
 		wordStart = -1;
+		wordComment = false;
 	};
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
@@ -173,6 +446,8 @@ export function lexShellCommand(command: string, options: ShellLexOptions = {}):
 		} else if (ch === "#" && comments && startsWord) {
 			// A `#` glued to a word (`$#`, `${x#y}` shape words) stays plain text.
 			inComment = true;
+			wordComment = true;
+			value += ch;
 		} else {
 			value += ch;
 		}
