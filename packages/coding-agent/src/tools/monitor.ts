@@ -1,0 +1,216 @@
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { prompt } from "@oh-my-pi/pi-utils";
+import monitorDescription from "../prompts/tools/monitor.md" with { type: "text" };
+import {
+	inferMonitorProvider,
+	MONITOR_BACKENDS,
+	MONITOR_PROVIDERS,
+	type MonitorEvent,
+	type MonitorFrequency,
+	type MonitorProvider,
+	type MonitorSummary,
+	parseMonitorFrequency,
+	resolveMonitorKeys,
+} from "../web/monitor";
+import type { ToolSession } from ".";
+import { ToolError, throwIfAborted } from "./tool-errors";
+
+export const monitorSchema = type({
+	op: type("'create' | 'list' | 'events' | 'delete'").describe("monitor operation"),
+	"provider?": type("'parallel' | 'firecrawl' | 'exa'").describe(
+		"backend; create defaults to the first configured, events/delete infer it from the id",
+	),
+	"id?": type("string").describe("monitor id (events, delete)"),
+	"query?": type("string").describe("create: what to watch the web for"),
+	"urls?": type("string[]").describe("create: pages to diff on each check (firecrawl)"),
+	"goal?": type("string").describe("create: what counts as a meaningful change (firecrawl)"),
+	"name?": type("string").describe("create: display name"),
+	"frequency?": type("string").describe("create: check interval <n>h|d|w, 1h-30d (default 1d)"),
+	"webhook_url?": type("string").describe("create: optional public HTTPS push target (required by exa)"),
+	"limit?": type("number").describe("max items (list default 20, events default 10, max 50)"),
+	"cursor?": type("string").describe("next-page token from a previous list/events result"),
+});
+
+export type MonitorToolInput = typeof monitorSchema.infer;
+
+export interface MonitorToolDetails {
+	op: MonitorToolInput["op"];
+	provider?: MonitorProvider;
+	monitors?: MonitorSummary[];
+	events?: MonitorEvent[];
+	nextCursor?: string;
+	/** Per-provider failures from a multi-provider `list`. */
+	errors?: string[];
+}
+
+const MAX_LIMIT = 50;
+
+function pageLimit(limit: number | undefined, fallback: number): number {
+	if (limit === undefined) return fallback;
+	return Math.min(MAX_LIMIT, Math.max(1, Math.trunc(limit)));
+}
+
+function formatMonitor(monitor: MonitorSummary): string {
+	const head = `- ${monitor.provider} ${monitor.id} [${monitor.status}]${monitor.name ? ` ${monitor.name}` : ""}`;
+	const meta = [
+		monitor.target && `watches: ${monitor.target}`,
+		monitor.schedule && `schedule: ${monitor.schedule}`,
+		monitor.lastRunAt && `last run: ${monitor.lastRunAt}`,
+		monitor.nextRunAt && `next run: ${monitor.nextRunAt}`,
+	].filter(Boolean);
+	return meta.length ? `${head}\n  ${meta.join("; ")}` : head;
+}
+
+function formatEvent(event: MonitorEvent): string {
+	const lines = [`## ${event.date ?? "undated"}${event.status ? ` [${event.status}]` : ""} ${event.id}`];
+	if (event.text) lines.push(event.text);
+	for (const link of event.links) {
+		lines.push(`- ${link.title ? `${link.title} ` : ""}${link.url}${link.note ? ` (${link.note})` : ""}`);
+	}
+	return lines.join("\n");
+}
+
+function withCursor(text: string, cursor: string | undefined): string {
+	return cursor ? `${text}\n\nMore results: pass cursor "${cursor}".` : text;
+}
+
+/** Recurring web watches on Parallel Monitor, Firecrawl monitoring and Exa Monitors; results are polled, not pushed. */
+export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolDetails> {
+	readonly name = "monitor";
+	readonly approval = (args: unknown): ToolApprovalDecision => {
+		const op = args && typeof args === "object" && "op" in args ? args.op : undefined;
+		return op === "list" || op === "events" ? "read" : "exec";
+	};
+	readonly label = "Monitor";
+	readonly summary = "Create, list, poll and delete recurring web monitors";
+	readonly loadMode = "discoverable";
+	readonly description = prompt.render(monitorDescription);
+	readonly parameters = monitorSchema;
+	readonly strict = false;
+
+	readonly #session: ToolSession;
+	readonly #fetch: FetchImpl;
+
+	constructor(session: ToolSession, fetchImpl: FetchImpl = fetch) {
+		this.#session = session;
+		this.#fetch = fetchImpl;
+	}
+
+	async execute(
+		_toolCallId: string,
+		params: MonitorToolInput,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<MonitorToolDetails>> {
+		const keys = await resolveMonitorKeys(this.#session.settings.getStorage());
+		throwIfAborted(signal);
+		const context = (provider: MonitorProvider) => {
+			const apiKey = keys[provider];
+			if (!apiKey) throw new ToolError(`No ${provider} API key is configured for monitors.`);
+			return { apiKey, fetch: this.#fetch, signal };
+		};
+		const configured = MONITOR_PROVIDERS.filter(provider => keys[provider]);
+		if (!configured.length) {
+			throw new ToolError(
+				"No monitor provider is configured: set PARALLEL_API_KEY, FIRECRAWL_API_KEY or EXA_API_KEY.",
+			);
+		}
+
+		switch (params.op) {
+			case "create": {
+				const candidates: MonitorProvider[] = params.provider
+					? [params.provider]
+					: params.urls?.length
+						? ["firecrawl"]
+						: ["parallel", "firecrawl", ...(params.webhook_url ? (["exa"] as const) : [])];
+				const provider = candidates.find(candidate => keys[candidate]);
+				if (!provider) throw new ToolError(`No API key is configured for ${candidates.join(" or ")} monitors.`);
+				let frequency: MonitorFrequency;
+				try {
+					frequency = parseMonitorFrequency(params.frequency);
+				} catch (err) {
+					throw new ToolError(err instanceof Error ? err.message : String(err));
+				}
+				const monitor = await MONITOR_BACKENDS[provider].create(
+					{
+						query: params.query?.trim() || undefined,
+						urls: params.urls,
+						goal: params.goal?.trim() || undefined,
+						name: params.name?.trim() || undefined,
+						frequency,
+						webhookUrl: params.webhook_url?.trim() || undefined,
+					},
+					context(provider),
+				);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Created ${provider} monitor. It bills on every run until deleted.\n${formatMonitor(monitor)}`,
+						},
+					],
+					details: { op: "create", provider, monitors: [monitor] },
+				};
+			}
+			case "list": {
+				const limit = pageLimit(params.limit, 20);
+				const providers = params.provider ? [params.provider] : configured;
+				const results = await Promise.allSettled(
+					providers.map(provider =>
+						MONITOR_BACKENDS[provider].list(context(provider), {
+							limit,
+							cursor: params.provider ? params.cursor : undefined,
+						}),
+					),
+				);
+				const monitors: MonitorSummary[] = [];
+				const errors: string[] = [];
+				let nextCursor: string | undefined;
+				results.forEach((result, index) => {
+					if (result.status === "fulfilled") {
+						monitors.push(...result.value.items);
+						if (params.provider) nextCursor = result.value.nextCursor;
+					} else {
+						const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
+						errors.push(`${providers[index]}: ${reason}`);
+					}
+				});
+				if (params.provider && errors.length) throw new ToolError(errors[0]!);
+				const body = monitors.length
+					? monitors.map(formatMonitor).join("\n")
+					: `No monitors on ${providers.join(", ")}.`;
+				const text = errors.length ? `${body}\n\nFailed: ${errors.join("; ")}` : body;
+				return {
+					content: [{ type: "text", text: withCursor(text, nextCursor) }],
+					details: { op: "list", provider: params.provider, monitors, nextCursor, errors },
+				};
+			}
+			case "events":
+			case "delete": {
+				const id = params.id?.trim();
+				if (!id) throw new ToolError(`op ${params.op} needs the monitor \`id\`.`);
+				const provider = params.provider ?? inferMonitorProvider(id);
+				if (!provider) throw new ToolError(`Cannot tell which provider owns monitor ${id}; pass \`provider\`.`);
+				if (params.op === "delete") {
+					await MONITOR_BACKENDS[provider].delete(id, context(provider));
+					return {
+						content: [{ type: "text", text: `Deleted ${provider} monitor ${id}; it will not run again.` }],
+						details: { op: "delete", provider },
+					};
+				}
+				const page = await MONITOR_BACKENDS[provider].events(id, context(provider), {
+					limit: pageLimit(params.limit, 10),
+					cursor: params.cursor,
+				});
+				const text = page.items.length
+					? page.items.map(formatEvent).join("\n\n")
+					: `No events yet for ${provider} monitor ${id}.`;
+				return {
+					content: [{ type: "text", text: withCursor(text, page.nextCursor) }],
+					details: { op: "events", provider, events: page.items, nextCursor: page.nextCursor },
+				};
+			}
+		}
+	}
+}

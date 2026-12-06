@@ -1261,6 +1261,18 @@ export const cfgWebSearchEnabled = register({
 	},
 });
 
+export const cfgMonitorEnabled = register({
+	id: "monitor.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Monitor",
+		description: "Enable the monitor tool for recurring web monitors on Parallel, Firecrawl or Exa",
+	},
+});
+
 export const cfgSecurityEnabled = register({
 	id: "security.enabled",
 	type: "boolean",
@@ -1587,6 +1599,7 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
+	monitor: cfgMonitorEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,

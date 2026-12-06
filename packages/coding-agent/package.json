@@ -539,6 +539,14 @@
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
 		},
+		"./web/monitor": {
+			"types": "./src/web/monitor/index.ts",
+			"import": "./src/web/monitor/index.ts"
+		},
+		"./web/monitor/*": {
+			"types": "./src/web/monitor/*.ts",
+			"import": "./src/web/monitor/*.ts"
+		},
 		"./web/search": {
 			"types": "./src/web/search/index.ts",
 			"import": "./src/web/search/index.ts"
