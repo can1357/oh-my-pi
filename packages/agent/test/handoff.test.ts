@@ -44,6 +44,7 @@ const routing = { apiKey: "test-key", sessionId: "sess-1:side:42", promptCacheKe
 
 /** A `/v1/messages` request body, as far as these tests read it. */
 interface WireRequest {
+	system?: unknown;
 	tools?: { name: string }[];
 	tool_choice?: unknown;
 }
@@ -325,6 +326,35 @@ describe("handoff helpers", () => {
 			tools: first?.tools,
 			toolChoice: { type: "none" },
 		});
+		expect(document).toBe("## Goal\nGo on without tools");
+	});
+
+	test("generateHandoffFromContext asks a reply that ends its turn on a tool call again with tool_choice none", async () => {
+		// Claude can end its turn (`end_turn`) on a tool call, which the adapter reads as a plain stop: that reply holds
+		// no document either, and `/handoff` would fail on its empty text. The retry keeps the tools and system prompt
+		// of the first request, and the call runs nowhere.
+		const executed = vi.spyOn(probeTool, "execute");
+		const { requests, fetch } = recordingFetch(turn =>
+			turn === 1
+				? sseReply(
+						{ type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+						[{ type: "input_json_delta", partial_json: "{}" }],
+						"end_turn",
+					)
+				: sseReply({ type: "text", text: "" }, textDelta("## Goal\nGo on without tools")),
+		);
+
+		const document = await generateHandoffFromContext(handoffContext(), model, {
+			streamOptions: { apiKey: "test", fetch },
+		});
+
+		const [first, ...later] = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(first?.tool_choice).toBeUndefined();
+		expect(later.map(body => body.tool_choice)).toEqual([{ type: "none" }]);
+		expect(later.map(body => JSON.stringify([body.tools, body.system]))).toEqual([
+			JSON.stringify([first?.tools, first?.system]),
+		]);
+		expect(executed).not.toHaveBeenCalled();
 		expect(document).toBe("## Goal\nGo on without tools");
 	});
 

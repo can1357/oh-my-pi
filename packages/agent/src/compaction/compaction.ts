@@ -1238,7 +1238,7 @@ export interface HandoffFromContextOptions {
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
  * cache-first tool choice, one retry for auto-only `tool_choice` providers, one
- * retry with `tool_choice: none` for a reply that stopped to call a tool (only
+ * retry with `tool_choice: none` for a reply that ends on a tool call (only
  * on an Anthropic Messages model that honours `none`, and not after the
  * auto-only retry; if that retry gets the auto-only 400, the earlier reply's
  * text is kept), oneshot telemetry, text-only extraction (which drops the
@@ -1293,13 +1293,19 @@ export async function generateHandoffFromContext(
 		);
 	}
 	// On an Anthropic Messages model that honours `none` (`toolFreeTurn`), when no auto-only retry ran: a reply that
-	// stopped to call a tool holds no finished document, so ask once more with a hard `tool_choice: none` and the tools
-	// as they were. `none` forbids every call; taking the tools off instead would change the cached prefix from its
-	// first block, and a request whose history holds tool calls and results but declares no tools can be refused. That
-	// request writes the conversation to the cache again, but the handoff is not lost: if an endpoint that accepts
-	// only `auto` refuses this `none` with the same 400, keep the earlier reply's text. That endpoint accepted the
-	// earlier request, so it went out with no `tool_choice` (`auto`).
-	if (response.stopReason === "toolUse" && toolFreeTurn && !refusedNone) {
+	// ends on a tool call holds no finished document, whether it stopped for the call (`tool_use`) or ended its turn
+	// there (`end_turn`, as Claude does), so ask once more with a hard `tool_choice: none` and the tools as they were.
+	// `none` forbids every call; taking the tools off instead would change the cached prefix from its first block, and a
+	// request whose history holds tool calls and results but declares no tools can be refused. That request writes the
+	// conversation to the cache again, but the handoff is not lost: if an endpoint that accepts only `auto` refuses this
+	// `none` with the same 400, keep the earlier reply's text. That endpoint accepted the earlier request, so it went out
+	// with no `tool_choice` (`auto`).
+	if (
+		toolFreeTurn &&
+		!refusedNone &&
+		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
+		response.content.at(-1)?.type === "toolCall"
+	) {
 		const toolCallReply = response;
 		const retryResponse = await instrumentedCompleteSimple(
 			model,

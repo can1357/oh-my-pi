@@ -1395,6 +1395,8 @@ async function runLoopBody(
 		let turnToolChoice: ToolChoice | undefined;
 		// The turn takes no tool call (`none`), and the adapter may send it with no `tool_choice`; see where it is set.
 		let toolFreeTurn = false;
+		// That turn has made its one continuation, sent with a hard `tool_choice: none`; see where it is set.
+		let toolFreeContinuation = false;
 		let softRequiredTool: string | undefined;
 		let softSatisfies: SoftToolRequirement["satisfies"];
 		let softUnsatisfiedNotice: SoftToolRequirement["unsatisfiedNotice"];
@@ -1538,14 +1540,16 @@ async function runLoopBody(
 						// declares the gateway's own `web_search` while its header is on, an MCP server, or any typed
 						// tool (a server tool or a typed client tool). The turn asks for no tool call in a hidden
 						// reminder, and declines a tool call its reply makes anyway: it is paired with a skipped
-						// result, and nothing of it runs while it streams (see below). An endpoint that cannot honour
-						// `none` (`supportsNoneToolChoice: false`) has the adapter take the tools off instead.
+						// result, nothing of it runs while it streams, and a reply that ends on it gets one continuation
+						// with a hard `none` (see below). An endpoint that cannot honour `none`
+						// (`supportsNoneToolChoice: false`) has the adapter take the tools off instead.
 						const turnModel = config.getModel?.() ?? config.model;
 						toolFreeTurn =
 							choice === "none" &&
 							isAnthropicMessagesModel(turnModel) &&
 							turnModel.compat.supportsNoneToolChoice !== false;
 						turnToolChoice = choice;
+						toolFreeContinuation = false;
 						if (toolFreeTurn) {
 							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
 							currentContext.messages.push(reminder);
@@ -1664,6 +1668,7 @@ async function runLoopBody(
 							);
 						},
 						toolFreeTurn,
+						toolFreeContinuation,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -1922,11 +1927,23 @@ async function runLoopBody(
 							status: deadlinePassed ? "aborted" : "skipped",
 						});
 					}
-					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
+					if (toolFreeTurn) {
+						// A turn that takes no tool call, whose reply ends on a call it made anyway or stops at its output
+						// limit after one, holds no answer: it asks once more, as the rest of this turn (a fresh resolution
+						// would let a tool call run), with a hard `tool_choice: none`. That writes the conversation to the
+						// cache again, but only after the model called a tool it was told it has none of. The continuation
+						// comes once a turn: a tool call its reply makes is declined like this one, and the turn ends.
+						if (
+							!toolFreeContinuation &&
+							!deadlinePassed &&
+							(message.stopReason === "length" || message.content.at(-1)?.type === "toolCall")
+						) {
+							hasMoreToolCalls = true;
+							directiveResolvedForTurn = true;
+							toolFreeContinuation = true;
+						}
+					} else if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
-						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
-						// through it, where a fresh resolution would let a tool call run.
-						if (toolFreeTurn) directiveResolvedForTurn = true;
 					}
 				}
 
@@ -2281,6 +2298,11 @@ async function streamAssistantResponse(
 	 * `edit`'s preview) and starts no speculative work either.
 	 */
 	toolFreeTurn = false,
+	/**
+	 * The request is the one continuation of a turn that takes no tool call, after a reply that made a tool call
+	 * anyway: it goes out with a hard `tool_choice: none`, which the adapter keeps.
+	 */
+	hardNoneToolChoice = false,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -2442,8 +2464,9 @@ async function streamAssistantResponse(
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
-				// The turn declines any tool call itself: the adapter decides `none` on the request it sends.
-				toolFreeTurn: effectiveToolChoice === "none" && toolFreeTurn,
+				// The turn declines any tool call itself: the adapter decides `none` on the request it sends, except on
+				// the turn's one continuation, which sends it hard.
+				toolFreeTurn: effectiveToolChoice === "none" && toolFreeTurn && !hardNoneToolChoice,
 				reasoning: effectiveReasoning,
 				disableReasoning: effectiveDisableReasoning,
 				temperature: effectiveTemperature,
