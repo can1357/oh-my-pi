@@ -94,7 +94,10 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		emitAssistantContent,
 		emitAgentEnd: () => fake.emit({ type: "agent_end", messages: [...messages] }),
 		emitToolResult,
-		emitTodoReminder: () => fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 }),
+		emitTodoReminder: () => {
+			fake.emit({ type: "todo_reminder", todos: [], attempt: 1, maxAttempts: 3 });
+			fake.emit({ type: "agent_start" });
+		},
 		emitPrompt: (text, role = "user") => {
 			fake.emit({ type: "agent_start" });
 			fake.emit({
@@ -675,6 +678,35 @@ describe("runSubprocess result acceptance", () => {
 			expect(body).toBe("Line 42 is fine.\n\nTodo marked done.");
 		},
 	);
+
+	it("keeps each closing line when a second todo reminder follows a todo-only reply", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked line 42 done.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-2", name: "todo", arguments: { op: "done", task: "Check line 43" } },
+			]);
+			harness.emitAssistantText("Marked line 43 done.");
+		});
+		expect(body).toBe("Line 42 is fine.\n\nMarked line 42 done.\n\nMarked line 43 done.");
+	});
+
+	it("relays a todo-reminder reply alone when it restates the report it follows", async () => {
+		const body = await peerWakeRelay(harness => {
+			harness.emitAssistantText("Line 42 is fine.");
+			harness.emitTodoReminder();
+			harness.emitAssistantContent([
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Check line 42" } },
+			]);
+			harness.emitAssistantText("Marked done. Line 42 is fine.");
+		});
+		expect(body).toBe("Marked done. Line 42 is fine.");
+	});
 
 	// Regression: an aborted reminder reply stayed open, so the next prompt's `todo` call read as
 	// reconciling the list and its report was appended to the previous one.
