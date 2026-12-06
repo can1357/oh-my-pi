@@ -435,6 +435,11 @@ struct GrepArgs {
 	/// PATTERN followed by FILEs (PATTERN is omitted with -e or -f).
 	#[arg(value_name = "ARGS")]
 	args: Vec<OsString>,
+
+	/// Per-invocation compiler budget for testing bounded-primary error propagation.
+	#[cfg(test)]
+	#[arg(skip)]
+	auxiliary_size_limit: Option<usize>,
 }
 
 /// Parsed GNU `grep` invocation, including option occurrence order.
@@ -834,13 +839,18 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 	error.to_string().starts_with("compiled regex exceeds size limit")
 }
 
+/// The final non-empty line of a regex-engine error, without its `"error: "` prefix.
+fn engine_error_line(text: &str) -> &str {
+	let line = text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default();
+	line.strip_prefix("error: ").unwrap_or(line)
+}
+
 /// One line for an error the regex engine raised after translation: GNU's
 /// wording where glibc has a counterpart, else the engine's own final line,
 /// never its multi-line excerpt of the internal `(?:…)` wrapper.
 fn engine_error_message(error: &grep_regex::Error) -> String {
 	let text = error.to_string();
-	let line = text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default();
-	let line = line.strip_prefix("error: ").unwrap_or(line);
+	let line = engine_error_line(&text);
 	if line.starts_with("invalid character class range") {
 		bre::BreError::InvalidCharacterRange.gnu_message().to_owned()
 	} else if line.contains("size limit") {
@@ -878,10 +888,21 @@ fn for_locale(pattern: String, utf8: bool) -> String {
 	written
 }
 
+/// The primary matcher's NFA size limit, matching `grep-regex`'s default.
+const ENGINE_SIZE_LIMIT: usize = 100 << 20;
+
+/// The primary matcher's AST nesting limit, matching `grep-regex`'s default.
+const ENGINE_NEST_LIMIT: u32 = 250;
+
+/// The nesting limit for [`LongestWord`] and [`ByteWords`]: wrapping the
+/// primary's `(?:p1)|(?:p2)` alternation in a non-capturing group inside a
+/// concatenation adds two AST levels.
+const WRAPPED_NEST_LIMIT: u32 = ENGINE_NEST_LIMIT + 2;
+
 /// The most memory, in bytes, that each automaton the engine compiles from
 /// the patterns of one search (`-e` and `-f` together) may take while they
 /// hold the letter classes of a UTF-8 locale (see
-/// [`bre::utf8_letter_classes`]); the engine's own limit is 100 MiB. Each
+/// [`bre::utf8_letter_classes`]); the engine's own limit is [`ENGINE_SIZE_LIMIT`]. Each
 /// such class compiles to tens of KiB, where an ASCII one takes tens of
 /// bytes, and every copy a repeat makes counts in full, so a pattern that
 /// repeats one built slowly: `[[:alpha:]]\{1,2000\}` took 0.7 s, and
@@ -891,6 +912,11 @@ fn for_locale(pattern: String, utf8: bool) -> String {
 /// stops at the bound as soon, and every pattern of the search is built with
 /// the engine's ASCII classes, as before.
 const UTF8_CLASSES_SIZE_LIMIT: usize = 2 << 20;
+
+/// Joins `patterns` as a single non-capturing alternation, matching `grep-regex`.
+fn alternation_pattern<P: AsRef<str>>(patterns: &[P]) -> String {
+	patterns.iter().map(|pattern| format!("(?:{})", pattern.as_ref())).collect::<Vec<_>>().join("|")
+}
 
 /// `patterns`, translated to the engine's syntax, with the letter classes of
 /// a UTF-8 locale, or `None` where that changes none of them.
@@ -922,11 +948,13 @@ enum GrepMatcher {
 }
 
 /// The regex crate's matcher, which reads a line that is not UTF-8 with
-/// [`ByteWords`] where the patterns hold a word edge.
+/// [`ByteWords`] where the patterns hold a word edge. Under `-o -w` its
+/// matches on the other lines are extended by [`LongestWord`].
 #[derive(Clone)]
 struct RustMatcher {
-	regex: RegexMatcher,
-	words: Option<ByteWords>,
+	regex:   RegexMatcher,
+	words:   Option<ByteWords>,
+	longest: Option<LongestWord>,
 }
 
 impl RustMatcher {
@@ -943,7 +971,10 @@ impl Matcher for RustMatcher {
 	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, NoError> {
 		match self.words_for(haystack) {
 			Some(words) => words.find_at(haystack, at),
-			None => self.regex.find_at(haystack, at),
+			None => match &self.longest {
+				Some(longest) => longest.find_at(haystack, at),
+				None => self.regex.find_at(haystack, at),
+			},
 		}
 	}
 
@@ -971,7 +1002,10 @@ impl Matcher for RustMatcher {
 	{
 		match self.words_for(haystack) {
 			Some(words) => words.try_find_iter_at(haystack, at, matched),
-			None => self.regex.try_find_iter_at(haystack, at, matched),
+			None => match &self.longest {
+				Some(longest) => longest.try_find_iter_at(haystack, at, matched),
+				None => self.regex.try_find_iter_at(haystack, at, matched),
+			},
 		}
 	}
 
@@ -990,6 +1024,76 @@ impl Matcher for RustMatcher {
 			Some(_) => Ok(self.shortest_match(haystack)?.map(LineMatchKind::Candidate)),
 			None => self.regex.find_candidate_line(haystack),
 		}
+	}
+}
+
+/// Under `-o -w`, the regex crate's matcher with each match extended to the
+/// longest word that starts where it does, as GNU grep prints it: the regex
+/// crate takes the first pattern, and the first alternative, that matches
+/// there (`a\|a-` on `a- b` gives `a`, GNU grep `a-`).
+#[derive(Clone)]
+struct LongestWord {
+	regex:   RegexMatcher,
+	/// The patterns between `-w`'s half edges under [`MatchKind::All`], so
+	/// that a search anchored at a match's start ends at the last word there.
+	longest: meta::Regex,
+}
+
+impl LongestWord {
+	/// For the `compiled` patterns, read as the primary matcher `regex` reads
+	/// them under its effective NFA budget `size_limit`. `Ok(None)` means no
+	/// extension is needed; `Err` means the required auxiliary matcher failed
+	/// to build within those limits.
+	fn new<P: AsRef<str>>(
+		regex: &RegexMatcher,
+		compiled: &[P],
+		ignore_case: bool,
+		unicode: bool,
+		size_limit: usize,
+	) -> Result<Option<Self>, String> {
+		if compiled.len() < 2 && !compiled.iter().any(|pattern| pattern.as_ref().contains(['|', '*', '+', '?', '{'])) {
+			return Ok(None);
+		}
+		let alternation = alternation_pattern(compiled);
+		// A literal prefilter would find the literals in priority order. The
+		// line may not be UTF-8, as `grep-regex` allows.
+		let longest = meta::Regex::builder()
+			.configure(
+				meta::Regex::config()
+					.match_kind(MatchKind::All)
+					.auto_prefilter(false)
+					.utf8_empty(false)
+					.nfa_size_limit(Some(size_limit)),
+			)
+			.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(unicode).utf8(false).nest_limit(WRAPPED_NEST_LIMIT))
+			.build(&format!(r"\b{{start-half}}(?:{alternation})\b{{end-half}}"))
+			.map_err(|error| match (error.size_limit(), error.syntax_error()) {
+				(Some(limit), _) => format!("longest word matcher exceeds size limit of {limit} bytes"),
+				(None, Some(syntax)) => format!("longest word matcher: {}", engine_error_line(&syntax.to_string())),
+				(None, None) => format!("longest word matcher: {error}"),
+			})?;
+		Ok(Some(Self { regex: regex.clone(), longest }))
+	}
+}
+
+impl Matcher for LongestWord {
+	type Captures = NoCaptures;
+	type Error = NoError;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, NoError> {
+		let Some(found) = self.regex.find_at(haystack, at)? else {
+			return Ok(None);
+		};
+		let input =
+			regex_automata::Input::new(haystack).range(found.start()..).anchored(regex_automata::Anchored::Yes);
+		Ok(Some(match self.longest.search(&input) {
+			Some(last) if last.end() > found.end() => found.with_end(last.end()),
+			_ => found,
+		}))
+	}
+
+	fn new_captures(&self) -> Result<NoCaptures, NoError> {
+		Ok(NoCaptures::new())
 	}
 }
 
@@ -1021,14 +1125,16 @@ type ScratchFn = Box<dyn Fn() -> Scratch + Send + Sync>;
 
 impl ByteWords {
 	/// The reading of `patterns`, compiled as the regex crate's matcher
-	/// compiles them under `-w` (`word`), `-x` (`line`) and `-i`; `None` where
-	/// no word edge is read.
-	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool, ignore_case: bool) -> Option<Self> {
+	/// compiles them under `-w` (`word`), `-x` (`line`), `-i`, and its
+	/// effective NFA budget `size_limit`. `Ok(None)` means no word edge is
+	/// read; `Err` means parsing or NFA construction failed within those
+	/// limits.
+	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool, ignore_case: bool, size_limit: usize) -> Result<Option<Self>, String> {
 		let word = word && !line;
 		if patterns.is_empty() || !(word || patterns.iter().any(|pattern| holds_word_assertion(pattern.as_ref()))) {
-			return None;
+			return Ok(None);
 		}
-		let alternation = patterns.iter().map(|pattern| format!("(?:{})", pattern.as_ref())).collect::<Vec<_>>().join("|");
+		let alternation = alternation_pattern(patterns);
 		let pattern = if line {
 			format!("^(?:{alternation})$")
 		} else if word {
@@ -1036,11 +1142,15 @@ impl ByteWords {
 		} else {
 			alternation
 		};
-		let hir = syntax::parse_with(&pattern, &syntax::Config::new().case_insensitive(ignore_case).utf8(false)).ok()?;
+		let hir = syntax::parse_with(&pattern, &syntax::Config::new().case_insensitive(ignore_case).utf8(false).nest_limit(WRAPPED_NEST_LIMIT))
+			.map_err(|error| format!("word matcher: {}", engine_error_line(&error.to_string())))?;
 		let nfa = thompson::Compiler::new()
-			.configure(thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None))
+			.configure(thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None).nfa_size_limit(Some(size_limit)))
 			.build_from_hir(&hir)
-			.ok()?;
+			.map_err(|error| match error.size_limit() {
+				Some(limit) => format!("word matcher exceeds size limit of {limit} bytes"),
+				None => format!("word matcher: {error}"),
+			})?;
 		let candidates = meta::Regex::builder()
 			.configure(meta::Regex::config().utf8_empty(false).which_captures(thompson::WhichCaptures::Implicit))
 			.build_from_hir(&without_word_edges(&hir))
@@ -1048,7 +1158,7 @@ impl ByteWords {
 		let prefilter = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir);
 		let states = nfa.states().len();
 		let scratch: ScratchFn = Box::new(move || Scratch::new(states));
-		Some(Self { nfa, looks: LookMatcher::new(), candidates, prefilter, scratch: Arc::new(Pool::new(scratch)) })
+		Ok(Some(Self { nfa, looks: LookMatcher::new(), candidates, prefilter, scratch: Arc::new(Pool::new(scratch)) }))
 	}
 
 	/// The leftmost match at or after `at`, extended to the longest that
@@ -1178,9 +1288,9 @@ impl ByteWords {
 	/// them.
 	fn holds(&self, look: Look, haystack: &[u8], at: usize) -> bool {
 		let assertion = |unit: Option<Result<char, u8>>| {
-			unit.is_some_and(|unit| is_word_character(unit.unwrap_or_else(char::from)))
+			unit.is_some_and(|unit| gnu_word_character(unit.unwrap_or_else(char::from)))
 		};
-		let edge = |unit: Option<Result<char, u8>>| unit.is_some_and(|unit| unit.is_ok_and(is_word_character));
+		let edge = |unit: Option<Result<char, u8>>| unit.is_some_and(|unit| unit.is_ok_and(gnu_word_character));
 		// Each side is read only where the look needs it.
 		let before = || unit_before(haystack, at);
 		let after = || unit_after(haystack, at);
@@ -1334,18 +1444,35 @@ fn holds_word_assertion(pattern: &str) -> bool {
 	false
 }
 
-/// The regex crate's matcher of the `compiled` patterns, which in a UTF-8
-/// locale (`locale_utf8`) reads a line that is not UTF-8 with GNU grep's word
-/// edges.
+/// Whether `c` is a word character as GNU grep reads one in a UTF-8 locale:
+/// a letter, a digit or `_`. The regex crate's `\w` also holds the marks and
+/// the connectors, such as U+0301 and U+203F `‿`, which GNU grep does not.
+fn gnu_word_character(c: char) -> bool {
+	is_word_character(c) && (c.is_alphanumeric() || c == '_')
+}
+
+/// The regex crate's matcher of the `compiled` patterns, built under the
+/// primary matcher's effective NFA limit `size_limit`. In a UTF-8 locale
+/// (`locale_utf8`), lines that are not UTF-8 use [`ByteWords`]; under `-o -w`,
+/// matches on other lines are extended by [`LongestWord`] (with Unicode where
+/// `unicode`). Returns `Err` if a required [`ByteWords`] or [`LongestWord`]
+/// matcher fails to build within the configured limits.
 fn rust_matcher<P: AsRef<str>>(
 	regex: RegexMatcher,
 	compiled: &[P],
 	locale_utf8: bool,
+	unicode: bool,
 	cli: &GrepArgs,
 	ignore_case: bool,
-) -> GrepMatcher {
-	let words = if locale_utf8 { ByteWords::new(compiled, cli.word, cli.line_regexp, ignore_case) } else { None };
-	GrepMatcher::Rust(RustMatcher { regex, words })
+	size_limit: usize,
+) -> Result<GrepMatcher, String> {
+	let words = if locale_utf8 { ByteWords::new(compiled, cli.word, cli.line_regexp, ignore_case, size_limit)? } else { None };
+	let longest = if cli.only_matching && cli.word && !cli.line_regexp {
+		LongestWord::new(&regex, compiled, ignore_case, unicode, size_limit)?
+	} else {
+		None
+	};
+	Ok(GrepMatcher::Rust(RustMatcher { regex, words, longest }))
 }
 
 /// Compile all patterns using the last-selected matcher mode.
@@ -1356,6 +1483,9 @@ fn build_matcher(
 	mode: MatchMode,
 	ignore_case: bool,
 ) -> Result<GrepMatcher, String> {
+	let auxiliary_size_limit = UTF8_CLASSES_SIZE_LIMIT;
+	#[cfg(test)]
+	let auxiliary_size_limit = cli.auxiliary_size_limit.unwrap_or(auxiliary_size_limit);
 	// In the C locale each byte is a character, as GNU grep reads it: `.` and
 	// a bracket expression match one byte, and the classes, word edges and
 	// case folding are ASCII. grep is in the C locale where any category the
@@ -1398,7 +1528,10 @@ fn build_matcher(
 		bre::RangeCase::Exact
 	};
 	let mut builder = RegexMatcherBuilder::new();
+	// Explicit defaults matching `grep-regex`, shared with the word matchers.
 	builder
+		.size_limit(ENGINE_SIZE_LIMIT)
+		.nest_limit(ENGINE_NEST_LIMIT)
 		.case_insensitive(ignore_case)
 		.unicode(utf8)
 		.word(cli.word && !cli.line_regexp)
@@ -1415,8 +1548,8 @@ fn build_matcher(
 			.collect();
 		return builder
 			.build_many(&escaped)
-			.map(|regex| rust_matcher(regex, &escaped, locale_utf8, cli, ignore_case))
-			.map_err(|error| engine_error_message(&error));
+			.map_err(|error| engine_error_message(&error))
+			.and_then(|regex| rust_matcher(regex, &escaped, locale_utf8, utf8, cli, ignore_case, ENGINE_SIZE_LIMIT));
 	}
 
 	// In a UTF-8 locale the letter classes hold the letters that are not
@@ -1447,10 +1580,10 @@ fn build_matcher(
 			&& let Ok((matcher, sanitized)) =
 				build_default_matcher(&utf8_classes_builder(&builder), &letters, patterns, utf8)
 		{
-			return Ok(rust_matcher(matcher, sanitized.as_deref().unwrap_or(&letters), locale_utf8, cli, ignore_case));
+			return rust_matcher(matcher, sanitized.as_deref().unwrap_or(&letters), locale_utf8, utf8, cli, ignore_case, auxiliary_size_limit);
 		}
 		let (matcher, sanitized) = build_default_matcher(&builder, &translated, patterns, utf8)?;
-		return Ok(rust_matcher(matcher, sanitized.as_deref().unwrap_or(&translated), locale_utf8, cli, ignore_case));
+		return rust_matcher(matcher, sanitized.as_deref().unwrap_or(&translated), locale_utf8, utf8, cli, ignore_case, ENGINE_SIZE_LIMIT);
 	}
 
 	let patterns = patterns
@@ -1471,13 +1604,13 @@ fn build_matcher(
 		&& let Some(letters) = utf8_letter_patterns(&patterns, ignore_case)
 		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&letters)
 	{
-		return Ok(rust_matcher(matcher, &letters, locale_utf8, cli, ignore_case));
+		return rust_matcher(matcher, &letters, locale_utf8, utf8, cli, ignore_case, auxiliary_size_limit);
 	}
 
 	builder
 		.build_many(&patterns)
-		.map(|regex| rust_matcher(regex, &patterns, locale_utf8, cli, ignore_case))
 		.map_err(|error| engine_error_message(&error))
+		.and_then(|regex| rust_matcher(regex, &patterns, locale_utf8, utf8, cli, ignore_case, ENGINE_SIZE_LIMIT))
 }
 
 /// The selected records and any binary-match notice for one input.
@@ -4829,6 +4962,95 @@ mod tests {
 			));
 		}
 		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
+	/// Directly exercises the refusal errors of [`LongestWord::new`] and
+	/// [`ByteWords::new`] when a pattern exceeds the configured NFA size limit
+	/// or wrapped AST nesting limit, and confirms that patterns needing no
+	/// auxiliary matcher still return `Ok(None)`.
+	#[test]
+	fn word_matchers_refuse_past_limits_instead_of_dropping_checks() {
+		let regex = RegexMatcherBuilder::new().build("a").unwrap();
+		assert!(LongestWord::new(&regex, &["abc"], false, true, ENGINE_SIZE_LIMIT).unwrap().is_none());
+		let size_err = LongestWord::new(&regex, &[r"a|a \w{1000}"], false, true, 1 << 10).err().unwrap();
+		assert_eq!(size_err, "longest word matcher exceeds size limit of 1024 bytes");
+		let deep = format!("a|{}a-{}", "(".repeat(250), ")".repeat(250));
+		let nest_err = LongestWord::new(&regex, &[deep.as_str()], false, true, ENGINE_SIZE_LIMIT).err().unwrap();
+		assert_eq!(
+			nest_err,
+			format!("longest word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
+		);
+
+		assert!(ByteWords::new(&["abc"], false, false, false, ENGINE_SIZE_LIMIT).unwrap().is_none());
+		let bw_size_err = ByteWords::new(&[r"a|a \w{1000}"], true, false, false, 1 << 10).err().unwrap();
+		assert_eq!(bw_size_err, "word matcher exceeds size limit of 1024 bytes");
+		let bw_nest_err = ByteWords::new(&[deep.as_str()], true, false, false, ENGINE_SIZE_LIMIT).err().unwrap();
+		assert_eq!(
+			bw_nest_err,
+			format!("word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
+		);
+		let deep_x = format!(r"\<a|{}a-{}", "(".repeat(250), ")".repeat(250));
+		let bw_x_err = ByteWords::new(&[deep_x.as_str()], false, true, false, ENGINE_SIZE_LIMIT).err().unwrap();
+		assert_eq!(
+			bw_x_err,
+			format!("word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
+		);
+	}
+
+	async fn run_with_auxiliary_size_limit(args: &[&str], stdin: &[u8], limit: usize) -> (i32, Vec<u8>, String) {
+		let argv = std::iter::once(OsString::from("grep"))
+			.chain(args.iter().copied().map(OsString::from))
+			.collect::<Vec<_>>();
+		let argv = Grep::rewrite_argv(argv).expect("rewrite argv");
+		let mut parsed = Grep::try_parse_from(argv).expect("parse");
+		parsed.cli.auxiliary_size_limit = Some(limit);
+		let (mut host, capture) = Host::for_test_async("grep", stdin.to_vec(), "/");
+		host.set_test_var("LC_ALL", "C.UTF-8");
+		let code = run_caught_async::<Grep>(parsed, &mut host).await;
+		host.sync_output().await.expect("output is delivered");
+		(code, capture.stdout(), capture.err())
+	}
+
+	async fn assert_bounded_unicode_primary_refuses_auxiliary_error(flags: &str, small: &str, large: &str) {
+		let normal = run_in_locale(&[flags, small], "é\n".as_bytes(), "C.UTF-8").await;
+		eprintln!("{flags} Unicode primary with normal auxiliary budget: {normal:?}");
+		assert_eq!(normal, (0, b"1\n".to_vec(), String::new()));
+
+		let primary_fallback = run_with_auxiliary_size_limit(&[flags, large], b"a\n", 1 << 10).await;
+		eprintln!("{flags} primary refusal with small auxiliary budget: {primary_fallback:?}");
+		assert_eq!(primary_fallback, (0, b"1\n".to_vec(), String::new()));
+
+		let auxiliary_refusal = run_with_auxiliary_size_limit(&[flags, small], "é\n".as_bytes(), 1 << 10).await;
+		eprintln!("{flags} successful Unicode primary, required auxiliary failure: {auxiliary_refusal:?}");
+		assert_eq!(
+			auxiliary_refusal,
+			(2, Vec::new(), "grep: word matcher exceeds size limit of 1024 bytes\n".to_owned())
+		);
+	}
+
+	/// A successful bounded Unicode primary must not change to ASCII classes
+	/// when its required word matcher cannot build. The real word compiler
+	/// has a smaller, invocation-local budget; the primary keeps its 2 MiB.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn bounded_unicode_primary_propagates_required_failure_bre() {
+		assert_bounded_unicode_primary_refuses_auxiliary_error(
+			"-cw",
+			r"[[:alpha:]]\{1,2\}",
+			r"[[:alpha:]]\{1,43\}",
+		)
+		.await;
+	}
+
+	/// Exercises the ERE caller with the same primary-success and
+	/// primary-failure controls as the BRE caller.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn bounded_unicode_primary_propagates_required_failure_ere() {
+		assert_bounded_unicode_primary_refuses_auxiliary_error(
+			"-Ecw",
+			"[[:alpha:]]{1,2}",
+			"[[:alpha:]]{1,43}",
+		)
+		.await;
 	}
 }
 

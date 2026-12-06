@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the shell's built-in `grep` in a UTF-8 locale missing `-w` matches beside a byte that is not valid UTF-8, and reading such a byte for `\<`, `\>`, `\b` and `\B` otherwise than GNU grep: a letter's byte (`\377`, `ÿ`) is now a word character there
+- Fixed the shell's built-in `grep -o -w` printing the first alternative instead of the longest word match at a start, and refusing with exit 2 if a required word matcher cannot build within the engine's limits
 
 ## [19.4.5] - 2026-12-05
 
