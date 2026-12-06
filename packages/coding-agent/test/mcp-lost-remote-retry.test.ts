@@ -96,7 +96,8 @@ describe("MCP lost remote server", () => {
 		const back = await ping.execute("call-1", {}, noop, noCtx);
 		expect(back.isError).toBeFalsy();
 		expect(back.content[0]).toEqual({ type: "text", text: flaky.pong });
-		expect(flaky.initializes).toBe(1);
+		// Initial initialize plus the single reconnect attempt against the still-down server.
+		expect(flaky.initializes).toBe(2);
 	});
 
 	it("a declined auth challenge on a working server leaves it connected and usable", async () => {
