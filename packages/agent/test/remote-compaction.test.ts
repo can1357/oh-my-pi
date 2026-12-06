@@ -2247,11 +2247,12 @@ describe("compact() remote compaction", () => {
 	});
 
 	test.each([
-		{ v2Status: 400, causeStatus: 400, authFailed: false },
-		{ v2Status: 401, causeStatus: 401, authFailed: true },
+		// `transportRetried` follows the reported failure: the retrying V2 stream, or the single-shot V1 fetch.
+		{ v2Status: 400, causeStatus: 400, authFailed: false, transportRetried: true },
+		{ v2Status: 401, causeStatus: 401, authFailed: true, transportRetried: false },
 	])(
 		"reports the V2 failure ($v2Status) when the V1 fallback fails authentication",
-		async ({ v2Status, causeStatus, authFailed }) => {
+		async ({ v2Status, causeStatus, authFailed, transportRetried }) => {
 			const { fetch, requests } = recordFetch(
 				v2Fails(v2Status, () => new Response("authentication failed", { status: 401, statusText: "Unauthorized" })),
 			);
@@ -2260,7 +2261,7 @@ describe("compact() remote compaction", () => {
 
 			expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
 			expect(error).toBeInstanceOf(NativeCompactionError);
-			expect(error).toMatchObject({ cause: { status: causeStatus } });
+			expect(error).toMatchObject({ cause: { status: causeStatus }, transportRetried });
 			expect(AIError.is(AIError.classify(error), AIError.Flag.AuthFailed)).toBe(authFailed);
 		},
 	);
