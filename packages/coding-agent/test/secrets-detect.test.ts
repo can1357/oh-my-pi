@@ -60,6 +60,7 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		"ABCD-1234-EFGH-5678-IJKL",
 		"aB9$kL2mN8pQ4rT7\\vW1xZ3",
 		'"aB9$kL2mN8pQ4rT7\\vW1xZ3"',
+		"___\\aB9$kL2mN8pQ4rT7vW1xZ3",
 	]) {
 		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
 	}

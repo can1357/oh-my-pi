@@ -33,6 +33,7 @@ const QUOTED_RE = /^(["'])(.*)\1$/;
 const WINDOWS_FILE_NAME_RE = /^[^<>:"/\\|?*]+$/;
 // A drive or home directory may open a Windows path.
 const PATH_ROOT_RE = /^(?:[a-z]:|~)$/i;
+const DOT_SEGMENT_RE = /^\.{1,2}$/;
 /**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
  * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
@@ -179,11 +180,14 @@ function isBackslashPath(value: string): boolean {
 	const segments = value.split("\\");
 	const name = segments.pop();
 	if (segments.length === 0 || !name || !WINDOWS_FILE_NAME_RE.test(name)) return false;
-	return segments.every(
-		(segment, index) =>
-			(index === 0 && PATH_ROOT_RE.test(segment)) ||
-			(segment !== "" && segment.split(NAME_SEPARATOR_RE).every(part => part === "" || NAME_SEGMENT_RE.test(part))),
-	);
+	return segments.every((segment, index) => (index === 0 && PATH_ROOT_RE.test(segment)) || isDirectoryName(segment));
+}
+
+/** `.`, `..`, or a directory name whose `-`/`_`/`.` parts are all words, numbers, or tags, with at least one part. */
+function isDirectoryName(segment: string): boolean {
+	if (DOT_SEGMENT_RE.test(segment)) return true;
+	const parts = segment.split(NAME_SEPARATOR_RE).filter(part => part !== "");
+	return parts.length > 0 && parts.every(part => NAME_SEGMENT_RE.test(part));
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {
