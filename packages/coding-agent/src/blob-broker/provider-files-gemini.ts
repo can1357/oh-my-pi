@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
+import { boundedCleanup } from "../utils/bounded-cleanup";
 
 const GEMINI_FILES_ORIGIN = "https://generativelanguage.googleapis.com";
 const GEMINI_FILES_UPLOAD_URL = `${GEMINI_FILES_ORIGIN}/upload/v1beta/files`;
@@ -20,6 +21,8 @@ export interface GeminiFileProcessingOptions {
 	readonly pollIntervalMs?: number;
 	/** Longest wait for `ACTIVE` before the upload is abandoned; default 15 min. */
 	readonly maxWaitMs?: number;
+	/** Deadline of the best-effort delete of an upload that failed or was abandoned; default 5 s. */
+	readonly cleanupTimeoutMs?: number;
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
@@ -100,12 +103,13 @@ export function createGeminiProviderFileClient(
 	if (!isOfficialGeminiModel(model)) return null;
 	if (credential.trim().length === 0) throw new Error("Gemini Files API credential is required");
 
-	const deleteFile = async (name: string): Promise<void> => {
+	const deleteFile = async (name: string, signal?: AbortSignal): Promise<void> => {
 		let response: Response;
 		try {
 			response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
 				method: "DELETE",
 				headers: { "x-goog-api-key": credential },
+				signal,
 			});
 		} catch {
 			throw new Error("Gemini Files API delete request failed");
@@ -146,7 +150,8 @@ export function createGeminiProviderFileClient(
 			return file;
 		} catch (error) {
 			// The bytes are already stored remotely; never leave an unusable upload behind.
-			await deleteFile(initial.name).catch(() => undefined);
+			// Under its own deadline: the upload's signal may already have fired, and a stalled delete must not hold it.
+			await boundedCleanup(signal => deleteFile(initial.name, signal), processing.cleanupTimeoutMs);
 			throw error;
 		}
 	};
@@ -217,14 +222,14 @@ export function createGeminiProviderFileClient(
 				},
 			};
 		},
-		async delete(handle: ProviderFileHandle): Promise<void> {
+		async delete(handle: ProviderFileHandle, signal?: AbortSignal): Promise<void> {
 			if (handle.provider !== "google")
 				throw new Error("Gemini Files API cannot delete a handle from another provider");
 			const name = handle.id;
 			if (typeof name !== "string" || !/^files\/[^/]+$/.test(name)) {
 				throw new Error("Gemini Files API delete requires a valid file name");
 			}
-			await deleteFile(name);
+			await deleteFile(name, signal);
 		},
 	};
 }

@@ -326,6 +326,49 @@ describe("provider-native file clients", () => {
 		expect(wire.requests[3]?.init.method).toBe("DELETE");
 	});
 
+	test("Gemini rejects an aborted video upload promptly even when deleting the remote file stalls", async () => {
+		const controller = new AbortController();
+		const methods: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			methods.push(`${init.method} ${String(input)}`);
+			if (String(input).endsWith("/upload/v1beta/files")) {
+				return new Response(null, {
+					status: 200,
+					headers: { "X-Goog-Upload-URL": "https://upload.example.test/s" },
+				});
+			}
+			if (init.method === "POST") {
+				// Cancelled while the file still processes.
+				controller.abort();
+				return Response.json({
+					file: {
+						name: "files/slow-1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/slow-1",
+						mimeType: "video/mp4",
+						expirationTime: "2026-08-23T00:00:00.000Z",
+						state: "PROCESSING",
+					},
+				});
+			}
+			// The delete never answers; only the request's own signal ends it.
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+			return promise;
+		};
+		const client = createGeminiProviderFileClient(geminiModel, "gemini-secret", fetchImpl, {
+			pollIntervalMs: 1,
+			cleanupTimeoutMs: 20,
+		});
+		if (!client) throw new Error("Expected the official Gemini model to support native files");
+
+		const startedAt = performance.now();
+		await expect(
+			client.upload({ bytes: new Uint8Array([1]), mimeType: "video/mp4", signal: controller.signal }),
+		).rejects.toThrow();
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+		expect(methods.at(-1)).toBe("DELETE https://generativelanguage.googleapis.com/v1beta/files/slow-1");
+	});
+
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {
 		let requestCount = 0;
 		const forbiddenFetch: FetchImpl = async () => {
