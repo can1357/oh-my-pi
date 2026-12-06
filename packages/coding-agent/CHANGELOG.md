@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public
+- Added `/login subq` for SubQ API keys; the probe makes one Snap decision because SubQ's model listing is public ([#21959](https://github.com/can1357/oh-my-pi/pull/21959) by [@pbondoer](https://github.com/pbondoer))
 
 ### Fixed
 
