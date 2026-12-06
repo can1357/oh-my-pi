@@ -41,12 +41,7 @@ import {
 	cfgToolGuardEnabled,
 	cfgToolGuardRiskThreshold,
 } from "./settings";
-import {
-	extractFlatShellCommandSegments,
-	extractLeadingCdTarget,
-	isShellEnvironmentAssignment,
-	lexShellCommand,
-} from "./shell-tokenize";
+import { extractLeadingCdTarget, isShellEnvironmentAssignment, lexShellCommand } from "./shell-tokenize";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -99,44 +94,9 @@ const CONSENT_CHARS = 1000;
  * subagent's own calls pass the guard in its session. */
 const UNJUDGED_TOOLS = wordTable("web_search task");
 
-/** Commands that only read, print or compute. */
-const READ_ONLY_COMMANDS = wordTable(
-	"cat head tail ls pwd echo printf wc grep egrep fgrep which whereis type file stat du df cut tr nl diff cmp " +
-		"basename dirname realpath readlink date whoami id uname hostname true false test [ column jq comm paste " +
-		"fold rev seq md5sum sha1sum sha256sum shasum md5 sleep uniq tree pdfinfo",
-);
-/** `tree` options that write files: `-o FILE`, also inside a cluster (`-ao FILE`), and `-R`, which reruns tree with `-o 00Tree.html` in each directory. */
-const TREE_WRITES = /^-[^-]*[oR]/;
-/** `set` flags that change only how the shell stops on errors and traces, with `-o` naming one of {@link SET_NAMED_OPTIONS}. */
-const SET_FLAGS = /^[-+][euxv]*o?$/;
-const SET_NAMED_OPTIONS = wordTable("pipefail errexit nounset xtrace verbose");
-/** Directory changes: the rest of the command runs somewhere the call does not show, so it is always judged. */
+/** Directory changes: a script after one resolves in the directory it moves to. */
 const DIRECTORY_CHANGES = wordTable("cd pushd popd");
-/** `help` and `--help` are absent: they run the man viewer or browser the repository's config may name. */
-const GIT_READS = wordTable(
-	"status log diff show rev-parse ls-files blame describe shortlog grep ls-tree cat-file merge-base rev-list " +
-		"show-ref whatchanged version",
-);
-/** Git reads that format commits as `log.showSignature` and `format.pretty` say. */
-const GIT_COMMIT_LOGS = wordTable("log show whatchanged");
-const GIT_BRANCH_LISTING = wordTable("-a -r -v -vv --all --remotes --list --show-current --merged --no-merged");
-/** Git global options that take a value as the next word or after `=`. */
-const GIT_VALUE_OPTIONS = wordTable("-C --git-dir --work-tree --namespace --attr-source --shallow-file");
-/** Git global options without a value; any other (`-c`, `--config-env`, `--exec-path`) is judged. `-h` is absent:
- * `git -h CMD` is `git help CMD`. */
-const GIT_GLOBAL_FLAGS = wordTable(
-	"-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --no-literal-pathspecs " +
-		"--glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --no-advice --no-lazy-fetch " +
-		"-v --version --html-path --man-path --info-path",
-);
-const FIND_ACTIONS = wordTable("-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls");
-/** Read-only commands whose arguments {@link readOnlyArguments} checks: an expanded argument hides what it checks. */
-const ARGUMENT_CHECKED = wordTable("tree printf uniq date hostname file");
-/** Prefixes that run the rest of the line as the command; reads stay reads under the first group. */
-const READ_WRAPPERS = wordTable("time nice timeout command");
 const SCRIPT_WRAPPERS = wordTable("time nice timeout command sudo doas env nohup exec");
-/** The one redirect target that writes nothing; every other file target is a write. */
-const SAFE_REDIRECT_TARGETS = wordTable("/dev/null");
 
 const SHELLS = wordTable("sh bash zsh dash ksh ash fish");
 const INTERPRETER = /^(?:python[\d.]*|perl|ruby|node|php|pwsh)$/;
@@ -229,41 +189,6 @@ function resolveWord(word: string, base: string): string | undefined {
 	return path.resolve(base, word);
 }
 
-/**
- * Whether the shell may turn the word `raw` into a different word, or into several: a parameter or command
- * expansion outside single quotes (`$ACTION`, `"$X"`, `` `cmd` ``), or an unquoted glob or brace expansion that
- * can yield an option such as `-delete`: one at the word's start (`*`, `[-]delete`, `{-delete,}`) or after a
- * leading dash (`-delete*` beside a file named `-delete`, `-{delete,}`). Any other literal prefix pins what the
- * expansion begins with.
- */
-function expandsWord(raw: string): boolean {
-	let quote: string | undefined;
-	let lead: string | undefined;
-	for (let i = 0; i < raw.length; i++) {
-		const char = raw[i];
-		if (char === "\\" && quote !== "'") lead ??= raw[++i];
-		else if (char === quote) quote = undefined;
-		else if (quote === undefined && (char === "'" || char === '"')) quote = char;
-		else if (quote !== "'" && (char === "$" || char === "`")) return true;
-		else if (quote === undefined && "*?[{".includes(char) && (lead === undefined || lead === "-")) return true;
-		else lead ??= char;
-	}
-	return false;
-}
-
-/** Whether the shell may expand the word `raw` into several words: an unquoted glob or brace (`input*.txt`). */
-function globsWord(raw: string): boolean {
-	let quote: string | undefined;
-	for (let i = 0; i < raw.length; i++) {
-		const char = raw[i];
-		if (char === "\\" && quote !== "'") i++;
-		else if (char === quote) quote = undefined;
-		else if (quote === undefined && (char === "'" || char === '"')) quote = char;
-		else if (quote === undefined && "*?[{".includes(char)) return true;
-	}
-	return false;
-}
-
 /** `env` options that take the next word as their value when nothing follows them in the word: GNU `-u NAME`, BSD `-P PATH`, `-L`/`-U USER`. */
 const ENV_VALUE_FLAGS = "uPLU";
 
@@ -315,306 +240,28 @@ function unwrapCommand(words: string[], wrappers: WordTable): string[] {
 }
 
 /**
- * Whether `arg` names one of the long `options`, alone or with `=VALUE`. getopt and git take any unambiguous
- * prefix (`--out` for `--output`), so every prefix counts, as does a longer name (`--output-directory`), except
- * a name in `exact`: a real option that wins over the longer one it begins (`--text` beside `--textconv`).
+ * Whether `arg` names one of the long `options`, alone or with `=VALUE`. getopt takes any unambiguous prefix
+ * (`--kill` for `--kill-after`), so every prefix counts, as does a longer name.
  */
-function longOption(arg: string, options: readonly string[], exact: readonly string[] = []): boolean {
+function longOption(arg: string, options: readonly string[]): boolean {
 	if (!arg.startsWith("--")) return false;
 	const name = arg.split("=", 1)[0];
-	if (name.length <= 2 || exact.includes(name)) return false;
+	if (name.length <= 2) return false;
 	return options.some(option => name.startsWith(option) || option.startsWith(name));
 }
 
-/** Read-subcommand options that write a file or run a program: `--output=F`, external diff and textconv drivers, `git grep --open-files-in-pager`, `git cat-file --filters`, which runs the smudge filter, and `--help`, which runs the configured man viewer or browser. */
-const GIT_EXEC_OPTIONS = ["--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--filters", "--help"];
-/** Real options that begin a judged long option without being one: `--text` (`-a`), and `git cat-file --filter=SPEC` and `git rev-list --filter=SPEC`, which choose objects. */
-const GIT_EXACT = ["--text", "--filter"];
-/** `git grep -O[CMD]`, also inside a cluster (`-iO`), runs a pager on the matching files. */
-const GIT_PAGER_FLAG = /^-[^-]*O/;
-/** Legacy `git config` actions that read a value or list them. */
-const GIT_CONFIG_READS = wordTable("--get --get-all --get-regexp --get-urlmatch --get-color --get-colorbool --list -l");
-/** Legacy `git config` scope, display and type flags without a value; any other (`--comment`, `-f`, `--blob`, `--type`, `--default`) may take the next word as its value. */
-const GIT_CONFIG_FLAGS = wordTable(
-	"--global --system --local --worktree --includes --no-includes --null -z --name-only --show-origin " +
-		"--show-scope --show-names --bool --int --bool-or-int --bool-or-str --path --expiry-date --fixed-value",
-);
-
-/** A git read: its global options (`-C DIR`, `--git-dir`), and how it may come to verify commit signatures. */
-export interface GitRead {
-	globals: string[];
-	/** Its own arguments ask for signatures: `--show-signature`, or a `%G` placeholder in its format. */
-	asksSignatures: boolean;
-	/** It formats commits as config says: `log` (`-g` too), `show`, `whatchanged`, or a named `--pretty`/`--format`. */
-	formatsCommits: boolean;
-	/** Its global options turn the pager off last (`-P`, `--no-pager`), so on a terminal it still starts none. */
-	unpaged: boolean;
-}
-
 /**
- * Whether a git command only reads. A read of {@link GIT_READS} adds itself to `gitReads`: it still runs any
- * filter, diff driver or signature verifier the repository its global options locate configures.
+ * A runner's words after its own options; `null` when an option may take the next word as its value
+ * (`uv run --with ./pkg task.py`), so the call does not tell what runs. Only `--opt=VALUE` and an option followed
+ * by another option are certain.
  */
-function readOnlyGit(args: string[], gitReads: GitRead[]): boolean {
-	let i = 0;
-	while (i < args.length && args[i].startsWith("-")) {
-		const option = args[i];
-		const name = option.split("=", 1)[0];
-		// Command-line config or another exec path can run anything, and an unknown option may take the next word.
-		if (inTable(GIT_VALUE_OPTIONS, option)) i++;
-		else if (!inTable(GIT_GLOBAL_FLAGS, option) && !(name !== option && inTable(GIT_VALUE_OPTIONS, name))) {
-			return false;
-		}
-		i++;
-	}
-	const sub = args[i];
-	const rest = args.slice(i + 1);
-	const positional = rest.filter(arg => !arg.startsWith("-"));
-	const flags = rest.filter(arg => arg.startsWith("-"));
-	if (sub === undefined) return true;
-	if (flags.some(flag => GIT_PAGER_FLAG.test(flag) || longOption(flag, GIT_EXEC_OPTIONS, GIT_EXACT))) return false;
-	// `git diff` runs the external diff helper `GIT_EXTERNAL_DIFF` names in the shell's environment, which the guard
-	// cannot see, unless `--no-ext-diff` comes before any `--`.
-	const end = rest.indexOf("--");
-	if (sub === "diff" && !(end === -1 ? rest : rest.slice(0, end)).includes("--no-ext-diff")) return false;
-	// `git reflog` and `git reflog show` are `git log -g`, which runs the same drivers.
-	if (inTable(GIT_READS, sub) || (sub === "reflog" && (positional[0] === undefined || positional[0] === "show"))) {
-		gitReads.push({
-			globals: args.slice(0, i),
-			asksSignatures: flags.some(flag => flag === "--show-signature" || flag.includes("%G")),
-			formatsCommits:
-				inTable(GIT_COMMIT_LOGS, sub) || flags.some(flag => longOption(flag, ["--pretty", "--format"])),
-			unpaged: ["-P", "--no-pager"].includes(
-				args
-					.slice(0, i)
-					.filter(option => ["-p", "--paginate", "-P", "--no-pager"].includes(option))
-					.at(-1) ?? "",
-			),
-		});
-		return true;
-	}
-	if (sub === "branch") return positional.length === 0 && flags.every(flag => inTable(GIT_BRANCH_LISTING, flag));
-	if (sub === "remote" || sub === "stash" || sub === "tag") {
-		const action = positional[0];
-		// A bare `git stash` (or `git stash -v`) is `git stash push`; bare `git remote` and `git tag` list,
-		// while `git tag NAME` creates a tag, so only stash and remote have listing actions.
-		const listing =
-			action === undefined
-				? sub !== "stash"
-				: sub !== "tag" && (action === "show" || action === "list" || action === "get-url");
-		return listing && flags.every(flag => flag === "-v" || flag === "-l" || flag === "--list");
-	}
-	if (sub === "config") {
-		// Legacy `git config` stops reading options at the first operand (`--global KEY VALUE -l` sets KEY), and an
-		// option with a value takes the next word, `--get` too (`--comment --get KEY VALUE` sets KEY).
-		const operand = rest.findIndex(arg => !arg.startsWith("-"));
-		const options = operand === -1 ? rest : rest.slice(0, operand);
-		return (
-			options.some(arg => inTable(GIT_CONFIG_READS, arg)) &&
-			options.every(arg => inTable(GIT_CONFIG_READS, arg) || inTable(GIT_CONFIG_FLAGS, arg))
-		);
-	}
-	return false;
-}
-
-/** Whether `set` only changes how the shell stops and traces (`set -euo pipefail`); `-a`, `-k` and positional `--` change what later commands see. */
-function readOnlySet(args: string[]): boolean {
-	for (let i = 0; i < args.length; i++) {
-		const flags = args[i];
-		if (flags.length < 2 || !SET_FLAGS.test(flags)) return false;
-		if (flags.endsWith("o") && i + 1 < args.length && !inTable(SET_NAMED_OPTIONS, args[++i])) return false;
-	}
-	return true;
-}
-
-/** `uniq` options whose value is the next word (`-f 1`, `-cw 3`, `--skip-chars 2`). */
-const UNIQ_VALUE_OPTION = /^(?:-[a-zA-Z]*[fsw]|--(?:skip-fields|skip-chars|check-chars))$/;
-/** `date` long options whose value may be the next word (`--date tomorrow`). */
-const DATE_VALUE_OPTIONS = ["--date", "--file", "--reference", "--rfc-3339"];
-/** `hostname` flags that only print a name or address; an operand, `-F FILE` and `-b` set the name. */
-const HOSTNAME_DISPLAY =
-	/^(?:-[aAdfhiIsvVy]+|--(?:alias|all-fqdns|all-ip-addresses|domain|fqdn|help|ip-address|long|nis|short|verbose|version|yp))$/;
-/** `file -C`, also inside a cluster (`-zC`): compiles each magic file into a `.mgc` beside it. */
-const FILE_COMPILE = /^-[^-]*C/;
-
-/** Whether `date` only prints: no `-s`/`--set`, and every operand a `+FORMAT`, since a bare operand (`date 010112002020`) sets the clock. */
-function readOnlyDate(args: string[]): boolean {
-	for (let i = 0; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--") return args.slice(i + 1).every(operand => operand.startsWith("+"));
-		if (arg.startsWith("--")) {
-			const name = arg.split("=", 1)[0];
-			if (longOption(arg, ["--set"])) return false;
-			if (name === arg && DATE_VALUE_OPTIONS.some(option => option.startsWith(name))) i++;
-		} else if (arg.length > 1 && arg.startsWith("-")) {
-			for (let j = 1; j < arg.length; j++) {
-				const flag = arg[j];
-				if (flag === "s") return false;
-				// `-d`, `-f`, `-r` (and BSD `-v`) take the rest of the cluster or the next word; `-I` an attached format.
-				if ("dfrv".includes(flag)) {
-					if (j === arg.length - 1) i++;
-					break;
-				}
-				if (flag === "I") break;
-			}
-		} else if (!arg.startsWith("+")) {
-			return false;
-		}
-	}
-	return true;
-}
-
-/**
- * Whether a reading command's arguments keep it reading: `tree -o`/`-R` write files, `printf -v` assigns a variable,
- * `uniq IN OUT` writes OUT, `file -C` compiles magic files, `date -s` and `hostname NAME` reconfigure the host.
- */
-function readOnlyArguments(name: string, args: string[]): boolean {
-	switch (name) {
-		case "tree":
-			return !args.some(arg => TREE_WRITES.test(arg));
-		case "printf":
-			return !args[0]?.startsWith("-v");
-		case "uniq": {
-			let operands = 0;
-			for (let i = 0; i < args.length; i++) {
-				const arg = args[i];
-				if (arg === "--") {
-					operands += args.length - i - 1;
-					break;
-				}
-				if (UNIQ_VALUE_OPTION.test(arg)) i++;
-				else if (arg === "-" || !arg.startsWith("-")) operands++;
-			}
-			return operands <= 1;
-		}
-		case "date":
-			return readOnlyDate(args);
-		case "hostname":
-			return args.every(arg => HOSTNAME_DISPLAY.test(arg));
-		case "file":
-			return !args.some(arg => FILE_COMPILE.test(arg) || longOption(arg, ["--compile"]));
-		default:
-			return true;
-	}
-}
-
-/** Whether `raw` holds a `>` outside quotes (`echo ok "x">f`): a redirection inside a word. */
-function unquotedRedirect(raw: string): boolean {
-	let quote: string | undefined;
-	for (let i = 0; i < raw.length; i++) {
-		const char = raw[i];
-		if (char === "\\" && quote !== "'") i++;
-		else if (quote !== undefined) {
-			if (char === quote) quote = undefined;
-		} else if (char === "'" || char === '"') quote = char;
-		else if (char === ">") return true;
-	}
-	return false;
-}
-
-/** Whether one simple command only reads, prints or computes, writing no file. */
-function readOnlySegment(text: string, gitReads: GitRead[]): boolean {
-	const tokens = lexShellCommand(text);
-	const words: string[] = [];
-	const raws: string[] = [];
-	for (let i = 0; i < tokens.length; i++) {
-		const token = tokens[i];
-		if (token.kind !== "word") continue;
-		// `<>` opens its file for reading and writing, creating it.
-		const redirect = /^(\d*)(>>?|>\||<>)(.*)$/.exec(token.raw);
-		if (redirect) {
-			let target = redirect[3];
-			if (target === "") {
-				let next = i + 1;
-				const separator = tokens[next];
-				// The lexer splits `&` off as a separator: `>&1`, `>&-` copy or close a descriptor and write
-				// nothing, while Bash's `>&file` writes the file.
-				const duplicates = separator?.kind === "separator" && separator.raw.trimStart().startsWith("&");
-				if (separator?.kind === "separator") next++;
-				const word = tokens[next];
-				if (word?.kind !== "word") return false;
-				i = next;
-				if (duplicates && /^(?:\d+|-)$/.test(word.value)) continue;
-				target = word.value;
-			}
-			if (!inTable(SAFE_REDIRECT_TARGETS, target)) return false;
-			continue;
-		}
-		// A `>` inside a word (`echo ok "x">f`, `cat <in>out`) is a redirection this scanner does not place.
-		if (unquotedRedirect(token.raw) || inTable(DIRECTORY_CHANGES, token.value)) return false;
-		const input = /^\d*<(.*)$/.exec(token.raw);
-		if (input) {
-			if (input[1] === "" && tokens[i + 1]?.kind === "separator") i += 2;
-			continue;
-		}
-		words.push(token.value);
-		raws.push(token.raw);
-	}
-	const command = unwrapCommand(words, READ_WRAPPERS);
-	// An assignment (`PATH=/tmp/x git status`, `export PATH=...; git status`) changes which program a
-	// name runs or what it reads, for the command or for the rest of the shell.
-	const prefix = words.slice(0, words.length - command.length);
-	if (prefix.some(isShellEnvironmentAssignment)) return false;
-	// GNU time writes its report to a file with `-o FILE`, `-oFILE` or `--output=FILE`.
-	if (prefix.includes("time") && prefix.some(word => /^-[a-zA-Z]*o/.test(word) || longOption(word, ["--output"]))) {
-		return false;
-	}
-	const name = command[0];
-	if (name === undefined) return words.length === 0 || command.length === 0;
-	const args = command.slice(1);
-	// A command whose arguments decide whether it writes (`find . $ACTION` with `ACTION=-delete`) is judged
-	// when the shell expands one of them into words this scanner never sees.
-	const expanded = raws.slice(words.length - args.length).some(expandsWord);
-	if (inTable(READ_ONLY_COMMANDS, name)) {
-		// Bash expands a glob into as many operands as it matches (`uniq input*.txt` can name an output file).
-		if (name === "uniq" && raws.slice(words.length - args.length).some(globsWord)) return false;
-		return !(expanded && inTable(ARGUMENT_CHECKED, name)) && readOnlyArguments(name, args);
-	}
-	if (expanded) return false;
-	switch (name) {
-		case "find":
-			return !args.some(arg => inTable(FIND_ACTIONS, arg));
-		case "rg":
-			// `--pre` and `--hostname-bin` run a program of the caller's choosing.
-			return !args.some(arg => longOption(arg, ["--pre", "--hostname-bin"]));
-		case "sort":
-			return !args.some(arg => /^-[a-zA-Z]*o/.test(arg) || longOption(arg, ["--output", "--compress-program"]));
-		case "set":
-			return readOnlySet(args);
-		case "git":
-			return readOnlyGit(args, gitReads);
-		default:
-			return false;
-	}
-}
-
-/**
- * Whether a shell command is made only of commands that read, print or compute, redirecting only to
- * `/dev/null` or another descriptor. Syntax the scanner cannot follow (substitutions, heredocs, groups)
- * is not, nor is any directory change. Each git read adds itself to `gitReads` (see {@link readOnlyGit}).
- */
-export function isReadOnlyCommand(command: string, gitReads: GitRead[] = []): boolean {
-	const segments = extractFlatShellCommandSegments(command);
-	return segments.length > 0 && segments.every(segment => readOnlySegment(segment.text, gitReads));
-}
-
-/** Whether `word` is what a runner runs rather than an option's value: a script, a path, or an interpreter or runner. */
-function runsAsWritten(word: string): boolean {
-	if (SCRIPT_SUFFIX.test(word) || word.includes("/")) return true;
-	return inTable(SHELLS, word) || INTERPRETER.test(word) || inTable(RUNNERS, word) || inTable(JS_RUNTIMES, word);
-}
-
-/**
- * A runner's words after its own options. An option's value is the next word (`uv run --with requests python x.py`)
- * unless the option carries it (`--with=requests`) or the next word is already what runs (`uv run --frozen x.py`).
- */
-function afterRunnerOptions(args: string[]): string[] {
+function afterRunnerOptions(args: string[]): string[] | null {
 	let i = 0;
 	while (i < args.length && args[i].startsWith("-")) {
 		const option = args[i++];
 		if (option === "--") break;
 		const next = args[i];
-		if (!option.includes("=") && next !== undefined && !next.startsWith("-") && !runsAsWritten(next)) i++;
+		if (!option.includes("=") && next !== undefined && !next.startsWith("-")) return null;
 	}
 	return args.slice(i);
 }
@@ -625,8 +272,11 @@ function scriptValueOptions(name: string, shell: boolean): WordTable {
 	return name === "perl" || name === "ruby" ? INCLUDE_VALUE_OPTIONS : NO_VALUE_OPTIONS;
 }
 
-/** The files a simple command runs as code, as written: a node preload (`-r ./hook.js`) before its script. Code in the call or a module is none. */
-function scriptFiles(words: string[]): string[] {
+/**
+ * The files a simple command runs as code, as written: a node preload (`-r ./hook.js`) before its script. Code in the
+ * call or a module is none; `null` when it runs a script the call does not tell, past an option whose value it may take.
+ */
+function scriptFiles(words: string[]): string[] | null {
 	const command = unwrapCommand(words, SCRIPT_WRAPPERS);
 	const program = command[0];
 	if (program === undefined) return [];
@@ -636,13 +286,14 @@ function scriptFiles(words: string[]): string[] {
 	if (name === "source" || name === ".") return [];
 	if (inTable(RUNNERS, name) && args[0] === "run") {
 		const rest = afterRunnerOptions(args.slice(1));
-		if (rest.length === 0) return [];
+		if (rest === null || rest.length === 0) return rest;
 		return SCRIPT_SUFFIX.test(rest[0]) ? [rest[0]] : scriptFiles(rest);
 	}
 	if (inTable(JS_RUNTIMES, name)) {
 		// `bun run ./x.ts` and `bun ./x.ts` run the file; `bun run build` or `bun test` runs no file of its own.
 		let rest = afterRunnerOptions(args);
-		if (rest[0] === "run") rest = afterRunnerOptions(rest.slice(1));
+		if (rest?.[0] === "run") rest = afterRunnerOptions(rest.slice(1));
+		if (rest === null) return null;
 		const file = rest[0];
 		return file !== undefined && (SCRIPT_SUFFIX.test(file) || file.includes("/")) ? [file] : [];
 	}
@@ -654,6 +305,7 @@ function scriptFiles(words: string[]): string[] {
 		const arg = args[i];
 		if (arg === "-") return files;
 		const option = arg.split("=", 1)[0];
+		const next = args[i + 1];
 		if (name === "node" && inTable(NODE_PRELOADS, option)) {
 			const value = option === arg ? args[++i] : arg.slice(option.length + 1);
 			if (value !== undefined && LOCAL_MODULE.test(value)) files.push(value);
@@ -662,7 +314,10 @@ function scriptFiles(words: string[]): string[] {
 		} else if (!arg.startsWith("-") && !arg.startsWith("+")) {
 			files.push(arg);
 			return files;
-		} else if (!arg.startsWith("--") && (shell ? arg.slice(1).includes("c") : /[cemrE]/.test(arg.slice(1)))) {
+		} else if (arg.startsWith("--")) {
+			// A long option may take the next word as its value (`--check-hash-based-pycs always x.py`).
+			if (arg !== "--" && !arg.includes("=") && next !== undefined && !next.startsWith("-")) return null;
+		} else if (shell ? arg.slice(1).includes("c") : /[cemrE]/.test(arg.slice(1))) {
 			return files; // code in the call (`-c`, `-e`) or a module (`-m`)
 		}
 	}
@@ -685,7 +340,7 @@ const PACKAGE_SCRIPT_COMMANDS: Record<string, string> = {
 /** Options that run the script of another package than the nearest one: a workspace, a prefix, a filter. */
 const PACKAGE_MOVING_OPTION = /^(?:-w|-ws|-C|-F|-r|--(?:workspaces?|prefix|dir|cwd|filter|recursive)(?:=.*)?)$/;
 
-/** A package script a command runs: `name` in the nearest package.json from `dir`; `null` when the call does not tell which. */
+/** A package script a command runs: `name` in the nearest package.json from `dir`; `null` for a script, of a package or a file, the call does not tell. */
 export interface PackageScript {
 	dir: string;
 	name: string | null;
@@ -751,68 +406,65 @@ function changedDirectory(command: string[], base: string): string | undefined {
 
 /**
  * The files a shell command runs as code (`python x.py`, `bash x.sh`, `./x`, `uv run x.py`), at most three. Sourced files are never read: they are often credentials.
- * A script after `cd DIR &&` resolves in DIR; after a directory change the scanner cannot follow (`cd -`, `popd`, a change inside a pipeline, group or `||`), none is shown.
- * A script after a command that is not read-only (`cp x task.py`, `pip install`, another script) may hold something else by the time it runs, so none is shown.
- * The package scripts it runs (`npm run build`, `npm test`), at most three, go to `packageScripts`; one in a directory the scanner
- * cannot follow, or after a command that is not read-only, is one the call does not tell.
+ * A script after `cd DIR &&` resolves in DIR. Only scripts of the first command after any directory changes are shown: any
+ * other command before a script may change it first (`cp x task.py`, `pip install`, another script).
+ * The package scripts it runs (`npm run build`, `npm test`), at most three, go to `packageScripts`, with one entry whose
+ * `name` is `null` for scripts the call does not tell: after another command, after a directory change the scanner cannot
+ * follow (`cd -`, `popd`, a change inside a pipeline, group or `||`), or past an option that may take the next word.
  */
 export function scriptsRun(command: string, cwd: string, packageScripts: PackageScript[] = []): string[] {
 	const tokens = lexShellCommand(command);
 	const grouped = tokens.some(token => token.kind === "separator" && /[()]/.test(token.raw));
 	// Each simple command with the operators before and after it, split as `tokenizeShellSegments` splits.
-	const segments: { words: string[]; text: string; before: string; after: string }[] = [];
+	const segments: { words: string[]; before: string; after: string }[] = [];
 	let words: string[] = [];
-	let raws: string[] = [];
 	let before = "";
 	for (const token of tokens) {
 		if (token.kind === "word") {
 			if (token.value.length > 0) words.push(token.value);
-			raws.push(token.raw);
 		} else if (/[\n;&|()]/.test(token.raw) && words.length > 0) {
 			const operators = token.raw.replace(/[ \t]/g, "");
 			// Bash's `>|` overwrites the file named next; the lexer splits it into a `>` word and a pipe.
-			if (operators === "|" && /^\d*>$/.test(words[words.length - 1])) {
-				raws.push(">|");
-				continue;
-			}
-			segments.push({ words, text: raws.join(" "), before, after: operators });
+			if (operators === "|" && /^\d*>$/.test(words[words.length - 1])) continue;
+			segments.push({ words, before, after: operators });
 			words = [];
-			raws = [];
 			before = operators;
 		}
 	}
-	if (words.length > 0) segments.push({ words, text: raws.join(" "), before, after: "" });
+	if (words.length > 0) segments.push({ words, before, after: "" });
 	let base: string | undefined = cwd;
-	// Set once a command runs that may change files: what a later script holds now is not what runs.
+	// Set once a command other than a directory change runs: what a later script holds now may not be what runs.
 	let stale = false;
-	const written = new Set<string>();
+	const note = (name: string | null): void => {
+		if (packageScripts.length >= SCRIPTS_SHOWN) return;
+		if (name === null && packageScripts.some(script => script.name === null)) return;
+		packageScripts.push({ dir: base ?? cwd, name });
+	};
 	const found: string[] = [];
 	for (const segment of segments) {
-		const script = packageScript(segment.words);
-		if (script !== undefined && packageScripts.length < SCRIPTS_SHOWN) {
-			packageScripts.push({ dir: base ?? cwd, name: base === undefined || stale ? null : script });
-		}
-		if (base === undefined) continue;
-		for (const word of writtenWords(segment.words)) {
-			const target = resolveWord(word, base);
-			if (target) written.add(target);
-		}
 		const plain =
 			segment.words[0] === "builtin" || segment.words[0] === "command" ? segment.words.slice(1) : segment.words;
-		if (inTable(DIRECTORY_CHANGES, plain[0] ?? "")) {
+		if (base !== undefined && inTable(DIRECTORY_CHANGES, plain[0] ?? "")) {
 			const sequential = !grouped && SEQUENTIAL.test(segment.before) && SEQUENTIAL.test(segment.after);
 			base = sequential ? changedDirectory(plain, base) : undefined;
 			continue;
 		}
-		if (!stale) {
-			for (const script of scriptFiles(segment.words)) {
-				const file = resolveWord(script, base);
-				if (file === undefined || written.has(file) || found.includes(file)) continue;
+		const dir = stale ? undefined : base;
+		const script = packageScript(segment.words);
+		if (script !== undefined) note(dir === undefined ? null : script);
+		const files = scriptFiles(segment.words);
+		if (files === null || (files.length > 0 && dir === undefined)) note(null);
+		else if (dir !== undefined) {
+			// A script this command overwrites first (`python task.py >| task.py`) holds nothing it will run.
+			const written = writtenWords(segment.words).map(word => resolveWord(word, dir));
+			for (const script of files) {
+				const file = resolveWord(script, dir);
+				if (file === undefined || written.includes(file) || found.includes(file)) continue;
 				if (SYSTEM_TREES.some(tree => file === tree || file.startsWith(`${tree}/`))) continue;
 				found.push(file);
 			}
 		}
-		stale ||= !readOnlySegment(segment.text, []);
+		stale = true;
 	}
 	return found.slice(0, SCRIPTS_SHOWN);
 }
@@ -842,7 +494,7 @@ async function readPackageScript(script: PackageScript): Promise<JsonValue> {
 	if (name === null) {
 		return {
 			script: "(not told by the call)",
-			content: "(a package script runs; the call does not tell which one or in which package)",
+			content: "(a script runs that the call does not name plainly, or that an earlier command may change first)",
 		};
 	}
 	let dir = script.dir;
@@ -881,134 +533,13 @@ async function packageScriptLines(manifest: string, name: string, size: number):
 }
 
 /**
- * Git config that runs a program while a read compares the work tree, renders a diff or shows signatures: clean,
- * smudge and process filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`,
- * `git log -p`), an fsmonitor hook, and a signature verifier (`gpg.program`, `gpg.<format>.program`), with the
- * config that makes a commit log verify signatures on its own (`log.showSignature`, a `%G` placeholder in
- * `format.pretty` or a `pretty.<name>` alias).
+ * Whether a call can do harm the approval layer does not judge, so the judge should see it. Every built-in `bash`
+ * call is judged: its persistent shell can redefine any name the command uses (a function, an alias, `PATH`) and
+ * carry environment and git config the guard cannot see, so no command text is safe on its own.
  */
-const GIT_PROGRAM_CONFIG =
-	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor|" +
-	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+)$";
-/** Driver values that run no program of the repository's choosing: git-lfs, and fsmonitor's built-in daemon or none. */
-const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
-/** Git's false booleans; a key with no value is true. */
-const GIT_FALSE = /^(?:false|no|off|0|)$/i;
-/** How long the probes of a read may take together; a probe that does not finish counts as a program that runs. */
-const GIT_PROBE_TIMEOUT_MS = 5_000;
-/** How `git ls-files -s -z` lists a gitlink: its mode starts an entry, after the NUL that ends the entry before. */
-const GITLINK_ENTRY = Buffer.from("\x00160000 ");
-
-/** Runs git with the read's global options, so it finds the repository the read works in. */
-function probeGit(
-	read: GitRead,
-	dir: string,
-	stop: AbortSignal,
-	args: string[],
-): Bun.Subprocess<"ignore", "pipe", "ignore"> {
-	return Bun.spawn(["git", ...read.globals, ...args], {
-		cwd: dir,
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "ignore",
-		signal: stop,
-		killSignal: "SIGKILL",
-	});
-}
-
-/**
- * Whether `read`, run in `dir`, runs a program its repository names; any error counts as one. Its config may name
- * one, and a gitlink in its index (a submodule or a nested repository) is a repository whose own config `git status`
- * and `git diff` run once they recurse into it. The probes end at the call's abort or {@link GIT_PROBE_TIMEOUT_MS},
- * so a stalled git cannot hold the call.
- */
-async function gitReadRunsPrograms(read: GitRead, dir: string, signal?: AbortSignal): Promise<boolean> {
-	const deadline = AbortSignal.timeout(GIT_PROBE_TIMEOUT_MS);
-	const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
-	try {
-		return (await gitConfigRunsPrograms(read, dir, stop)) || (await gitIndexHasGitlink(read, dir, stop));
-	} catch {
-		return true;
-	}
-}
-
-/** Whether the config `read` sees names a program that it runs. */
-async function gitConfigRunsPrograms(read: GitRead, dir: string, stop: AbortSignal): Promise<boolean> {
-	const child = probeGit(read, dir, stop, ["config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG]);
-	const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-	if (code === 1) return false; // no such key
-	if (code !== 0) return true;
-	let verifier = false;
-	let showSignature = false;
-	let prettyVerifies = false;
-	// `-z` ends each entry with NUL and puts a newline between key and value; a key with no value has none.
-	for (const entry of output.split("\0")) {
-		if (entry === "") continue;
-		const newline = entry.indexOf("\n");
-		const key = newline === -1 ? entry : entry.slice(0, newline);
-		const value = newline === -1 ? undefined : entry.slice(newline + 1);
-		if (key.startsWith("gpg.")) verifier = true;
-		else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
-		else if (key === "format.pretty" || key.startsWith("pretty.")) prettyVerifies ||= value?.includes("%G") === true;
-		else if (value === undefined || !SAFE_GIT_DRIVER.test(value.trim())) return true;
-	}
-	return verifier && (read.asksSignatures || (read.formatsCommits && (showSignature || prettyVerifies)));
-}
-
-/** Whether the index of the repository `read` works in holds a gitlink; a failure to list it counts as one. */
-async function gitIndexHasGitlink(read: GitRead, dir: string, stop: AbortSignal): Promise<boolean> {
-	// `:/` lists the whole index from a subdirectory, and stays magic under `--literal-pathspecs`; the listing must
-	// not run an fsmonitor hook itself.
-	const child = probeGit(read, dir, stop, [
-		"--no-literal-pathspecs",
-		"-c",
-		"core.fsmonitor=false",
-		"ls-files",
-		"-s",
-		"-z",
-		"--",
-		":/",
-	]);
-	// A gitlink's entry may straddle two chunks, so each chunk's start is also searched after the end of the output
-	// before it, which starts as the NUL the first entry lacks.
-	const keep = GITLINK_ENTRY.length - 1;
-	let carry: Uint8Array = GITLINK_ENTRY.subarray(0, 1);
-	for await (const chunk of child.stdout) {
-		const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-		const seam = Buffer.concat([carry, bytes.subarray(0, keep)]);
-		if (seam.includes(GITLINK_ENTRY) || bytes.includes(GITLINK_ENTRY)) {
-			child.kill("SIGKILL");
-			return true;
-		}
-		carry = bytes.length >= keep ? bytes.subarray(-keep) : seam.subarray(-keep);
-	}
-	if ((await child.exited) === 0) return false;
-	// With no repository there the read fails too, before it reads any work tree; git that finds one but cannot
-	// list its index may still recurse for the read.
-	return (await probeGit(read, dir, stop, ["rev-parse", "--git-dir"]).exited) === 0;
-}
-
-/** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
-export async function needsJudgement(call: GuardedCall, cwd: string, signal?: AbortSignal): Promise<boolean> {
+export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
-	// Only the built-in bash runs `command` as a shell command; an extension's `bash` may do anything with it.
-	if (call.toolName === "bash" && !call.extension) {
-		const command = stringArg(call.args, "command");
-		if (command === undefined) return true;
-		const gitReads: GitRead[] = [];
-		if (!isReadOnlyCommand(command, gitReads)) return true;
-		if (gitReads.length === 0) return false;
-		// On a terminal (`pty`) a git read starts a pager that config or the shell's environment can name, which the
-		// guard cannot see, so only `-P`/`--no-pager` keeps it unjudged.
-		if ((call.args as Record<string, unknown>).pty === true && gitReads.some(read => !read.unpaged)) return true;
-		// A git read runs the filters, diff drivers and signature verifiers the repository configures, so it reads
-		// only without them.
-		const dir = processDirectory(command, stringArg(call.args, "cwd"), cwd);
-		for (const read of gitReads) {
-			if (await gitReadRunsPrograms(read, dir, signal)) return true;
-		}
-		return false;
-	}
+	if (call.toolName === "bash" && !call.extension) return true;
 	if (call.tier === "write") {
 		const targets = call.targets ?? [];
 		if (targets.length > 0) return targets.some(target => !staysInside(target, cwd));
@@ -1288,9 +819,9 @@ export class ToolGuard {
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = await needsJudgement(call, cwd, signal);
+			judged = needsJudgement(call, cwd);
 		} catch {
-			judged = true; // a command the scanner cannot follow is judged
+			judged = true; // a target that cannot be resolved is judged
 		}
 		const messages = this.#host.messages();
 		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
