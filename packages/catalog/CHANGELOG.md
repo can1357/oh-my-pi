@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))
+
 ### Removed
 
 - Removed the `prompt-cache-lookback` catalog rule and `resolvePromptCacheLookback()`; nothing reads them now that normal turns never rewrite sent messages ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))

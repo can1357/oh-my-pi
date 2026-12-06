@@ -8,6 +8,10 @@
 - The default `compaction.methodOrder` now tries lossless `shake` right after `remote` (remote → shake → snapcompact → handoff → soft), and idle compaction moves on to the next method when shake frees too little ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 - Automatic shake no longer elides content it cannot save to a recovery artifact; with a full or read-only artifact directory, maintenance moves on to the next compaction method ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added
