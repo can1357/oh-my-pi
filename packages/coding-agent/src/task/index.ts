@@ -34,6 +34,7 @@ import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { typ
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -1025,12 +1026,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/**
 	 * Kill the agent of a discarded speculative run (#22001). No job or call
 	 * result ever carries its outcome, so left alone it would idle, park, and
-	 * read as one of this session's children that never reported back.
+	 * read as one of this session's children that never reported back. The
+	 * executor registers task children in the global registry, so the kill
+	 * targets it even when an SDK host gave this session its own registry.
 	 */
 	async #retireDiscarded(agentId: string): Promise<void> {
 		try {
 			const ownerId = this.session.getAgentId?.() ?? undefined;
-			const outcome = await cancelAgentRegistration(this.session, ownerId, agentId, AGENT_KILL_LABEL);
+			const scope = { agentRegistry: AgentRegistry.global(), agentLifecycle: () => AgentLifecycleManager.global() };
+			const outcome = await cancelAgentRegistration(scope, ownerId, agentId, AGENT_KILL_LABEL);
 			if (outcome.status === "already_completed") {
 				logger.warn("task: discarded speculative agent was not fully retired", {
 					agentId,

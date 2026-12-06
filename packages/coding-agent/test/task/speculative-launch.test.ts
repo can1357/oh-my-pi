@@ -206,15 +206,21 @@ describe("discarded speculative launch", () => {
 	// killed, not idle → parked as a resumable child that never reported back.
 	it("kills the agent it started instead of leaving it resumable", async () => {
 		const manager = createManager();
+		// An SDK host's own registry holding an unrelated agent under the same id:
+		// the executor registers the child globally, so only that one is killed.
+		const hostRegistry = new AgentRegistry();
+		const unrelated = hostRegistry.register({
+			id: "Alpha",
+			displayName: "Alpha",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "idle",
+		});
 		const tool = await TaskTool.create(
 			taskSession(
 				{ "async.enabled": true, "task.batch": true },
-				{
-					asyncJobManager: manager,
-					getAgentId: () => "Main",
-					agentRegistry: AgentRegistry.global(),
-					agentLifecycle: () => AgentLifecycleManager.global(),
-				},
+				{ asyncJobManager: manager, getAgentId: () => "Main", agentRegistry: hostRegistry },
 			),
 		);
 		const session = (await tool.speculation.stream.open({
@@ -264,6 +270,8 @@ describe("discarded speculative launch", () => {
 		expect(AgentRegistry.global().get("Alpha")?.session).toBeFalsy();
 		expect(AgentLifecycleManager.global().has("Alpha")).toBe(false);
 		expect(fake.disposes).toBe(1);
+		expect(hostRegistry.get("Alpha")).toBe(unrelated);
+		expect(unrelated.status).toBe("idle");
 	});
 });
 
