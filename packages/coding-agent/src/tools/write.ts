@@ -408,9 +408,25 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
 	};
-	/** The file this call writes, keyed as {@link approvalCacheTargets} keys it. */
+	/**
+	 * The file this call writes, keyed as {@link approvalCacheTargets} keys it. A URL whose handler rewrites a local
+	 * file (`conflict://N`) names that file, so calls on it wait for each other; `undefined` (wait for every
+	 * earlier write) when the handler cannot name it.
+	 */
 	touchedFiles(args: unknown): readonly string[] | undefined {
-		return this.approvalCacheTargets(args);
+		const rawPath = stringArg(args, "path");
+		if (rawPath === undefined) return this.approvalCacheTargets(args);
+		let rewritten: string | undefined | null;
+		try {
+			const router = InternalUrlRouter.instance();
+			const target = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
+			rewritten = router.rewrittenFile(target.path, this.session);
+		} catch {
+			return undefined;
+		}
+		if (rewritten === null) return this.approvalCacheTargets(args);
+		const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+		return key === undefined ? undefined : [key];
 	}
 	readonly label = "Write";
 	get description(): string {

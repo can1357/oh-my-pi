@@ -1246,12 +1246,26 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	};
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
-	 * unknown for a `;` list.
+	 * unknown for a `;` list. A URL whose handler rewrites a local file (`conflict://N`) names that file, so reads
+	 * stay ordered with writes to that file and its conflict URLs; `undefined` when the handler cannot name it.
 	 */
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (isSingleWebUrl(readPath)) return [];
-		return readPath.includes(";") ? undefined : this.approvalCacheTargets(args);
+		if (readPath.includes(";")) return undefined;
+		let rewritten: string | undefined | null;
+		try {
+			const router = InternalUrlRouter.instance();
+			const target = recoverConflictUriPrefix(splitImageQuestionTarget(readPath).path);
+			rewritten = router.rewrittenFile(router.split(target.path).path, this.session);
+		} catch {
+			return undefined;
+		}
+		if (rewritten !== null) {
+			const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+			return key === undefined ? undefined : [key];
+		}
+		return this.approvalCacheTargets(args);
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
