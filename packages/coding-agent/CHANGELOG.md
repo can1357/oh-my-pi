@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- TinyFish searches no longer send `num_results`, a parameter the TinyFish Search API does not document; pages are still fetched until the requested count is reached
+- TinyFish searches no longer send `num_results`, a parameter the TinyFish Search API does not document; pages are still fetched until the requested count is reached ([#22056](https://github.com/can1357/oh-my-pi/pull/22056) by [@Xytronix](https://github.com/Xytronix))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06
