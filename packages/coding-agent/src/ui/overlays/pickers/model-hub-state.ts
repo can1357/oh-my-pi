@@ -127,7 +127,7 @@ export const TASK_MODEL_STATUS_NOTES: Readonly<
 /** A sidebar scope. */
 export interface SidebarEntry {
 	readonly id: string;
-	readonly kind: "recent" | "roles" | "all" | "separator" | "provider";
+	readonly kind: "recent" | "roles" | "task" | "all" | "separator" | "provider";
 	readonly label: string;
 	readonly annotation?: string;
 	readonly providerId?: string;
@@ -232,7 +232,7 @@ const ROLES_ACTION_KEYS: Readonly<Record<string, RolesAction>> = {
 };
 
 export const MODEL_KIND_TABS: ReadonlyArray<"all" | ModelKind> = ["all", ...MODEL_KINDS];
-export const ROLE_TABS = ["all", "chat", "kind", "task"] as const;
+export const ROLE_TABS = ["all", "chat", "kind"] as const;
 export type RoleTab = (typeof ROLE_TABS)[number];
 
 /** Kind tab labels. */
@@ -314,6 +314,8 @@ export class ModelHubState {
 	#candidateItems: ModelBrowserItem[] = [];
 	#modelKindTab: "all" | ModelKind = "all";
 	#roleTab: RoleTab = "all";
+	/** The rows view `#rolesRows` holds, and the one an assignment returns to: Roles or Task models. */
+	#rowsEntryId: "roles" | "task" = "roles";
 	#configError: string | undefined;
 
 	#entries: SidebarEntry[] = [];
@@ -470,11 +472,6 @@ export class ModelHubState {
 		return this.#roleTab;
 	}
 
-	/** The role tabs on screen; `task` only while the per-call model settings exist. */
-	roleTabs(): readonly RoleTab[] {
-		return this.source.taskModels ? ROLE_TABS : ROLE_TABS.filter(tab => tab !== "task");
-	}
-
 	get modelKindTab(): "all" | ModelKind {
 		return this.#modelKindTab;
 	}
@@ -530,12 +527,12 @@ export class ModelHubState {
 	/** A rows view (Roles or Task models) is showing (not picking a model for it). */
 	rolesView(): boolean {
 		const kind = this.activeEntry().kind;
-		return kind === "roles" && this.#assigning === null;
+		return (kind === "roles" || kind === "task") && this.#assigning === null;
 	}
 
 	/** The Task models view is showing. */
 	taskView(): boolean {
-		return this.activeEntry().kind === "roles" && this.#roleTab === "task" && this.#assigning === null;
+		return this.activeEntry().kind === "task" && this.#assigning === null;
 	}
 
 	/** A signed-out provider's pane is showing. */
@@ -607,7 +604,7 @@ export class ModelHubState {
 
 	/** Rows the Roles view lists on the All tab (separators aside): the picker's `total`. */
 	allRolesRowCount(): number {
-		if (this.#roleTab === "task") return this.#rolesRows.length;
+		if (this.#rowsEntryId === "task") return this.#rolesRows.length;
 		const chains = this.fallbackChains();
 		let count = 2;
 		for (const role of this.visibleRoleIds()) count += 1 + (chains[role]?.length ?? 0);
@@ -730,13 +727,14 @@ export class ModelHubState {
 	/**
 	 * The Task models view's bottom line: what an empty list means, else how a listed model gets picked.
 	 * An empty operator list still leaves the live (project) list narrowing dispatch.
+	 * Each line fits the list pane of an 80-column terminal; the terminal view does not wrap it.
 	 */
 	taskFootnote(): string {
 		const taskModels = this.source.taskModels;
-		if ((taskModels?.allow.length ?? 0) > 0) return "A per-call pick needs a listed model that a chat role grants";
+		if ((taskModels?.allow.length ?? 0) > 0) return "Per-call picks need a listed model a role grants";
 		return (taskModels?.liveAllow.length ?? 0) > 0
-			? "Empty list here, but the project's task.perCallModelAllow still limits per-call picks to the models it lists"
-			: "Empty list: a per-call pick may use any model a chat role grants; add models to narrow it";
+			? "Empty here; the project's list still narrows picks"
+			: "Empty: picks may use any model a chat role grants";
 	}
 
 	/** A fallback entry's model, explicit effort and routing; undefined for wildcards and unknown models. */
@@ -958,10 +956,15 @@ export class ModelHubState {
 			const assignment = this.#roles[role];
 			if (assignment && !assignment.autoSelected) assigned++;
 		}
+		const taskModels = this.source.taskModels;
 		// Roles leads, so downward hops head into model scopes.
 		this.#fixedEntries = [
 			{ id: "roles", kind: "roles", label: "Roles", annotation: `${assigned}/${visibleRoles.length}` },
 			{ id: "all", kind: "all", label: "All models", annotation: String(availableItems.length) },
+			// Task models: the per-call allowlist, while the per-call model settings exist.
+			...(taskModels
+				? [{ id: "task", kind: "task" as const, label: "Task models", annotation: String(taskModels.allow.length) }]
+				: []),
 		];
 		this.#unlockedProviders = [...unlocked].sort((a, b) => a.localeCompare(b)).map(id => providerEntryOf(id, false));
 		this.#lockedProviders = [...locked].sort((a, b) => a.localeCompare(b)).map(id => providerEntryOf(id, true));
@@ -1021,8 +1024,14 @@ export class ModelHubState {
 		this.#activeEntryId = id;
 		this.#committed = null;
 		this.#followSidebar();
-		this.#applyScope();
 		const entry = this.activeEntry();
+		if ((entry.kind === "roles" || entry.kind === "task") && entry.kind !== this.#rowsEntryId) {
+			this.#rowsEntryId = entry.kind;
+			this.#roleIndex = 0;
+			this.#roleScrollStart = 0;
+			this.#buildRolesRows();
+		}
+		this.#applyScope();
 		// Hops never steal arrow focus; diving into rows is explicit.
 		this.#focus = "scope";
 		if (entry.kind === "provider" && !entry.locked) this.#scheduleProviderRefresh(entry.providerId ?? "");
@@ -1045,6 +1054,7 @@ export class ModelHubState {
 				this.#setCandidateItems(this.#availableItems.filter(item => item.provider === entry.providerId));
 				break;
 			case "roles":
+			case "task":
 				this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
 				break;
 			default:
@@ -1093,10 +1103,10 @@ export class ModelHubState {
 		);
 	}
 
-	/** The rows of the showing role tab; the `task` tab lists the per-call task models. */
+	/** The rows of the showing rows view: the Roles tab's roles, or the per-call task models. */
 	#buildRolesRows(): void {
-		if (this.#roleTab === "task" && !this.source.taskModels) this.#roleTab = "all";
-		if (this.#roleTab === "task") {
+		if (this.#rowsEntryId === "task" && !this.source.taskModels) this.#rowsEntryId = "roles";
+		if (this.#rowsEntryId === "task") {
 			this.#buildTaskRows();
 			return;
 		}
@@ -1198,7 +1208,7 @@ export class ModelHubState {
 		if (entry.kind === "separator") return true;
 		const counts = this.#searchCounts;
 		if (!counts) return false;
-		if (entry.kind === "roles") return true;
+		if (entry.kind === "roles" || entry.kind === "task") return true;
 		if (entry.kind === "recent") return this.#recentSearchCount === 0;
 		if (entry.kind === "provider") return entry.locked === true || (counts.get(entry.providerId ?? "") ?? 0) === 0;
 		return false;
@@ -1367,7 +1377,7 @@ export class ModelHubState {
 			this.#sync();
 			if (supported.length === 0) {
 				if (returnToRoles) {
-					this.#setActiveEntry("roles");
+					this.#setActiveEntry(this.#rowsEntryId);
 					this.#focus = "list";
 				}
 				return;
@@ -1525,7 +1535,7 @@ export class ModelHubState {
 		const strip = this.#strip;
 		this.#strip = null;
 		if ((strip?.kind === "scope" || strip?.kind === "thinking") && strip.returnToRoles) {
-			this.#setActiveEntry("roles");
+			this.#setActiveEntry(this.#rowsEntryId);
 			this.#focus = "list";
 		}
 	}
@@ -1664,7 +1674,7 @@ export class ModelHubState {
 		} else if (!chain.includes(selector)) chain.push(selector);
 		this.#setFallbackChain(target.role, chain);
 		this.browser.setQuery("");
-		this.#setActiveEntry("roles");
+		this.#setActiveEntry(this.#rowsEntryId);
 		this.#focus = "list";
 		const at = this.#rolesRows.findIndex(
 			row => row.kind === "fallback" && row.role === target.role && row.selector === selector,
@@ -1682,7 +1692,7 @@ export class ModelHubState {
 		this.callbacks.onTaskModelChange?.(item.selector, true);
 		this.browser.setQuery("");
 		this.#sync();
-		this.#setActiveEntry("roles");
+		this.#setActiveEntry(this.#rowsEntryId);
 		this.#focus = "list";
 		const at = this.#rolesRows.findIndex(row => row.kind === "taskModel" && row.entry === item.selector);
 		if (at >= 0) this.#selectRole(at);
@@ -1762,7 +1772,7 @@ export class ModelHubState {
 	#cancelAssign(): void {
 		this.#assigning = null;
 		this.browser.setQuery("");
-		this.#setActiveEntry("roles");
+		this.#setActiveEntry(this.#rowsEntryId);
 		this.#focus = "list";
 	}
 
@@ -1885,7 +1895,7 @@ export class ModelHubState {
 		if (id === "alt+left" || id === "alt+b" || id === "alt+right" || id === "alt+f") {
 			const delta = id === "alt+left" || id === "alt+b" ? -1 : 1;
 			if (!rolesView) this.#moveModelKind(delta);
-			else this.#moveRoleTab(delta);
+			else if (!this.taskView()) this.#moveRoleTab(delta);
 			return;
 		}
 		// ←/→ switch panes; they never reach the query caret.
@@ -1997,8 +2007,8 @@ export class ModelHubState {
 			index = (index + delta + count) % count;
 			const entry = this.#entries[index];
 			if (entry && !this.#isHopSkipped(entry)) {
-				// Landing on Roles cancels an assignment; other scopes keep it (scoping helps find the model).
-				if (entry.kind === "roles") this.#assigning = null;
+				// Landing on a rows view (Roles, Task models) cancels an assignment; other scopes keep it (scoping helps find the model).
+				if (entry.kind === "roles" || entry.kind === "task") this.#assigning = null;
 				this.#setActiveEntry(entry.id);
 				return;
 			}
@@ -2012,9 +2022,8 @@ export class ModelHubState {
 	}
 
 	#moveRoleTab(delta: -1 | 1): void {
-		const tabs = this.roleTabs();
-		const at = Math.max(0, tabs.indexOf(this.#roleTab));
-		this.#setRoleTab(tabs[(at + delta + tabs.length) % tabs.length] ?? "all");
+		const at = Math.max(0, ROLE_TABS.indexOf(this.#roleTab));
+		this.#setRoleTab(ROLE_TABS[(at + delta + ROLE_TABS.length) % ROLE_TABS.length] ?? "all");
 	}
 
 	#setRoleTab(tab: RoleTab): void {
@@ -2035,7 +2044,7 @@ export class ModelHubState {
 
 	/** Pick the role tab `id` (unknown ids are ignored). */
 	setRoleTab(id: string | undefined): void {
-		const tab = this.roleTabs().find(candidate => candidate === id);
+		const tab = ROLE_TABS.find(candidate => candidate === id);
 		if (!tab) return;
 		this.#setRoleTab(tab);
 		this.#bump();
@@ -2181,17 +2190,17 @@ export class ModelHubState {
 				return;
 			}
 			case "new":
-				if (this.#roleTab === "task") {
+				if (this.#rowsEntryId === "task") {
 					if (this.taskAllowEditable()) this.#activateRolesRow({ kind: "newTaskModel" });
 				} else this.#strip = { kind: "name", purpose: "role", field: { text: "", cursor: 0 } };
 				return;
 			case "save":
-				if (this.callbacks.onSavePreset && this.#roleTab !== "task")
+				if (this.callbacks.onSavePreset && this.#rowsEntryId !== "task")
 					this.#strip = { kind: "name", purpose: "preset", field: { text: "", cursor: 0 } };
 				return;
 			case "nextPreset":
 			case "prevPreset":
-				if (this.#roleTab !== "task") this.#switchPreset(action === "nextPreset" ? 1 : -1);
+				if (this.#rowsEntryId !== "task") this.#switchPreset(action === "nextPreset" ? 1 : -1);
 				return;
 			case "compaction": {
 				if (!this.callbacks.onCompactionPointChange) return;
@@ -2245,7 +2254,7 @@ export class ModelHubState {
 		if (!clicked || clicked.kind === "separator") return;
 		batch(() => {
 			const already = clicked.id === this.#activeEntryId;
-			const rowsScope = clicked.kind === "roles";
+			const rowsScope = clicked.kind === "roles" || clicked.kind === "task";
 			if (rowsScope) this.#assigning = null;
 			this.#setActiveEntry(clicked.id);
 			if (rowsScope) this.#focus = "list";

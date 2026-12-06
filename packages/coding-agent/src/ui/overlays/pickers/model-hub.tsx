@@ -42,6 +42,7 @@ import {
 	MODEL_KIND_LABELS,
 	MODEL_KIND_TABS,
 	ModelHubState,
+	ROLE_TABS,
 	type RolesAction,
 	type RolesRow,
 	rolesRowKey,
@@ -71,7 +72,7 @@ export interface ModelHubProps {
 	readonly onState?: (hub: ModelHubState) => void;
 }
 
-/** The sidebar as picker scopes: Roles, All models, then signed-in and signed-out providers. */
+/** The sidebar as picker scopes: Roles, All models, Task models, then signed-in and signed-out providers. */
 function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 	const counts = hub.searchCounts;
 	const oauth = new Set(getOAuthProviders().map(provider => provider.id));
@@ -88,6 +89,9 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 				scopes.push({ id: entry.id, label: "All models", icon: "list", count });
 				break;
 			}
+			case "task":
+				scopes.push({ id: entry.id, label: "Task models", icon: "check", count: Number(entry.annotation ?? 0) });
+				break;
 			case "recent": {
 				const count = counts ? hub.recentSearchCount : hub.recentItems.length;
 				scopes.push({ id: entry.id, label: "Recent", icon: "clock", count });
@@ -666,16 +670,19 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		const row = hub.rolesRows[hub.roleIndex];
 		return {
 			...base,
-			tabs: hub.roleTabs().map(tab => ({
-				id: tab,
-				label: tab === "all" ? "All" : tab === "chat" ? "Chat" : tab === "kind" ? "Kinds" : "Task",
-				count:
-					tab === "task"
-						? (hub.source.taskModels?.allow.length ?? 0)
-						: hub.visibleRoleIds().filter(role => tab === "all" || hub.source.getRoleInfo(role).section === tab)
-								.length,
-			})),
-			tab: hub.roleTab,
+			// The Task models view has no tabs; Roles keeps its all/chat/kinds tabs.
+			...(hub.taskView()
+				? {}
+				: {
+						tabs: ROLE_TABS.map(tab => ({
+							id: tab,
+							label: tab === "all" ? "All" : tab === "chat" ? "Chat" : "Kinds",
+							count: hub
+								.visibleRoleIds()
+								.filter(role => tab === "all" || hub.source.getRoleInfo(role).section === tab).length,
+						})),
+						tab: hub.roleTab,
+					}),
 			columns: ROLE_PICKER_COLUMNS,
 			items: rolePickerItems(hub),
 			order: rolePickerOrder(hub),

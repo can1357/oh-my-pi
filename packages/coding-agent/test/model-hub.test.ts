@@ -457,7 +457,7 @@ describe("ModelHub", () => {
 					},
 				},
 			});
-			press(hub, DOWN, DOWN, DOWN); // all → alpha → beta → delta-local
+			press(hub, DOWN, DOWN, DOWN, DOWN); // all → Task models → alpha → beta → delta-local
 			expect(screen(hub)).toContain("delta-local ·");
 			vi.advanceTimersByTime(200);
 			await Promise.resolve();
@@ -545,7 +545,7 @@ describe("ModelHub", () => {
 				getProviderDiscoveryState: id => ({ ...discoveryState(id, "", false), ...state }),
 			});
 			await Bun.sleep(0);
-			press(hub, DOWN); // All models → the sole provider entry.
+			press(hub, DOWN, DOWN); // All models → Task models → the sole provider entry.
 			await Bun.sleep(0);
 			expectText(screen(hub, 200), hints);
 		});
@@ -1025,7 +1025,7 @@ describe("ModelHub", () => {
 	describe("provider scopes and search", () => {
 		test("search inside a provider scope keeps that provider's model (#4522) until it loses every match", () => {
 			const { hub } = createHub([makeModel("openrouter", "z-ai/glm-5.2"), makeModel("custom-provider", "glm-5.2")]);
-			press(hub, DOWN, DOWN); // All models → custom-provider → openrouter
+			press(hub, DOWN, DOWN, DOWN); // All models → Task models → custom-provider → openrouter
 			expect(screen(hub)).toContain("openrouter ·");
 			press(hub, ..."glm-5.2", ENTER);
 			expect(footer(hub)).toContain("z-ai/glm-5.2 →");
@@ -1056,7 +1056,7 @@ describe("ModelHub", () => {
 			const { hub } = createHub([PROV_A, PROV_B]);
 			press(hub, RIGHT, DOWN); // list mode: DOWN moves the selection, scope stays
 			expect(screen(hub)).toContain("All available models");
-			press(hub, LEFT, DOWN); // sidebar: DOWN hops to the first provider
+			press(hub, LEFT, DOWN, DOWN); // sidebar: DOWN hops past Task models to the first provider
 			expect(screen(hub)).toContain("prov-a ·");
 		});
 
@@ -1064,7 +1064,7 @@ describe("ModelHub", () => {
 			const { hub, onLoginRequest } = createHub([makeModel("anthropic", "claude-locked-test")], {
 				registry: { getAvailable: () => [] },
 			});
-			press(hub, DOWN); // All models → locked anthropic (separator skipped)
+			press(hub, DOWN, DOWN); // All models → Task models → locked anthropic (separator skipped)
 			expectText(screen(hub), ["anthropic has no credentials configured", "claude-locked-test"]);
 			press(hub, ENTER);
 			expect(onLoginRequest).toHaveBeenCalledWith("anthropic");
@@ -1088,7 +1088,7 @@ describe("ModelHub", () => {
 			await Bun.sleep(0);
 			expect(refreshIfStale).toHaveBeenCalledTimes(1);
 			expect(onCatalogRefreshed).not.toHaveBeenCalled(); // the session scope is not reloaded
-			press(hub, DOWN); // All models → prov-a, schedules the refresh
+			press(hub, DOWN, DOWN); // All models → Task models → prov-a, schedules the refresh
 			await Bun.sleep(140);
 			expect(refreshProvider.mock.calls).toEqual([["prov-a", "online"]]);
 			press(hub, UP, DOWN); // revisiting must not re-fetch (lifetime guard)
@@ -1103,7 +1103,7 @@ describe("ModelHub", () => {
 		test("F5 during the hover debounce upgrades the pending catalog refresh", async () => {
 			const refreshProvider = vi.fn(async () => {});
 			const { hub } = createHub([PROV_A], { registry: { refreshProvider } });
-			press(hub, DOWN, F5); // F5 before the 120ms debounce fires
+			press(hub, DOWN, DOWN, F5); // past Task models to prov-a; F5 before the 120ms debounce fires
 			await Bun.sleep(40);
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online", CREDENTIALS);
@@ -1118,7 +1118,7 @@ describe("ModelHub", () => {
 			const gate = Promise.withResolvers<void>();
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(() => gate.promise);
 			const { hub } = createHub([PROV_A, PROV_B], { registry: { refreshProvider } });
-			press(hub, DOWN); // All models → prov-a
+			press(hub, DOWN, DOWN); // All models → Task models → prov-a
 			await Bun.sleep(140);
 			expect(refreshProvider.mock.calls).toEqual([["prov-a", "online"]]);
 			expect(screen(hub)).toContain("refreshing model list");
@@ -1137,7 +1137,7 @@ describe("ModelHub", () => {
 	describe("Task models", () => {
 		const ALLOW = ["openai/gpt-5.5", "openai/gpt-5.6", "@smol", "test/*", "test/model-a", "openai/gone"];
 
-		/** The task tab's config written to the Global layer, where the hub's writes land. */
+		/** The Task models config written to the Global layer, where the hub's writes land. */
 		function globalSettings(): Settings {
 			const settings = Settings.isolated({});
 			settings.setModelRole("task", "openai/gpt-5.5");
@@ -1150,7 +1150,7 @@ describe("ModelHub", () => {
 			return settings;
 		}
 
-		/** The hub state on the task tab, for asserting rows and per-entry associations as data. */
+		/** The hub state on Task models, for asserting rows and per-entry associations as data. */
 		function withTaskState(settings: Settings, models: Model[], check: (state: ModelHubState) => void): void {
 			const state = new ModelHubState(
 				createModelBrowserSource(settings),
@@ -1159,17 +1159,17 @@ describe("ModelHub", () => {
 				{ onAssign: vi.fn(), onUnassign: vi.fn(), onCancel: vi.fn() },
 			);
 			try {
-				state.setRoleTab("task");
+				state.clickSidebarEntry("task");
 				check(state);
 			} finally {
 				state.dispose();
 			}
 		}
 
-		/** All models → Roles, into its rows, then its `task` tab (after all, chat, kinds). */
-		const OPEN_TASK_TAB = [UP, ENTER, ALT_RIGHT, ALT_RIGHT, ALT_RIGHT];
+		/** All models → Task models (the entry below it), into its rows. */
+		const OPEN_TASK_MODELS = [DOWN, ENTER];
 
-		/** A hub on the task tab; its write callbacks persist like the controller's. */
+		/** A hub on Task models; its write callbacks persist like the controller's. */
 		function taskHub(settings: Settings = globalSettings(), models: Model[] = [GPT_55, GPT_56, MODEL_A]) {
 			const onTaskModelChange = vi.fn((entry: string, member: boolean) =>
 				cfgTaskPerCallModelAllow.setMember(settings, entry, { member }),
@@ -1182,11 +1182,23 @@ describe("ModelHub", () => {
 				settings,
 				callbacks: { onTaskModelChange, onTaskEffortCeilingChange },
 			});
-			press(created.hub, ...OPEN_TASK_TAB);
+			press(created.hub, ...OPEN_TASK_MODELS);
 			return { ...created, settings, onTaskModelChange, onTaskEffortCeilingChange };
 		}
 
-		test("the tab is the task role with its own chain, then the per-call models with no chains", () => {
+		test("Task models is its own sidebar entry counting the listed models; Roles keeps only its role tabs", () => {
+			const { hub } = createHub([GPT_55, GPT_56, MODEL_A], { scoped: true, settings: globalSettings() });
+			expect(rowWith(hub, "Task models")).toContain(String(ALLOW.length));
+			press(hub, UP, ENTER);
+			// Every Roles tab (all, chat, kinds, then back to all) lists roles, never the per-call models.
+			for (let step = 0; step < 3; step++) {
+				expect(screen(hub)).toContain("Roles:");
+				expect(screen(hub)).not.toContain("Per-call models");
+				press(hub, ALT_RIGHT);
+			}
+		});
+
+		test("Task models is the task role with its own chain, then the per-call models with no chains", () => {
 			withTaskState(globalSettings(), [GPT_55, GPT_56, MODEL_A], state => {
 				expect(state.rolesRows).toEqual([
 					{ kind: "role", role: "task" },
@@ -1413,6 +1425,35 @@ describe("ModelHub", () => {
 			});
 		});
 
+		test.each([
+			[
+				"warning rows and a project cap",
+				["openai/gpt-5.5", "openai/gpt-5.6", "@smol"],
+				"openai/gpt-5.5\n  maxEffortByModel:\n    openai/gpt-5.5: low",
+			],
+			["an empty Global list under a project list", [], "openai/gpt-5.6"],
+			["no list at all", [], undefined],
+		] as const)("Task models shows %s whole on an 80-column terminal", async (_name, global, project) => {
+			await using root = await TempDir.create("@omp-model-hub-");
+			const list = global.map(entry => `\n    - "${entry}"`).join("");
+			await Bun.write(
+				root.join("agent", "config.yml"),
+				`task:\n  perCallModel: on${list ? `\n  perCallModelAllow:${list}` : ""}\n`,
+			);
+			await Bun.write(
+				root.join("project", ".omp", "config.yml"),
+				project ? `task:\n  perCallModelAllow:\n    - ${project}\n` : "{}\n",
+			);
+			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
+			const { hub } = taskHub(settings, [GPT_55, GPT_56]);
+			// From the first per-call row down: the task role row above keeps the Roles view's own hint.
+			for (let row = 0; row <= global.length; row++) {
+				press(hub, DOWN);
+				const cut = lines(hub, 80).filter(line => line.replace(/[│\s]+$/, "").endsWith("…"));
+				expect(cut.filter(line => !line.includes("Add task model…"))).toEqual([]);
+			}
+		});
+
 		test("a cap a project sets under the same key is read-only: t opens no strip and writes nothing", async () => {
 			await using root = await TempDir.create("@omp-model-hub-");
 			await Bun.write(
@@ -1487,8 +1528,7 @@ describe("ModelHub", () => {
 			new SelectorController(ctx).showModelSelector();
 			const picker = ui.node("picker");
 			const shown = (): TspPickerProps => ui.node("picker").p;
-			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "roles" });
-			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tab", value: "task" });
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "task" });
 			const item = shown().items!.find(candidate => candidate.label === "openai/gpt-5.5")!;
 			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: item.id });
 			const remove = shown().actions!.find(action => action.label === "Remove")!;
@@ -1559,8 +1599,7 @@ describe("ModelHub", () => {
 			new SelectorController(ctx).showModelSelector();
 			const picker = ui.node("picker");
 			const shown = (): TspPickerProps => ui.node("picker").p;
-			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "roles" });
-			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tab", value: "task" });
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "task" });
 			const item = shown().items!.find(candidate => String(candidate.label ?? "").startsWith("test/bad"))!;
 			// Tabs expand to spaces and the newline folds into one; the row stays a single line.
 			expect(String(item.label)).toMatch(/^test\/bad +name row$/);
@@ -1571,7 +1610,7 @@ describe("ModelHub", () => {
 			expect(statuses.at(-1)).toMatch(/^Task models: removed test\/bad +name row;[^\n\t]*$/);
 		});
 
-		test("opening and browsing the task tab leaves an existing config as it was", () => {
+		test("opening and browsing Task models leaves an existing config as it was", () => {
 			const settings = globalSettings();
 			const before = {
 				allow: [...cfgTaskPerCallModelAllow.get(settings)],

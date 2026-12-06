@@ -424,7 +424,7 @@ function validatePerCallModelAllow(value: unknown): void {
 	}
 }
 
-/** Managed in `/models` (Roles → task tab) or the config file; no Settings panel entry, like `task.maxEffortByModel`. */
+/** Managed in `/models` (the Task models entry) or the config file; no Settings panel entry, like `task.maxEffortByModel`. */
 export const cfgTaskPerCallModelAllow = register({
 	id: "task.perCallModelAllow",
 	type: "array",
