@@ -10,7 +10,7 @@
  * are swallowed all the same.
  */
 import * as os from "node:os";
-import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
+import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
@@ -105,12 +105,42 @@ export interface ProcessInputOptions {
 export interface ConsoleMode {
 	enable(): number | null;
 	restore(mode: number): void;
+	/**
+	 * Read the console's input in batches on a native thread, in place of `stdin` (libuv takes
+	 * ConPTY input about 1 KiB per 10 ms, so a terminal paste of an image crawled). Returns the
+	 * stop function; null when the console cannot be read that way, and `stdin` reads it.
+	 * `onFail` hears a reader that stopped on its own (a failed console read): no input comes anymore.
+	 */
+	read?(
+		onText: (text: string) => void,
+		onResize: (columns: number, rows: number) => void,
+		onFail: (reason: string) => void,
+	): (() => void) | null;
 }
 
 const nativeConsoleMode: ConsoleMode = {
 	enable: () => enableConsoleVtInput(),
 	restore: mode => {
 		restoreConsoleInputMode(mode);
+	},
+	read: (onText, onResize, onFail) => {
+		// Chunks the thread queued before stop still arrive after it: they belong to no session.
+		let stopped = false;
+		const reader = startConsoleInputReader((error, chunk) => {
+			if (stopped) return;
+			if (error) {
+				logger.warn("console input read failed", { error: String(error) });
+				onFail(String(error));
+				return;
+			}
+			if (chunk.columns !== undefined && chunk.rows !== undefined) onResize(chunk.columns, chunk.rows);
+			if (chunk.text) onText(chunk.text);
+		});
+		if (!reader) return null;
+		return () => {
+			stopped = true;
+			reader.stop();
+		};
 	},
 };
 
@@ -251,6 +281,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#tmuxApcTitlesOff = false;
 	/** Console input mode to put back (native Windows console). */
 	#savedConsoleMode: number | null = null;
+	/** Stops the native console reader that replaces `stdin` reads (see {@link ConsoleMode.read}). */
+	#stopConsoleReader: (() => void) | null = null;
 	#progress = false;
 	#cancelProgress: (() => void) | null = null;
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
@@ -384,16 +416,25 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#started) return;
 		this.#started = true;
 		this.#enterRawMode();
-		this.#stdin.on("data", this.#onData);
+		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
+		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
+		if (this.#savedConsoleMode !== null) {
+			this.#stopConsoleReader =
+				this.#consoleMode.read?.(
+					this.#onData,
+					(columns, rows) => this.#resize({ columns, rows }),
+					() => this.#disconnected("stdin failed"),
+				) ?? null;
+		}
+		if (!this.#stopConsoleReader) this.#stdin.on("data", this.#onData);
 		this.#stdin.on("end", this.#onEnd);
 		this.#stdin.on("close", this.#onClose);
 		this.#stdin.on("error", this.#onError);
-		this.#stdin.resume();
+		if (!this.#stopConsoleReader) this.#stdin.resume();
 		this.#stdout.on("resize", this.#onOsResize);
 		if (this.#platform !== "win32") this.#events.on("SIGWINCH", this.#onOsResize);
 		this.#events.on("exit", this.#onExit);
 		this.#size = this.#osSize();
-		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// tmux forwards paste markers only while the pane's own 2004 flag is set, and may not answer DECRQM 2004.
 		this.#rearmPaste = this.#multiplexer === "tmux";
 		this.#startup = true;
@@ -503,6 +544,8 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#drain?.finish();
 			this.#drain = undefined;
 			this.#decoder.clear();
+			this.#stopConsoleReader?.();
+			this.#stopConsoleReader = null;
 			this.#stdin.off("data", this.#onData);
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
