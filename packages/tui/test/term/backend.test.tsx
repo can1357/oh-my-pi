@@ -349,6 +349,40 @@ describe("TermBackend main surface", () => {
 		expect(render()).toEqual(["t0", "dock"]);
 	});
 
+	it.each([
+		[
+			"a transcript taller than the screen",
+			8,
+			["a7", "t0", "p0", "p1", "p2", "dock"],
+			["a4", "a5", "a6", "a7", "t0", "dock"],
+		],
+		["a short transcript", 2, ["a0", "a1", "t0", "p0", "p1", "dock"], ["a0", "a1", "t0", "dock"]],
+	] as const)("a dismissed dock panel leaves no blank rows under %s", (_name, count, open, closed) => {
+		const panel = signal(lines("p", count === 2 ? 2 : 3));
+		const sheet = signal(false);
+		const { surface, backend, render } = mount(() => ({
+			main: [<rows key="a" lines={lines("a", count)} />, <rows key="tool" lines={["t0"]} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			layer: () =>
+				sheet() ? (
+					<overlay key="sheet" size="full">
+						<rows key="body" lines={["sheet"]} />
+					</overlay>
+				) : null,
+		}));
+		settle(surface.main()[0]!);
+		expect(render()).toEqual([...open]);
+
+		// Dismissed for a fullscreen layer (/btw history): the decision waits for the normal screen.
+		panel.set([]);
+		backend.replayHistory({ ifHeld: true });
+		sheet.set(true);
+		render();
+		sheet.set(false);
+		render();
+		expect(render()).toEqual([...closed]);
+	});
+
 	it("hides live rows under a covering dock popup instead of retiring them", () => {
 		// A composer whose completion popup (its last rows) draws over the transcript.
 		defineRolePainter("rows", "test.covering", node => {
