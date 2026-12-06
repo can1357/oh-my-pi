@@ -176,12 +176,17 @@ export class ModelControls {
 	/**
 	 * The level the last ordinary user turn on `auto` resolved (its classification, or the level a run settled on). A
 	 * later turn falls back to it when its classification fails, and keeps it unclassified on a model with no
-	 * per-message effort ({@link applyAutoThinkingLevel}) until a history rewrite (a compaction) releases it. An
-	 * `ultrathink` turn leaves it as it is; a level or model change clears it.
+	 * per-message effort ({@link applyAutoThinkingLevel}) until a history rewrite (a compaction, or `/clear`) releases
+	 * it. An `ultrathink` turn leaves it as it is; a level or model change clears it.
 	 */
 	#autoBaseLevel: Effort | undefined;
 	/** A history rewrite came after {@link #autoBaseLevel} was resolved: the next user turn classifies again. */
 	#autoBaseLevelReleased = false;
+	/**
+	 * The level the current user turn's classification resolved, kept as {@link #autoBaseLevel} once the turn is sent
+	 * ({@link commitAutoThinkingLevel}): a turn canceled before it is sent leaves the kept level as it was.
+	 */
+	#pendingAutoBaseLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -273,6 +278,7 @@ export class ModelControls {
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
 		this.#autoBaseLevel = undefined;
+		this.#pendingAutoBaseLevel = undefined;
 		this.#thinkingLevel =
 			level === AUTO_THINKING
 				? clampThinkingLevelToCeiling(
@@ -676,6 +682,7 @@ export class ModelControls {
 			this.#autoThinking = true;
 			this.#autoResolvedLevel = undefined;
 			this.#autoBaseLevel = undefined;
+			this.#pendingAutoBaseLevel = undefined;
 			this.#thinkingLevel = provisional;
 			if (!wasAuto) {
 				this.#host.clearInheritedProviderPromptCacheKey();
@@ -696,6 +703,7 @@ export class ModelControls {
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		this.#autoBaseLevel = undefined;
+		this.#pendingAutoBaseLevel = undefined;
 		const model = this.#model;
 		const ceiling = this.thinkingLevelCeilingFor(model);
 		const resolved = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, level, ceiling));
@@ -842,11 +850,9 @@ export class ModelControls {
 			this.thinkingLevelCeilingFor(model),
 		);
 		if (effort === undefined) return;
-		// The ordinary level an `ultrathink` turn leaves for the next one; a failed classification resolved none.
-		if (!ultrathink && resolved !== undefined) {
-			this.#autoBaseLevel = effort;
-			this.#autoBaseLevelReleased = false;
-		}
+		// The ordinary level an `ultrathink` turn leaves for the next one; a failed classification resolved none. It is
+		// kept once this turn's run starts, so a turn canceled before it is sent fixes no level for the next one.
+		this.#pendingAutoBaseLevel = !ultrathink && resolved !== undefined ? effort : undefined;
 		this.#resolveAutoThinkingLevel(effort);
 	}
 
@@ -893,7 +899,19 @@ export class ModelControls {
 	}
 
 	/**
-	 * A history rewrite (a compaction) replaced the cached conversation: the next
+	 * The user turn whose classification {@link applyAutoThinkingLevel} ran is being sent: keep the level it resolved
+	 * for the turns after it.
+	 */
+	commitAutoThinkingLevel(): void {
+		const pending = this.#pendingAutoBaseLevel;
+		this.#pendingAutoBaseLevel = undefined;
+		if (pending === undefined || !this.#autoThinking) return;
+		this.#autoBaseLevel = pending;
+		this.#autoBaseLevelReleased = false;
+	}
+
+	/**
+	 * A history rewrite (a compaction, or `/clear`) replaced the cached conversation: the next
 	 * user turn on `auto` classifies its level again on every model.
 	 */
 	releaseAutoThinkingLevel(): void {

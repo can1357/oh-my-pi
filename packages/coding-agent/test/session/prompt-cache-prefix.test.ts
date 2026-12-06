@@ -18,6 +18,7 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -417,6 +418,125 @@ it("the automatic thinking level keeps its effort on a model with no per-message
 	expect(resolved).toEqual([Effort.Low]);
 	expect(requests).toHaveLength(2);
 	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+// On claude-sonnet-4-5 at `auto` the first prompt is rated `low`, and the next prompt finds the session over its
+// compaction threshold, so it compacts before its own request. The compaction request keeps the first run's thinking
+// budget, which the cached conversation was sent with. The compaction rewrote that conversation, so the prompt that
+// triggered it is classified (`high`) for its own request over the rewritten history, and the prompt after it keeps
+// that level: a change there would write the just-compacted conversation to the cache again.
+it("the automatic thinking level is classified for the prompt whose pre-prompt compaction released it", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-pre-prompt-compaction-");
+	const classify = vi
+		.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockResolvedValueOnce(Effort.High)
+		.mockResolvedValueOnce(Effort.Medium);
+	// The first run reports 24,000 prompt tokens, under the default threshold; the threshold then drops to 20,000.
+	const requests = mockMessagesFetch(turn =>
+		turn === 1
+			? streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: "seen 1" }],
+					"end_turn",
+					24_000,
+				)
+			: turn === 2
+				? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+				: answer(turn),
+	);
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("Task 1");
+			cfgCompactionThresholdTokens.set(session.settings, 20_000);
+			await session.prompt("Task 2");
+			await session.prompt("Task 3");
+		},
+		{
+			modelId: "claude-sonnet-4-5",
+			thinkingLevel: AUTO_THINKING,
+			compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+			settings: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["remote"],
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+			},
+		},
+	);
+
+	expect(requests).toHaveLength(4);
+	const [first, compaction, compacted, next] = requests;
+	// Preconditions: the second request is the pre-prompt compaction, at the first run's thinking budget.
+	expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+	expect(compaction?.thinking).toEqual(first?.thinking);
+	expect(classify).toHaveBeenCalledTimes(2);
+	expect(compacted?.thinking).not.toEqual(first?.thinking);
+	expectEachContinuesWithSettings([compacted!, next!]);
+}, 60_000);
+
+// `/clear` drops the conversation, and the cached one with it: on claude-sonnet-4-5 at `auto` the first prompt after
+// it must be classified for its own level, as the first prompt of a new session is.
+it("the automatic thinking level is classified again after the conversation is cleared", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-clear-");
+	const classify = vi
+		.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockResolvedValueOnce(Effort.High);
+	const requests = mockMessagesFetch();
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("Task 1");
+			await session.resetSessionContext();
+			await session.prompt("Task 2");
+		},
+		{ modelId: "claude-sonnet-4-5", thinkingLevel: AUTO_THINKING },
+	);
+
+	expect(requests).toHaveLength(2);
+	expect(classify).toHaveBeenCalledTimes(2);
+	expect(requests[1]?.thinking).not.toEqual(requests[0]?.thinking);
+}, 60_000);
+
+// A `thinking_level_changed` subscriber cancels the first prompt once its level is classified, before the prompt is
+// sent. The canceled prompt fixed no level: on claude-sonnet-4-5 at `auto` the next prompt must be classified for its
+// own level instead of keeping the canceled prompt's.
+it("a prompt canceled before it is sent leaves the automatic thinking level for the next prompt to classify", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-canceled-");
+	const classify = vi
+		.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockResolvedValueOnce(Effort.High);
+	const requests = mockMessagesFetch();
+	const resolved: (string | undefined)[] = [];
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			let canceled: Promise<void> | undefined;
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "thinking_level_changed" && !canceled) canceled = session.abort();
+			});
+			await session.prompt("Task 1");
+			unsubscribe();
+			await canceled;
+			await session.prompt("Task 2");
+			resolved.push(session.autoResolvedThinkingLevel());
+		},
+		{ modelId: "claude-sonnet-4-5", thinkingLevel: AUTO_THINKING },
+	);
+
+	// Precondition: the canceled prompt never reached the provider.
+	expect(requests).toHaveLength(1);
+	expect(classify).toHaveBeenCalledTimes(2);
+	expect(resolved).toEqual([Effort.High]);
 }, 60_000);
 
 /**

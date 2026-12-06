@@ -8053,6 +8053,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
+		// The cached conversation went with it: the next user turn on `auto` classifies its level again.
+		this.#models.releaseAutoThinkingLevel();
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
@@ -10873,23 +10875,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages.push(...preparedMessages);
 			const { catalog: baseCatalogDelivered, routes: baseRoutesDelivered } = preparation.toolCommandDelivery;
 
-			// Auto thinking: classify this real user turn and set the effective level
-			// before the model request. A user-invoked `/skill:<name>` arrives as a
-			// user-attributed skill custom message whose expanded body is the task
-			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
-			// (developer roles), agent-originated or autoloaded skill injections, and
-			// non-auto sessions are skipped. Never blocks the turn — failures fall
-			// back to a concrete level inside the helper.
-			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
-			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
-				if (this.#promptGeneration !== generation) {
-					return false;
-				}
-			}
-
 			// Only the tool command mount notice can carry substantial inline docs (up to
 			// TOOL_COMMAND_DOCS_TOTAL_BUDGET), so preview it in a copy and let context
 			// maintenance see the request's true size without consuming a delta a
@@ -10909,6 +10894,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#promptGeneration !== generation) {
 				return false;
 			}
+			// Auto thinking: classify this real user turn and set the effective level
+			// before the model request. A user-invoked `/skill:<name>` arrives as a
+			// user-attributed skill custom message whose expanded body is the task
+			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
+			// (developer roles), agent-originated or autoloaded skill injections, and
+			// non-auto sessions are skipped. Never blocks the turn — failures fall
+			// back to a concrete level inside the helper. After the pre-prompt
+			// compaction: its request keeps the level the cached conversation was sent
+			// with, and the level it releases is classified for this turn's request over
+			// the rewritten history rather than the next turn's.
+			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// `chillax` settles the turn's effort itself, so classification is skipped.
+			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
+			if (this.isAutoThinking && isUserTurn && !relaxed) {
+				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+				if (this.#promptGeneration !== generation) {
+					return false;
+				}
+			}
+
 			if (autoParallel) {
 				const plan = await autoParallel;
 				if (this.#promptGeneration !== generation) {
@@ -11003,6 +11008,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
+			// Likewise the level this turn's classification resolved: a turn canceled before this point keeps none.
+			this.#models.commitAutoThinkingLevel();
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
