@@ -2524,7 +2524,8 @@ function formatAccountLabel(
 			? report.metadata.projectId
 			: limit.scope.projectId || undefined;
 	const base = typeof projectId === "string" && projectId ? projectId : `account ${index + 1}`;
-	return codex ? formatCodexTuiLabel(report, peers, base) : base;
+	// The account-N path has no email/id to hang `orgSuffix` on; still show the plan.
+	return codex ? formatCodexTuiLabel(report, peers, base) : `${base}${orgSuffix(report)}`;
 }
 
 function formatUnlimitedReportLabel(report: UsageReport, peers: readonly UsageReport[], index: number): string {
