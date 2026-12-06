@@ -1585,19 +1585,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			}
 			const range: VideoClipRange | undefined = selector ?? undefined;
 			const resolved = resolveVideoQuestionModel(this.session);
-			// Duration only steers long unclipped videos to agentic processing; a missing ffprobe just keeps them static.
-			const durationSec = range
-				? undefined
-				: await probeVideo(absolutePath, signal).then(
-						meta => meta.durationSec,
-						error => {
-							if (error instanceof VideoError) return undefined;
-							throw error;
-						},
-					);
+			// The question probes an unclipped video's duration itself, under read.videoQuestionTimeoutMs.
 			return await this.#videoQuestionResult(
 				resolved,
-				{ kind: "file", absolutePath, sizeBytes: fileSize, durationSec, ...(range && { range }) },
+				{ kind: "file", absolutePath, sizeBytes: fileSize, ...(range && { range }) },
 				question,
 				details,
 				signal,

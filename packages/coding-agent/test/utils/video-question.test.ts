@@ -14,6 +14,7 @@ import {
 	splitYouTubeQuestionTarget,
 	type VideoQuestionSource,
 } from "@oh-my-pi/pi-coding-agent/utils/video-question";
+import { VideoError } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function gemini(provider: string, api: Api, baseUrl: string, spec: Partial<ModelSpec<Api>> = {}): Model<Api> {
@@ -217,6 +218,29 @@ describe("askVideoQuestion", () => {
 		]);
 		// An unset level goes out as MINIMAL, which some Gemini SKUs reject.
 		expect(stub.calls[0]!.options.reasoning).toBeDefined();
+	});
+
+	it("counts probing an unclipped local video's length against the question timeout", async () => {
+		const clip = path.join(testDir, "slow.mp4");
+		await Bun.write(clip, new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]));
+		let probed = false;
+		// An ffprobe that never finishes on its own; only the question's signal stops it.
+		const hangingProbe = (_path: string, signal?: AbortSignal) => {
+			probed = true;
+			const { promise, reject } = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => reject(new VideoError("Video operation aborted.")));
+			return promise;
+		};
+		const error = await askVideoQuestion(
+			{ ...session([vertex, aiStudio]), settings: Settings.isolated({ "read.videoQuestionTimeoutMs": 20 }) },
+			{ model: vertex, selectedPattern: undefined },
+			{ kind: "file", absolutePath: clip, sizeBytes: 8 },
+			"What happens?",
+			undefined,
+			{ completeImpl: completion(geminiPayload).fn, probeVideo: hangingProbe },
+		).catch((e: unknown) => String(e));
+		expect(probed).toBe(true);
+		expect(error).toContain("Video question timed out");
 	});
 
 	it("sends a small local clip inline on AI Studio", async () => {

@@ -34,7 +34,7 @@ import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort 
 import type { ToolSession } from "../tools";
 import { cfgReadVideoQuestionTimeoutMs } from "../tools/settings";
 import { ToolError } from "../tools/tool-errors";
-import { formatVideoTimestamp, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
+import { formatVideoTimestamp, probeVideo, transcodeVideoForInline, type VideoClipRange, VideoError } from "./video";
 
 /** Raw bytes sent inline; base64 keeps the request under Gemini's 20 MB inline ceiling. */
 export const INLINE_VIDEO_MAX_BYTES = 14 * 1024 * 1024;
@@ -72,8 +72,8 @@ export type VideoQuestionSource =
 			kind: "file";
 			absolutePath: string;
 			sizeBytes: number;
-			/** Probed duration; undefined when ffprobe is unavailable. */
-			durationSec: number | undefined;
+			/** Known duration; when absent, an unclipped question probes it under the question's timeout. */
+			durationSec?: number;
 			range?: VideoClipRange;
 	  };
 
@@ -100,6 +100,8 @@ export interface VideoQuestionDeps {
 	filePollIntervalMs?: number;
 	/** Interaction status poll interval. */
 	interactionPollMs?: number;
+	/** Duration probe for local videos; defaults to ffprobe. */
+	probeVideo?: typeof probeVideo;
 }
 
 const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -379,11 +381,25 @@ export async function askVideoQuestion(
 			if (agenticModel) {
 				// YouTube has no sanctioned length API: an unclipped link counts as long, since agentic
 				// wastes little on a short video while static can cost far more on a long one.
+				// Duration only steers long unclipped videos to agentic processing, so it is probed here, under the
+				// question's timeout; a missing ffprobe just keeps the video static.
+				const durationSec =
+					source.kind === "youtube"
+						? undefined
+						: (source.durationSec ??
+							(await (deps.probeVideo ?? probeVideo)(source.absolutePath, effectiveSignal).then(
+								meta => meta.durationSec,
+								error => {
+									// An abort (timeout or cancel) ends the question; any other failure only skips the length.
+									if (error instanceof VideoError && !effectiveSignal?.aborted) return undefined;
+									throw error;
+								},
+							)));
 				const long =
 					source.kind === "youtube" ||
-					(source.durationSec === undefined
+					(durationSec === undefined
 						? source.sizeBytes > INLINE_VIDEO_MAX_BYTES
-						: source.durationSec >= AGENTIC_MIN_DURATION_SEC);
+						: durationSec >= AGENTIC_MIN_DURATION_SEC);
 				if (long) {
 					return await askAgentic(
 						session,
