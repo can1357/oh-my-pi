@@ -10,12 +10,23 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, listProcessesWithEnvPrefix, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isSameProcess } from "../../src/daemon/children";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess/worker-client";
+import { writeFileAtomically } from "../../src/utils/atomic-file";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
+/** Under a test's daemon dir: the launch records of {@link recordLaunchedDaemons}, one per write. */
+const LAUNCH_RECORDS_DIR = "test-launches";
+
+/** A daemon in a launch record: its pid, and its start time, which tells a reused pid apart. */
+interface LaunchedDaemon {
+	pid: number;
+	startedAt: number;
+}
 
 /** Poll `probe` until it returns a truthy value; throws naming `what` after `timeoutMs`. */
 export async function waitFor<T>(
@@ -62,14 +73,65 @@ function descendantDaemons(): Process[] {
 }
 
 /**
+ * Record the daemons this process launched in the test's daemon dir, for
+ * {@link IsolatedDaemon.dispose}. A process a test starts that can launch daemons (it runs a client
+ * that spawns them) calls it right before it reports to the test: once it exits, or the test kills
+ * it, its daemons are no longer its descendants, and where no process environment is readable
+ * (Windows) nothing else finds them. Each call writes a file of its own and publishes it whole.
+ */
+export async function recordLaunchedDaemons(): Promise<void> {
+	const dir = process.env[DAEMON_DIR_ENV];
+	if (!dir) throw new Error(`${DAEMON_DIR_ENV} names no test daemon dir to record launched daemons in`);
+	const launched: LaunchedDaemon[] = [];
+	for (const daemon of descendantDaemons()) {
+		const startedAt = daemon.startTime();
+		// No start time: it exited after the walk found it.
+		if (startedAt !== null) launched.push({ pid: daemon.pid, startedAt });
+	}
+	if (launched.length === 0) return;
+	const records = path.join(dir, LAUNCH_RECORDS_DIR);
+	await fs.mkdir(records, { recursive: true });
+	await writeFileAtomically(
+		path.join(records, `${process.pid}-${crypto.randomUUID()}.json`),
+		JSON.stringify(launched),
+	);
+}
+
+/** The daemons recorded in `dir` by {@link recordLaunchedDaemons} that still run. */
+async function recordedDaemons(dir: string): Promise<Process[]> {
+	const records = path.join(dir, LAUNCH_RECORDS_DIR);
+	let names: string[];
+	try {
+		names = await fs.readdir(records);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const daemons: Process[] = [];
+	for (const name of names) {
+		// Not published yet: its launcher still runs, so the walk reaches its daemons, or it was killed
+		// while it wrote the record, before it reported.
+		if (!name.endsWith(".json")) continue;
+		const launched = (await Bun.file(path.join(records, name)).json()) as LaunchedDaemon[];
+		for (const { pid, startedAt } of launched) {
+			// Another start time, or no daemon: the pid names another process now.
+			const daemon = isSameProcess(pid, startedAt) ? Process.fromPid(pid) : null;
+			if (daemon?.args().includes(DAEMON_WORKER_ARG)) daemons.push(daemon);
+		}
+	}
+	return daemons;
+}
+
+/**
  * SIGKILL every daemon process started for `dir`, tracked or not. A client that cannot dial spawns
  * another daemon every second until one answers, so on a loaded machine a test can start daemons
  * nobody tracked; one that starts after `dir` is removed makes it again and takes its free lock.
- * Two sources find them. On Linux and macOS each has `dir` in its environment, which the process
+ * Three sources find them. On Linux and macOS each has `dir` in its environment, which the process
  * list reads whoever parents the daemon; where no process environment is readable (Windows) that
  * list is empty. On every platform `started` holds the daemons this process started while `dir`
  * was set ({@link descendantDaemons}), among them each the client spawned, as the client runs in
- * this process.
+ * this process, and those a launcher process the test started recorded in `dir`
+ * ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited.
  */
 function killDaemonsOf(dir: string, started: readonly Process[]): void {
 	for (const daemon of listProcessesWithEnvPrefix(DAEMON_DIR_ENV, dir)) {
@@ -223,7 +285,7 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			killDaemonsOf(this.dir, started);
+			killDaemonsOf(this.dir, [...started, ...(await recordedDaemons(this.dir))]);
 			await fs.rm(this.dir, { recursive: true, force: true });
 		}
 	}

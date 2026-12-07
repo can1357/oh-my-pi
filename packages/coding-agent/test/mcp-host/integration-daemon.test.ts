@@ -40,12 +40,13 @@ const CONFIGS: Record<string, MCPStdioServerConfig> = {
 
 /**
  * A session in an OS process of its own: attaches to the modern server through
- * the daemon, prints the pid `whoami` reported, and stays attached until its
- * stdin closes.
+ * the daemon, records the daemons it launched for the harness, prints the pid
+ * `whoami` reported, and stays attached until its stdin closes.
  */
 const PEER_SCRIPT = `
 import { holdSharedMcp } from ${JSON.stringify(path.join(SRC, "mcp", "host", "access.ts"))};
 import { MCPManager } from ${JSON.stringify(path.join(SRC, "mcp", "manager.ts"))};
+import { recordLaunchedDaemons } from ${JSON.stringify(path.join(import.meta.dir, "..", "fixtures", "daemon-harness.ts"))};
 
 const [cwd, idleMs, configs] = JSON.parse(process.argv[2]);
 const shared = holdSharedMcp(true);
@@ -55,6 +56,7 @@ const tool = manager.getTools().find(tool => tool.mcpToolName === "whoami");
 if (!tool) throw new Error("whoami is not registered");
 const result = await tool.execute("peer-call", {}, () => {}, {});
 const { pid } = JSON.parse(result.content[0].text);
+await recordLaunchedDaemons();
 console.log(JSON.stringify({ pid, links: manager.getServerRuntime(${JSON.stringify(MODERN)})?.links }));
 for await (const _ of Bun.stdin.stream()) {
 	// Attached until the test closes stdin.
