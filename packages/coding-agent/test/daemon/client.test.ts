@@ -1,11 +1,10 @@
-// Integration tests: every case drives a real daemon process in a private runtime
-// dir (see test/fixtures/daemon-harness.ts); state is observed by polling with a deadline.
+// Integration tests on isolated daemon endpoints (see test/fixtures/daemon-harness.ts).
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import { procmgr } from "@oh-my-pi/pi-utils";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import {
@@ -81,9 +80,9 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
 /**
  * An in-process stand-in daemon on the harness endpoint: it welcomes with an older build and answers
  * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
- * welcomes later clients with this process's own build, as the re-exec'd daemon would.
+ * welcomes later clients with this process's own build. It can also drop the old link after welcome.
  */
-async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>) {
+async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handoverOnWelcome = false } = {}) {
 	let build = "0.0.1+1";
 	let upgrades = 0;
 	const waiters: Array<{ count: number; resolve: () => void }> = [];
@@ -102,6 +101,11 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>) {
 							caps: {},
 						}),
 					);
+					if (handoverOnWelcome) {
+						handoverOnWelcome = false;
+						build = daemonBuildId();
+						connection.end();
+					}
 					return;
 				}
 				const request = JSON.parse(line) as { id: string; op: string };
@@ -206,6 +210,44 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
+		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
+		const dial = IpcConnection.connect.bind(IpcConnection);
+		const connect = vi.spyOn(IpcConnection, "connect").mockImplementationOnce(async (endpoint, options) => {
+			const conn = await dial(endpoint, options);
+			const start = conn.start.bind(conn);
+			// Deliver welcome and EOF in one turn so the old link is already closed before upgrade starts.
+			vi.spyOn(conn, "start").mockImplementationOnce((onLine, onClose) => {
+				let welcome: string | undefined;
+				start(
+					line => {
+						welcome = line;
+					},
+					reason => {
+						if (welcome !== undefined) onLine(welcome);
+						onClose(reason);
+					},
+				);
+			});
+			return conn;
+		});
+		const connected = daemonClient("startup-only");
+		try {
+			const ping = connected.then(client => client.request({ op: "ping" }));
+			expect(await withTimeout(ping, 3_000, "The daemon successor did not answer")).toEqual({
+				pid: process.pid,
+				build: daemonBuildId(),
+			});
+		} finally {
+			connect.mockRestore();
+			void connected.then(
+				client => client.close(),
+				() => {},
+			);
+			await daemon.close();
+		}
+	});
+
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
 		const children = [0, 1].map(() =>
 			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {
