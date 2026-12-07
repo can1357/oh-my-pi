@@ -1,10 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { Message, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
-function user(text: string): UserMessage {
-	return { role: "user", content: text, timestamp: 0 };
+function user(content: string | (TextContent | ImageContent)[]): UserMessage {
+	return { role: "user", content, timestamp: 0 };
+}
+
+function img(data: string): ImageContent {
+	return { type: "image", data, mimeType: "image/png" };
 }
 
 /** A finished agy turn: read a file, then answer. */
@@ -36,5 +40,80 @@ describe("antigravity-cli planTurn", () => {
 		const foreign = turn();
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
+		const reminder = { type: "text" as const, text: "<system-reminder>Today: 2026-12-05</system-reminder>" };
+		const messages: Message[] = [
+			user([reminder, img("D")]),
+			assistantMessage([{ type: "text", text: "ok0" }], { stopReason: "stop" }),
+			user([{ type: "text", text: "compare" }, img("A"), img("B"), img("C")]),
+			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
+		];
+		const ledger1 = { entries: ledgerEntries(messages) };
+		messages[0] = user([reminder, { type: "text", text: "[image omitted: provider image limit]" }]);
+		messages[2] = user([
+			{ type: "text", text: "compare" },
+			img("C"),
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		const next1 = user("step 1");
+		expect(planTurn([...messages, next1], ledger1)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next1],
+		});
+
+		const ledger2 = { entries: ledgerEntries([...messages, next1]) };
+		messages[2] = user([
+			{ type: "text", text: "compare" },
+			{ type: "text", text: "[3 images omitted: provider image limit]" },
+		]);
+		const next2 = user("step 2");
+		expect(planTurn([...messages, next1, next2], ledger2)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next2],
+		});
+	});
+
+	it.each<[string, (TextContent | ImageContent)[]]>([
+		[
+			"text changed",
+			[
+				{ type: "text", text: "edited" },
+				img("A"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		[
+			"image swapped",
+			[
+				{ type: "text", text: "before" },
+				img("OTHER"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		[
+			"image moved across text",
+			[
+				{ type: "text", text: "before" },
+				img("B"),
+				{ type: "text", text: "after" },
+				{ type: "text", text: "[1 image omitted: provider image limit]" },
+			],
+		],
+		["unlabelled drop", [{ type: "text", text: "before" }, img("A"), { type: "text", text: "after" }]],
+	])("reseeds on %s", (_label, replacement) => {
+		const messages: Message[] = [
+			user([{ type: "text", text: "before" }, img("A"), { type: "text", text: "after" }, img("B")]),
+			assistantMessage([{ type: "text", text: "ok" }], { stopReason: "stop" }),
+		];
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[0] = user(replacement);
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
 	});
 });
