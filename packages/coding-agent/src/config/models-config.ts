@@ -180,102 +180,235 @@ export function validateProviderConfiguration(
 	config: ProviderValidationConfig,
 	mode: ProviderValidationMode,
 ): void {
-	const providerApi = resolveProviderApi(config);
-	const models = config.models;
-
-	if (config.type !== undefined && config.discovery) {
-		const implied = impliedEndpointType(config.discovery.type);
-		if (implied !== undefined && implied !== config.type) {
-			throw new Error(
-				`Provider ${providerName}: "type: ${config.type}" conflicts with "discovery.type: ${config.discovery.type}", which implies type "${implied}". Remove "type" or set it to "${implied}".`,
-			);
-		}
-	}
-
-	if (models.length === 0) {
-		if (mode === "models-config") {
-			const hasModelOverrides = config.modelOverrides && Object.keys(config.modelOverrides).length > 0;
-			if (
-				!config.baseUrl &&
-				!config.headers &&
-				!config.compat &&
-				!config.apiKey &&
-				config.auth !== "none" &&
-				!config.disableStrictTools &&
-				!config.guardrailIdentifier &&
-				!config.requestMetadata &&
-				!config.remoteCompaction &&
-				!hasModelOverrides &&
-				!config.discovery
-			) {
-				throw new Error(
-					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
-				);
-			}
-		}
-	} else {
-		if (!config.baseUrl) {
-			throw new Error(`Provider ${providerName}: "baseUrl" is required when defining custom models.`);
-		}
-		const requiresAuth =
-			mode === "runtime-register"
-				? !config.apiKey && !config.oauthConfigured
-				: !config.apiKey && (config.auth ?? "apiKey") !== "none" && (config.auth ?? "apiKey") !== "oauth";
-		if (requiresAuth) {
-			throw new Error(
-				mode === "runtime-register"
-					? `Provider ${providerName}: "apiKey" or "oauth" is required when defining models.`
-					: `Provider ${providerName}: "apiKey" is required when defining custom models unless auth is "none" or "oauth".`,
-			);
-		}
-	}
-
-	if (mode === "models-config" && config.discovery && !providerApi && config.discovery.type !== "proxy") {
-		throw new Error(
-			`Provider ${providerName}: "api" or "type" is required when discovery is enabled at provider level.`,
-		);
-	}
-
-	// Runners dispatch on `api`, so an explicit `kind` must be one its api serves. An
-	// omitted `kind` follows the api.
-	const checkKind = (subject: string, kind: ModelKind, api: Api) => {
-		const served = servedKinds(api);
-		if (served === undefined || served.includes(kind)) return;
-		throw new Error(
-			`Provider ${providerName}, ${subject}: kind "${kind}" does not match api "${api}", which serves kind ${KIND_LIST.format(served.map(k => `"${k}"`))}.`,
-		);
-	};
-	for (const modelDef of models) {
-		if (!providerApi && !modelDef.api) {
-			throw new Error(
-				mode === "runtime-register"
-					? `Provider ${providerName}, model ${modelDef.id}: no "api" specified.`
-					: `Provider ${providerName}, model ${modelDef.id}: no "api" specified. Set at provider or model level.`,
-			);
-		}
-		if (!modelDef.id) {
-			throw new Error(`Provider ${providerName}: model missing "id"`);
-		}
-		const api = modelDef.api ?? providerApi;
-		if (modelDef.kind !== undefined && api !== undefined) checkKind(`model ${modelDef.id}`, modelDef.kind, api);
-		if (mode === "models-config") {
-			if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0) {
-				throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid contextWindow`);
-			}
-			if (modelDef.maxTokens !== undefined && modelDef.maxTokens <= 0) {
-				throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid maxTokens`);
-			}
-		}
-	}
-
-	// Only an api this file names is known here. Built-in, discovered, and `kind-apis`
-	// rows get their api later, so `applyModelOverride` checks their kind against it.
+	// The order main has always used, so a caller with several errors sees the same first one.
+	validateEndpointType(providerName, config);
+	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
+	else validateDeclaredModelsRoute(providerName, config, mode);
+	validateDiscoveryApi(providerName, config, mode);
+	for (const modelDef of config.models) validateDeclaredModel(providerName, config, modelDef, mode);
 	for (const [modelId, override] of Object.entries(config.modelOverrides ?? {})) {
-		if (override.kind === undefined) continue;
-		const declared = models.find(model => model.id === modelId);
-		const api = override.api ?? (declared ? (declared.api ?? providerApi) : undefined);
-		if (api !== undefined) checkKind(`modelOverrides.${modelId}`, override.kind, api);
+		validateModelOverride(providerName, config, modelId, override);
 	}
+}
+
+/** The checks on a provider's own fields: they hold whatever its declared models say. */
+function validateProviderFields(providerName: string, config: ProviderValidationConfig, mode: ProviderValidationMode) {
+	validateEndpointType(providerName, config);
+	if (config.models.length === 0) validateProviderHasSettings(providerName, config, mode);
+	validateDiscoveryApi(providerName, config, mode);
+}
+
+function validateEndpointType(providerName: string, config: ProviderValidationConfig) {
+	if (config.type === undefined || !config.discovery) return;
+	const implied = impliedEndpointType(config.discovery.type);
+	if (implied !== undefined && implied !== config.type) {
+		throw new Error(
+			`Provider ${providerName}: "type: ${config.type}" conflicts with "discovery.type: ${config.discovery.type}", which implies type "${implied}". Remove "type" or set it to "${implied}".`,
+		);
+	}
+}
+
+function validateProviderHasSettings(
+	providerName: string,
+	config: ProviderValidationConfig,
+	mode: ProviderValidationMode,
+) {
+	if (mode !== "models-config") return;
+	const hasModelOverrides = config.modelOverrides && Object.keys(config.modelOverrides).length > 0;
+	if (
+		!config.baseUrl &&
+		!config.headers &&
+		!config.compat &&
+		!config.apiKey &&
+		config.auth !== "none" &&
+		!config.disableStrictTools &&
+		!config.guardrailIdentifier &&
+		!config.requestMetadata &&
+		!config.remoteCompaction &&
+		!hasModelOverrides &&
+		!config.discovery
+	) {
+		throw new Error(
+			`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
+		);
+	}
+}
+
+function validateDiscoveryApi(providerName: string, config: ProviderValidationConfig, mode: ProviderValidationMode) {
+	if (mode !== "models-config" || !config.discovery || config.discovery.type === "proxy") return;
+	if (resolveProviderApi(config)) return;
+	throw new Error(
+		`Provider ${providerName}: "api" or "type" is required when discovery is enabled at provider level.`,
+	);
+}
+
+/** What a provider must give its declared models before any of them can be served: an address and a key. */
+function validateDeclaredModelsRoute(
+	providerName: string,
+	config: ProviderValidationConfig,
+	mode: ProviderValidationMode,
+) {
+	if (!config.baseUrl) {
+		throw new Error(`Provider ${providerName}: "baseUrl" is required when defining custom models.`);
+	}
+	const requiresAuth =
+		mode === "runtime-register"
+			? !config.apiKey && !config.oauthConfigured
+			: !config.apiKey && (config.auth ?? "apiKey") !== "none" && (config.auth ?? "apiKey") !== "oauth";
+	if (requiresAuth) {
+		throw new Error(
+			mode === "runtime-register"
+				? `Provider ${providerName}: "apiKey" or "oauth" is required when defining models.`
+				: `Provider ${providerName}: "apiKey" is required when defining custom models unless auth is "none" or "oauth".`,
+		);
+	}
+}
+
+// Runners dispatch on `api`, so an explicit `kind` must be one its api serves. An
+// omitted `kind` follows the api.
+function checkKind(providerName: string, subject: string, kind: ModelKind, api: Api) {
+	const served = servedKinds(api);
+	if (served === undefined || served.includes(kind)) return;
+	throw new Error(
+		`Provider ${providerName}, ${subject}: kind "${kind}" does not match api "${api}", which serves kind ${KIND_LIST.format(served.map(k => `"${k}"`))}.`,
+	);
+}
+
+function validateDeclaredModel(
+	providerName: string,
+	config: ProviderValidationConfig,
+	modelDef: ProviderValidationModel,
+	mode: ProviderValidationMode,
+) {
+	const providerApi = resolveProviderApi(config);
+	if (!providerApi && !modelDef.api) {
+		throw new Error(
+			mode === "runtime-register"
+				? `Provider ${providerName}, model ${modelDef.id}: no "api" specified.`
+				: `Provider ${providerName}, model ${modelDef.id}: no "api" specified. Set at provider or model level.`,
+		);
+	}
+	if (!modelDef.id) {
+		throw new Error(`Provider ${providerName}: model missing "id"`);
+	}
+	const api = modelDef.api ?? providerApi;
+	if (modelDef.kind !== undefined && api !== undefined) {
+		checkKind(providerName, `model ${modelDef.id}`, modelDef.kind, api);
+	}
+	if (mode === "models-config") {
+		if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0) {
+			throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid contextWindow`);
+		}
+		if (modelDef.maxTokens !== undefined && modelDef.maxTokens <= 0) {
+			throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid maxTokens`);
+		}
+	}
+}
+
+// Only an api this file names is known here. Built-in, discovered, and `kind-apis`
+// rows get their api later, so `applyModelOverride` checks their kind against it.
+function validateModelOverride(
+	providerName: string,
+	config: ProviderValidationConfig,
+	modelId: string,
+	override: { api?: Api; kind?: ModelKind },
+) {
+	if (override.kind === undefined) return;
+	const declared = config.models.find(model => model.id === modelId);
+	const api = override.api ?? (declared ? (declared.api ?? resolveProviderApi(config)) : undefined);
+	if (api !== undefined) checkKind(providerName, `modelOverrides.${modelId}`, override.kind, api);
+}
+
+type ModelsConfigProvider = NonNullable<ModelsConfig["providers"]>[string];
+
+function providerValidationConfig(providerConfig: ModelsConfigProvider): ProviderValidationConfig {
+	return {
+		baseUrl: providerConfig.baseUrl,
+		headers: providerConfig.headers,
+		apiKey: providerConfig.apiKey,
+		api: providerConfig.api as Api | undefined,
+		type: providerConfig.type,
+		auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
+		discovery: providerConfig.discovery as ProviderDiscovery | undefined,
+		compat: providerConfig.compat,
+		remoteCompaction: providerConfig.remoteCompaction,
+		disableStrictTools: providerConfig.disableStrictTools,
+		guardrailIdentifier: providerConfig.guardrailIdentifier,
+		requestMetadata: providerConfig.requestMetadata,
+		modelOverrides: providerConfig.modelOverrides,
+		models: (providerConfig.models ?? []) as ProviderValidationModel[],
+	};
+}
+
+function validationError(check: () => void): string | undefined {
+	try {
+		check();
+		return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+/**
+ * Drop each entry of a parsed models config that fails validation, in place,
+ * and return one message per dropped entry. An entry is the smallest part an
+ * error belongs to: one declared model, one model override, a provider's
+ * declared models together when it gives them no address or key, and the
+ * provider itself only when its own fields are invalid. A provider whose own
+ * fields are valid keeps its `baseUrl`, key and headers, scoped as the entries
+ * that remain scope them, and no other provider is touched, so an error never
+ * moves a provider off the address its valid fields set.
+ */
+export function dropInvalidModelsConfigEntries(config: ModelsConfig): string[] {
+	const dropped: string[] = [];
+	const providers = config.providers ?? {};
+	for (const providerName of Object.keys(providers)) {
+		const providerConfig = providers[providerName];
+		const fieldsError = validationError(() =>
+			validateProviderFields(providerName, providerValidationConfig(providerConfig), "models-config"),
+		);
+		if (fieldsError) {
+			dropped.push(`${fieldsError} The provider entry was skipped.`);
+			delete providers[providerName];
+			continue;
+		}
+		if (providerConfig.models && providerConfig.models.length > 0) {
+			const routeError = validationError(() =>
+				validateDeclaredModelsRoute(providerName, providerValidationConfig(providerConfig), "models-config"),
+			);
+			if (routeError) {
+				dropped.push(`${routeError} Its declared models were skipped.`);
+				providerConfig.models = [];
+			} else {
+				const validation = providerValidationConfig(providerConfig);
+				providerConfig.models = providerConfig.models.filter(model => {
+					const modelError = validationError(() =>
+						validateDeclaredModel(providerName, validation, model as ProviderValidationModel, "models-config"),
+					);
+					if (modelError) dropped.push(`${modelError} The model was skipped.`);
+					return modelError === undefined;
+				});
+			}
+		}
+		const overrides = providerConfig.modelOverrides;
+		if (overrides) {
+			const validation = providerValidationConfig(providerConfig);
+			for (const modelId of Object.keys(overrides)) {
+				const overrideError = validationError(() =>
+					validateModelOverride(providerName, validation, modelId, overrides[modelId]),
+				);
+				if (!overrideError) continue;
+				dropped.push(`${overrideError} The override was skipped.`);
+				delete overrides[modelId];
+			}
+		}
+		// An entry its dropped models leave with nothing to set is not configured at all.
+		const remaining = providerValidationConfig(providerConfig);
+		if (validationError(() => validateProviderFields(providerName, remaining, "models-config"))) {
+			delete providers[providerName];
+		}
+	}
+	return dropped;
 }
 
 function isObjectSchema(
@@ -339,34 +472,22 @@ export function getUnknownCompatKeys(config: ModelsConfig): string[] {
 	return unknownKeys;
 }
 
+/** Stage name of the error that reports the entries a load of models.yml skipped. */
+export const SKIPPED_MODELS_CONFIG_ENTRIES_STAGE = "Validate(models)";
+
+const skippedEntriesByConfig = new WeakMap<ModelsConfig, readonly string[]>();
+
+/** The entries the load that produced `config` skipped, one message each; empty when it loaded whole. */
+export function skippedModelsConfigEntries(config: ModelsConfig): readonly string[] {
+	return skippedEntriesByConfig.get(config) ?? [];
+}
+
 export const ModelsConfigFile = new ConfigFile<ModelsConfig>("models", {
 	kind: "deferred",
 	resolve: getModelsConfigSchema,
 })
 	.withNormalization("models", normalizeModelsConfig)
 	.withValidation("models", config => {
-		const providers = config.providers ?? {};
-		for (const providerName in providers) {
-			const providerConfig = providers[providerName];
-			validateProviderConfiguration(
-				providerName,
-				{
-					baseUrl: providerConfig.baseUrl,
-					headers: providerConfig.headers,
-					apiKey: providerConfig.apiKey,
-					api: providerConfig.api as Api | undefined,
-					type: providerConfig.type,
-					auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
-					discovery: providerConfig.discovery as ProviderDiscovery | undefined,
-					compat: providerConfig.compat,
-					remoteCompaction: providerConfig.remoteCompaction,
-					disableStrictTools: providerConfig.disableStrictTools,
-					guardrailIdentifier: providerConfig.guardrailIdentifier,
-					requestMetadata: providerConfig.requestMetadata,
-					modelOverrides: providerConfig.modelOverrides,
-					models: (providerConfig.models ?? []) as ProviderValidationModel[],
-				},
-				"models-config",
-			);
-		}
+		const skipped = dropInvalidModelsConfigEntries(config);
+		if (skipped.length > 0) skippedEntriesByConfig.set(config, skipped);
 	});

@@ -11,4 +11,10 @@ provider "litellm" {
 
 	// The proxy groups request logs into sessions by this header.
 	session-header "x-litellm-session-id"
+
+	// Claude groups ride chat completions; the proxy forwards `cache_control` on message
+	// parts to Anthropic, which caches nothing without explicit breakpoints (#19927).
+	class "anthropic" {
+		cache-control-format "anthropic"
+	}
 }

@@ -470,7 +470,9 @@ fn ansi_seq_len_u16(data: &[u16], pos: usize) -> Option<usize> {
 			}
 			None
 		},
-		0x40..=0x7e => Some(2),
+		// Two-byte escapes: Fp private (`ESC 7` DECSC, `ESC 8` DECRC, `ESC =`),
+		// Fe and Fs.
+		0x30..=0x7e => Some(2),
 		_ => None,
 	}
 }
@@ -2207,6 +2209,12 @@ mod tests {
 		let data = to_u16("\x1b[31mred\x1b[0m");
 		assert_eq!(ansi_seq_len_u16(&data, 0), Some(5)); // \x1b[31m
 		assert_eq!(ansi_seq_len_u16(&data, 8), Some(4)); // \x1b[0m
+	}
+
+	#[test]
+	fn test_cursor_save_restore_are_zero_width() {
+		let data = to_u16("\x1b7\x1b[2;3Hx\x1b8\u{2500}");
+		assert_eq!(visible_width_u16_up_to(&data, usize::MAX, DEFAULT_TAB_WIDTH).0, 2);
 	}
 
 	#[test]
