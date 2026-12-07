@@ -362,6 +362,9 @@ const FACTOR_NOTE = new RegExp(String.raw`^[<>≤≥]?\s*×\s*(?:${NUMBER})(?:\s
 /** One qualifier after a unit-bearing figure (`0.19 mm, radius 2.5`), not another reading (`303 ms, then 152 ms`). */
 const COMMA_NOTE = new RegExp(String.raw`^,\s*(?!then\b)\p{L}+(?:\s+(?:${NUMBER}))?$`, "iu");
 
+/** Another counted noun after the first (`61 PRs + 5 issues`), not one total. */
+const COUNT_ADDEND = new RegExp(String.raw`^\+\s*[~≈]?\s*(?:${NUMBER})\s+(\p{L}[\p{L}-]*)`, "u");
+
 /** A whole number written with a leading zero (`03`, `004,006`): a code or a list of codes, never a quantity. */
 const ZERO_PADDED = /^0\d/;
 
@@ -429,10 +432,25 @@ const CASED_UNITS: Readonly<Record<string, readonly [Dimension, number]>> = {
  * `Issue ID`) counts too; either only for plain numbers, so `PR | 20 ms` stays a measure.
  */
 const INDEX_HEADER =
-	/^(?:#|no\.?|n°|id|ids|rank|row|idx|index|line|lines?\s*#|ln|pr|pr\s*#|issue|commit|sha|hash|port|pid|code|exit\s*code|status|version|ver|ref|offset|priority|prio|seed|rev|revision|file descriptor)$|\b(?:id|ids|version|ver|sha|hash|pid|port|seed|rev|revision|block index|row index|column index|line (?:number|no\.?|#))$|(?:[.\s]|^)(?:log|jsonl|source|trace) line$/i;
+	/^(?:#|no\.?|n°|id|ids|rank|row|idx|index|line|lines?\s*#|ln|pr|pr\s*#|issue|commit|sha|hash|port|pid|code|exit\s*code|status|version|ver|ref|offset|priority|prio|seed|rev|revision|file descriptor|session|page)$|\b(?:id|ids|version|ver|sha|hash|pid|port|seed|rev|revision|block index|row index|column index|(?:line|page) (?:number|no\.?|#))$|\b(?:on|at|from|to) page$|(?:[.\s]|^)(?:log|jsonl|source|trace) line$/i;
+
+/** Explicit ordinal headers can write lettered substeps (`5a`, `5b`) beside ordinary integers. */
+const POSITION_HEADER = /^(?:#|no\.?|n°|idx|index|row|run|chunk)(?: (?:id|no\.?|#))?$/i;
+const POSITION_CELL = /^\d{1,5}[a-f]?(?:\s+\([^()]*\))?$/i;
+/** A real count does not become an ordinal just because its rows happen to count up. */
+const COUNT_RESULT = /^(?:lines|files|tokens)\b/i;
+
+const MODEL_HEADER = /^model$/i;
+const MODEL_VERSION = /^\d+(?:\.\d+)?$/;
+
+/** A route listing reports HTTP status codes rather than measuring its responses. */
+const ROUTE_HEADER = /^(?:path|route|endpoint|url)$/i;
+const HTTP_ROUTE = /^(?:\/|https?:\/\/)/i;
+const RESPONSE_HEADER = /^(?:result|outcome|response|(?:http )?status(?: code)?)$/i;
+const HTTP_CODE = /^[1-5]\d{2}(?:$|\s+[-–—(:]|\s+[A-Za-z])/;
 
 /** Setting names and prose are not measures even when they start with numeric values. */
-const LABEL_HEADER = /^(?:configs?|configurations?|settings?|(?:\w+ )?description|notes?|syntax)$/i;
+const LABEL_HEADER = /^(?:configs?|configurations?|settings?|(?:\w+ )?description|notes?|syntax|how)$/i;
 
 /** Revisions with notes (`1 (undone)`) can name their rows, unlike a bare row counter. */
 const REVISION_HEADER = /\b(?:rev|revision)$/i;
@@ -447,6 +465,16 @@ const PARAMETER_PAIR_HEADER = /^active\s*\/\s*total(?: (?:params|parameters))?$/
 /** Header names of ordered steps: with monotonic values, a valid x axis for a line chart. */
 const SEQUENCE_HEADER =
 	/^(?:step|phase|stage|round|tier|level|wave|pass|attempt|iter|iteration|epoch|run|batch|day|week|month|year|quarter|n|workers?|threads?|concurrency|jobs|depth|k)$/i;
+
+/** Knobs and workload sizes used to set up a comparison, not results from it. */
+const CONTROL_HEADER =
+	/^(?:batch(?: size)?|slots?|workers?|threads?|concurrency|tier|depth|k|(?:chunk|input|block|buffer|payload|window|context) size|you want)(?: \([^)]*\))?$/i;
+/** A bare `Size` only names a setting in a workload comparison (`Size | Engine | Encode | Decode`). */
+const WORKLOAD_RESULT = /\b(?:encode|decode|latency|throughput|time|before|after)\b/i;
+const WORKLOAD_NAME = /^(?:payload|workload|fixture)(?: shape)?$/i;
+
+/** Most distinct values of an unordered control before it stops looking like a small set of chosen levels. */
+const MAX_CONTROL_LEVELS = 8;
 
 /**
  * Row labels that summarize the rows above them: `Total …` in any wording, an
@@ -560,6 +588,8 @@ function readCell(markdown: string): Cell {
 			dim = "rate";
 		} else {
 			// A word after the number is a noun (`16 pass`, `8+ structs`), not a unit.
+			const addend = COUNT_ADDEND.exec(rest);
+			if (addend && addend[1]!.toLowerCase() !== unit.toLowerCase()) return other("bundle");
 			rest = `${groups.plus ?? ""}${unit} ${rest}`.trim();
 			unit = "";
 		}
@@ -884,7 +914,16 @@ export function analyzeTable(header: readonly string[], rows: readonly (readonly
 			return scoring[index] && !paired[row] ? asScore(cell) : cell;
 		}),
 	);
-	const draft = fillDown(headers.map((text, index) => readColumn(index, text, parsed)));
+	const routes = headers.some(
+		(header, index) => ROUTE_HEADER.test(header) && parsed.every(row => HTTP_ROUTE.test(row[index]!.text)),
+	);
+	const draft = fillDown(
+		readControls(
+			headers.map((text, index) =>
+				readColumn(index, text, parsed, routes && RESPONSE_HEADER.test(text), named[index]!),
+			),
+		),
+	);
 	const namesRows = (column: DraftColumn) =>
 		column.role === "temporal" ||
 		(column.role === "label" && column.cells.some(cell => cell.kind !== "bundle" && cell.kind !== "missing"));
@@ -917,7 +956,17 @@ export function analyzeTable(header: readonly string[], rows: readonly (readonly
 		if (cell.kind === "bundle" || cell.kind === "missing" || (isNumber(cell) && cell.values)) return false;
 		return (cell.kind !== "id" && !isNumber(cell)) || /\s/.test(cell.text);
 	};
+	const firstMeasure = draft.findIndex(column => column.role === "measure");
+	// A leading ordinal names measured rows where everything else after the figures is commentary.
+	const ordinal =
+		lead?.role === "index" &&
+		POSITION_HEADER.test(lead.header) &&
+		firstMeasure > 0 &&
+		labels.every(column => column.index > firstMeasure)
+			? lead
+			: undefined;
 	const label =
+		ordinal ??
 		labels.find(column => column.cells.some(worded)) ??
 		labels[0] ??
 		draft.find(column => column.role === "sequence") ??
@@ -1444,18 +1493,29 @@ function asScore(cell: Cell): Cell {
 	return { ...cell, dim: "percent", value: (100 * cell.value) / cell.denominator };
 }
 
-function readColumn(index: number, header: string, parsed: readonly (readonly Cell[])[]): DraftColumn {
+function readColumn(
+	index: number,
+	header: string,
+	parsed: readonly (readonly Cell[])[],
+	httpStatus: boolean,
+	namedParts: boolean,
+): DraftColumn {
 	const label = LABEL_HEADER.test(header);
 	const revision = REVISION_HEADER.test(header);
 	const phone = PHONE_HEADER.test(header);
 	const parameters = PARAMETER_PAIR_HEADER.test(header);
+	const modelVersions =
+		MODEL_HEADER.test(header) &&
+		parsed.some(row => MODEL_VERSION.test(row[index]!.text) && row[index]!.text.includes("."));
 	const candidates = parsed.map((row): Cell => {
 		const cell = row[index]!;
 		if (!isNumber(cell)) return cell;
 		if (label || (parameters && cell.unit === "B")) return asText(cell);
 		if (
 			(revision && cell.dim === "count" && !cell.unit && WHOLE.test(cell.figure)) ||
-			(phone && PHONE_NUMBER.test(cell.text))
+			(phone && PHONE_NUMBER.test(cell.text)) ||
+			(httpStatus && HTTP_CODE.test(cell.text) && cell.dim === "count" && !cell.unit) ||
+			(modelVersions && MODEL_VERSION.test(cell.text))
 		)
 			return { kind: "id", text: cell.text, emphasis: cell.emphasis };
 		return cell;
@@ -1467,7 +1527,9 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 	const present = cells.filter(cell => cell.kind !== "missing");
 	const numbers = present.filter(isNumber);
 	const strict = numbers.filter(cell => cell.fit !== "prose");
-	const total = Math.max(1, present.length);
+	// A bundled count is a gap on a scalar axis; when the header names parts the bundle is the datum itself.
+	const bundles = present.reduce((count, cell) => count + (cell.kind === "bundle" ? 1 : 0), 0);
+	const total = Math.max(1, present.length - (namedParts ? 0 : bundles));
 	const numberShare = numbers.length / total;
 	const strictShare = strict.length / total;
 	const temporalShare = present.filter(cell => cell.kind === "date" || cell.kind === "time").length / total;
@@ -1491,24 +1553,33 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 	const statusShare = written ? statuses.filter(Boolean).length / written : 0;
 
 	const trimmed = header.trim();
+	const positional =
+		POSITION_HEADER.test(trimmed) && numbers.length > 0 && present.every(cell => POSITION_CELL.test(cell.text));
 	const sequential =
-		index === 0 &&
+		(trimmed === "" || (index === 0 && !COUNT_RESULT.test(trimmed))) &&
 		numbers.length >= 3 &&
 		numbers.length === present.length &&
-		numbers.every((cell, at) => cell.dim === "count" && cell.value === numbers[0]!.value + at);
+		numbers.every(
+			(cell, at) =>
+				cell.dim === "count" &&
+				!cell.unit &&
+				(index === 0 || WHOLE.test(cell.text)) &&
+				cell.value === numbers[0]!.value + at,
+		);
 	// Row numbers and identifiers are bare counts; a unit (`20 ms` under `PR`) makes the column a measure.
 	const bare = numbers.every(cell => cell.dim === "count" && !cell.unit);
 	// `1 ok`, `87 ok`, `3 fail`: every count tallies an outcome, a verdict per row rather than a quantity to plot.
 	const tallies =
 		numbers.length > 0 && bare && cells.every((cell, at) => !isNumber(cell) || statuses[at] !== undefined);
 	let role: ColumnRole;
-	if (temporalShare >= 0.8) role = "temporal";
+	// A run number repeated across test cases can distinguish their observations without becoming a measure.
+	if (positional && /^run$/i.test(trimmed) && new Set(present.map(cell => cell.text)).size < present.length)
+		role = "label";
+	else if (positional || sequential) role = "index";
+	else if (temporalShare >= 0.8) role = "temporal";
 	else if (tallies) role = "label";
 	// A leading `fd` names a file descriptor; among benchmark headers it may name the search tool instead.
-	else if (
-		numberShare >= 0.8 &&
-		(sequential || (bare && (INDEX_HEADER.test(trimmed) || (index === 0 && /^fd$/i.test(trimmed)))))
-	)
+	else if (numberShare >= 0.8 && bare && (INDEX_HEADER.test(trimmed) || (index === 0 && /^fd$/i.test(trimmed))))
 		role = "index";
 	// Case numbers `01–11`, `12–17`, …, `64`, `65` beside the rows' names: spans tiling one numbering say where each
 	// row sits, not how much it holds.
@@ -1517,13 +1588,18 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 	else if (
 		numberShare >= 0.8 &&
 		bare &&
+		!bundles &&
 		SEQUENCE_HEADER.test(trimmed) &&
 		(isMonotonic(numbers.map(cell => cell.value)) || isOrdered(numbers.map(cell => cell.value)))
 	)
 		role = "sequence";
 	else if (numberShare >= 0.8 && strictShare >= 0.6) role = "measure";
 	// A mostly numeric column whose other cells are short status words (`TIMEOUT`, `MISS`, `OOM`).
-	else if (numberShare >= 0.6 && strictShare >= 0.5 && present.every(cell => isNumber(cell) || cell.text.length <= 24))
+	else if (
+		numberShare >= 0.6 &&
+		strictShare >= 0.5 &&
+		present.every(cell => isNumber(cell) || cell.kind === "bundle" || cell.text.length <= 24)
+	)
 		role = "measure";
 	else role = "label";
 
@@ -1531,7 +1607,9 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 		index,
 		header,
 		role,
-		cells,
+		cells: positional
+			? cells.map(cell => (isNumber(cell) ? { kind: "id", text: cell.text, emphasis: cell.emphasis } : cell))
+			: cells,
 		dim,
 		unit,
 		mixed,
@@ -1543,6 +1621,41 @@ function readColumn(index: number, header: string, parsed: readonly (readonly Ce
 		signedShare: numbers.length ? numbers.filter(cell => cell.signed).length / numbers.length : 0,
 		arrowShare: numbers.length ? numbers.filter(cell => cell.to !== undefined).length / numbers.length : 0,
 	};
+}
+
+/** Keep configured inputs available as names or axes only when another column reports a result. */
+function readControls(columns: DraftColumn[]): DraftColumn[] {
+	const roles = new Map<number, "label" | "sequence">();
+	for (const column of columns) {
+		if (column.role !== "measure") continue;
+		const workloadSize =
+			/^size$/i.test(column.header) &&
+			(column.index === 0 ||
+				columns.some(other => other.index < column.index && WORKLOAD_NAME.test(other.header))) &&
+			columns.some(other => other.role === "measure" && WORKLOAD_RESULT.test(other.header));
+		if (!workloadSize && !CONTROL_HEADER.test(column.header)) continue;
+		const cells = column.cells.filter(isNumber);
+		if (
+			!cells.every(
+				cell =>
+					(cell.dim === "count" || cell.dim === "bytes" || cell.dim === "duration") &&
+					!cell.signed &&
+					cell.to === undefined &&
+					!cell.values &&
+					Number.isInteger(cell.value),
+			)
+		)
+			continue;
+		const values = cells.map(cell => cell.value);
+		const ordered = isMonotonic(values);
+		if (ordered || new Set(values).size <= MAX_CONTROL_LEVELS)
+			roles.set(column.index, ordered && !/^you want$/i.test(column.header) ? "sequence" : "label");
+	}
+	if (!roles.size || !columns.some(column => column.role === "measure" && !roles.has(column.index))) return columns;
+	return columns.map(column => {
+		const role = roles.get(column.index);
+		return role ? { ...column, role } : column;
+	});
 }
 
 /** Two currencies do not share an axis. Use the header's currency when stated; otherwise use the leading one. */

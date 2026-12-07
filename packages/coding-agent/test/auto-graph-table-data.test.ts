@@ -197,3 +197,141 @@ describe("measure columns", () => {
 		expect(chart?.series[0]?.notes).toContain("€21");
 	});
 });
+
+describe("identifiers and configured inputs", () => {
+	it.each([
+		["#", ["0", "1", "1b", "2"]],
+		["Run", ["1", "2", "3a", "3b"]],
+		["No.", ["1", "2", "3", "4"]],
+		["Idx", ["1", "2", "3", "4"]],
+		["", ["0", "1", "2", "3"]],
+	])("does not chart a table whose only numbers are row indices (%s)", (header, indices) => {
+		const table = analyzeTable(
+			[header, "Step"],
+			indices.map((index, row) => [index, ["Queue", "Build", "Sample", "Verify"][row]!]),
+		);
+		expect(planChart(table)).toBeUndefined();
+	});
+
+	it("labels a duration comparison by its chunk IDs instead of plotting them", () => {
+		const table = analyzeTable(
+			["Chunk", "Your time", "Slowest files"],
+			[
+				["14", "66.7 s", "cli-responses-websocket-recovery took most of the time"],
+				["52", "47.7 s", "model-discovery dominated this chunk's time"],
+				["13", "23.1 s", "cli-non-tty-launch dominated this chunk's time"],
+			],
+		);
+		const chart = buildChart(table, planChart(table)!);
+		expect(chart?.series.map(series => series.name)).toEqual(["Your time"]);
+		expect(chart?.categories).toEqual(["14", "52", "13"]);
+	});
+
+	it("can distinguish repeated cases by run without adding a run series", () => {
+		const table = analyzeTable(
+			["Case", "Run", "Edits"],
+			[
+				["Arithmetic", "2", "5"],
+				["Statement removal", "1", "3"],
+				["Statement removal", "2", "7"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.qualifiers).toContain(1);
+		expect(buildChart(table, plan)?.series.map(series => series.name)).toEqual(["Edits"]);
+	});
+
+	it("does not measure process identifiers, TCP ports or page references", () => {
+		const table = analyzeTable(
+			["PID", "Session", "Port", "Starts on page", "Document"],
+			[
+				["27334", "93500", "4123", "1", "Asset Purchase Agreement"],
+				["28469", "27322", "9123", "63", "IP Assignment Agreement"],
+				["29343", "27322", "443", "93", "Restrictive Covenant Agreement"],
+			],
+		);
+		expect(planChart(table)).toBeUndefined();
+	});
+
+	it("keeps numeric model versions as names, beside actual tool-call counts", () => {
+		const table = analyzeTable(
+			["Agent", "Model", "Tool calls"],
+			[
+				["Main", "4.5", "23"],
+				["Main", "5", "18"],
+				["Main", "5.5", "34"],
+			],
+		);
+		const plan = planChart(table)!;
+		const chart = buildChart(table, plan);
+		expect(chart?.series.map(series => series.name)).toEqual(["Tool calls"]);
+		expect(plan.qualifiers).toContain(1);
+	});
+
+	it("does not chart HTTP codes, even when some responses consist of the code alone", () => {
+		const table = analyzeTable(
+			["Path", "Result"],
+			[
+				["`/`", "200 — new landing page"],
+				["`/blog`", "200"],
+				["`/old`", "301"],
+				["`/unknown`", "404"],
+			],
+		);
+		expect(planChart(table)).toBeUndefined();
+	});
+
+	it("leaves unlike counts bundled in one prose cell off an otherwise numeric series", () => {
+		const table = analyzeTable(
+			["Bucket", "n"],
+			[
+				["Evaluated", "61 PRs + 5 issues"],
+				["Merged", "26"],
+				["Fixed", "10 commits"],
+				["Closed", "4"],
+			],
+		);
+		const chart = buildChart(table, planChart(table)!);
+		expect(chart?.series[0]?.points.map(point => point?.value)).toEqual([undefined, 26, 10, 4]);
+		expect(chart?.series[0]?.notes).toContain("61 PRs + 5 issues");
+	});
+
+	it("plots benchmark results, not batch, slot, tier or input-size settings", () => {
+		const table = analyzeTable(
+			["Policy", "Batch", "Slots", "Tier", "Input size", "Time", "Lines", "Files", "Tokens"],
+			[
+				["reference", "1", "4", "8c", "4 KiB", "53 ms", "45", "8", "1700"],
+				["revised", "best", "2", "12c", "4 KiB", "38 ms", "72", "6", "1100"],
+				["refined", "1,024", "4", "16–384c", "1 MiB", "43 ms", "59", "15", "1260"],
+				["burst", "2,048", "8", "burst", "1 MiB", "21 ms", "52", "9", "1390"],
+			],
+		);
+		expect(table.measures.map(column => column.header)).toEqual(["Time", "Lines", "Files", "Tokens"]);
+	});
+
+	it("does not mistake consecutively increasing file counts for row indices", () => {
+		const table = analyzeTable(
+			["Files", "Project"],
+			[
+				["16", "Editor"],
+				["17", "Compiler"],
+				["18", "Runtime"],
+			],
+		);
+		expect(table.measures.map(column => column.header)).toEqual(["Files"]);
+	});
+
+	it("uses a requested duration to label prices, not as a second result to plot", () => {
+		const table = analyzeTable(
+			["you want", "how", "$/MTok"],
+			[
+				["5 min", "write under the default", "$12.50"],
+				["10 min", "+1 ping", "$13.50"],
+				["20 min", "+3 pings", "$15.50"],
+			],
+		);
+		const chart = buildChart(table, planChart(table)!);
+		expect(chart?.series.map(series => series.name)).toEqual(["$/MTok"]);
+		expect(chart?.categories).toEqual(["5 min", "10 min", "20 min"]);
+	});
+});
