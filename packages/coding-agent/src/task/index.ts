@@ -28,6 +28,7 @@ import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
 import { TaskRuntimeRegistry } from "./runtime/registry";
+import { setLiveExternalAgentArtifactCleanup } from "./runtime/live-handles";
 import { resolveTaskRuntimeSelection } from "./runtime/selection";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -2074,6 +2075,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
 		const context = this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined;
+		const externalArtifacts = externalIdReservation !== undefined;
+		const externalArtifactOwner = externalIdReservation?.id ?? preAllocatedId;
 		let latestProgress: AgentProgress | undefined;
 		try {
 			const execution = await runStructuredSubagent({
@@ -2105,11 +2108,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				detached,
 				// Detached (async) spawns advertise `agent://<id>` handles in the
 				// eventual async-result delivery, which can land well after this
-				// call returns. Without this, a temporary (in-memory session)
-				// artifacts directory is deleted immediately on completion and the
-				// advertised URL 404s by the time delivery happens.
-				retainArtifacts: detached,
-				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
+				// call returns. External handles also outlive an inline result
+				// when they can accept a follow-up, so both keep the temporary
+				// artifacts directory until the owning handle is disposed.
+				retainArtifacts: detached || externalArtifacts,
+				...(externalArtifacts
+					? {
+							onArtifactsRetained: cleanup => {
+								if (externalArtifactOwner) setLiveExternalAgentArtifactCleanup(externalArtifactOwner, cleanup);
+								else void cleanup();
+							},
+						}
+					: onArtifactsRetained
+						? { onArtifactsRetained }
+						: {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
 				...this.#sessionRunParams(params),

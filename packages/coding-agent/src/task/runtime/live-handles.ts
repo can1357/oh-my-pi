@@ -29,6 +29,27 @@ export interface LiveExternalAgent {
 }
 
 const live = new Map<string, LiveExternalAgent>();
+const artifactCleanups = new WeakMap<LiveExternalAgent, () => Promise<void>>();
+
+function runArtifactCleanup(entry: LiveExternalAgent): void {
+	const cleanup = artifactCleanups.get(entry);
+	if (!cleanup) return;
+	artifactCleanups.delete(entry);
+	void cleanup().catch(() => {});
+}
+
+/**
+ * Attach the retained artifact-directory cleanup to a live external handle.
+ * If the handle is already gone, release the directory immediately.
+ */
+export function setLiveExternalAgentArtifactCleanup(agentId: string, cleanup: () => Promise<void>): void {
+	const entry = live.get(agentId);
+	if (!entry) {
+		void cleanup().catch(() => {});
+		return;
+	}
+	artifactCleanups.set(entry, cleanup);
+}
 
 /** Register `entry` for the life of its handle; returns an idempotent release. */
 export function registerLiveExternalAgent(entry: LiveExternalAgent): () => void {
@@ -41,6 +62,7 @@ export function registerLiveExternalAgent(entry: LiveExternalAgent): () => void 
 		if (released) return;
 		released = true;
 		if (live.get(entry.agentId) === entry) live.delete(entry.agentId);
+		runArtifactCleanup(entry);
 	};
 }
 
@@ -70,6 +92,7 @@ export async function disposeLiveExternalAgentsForSession(
 	await Promise.allSettled(targets.map(entry => entry.dispose(reason)));
 	for (const entry of targets) {
 		if (live.get(entry.agentId) === entry) live.delete(entry.agentId);
+		runArtifactCleanup(entry);
 	}
 }
 

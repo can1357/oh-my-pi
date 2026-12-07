@@ -20,6 +20,7 @@ import {
 	getLiveExternalAgent,
 	registerLiveExternalAgent,
 	resetLiveExternalAgentsForTests,
+	setLiveExternalAgentArtifactCleanup,
 } from "@oh-my-pi/pi-coding-agent/task/runtime/live-handles";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
@@ -3579,5 +3580,33 @@ describe("agent output ownership", () => {
 		} finally {
 			release();
 		}
+	});
+
+	it("releases retained external artifacts when the live handle retires", async () => {
+		const ref = AgentRegistry.global().register({
+			id: "IdleArtifacts",
+			displayName: "IdleArtifacts",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-a",
+			status: "idle",
+			session: null,
+		});
+		if (!ref) throw new Error("IdleArtifacts must register");
+		const cleaned = Promise.withResolvers<void>();
+		const release = registerLiveExternalAgent({
+			agentId: "IdleArtifacts",
+			runtimeId: "fake",
+			sessionKey: "session-a",
+			refGeneration: ref.generation,
+			handle: {} as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {},
+		});
+		setLiveExternalAgentArtifactCleanup("IdleArtifacts", async () => {
+			cleaned.resolve();
+		});
+		release();
+		await cleaned.promise;
 	});
 });
