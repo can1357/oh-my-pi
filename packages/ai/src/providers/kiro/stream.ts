@@ -180,7 +180,7 @@ class KiroAttempt {
 	metered = false;
 	stopReason: string | undefined;
 	refusal: Record<string, unknown> | undefined;
-	tokenUsage: Record<string, unknown> = {};
+	tokenUsage: Record<string, unknown> | undefined;
 	contextUsagePercentage: number | undefined;
 	firstOutputTime: number | undefined;
 	emittedTools = 0;
@@ -341,17 +341,21 @@ class KiroAttempt {
 	 * reports occupancy as a share of the model's window.
 	 */
 	finalizeUsage(model: Model): void {
-		const count = (value: unknown) => (typeof value === "number" && value >= 0 ? value : 0);
 		const usage = this.output.usage;
-		usage.input = count(this.tokenUsage.uncachedInputTokens);
-		usage.output = count(this.tokenUsage.outputTokens);
-		usage.cacheRead = count(this.tokenUsage.cacheReadInputTokens);
-		usage.cacheWrite = count(this.tokenUsage.cacheWriteInputTokens);
-		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		if (this.tokenUsage) {
+			const count = (value: unknown) => (typeof value === "number" && value >= 0 ? value : 0);
+			usage.input = count(this.tokenUsage.uncachedInputTokens);
+			usage.output = count(this.tokenUsage.outputTokens);
+			usage.cacheRead = count(this.tokenUsage.cacheReadInputTokens);
+			usage.cacheWrite = count(this.tokenUsage.cacheWriteInputTokens);
+			usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+			calculateCost(model, usage);
+		} else if (this.visible || this.metered) {
+			usage.tokensMissing = true;
+		}
 		if (this.contextUsagePercentage !== undefined && model.contextWindow) {
 			usage.contextTokens = Math.round((this.contextUsagePercentage / 100) * model.contextWindow);
 		}
-		calculateCost(model, usage);
 	}
 }
 
@@ -465,9 +469,19 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 								}
 								break;
 							}
-							case "meteringEvent":
+							case "meteringEvent": {
 								attempt.metered = true;
+								const credits = event.usage;
+								if (
+									event.unit === "credit" &&
+									typeof credits === "number" &&
+									Number.isFinite(credits) &&
+									credits >= 0
+								) {
+									attempt.output.usage.credits = { cost: credits };
+								}
 								break;
+							}
 						}
 					}
 				} catch (error) {

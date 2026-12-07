@@ -237,6 +237,8 @@ export interface Usage {
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
 	totalTokens: number;
+	/** Token counts were not reported; zero token buckets and token-derived costs are placeholders, not measurements. */
+	tokensMissing?: boolean;
 	/** Provider-reported occupied context tokens when the value is authoritative but not a billable input/output bucket. */
 	contextTokens?: number;
 	/** Provider-side orchestration tokens, billed but not part of the conversation prompt/cache buckets. */

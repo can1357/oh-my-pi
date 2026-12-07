@@ -670,6 +670,8 @@ export interface SessionStats {
 		cacheWrite: number;
 		total: number;
 	};
+	/** Calls with no reported token counts; when present, token totals and token-priced spend are incomplete. */
+	tokenUsageMissingCalls?: number;
 	premiumRequests: number;
 	cost: number;
 	credits?: {

@@ -342,6 +342,10 @@ export const stateDefs = {
 		toolResults: "number.integer",
 		totalMessages: "number.integer",
 		tokens: "TokenUsage",
+		"tokenUsageMissingCalls?": doc(
+			"number.integer",
+			"Calls with no reported token counts; token totals and token-priced spend are incomplete.",
+		),
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",

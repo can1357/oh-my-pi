@@ -82,6 +82,8 @@ export interface Usage {
 	cacheWrite: number;
 	totalTokens: number;
 	cost: UsageCost;
+	/** Token counts were not reported; zero token buckets and token-derived costs are placeholders. */
+	tokensMissing?: boolean;
 	contextTokens?: number;
 	premiumRequests?: number;
 	reasoningTokens?: number;
@@ -745,6 +747,8 @@ export interface SessionStats {
 	premiumRequests: number;
 	cost: number;
 	sessionFile?: string;
+	/** Calls with no reported token counts; token totals and token-priced spend are incomplete. */
+	tokenUsageMissingCalls?: number;
 	credits?: SessionCredits;
 	/** Server-reported AI credits of the session and its subagent tree. */
 	aiu?: SessionAiu;

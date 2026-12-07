@@ -179,6 +179,21 @@ describe("AgentSession session stats", () => {
 		expect(stats.routedModels).toEqual({ "claude-opus-4-6": 2, "swe-1-7-medium": 1 });
 	});
 
+	it("keeps reported credits and marks token and USD subtotals as incomplete", () => {
+		const { session } = createTestSession({
+			messages: [
+				reply("Credits billed", { usage: usage(0, 0, { tokensMissing: true, credits: { cost: 0.125 } }) }),
+				reply("Token counts reported", { usage: usage(11, 3, { cost: { ...zeroCost, total: 0.25 } }) }),
+			],
+		});
+		expect(session.getSessionStats()).toMatchObject({
+			tokens: { input: 11, output: 3, total: 14 },
+			tokenUsageMissingCalls: 1,
+			cost: 0.25,
+			credits: { cost: 0.125 },
+		});
+	});
+
 	it("counts failed edits by the kind the engine recorded", () => {
 		const results: Array<[toolName: string, isError: boolean, details?: object]> = [
 			["edit", true, { diff: "", errorKind: "unseen_lines" }],

@@ -675,6 +675,8 @@ pub struct Usage {
 	pub cache_write: Option<i64>,
 	pub total_tokens: Option<i64>,
 	pub cost: Option<UsageCost>,
+	/// Token counts were not reported; zero token buckets and token-derived costs are placeholders.
+	pub tokens_missing: Option<bool>,
 	pub context_tokens: Option<i64>,
 	pub premium_requests: Option<f64>,
 	pub reasoning_tokens: Option<i64>,
@@ -709,6 +711,9 @@ impl Serialize for Usage {
 		}
 		if let Some(value) = &self.cost {
 			map.serialize_entry("cost", value)?;
+		}
+		if let Some(value) = &self.tokens_missing {
+			map.serialize_entry("tokensMissing", value)?;
 		}
 		if let Some(value) = &self.context_tokens {
 			map.serialize_entry("contextTokens", value)?;
@@ -745,6 +750,7 @@ impl Serialize for Usage {
 				"cacheWrite" if self.cache_write.is_some() => continue,
 				"totalTokens" if self.total_tokens.is_some() => continue,
 				"cost" if self.cost.is_some() => continue,
+				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				"contextTokens" if self.context_tokens.is_some() => continue,
 				"premiumRequests" if self.premium_requests.is_some() => continue,
 				"reasoningTokens" if self.reasoning_tokens.is_some() => continue,
@@ -772,6 +778,7 @@ impl<'de> Deserialize<'de> for Usage {
 			cache_write: take(&mut extra, "cacheWrite"),
 			total_tokens: take(&mut extra, "totalTokens"),
 			cost: take(&mut extra, "cost"),
+			tokens_missing: take(&mut extra, "tokensMissing"),
 			context_tokens: take(&mut extra, "contextTokens"),
 			premium_requests: take(&mut extra, "premiumRequests"),
 			reasoning_tokens: take(&mut extra, "reasoningTokens"),
@@ -3487,6 +3494,9 @@ pub struct SessionStats {
 	pub cost: f64,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	/// Calls with no reported token counts; token totals and token-priced spend are incomplete.
+	#[serde(rename = "tokenUsageMissingCalls", default, skip_serializing_if = "Option::is_none")]
+	pub token_usage_missing_calls: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub credits: Option<SessionCredits>,
 	/// Server-reported AI credits of the session and its subagent tree.

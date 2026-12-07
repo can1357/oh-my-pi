@@ -1174,6 +1174,10 @@
 				"cost": {
 					"$ref": "#/$defs/UsageCost"
 				},
+				"tokensMissing": {
+					"type": "boolean",
+					"description": "Token counts were not reported; zero token buckets and token-derived costs are placeholders."
+				},
 				"contextTokens": {
 					"type": "integer"
 				},
@@ -3430,6 +3434,10 @@
 				},
 				"sessionFile": {
 					"type": "string"
+				},
+				"tokenUsageMissingCalls": {
+					"type": "integer",
+					"description": "Calls with no reported token counts; token totals and token-priced spend are incomplete."
 				},
 				"credits": {
 					"$ref": "#/$defs/SessionCredits"

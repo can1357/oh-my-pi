@@ -703,7 +703,8 @@ export class CommandController {
 			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
 			info += `${currentTheme().fg("dim", "Append-Only:")} ${activeLabel} (setting: ${settingLabel})\n`;
 		}
-		info += `${bold("Tokens")}\n`;
+		const tokenUsageMissingCalls = stats.tokenUsageMissingCalls ?? 0;
+		info += `${bold(tokenUsageMissingCalls > 0 ? "Reported Tokens" : "Tokens")}\n`;
 		info += `${currentTheme().fg("dim", "Input:")} ${stats.tokens.input.toLocaleString()}\n`;
 		info += `${currentTheme().fg("dim", "Output:")} ${stats.tokens.output.toLocaleString()}\n`;
 		if (stats.tokens.cacheRead > 0) {
@@ -713,6 +714,9 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Cache Write:")} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
 		}
 		info += `${currentTheme().fg("dim", "Total:")} ${stats.tokens.total.toLocaleString()}\n`;
+		if (tokenUsageMissingCalls > 0) {
+			info += `${currentTheme().fg("dim", "Calls without token counts:")} ${tokenUsageMissingCalls.toLocaleString()}\n`;
+		}
 
 		const cacheStatus = this.ctx.session.getPromptCacheStatus();
 		if (cacheStatus) {
@@ -723,10 +727,19 @@ export class CommandController {
 			}
 		}
 
-		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined || stats.aiu !== undefined) {
+		if (
+			stats.cost > 0 ||
+			tokenUsageMissingCalls > 0 ||
+			normalizedPremiumRequests > 0 ||
+			stats.credits !== undefined ||
+			stats.aiu !== undefined
+		) {
 			info += `\n${bold("Cost")}\n`;
 			if (stats.cost > 0) {
-				info += `${currentTheme().fg("dim", "Total:")} ${stats.cost.toFixed(4)}\n`;
+				const label = tokenUsageMissingCalls > 0 ? "Known USD subtotal:" : "Total:";
+				info += `${currentTheme().fg("dim", label)} ${stats.cost.toFixed(4)}\n`;
+			} else if (tokenUsageMissingCalls > 0) {
+				info += `${currentTheme().fg("dim", "USD estimate:")} unknown\n`;
 			}
 			if (stats.aiu !== undefined) {
 				info += `${currentTheme().fg("dim", "AI Credits (reported):")} ${formatAiuCredits(stats.aiu, 4)}\n`;

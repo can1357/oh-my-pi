@@ -74,6 +74,10 @@ export const messageDefs = {
 		cacheRead: "number.integer",
 		cacheWrite: "number.integer",
 		totalTokens: "number.integer",
+		"tokensMissing?": doc(
+			"boolean",
+			"Token counts were not reported; zero token buckets and token-derived costs are placeholders.",
+		),
 		"contextTokens?": "number.integer",
 		"premiumRequests?": "number",
 		"reasoningTokens?": "number.integer",

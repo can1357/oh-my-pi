@@ -191,6 +191,7 @@ export class SessionStatsTracker {
 		let totalReasoning = 0;
 		let totalCacheWrite = 0;
 		let totalTokens = 0;
+		let tokenUsageMissingCalls = 0;
 		let totalCost = 0;
 		let totalPremiumRequests = 0;
 		let creditCost = 0;
@@ -206,6 +207,7 @@ export class SessionStatsTracker {
 			totalCacheRead += usage.cacheRead;
 			totalCacheWrite += usage.cacheWrite;
 			totalTokens += usage.totalTokens;
+			if (usage.tokensMissing) tokenUsageMissingCalls++;
 			totalPremiumRequests += usage.premiumRequests ?? 0;
 			totalCost += usage.cost.total;
 			const credits = usage.credits;
@@ -262,6 +264,7 @@ export class SessionStatsTracker {
 				cacheWrite: totalCacheWrite,
 				total: totalTokens,
 			},
+			...(tokenUsageMissingCalls > 0 ? { tokenUsageMissingCalls } : undefined),
 			cost: totalCost,
 			premiumRequests: totalPremiumRequests,
 			...(hasCredits

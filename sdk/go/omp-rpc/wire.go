@@ -484,12 +484,14 @@ func (v UsageCost) MarshalJSON() ([]byte, error) {
 }
 
 type Usage struct {
-	Input           int64                      `json:"input"`
-	Output          int64                      `json:"output"`
-	CacheRead       int64                      `json:"cacheRead"`
-	CacheWrite      int64                      `json:"cacheWrite"`
-	TotalTokens     int64                      `json:"totalTokens"`
-	Cost            UsageCost                  `json:"cost"`
+	Input       int64     `json:"input"`
+	Output      int64     `json:"output"`
+	CacheRead   int64     `json:"cacheRead"`
+	CacheWrite  int64     `json:"cacheWrite"`
+	TotalTokens int64     `json:"totalTokens"`
+	Cost        UsageCost `json:"cost"`
+	// Token counts were not reported; zero token buckets and token-derived costs are placeholders.
+	TokensMissing   *bool                      `json:"tokensMissing,omitempty"`
 	ContextTokens   *int64                     `json:"contextTokens,omitempty"`
 	PremiumRequests *float64                   `json:"premiumRequests,omitempty"`
 	ReasoningTokens *int64                     `json:"reasoningTokens,omitempty"`
@@ -518,6 +520,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cacheWrite", &out.CacheWrite)
 	d.required("totalTokens", &out.TotalTokens)
 	d.required("cost", &out.Cost)
+	d.optional("tokensMissing", &out.TokensMissing)
 	d.optional("contextTokens", &out.ContextTokens)
 	d.optional("premiumRequests", &out.PremiumRequests)
 	d.optional("reasoningTokens", &out.ReasoningTokens)
@@ -3228,17 +3231,19 @@ func (v *SessionAiu) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type SessionStats struct {
-	SessionID         string          `json:"sessionId"`
-	UserMessages      int64           `json:"userMessages"`
-	AssistantMessages int64           `json:"assistantMessages"`
-	ToolCalls         int64           `json:"toolCalls"`
-	ToolResults       int64           `json:"toolResults"`
-	TotalMessages     int64           `json:"totalMessages"`
-	Tokens            TokenUsage      `json:"tokens"`
-	PremiumRequests   float64         `json:"premiumRequests"`
-	Cost              float64         `json:"cost"`
-	SessionFile       *string         `json:"sessionFile,omitempty"`
-	Credits           *SessionCredits `json:"credits,omitempty"`
+	SessionID         string     `json:"sessionId"`
+	UserMessages      int64      `json:"userMessages"`
+	AssistantMessages int64      `json:"assistantMessages"`
+	ToolCalls         int64      `json:"toolCalls"`
+	ToolResults       int64      `json:"toolResults"`
+	TotalMessages     int64      `json:"totalMessages"`
+	Tokens            TokenUsage `json:"tokens"`
+	PremiumRequests   float64    `json:"premiumRequests"`
+	Cost              float64    `json:"cost"`
+	SessionFile       *string    `json:"sessionFile,omitempty"`
+	// Calls with no reported token counts; token totals and token-priced spend are incomplete.
+	TokenUsageMissingCalls *int64          `json:"tokenUsageMissingCalls,omitempty"`
+	Credits                *SessionCredits `json:"credits,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
@@ -3264,6 +3269,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("premiumRequests", &out.PremiumRequests)
 	d.required("cost", &out.Cost)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("tokenUsageMissingCalls", &out.TokenUsageMissingCalls)
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)

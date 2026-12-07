@@ -116,6 +116,40 @@ test("streams reasoning, text, and tool calls in order with usage from token met
 	]);
 	// 37.5% of the 32,000-token window.
 	expect(result.usage).toMatchObject({ input: 11, output: 7, cacheRead: 13, totalTokens: 31, contextTokens: 12_000 });
+	expect(result.usage.tokensMissing).toBeUndefined();
+});
+
+test("keeps billed credits and distinguishes missing token usage in the serialized message", async () => {
+	const { result } = await run(() =>
+		eventsResponse([
+			["initial-response", { conversationId: "" }],
+			["assistantResponseEvent", { content: "ok" }],
+			["metadataEvent", { stopReason: "END_TURN" }],
+			["contextUsageEvent", { contextUsagePercentage: 0.8112999796867371 }],
+			["meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.06525822958540631 }],
+		]),
+	);
+
+	expect(result.stopReason).toBe("stop");
+	expect(JSON.parse(JSON.stringify(result.usage))).toMatchObject({
+		credits: { cost: 0.06525822958540631 },
+		tokensMissing: true,
+		contextTokens: 260,
+	});
+});
+
+test.each([
+	[{ unit: "credit", usage: 0 }, 0],
+	[{ unit: "tokens", usage: 12 }, undefined],
+	[{ unit: "credit", usage: -1 }, undefined],
+] satisfies [object, number | undefined][])("interprets metering payload %j as credits %s", async (payload, cost) => {
+	const { result } = await run(() =>
+		eventsResponse([
+			["assistantResponseEvent", { content: "ok" }],
+			["meteringEvent", payload],
+		]),
+	);
+	expect(result.usage.credits?.cost).toBe(cost);
 });
 
 test("retries one pre-output capacity throttle with the identical frozen body and per-attempt CLI headers", async () => {

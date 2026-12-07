@@ -273,6 +273,8 @@ class Usage(TypedDict):
     cacheWrite: int
     totalTokens: int
     cost: UsageCost
+    tokensMissing: NotRequired[bool]
+    """Token counts were not reported; zero token buckets and token-derived costs are placeholders."""
     contextTokens: NotRequired[int]
     premiumRequests: NotRequired[float]
     reasoningTokens: NotRequired[int]
@@ -926,6 +928,8 @@ class SessionStats:
     premium_requests: float
     cost: float
     session_file: str | None = None
+    token_usage_missing_calls: int | None = None
+    """Calls with no reported token counts; token totals and token-priced spend are incomplete."""
     credits: SessionCredits | None = None
     aiu: SessionAiu | None = None
     """Server-reported AI credits of the session and its subagent tree."""
@@ -2443,6 +2447,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         premium_requests=required(payload, "premiumRequests", decode_float, path),
         cost=required(payload, "cost", decode_float, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        token_usage_missing_calls=optional(payload, "tokenUsageMissingCalls", decode_int, path),
         credits=optional(payload, "credits", parse_session_credits, path),
         aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
