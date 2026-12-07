@@ -14,6 +14,7 @@
 - `omp gc --archive` no longer moves a session while a running process owns it or any session nested in its artifacts ([#22121](https://github.com/can1357/oh-my-pi/issues/22121)).
 - ACP sessions now use the configured `plan` role model and thinking effort in plan mode, then restore their previous selection on exit ([#22112](https://github.com/can1357/oh-my-pi/issues/22112)).
 - Fixed terminal state (raw mode, input listeners, and playback cleanup) occasionally remaining active after exiting ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Ctrl+O now collapses tool output that has scrolled into terminal history instead of leaving expanded rows behind ([#19631](https://github.com/can1357/oh-my-pi/pull/19631) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.8] - 2026-12-07
 
