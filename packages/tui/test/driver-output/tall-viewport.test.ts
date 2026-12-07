@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { FramePlan } from "@oh-my-pi/pi-tui/driver/contract";
-import { Vt } from "./vt";
+import { Vt as VirtualTerminal } from "./vt";
 
 const SCREEN_ROWS = 12;
 const SCREEN_COLUMNS = 40;
@@ -117,21 +117,36 @@ function newestRows(written: readonly string[], rows: number): string[] {
 }
 
 /** A description of how the screen differs from `expected`, or undefined when it matches. */
-function screenDifference(vt: Vt, expected: readonly string[], label: string): string | undefined {
-	if (JSON.stringify(vt.screen()) === JSON.stringify(expected)) return undefined;
-	return `${label}\nscreen:\n${vt.screen().join("\n")}\nexpected:\n${expected.join("\n")}`;
+function screenDifference(
+	virtualTerminal: VirtualTerminal,
+	expected: readonly string[],
+	label: string,
+): string | undefined {
+	if (JSON.stringify(virtualTerminal.screen()) === JSON.stringify(expected)) return undefined;
+	return `${label}\nscreen:\n${virtualTerminal.screen().join("\n")}\nexpected:\n${expected.join("\n")}`;
 }
 
-function mismatchAfter(vt: Vt, sequence: FrameSequence, seed: number, step: number): string | undefined {
+function mismatchAfter(
+	virtualTerminal: VirtualTerminal,
+	sequence: FrameSequence,
+	seed: number,
+	step: number,
+): string | undefined {
 	const { plan, written } = sequence.frame(step);
-	vt.present(plan);
-	return screenDifference(vt, newestRows(written, SCREEN_ROWS), `seed ${seed} step ${step}`);
+	virtualTerminal.present(plan);
+	return screenDifference(virtualTerminal, newestRows(written, SCREEN_ROWS), `seed ${seed} step ${step}`);
 }
 
 function firstMismatch(seed: number, synchronizedOutput: boolean): string | undefined {
 	const sequence = new FrameSequence(new RandomSource(seed));
-	const vt = new Vt({ columns: SCREEN_COLUMNS, rows: SCREEN_ROWS, sync: synchronizedOutput });
-	const reports = Array.from({ length: STEPS_PER_SEED }, (_, step) => mismatchAfter(vt, sequence, seed, step));
+	const virtualTerminal = new VirtualTerminal({
+		columns: SCREEN_COLUMNS,
+		rows: SCREEN_ROWS,
+		sync: synchronizedOutput,
+	});
+	const reports = Array.from({ length: STEPS_PER_SEED }, (_, step) =>
+		mismatchAfter(virtualTerminal, sequence, seed, step),
+	);
 	return reports.find(report => report !== undefined);
 }
 
@@ -157,24 +172,40 @@ const CLIPPING_SCRIPT: readonly ScriptedFrame[] = [
 ];
 
 /** A description of how the cursor, parked on the last viewport row, differs from where it must be on screen. */
-function cursorDifference(vt: Vt, written: readonly string[], label: string): string | undefined {
+function cursorDifference(
+	virtualTerminal: VirtualTerminal,
+	written: readonly string[],
+	label: string,
+): string | undefined {
 	const expectedRow = Math.min(written.length, SCREEN_ROWS) - 1;
-	if (vt.term.cursor.y === expectedRow) return undefined;
-	return `${label}\ncursor row ${vt.term.cursor.y}, expected ${expectedRow}`;
+	if (virtualTerminal.term.cursor.y === expectedRow) return undefined;
+	return `${label}\ncursor row ${virtualTerminal.term.cursor.y}, expected ${expectedRow}`;
 }
 
-function mismatchAfterScripted(vt: Vt, log: HistoryLog, frame: ScriptedFrame, index: number): string | undefined {
+function mismatchAfterScripted(
+	virtualTerminal: VirtualTerminal,
+	log: HistoryLog,
+	frame: ScriptedFrame,
+	index: number,
+): string | undefined {
 	const cursor = { row: frame.viewport.length - 1, col: 0 };
-	vt.present({ viewport: frame.viewport, history: log.commit(frame.retired), cursor });
+	virtualTerminal.present({ viewport: frame.viewport, history: log.commit(frame.retired), cursor });
 	const written = log.writtenWith(frame.viewport);
 	const label = `scripted frame ${index}`;
-	return screenDifference(vt, newestRows(written, SCREEN_ROWS), label) ?? cursorDifference(vt, written, label);
+	return (
+		screenDifference(virtualTerminal, newestRows(written, SCREEN_ROWS), label) ??
+		cursorDifference(virtualTerminal, written, label)
+	);
 }
 
 function scriptedMismatches(synchronizedOutput: boolean): (string | undefined)[] {
-	const vt = new Vt({ columns: SCREEN_COLUMNS, rows: SCREEN_ROWS, sync: synchronizedOutput });
+	const virtualTerminal = new VirtualTerminal({
+		columns: SCREEN_COLUMNS,
+		rows: SCREEN_ROWS,
+		sync: synchronizedOutput,
+	});
 	const log = new HistoryLog();
-	return CLIPPING_SCRIPT.map((frame, index) => mismatchAfterScripted(vt, log, frame, index));
+	return CLIPPING_SCRIPT.map((frame, index) => mismatchAfterScripted(virtualTerminal, log, frame, index));
 }
 
 describe("inline viewport taller than the screen", () => {
