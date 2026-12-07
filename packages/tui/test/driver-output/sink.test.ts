@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -213,6 +213,42 @@ describe("streamSink", () => {
 					fs.closeSync(fd);
 				}
 			} finally {
+				write.mockRestore();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"still delivers a small tail kept by dropQueued() while an EAGAIN retry is pending",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-tail-"));
+			const eagain = Promise.withResolvers<void>();
+			const write = spyOn(fs, "write").mockImplementationOnce((...args: unknown[]) => {
+				const callback = args.at(-1);
+				queueMicrotask(() => {
+					if (typeof callback === "function") callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+					eagain.resolve();
+				});
+			});
+			vi.useFakeTimers();
+			try {
+				const outPath = path.join(dir, "out.bin");
+				const fd = fs.openSync(outPath, "w");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+					sink.write("restore");
+					await eagain.promise;
+					expect(sink.dropQueued?.()).toBe("flushed");
+					// The EAGAIN retry must still be armed to write the kept tail.
+					vi.advanceTimersByTime(10);
+					await sink.flush();
+					expect(fs.readFileSync(outPath, "utf8")).toBe("restore");
+				} finally {
+					fs.closeSync(fd);
+				}
+			} finally {
+				vi.useRealTimers();
 				write.mockRestore();
 				fs.rmSync(dir, { recursive: true, force: true });
 			}

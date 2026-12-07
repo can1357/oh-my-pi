@@ -409,17 +409,19 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 	};
 
 	const finishPendingWrites = (sync: boolean, queued: QueuedBytes): SyncWritesResult => {
+		const parts = writeError === undefined ? unsent() : [];
+		let unsentBytes = 0;
+		for (const part of parts) unsentBytes += part.byteLength;
+		// An async drop keeps a small idle tail queued; its EAGAIN retry must stay armed to write it.
+		if (!sync && inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
 		if (retryTimer !== undefined) {
 			clearTimeout(retryTimer);
 			retryTimer = undefined;
 		}
-		const parts = writeError === undefined ? unsent() : [];
-		let unsentBytes = 0;
-		for (const part of parts) unsentBytes += part.byteLength;
 		let result: SyncWritesResult = "flushed";
 		if (!sync) {
-			if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
-			if (inFlightBytes > 0) needsSyncReset = true;
+			// Discarded or cut-off bytes may leave a synchronized update (`?2026h`) open.
+			needsSyncReset = true;
 			result = unsentBytes > 0 ? "dropped" : "in-flight";
 		} else if (queued === "flush") {
 			if (inFlightBytes > 0) {
