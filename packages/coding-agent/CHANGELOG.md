@@ -23,6 +23,8 @@
 
 ### Changed
 
+- Esc Esc, `/branch` (`/rewind`), `/tree`, and a turn's Edit and Retry now share one rewind: each moves within the current session, keeping the old path as a branch, instead of Esc Esc opening a new session. All of them stop running work first, offer the branch-summary prompt, reopen past `ask` forms, and show Undo.
+- Picking a notice in `/tree` keeps it instead of copying its text into the editor, and picking a tool call keeps the results it already recorded.
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
