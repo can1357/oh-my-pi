@@ -1092,6 +1092,33 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("forwards automatic retries as extension notifications, buffered until the client knows the session", async () => {
+		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
+		session.emit({
+			type: "auto_retry_start",
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 2000,
+			errorMessage: "429 Too Many Requests",
+			errorId: 7,
+		});
+		expect(harness.extNotifications).toEqual([]);
+		await advanceBootstrapGuard();
+		session.emit({ type: "auto_retry_end", success: false, attempt: 3, finalError: "429 Too Many Requests" });
+		await Promise.resolve();
+
+		expect(harness.extNotifications).toEqual([
+			{
+				method: "_omp/retry/start",
+				params: { sessionId, attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429 Too Many Requests" },
+			},
+			{
+				method: "_omp/retry/end",
+				params: { sessionId, success: false, attempt: 3, finalError: "429 Too Many Requests" },
+			},
+		]);
+	});
+
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([

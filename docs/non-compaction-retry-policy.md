@@ -254,6 +254,9 @@ Propagation:
 - emitted through `AgentSession.subscribe(...)`
 - forwarded to extension runner as extension events
 - in RPC mode, forwarded directly as JSON event objects (`session.subscribe(event => output(event))`)
+- in ACP mode, forwarded as JSON-RPC extension notifications, buffered like the [compaction ones](compaction.md#acp-notifications) until the client knows the session:
+  - `_omp/retry/start { sessionId, attempt, maxAttempts, delayMs, errorMessage }`
+  - `_omp/retry/end { sessionId, success, attempt, finalError? }`
 - in TUI, consumed by `EventController` for loader/error UI
 
 Final failure surfacing:
@@ -262,6 +265,7 @@ Final failure surfacing:
 - TUI shows: `Retry failed after N attempts: <finalError>`
 - Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream
+- ACP clients receive `_omp/retry/end` with `success: false` and `finalError`
 
 ## Permanent stop conditions
 
