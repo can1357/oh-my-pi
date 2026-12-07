@@ -4,6 +4,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { applyQueryConstraints, parseSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/query";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -11,8 +12,12 @@ import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 const KEY = "selected-provider-key";
 const storages: Array<{ close(): void }> = [];
 
+const originalTz = process.env.TZ;
+
 afterEach(() => {
 	setSystemTime();
+	if (originalTz === undefined) delete process.env.TZ;
+	else process.env.TZ = originalTz;
 	for (const storage of storages.splice(0)) storage.close();
 });
 
@@ -76,6 +81,7 @@ describe("Qianfan Baidu search grounding", () => {
 	};
 	// 20:00 UTC is already the next day on Baidu's UTC+8 clock.
 	const NOW = new Date("2026-03-10T20:00:00Z");
+	const web = (id: number, url: string, date: string) => ({ id, type: "web", title: url, url, date });
 
 	it("maps sites and recency into search_filter and keeps only web references", async () => {
 		// Request and `references` shape from Baidu's search API reference.
@@ -100,6 +106,7 @@ describe("Qianfan Baidu search grounding", () => {
 		});
 
 		expect(seen.url).toBe("https://qianfan.example/v2/ai_search/web_search");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.body).toEqual({
 			messages: [{ role: "user", content: "天气" }],
 			search_source: "baidu_search_v2",
@@ -117,15 +124,37 @@ describe("Qianfan Baidu search grounding", () => {
 					title: "天气",
 					url: "https://www.weather.com.cn/a.shtml",
 					snippet: "预报",
-					publishedDate: "2025-04-27 18:02:00",
+					publishedDate: "2025-04-27",
 				},
 			],
 		});
 	});
 
+	it.each([
+		{ requested: 5.5, topK: 5 },
+		{ requested: 80, topK: 50 },
+	])("sends an integer top_k within Baidu's cap for $requested", async ({ requested, topK }) => {
+		const { seen } = await run("qianfan", model, { references: [] }, { numSearchResults: requested });
+		expect(seen.body?.resource_type_filter).toEqual([{ type: "web", top_k: topK }]);
+	});
+
+	// Baidu's offset-less dates are China Standard Time; the shared post-filter
+	// must keep the same calendar day Baidu's window used, in any client timezone.
+	it.each([
+		{ tz: "America/New_York", query: "bun before:2026-03-11", date: "2026-03-10 23:30:00" },
+		{ tz: "Asia/Tokyo", query: "bun after:2026-03-11", date: "2026-03-11 05:00:00" },
+	])("keeps a near-midnight Baidu date for $query in $tz", async ({ tz, query, date }) => {
+		process.env.TZ = tz;
+		const inside = query.includes("before:") ? "2026-03-01 12:00:00" : "2026-03-20 12:00:00";
+		const reply = { references: [web(1, "https://a.example/", inside), web(2, "https://b.example/", date)] };
+		const { response } = await run("qianfan", model, reply, { query });
+		const filtered = applyQueryConstraints(response?.sources ?? [], parseSearchQuery(query));
+		expect(filtered.sources.map(source => source.url)).toEqual(["https://a.example/", "https://b.example/"]);
+	});
+
 	// Baidu ignores a `page_time` range unless both bounds are present.
 	it.each([
-		{ name: "recency", overrides: { recency: "day" as const }, range: { gte: "2026-03-09", lte: "2026-03-11" } },
+		{ name: "recency", overrides: { recency: "day" as const }, range: { gte: "2026-03-10", lte: "2026-03-11" } },
 		{
 			name: "before:",
 			overrides: { query: "bun before:2024-01-01" },
@@ -137,8 +166,23 @@ describe("Qianfan Baidu search grounding", () => {
 		expect(seen.body?.search_filter).toEqual({ range: { page_time: range } });
 	});
 
+	it("keeps both recency bounds on Baidu's calendar before China midnight", async () => {
+		// 15:59 UTC is still March 10 on Baidu's clock.
+		setSystemTime(new Date("2026-03-10T15:59:00Z"));
+		const { seen } = await run("qianfan", model, { references: [] }, { recency: "day" });
+		expect(seen.body?.search_filter).toEqual({ range: { page_time: { gte: "2026-03-09", lte: "2026-03-10" } } });
+	});
+
 	it("surfaces an error object returned with HTTP 200", async () => {
 		const { error } = await run("qianfan", model, { code: 216003, message: "authentication error" });
 		expect(error).toMatchObject({ provider: "qianfan" });
+		expect((error as Error).message).toBe("Qianfan search error 216003: authentication error");
+	});
+
+	it("bounds an HTTP error body before surfacing it", async () => {
+		const body = "x".repeat(64 * 1024);
+		const { error } = await run("qianfan", model, () => new Response(body, { status: 500 }));
+		expect(error).toMatchObject({ provider: "qianfan", status: 500 });
+		expect((error as Error).message.length).toBeLessThan(10 * 1024);
 	});
 });

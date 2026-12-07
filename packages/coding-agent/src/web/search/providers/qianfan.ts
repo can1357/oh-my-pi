@@ -11,15 +11,20 @@ import {
 	keywordQuery,
 	normalizeHttpUrl,
 	normalizeSearchText,
+	readLimitedText,
 	siteHosts,
 	withHardTimeout,
 } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
-/** Baidu dates pages on China Standard Time (UTC+8). */
+/** Baidu dates pages on China Standard Time (Asia/Shanghai, UTC+8, no DST). */
 const BAIDU_UTC_OFFSET_MS = 8 * 3_600_000;
 /** Web `top_k` maximum in the Baidu search API reference. */
 const MAX_NUM_RESULTS = 50;
+/** Cap on the upstream error body and message carried into tool output. */
+const MAX_ERROR_BYTES = 8 * 1024;
+/** Baidu's offset-less `YYYY-MM-DD HH:mm:ss` page date. */
+const BAIDU_DATE_PATTERN = /^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/;
 
 /**
  * Baidu search on Qianfan (`POST /v2/ai_search/web_search`) with the
@@ -33,16 +38,18 @@ const MAX_NUM_RESULTS = 50;
  */
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	const topK = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
+	const topK = Math.trunc(
+		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+	);
 	const searchFilter: Record<string, unknown> = {};
 	const sites = siteHosts(parsed.sites);
 	if (sites.length > 0) searchFilter.match = { site: sites };
 	const before = parsed.before;
-	const after = parsed.after ?? (params.recency && !before ? recencyAfterDate(params.recency) : undefined);
+	// Both bounds come from Baidu's China Standard Time calendar.
+	const baiduNow = Date.now() + BAIDU_UTC_OFFSET_MS;
+	const after = parsed.after ?? (params.recency && !before ? recencyAfterDate(params.recency, baiduNow) : undefined);
 	if (after || before) {
-		const upper = before
-			? { lt: before }
-			: { lte: new Date(Date.now() + BAIDU_UTC_OFFSET_MS).toISOString().slice(0, 10) };
+		const upper = before ? { lt: before } : { lte: new Date(baiduNow).toISOString().slice(0, 10) };
 		searchFilter.range = { page_time: { gte: after ?? "1970-01-01", ...upper } };
 	}
 	return {
@@ -53,11 +60,22 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	};
 }
 
+/**
+ * Baidu's offset-less page date is China Standard Time; keep only its calendar
+ * day so the shared `after:`/`before:` post-filter, which compares date-only
+ * bounds, sees the same day Baidu's `page_time` window used, whatever the
+ * client's timezone. Other shapes pass through unchanged.
+ */
+function baiduPageDate(value: unknown): string | undefined {
+	const text = normalizeSearchText(value);
+	return text ? (BAIDU_DATE_PATTERN.exec(text)?.[1] ?? text) : undefined;
+}
+
 /** Map `references`; an error object (`code` + `message`) can arrive with HTTP 200. */
 export function parseQianfanSearch(payload: unknown): SearchResponse {
 	const response = asRecord(payload);
 	if (response && response.code !== undefined && !Array.isArray(response.references)) {
-		const message = normalizeSearchText(response.message) ?? "unknown error";
+		const message = normalizeSearchText(response.message)?.slice(0, MAX_ERROR_BYTES) ?? "unknown error";
 		throw new SearchProviderError("qianfan", `Qianfan search error ${String(response.code)}: ${message}`, 502);
 	}
 	if (!Array.isArray(response?.references)) {
@@ -72,7 +90,7 @@ export function parseQianfanSearch(payload: unknown): SearchResponse {
 		if (!url || seen.has(url)) continue;
 		seen.add(url);
 		const snippet = normalizeSearchText(reference?.content);
-		const publishedDate = normalizeSearchText(reference?.date);
+		const publishedDate = baiduPageDate(reference?.date);
 		sources.push({
 			title: normalizeSearchText(reference?.title) ?? url,
 			url,
@@ -105,7 +123,7 @@ export async function searchQianfan(params: SearchParams): Promise<SearchRespons
 				},
 			);
 			if (!response.ok) {
-				const errorText = await response.text();
+				const errorText = await readLimitedText(response, "qianfan", MAX_ERROR_BYTES, true);
 				throw (
 					classifyProviderHttpError("qianfan", response.status, errorText) ??
 					new SearchProviderError(
