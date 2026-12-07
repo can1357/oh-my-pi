@@ -40,7 +40,7 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	);
 	const body: Record<string, unknown> = {
 		text_query: keywordQuery("moonshot", parsed, { phrases: true }),
-		limit: clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+		limit: Math.floor(clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS)),
 		timeout_seconds: timeoutSeconds,
 	};
 	const sites = siteHosts(parsed.sites).slice(0, MAX_SITES);
@@ -52,7 +52,7 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	return body;
 }
 
-/** Map a Web Search Pro response; a result's best passage becomes its snippet. */
+/** Map a Web Search Pro response; a result's best passage becomes its snippet. An empty result list is a 204. */
 export function parseMoonshotSearch(payload: unknown): SearchResponse {
 	const results = asRecord(payload)?.search_results;
 	if (!Array.isArray(results)) {
@@ -76,6 +76,7 @@ export function parseMoonshotSearch(payload: unknown): SearchResponse {
 			...(publishedDate ? { publishedDate } : {}),
 		});
 	}
+	if (sources.length === 0) throw new SearchProviderError("moonshot", "Moonshot search returned no results", 204);
 	return { provider: "moonshot", sources, usage: { searchRequests: 1 }, authMode: "api_key" };
 }
 
@@ -107,11 +108,11 @@ export async function searchMoonshot(params: SearchParams): Promise<SearchRespon
 					new SearchProviderError("moonshot", `Moonshot search error (HTTP ${response.status})`, response.status)
 				);
 			}
+			const raw = await readLimitedText(response, "moonshot", MAX_RESPONSE_BYTES);
 			let payload: unknown;
 			try {
-				payload = JSON.parse(await readLimitedText(response, "moonshot", MAX_RESPONSE_BYTES));
-			} catch (error) {
-				if (error instanceof SearchProviderError) throw error;
+				payload = JSON.parse(raw);
+			} catch {
 				throw new SearchProviderError("moonshot", "Moonshot search returned invalid JSON", 502);
 			}
 			return parseMoonshotSearch(payload);

@@ -4,6 +4,8 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -28,7 +30,7 @@ interface Seen {
 async function run(
 	grounding: WebSearchGrounding,
 	model: { provider: string; id: string; api: Api; baseUrl: string },
-	reply: unknown | (() => Response),
+	reply: unknown | ((init?: RequestInit) => Response),
 	overrides: Partial<SearchParams> = {},
 	key: string | null = KEY,
 ) {
@@ -42,7 +44,7 @@ async function run(
 		seen.url = String(input);
 		seen.headers = new Headers(init?.headers);
 		seen.body = JSON.parse(String(init?.body));
-		return typeof reply === "function" ? (reply as () => Response)() : Response.json(reply);
+		return typeof reply === "function" ? (reply as (init?: RequestInit) => Response)(init) : Response.json(reply);
 	};
 	const provider = await getGroundedSearchProvider(grounding);
 	const selected = buildModel({
@@ -148,6 +150,11 @@ describe("Moonshot Web Search Pro grounding", () => {
 		expect(seen.body?.timeout_seconds).toBe(28);
 	});
 
+	it("sends an integer limit for a fractional result count", async () => {
+		const { seen } = await run("moonshot", model, { search_results: [] }, { numSearchResults: 2.5 });
+		expect(seen.body?.limit).toBe(2);
+	});
+
 	it("falls back to the result snippet when no chunk has text", async () => {
 		const reply = {
 			search_results: [
@@ -161,6 +168,36 @@ describe("Moonshot Web Search Pro grounding", () => {
 	it("rejects a response without a search_results array as a 502", async () => {
 		const { error } = await run("moonshot", model, { results: [] });
 		expect(error).toMatchObject({ provider: "moonshot", status: 502 });
+	});
+
+	it("reports a hard timeout during the body read as a timeout, not invalid JSON", async () => {
+		const stalled = (init?: RequestInit) => {
+			const signal = init?.signal;
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('{"search_results":['));
+					signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+				},
+			});
+			return new Response(body, { headers: { "content-type": "application/json" } });
+		};
+		const { error } = await run("moonshot", model, stalled, { timeoutMs: 50 });
+		expect(error).toMatchObject({ name: "TimeoutError" });
+	});
+
+	it("reports a zero-hit search as no results, not as missing hosted search support", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
+		authStorage.keys.setRuntime("moonshot", KEY);
+		const settings = Settings.isolated();
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings, ignoreLocalModelConfig: true });
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (_input: unknown) =>
+			Response.json({ search_results: [] })) as typeof fetch);
+		const result = await runSearchQuery(
+			{ query: "foo site:example.org", model: "web/hosted" },
+			{ authStorage, modelRegistry, settings, sessionModel: modelRegistry.find("moonshot", "kimi-k3") },
+		);
+		expect(result.details.error).toBe("Moonshot search returned no results");
 	});
 
 	it("reports an HTTP error by status without echoing the server body", async () => {
