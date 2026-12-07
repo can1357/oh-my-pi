@@ -199,6 +199,21 @@ function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, numb
 	return cutoffs;
 }
 
+/** `entries` on the path from the root to `leafId`: the branch a session is on, not its rewound-away ones. */
+function activeBranch(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const branch: SessionEntry[] = [];
+	for (
+		let entry = leafId === null ? undefined : byId.get(leafId);
+		entry;
+		entry = entry.parentId === null ? undefined : byId.get(entry.parentId)
+	) {
+		branch.push(entry);
+		if (branch.length > byId.size) break;
+	}
+	return branch.reverse();
+}
+
 /** Timestamp of a transcript's last entry, in ms, or undefined when it has none. */
 function lastEntryAt(entries: readonly SessionEntry[]): number | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
@@ -234,14 +249,17 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 	});
-	// The active branch: a delivery on a rewound-away branch is not in the parent's context.
+	// Active branches: a delivery on a rewound-away branch is not in its parent's context.
 	const mainEntries = session.sessionManager.getBranch();
 	const cutoffsByJournal = new Map<string, Map<string, number>>();
 	const cutoffsOf = (key: string | null): Map<string, number> => {
 		const journal = key ?? "";
 		let cutoffs = cutoffsByJournal.get(journal);
 		if (!cutoffs) {
-			cutoffs = completedRunCutoffs(key === null ? mainEntries : (subSessions[key]?.entries ?? []));
+			const parent = key === null ? undefined : subSessions[key];
+			cutoffs = completedRunCutoffs(
+				key === null ? mainEntries : activeBranch(parent?.entries ?? [], parent?.leafId ?? null),
+			);
 			cutoffsByJournal.set(journal, cutoffs);
 		}
 		return cutoffs;
