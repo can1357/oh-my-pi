@@ -4926,7 +4926,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planReviewCancel = () => finish(undefined);
 		this.#planReviewPick = choice => model.selectOption(choice);
 		const onClose = dialogOptions?.onClose;
-		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
+		const unregisterSessionChange =
+			pending &&
+			this.session.registerSessionChangeCallback(() => {
+				if (
+					this.#pendingPlanReview === pending &&
+					pending.request.sessionId !== this.sessionManager.getSessionId()
+				) {
+					this.#hidePlanReview(owner);
+				}
+			});
+		this.#planReviewOnHide = () => {
+			unregisterSessionChange?.();
+			onClose?.(picked);
+		};
 		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
 		const model = new PlanReviewModel(
 			planContent,
@@ -5019,7 +5032,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The open plan review awaiting an answer, as `plan_review_requested` reported it: backs `ctx.getPendingPlanReview`. */
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined {
 		const request = this.#pendingPlanReview?.request;
-		return request ? structuredClone(request) : undefined;
+		return request?.sessionId === this.sessionManager.getSessionId() ? structuredClone(request) : undefined;
 	}
 
 	/**
@@ -5455,16 +5468,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		if (!stillCurrent()) return false;
 		this.session.markPlanReferenceSent();
-		// The prompt renderer normalizes whitespace, including interpolated text.
-		// Insert externally approved bytes after rendering the surrounding prompt.
-		const contentMarker = options.externalContent ? crypto.randomUUID() : undefined;
-		const renderedPrompt = prompt.render(planModeApprovedPrompt, {
+		const planModePrompt = prompt.render(planModeApprovedPrompt, {
 			planFilePath: options.planFilePath,
-			planContent: contentMarker ?? planContent,
+			planContent,
 			contextPreserved: options.preserveContext === true,
 			tools: this.session.getEnabledToolNames(),
 		});
-		const planModePrompt = contentMarker ? renderedPrompt.replace(contentMarker, () => planContent) : renderedPrompt;
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
 		this.#hidePlanReview(options.reviewOwner);
@@ -5991,14 +6000,18 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.session.isStreaming || this.session.isCompacting) return false;
 		}
 		const generation = this.#planReviewSessionGeneration;
+		const sessionId = this.sessionManager.getSessionId();
+		const isCurrent = () =>
+			generation === this.#planReviewSessionGeneration && this.sessionManager.getSessionId() === sessionId;
 		const noPlan = "No plan to review yet — write one to a local://<slug>-plan.md file first.";
 		const [planFilePath] = await listPlanFiles(this.#planFileOptions());
+		if (!isCurrent()) return false;
 		if (!planFilePath) {
 			warn(noPlan);
 			return false;
 		}
 		const planContent = await this.#readPlanFile(planFilePath);
-		if (generation !== this.#planReviewSessionGeneration) return false;
+		if (!isCurrent()) return false;
 		if (!planContent?.trim()) {
 			warn(noPlan);
 			return false;
@@ -6017,7 +6030,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 		).then(
 			// Returned without opening: still true when a concurrent open won the race.
-			() => opened.resolve(fromExtension && this.#hasAnswerablePlanReview()),
+			() => opened.resolve(fromExtension && isCurrent() && this.#hasAnswerablePlanReview()),
 			error => {
 				opened.resolve(false);
 				const message = errorMessage(error);
@@ -6029,7 +6042,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** A plan review is open and can still take a remote answer. */
 	#hasAnswerablePlanReview(): boolean {
-		return this.#pendingPlanReview !== undefined && this.#planReviewPick !== undefined;
+		const pending = this.#pendingPlanReview;
+		return pending !== undefined && this.#answerablePlanReview(pending.request.reviewId) !== undefined;
 	}
 
 	/** `abortTurn: false` skips the turn abort (the review is refused if a turn started); `onOpened` runs once open. */
@@ -6255,7 +6269,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		};
 		const extensionRunner = this.session.extensionRunner;
-		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
+		// Report settlement after plan_review_requested is delivered; hiding the picker alone is not settlement.
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,

@@ -2810,6 +2810,8 @@ export class InputController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		};
 
+		if (!this.#isLocalExtensionCommand(text)) this.ctx.cancelHiddenPlanReview();
+
 		if (this.ctx.session.isStreaming) {
 			this.ctx.composer.addToHistory(text, richText);
 			try {

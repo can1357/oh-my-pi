@@ -1034,9 +1034,9 @@ export interface ExtensionContext {
 	 */
 	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: PlanReviewInput): boolean;
 	/** Hide the terminal picker without settling its pending review. `openPlanReview()` restores it. */
-	hidePlanReview?(reviewId: string, status?: string): boolean;
+	hidePlanReview(reviewId: string, status?: string): boolean;
 	/** Read the text a native pick would use, or undefined if this review is no longer answerable. */
-	readPlanReviewContent?(reviewId: string): Promise<string | undefined>;
+	readPlanReviewContent(reviewId: string): Promise<string | undefined>;
 	/**
 	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it
 	 * with `options` re-measured for the currently selected tier, or `undefined`. Lets an extension that
@@ -1741,9 +1741,11 @@ export interface ToolApprovalResolvedEvent {
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
+/** Optional feedback, execution tier or replacement text for a plan-review answer. */
 export interface PlanReviewInput {
 	feedback?: string;
 	role?: string;
+	/** Nonblank plan text to persist and execute verbatim; accepted only on approval. */
 	planContent?: string;
 }
 

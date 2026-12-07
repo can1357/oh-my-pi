@@ -11538,6 +11538,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void this.dispose().finally(() => process.exit(0));
 			},
 			resolvePlanReview: () => false,
+			hidePlanReview: () => false,
+			readPlanReviewContent: async () => undefined,
 			getPendingPlanReview: () => undefined,
 			openPlanReview: async () => false,
 			resolveToolApproval: () => false,
@@ -14298,6 +14300,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
+		// An owned handoff can lose its source while persistence settles. Check before teardown;
+		// once disconnected, finish the transition and let the caller fence any follow-on work.
+		if (ownsSource) await this.sessionManager.flush();
 		if (ownsSource && !ownsSource()) return false;
 
 		const disconnectGeneration = this.#disconnectFromAgent();
@@ -14314,7 +14319,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				if (ownsSource && !ownsSource()) return false;
 				this.#releaseQueuedTtsrReservations();
 				this.agent.reset();
 				this.#prunedTerminalFailure = undefined;
@@ -14328,7 +14332,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				if (ownsSource && !ownsSource()) return false;
 				await this.sessionManager.newSession({
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),

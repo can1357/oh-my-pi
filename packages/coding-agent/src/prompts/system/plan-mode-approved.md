@@ -15,8 +15,7 @@ If `todo` fails: fix payload; retry before continuing.
 </instruction>
 
 <plan path="{{planFilePath}}">
-{{planContent}}
-</plan>
+{{(planContent ~ "\n") | verbatim}}</plan>
 
 <critical>
 Inline plan compressed, expired, or unrecoverable: NEVER stop; read `{{planFilePath}}`.
