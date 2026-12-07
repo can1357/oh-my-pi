@@ -136,6 +136,7 @@ import {
 	type AnthropicStreamEvent,
 	type RawMessagePingEvent,
 	type RawMessageStreamEvent,
+	RESUMPTION_BETA,
 	THINKING_BINDING_CONTROLS_BETA,
 	THINKING_DISPLAY_UPDATES_BETA,
 	type ThinkingDisplay,
@@ -215,6 +216,9 @@ import {
 	messageThreadsBeta,
 	advancedToolUseBeta,
 	cacheTouchBetas,
+	cacheDiagnosisBeta,
+	oauthAuthBeta,
+	parseRejectedAnthropicBetas,
 } from "./anthropic-headers";
 import {
 	CACHE_KEEPALIVE_HEADER,
@@ -279,12 +283,17 @@ const killSwitchBetas: Record<string, true> = {
 };
 
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
-function stripHeaderBetas(headers: Record<string, string>, dropped: Record<string, true>): Record<string, string> {
+function stripHeaderBetas(
+	headers: Record<string, string>,
+	dropped: ReadonlySet<string> | Record<string, true>,
+): Record<string, string> {
 	let stripped: Record<string, string> | undefined;
 	for (const key in headers) {
 		if (key.toLowerCase() !== "anthropic-beta") continue;
 		const betas = normalizeExtraBetas(headers[key]);
-		const kept = betas.filter(beta => dropped[beta] !== true);
+		const kept = betas.filter(beta =>
+			dropped instanceof Set ? !dropped.has(beta) : (dropped as Record<string, true>)[beta] !== true,
+		);
 		if (kept.length === betas.length) continue;
 		stripped ??= { ...headers };
 		if (kept.length === 0) delete stripped[key];
@@ -346,6 +355,8 @@ type AnthropicProviderSessionState = ProviderSessionState & { [K in (typeof LEAR
 	reportedPrefixDroppedThinking: Set<string>;
 	/** Account-scoped message-thread chains per routing session. */
 	threads: AnthropicThreadChains;
+	/** `anthropic-beta` values refused with HTTP 400; withheld on retries and later turns in this session. */
+	rejectedBetas: Set<string>;
 };
 
 function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
@@ -354,6 +365,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 		prefixDroppedThinkingBlocks: new Set(),
 		reportedPrefixDroppedThinking: new Set(),
 		threads: new Map(),
+		rejectedBetas: new Set(),
 		releaseSession: sessionId => {
 			state.threads.delete(sessionId);
 			stopClaudeCacheKeepalive(sessionId);
@@ -363,6 +375,7 @@ function createAnthropicProviderSessionState(): AnthropicProviderSessionState {
 			state.prefixDroppedThinkingBlocks.clear();
 			state.reportedPrefixDroppedThinking.clear();
 			state.threads.clear();
+			state.rejectedBetas.clear();
 		},
 	} as AnthropicProviderSessionState;
 	for (const flag of LEARNED_FLAGS) state[flag] = false;
@@ -670,6 +683,8 @@ export type AnthropicClientOptionsArgs = {
 	resumption?: boolean;
 	/** The request advertises the cache-keepalive beta (OAuth profile). */
 	cacheKeepalive?: boolean;
+	/** `anthropic-beta` values refused with HTTP 400; withheld from built and caller headers. */
+	excludedBetas?: ReadonlySet<string>;
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
@@ -1607,6 +1622,7 @@ const streamAnthropicOnce = (
 			// Agent-loop OAuth replies to the first-party API opt into resumption tokens.
 			let replyResumption = false;
 			let resumptionRejected = providerSessionState?.resumptionDisabled ?? false;
+			const rejectedBetas = new Set<string>(providerSessionState?.rejectedBetas);
 			// A continuation answered: the reply is not one stored thread message.
 			let resumedReply = false;
 			// The request advertised the cache-keepalive beta.
@@ -1743,6 +1759,7 @@ const streamAnthropicOnce = (
 					parentSessionId: options?.parentSessionId,
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
+					excludedBetas: rejectedBetas.size > 0 ? rejectedBetas : undefined,
 				};
 				sentClaudeCodeVersion = getClaudeCodeVersion();
 				const created = createClient(model, clientArgs);
@@ -2064,6 +2081,9 @@ const streamAnthropicOnce = (
 						);
 					}
 				}
+				if (rejectedBetas.has(cacheDiagnosisBeta) && "diagnostics" in params) {
+					delete params.diagnostics;
+				}
 				sentSlow = slowMode?.isActive(slowLane) === true;
 				let perRequestHeaders: Record<string, string> | undefined =
 					umansGatewayWebSearchHeader || injectedClientBetaHeaders || options?.userProfileId || sentSlow
@@ -2079,15 +2099,18 @@ const streamAnthropicOnce = (
 					perRequestHeaders = { ...perRequestHeaders, "x-client-request-id": crypto.randomUUID() };
 				}
 				// Union `beta` with the betas already chosen for this request.
-				const withBeta = (beta: string): Record<string, string> => ({
-					...perRequestHeaders,
-					...mergeAnthropicBetaHeader(
-						perRequestHeaders?.["anthropic-beta"] !== undefined
-							? perRequestHeaders
-							: (clientDefaultHeaders ?? {}),
-						beta,
-					),
-				});
+				const withBeta = (beta: string): Record<string, string> | undefined =>
+					rejectedBetas.has(beta)
+						? perRequestHeaders
+						: {
+								...perRequestHeaders,
+								...mergeAnthropicBetaHeader(
+									perRequestHeaders?.["anthropic-beta"] !== undefined
+										? perRequestHeaders
+										: (clientDefaultHeaders ?? {}),
+									beta,
+								),
+							};
 				if (usingFallbackCredit && options?.fallbackCreditRedemption?.betaHeader) {
 					const rawBetas = options.fallbackCreditRedemption.betaHeader
 						.split(",")
@@ -2807,6 +2830,28 @@ const streamAnthropicOnce = (
 						await replay("forfeit");
 						continue;
 					}
+					if (beforeContent && AIError.status(streamFailure) === 400) {
+						const rejected = parseRejectedAnthropicBetas(streamFailureMessage).filter(
+							beta => beta !== oauthAuthBeta && !rejectedBetas.has(beta),
+						);
+						if (rejected.length > 0) {
+							for (const beta of rejected) {
+								rejectedBetas.add(beta);
+								providerSessionState?.rejectedBetas.add(beta);
+							}
+							if (rejected.includes(RESUMPTION_BETA)) {
+								if (providerSessionState) providerSessionState.resumptionDisabled = true;
+								resumptionRejected = true;
+							}
+							logger.warn("anthropic: endpoint rejected anthropic-beta value(s), retrying without them", {
+								...modelError,
+								rejectedBetas: rejected,
+							});
+							({ client, isOAuthToken } = resolveClient());
+							await replay("fresh", "keepTransformations");
+							continue;
+						}
+					}
 					if (replyResumption && beforeContent && isResumptionRejection(streamFailure)) {
 						logger.warn("anthropic: endpoint rejected reply resumption, retrying without it", modelError);
 						if (providerSessionState) providerSessionState.resumptionDisabled = true;
@@ -3177,6 +3222,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		sessionId,
 		parentSessionId,
 		dropPromptCacheBetas = false,
+		excludedBetas,
 		copilotCacheKey,
 		copilotCacheSnapshot,
 	} = args;
@@ -3260,35 +3306,46 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const cacheStrippedHeaders = dropPromptCacheBetas
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
+	const killSwitchStrippedHeaders = experimentalBetasDisabled(model)
+		? stripHeaderBetas(cacheStrippedHeaders, killSwitchBetas)
+		: cacheStrippedHeaders;
+	const filteredModelHeaders = excludedBetas?.size
+		? stripHeaderBetas(killSwitchStrippedHeaders, excludedBetas)
+		: killSwitchStrippedHeaders;
+	const filteredExtraBetas = excludedBetas?.size
+		? betaFeatures.filter(beta => !excludedBetas.has(beta))
+		: betaFeatures;
+	const claudeCodeBetas = oauthToken
+		? buildClaudeCodeBetas({
+				agentRequest: hasTools || thinkingEnabled,
+				thinkingRequest: thinkingEnabled,
+				disableStrictTools,
+				supportsContextManagement: compat.supportsContextManagement,
+				supportsPerMessageEffort: compat.supportsPerMessageEffort,
+				supportsMidConversationToolChanges: compat.supportsMidConversationToolChanges,
+				supportsTurnScopedSystem: compat.supportsTurnScopedSystem,
+				supportsThinkingBindingControls: compat.supportsThinkingBindingControls,
+				resumption,
+				cacheKeepalive,
+				extendedCacheTtl,
+				dropPromptCacheBetas,
+			})
+		: [];
+	const filteredClaudeCodeBetas = excludedBetas?.size
+		? claudeCodeBetas.filter(beta => !excludedBetas.has(beta))
+		: claudeCodeBetas;
 	const defaultHeaders = buildAnthropicHeaders({
 		apiKey,
 		baseUrl,
 		isOAuth: oauthToken,
 		omitClaudeCodeAppHeaders,
-		extraBetas: betaFeatures,
+		extraBetas: filteredExtraBetas,
 		stream,
-		modelHeaders: experimentalBetasDisabled(model)
-			? stripHeaderBetas(cacheStrippedHeaders, killSwitchBetas)
-			: cacheStrippedHeaders,
+		modelHeaders: filteredModelHeaders,
 		isCloudflareAiGateway: model.provider === "cloudflare-ai-gateway",
 		allowAnthropicHeaderOverrides: compat.allowAnthropicHeaderOverrides,
 		claudeCodeSessionId: sessionId,
-		claudeCodeBetas: oauthToken
-			? buildClaudeCodeBetas({
-					agentRequest: hasTools || thinkingEnabled,
-					thinkingRequest: thinkingEnabled,
-					disableStrictTools,
-					supportsContextManagement: compat.supportsContextManagement,
-					supportsPerMessageEffort: compat.supportsPerMessageEffort,
-					supportsMidConversationToolChanges: compat.supportsMidConversationToolChanges,
-					supportsTurnScopedSystem: compat.supportsTurnScopedSystem,
-					supportsThinkingBindingControls: compat.supportsThinkingBindingControls,
-					resumption,
-					cacheKeepalive,
-					extendedCacheTtl,
-					dropPromptCacheBetas,
-				})
-			: [],
+		claudeCodeBetas: filteredClaudeCodeBetas,
 		claudeCodeTurn: oauthToken ? claudeCodeTurn : undefined,
 	});
 	applyInferenceHeaders(defaultHeaders, {

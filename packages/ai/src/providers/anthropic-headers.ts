@@ -56,7 +56,7 @@ export function mergeAnthropicBetaHeader(callerHeaders: Record<string, string>, 
 	return { "anthropic-beta": beta };
 }
 const claudeCodeBeta = "claude-code-20250219";
-const oauthAuthBeta = "oauth-2025-04-20";
+export const oauthAuthBeta = "oauth-2025-04-20";
 export const midConversationSystemClearAtBeta = "mid-conversation-system-clear-at-2026-08-21";
 export const midConversationToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
 /** Gates per-message `output_config`: the documented name, sent everywhere but the OAuth profile. */
@@ -452,4 +452,24 @@ export function normalizeExtraBetas(betas?: string[] | string): string[] {
 	if (!betas) return [];
 	const raw = Array.isArray(betas) ? betas : betas.split(",");
 	return raw.map(beta => beta.trim()).filter(beta => beta.length > 0);
+}
+
+/**
+ * Parse rejected `anthropic-beta` values from an Anthropic HTTP 400 message, e.g.:
+ * `Unexpected value(s) \`resumption-2026-10-08\`, \`tool-provenance-2026-10-26\` for the \`anthropic-beta\` header.`
+ * Returns an empty array when the error is not a rejected-beta 400.
+ */
+export function parseRejectedAnthropicBetas(errorMessage: string): string[] {
+	const match = errorMessage.match(/Unexpected value\(s\)\s+(.+?)\s+for the [`'"]anthropic-beta[`'"] header/i);
+	if (!match?.[1]) return [];
+	const seen = new Set<string>();
+	const betas: string[] = [];
+	for (const token of match[1].matchAll(/[`']([A-Za-z0-9._-]+)[`']/g)) {
+		const value = token[1];
+		if (value && !seen.has(value)) {
+			seen.add(value);
+			betas.push(value);
+		}
+	}
+	return betas;
 }
