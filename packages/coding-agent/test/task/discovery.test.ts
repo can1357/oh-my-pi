@@ -15,10 +15,18 @@ import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAgentFileCache } from "@oh-my-pi/pi-coding-agent/task/discovery-cache";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-function markdown(name: string, description: string, body: string, model?: string, tools?: string): string {
+function markdown(
+	name: string,
+	description: string,
+	body: string,
+	model?: string,
+	tools?: string,
+	skills?: string,
+): string {
 	const fields = [`name: ${name}`, `description: ${description}`];
 	if (model) fields.push(`model: ${model}`);
 	if (tools) fields.push(`tools: ${tools}`);
+	if (skills) fields.push(`skills: ${skills}`);
 	return ["---", ...fields, "---", body].join("\n");
 }
 
@@ -60,11 +68,12 @@ async function writeOmpMarketplacePlugin(
 		model: string;
 		manifest: "omp" | "claude" | "both" | "none";
 		tools?: string;
+		skills?: string;
 	},
 ): Promise<void> {
 	const pluginRoot = path.join(home, "marketplace-cache", options.agentName);
-	const { agentName, manifest, model, tools } = options;
-	await writeAgent(pluginRoot, agentName, markdown(agentName, "Plugin probe.", "body", model, tools));
+	const { agentName, manifest, model, tools, skills } = options;
+	await writeAgent(pluginRoot, agentName, markdown(agentName, "Plugin probe.", "body", model, tools, skills));
 	for (const dialect of ["omp", "claude"]) {
 		if (manifest === dialect || manifest === "both") {
 			await Bun.write(
@@ -142,6 +151,17 @@ describe("discoverAgents", () => {
 			expect(await warm.load(file, "project")).toEqual(original);
 			expect(parse).not.toHaveBeenCalled();
 
+			// The cache signature includes ctimeNs. The same-size edit only shows up
+			// through ctime, so wait until the clock has ticked past the ctime baked
+			// into the persisted signature before making the edit.
+			const signedStat = await fs.stat(file, { bigint: true });
+			for (let i = 0; i < 500; i++) {
+				await fs.utimes(file, mtime, mtime);
+				if ((await fs.stat(file, { bigint: true })).ctimeNs !== signedStat.ctimeNs) break;
+				await Bun.sleep(2);
+			}
+			expect((await fs.stat(file, { bigint: true })).ctimeNs).not.toBe(signedStat.ctimeNs);
+
 			await Bun.write(file, OMP_AGENT_MD.replace("You are", "You use"));
 			await fs.utimes(file, mtime, mtime);
 			const edited = createAgentFileCache(snapshot);
@@ -202,6 +222,29 @@ describe("discoverAgents", () => {
 		expect(collide?.filePath).toBe(path.join(cliExt, "agents", "collide.md"));
 	});
 
+	// An extension package keeps the OMP dialect, but Claude Code's `skills` preloads skills rather than limiting them,
+	// so a package whose manifest declares the Claude format drops it as a Claude plugin root does.
+	test.each([
+		{ manifest: "none", expectedSkills: ["alpha", "review-*"] },
+		{ manifest: "claude", expectedSkills: undefined },
+	] as const)("an extension package's agent keeps `skills` unless its manifest is Claude's ($manifest)", async row => {
+		const ext = path.join(tempHome, "skills-ext");
+		await writeAgent(
+			ext,
+			"ext-probe",
+			markdown("ext-probe", "Extension probe.", "body", undefined, undefined, "alpha, review-*"),
+		);
+		if (row.manifest === "claude") {
+			await Bun.write(path.join(ext, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "skills-ext" }));
+		}
+		injectOmpExtensionCliRoots([ext], tempHome, projectDir);
+
+		const { agents } = await discoverAgents(projectDir, tempHome);
+		const found = agents.find(agent => agent.name === "ext-probe");
+		if (!found) throw new Error("Expected extension package agent");
+		expect(found.skills).toEqual(row.expectedSkills && [...row.expectedSkills]);
+	});
+
 	test("explicit-only CLI roots expose only explicitly named package agents", async () => {
 		const staleExt = path.join(tempHome, "stale-ext");
 		const explicitExt = path.join(tempHome, "explicit-ext");
@@ -243,20 +286,24 @@ describe("discoverAgents", () => {
 	});
 
 	// omp-installed marketplace plugins use their manifest dialect, not the install origin (#12028, #12031).
+	// Claude Code's `skills` preloads skills rather than limiting them, so only the Claude dialect drops it.
 	const requestedTools = "Read, WebFetch, TodoWrite, AskUserQuestion, MultiEdit, Agent";
+	const skillsAllowlist = ["alpha", "review-*"];
 	test.each([
-		{ manifest: "none", expectedModel: ["@advisor", "@smol"] },
-		{ manifest: "both", expectedModel: ["@advisor", "@smol"] },
+		{ manifest: "none", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
+		{ manifest: "both", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
 		{
 			manifest: "claude",
 			expectedModel: undefined,
 			expectedTools: ["read", "todo", "ask", "edit", "task"],
 			spawns: "*",
+			expectedSkills: undefined,
 		},
 		{
 			manifest: "omp",
 			expectedModel: ["@advisor", "@smol"],
 			expectedTools: ["read", "WebFetch", "TodoWrite", "AskUserQuestion", "MultiEdit", "Agent"],
+			expectedSkills: skillsAllowlist,
 		},
 	] as const)("applies the marketplace agent dialect for $manifest", async row => {
 		enableProvider("claude-plugins");
@@ -265,11 +312,13 @@ describe("discoverAgents", () => {
 			manifest: row.manifest,
 			model: row.manifest === "claude" ? "sonnet" : '["@advisor", "@smol"]',
 			tools: "expectedTools" in row ? requestedTools : undefined,
+			skills: skillsAllowlist.join(", "),
 		});
 		const { agents } = await discoverAgents(projectDir, tempHome);
 		const found = agents.find(agent => agent.name === "probe");
 		if (!found) throw new Error("Expected marketplace agent");
 		expect(found.model).toEqual(row.expectedModel && [...row.expectedModel]);
+		expect(found.skills).toEqual(row.expectedSkills);
 		if (row.expectedTools) {
 			expect(found.tools).toEqual([...row.expectedTools]);
 			expect(found.spawns).toBe("spawns" in row ? row.spawns : undefined);

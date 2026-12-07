@@ -136,8 +136,8 @@ class FakeInput {
 	setTitle() {}
 	setMouse() {}
 	refreshAppearance() {}
-	keyboardScreenModes() {
-		return { enterAlt: "", leaveAltBefore: "", leaveAltAfter: "" };
+	switchScreen() {
+		return { before: "", after: "" };
 	}
 	async queryCursor() {
 		return { row: 0, col: 0 };

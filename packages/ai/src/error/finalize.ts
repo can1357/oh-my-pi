@@ -4,7 +4,15 @@ import type { AbortSourceTracker } from "../utils/abort";
 import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
 import { AbortError, callerAbortReason, isBareAbortReason } from "./abort";
 import { classify, classifyMessage, create, Flag, is, status } from "./flags";
+import {
+	type CapturedHttpErrorResponse,
+	type RawHttpRequestDump,
+	stripRawHttpRequestDiagnostics,
+} from "../utils/http-inspector";
+import { stripRetryAfterHint } from "../utils/retry-after";
+import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
 import { formatMessage } from "./format";
+import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -33,7 +41,13 @@ export interface FinalizeResult {
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
 	/** User-facing message: a local or caller abort reason, generic text for a bare caller abort, else from {@link formatMessage}. */
+	/**
+	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
+	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
+	 */
 	message: string;
+	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
+	modelScoped: boolean;
 }
 
 function safeStatus(error: unknown): number | undefined {
@@ -112,6 +126,17 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = aborted ? (callerReason ?? "Request was aborted") : safeErrorText(error);
 	}
+	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
+	const withoutDump = stripRawHttpRequestDiagnostics(message);
+	const cause = stripRetryAfterHint(withoutDump);
+	let blankUsageLimit = false;
+	if (!cause.trim()) {
+		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
+		// throttle, which stays transient like a worded 429.
+		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
+		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
+		message = `${description}${message.slice(cause.length)}`;
+	}
 
 	const errorStatus =
 		aborted && isCallerCancellationError(error, callerError, callerReason, bareAbort) ? undefined : safeStatus(error);
@@ -157,9 +182,39 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	}
 
 	return {
-		id,
+		id: blankUsageLimit ? addFlag(id, Flag.UsageLimit) : id,
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
+		modelScoped: isModelScopedLimit(error),
 	};
+}
+
+/**
+ * Cause text for a failure that formats to nothing: an `Error` with an empty
+ * message, an error frame without a payload, or a thrown `undefined`. Names the
+ * provider and whatever the error still carries (HTTP status, error code or
+ * type, its cause's message), else the kind of value thrown. A blank usage-limit
+ * status names only the status, in a form `isOpaqueStatusBody` still reads as
+ * opaque, so text-based usage and billing checks keep their verdict.
+ */
+function describeBlankError(
+	error: unknown,
+	provider: string | undefined,
+	httpStatus: number | undefined,
+	usageLimit: boolean,
+): string {
+	const prefix = `${provider ?? "Provider"} request failed:`;
+	if (usageLimit) return `${prefix} HTTP ${httpStatus} (no body)`;
+	const details: string[] = [];
+	if (httpStatus !== undefined) details.push(`HTTP ${httpStatus}`);
+	if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && error.code) {
+		details.push(error.code);
+	}
+	const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message.trim() : "";
+	if (cause) details.push(cause);
+	if (details.length === 0) {
+		details.push(error instanceof Error ? `${error.name} without a message` : `${String(error)} thrown`);
+	}
+	return `${prefix} ${details.join(", ")}`;
 }

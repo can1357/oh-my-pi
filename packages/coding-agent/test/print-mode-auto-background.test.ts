@@ -111,7 +111,7 @@ describe("print mode bash auto-background", () => {
 		async ({ settings, extraArgs }) => {
 			const { exitCode, toolResult } = await runSlowBashCall(settings, [...extraArgs, "--max-time", "30s"]);
 			expect(exitCode).toBe(0);
-			expect(toolResult).toContain("[backgrounded as bg_1");
+			expect(toolResult).toContain("[backgrounded as sleep");
 		},
 		60_000,
 	);

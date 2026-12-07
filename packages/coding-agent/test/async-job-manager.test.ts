@@ -384,6 +384,35 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
 	});
 
+	test("names who holds the running slots when the job limit refuses a job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "main-a", hold, { ownerId: "Main" });
+		manager.register("task", "main-b", hold, { ownerId: "Main" });
+		for (let i = 0; i < 9; i++) manager.register("bash", `job${i}`, hold, { ownerId: `Agent${i}` });
+		manager.register("bash", "ownerless", hold);
+
+		expect(() => manager.register("bash", "over", async () => "over", { ownerId: "Main" })).toThrow(
+			`Background job limit reached (12). Running: "Main" 2, ${Array.from({ length: 7 }, (_, i) => `"Agent${i}" 1`).join(", ")}, 2 more; 1 without an owner. Wait for running jobs to finish or cancel one.`,
+		);
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
+	test("counts only the ownerless jobs when no running job has an owner", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "a", hold);
+		manager.register("bash", "b", hold);
+		expect(() => manager.register("bash", "c", async () => "c")).toThrow("Running: 2 without an owner. Wait");
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
 	test("evicts completed jobs after retention period", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");
@@ -395,14 +424,14 @@ describe("AsyncJobManager", () => {
 
 	test("never recycles auto ids after settled jobs are evicted", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 0, onJobComplete: async () => {} });
-		const first = manager.register("bash", "first", async () => "one");
-		const second = manager.register("bash", "second", async () => "two");
+		const first = manager.register("bash", "cargo test", async () => "one");
+		const second = manager.register("bash", "cargo test", async () => "two");
 		await manager.waitForAll();
 		expect(manager.getJob(first)).toBeUndefined();
 		expect(manager.getJob(second)).toBeUndefined();
 
-		const third = manager.register("bash", "third", async () => "three");
-		expect([first, second, third]).toEqual(["bg_1", "bg_2", "bg_3"]);
+		const third = manager.register("bash", "cargo test", async () => "three");
+		expect([first, second, third]).toEqual(["cargo-test", "cargo-test-2", "cargo-test-3"]);
 		await manager.dispose();
 	});
 
@@ -411,7 +440,7 @@ describe("AsyncJobManager", () => {
 
 		// Released before its body settles (the foreground waiter wins the race).
 		const pending = Promise.withResolvers<string>();
-		const racing = manager.register("bash", "racing foreground", () => pending.promise, { foreground: true });
+		const racing = manager.register("bash", "cargo build", () => pending.promise, { foreground: true });
 		expect(manager.getAllJobs()).toEqual([]);
 		expect(manager.getRunningJobs()).toEqual([]);
 		manager.releaseForegroundJob(racing);
@@ -419,8 +448,8 @@ describe("AsyncJobManager", () => {
 		await manager.waitForAll();
 		expect(manager.getJob(racing)).toBeUndefined();
 
-		// Settled before promotion: stays hidden until promoted, then delivers once.
-		const promoted = manager.register("bash", "promoted", async () => "slow", { foreground: true });
+		// Settled before promotion: reuses the unexposed foreground slug, stays hidden until promoted, then delivers once.
+		const promoted = manager.register("bash", "cargo build", async () => "slow", { foreground: true });
 		expect(promoted).toBe(racing);
 		await manager.waitForAll();
 		expect(manager.getRecentJobs()).toEqual([]);
@@ -565,6 +594,24 @@ describe("AsyncJobManager", () => {
 		expect(await manager.dispose({ timeoutMs: 25 })).toBe(false);
 		expect(manager.getAllJobs()).toHaveLength(0);
 		expect(manager.hasPendingDeliveries()).toBe(false);
+	});
+
+	test("filters evicted jobs by an explicitly undefined owner", () => {
+		const manager = new AsyncJobManager({});
+		manager.publishCompleted("task", "unowned", { text: "done" }, { id: "unowned" });
+		manager.publishCompleted("task", "owned", { text: "done" }, { id: "owned", ownerId: "Main" });
+		manager.evictCompletedJobs();
+
+		expect(manager.getEvictedJob("unowned", { ownerId: undefined })?.id).toBe("unowned");
+		expect(manager.getEvictedJob("owned", { ownerId: undefined })).toBeUndefined();
+		expect(manager.getEvictedJobs({ ownerId: undefined }).map(record => record.id)).toEqual(["unowned"]);
+		expect(manager.getEvictedJob("owned", { ownerId: "Main" })?.id).toBe("owned");
+		expect(
+			manager
+				.getEvictedJobs()
+				.map(record => record.id)
+				.sort(),
+		).toEqual(["owned", "unowned"]);
 	});
 
 	test("starts queued deliveries while an earlier sink receipt is pending", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
+import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
 import { FakeClock } from "./fake-clock";
@@ -98,7 +99,7 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([true, false]);
 		const out = h.out();
 		expect(out.startsWith("\x1b[?2004h\x1b[?1l\x1b>\x1b7\x1b[?7l\x1b[8m")).toBe(true);
-		const modes = [2026, 2048, 2031, 2004, 1010, 1011].map(mode => `\x1b[?${mode}$p`);
+		const modes = [2026, 2048, 2031, 2004, 1010, 1011, 1007].map(mode => `\x1b[?${mode}$p`);
 		for (const probe of ["\x1b[?u\x1b[c", "\x1b]11;?\x07\x1b[c", "\x1b[>0q", "\x1b[16t", "\x1b[?2;1;0S", ...modes]) {
 			expect(out).toContain(probe);
 		}
@@ -145,6 +146,13 @@ describe("ProcessTerminalInput lifecycle", () => {
 		const live = await started();
 		live.stdin.rawError = Object.assign(new Error("boom"), { code: "EPERM" });
 		expect(() => live.input.stop()).toThrow("boom");
+		// Bun throws codeless errors that name only the errno (#21755).
+		const codeless = await started();
+		codeless.stdin.rawError = new Error(`setRawMode failed with errno: ${os.constants.errno.EBADF}`);
+		await codeless.input.stop();
+		const codelessLive = await started();
+		codelessLive.stdin.rawError = new Error(`setRawMode failed with errno: ${os.constants.errno.EINVAL}`);
+		expect(() => codelessLive.input.stop()).toThrow("setRawMode failed");
 	});
 
 	it("restores the terminal, DEC 2027 included, on process exit while running", () => {
@@ -223,20 +231,55 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 		const enterAlt = fallback ? "\x1b[>4;2m" : "";
 		expect(h.out().includes("\x1b[>4;2m")).toBe(fallback);
 		expect(h.input.capabilities.kittyKeyboard).toBe(false);
-		expect(h.input.keyboardScreenModes()).toEqual({ enterAlt, leaveAltBefore: "", leaveAltAfter: "" });
+		expect(h.input.switchScreen(true)).toEqual({ before: "", after: enterAlt });
+		expect(h.input.switchScreen(false)).toEqual({ before: "", after: "" });
 	});
 
 	it("gives the writer per-screen kitty bytes and pops the single push on stop", async () => {
 		const h = begin();
 		h.feed("\x1b[?1u", DA1, DA1, DA1);
-		expect(h.input.keyboardScreenModes()).toEqual({
-			enterAlt: "\x1b[>5u",
-			leaveAltBefore: "\x1b[<u",
-			leaveAltAfter: "\x1b[=5;1u",
-		});
+		expect(h.input.switchScreen(true)).toEqual({ before: "", after: "\x1b[>5u" });
+		expect(h.input.switchScreen(false)).toEqual({ before: "\x1b[<u", after: "\x1b[=5;1u" });
 		await h.input.stop();
 		expect(h.writes.filter(write => write.includes("\x1b[>5u"))).toHaveLength(1);
 		expect(h.out().match(/\x1b\[<u/g)).toHaveLength(1);
+	});
+
+	it.each([
+		// iTerm2's default: reset. Its OSC 133;A prompt marks reset it again, so every alt entry and mouse-off there re-asserts.
+		["reset", 2, true],
+		// The user's own setting: never touched, never switched off on exit.
+		["already set", 1, false],
+	])("alternate scroll reported %s is set only while the alternate screen is up", async (_name, status, owned) => {
+		const on = "\x1b[?1007h";
+		const off = "\x1b[?1007l";
+		const h = await started();
+		h.input.setMouse("any");
+		h.writes.length = 0;
+		h.bytes(`\x1b[?1007;${status}$y`);
+		h.input.setMouse("off");
+		// Normal screen: some terminals (Kaku) honor 1007 there too, turning the wheel into arrow keys.
+		expect(h.out()).not.toContain(on);
+		expect(h.input.switchScreen(true).after.includes(on)).toBe(owned);
+		h.input.setMouse("any");
+		h.writes.length = 0;
+		h.input.setMouse("off");
+		expect(h.out().includes(on)).toBe(owned);
+		expect(h.input.switchScreen(false).before.includes(off)).toBe(owned);
+		h.input.setMouse("any");
+		h.writes.length = 0;
+		h.input.setMouse("off");
+		expect(h.out()).not.toContain(on);
+		await h.input.stop();
+		expect(h.out().includes(off)).toBe(owned);
+	});
+
+	it("sets alternate scroll when its reset report lands while the alternate screen is up", async () => {
+		const h = await started();
+		h.input.switchScreen(true);
+		h.writes.length = 0;
+		h.bytes("\x1b[?1007;2$y");
+		expect(h.out()).toBe("\x1b[?1007h");
 	});
 
 	it("enables win32-input-mode on a native console and decodes its key records", async () => {
@@ -322,7 +365,7 @@ describe("ProcessTerminalInput probe replies", () => {
 		const done = h.input.start();
 		h.bytes("\x1b[?5u");
 		h.bytes("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\");
-		h.bytes("\x1b[?2026;2$y\x1b[?2048;2$y\x1b[?2031;2$y\x1b[?2004;2$y\x1b[?1010;1$y\x1b[?1011;2$y");
+		h.bytes("\x1b[?2026;2$y\x1b[?2048;2$y\x1b[?2031;2$y\x1b[?2004;2$y\x1b[?1010;1$y\x1b[?1011;2$y\x1b[?1007;2$y");
 		h.bytes("\x1bP>|kitty(0.39.1)\x1b\\");
 		h.bytes("\x1b[6;18;9t");
 		h.bytes("\x1b_Gi=31;OK\x1b\\");
@@ -342,11 +385,13 @@ describe("ProcessTerminalInput probe replies", () => {
 		});
 		expect(h.input.identity.version).toBe("kitty(0.39.1)");
 		const out = h.out();
+		// Alternate scroll reset (iTerm2's default): owned, but set only on alternate-screen entry.
 		for (const mode of ["\x1b[?2048h", "\x1b[?2031h", "\x1b[?1010l"]) expect(out).toContain(mode);
+		expect(out).not.toContain("\x1b[?1007h");
 		expect(out).not.toContain("\x1b[?1011l");
 		h.writes.length = 0;
 		await h.input.stop();
-		for (const mode of ["\x1b[?2048l", "\x1b[?2031l", "\x1b[?1010h"]) expect(h.out()).toContain(mode);
+		for (const mode of ["\x1b[?2048l", "\x1b[?2031l", "\x1b[?1010h", "\x1b[?1007l"]) expect(h.out()).toContain(mode);
 	});
 
 	it("queues an appearance refresh behind the in-flight query until its sentinel or expiry", () => {
@@ -688,6 +733,47 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls).toEqual(["enable", "restore:7"]);
 	});
 
+	it("reads a VT console through its batch reader instead of stdin, resizes included, until stop", async () => {
+		const calls: string[] = [];
+		let deliver: ((text: string) => void) | undefined;
+		let resize: ((columns: number, rows: number) => void) | undefined;
+		let fail: ((reason: string) => void) | undefined;
+		const consoleMode = (vt: boolean): ProcessInputOptions["consoleMode"] => ({
+			enable: () => (vt ? 7 : null),
+			restore: mode => calls.push(`restore:${mode}`),
+			read: (onText, onResize, onFail) => {
+				calls.push("read");
+				deliver = onText;
+				resize = onResize;
+				fail = onFail;
+				return () => calls.push("stop");
+			},
+		});
+		const h = setup({ platform: "win32", nativeWindowsConsole: true, consoleMode: consoleMode(true) });
+		const done = h.input.start();
+		// stdin is never read: libuv would take the console's records from the batch reader.
+		expect(h.stdin.paused).toBe(true);
+		deliver!(`${DA1}${DA1}${DA1}`);
+		await done;
+		deliver!("a\x1b[A");
+		expect(h.ids()).toEqual(["a", "up"]);
+		resize!(90, 20);
+		expect(h.resizes).toEqual([[90, 20]]);
+		// A reader that dies on a failed console read disconnects, as a failed stdin would.
+		const disconnects: string[] = [];
+		h.input.onDisconnect(reason => disconnects.push(reason));
+		fail!("reading console input failed");
+		expect(disconnects).toEqual(["stdin failed"]);
+		await h.input.stop();
+		expect(calls).toEqual(["read", "stop", "restore:7"]);
+
+		// A console that refuses VT input reports keys without their sequences: stdin reads it.
+		calls.length = 0;
+		const plain = await started({ platform: "win32", nativeWindowsConsole: true, consoleMode: consoleMode(false) });
+		expect(calls).toEqual([]);
+		expect(plain.stdin.paused).toBe(false);
+	});
+
 	it("applies an in-band resize body whose terminator comes late, without typing the `t`", async () => {
 		const h = await started();
 		h.feed("\x1b[48;40;120;800;1200");
@@ -738,7 +824,7 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls.at(-1)).toBe("set-option -pu -t %3 allow-set-title");
 	});
 
-	it("registers the bundled icons over the Glyph Protocol and records the confirmation", async () => {
+	it("registers the bundled icons over the Glyph Protocol and reports the late confirmation", async () => {
 		const h = setup();
 		const done = h.input.start();
 		expect(h.out()).toContain("\x1b_25a1;s\x1b\\");
@@ -746,9 +832,12 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.out()).toContain("\x1b_25a1;r;cp=");
 		expect(h.out()).toContain("\x1b_25a1;q;cp=f0d57\x1b\\\x1b[c");
 		h.settle();
-		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
 		await done;
-		expect(h.input.identity.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(false);
+		// The confirmation answers a probe sent after the startup batch: listeners hear it.
+		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
+		expect(h.capabilities.at(-1)?.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(true);
 		expect(h.received).toEqual([]);
 		expect(begin({ env: TMUX }).out()).not.toContain("\x1b_25a1;");
 		expect(begin({ env: { PI_NO_GLYPH_PROTOCOL: "1" } }).out()).not.toContain("\x1b_25a1;");

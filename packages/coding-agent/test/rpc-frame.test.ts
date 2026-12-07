@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import {
 	encodeRpcFrame,
 	MAX_RPC_FRAME_BYTES,
@@ -59,9 +60,9 @@ describe("RPC frame encoding", () => {
 		}
 	});
 
-	it("encodes a message_update sharing its snapshot exactly like JSON.stringify", () => {
-		const tricky = "replace $& and $1 and $$ then \u2028 line \u2029 sep";
-		// 2 blocks stays on plain JSON.stringify; 32 small blocks takes the serialize-once path.
+	it("encodes a message_update sharing its snapshot exactly like stringifyJsonLine, one line that round-trips", () => {
+		const tricky = "replace $& and $1 and $$ then \u2028 line \u2029 sep \u0085 nel";
+		// 2 blocks stays on one whole-frame stringify; 32 small blocks takes the serialize-once path.
 		for (const blockCount of [2, 32]) {
 			const message = {
 				role: "assistant",
@@ -79,7 +80,9 @@ describe("RPC frame encoding", () => {
 				{ type: "message_update", message, assistantMessageEvent: event },
 				{ assistantMessageEvent: event, type: "message_update", trailing: tricky, message },
 			]) {
-				const expected = `${JSON.stringify(frame)}\n`;
+				const expected = `${stringifyJsonLine(frame)}\n`;
+				expect(expected.slice(0, -1)).not.toMatch(/[\n\r\u0085\u2028\u2029]/);
+				expect(JSON.parse(expected)).toEqual(JSON.parse(JSON.stringify(frame)));
 				expect(encodeRpcFrame(frame)).toBe(expected);
 				for (const version of [1, 2] as const) expect(streamingEncoder(version).encode(frame)).toBe(expected);
 			}
