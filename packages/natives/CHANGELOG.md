@@ -6,6 +6,10 @@
 
 - Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text
 - Fixed the built-in `touch`, `mkdir` and `rm` printing a fixed text, such as `Already exists`, in place of the system's own for an OS error ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the bash tool's built-in `grep`, `sed` and `nl` taking a back-reference to a group closed in another alternative of the pattern, such as `\1` in `\(a\)\|\(b\)\1` or in `(a)|(b)\1`: `grep` and `sed` now refuse it with `Invalid back reference`, as GNU grep and sed do, and `nl -bp`, `-hp` and `-fp` refuse such a pattern, as GNU nl does ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar))
+- Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels ([#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.7] - 2026-12-06
 
@@ -27,10 +31,6 @@
 - Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
-- Fixed the bash tool's built-in `grep`, `sed` and `nl` taking a back-reference to a group closed in another alternative of the pattern, such as `\1` in `\(a\)\|\(b\)\1` or in `(a)|(b)\1`: `grep` and `sed` now refuse it with `Invalid back reference`, as GNU grep and sed do, and `nl -bp`, `-hp` and `-fp` refuse such a pattern, as GNU nl does ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar))
-- Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels ([#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
