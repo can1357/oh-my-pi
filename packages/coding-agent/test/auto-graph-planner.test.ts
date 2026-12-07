@@ -112,7 +112,7 @@ describe("local guess", () => {
 		expect(planChart(intervals)?.kind).toBe("range");
 	});
 
-	it("does not compute a before/after factor from the first numbers of slash lists", () => {
+	it("preserves before/after factors for repeat measurements of the same quantity", () => {
 		const table = analyzeTable(
 			["Case", "Before", "Now"],
 			[
@@ -121,7 +121,8 @@ describe("local guess", () => {
 				["Backreference", "106 / 17", "132 / 2"],
 			],
 		);
-		expect(buildChart(table, { kind: "change", label: 0, series: [1, 2], transpose: false })).toBeUndefined();
+		const spec = buildChart(table, { kind: "change", label: 0, series: [1, 2], transpose: false });
+		expect(spec?.series[0]?.points.map(point => point?.value)).toEqual([4190 / 5939, 505 / 1883, 132 / 106]);
 	});
 
 	it("omits a change chart if most rows have no comparable pair and only two changes can be plotted", () => {

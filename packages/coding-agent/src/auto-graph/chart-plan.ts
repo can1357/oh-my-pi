@@ -3346,7 +3346,7 @@ function beforeAfter(table: TableAnalysis, columns: readonly TableColumn[]): Tab
 		const start = from!.cells[row];
 		if (!to) return isNumber(start) && start.to !== undefined ? [[start.value, start.to]] : [];
 		const end = to.cells[row];
-		return isScalar(start) && isScalar(end) && start.dim === end.dim ? [[start.value, end.value]] : [];
+		return isNumber(start) && isNumber(end) ? [[start.value, end.value]] : [];
 	});
 	const positive = moves.flat().filter(value => value > 0);
 	const spread = positive.length >= 4 ? Math.max(...positive) / Math.min(...positive) : 1;
@@ -3386,7 +3386,7 @@ function againstBaseline(
 	const grid = columns.map(column =>
 		table.rows.map(row => {
 			const cell = column.cells[row];
-			return isScalar(cell) && cell.value > 0 ? cell.value : Number.NaN;
+			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
 		}),
 	);
 	if (pairSpread(grid) < ROW_SPREAD) return undefined;
@@ -4994,7 +4994,7 @@ function statShape(table: TableAnalysis, guess: ChartPlan | undefined, tooShort:
 	)
 		return undefined;
 	const plain = (cell: Cell | undefined, dim: Dimension | undefined): cell is NumberCell =>
-		isScalar(cell) && cell.dim === dim && cell.value > 0 && cell.upper === undefined && cell.to === undefined;
+		isNumber(cell) && cell.dim === dim && cell.value > 0 && cell.upper === undefined && cell.to === undefined;
 	const measures = table.measures.filter(column => column !== label && !DELTA.test(column.header));
 	if (rows.length === 2) {
 		const [first = "", second = ""] = rows.map(row => label.cells[row]!.text.trim());
@@ -5263,14 +5263,9 @@ function arrowSubject(header: string): string {
 	return subject || header;
 }
 
-/** A slash list is not a scalar observation, even if its first item is a number. */
-function isScalar(cell: Cell | undefined): cell is NumberCell {
-	return isNumber(cell) && cell.values === undefined;
-}
-
-/** `to` as a factor of `from` (`59.4 s → 1.23 s` is 0.0207), when both are scalar numbers of one dimension. */
+/** `to` as a factor of `from` (`59.4 s → 1.23 s` is 0.0207), when both are numbers of one dimension. */
 function changePoint(from: Cell | undefined, to: Cell | undefined): ChartPoint | undefined {
-	if (!isScalar(from) || !isScalar(to) || from.dim !== to.dim || from.value <= 0 || to.value < 0) return undefined;
+	if (!isNumber(from) || !isNumber(to) || from.dim !== to.dim || from.value <= 0 || to.value < 0) return undefined;
 	return {
 		value: to.value / from.value,
 		text: `${from.figure} → ${to.figure}`,
@@ -5714,7 +5709,7 @@ function sameChartUnit(a: NumberCell, b: Pick<TableColumn, "dim" | "unit">): boo
 
 /** Whether a cell fits the dominant dimension, and the same unit where the comparison needs it. */
 function columnCellFits(cell: Cell | undefined, column: TableColumn, matchUnits: boolean): cell is NumberCell {
-	return matchUnits ? isScalar(cell) && sameChartUnit(cell, column) : isNumber(cell) && cell.dim === column.dim;
+	return isNumber(cell) && (matchUnits ? sameChartUnit(cell, column) : cell.dim === column.dim);
 }
 
 /** A column as a series: its cells of the chosen unit, other cells as gaps (unplotted scatter values kept as notes). */
