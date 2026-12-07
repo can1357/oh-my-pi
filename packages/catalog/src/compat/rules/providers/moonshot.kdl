@@ -7,6 +7,8 @@ provider "moonshot" {
 	// `kimi-code` / `kimi-code-global` providers and is no longer accepted
 	// here (removes the legacy #2883 alias; combines #960/#12405/#15889).
 	env "MOONSHOT_API_KEY"
+	// Web Search Pro (`/v1/tools/search_pro`) bills to the same Open Platform key.
+	web-search "moonshot"
 	discovery label="Moonshot"
 	// Moonshot's China platform, selected with MOONSHOT_BASE_URL (#2883).
 	endpoint-hosts "api.moonshot.cn"

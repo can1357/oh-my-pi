@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native web search for Moonshot (Kimi Open Platform) models through Web Search Pro, with `site:` and date filters, on the selected model's `MOONSHOT_API_KEY` ([#22106](https://github.com/can1357/oh-my-pi/pull/22106) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.

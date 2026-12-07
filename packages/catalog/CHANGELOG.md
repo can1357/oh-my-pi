@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `moonshot` web-search grounding for Moonshot (Kimi Open Platform) models ([#22106](https://github.com/can1357/oh-my-pi/pull/22106) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
