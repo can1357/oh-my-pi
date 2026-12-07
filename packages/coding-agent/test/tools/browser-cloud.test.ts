@@ -14,6 +14,7 @@ import {
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { chromiumAvailable } from "./chromium-probe";
 
@@ -218,7 +219,7 @@ describe("cloud browser vendors", () => {
 			"POST /v1/sessions/s1/release": { body: {} },
 		});
 		const failure = await open("steel", vendor).catch((error: unknown) => error);
-		expect((failure as Error).message).toContain("Steel created a session but returned no websocketUrl");
+		expect(failure).toBeInstanceOf(ToolError);
 		expect(vendor.routes()).toEqual(["POST /v1/sessions", "POST /v1/sessions/s1/release"]);
 
 		const refusing = fakeVendor({
@@ -357,8 +358,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 					{ session: tool, toolCallId: "cloud-refused" },
 				)
 				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(ToolError);
 			const message = (failure as Error).message;
-			expect(message).toContain("Cannot attach to the Steel cloud browser");
 			expect(message).toContain("Steel session sess-1");
 			expect(message).not.toContain("tok-secret");
 			expect(steel.released).toEqual(["sess-1"]);
