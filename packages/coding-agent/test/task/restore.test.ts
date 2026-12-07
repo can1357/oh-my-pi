@@ -531,6 +531,75 @@ describe("restoreSession with a nested subagent", () => {
 	 * session's: `<main>/<Parent>/<Child>.jsonl` delivers the terminal result. The
 	 * cutoff must be read from that journal, or a finished grandchild relaunches.
 	 */
+	it("restores a grandchild whose delivery sits on a branch its parent subagent rewound away from", async () => {
+		setSystemTime(new Date("2026-10-15T00:00:00Z"));
+		tempDir = TempDir.createSync("@pi-restore-nested-rewound-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		setSystemTime(new Date("2026-10-15T00:01:00Z"));
+		const parentFile = await writeSubagent(mainFile, cwd, "NestedParent", cutOff, "scout");
+		const childFile = await SessionManager.open(
+			path.join(parentFile.slice(0, -6), "NestedChild.jsonl"),
+			undefined,
+			undefined,
+			{ initialCwd: cwd, parentSession: parentFile, suppressBreadcrumb: true },
+		);
+		childFile.appendSessionInit({
+			systemPrompt: ["sub prompt"],
+			task: "child task",
+			tools: ["read"],
+			agent: "scout",
+		});
+		for (const message of cutOff) childFile.appendMessage(message);
+		await childFile.close();
+		setSystemTime(new Date("2026-10-15T00:02:00Z"));
+		const parentJournal = await SessionManager.open(parentFile, undefined, undefined, { throwIfMissing: true });
+		const beforeDelivery = parentJournal.getBranch().at(-1)!.id;
+		parentJournal.appendCustomMessageEntry("async-result", "Background job NestedChild has completed.", true, {
+			jobs: [
+				{
+					jobId: "NestedChild",
+					type: "task",
+					status: "completed",
+					agentId: "NestedChild",
+					endTime: Date.parse("2026-10-15T00:01:30Z"),
+				},
+			],
+		});
+		parentJournal.branch(beforeDelivery);
+		parentJournal.appendMessage({ role: "user", content: "try another way", timestamp: Date.now() });
+		await parentJournal.close();
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		manager = new AsyncJobManager({});
+		const followUp = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async options =>
+				taskResult(options.id, options.id, { agentSource: "user", task: `${options.id} task`, output: "restored" }),
+			);
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: vi.fn(async () => true),
+		} as unknown as AgentSession;
+
+		const outcome = await restoreSession(session);
+
+		expect(outcome.subagents).toEqual(["NestedParent", "NestedChild"]);
+		expect(followUp).toHaveBeenCalledTimes(2);
+		for (const id of outcome.subagents) await manager.getJob(id)!.promise;
+		await active.close();
+	});
+
 	it("reads a grandchild's terminal result from its parent subagent's journal", async () => {
 		setSystemTime(new Date("2026-10-15T00:00:00Z"));
 		tempDir = TempDir.createSync("@pi-restore-nested-");
