@@ -405,6 +405,7 @@ import { isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
+import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
@@ -2231,29 +2232,57 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		? Promise.resolve(pinnedContextFiles)
 		: logger.time("discoverContextFiles", discoverContextFiles, cwd, agentDir).then(contextFileFilter);
 	contextFilesPromise.catch(() => {});
-	// The lookup stats `.git` in every child of the cwd. A child that is a dead network mount
-	// (an NFS mount whose server exited, e.g. a stale ovnfs checkout in /tmp) blocks that stat
-	// forever, and every caller awaits this: session start and each prompt rebuild. Past the
-	// deadline, go on without a repo context; the stuck stat stays parked in the background.
-	const resolveRepoContext = async (repoCwd: string) => {
-		if (!cfgGitChildRepoDiscovery.get(settings)) return null;
-		const lookup = resolveActiveRepoContext(repoCwd).catch(err => {
-			logger.debug("Failed to resolve active repo context", { err: String(err) });
-			return null;
-		});
-		const { promise: deadline, resolve } = Promise.withResolvers<"timeout">();
-		const timer = setTimeout(() => resolve("timeout"), STARTUP_SCAN_DEADLINE_MS);
+	// Races startup work against STARTUP_SCAN_DEADLINE_MS; `undefined` means it timed out. The
+	// work keeps running in the background so caches still warm.
+	const raceWithDeadline = async <T>(name: string, work: Promise<T>): Promise<T | undefined> => {
+		let timedOut = false;
+		const deadline = Promise.withResolvers<undefined>();
+		// Cleared once the race settles: a pending timer would keep this whole startup
+		// scope (settings, session, registries) reachable for the full deadline.
+		const timer = setTimeout(() => {
+			timedOut = true;
+			deadline.resolve(undefined);
+		}, STARTUP_SCAN_DEADLINE_MS);
+		let result: T | undefined;
 		try {
-			const result = await Promise.race([lookup, deadline]);
-			if (result !== "timeout") return result;
-			logger.warn("Active repo lookup exceeded deadline; continuing without it", {
-				cwd: repoCwd,
-				timeoutMs: STARTUP_SCAN_DEADLINE_MS,
-			});
-			return null;
+			result = await Promise.race([work, deadline.promise]);
 		} finally {
 			clearTimeout(timer);
 		}
+		if (timedOut) {
+			logger.warn("Startup scan exceeded deadline; continuing without it", {
+				name,
+				timeoutMs: STARTUP_SCAN_DEADLINE_MS,
+				cwd,
+			});
+		}
+		return result;
+	};
+	// The lookup stats `.git` in every child of the cwd. A child that is a dead network mount
+	// (an NFS mount whose server exited, e.g. a stale ovnfs checkout in /tmp) blocks that stat
+	// forever, and every caller awaits this: session start and each prompt rebuild. Past the
+	// deadline, go on without a repo context. A lookup still running is shared rather than
+	// restarted, and once one has missed the deadline, rebuilds skip it: each retry would park
+	// another stat (and an fs worker) on the dead mount and wait the full deadline again.
+	const repoLookups = new Map<string, { lookup: Promise<ActiveRepoContext | null>; stuck: boolean }>();
+	const resolveRepoContext = async (repoCwd: string) => {
+		if (!cfgGitChildRepoDiscovery.get(settings)) return null;
+		let entry = repoLookups.get(repoCwd);
+		if (entry?.stuck) return null;
+		if (!entry) {
+			const lookup = resolveActiveRepoContext(repoCwd)
+				.catch(err => {
+					logger.debug("Failed to resolve active repo context", { err: String(err) });
+					return null;
+				})
+				.finally(() => repoLookups.delete(repoCwd));
+			entry = { lookup, stuck: false };
+			repoLookups.set(repoCwd, entry);
+		}
+		const result = await raceWithDeadline("resolveActiveRepoContext", entry.lookup);
+		if (result !== undefined) return result;
+		entry.stuck = true;
+		return null;
 	};
 	const activeRepoContextPromise = logger.time("resolveActiveRepoContext", resolveRepoContext, cwd);
 	activeRepoContextPromise.catch(() => {});
@@ -2697,35 +2726,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let rulebookRules = discovered.rulebookRules;
 	let alwaysApplyRules = discovered.alwaysApplyRules;
 
-	// Resolve contextFiles up-front (it's needed before tool creation). The
-	// workspace tree scan is slow on large repos and we MUST NOT block startup on
-	// it. On timeout we forward `undefined` to ToolSession; buildSystemPromptInternal
-	// will re-race the same promise through its own withDeadline path. Background
-	// work continues so caches still warm.
-	const raceWithDeadline = async <T>(name: string, work: Promise<T>): Promise<T | undefined> => {
-		let timedOut = false;
-		const deadline = Promise.withResolvers<undefined>();
-		// Cleared once the race settles: a pending timer would keep this whole startup
-		// scope (settings, session, registries) reachable for the full deadline.
-		const timer = setTimeout(() => {
-			timedOut = true;
-			deadline.resolve(undefined);
-		}, STARTUP_SCAN_DEADLINE_MS);
-		let result: T | undefined;
-		try {
-			result = await Promise.race([work, deadline.promise]);
-		} finally {
-			clearTimeout(timer);
-		}
-		if (timedOut) {
-			logger.warn("Startup scan exceeded deadline; deferring to system prompt fallback", {
-				name,
-				timeoutMs: STARTUP_SCAN_DEADLINE_MS,
-				cwd,
-			});
-		}
-		return result;
-	};
 	const [initialContextFiles, resolvedWorkspaceTree, watchdogFiles, initialActiveRepoContext, discoveredAdvisors] =
 		await Promise.all([
 			contextFilesPromise,
