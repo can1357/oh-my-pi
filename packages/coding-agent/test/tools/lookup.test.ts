@@ -383,6 +383,46 @@ describe("lookup backend selection", () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(String(fetch.mock.calls[0]![0])).toContain(engine);
 	});
+
+	it.each([
+		{ kind: "shopping", query: "usb-c hub site:amazon.de" },
+		{ kind: "places", query: "place_id:ChIJabc" },
+	] as const)("does not search %o on Parallel when SerpApi has no key", async query => {
+		const http = fixture({ results: [{ name: "Unrelated" }] });
+		const failure = runLookup(query, { authStorage: storage("parallel-key"), fetch: http.fetch });
+		await expect(failure).rejects.toThrow(
+			`This ${query.kind} query needs SerpApi, which is not configured: set SERPAPI_API_KEY (or /login serpapi) (SerpApi).`,
+		);
+		expect(http.fetch).not.toHaveBeenCalled();
+	});
+
+	it("does not fall back to Parallel when SerpApi fails on a query only it can interpret", async () => {
+		const authStorage = storage("parallel-key");
+		authStorage.keys.setRuntime("serpapi", "serpapi-key");
+		const fetch = vi.fn<FetchImpl>(async input =>
+			String(input).startsWith("https://serpapi.com/")
+				? Response.json({ error: "Your account has run out of searches." }, { status: 429 })
+				: Response.json({ results: [{ name: "Unrelated" }] }),
+		);
+		const failure = runLookup({ kind: "places", query: "place_id:ChIJabc" }, { authStorage, fetch });
+		await expect(failure).rejects.toMatchObject({ name: "LookupError", provider: "serpapi", status: 429 });
+		expect(fetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the HTTP status when the only backend tried fails", async () => {
+		const authStorage = storage(undefined);
+		authStorage.keys.setRuntime("serpapi", "serpapi-key");
+		const fetch = vi.fn<FetchImpl>(async () =>
+			Response.json({ error: "Your account has run out of searches." }, { status: 429 }),
+		);
+		const failure = runLookup({ kind: "news", query: "omp" }, { authStorage, fetch });
+		await expect(failure).rejects.toMatchObject({
+			name: "LookupError",
+			provider: "serpapi",
+			status: 429,
+			message: expect.stringContaining("monthly search quota exhausted"),
+		});
+	});
 });
 
 describe("formatLookupResponse", () => {

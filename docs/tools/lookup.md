@@ -19,7 +19,7 @@
 
 | Field         | Type                                                                                                                    | Required | Description                                                                                                                                                                 |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind`        | `"places" \| "shopping" \| "flights" \| "hotels" \| "images" \| "entities" \| "jobs" \| "events" \| "news" \| "trends"` | Yes      | Vertical to search. A kind no configured backend serves fails with the list of served kinds.                                                                                |
+| `kind`        | `"places" \| "shopping" \| "flights" \| "hotels" \| "images" \| "entities" \| "jobs" \| "events" \| "news" \| "trends"` | Yes      | Vertical to search. A kind no configured backend serves fails naming the credential to set.                                                                                 |
 | `query`       | `string`                                                                                                                | Per kind | What to find: a place type or name, a product, an image subject, or a description of the companies or people.                                                               |
 | `location`    | `string`                                                                                                                | Per kind | Places: city, neighborhood, address or postal code. Hotels: where to stay (falls back to `query`). Shopping and images: a 2-letter country code; other values are not sent. |
 | `origin`      | `string`                                                                                                                | Flights  | Departure airport IATA codes, comma-separated for alternatives.                                                                                                             |
@@ -44,7 +44,7 @@
 
 1. `LookupTool.execute()` resolves the session auth storage and `providers.lookup`, then calls `runLookup()`.
 2. With `provider` set (not `auto`), the backend must serve `kind` and report a credential; otherwise the call fails naming the backends that serve the kind or the credential to set.
-3. Otherwise the per-kind order in `LOOKUP_DEFAULT_ORDER` is used, with `providers.lookup` moved first when it serves the kind. A backend that owns the query's syntax (`LookupBackend.ownsQuery`: SerpApi for `place_id:<id>` places and `site:amazon.<tld>` shopping) goes ahead of all others. Unconfigured backends are skipped; a failing backend falls through to the next and appears as a `Note:` line.
+3. Otherwise the per-kind order in `LOOKUP_DEFAULT_ORDER` is used, with `providers.lookup` moved first when it serves the kind. A query whose syntax only some backends interpret (`LookupBackend.ownsQuery`: SerpApi for `place_id:<id>` places and `site:amazon.<tld>` shopping) is tried on those backends alone, never on one that would search its literal text. Unconfigured backends are skipped; a failing backend falls through to the next and appears as a `Note:` line.
 4. The Parallel backend validates the fields its kind requires, POSTs to the matching endpoint with `x-api-key` through the shared credential retry (`withAuth`), and normalizes the payload.
 
 | Kind       | Parallel endpoint                    | Required fields                                |
@@ -58,17 +58,17 @@
 
 The SerpApi backend (`SERPAPI_API_KEY` or `/login serpapi`) sends one GET to `https://serpapi.com/search.json` per lookup, with a `json_restrictor` naming the fields it reads. Error messages have the key removed. `auto` tries it after Parallel for places, shopping, flights, hotels and images, and alone for jobs, events, news and trends; it does not serve `entities`.
 
-| Kind       | SerpApi engine                                                     | Required fields                                |
-| ---------- | ------------------------------------------------------------------ | ---------------------------------------------- |
-| `places`   | `google_maps`; `google_maps_reviews` for `place_id:<id>`/`data_id:<id>` | `query`                                   |
-| `shopping` | `google_shopping`; `amazon` for a `site:amazon.<tld>` query        | `query`                                        |
-| `flights`  | `google_flights` (`type` 1 with `return`, else 2; prices in USD)    | `origin`, `destination` (IATA), `depart`       |
-| `hotels`   | `google_hotels` (prices per night in USD)                          | `query` or `location`, `checkin`, `checkout`   |
-| `images`   | `google_images`                                                    | `query`                                        |
-| `jobs`     | `google_jobs` (`location` as SerpApi `location`)                   | `query`                                        |
-| `events`   | `google_events` (`location` appended as "in <location>")           | `query`                                        |
-| `news`     | `google_news` (stories flattened)                                  | `query`                                        |
-| `trends`   | `google_trends` `TIMESERIES`, newest point first; `location` as a country code | `query` (up to five comma-separated terms) |
+| Kind       | SerpApi engine                                                                                                                     | Required fields                              |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| `places`   | `google_maps`; `google_maps_reviews` for `place_id:<id>`/`data_id:<id>`                                                            | `query`                                      |
+| `shopping` | `google_shopping`; `amazon` for a `site:amazon.<tld>` query                                                                        | `query`                                      |
+| `flights`  | `google_flights` (`type` 1 with `return`, else 2; prices in USD; a round trip lists outbound flights only, with a `Warning:` line) | `origin`, `destination` (IATA), `depart`     |
+| `hotels`   | `google_hotels` (prices per night in USD)                                                                                          | `query` or `location`, `checkin`, `checkout` |
+| `images`   | `google_images`                                                                                                                    | `query`                                      |
+| `jobs`     | `google_jobs` (`location` as SerpApi `location`)                                                                                   | `query`                                      |
+| `events`   | `google_events` (`location` appended as "in <location>")                                                                           | `query`                                      |
+| `news`     | `google_news` (stories flattened)                                                                                                  | `query`                                      |
+| `trends`   | `google_trends` `TIMESERIES`, newest point first; `location` as a country code                                                     | `query` (up to five comma-separated terms)   |
 
 ## Side Effects
 
@@ -82,10 +82,10 @@ The SerpApi backend (`SERPAPI_API_KEY` or `/login serpapi`) sends one GET to `ht
 
 ## Errors
 
-- No backend serves the kind: `No lookup backend serves kind "<kind>" yet; supported kinds: …`.
 - No configured backend for the kind: `No lookup backend for "<kind>" is configured: set PARALLEL_API_KEY (Parallel) or SERPAPI_API_KEY (or /login serpapi) (SerpApi).`
+- A query only SerpApi interprets without a SerpApi key: `This <kind> query needs SerpApi, which is not configured: set SERPAPI_API_KEY (or /login serpapi) (SerpApi).`
 - Missing or malformed required field: `lookup kind "<kind>" needs \`<field>\` (…)`or`\`<field>\` must be a YYYY-MM-DD date`.
-- Backend HTTP errors surface as `Parallel API error (<status>): <detail>` or `SerpApi error (<status>): <detail>`; an exhausted SerpApi plan reports `serpapi: monthly search quota exhausted`.
+- Backend HTTP errors surface as `Parallel API error (<status>): <detail>` or `SerpApi error (<status>): <detail>`; an exhausted SerpApi plan reports `serpapi: monthly search quota exhausted`. When only one backend was tried, its `LookupError` (with `status`) is thrown unchanged.
 
 ## Notes
 

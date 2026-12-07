@@ -1,6 +1,6 @@
 /**
  * Backend registry and selection for the `lookup` tool. `auto` tries the backends that serve a kind in {@link LOOKUP_DEFAULT_ORDER},
- * skipping unconfigured ones and falling through on failure.
+ * skipping unconfigured ones and falling through on failure. A query only some backends can interpret goes to those alone.
  */
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ParallelLookupBackend } from "./providers/parallel";
@@ -21,7 +21,7 @@ export const LOOKUP_BACKENDS: Readonly<Record<LookupProviderId, LookupBackend>> 
 	serpapi: new SerpApiLookupBackend(),
 };
 
-/** Backends `auto` tries for each kind, in order. A kind with no entry has no backend yet. */
+/** Backends `auto` tries for each kind, in order. */
 export const LOOKUP_DEFAULT_ORDER: Readonly<Record<LookupKind, readonly LookupProviderId[]>> = {
 	places: ["parallel", "serpapi"],
 	shopping: ["parallel", "serpapi"],
@@ -99,20 +99,14 @@ export async function runLookup(
 	}
 
 	const order = LOOKUP_DEFAULT_ORDER[kind];
-	if (order.length === 0) {
-		const served = (Object.keys(LOOKUP_DEFAULT_ORDER) as LookupKind[]).filter(
-			candidate => LOOKUP_DEFAULT_ORDER[candidate].length > 0,
-		);
-		throw new LookupError(`No lookup backend serves kind "${kind}" yet; supported kinds: ${served.join(", ")}.`);
-	}
 	const preferred = options.preference;
 	const preferredOrder =
 		preferred !== undefined && preferred !== "auto" && order.includes(preferred)
 			? [preferred, ...order.filter(id => id !== preferred)]
 			: order;
-	// Backends that own the query's syntax go first: the others would search its literal text and succeed.
+	// Backends that own the query's syntax answer it alone: the others would search its literal text and succeed.
 	const owners = preferredOrder.filter(id => LOOKUP_BACKENDS[id].ownsQuery?.(query) === true);
-	const ids = owners.length > 0 ? [...owners, ...preferredOrder.filter(id => !owners.includes(id))] : preferredOrder;
+	const ids = owners.length > 0 ? owners : preferredOrder;
 
 	const backends = ids.map(id => LOOKUP_BACKENDS[id]);
 	const available: LookupBackend[] = [];
@@ -120,23 +114,32 @@ export async function runLookup(
 		if (await backend.isAvailable(options.authStorage)) available.push(backend);
 	}
 	if (available.length === 0) {
-		const hints = backends.map(backend => `${backend.credentialHint} (${backend.label})`);
-		throw new LookupError(`No lookup backend for "${kind}" is configured: set ${hints.join(" or ")}.`);
+		const hints = backends.map(backend => `${backend.credentialHint} (${backend.label})`).join(" or ");
+		throw new LookupError(
+			owners.length > 0
+				? `This ${kind} query needs ${backends.map(backend => backend.label).join(" or ")}, which is not configured: set ${hints}.`
+				: `No lookup backend for "${kind}" is configured: set ${hints}.`,
+			owners.length === 1 ? owners[0] : undefined,
+		);
 	}
 
 	const failures: LookupFailure[] = [];
+	const errors: unknown[] = [];
 	for (const backend of available) {
 		try {
 			return { response: await backend.lookup(request), failures };
 		} catch (error) {
 			if (options.signal?.aborted) throw error;
 			failures.push({ provider: backend.id, message: error instanceof Error ? error.message : String(error) });
+			errors.push(error);
 		}
 	}
+	if (failures.length === 1) {
+		const [error] = errors;
+		if (error instanceof LookupError) throw error;
+		throw new LookupError(failures[0]!.message, failures[0]!.provider);
+	}
 	throw new LookupError(
-		failures.length === 1
-			? failures[0]!.message
-			: `Every lookup backend for "${kind}" failed: ${failures.map(f => `${f.provider}: ${f.message}`).join("; ")}`,
-		failures.length === 1 ? failures[0]!.provider : undefined,
+		`Every lookup backend for "${kind}" failed: ${failures.map(f => `${f.provider}: ${f.message}`).join("; ")}`,
 	);
 }

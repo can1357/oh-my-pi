@@ -11,19 +11,29 @@ afterAll(() => authStorage.close());
 const backend = new SerpApiLookupBackend();
 
 /**
- * What SerpApi returns for `json_restrictor`: only the top-level keys it names, and for `key.{a,b}` only
- * those fields of an object.
+ * What SerpApi returns for `json_restrictor`: each comma-separated path keeps only what it names. A path
+ * walks `key` (object) or `key[]` (each array element) segments and may end in `{a,b}`, keeping those fields.
  */
 function restrict(body: Record<string, unknown>, restrictor: string): Record<string, unknown> {
+	const project = (value: unknown, path: string[]): unknown => {
+		if (path.length === 0) return value;
+		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+		const [segment, ...rest] = path;
+		const fields = /^\{([^}]*)\}$/.exec(segment!)?.[1];
+		if (fields !== undefined) {
+			return Object.fromEntries(Object.entries(value).filter(([field]) => fields.split(",").includes(field)));
+		}
+		const [, key, each] = /^(\w+)(\[\])?$/.exec(segment!) ?? [];
+		const found = Object.entries(value).find(([name]) => name === key);
+		if (!found) return undefined;
+		const child = found[1];
+		return {
+			[found[0]]: each && Array.isArray(child) ? child.map(element => project(element, rest)) : project(child, rest),
+		};
+	};
 	const kept: Record<string, unknown> = {};
 	for (const entry of restrictor.split(/,(?![^{]*\})/)) {
-		const [, key, fields] = /^(\w+)(?:\.\{([^}]*)\})?/.exec(entry.trim()) ?? [];
-		if (!key || !(key in body)) continue;
-		const value = body[key];
-		kept[key] =
-			fields && value && typeof value === "object" && !Array.isArray(value)
-				? Object.fromEntries(Object.entries(value).filter(([field]) => fields.split(",").includes(field)))
-				: value;
+		Object.assign(kept, project(body, entry.trim().match(/\{[^}]*\}|[^.]+/g) ?? []));
 	}
 	return kept;
 }
@@ -219,6 +229,44 @@ describe("SerpApi lookup normalization", () => {
 		]);
 		expect(response.items[0].url).toStartWith("https://trends.google.com/trends/explore?");
 		expect(response.warnings?.[0]).toContain("Berlin");
+	});
+
+	it("labels a round trip's flights as outbound only and keeps both dates in the fallback link", async () => {
+		const flight = {
+			flights: [
+				{
+					airline: "Lufthansa",
+					flight_number: "LH 400",
+					departure_airport: { id: "FRA", time: "2027-02-10 10:00" },
+					arrival_airport: { id: "JFK", time: "2027-02-10 12:45" },
+				},
+			],
+			total_duration: 525,
+			price: 812,
+			type: "Round trip",
+			departure_token: "WyJ0b2tlbiJd",
+		};
+		const roundTrip = { kind: "flights", origin: "FRA", destination: "JFK", depart: "2027-02-10" } as const;
+		const { response, url } = await lookup({ ...roundTrip, return: "2027-02-17" }, { best_flights: [flight] });
+		expect(url.searchParams.get("type")).toBe("1");
+		expect(response.warnings).toEqual([expect.stringContaining("outbound flights on 2027-02-10 only")]);
+		expect(response.warnings?.[0]).toContain("Return flights on 2027-02-17");
+		expect(response.items).toEqual([
+			expect.objectContaining({ title: "Lufthansa LH 400 FRA → JFK, nonstop", price: 812, currency: "USD" }),
+		]);
+		expect(decodeURIComponent(response.items[0]!.url)).toContain("on 2027-02-10 returning 2027-02-17");
+
+		const { response: oneWay } = await lookup(roundTrip, { best_flights: [flight] });
+		expect(oneWay.warnings).toBeUndefined();
+	});
+
+	it("prices Amazon China results in CNY", async () => {
+		const { response, url } = await lookup(
+			{ kind: "shopping", query: "kettle site:amazon.cn" },
+			{ organic_results: [{ title: "Kettle", link: "https://www.amazon.cn/dp/B0Z", extracted_price: 129 }] },
+		);
+		expect(url.searchParams.get("amazon_domain")).toBe("amazon.cn");
+		expect(response.items).toEqual([expect.objectContaining({ title: "Kettle", price: 129, currency: "CNY" })]);
 	});
 
 	it("normalizes Amazon results with the domain's currency", async () => {

@@ -22,6 +22,7 @@ import { normalizeHttpUrl, normalizeSearchText } from "../../search/providers/ut
 import { SearchProviderError } from "../../search/types";
 import { clampNumResults } from "../../search/utils";
 import {
+	LOOKUP_KINDS,
 	type LookupBackend,
 	LookupError,
 	type LookupItem,
@@ -82,6 +83,7 @@ const AMAZON_CURRENCIES: Record<string, string> = {
 	"amazon.com.be": "EUR",
 	"amazon.ie": "EUR",
 	"amazon.co.jp": "JPY",
+	"amazon.cn": "CNY",
 	"amazon.in": "INR",
 	"amazon.com.au": "AUD",
 	"amazon.sg": "SGD",
@@ -136,7 +138,10 @@ const PLACE_REVIEWS = /^(place_id|data_id):\s*(\S+)$/i;
 function planPlaces(request: LookupRequest): SerpApiLookupPlan {
 	const query = requireQuery(request, "a place type or name, or place_id:<id> for its reviews");
 	const reviews = PLACE_REVIEWS.exec(query);
-	if (reviews) return planReviews(reviews[1]!.toLowerCase() as "place_id" | "data_id", reviews[2]!);
+	if (reviews) {
+		const idKind = reviews[1]!.toLowerCase();
+		if (idKind === "place_id" || idKind === "data_id") return planReviews(idKind, reviews[2]!);
+	}
 	return {
 		engine: "google_maps",
 		query: { type: "search", q: [query, request.location?.trim()].filter(Boolean).join(" ") },
@@ -331,10 +336,16 @@ function planFlights(request: LookupRequest): SerpApiLookupPlan {
 			currency: "USD",
 		},
 		jsonRestrictor: `best_flights[].${FLIGHT_FIELDS},other_flights[].${FLIGHT_FIELDS},search_metadata.{id,google_flights_url},error`,
+		// Google Flights answers a round trip with outbound choices only; each return leg needs another search.
+		warnings: inbound
+			? [
+					`Round trip: these are outbound flights on ${outbound} only; prices are for the whole round trip. Return flights on ${inbound} depend on the outbound choice and need another search: open the link, or use provider parallel for full itineraries.`,
+				]
+			: undefined,
 		normalize: data => {
 			const url =
 				normalizeHttpUrl(asRecord(data.search_metadata)?.google_flights_url) ??
-				`https://www.google.com/travel/flights?q=${encodeURIComponent(`flights from ${origin} to ${destination} on ${outbound}`)}`;
+				`https://www.google.com/travel/flights?q=${encodeURIComponent(`flights from ${origin} to ${destination} on ${outbound}${inbound ? ` returning ${inbound}` : ""}`)}`;
 			return [...serpApiRecords(data.best_flights), ...serpApiRecords(data.other_flights)]
 				.map(entry => flightItem(entry, url, "USD"))
 				.filter((item): item is LookupItem => item !== undefined);
@@ -572,7 +583,7 @@ export function planSerpApiLookup(request: LookupRequest): SerpApiLookupPlan {
 export class SerpApiLookupBackend implements LookupBackend {
 	readonly id = "serpapi";
 	readonly label = "SerpApi";
-	readonly kinds = Object.keys(PLANNERS) as LookupKind[];
+	readonly kinds = LOOKUP_KINDS.filter(kind => PLANNERS[kind] !== undefined);
 	readonly credentialHint = "SERPAPI_API_KEY (or /login serpapi)";
 
 	isAvailable(authStorage: AuthStorage): boolean {
