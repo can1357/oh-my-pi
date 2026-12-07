@@ -2881,7 +2881,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
-			stripActiveContextImages: () => this.#maintenance.stripActiveContextImages(),
+			rejectedImageRecovery: {
+				hasStrippableImages: () => this.#maintenance.hasStrippableActiveContextImages(),
+				strip: () => this.#maintenance.stripActiveContextImages(),
+			},
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;

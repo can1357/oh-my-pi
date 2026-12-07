@@ -377,6 +377,32 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/** Resolve the raw kept tail; provider replacement items never replace display transcript rows. */
+export function resolveCompactionRetainedStart(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIdx: number,
+	transcript = false,
+) {
+	const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
+	const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
+	const firstKeptIdx = path.findIndex(
+		(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
+	);
+	const replaced = remotePayload?.items !== undefined && !transcript;
+	let retainedStart = compactionIdx;
+	if (!replaced && firstKeptIdx >= 0) {
+		retainedStart = firstKeptIdx;
+	} else if (
+		compaction.providerReplayThroughEntryId &&
+		(replaced || (anthropicPayload && compaction.firstKeptEntryId === ""))
+	) {
+		const snapshotIdx = path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId);
+		if (snapshotIdx >= 0 && snapshotIdx < compactionIdx) retainedStart = snapshotIdx + 1;
+	}
+	return { firstKeptIdx, retainedStart, remotePayload, anthropicPayload };
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -677,15 +703,15 @@ export function buildSessionContext(
 			appendMessage(path[i]);
 		}
 	} else if (compaction) {
-		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
-		const remoteReplacementHistory = remotePayload?.items;
-		// Anthropic server compaction persists a plain-text summary plus its
-		// native replay; the kept tail still comes from entries below.
-		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
-		const providerPayload = remotePayload ?? anthropicPayload;
-
-		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		const { firstKeptIdx, retainedStart, remotePayload, anthropicPayload } = resolveCompactionRetainedStart(
+			path,
+			compaction,
+			compactionIdx,
+			options?.transcript,
+		);
+		const remoteReplacementHistory = remotePayload?.items;
+		const providerPayload = remotePayload ?? anthropicPayload;
 
 		// A natively replayed summary must not invalidate the retained tail's
 		// bound thinking: the commit timestamp as historyRewriteAt would be newer
@@ -693,23 +719,6 @@ export function buildSessionContext(
 		// marker before the first retained entry instead (other lanes use the
 		// commit timestamp). The summary itself keeps the commit timestamp, which
 		// still retires the tail's pre-compaction usage reports.
-		const firstKeptIdx = path.findIndex(
-			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
-		);
-		const snapshotIdx = compaction.providerReplayThroughEntryId
-			? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-			: -1;
-		// Remote replacement items take the place of raw kept turns for the
-		// provider, but never for the display transcript.
-		const replaced = remoteReplacementHistory !== undefined && !options?.transcript;
-		const retainedStart =
-			!replaced && firstKeptIdx >= 0
-				? firstKeptIdx
-				: (replaced || (anthropicPayload && compaction.firstKeptEntryId === "")) &&
-					  snapshotIdx >= 0 &&
-					  snapshotIdx < compactionIdx
-					? snapshotIdx + 1
-					: compactionIdx;
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
 			const firstRetained = path[retainedStart < compactionIdx ? retainedStart : compactionIdx + 1];

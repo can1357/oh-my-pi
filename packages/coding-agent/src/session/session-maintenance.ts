@@ -138,7 +138,7 @@ import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
-import { stripActiveContextImagesInEntries } from "./rejected-image-recovery";
+import { hasStrippableActiveContextImages, stripActiveContextImagesInEntries } from "./rejected-image-recovery";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -1122,21 +1122,15 @@ export class SessionMaintenance {
 		if (removed === 0) {
 			return { removed: 0, tokensFreed: 0 };
 		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-		await this.#host.sessionManager.rewriteEntries();
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("drop-images");
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		await this.#commitImageRewrite("drop-images", anchoredTokensRemoved);
 		return { removed, tokensFreed };
 	}
 
-	/**
-	 * Strip every image the active context still sends after a provider
-	 * rejected one, then persist and replay the rewrite like {@link dropImages}.
-	 * History behind the newest reset or model-readable compaction keeps its
-	 * images; see {@link stripActiveContextImagesInEntries}.
-	 */
+	hasStrippableActiveContextImages(): boolean {
+		return hasStrippableActiveContextImages(this.#host.sessionManager.getBranch(), this.#model);
+	}
+
+	/** Strip rejected image carriers from the active window, then persist and replay the rewrite. */
 	async stripActiveContextImages(): Promise<{ removed: number }> {
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const countOptions = { excludeEncryptedReasoning: true } as const;
@@ -1153,13 +1147,17 @@ export class SessionMaintenance {
 		for (const [index, saved] of tokensFreedByIndex) {
 			if (isAnchored(index)) anchoredTokensRemoved += saved;
 		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		await this.#commitImageRewrite("strip-rejected-images", anchoredTokensRemoved);
+		return { removed };
+	}
+
+	async #commitImageRewrite(reason: string, anchoredTokens: number): Promise<void> {
+		this.#host.recordAnchoredHistoryRewrite(anchoredTokens);
 		await this.#host.sessionManager.rewriteEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("strip-rejected-images");
+		this.#host.resetAdvisorRuntimes(reason);
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		return { removed };
 	}
 
 	/**

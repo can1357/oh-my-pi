@@ -94,7 +94,6 @@ import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
-import { hasActiveContextImages, isRejectedImageProviderError } from "./rejected-image-recovery";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -356,12 +355,11 @@ export interface TurnRecoveryHost {
 	 */
 	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
-	/**
-	 * Strip images from the active context after a provider rejected one (never
-	 * history behind the newest reset or compaction). Returns how many image
-	 * blocks were removed.
-	 */
-	stripActiveContextImages?(): Promise<{ removed: number }>;
+	/** Check and rewrite images on the active provider's replayable branch. */
+	rejectedImageRecovery?: {
+		hasStrippableImages(): boolean;
+		strip(): Promise<{ removed: number }>;
+	};
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
 	 * `activeBlockUnblockAtMs` is the absolute unblock time parsed from the live
@@ -1786,19 +1784,26 @@ export class TurnRecovery {
 		return (await this.#handleRetryableError(message, { allowModelFallback: false })) ? "handled-retry" : terminal();
 	}
 
-	/**
-	 * A 400/422 that stripping active-context images can fix: the provider
-	 * rejected an image that is still in context. This must run before the
-	 * context-overflow veto: provider image-dimension errors ("exceeds the
-	 * limit of 8000 pixels") also match its generic text.
-	 */
-	#canRecoverRejectedContext(message: AssistantMessage): boolean {
-		return (
-			this.#host.stripActiveContextImages !== undefined &&
-			this.#rejectedImageStrippedForPrompt !== this.#host.promptGeneration() &&
-			hasActiveContextImages(this.#host.agent.state.messages) &&
-			isRejectedImageProviderError(message)
-		);
+	#classifyRejectedContextRepair(
+		message: AssistantMessage,
+		retryId?: number,
+	): "not-applicable" | "unavailable" | "strip" {
+		const recovery = this.#host.rejectedImageRecovery;
+		if (!recovery || message.stopReason !== "error") return "not-applicable";
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return "not-applicable";
+		if (!cfgRetry.get(this.#host.settings).enabled) return "not-applicable";
+		if (this.#isUsagePreflightBlocked(message)) return "not-applicable";
+		if (AIError.isResponsesRequestBodyReadTimeout(message)) return "not-applicable";
+		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return "not-applicable";
+		if (this.#hasReplayUnsafeOutput(message)) return "not-applicable";
+
+		const id = retryId ?? this.#classifyRetryMessage(message);
+		if (AIError.is(id, AIError.Flag.Transient) || AIError.retriable(id) || !AIError.isImageRejection(message)) {
+			return "not-applicable";
+		}
+		return this.#rejectedImageStrippedForPrompt !== this.#host.promptGeneration() && recovery.hasStrippableImages()
+			? "strip"
+			: "unavailable";
 	}
 
 	/**
@@ -1808,14 +1813,7 @@ export class TurnRecovery {
 	 * ahead of compaction/overflow handling.
 	 */
 	canRecoverRejectedContext(message: AssistantMessage): boolean {
-		if (message.stopReason !== "error") return false;
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		if (!cfgRetry.get(this.#host.settings).enabled) return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
-		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
-		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
-		if (this.#hasReplayUnsafeOutput(message)) return false;
-		return this.#canRecoverRejectedContext(message);
+		return this.#classifyRejectedContextRepair(message) === "strip";
 	}
 
 	/**
@@ -1830,9 +1828,8 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
-		if (this.canRecoverRejectedContext(message)) {
-			return true;
-		}
+		// Image dimensions can match the generic overflow text; attempt repair before its veto.
+		if (this.#classifyRejectedContextRepair(message, id) === "strip") return true;
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
@@ -2938,52 +2935,31 @@ export class TurnRecovery {
 		return extractProviderRetryHint(model?.provider, errorMessage, model?.baseUrl);
 	}
 
-	/**
-	 * Try the self-healing 400/422 path before the ordinary retry policy: strip
-	 * provider-rejected images from the active context. `failed` means the
-	 * request matched an image rejection but nothing was repaired (no images
-	 * left, or already stripped for this prompt) — the caller must not fall
-	 * through to a blind same-model retry.
-	 */
-	async #tryRecoverRejectedContext(message: AssistantMessage): Promise<"not-applicable" | "retry" | "failed"> {
-		if (message.stopReason !== "error") return "not-applicable";
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return "not-applicable";
-		// Never mutate context for a retry the user has disabled or for a turn
-		// whose output was already committed to the user.
-		if (!cfgRetry.get(this.#host.settings).enabled) return "not-applicable";
-		if (this.#isUsagePreflightBlocked(message)) return "not-applicable";
-		if (AIError.isResponsesRequestBodyReadTimeout(message)) return "not-applicable";
-		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return "not-applicable";
-		if (this.#hasReplayUnsafeOutput(message)) return "not-applicable";
-
-		const stripActiveContextImages = this.#host.stripActiveContextImages;
-		if (stripActiveContextImages === undefined || !isRejectedImageProviderError(message)) return "not-applicable";
+	/** Strip rejected images before applying the ordinary retry policy. */
+	async #tryRecoverRejectedContext(
+		message: AssistantMessage,
+	): Promise<"not-applicable" | "unavailable" | "retry" | "failed"> {
+		const disposition = this.#classifyRejectedContextRepair(message);
+		if (disposition !== "strip") return disposition;
 
 		const generation = this.#host.promptGeneration();
-		if (
-			this.#rejectedImageStrippedForPrompt !== generation &&
-			hasActiveContextImages(this.#host.agent.state.messages)
-		) {
-			const { removed } = await stripActiveContextImages.call(this.#host);
-			if (removed > 0) {
-				this.#rejectedImageStrippedForPrompt = generation;
-				const model = this.#host.model();
-				logger.warn("Provider rejected an image; stripped active-context images before retrying", {
-					removed,
-					model: model ? `${model.provider}/${model.id}` : undefined,
-				});
-				const noun = removed === 1 ? "image" : "images";
-				await this.#host.emitSessionEvent({
-					type: "notice",
-					level: "warning",
-					message: `The provider rejected an attached image. Removed ${removed} ${noun} from active context; retrying without ${removed === 1 ? "it" : "them"}.`,
-					source: "turn-recovery",
-				});
-				return "retry";
-			}
-		}
+		const { removed } = await this.#host.rejectedImageRecovery!.strip();
+		if (removed === 0) return "failed";
 
-		return "failed";
+		this.#rejectedImageStrippedForPrompt = generation;
+		const model = this.#host.model();
+		logger.warn("Provider rejected an image; stripped active-context images before retrying", {
+			removed,
+			model: model ? `${model.provider}/${model.id}` : undefined,
+		});
+		const noun = removed === 1 ? "image" : "images";
+		await this.#host.emitSessionEvent({
+			type: "notice",
+			level: "warning",
+			message: `The provider rejected an attached image. Removed ${removed} ${noun} from active context; retrying without ${removed === 1 ? "it" : "them"}.`,
+			source: "turn-recovery",
+		});
+		return "retry";
 	}
 
 	/**
@@ -3075,13 +3051,14 @@ export class TurnRecovery {
 					preserveFailedTurn: options?.preserveFailedTurn,
 				});
 			}
-			if (contextRepair === "failed") {
-				// A failed context repair must never fall through to replaying the
-				// unchanged request on the same model: only a model switch may run.
+			if (contextRepair === "failed" || contextRepair === "unavailable") {
+				// Never replay a known hard image rejection unchanged. If there was
+				// nothing to repair, only the caller's ordinary fallback policy applies.
+				// A repair we attempted but could not apply gets its own switch-only consult.
 				if (options?.hardErrorFallback || options?.fireworksFastFallback) {
 					return await this.#applyRetryPolicy(message, { ...options, switchOnly: true });
 				}
-				if (this.isHardErrorFallbackEligible(message)) {
+				if (contextRepair === "failed" && this.isHardErrorFallbackEligible(message)) {
 					return await this.#applyRetryPolicy(message, {
 						...options,
 						hardErrorFallback: true,

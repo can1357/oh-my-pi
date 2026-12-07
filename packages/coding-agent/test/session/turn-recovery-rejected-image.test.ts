@@ -19,13 +19,11 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	type BashExecutionMessage,
-	type CustomMessage,
 	convertToLlm,
 	type FileMentionMessage,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
-	hasActiveContextImages,
-	isRejectedImageProviderError,
+	hasStrippableActiveContextImages,
 	STRIPPED_IMAGE_PLACEHOLDER,
 	stripActiveContextImagesInEntries,
 } from "@oh-my-pi/pi-coding-agent/session/rejected-image-recovery";
@@ -106,6 +104,18 @@ function toolResultMessage(content: (TextContent | ImageContent)[]): ToolResultM
 		content,
 		isError: false,
 		timestamp: Date.now(),
+	};
+}
+
+function computerResultMessage(): ToolResultMessage {
+	return {
+		...toolResultMessage([{ type: "text", text: "clicked" }, IMAGE]),
+		toolName: "computer",
+		providerMetadata: {
+			type: "computer",
+			screenshot: { type: "computer_screenshot", image_url: `data:image/png;base64,${IMAGE.data}` },
+			acknowledgedSafetyChecks: [],
+		},
 	};
 }
 
@@ -259,10 +269,13 @@ function createHost(options: {
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => false,
 		withBashBranchTransition: <T>(operation: () => T): T => operation(),
-		stripActiveContextImages: options.stripActiveContextImages
-			? async () => {
-					fixture.stripCalls++;
-					return options.stripActiveContextImages!(messages);
+		rejectedImageRecovery: options.stripActiveContextImages
+			? {
+					hasStrippableImages: () => hasStrippableActiveContextImages(messages.map(messageEntry), activeModel),
+					strip: async () => {
+						fixture.stripCalls++;
+						return options.stripActiveContextImages!(messages);
+					},
 				}
 			: undefined,
 	};
@@ -290,169 +303,6 @@ afterAll(() => {
 	tempDir.removeSync();
 });
 
-describe("rejected-image classifiers", () => {
-	it.each([
-		["invalid image", providerError("400 Bad Request: invalid image data", 400)],
-		["could not process image", providerError("400 invalid_request_error: Could not process image", 400)],
-		[
-			"unsupported image format",
-			providerError("400 invalid_request_error: unsupported image format: image/heic", 400),
-		],
-		["unsupported image MIME type", providerError("400 Bad Request: Unsupported MIME type: image/heic", 400)],
-		[
-			"image dimensions",
-			providerError(
-				"400 invalid_request_error: At least one of the image dimensions exceed max allowed size: 8000 pixels",
-				400,
-			),
-		],
-		["invalid base64 image", providerError("422 invalid_request_error: invalid base64 image", 422)],
-		[
-			"image_url rejected",
-			providerError("400 invalid_request_error: messages.0.content.1.image_url was rejected", 400),
-		],
-		[
-			"input_image rejected",
-			providerError("422 invalid_request_error: input_image is not supported by this model", 422),
-		],
-		[
-			"responses input image path",
-			providerError("400 invalid_request_error: input.0.content.1.input_image: invalid payload", 400),
-		],
-		[
-			"vision capability unsupported",
-			providerError("400 Bad Request: This model does not support vision inputs", 400),
-		],
-		[
-			"image input unsupported for this model",
-			providerError("400 Bad Request: Image input for this model is not supported", 400),
-		],
-		[
-			"image input unsupported for named model",
-			providerError("400 Bad Request: Image input for model gpt-4 is not supported", 400),
-		],
-		[
-			"too many images",
-			providerError("400 invalid_request_error: Request contains too many images (105 > 100)", 400),
-		],
-		[
-			"maximum number of images",
-			providerError("400 Bad Request: You have exceeded the maximum number of images allowed per request (50)", 400),
-		],
-		[
-			"at most N images",
-			providerError("400 invalid_request_error: At most 100 images may be provided in a single request", 400),
-		],
-		["image count limit", providerError("400 Bad Request: Image count limit exceeded (max 50)", 400)],
-		["only N image allowed", providerError("422 Unprocessable Entity: Only 1 image is allowed per request", 422)],
-		["status-less invalid image", providerError("invalid image data")],
-		["status-less image input error", providerError("image input error: could not process image")],
-	])("accepts %s", (_label, message) => {
-		expect(isRejectedImageProviderError(message)).toBe(true);
-	});
-
-	it.each([
-		[
-			"effort validation",
-			providerError("400 invalid_request_error: reasoning_effort is not supported for this model", 400),
-		],
-		["thinking signature", providerError("400 invalid_request_error: Invalid `signature` in `thinking` block", 400)],
-		["rate limit", providerError("429 Too Many Requests: could not process image", 429)],
-		["server error", providerError("500 Internal Server Error: could not process image", 500)],
-		[
-			"context overflow",
-			providerError("400 invalid_request_error: prompt is too long: 213500 tokens > 200000 maximum", 400),
-		],
-		[
-			"tool schema",
-			providerError("400 invalid_request_error: tools.0.custom.input_schema: invalid image property in schema", 400),
-		],
-		["bare 429 code", providerError("upstream code 429: could not process image")],
-		["bare 503 code", providerError("upstream code 503: could not process image")],
-		[
-			"text content mentioning image",
-			providerError("400 invalid_request_error: messages.0.content.0.text: invalid value 'image'", 400),
-		],
-		["invalid model containing vision", providerError("400 Bad Request: Invalid model: llava-vision", 400)],
-		[
-			"model containing vision not found",
-			providerError("400 Bad Request: model 'gpt-4-vision-preview' not found", 400),
-		],
-		[
-			"model containing vision does not exist",
-			providerError("400 Bad Request: The model 'claude-vision' does not exist", 400),
-		],
-		["model named vision unsupported", providerError("400 Bad Request: model vision is not supported", 400)],
-		[
-			"model containing image unsupported",
-			providerError("400 Bad Request: model 'gpt-image-1' is not supported", 400),
-		],
-		["non-image MIME application/pdf", providerError("400 Bad Request: Unsupported MIME type: application/pdf", 400)],
-		[
-			"non-image MIME audio/mpeg",
-			providerError("400 invalid_request_error: unsupported media_type: audio/mpeg", 400),
-		],
-		[
-			"non-image MIME listing allowed image types",
-			providerError("400 Bad Request: Unsupported MIME type: application/pdf (only image/png supported)", 400),
-		],
-	])("rejects %s", (_label, message) => {
-		expect(isRejectedImageProviderError(message)).toBe(false);
-	});
-
-	it("keeps image-dimension 400s recoverable despite generic overflow classification", () => {
-		const message = providerError("400 Bad Request: image exceeds the limit of 8000 pixels", 400);
-		const id = AIError.classifyMessage(message);
-		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
-		expect(isRejectedImageProviderError(message)).toBe(true);
-
-		const fixture = createHost({
-			initialMessages: [userMessage([{ type: "text", text: "look" }, IMAGE])],
-			stripActiveContextImages: async () => ({ removed: 0 }),
-		});
-		fixture.messages.push(message);
-		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
-		expect(recovery.canRecoverRejectedContext(message)).toBe(true);
-		expect(recovery.isRetryableError(message)).toBe(true);
-	});
-
-	it("detects active images only on non-assistant messages", () => {
-		const assistant = providerError("400 bad request", 400);
-		expect(hasActiveContextImages([assistant])).toBe(false);
-		expect(hasActiveContextImages([userMessage([{ type: "text", text: "look" }, IMAGE])])).toBe(true);
-		expect(hasActiveContextImages([toolResultMessage([IMAGE])])).toBe(true);
-
-		const custom: CustomMessage = {
-			role: "custom",
-			customType: "test",
-			content: [IMAGE],
-			display: true,
-			timestamp: Date.now(),
-		};
-		expect(hasActiveContextImages([custom])).toBe(true);
-
-		const bash: BashExecutionMessage = {
-			role: "bashExecution",
-			command: "imgcat shot.png",
-			output: "",
-			exitCode: 0,
-			cancelled: false,
-			truncated: false,
-			images: [IMAGE],
-			timestamp: Date.now(),
-		};
-		expect(hasActiveContextImages([bash])).toBe(true);
-		expect(hasActiveContextImages([{ ...bash, excludeFromContext: true }])).toBe(false);
-
-		const mention: FileMentionMessage = {
-			role: "fileMention",
-			files: [{ path: "shot.png", content: "", image: IMAGE }],
-			timestamp: Date.now(),
-		};
-		expect(hasActiveContextImages([mention])).toBe(true);
-	});
-});
-
 describe("stripActiveContextImagesInEntries", () => {
 	it("strips only the window the provider receives after a reset or readable compaction", () => {
 		const preReset = messageEntry(userMessage([IMAGE]));
@@ -477,6 +327,17 @@ describe("stripActiveContextImagesInEntries", () => {
 		expect(stripActiveContextImagesInEntries(resetAfterCompaction, model).removed).toBe(1);
 		expect(contentOf(oldTail)).toEqual([IMAGE]);
 		expect(contentOf(fresh)).toEqual([PLACEHOLDER_BLOCK]);
+	});
+
+	it("strips only the newest accepted image carrier when none are unaccepted", () => {
+		const older = messageEntry(userMessage([IMAGE]));
+		const newer = messageEntry(userMessage([IMAGE, IMAGE]));
+		const accepted = () => messageEntry(assistantTurn([{ type: "text", text: "seen" }], 1_000));
+		const entries = [older, accepted(), newer, accepted(), messageEntry(imageRejection())];
+
+		expect(stripActiveContextImagesInEntries(entries, model).removed).toBe(2);
+		expect(contentOf(older)).toEqual([IMAGE]);
+		expect(contentOf(newer)).toEqual([PLACEHOLDER_BLOCK, PLACEHOLDER_BLOCK]);
 	});
 
 	it("replaces images in every sent entry kind and leaves rows kept out of context alone", () => {
@@ -525,16 +386,7 @@ describe("stripActiveContextImagesInEntries", () => {
 	});
 
 	it("keeps native Responses computer screenshots and strips them where the content image is sent", () => {
-		const computerResult = (): SessionMessageEntry =>
-			messageEntry({
-				...toolResultMessage([{ type: "text", text: "clicked" }, IMAGE]),
-				toolName: "computer",
-				providerMetadata: {
-					type: "computer",
-					screenshot: { type: "computer_screenshot", image_url: `data:image/png;base64,${IMAGE.data}` },
-					acknowledgedSafetyChecks: [],
-				},
-			});
+		const computerResult = () => messageEntry(computerResultMessage());
 		const responsesModel: Model = { ...mini, api: "openai-responses" };
 
 		const onResponses = computerResult();
@@ -614,6 +466,48 @@ describe("stripActiveContextImagesInEntries", () => {
 });
 
 describe("TurnRecovery rejected-context repair", () => {
+	it("routes image dimensions to context repair despite the generic overflow classification", () => {
+		const message = providerError("400 Bad Request: image exceeds the limit of 8000 pixels", 400);
+		const id = AIError.classifyMessage(message);
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		const fixture = createHost({
+			initialMessages: [userMessage([IMAGE]), message],
+			stripActiveContextImages: async () => ({ removed: 1 }),
+		});
+		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
+
+		expect(recovery.canRecoverRejectedContext(message)).toBe(true);
+		expect(recovery.isRetryableError(message)).toBe(true);
+	});
+
+	it("does not enter image repair or consult switch-only fallback for native Responses screenshots", async () => {
+		let fallbackConsults = 0;
+		const failed = imageRejection(400, { api: "openai-responses", provider: mini.provider, model: mini.id });
+		const responsesModel: Model = { ...mini, api: "openai-responses" };
+		const fixture = createHost({
+			currentModel: responsesModel,
+			initialMessages: [computerResultMessage(), failed],
+			modelFallback: true,
+			fallbackChains: { [MINI]: [SONNET] },
+			contextFitsModel: () => {
+				fallbackConsults++;
+				return false;
+			},
+			stripActiveContextImages: async messages => ({
+				removed: stripActiveContextImagesInEntries(messages.map(messageEntry), responsesModel).removed,
+			}),
+		});
+		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
+
+		expect(recovery.isHardErrorFallbackEligible(failed)).toBe(true);
+		expect(recovery.canRecoverRejectedContext(failed)).toBe(false);
+		expect(recovery.isRetryableError(failed)).toBe(false);
+		expect(await recovery.handleRetryableError(failed)).toBe(false);
+		expect(fixture.stripCalls).toBe(0);
+		expect(fallbackConsults).toBe(0);
+		expect(fixture.continues).toEqual([]);
+	});
+
 	it("strips active-context images once and retries immediately without a fallback walk", async () => {
 		const fixture = createHost({
 			initialMessages: [userMessage([{ type: "text", text: "look" }, IMAGE])],
@@ -654,16 +548,16 @@ describe("TurnRecovery rejected-context repair", () => {
 		expect(fixture.continues).toHaveLength(1);
 	});
 
-	it("preserves ordinary OpenAI Responses stale-item 400 retry", async () => {
+	it("defers to the active model's ordinary Responses stale-item retry even with image rejection wording", async () => {
 		const responsesModel: Model = { ...mini, api: "openai-responses" };
 		const staleItemError = providerError(
-			"HTTP 400: Item with id 'rs_0123456789' not found. Items are not persisted when `store` is set to false.",
+			"HTTP 400: Item with id 'rs_0123456789' not found. Items are not persisted when `store` is set to false. Could not process image.",
 			400,
-			{ api: "openai-responses", provider: responsesModel.provider, model: responsesModel.id },
 		);
 		const fixture = createHost({
 			currentModel: responsesModel,
-			stripActiveContextImages: async () => ({ removed: 0 }),
+			initialMessages: [userMessage([IMAGE])],
+			stripActiveContextImages: async () => ({ removed: 1 }),
 		});
 		fixture.messages.push(staleItemError);
 		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
@@ -992,30 +886,60 @@ describe("AgentSession rejected-image recovery", () => {
 		return parts.join("\n");
 	}
 
-	it("auto-strips rejected user images on HTTP 400 vision error and retries cleanly", async () => {
+	it("strips only the rejected turn's image, preserving an image accepted on the previous turn", async () => {
 		const { session, mock } = await createSession([
+			{ content: ["FIRST_IMAGE_ACCEPTED"], stopReason: "stop" },
 			{
 				content: [],
 				stopReason: "error",
 				errorMessage: "HTTP 400 invalid_request_error: could not process image: corrupt PNG data",
 			},
-			{ content: ["CONTINUED_WITHOUT_IMAGE"], stopReason: "stop" },
+			{ content: ["CONTINUED_WITHOUT_REJECTED_IMAGE"], stopReason: "stop" },
 		]);
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
 
-		await session.prompt("look at this image", {
-			images: [{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" }],
-		});
+		await session.prompt("first image", { images: [image] });
+		await session.waitForIdle();
+		await session.prompt("second image", { images: [image] });
 		await session.waitForIdle();
 
-		expect(mock.calls).toHaveLength(2);
-		expect(requestCarriesImage(mock.calls[1]!.context.messages)).toBe(false);
+		expect(mock.calls).toHaveLength(3);
+		const retriedPrompts = mock.calls[2]!.context.messages.filter(message => message.role === "user");
+		expect(retriedPrompts.find(message => messageText(message).includes("first image"))?.content).toContainEqual(
+			image,
+		);
+		const retriedSecond = retriedPrompts.find(message => messageText(message).includes("second image"));
+		expect(retriedSecond?.content).toContainEqual(PLACEHOLDER_BLOCK);
+		expect(retriedSecond?.content).not.toContainEqual(image);
 		const lastAssistant = session.messages.findLast(message => message.role === "assistant");
-		expect(lastAssistant ? messageText(lastAssistant) : "").toContain("CONTINUED_WITHOUT_IMAGE");
+		expect(lastAssistant ? messageText(lastAssistant) : "").toContain("CONTINUED_WITHOUT_REJECTED_IMAGE");
 
-		const persistedPrompt = session.sessionManager
+		const persistedPrompts = session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "message" && entry.message.role === "user");
+		expect(persistedPrompts.map(contentOf)).toEqual([
+			expect.arrayContaining([image]),
+			expect.arrayContaining([PLACEHOLDER_BLOCK]),
+		]);
+	});
+
+	it("keeps images when the provider's 400 fetch error advises retrying", async () => {
+		const { session, mock } = await createSession([
+			{ content: [], stopReason: "error", errorMessage: "400 Failed to fetch image from URL, please retry" },
+			{ content: ["RETRIED_WITH_IMAGE"], stopReason: "stop" },
+		]);
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+
+		await session.prompt("image fetch", { images: [image] });
+		await session.waitForIdle();
+
+		const requestsWithImage = mock.calls.map(call => requestCarriesImage(call.context.messages));
+		expect(requestsWithImage).toContain(true);
+		expect(requestsWithImage).not.toContain(false);
+		const prompt = session.sessionManager
 			.getBranch()
 			.find(entry => entry.type === "message" && entry.message.role === "user");
-		expect(persistedPrompt && contentOf(persistedPrompt)).toContainEqual(PLACEHOLDER_BLOCK);
+		expect(prompt && contentOf(prompt)).toContainEqual(image);
 	});
 
 	it("does not loop back to the rejected image when the repaired retry fails with an unrelated 400", async () => {
