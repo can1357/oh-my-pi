@@ -1776,6 +1776,8 @@ async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	context: Context,
 	options: Pick<OpenAIResponsesOptions, "reasoning" | "sessionId" | "promptCacheKey" | "textVerbosity">,
+	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
+	providerSessionState?: Map<string, ProviderSessionState>,
 ): Promise<OpenAICodexCompactionBody> {
 	const api = compactionV2Api(model);
 	// Serializers load only when building a native compaction request, not at session policy setup.
@@ -1795,8 +1797,8 @@ async function buildCompactionV2TurnBody(
 	const { params } = responses.buildParams(
 		model as Model<"openai-responses">,
 		codexInstructions ? { ...context, systemPrompt: undefined } : context,
-		options,
-		undefined,
+		{ ...options, forkEffortControls: true },
+		responses.getOpenAIResponsesProviderSessionState(model as Model<"openai-responses">, providerSessionState),
 	);
 	return {
 		...params,
@@ -2156,6 +2158,7 @@ export async function compact(
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						providerSessionState: summaryOptions.providerSessionState,
+						forkEffortControls: true,
 						textVerbosity: summaryOptions.textVerbosity,
 						codexCompaction: createOpenAICodexCompactionRequestContext({
 							context: summaryOptions.codexCompaction,
@@ -2186,6 +2189,7 @@ export async function compact(
 				model,
 				{ systemPrompt, messages, tools: requestTools },
 				turnOptions,
+				summaryOptions.providerSessionState,
 			);
 			if (summaryOptions.thinkingLevel === ThinkingLevel.Off) {
 				// Off sends no reasoning: a normal turn retries an effort the host
