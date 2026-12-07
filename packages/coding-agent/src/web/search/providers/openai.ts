@@ -14,12 +14,12 @@ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { searchReasoningEffort, siteHosts, withHardTimeout } from "./utils";
+import { searchReasoningEffort, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
-/** OpenAI caps each `web_search.filters` domain list at 100 entries. */
-const MAX_DOMAIN_FILTERS = 100;
+/** OpenAI caps the `web_search.filters.blocked_domains` list at 100 entries. */
+const MAX_BLOCKED_DOMAINS = 100;
 
 function getSearchQuery(params: SearchParams): { query: string; sites: string[]; excludedSites: string[] } {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -43,16 +43,20 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
 		tool.external_web_access = false;
 	}
-	// Up to 100 `allowed_domains` and 100 `blocked_domains`, sent together: an
-	// allow list does not cover an excluded subdomain inside it. A path exclusion
-	// (`-site:quora.com/answers`) must not block the whole host, so only host-only
-	// exclusions go upstream; the central post-filter enforces the rest.
-	const allowedDomains = siteHosts(sites).slice(0, MAX_DOMAIN_FILTERS);
-	const blockedDomains = [...new Set(excludedSites.filter(site => !site.includes("/")))].slice(0, MAX_DOMAIN_FILTERS);
-	const filters: Record<string, string[]> = {};
-	if (allowedDomains.length > 0) filters.allowed_domains = allowedDomains;
-	if (blockedDomains.length > 0) filters.blocked_domains = blockedDomains;
-	if (Object.keys(filters).length > 0) tool.filters = filters;
+	if (sites.length > 0) {
+		const allowedDomains = [...new Set(sites.map(site => site.split("/", 1)[0]).filter(Boolean))];
+		if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
+	}
+	// Exclusions go upstream only without an allow list; with one, the central
+	// post-filter enforces them. A path exclusion (`-site:quora.com/answers`)
+	// must not block the whole host, so only host-only exclusions are sent.
+	if (!tool.filters) {
+		const blockedDomains = [...new Set(excludedSites.filter(site => !site.includes("/")))].slice(
+			0,
+			MAX_BLOCKED_DOMAINS,
+		);
+		if (blockedDomains.length > 0) tool.filters = { blocked_domains: blockedDomains };
+	}
 
 	const body: Record<string, unknown> = {
 		model: params.model.requestModelId ?? params.model.id,
