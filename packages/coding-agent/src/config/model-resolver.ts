@@ -1274,6 +1274,21 @@ export function parseModelPattern(
 	);
 }
 
+/**
+ * The exact phases dispatch runs for `pattern` (the `provider/id` reference
+ * with its aliases, the exact bare id, the bare variant alias), retried on the
+ * base when the whole selector misses and ends in a `:<level>` thinking
+ * selector. Never substring or fuzzy matching, so a partial pool cannot
+ * resolve a selector to a model dispatch would not pick from the full one.
+ */
+export function resolveExactModelSelector(pattern: string, availableModels: Model<Api>[]): Model<Api> | undefined {
+	const context = buildPreferenceContext(availableModels, undefined);
+	const exact = matchModel(pattern, availableModels, context, { exactOnly: true });
+	if (exact) return exact;
+	const { base, level } = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	return level === undefined ? undefined : matchModel(base, availableModels, context, { exactOnly: true });
+}
+
 const DEFAULT_MODEL_ROLE = "default";
 const MODEL_ROLE_ALIAS_PREFIXES = [MODEL_ROLE_ALIAS_PREFIX, LEGACY_MODEL_ROLE_ALIAS_PREFIX];
 
