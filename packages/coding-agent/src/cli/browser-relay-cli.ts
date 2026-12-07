@@ -75,11 +75,6 @@ async function runSync(): Promise<void> {
  * kill a browser held open by a "Leave site?" dialog.
  */
 async function runChill(): Promise<void> {
-	if (process.platform === "win32") {
-		console.error("`omp browser-relay chill` supports macOS and Linux only.");
-		process.exitCode = 1;
-		return;
-	}
 	const browser = await defaultChromiumBrowser();
 	if (!browser) {
 		console.error("No supported Chromium browser was found.");
@@ -96,7 +91,7 @@ async function runChill(): Promise<void> {
 	}
 	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
 	const deadline = Date.now() + 10_000;
-	while (!(await browserRunsWith(browser, SILENT_DEBUGGER_SWITCH))) {
+	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {
 		if (Date.now() >= deadline) {
 			console.error(
 				`${browser.name} launched, but ${SILENT_DEBUGGER_SWITCH} was not detected; check chrome://version.`,
