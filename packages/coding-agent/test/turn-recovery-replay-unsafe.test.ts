@@ -919,6 +919,158 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(promptRebuilds).toBe(0);
 		});
 
+		it("completes the model transaction after an effort-only epoch bump", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const syncStarted = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const emittedEvents: string[] = [];
+			const thinkingChanges: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.configuredThinkingLevel = () => Effort.High;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => null,
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				syncStarted.resolve();
+				await releaseSync.promise;
+			};
+			host.emitSessionEvent = async (event: never) => {
+				emittedEvents.push((event as { type: string }).type);
+			};
+			const recovery = new TurnRecovery(host);
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{
+					pinFallback: true,
+					apiKey: "***",
+					signal: new AbortController().signal,
+					cause: { trigger: "request-error" },
+				},
+			);
+
+			await fallbackApplied.promise;
+			await syncStarted.promise;
+			// An effort-only selection lands while the post-swap synchronization
+			// awaited: it advances the fallback epoch without swapping the model and
+			// without aborting, so the candidate is installed but unrecorded.
+			recovery.noteExternalThinkingSelection();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			// The apply must finish its own model transaction: the fallback is
+			// attributed (model_change journaled, retry_fallback_applied emitted) so
+			// cooldown-based restoration can still fire, and the user's newer
+			// effort selection survives as the configured level.
+			expect(committed).toBe(true);
+			expect(activeModel).toBe(fallback);
+			expect(modelChanges).toHaveLength(1);
+			expect(emittedEvents).toContain("retry_fallback_applied");
+			// The hop applied its own level once; the effort-only bump landed
+			// without a further journal write from this apply.
+			expect(thinkingChanges).toHaveLength(1);
+		});
+
+		it("does not rejournal a preserved tier over a newer surviving tier selection", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const fallbackApplied = Promise.withResolvers<void>();
+			const releaseSync = Promise.withResolvers<void>();
+			const rejournalledTiers: unknown[] = [];
+			const staleTierEntry = {
+				id: "tier-stale",
+				type: "service_tier_change",
+				parentId: "think-hop",
+				serviceTier: { openai: undefined },
+			};
+			const thinkEntry = { id: "think-hop", type: "thinking_level_change", parentId: "model-change" };
+			const modelChangeEntry = { id: "model-change", type: "model_change" };
+			// The user's newer tier choice, journaled while the durable discard awaited.
+			const newerTierEntry = {
+				id: "tier-newer",
+				type: "service_tier_change",
+				parentId: "think-hop",
+				serviceTier: { openai: "priority" },
+			};
+			let entries: unknown[] = [modelChangeEntry, thinkEntry, staleTierEntry];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.sessionManager = {
+				appendModelChange: () => `model-change`,
+				getLeafId: () => "model-change",
+				discardEntryDurably: async () => {
+					// The discard awaited: the user's newer tier choice lands on the
+					// surviving branch before the discard completes.
+					entries = [modelChangeEntry, staleTierEntry, newerTierEntry];
+				},
+				getSessionId: () => "replay-unsafe-session",
+				getEntry: (id: string) => (id === "model-change" ? modelChangeEntry : undefined) as never,
+				getEntries: () => entries as never,
+				appendServiceTierChange: (tier: unknown) => {
+					rejournalledTiers.push(tier);
+				},
+			} as never;
+			host.setThinkingLevel = () => {};
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					fallbackApplied.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {
+				await releaseSync.promise;
+			};
+			const recovery = new TurnRecovery(host);
+			const controller = new AbortController();
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{ pinFallback: true, apiKey: "***", signal: controller.signal, cause: { trigger: "request-error" } },
+			);
+
+			await fallbackApplied.promise;
+			controller.abort();
+			releaseSync.resolve();
+			const committed = await applying;
+
+			expect(committed).toBe(false);
+			expect(activeModel).toBe(model);
+			// The newer tier entry survived the discard, so the preserved snapshot
+			// must not be replayed over it: no re-journal happens.
+			expect(rejournalledTiers).toEqual([]);
+		});
+
 		it("forwards an ownership predicate to the stale prompt rebuild during cancellation rollback", async () => {
 			const fallback = getBundledModel("openai", "gpt-4o-mini");
 			if (!fallback) throw new Error("Expected bundled fallback model");

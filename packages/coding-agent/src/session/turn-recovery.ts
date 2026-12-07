@@ -324,6 +324,26 @@ function newestSubtreeServiceTier(sessionManager: SessionManager, entryId: strin
 	return newest;
 }
 
+/**
+ * Re-journal a preserved tier choice on the surviving branch only when no newer
+ * tier entry has already survived there. A user tier selection landing while
+ * `discardEntryDurably()` awaited appends its own entry (or is reparented as a
+ * direct metadata child) onto the surviving branch, so replaying the preserved
+ * snapshot on top of it would journal the older choice last and a resume would
+ * restore it over the user's newer selection. Journal order is the comparison
+ * surface — the append path has no monotonic clock — and the preserved entry is
+ * excluded by object identity because it lived in the discarded subtree.
+ */
+function rejournalledTierIsStale(sessionManager: SessionManager, preserved: ServiceTierChangeEntry): boolean {
+	if (typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	let newerSurviving: ServiceTierChangeEntry | undefined;
+	for (const entry of entries) {
+		if (entry !== preserved && entry.type === "service_tier_change") newerSurviving = entry;
+	}
+	return newerSurviving !== undefined;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -2597,7 +2617,32 @@ export class TurnRecovery {
 			// synchronization awaited. Roll back only what this apply still owns:
 			// a generation change means a newer explicit selection owns the model,
 			// and reinstating the old fallback there would overwrite the user's
-			// choice, so leave that newer state untouched.
+			// choice, so leave that newer state untouched — except an effort-only
+			// epoch bump: it advances `#fallbackGeneration` without replacing the
+			// model, so the candidate above is still installed but unrecorded (no
+			// `model_change` journal, no `#activeRetryFallback` attribution), and
+			// abandoning it there would strand the session on a model whose
+			// cooldown-based restoration can never fire. The model transaction is
+			// still this continuation's to finish: fall through and complete the
+			// apply, with `lastAppliedFallbackThinkingLevel` already reflecting the
+			// user's newer effort selection captured below.
+			const effortOnlyBump =
+				!options.signal?.aborted && generation !== this.#fallbackGeneration && this.#host.model() === candidate;
+			if (effortOnlyBump) {
+				// Re-read the configured level: the bump itself may have changed it.
+				const liveThinkingLevel = this.#host.configuredThinkingLevel() ?? currentThinkingLevel;
+				if (this.#activeRetryFallback) {
+					this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = liveThinkingLevel;
+				}
+				await this.#host.emitSessionEvent({
+					type: "retry_fallback_applied",
+					from: currentSelector,
+					to: selector.raw,
+					role,
+					reason: describeFallbackCause(options.cause),
+				});
+				return true;
+			}
 			if (
 				options.signal?.aborted &&
 				generation === this.#fallbackGeneration &&
@@ -2655,8 +2700,13 @@ export class TurnRecovery {
 				// it.
 				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
 				// Re-journal the preserved tier choice on the surviving branch (live
-				// state already holds it; this only keeps replay faithful).
-				if (preservedTier) this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+				// state already holds it; this only keeps replay faithful) — unless a
+				// newer tier entry already survived the discard: the user's selection
+				// landing while the discard awaited owns the journal, and replaying the
+				// preserved snapshot over it would restore the older tier on resume.
+				if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
+					this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+				}
 				// The pre-swap synchronization may already have committed the candidate's
 				// base prompt (edit-mode or inline-descriptor change) before cancellation
 				// landed. The model restore reconciles archive/think-tool state only, so
@@ -3126,8 +3176,13 @@ export class TurnRecovery {
 			// and its effort, and the fallback's saved level must not overwrite it.
 			if (generation !== this.#fallbackGeneration || this.#host.model() !== currentModel) return false;
 			// Re-journal the preserved tier choice on the surviving branch (live
-			// state already holds it; this only keeps replay faithful).
-			if (preservedTier) this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+			// state already holds it; this only keeps replay faithful) — unless a
+			// newer tier entry already survived the discard: the user's selection
+			// landing while the discard awaited owns the journal, and replaying the
+			// preserved snapshot over it would restore the older tier on resume.
+			if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
+				this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+			}
 			// The pre-cancellation synchronization may already have committed the
 			// primary's base prompt (edit-mode or inline-descriptor change). The
 			// fallback model restore reconciles archive/think-tool state only, so
