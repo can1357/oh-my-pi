@@ -1413,6 +1413,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleSystemPrompt: string | undefined;
 	/** Name the session from the operator's messages (see {@link AgentSessionConfig.autoTitle}). */
 	readonly #autoTitle: boolean;
+	/** The host shows this session's title (see {@link AgentSessionConfig.showsTitle}). */
+	readonly #showsTitle: boolean;
 	#titleGenerationInFlightFor: string | undefined;
 	/** First-message auto-title that may be retried from conversation context.
 	 *  Once the operator's message has been declined — by the title model (too
@@ -2953,6 +2955,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
+		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
@@ -13293,13 +13296,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#scheduleTitleRefresh(trigger: SessionNameTrigger): void {
 		if ($env.PI_NO_TITLE) return;
-		// Headless subagent sessions have no operator-visible title, so a refresh
-		// only burns a tiny-model call whose result lands in JSONL and is never
-		// shown (issue #5910). In an interactive host the operator can focus a
-		// live subagent from the Agent Hub, where the status line renders its
-		// session name — so keep the refresh there and only skip subagents when
-		// no focusable UI exists (print/RPC/ACP/eval/SDK/CI).
-		if (this.#agentKind === "sub" && !isInteractiveHost()) return;
+		// A title nobody sees only burns tiny-model calls whose result lands in
+		// JSONL. Only hosts that show the title (the TUI, RPC and ACP clients)
+		// name an untitled main session here, so print/eval/SDK main sessions never
+		// get a first title; one that already carries a generated title (a resumed
+		// transcript) keeps its configured refreshes. Headless subagent sessions
+		// have no operator-visible title either (issue #5910); in an interactive
+		// host the operator can focus a live subagent from the Agent Hub, where
+		// the status line renders its session name, so keep the refresh there and
+		// only skip subagents when no focusable UI exists.
+		if (this.#agentKind === "sub" ? !isInteractiveHost() : !this.#showsTitle && !this.sessionName) return;
 		if (this.#titleRefreshInFlight) return;
 		const sessionId = this.sessionManager.getSessionId();
 		// The first title is still being named: a refreshed title landing first would
