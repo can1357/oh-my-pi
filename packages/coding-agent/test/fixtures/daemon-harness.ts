@@ -10,9 +10,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, listProcessesWithEnvPrefix, Process } from "@oh-my-pi/pi-natives";
-import { closeDaemonClient, probeDaemon } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
+import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess/worker-client";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
 
@@ -94,6 +95,48 @@ export class IsolatedDaemon {
 	/** Processes to kill on teardown if they are still alive (daemon, units). */
 	track(...pids: number[]): void {
 		for (const pid of pids) this.#pids.add(pid);
+	}
+
+	/**
+	 * The process-shared {@link daemonClient}, connected to a daemon this harness started and waited
+	 * for. A client gives a daemon it spawns 10 s to answer, and a loaded machine can take longer to
+	 * start one: a test whose subject is not the start connects here instead, so the start is bounded
+	 * by the test's own timeout and fails at once if the daemon exits first.
+	 */
+	async client(): Promise<DaemonClient> {
+		const keep = await this.#start();
+		try {
+			const connected = await daemonClient();
+			this.track(connected.welcome.daemon.pid);
+			return connected;
+		} finally {
+			keep.close();
+		}
+	}
+
+	/**
+	 * Start this dir's daemon as a client does, detached in a session of its own, and wait until it
+	 * answers. The returned connection keeps the daemon from idling out until it is closed.
+	 */
+	async #start(): Promise<DaemonClient> {
+		const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
+		const daemon = Bun.spawn(spawn.cmd, {
+			cwd: spawn.cwd ?? this.dir,
+			env: workerEnvFromParent(),
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+			detached: true,
+		});
+		this.track(daemon.pid);
+		for (;;) {
+			const probe = await probeDaemon();
+			if (probe) return probe;
+			if (daemon.exitCode !== null || daemon.signalCode !== null) {
+				throw new Error(`The daemon exited (${daemon.exitCode ?? daemon.signalCode}) before it answered`);
+			}
+			await Bun.sleep(25);
+		}
 	}
 
 	async dispose(): Promise<void> {

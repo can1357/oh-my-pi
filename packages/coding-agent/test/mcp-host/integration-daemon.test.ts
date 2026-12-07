@@ -89,7 +89,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	async function connect(): Promise<void> {
-		harness.track((await daemonClient()).welcome.daemon.pid);
+		await harness.client();
 		await manager.connectServers(CONFIGS, {});
 		expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
 	}

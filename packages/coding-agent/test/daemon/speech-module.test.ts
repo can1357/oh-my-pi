@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { daemonClient } from "../../src/daemon/client";
 import { encodeFrame, FrameDecoder, type SpeechFrame } from "../../src/daemon/modules/speech-frames";
 import { type DaemonTunnel, GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
@@ -70,8 +69,7 @@ describe("daemon speech module", () => {
 
 	/** Start the isolated daemon, open the speech unit `key`, and return a way to attach tunnels to it. */
 	async function openSpeech(key: string): Promise<() => Promise<SpeechTunnel>> {
-		const client = await daemonClient();
-		daemon.track(client.welcome.daemon.pid);
+		const client = await daemon.client();
 		const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? tempDir, FAKE_FRAME_LOG: logPath };
 		const { unit } = await client.open({
 			kind: "speech",

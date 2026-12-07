@@ -16,14 +16,11 @@ import {
 } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
-	DAEMON_WORKER_ARG,
-	type DaemonClient,
 	type DaemonCompletionEvent,
 	type DaemonResults,
 	GLOBAL_SCOPE,
 	type ProcSpec,
 } from "../../src/daemon/protocol";
-import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess/worker-client";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -55,43 +52,6 @@ function parentEnv(): Record<string, string> {
 
 function shProc(script: string): ProcSpec {
 	return { application: SHELL, args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty: false };
-}
-
-/**
- * Start the harness's daemon as a client does and wait until it answers. A client gives a daemon it
- * spawns 10 s to answer, and a loaded machine can take longer to start one: a test whose subject is
- * not the start waits here instead, bounded by its own timeout, and fails at once if the daemon
- * exits first. The returned connection keeps the daemon from idling out until it is closed.
- */
-async function startDaemon(): Promise<DaemonClient> {
-	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
-	const daemon = Bun.spawn(spawn.cmd, {
-		cwd: spawn.cwd ?? harness.dir,
-		env: workerEnvFromParent(),
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "ignore",
-	});
-	harness.track(daemon.pid);
-	for (;;) {
-		const probe = await probeDaemon();
-		if (probe) return probe;
-		if (daemon.exitCode !== null || daemon.signalCode !== null) {
-			throw new Error(`The daemon exited (${daemon.exitCode ?? daemon.signalCode}) before it answered`);
-		}
-		await Bun.sleep(25);
-	}
-}
-
-async function client() {
-	const keep = await startDaemon();
-	try {
-		const connected = await daemonClient();
-		harness.track(connected.welcome.daemon.pid);
-		return connected;
-	} finally {
-		keep.close();
-	}
 }
 
 /** Collects a child's stdout and resolves lines as they arrive. */
@@ -343,7 +303,7 @@ describe("daemon client", () => {
 	});
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
-		const daemonPid = (await client()).welcome.daemon.pid;
+		const daemonPid = (await harness.client()).welcome.daemon.pid;
 		// Keeps the daemon from idling out while the shared client is replaced.
 		const keep = (await probeDaemon())!;
 		await closeDaemonClient();
@@ -413,7 +373,7 @@ describe("daemon client", () => {
 	});
 
 	it("rejects an aborted open and releases the lease its late answer grants", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const key = "abort-open";
 		const controller = new AbortController();
 		const opening = daemon.open(
@@ -446,7 +406,7 @@ describe("daemon client", () => {
 	});
 
 	it("fires onReconnect and redelivers an unacked completion after the daemon is killed", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const firstPid = daemon.welcome.daemon.pid;
 		let reconnects = 0;
 		const removeReconnect = daemon.onReconnect(() => {
@@ -483,7 +443,7 @@ describe("daemon client", () => {
 	});
 
 	it("tunnels bytes sent immediately after attach to a proc unit and its output back", async () => {
-		const daemon = await client();
+		const daemon = await harness.client();
 		const { unit } = await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "cat", proc: shProc("exec cat") });
 		harness.track(...unit.pids);
 		const tunnel = await daemon.attach(unit.id);
