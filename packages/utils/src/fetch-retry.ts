@@ -583,8 +583,11 @@ export function isUnexpectedSocketCloseMessage(message: string): boolean {
 	);
 }
 
-const TRANSIENT_ERRNO_CODE_PATTERN =
-	/^(?:E(?:CONNRESET|CONNABORTED|CONNREFUSED|PIPE|TIMEDOUT|TIMEOUT|AI_AGAIN|NOTFOUND|NETUNREACH|HOSTUNREACH)|UND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET))$/i;
+/** Errno / undici codes for transient network failures; shared by the code and message checks. */
+const TRANSIENT_ERRNO_CODES =
+	"E(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)|UND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)";
+
+const TRANSIENT_ERRNO_CODE_PATTERN = new RegExp(`^(?:${TRANSIENT_ERRNO_CODES})$`, "i");
 
 /** `true` if the error code string identifies a transient network/socket failure. */
 export function isTransientErrnoCode(code: string): boolean {
@@ -594,13 +597,14 @@ export function isTransientErrnoCode(code: string): boolean {
 /** `true` if the error or its cause chain (up to depth 2) carries a transient errno code. */
 export function hasTransientErrnoCode(error: unknown, depth = 0): boolean {
 	if (depth > 2 || typeof error !== "object" || error === null) return false;
-	const info = error as { code?: unknown; cause?: unknown };
-	if (typeof info.code === "string" && isTransientErrnoCode(info.code)) return true;
-	return info.cause !== undefined ? hasTransientErrnoCode(info.cause, depth + 1) : false;
+	if ("code" in error && typeof error.code === "string" && isTransientErrnoCode(error.code)) return true;
+	return "cause" in error && error.cause !== undefined ? hasTransientErrnoCode(error.cause, depth + 1) : false;
 }
 
-const TRANSIENT_MESSAGE_PATTERN =
-	/overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|connection reset|unable to connect|fetch failed|network error|stream stall|other side closed|socket hang up|tls handshake (?:failed|timed? ?out|error)|disconnected before secure tls connection was established|\bFailedToOpenSocket\b|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)/i;
+const TRANSIENT_MESSAGE_PATTERN = new RegExp(
+	String.raw`overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|connection reset|unable to connect|fetch failed|network error|stream stall|other side closed|socket hang up|tls handshake (?:failed|timed? ?out|error)|disconnected before secure tls connection was established|\bFailedToOpenSocket\b|\b(?:${TRANSIENT_ERRNO_CODES})\b|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)`,
+	"i",
+);
 
 const VALIDATION_MESSAGE_PATTERN =
 	/invalid|validation|bad request|unsupported|schema|missing required|not found|unauthorized|forbidden/i;

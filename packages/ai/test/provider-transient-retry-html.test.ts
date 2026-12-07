@@ -297,5 +297,6 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		expect(isRetryableError(Object.assign(new Error("socket dropped"), { code: "ECONNRESET" }))).toBe(true);
 		expect(isRetryableError(new Error("Connection reset by peer"))).toBe(true);
 		expect(isRetryableError(Object.assign(new Error("Connection reset by peer"), { status: 400 }))).toBe(false);
+		expect(isRetryableError(Object.assign(new Error("tls record failure"), { code: "EPROTO" }))).toBe(true);
 	});
 });
