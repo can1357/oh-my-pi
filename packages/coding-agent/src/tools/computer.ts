@@ -182,17 +182,19 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 
 /**
  * Computer prompts rendered for who decides takeover (the model, under the default `computer.takeover` modes, or
- * omp, under `foreground` and `always`) and whether the act helpers are on. Each template's four variants are
- * rendered once, at index `(ompTakeover ? 2 : 0) + (act ? 1 : 0)`.
+ * omp, under `foreground` and `always`), whether the user's `refuse` setting forbids it, and whether the act helpers
+ * are on. Each template's six variants are rendered once, at index
+ * `(takeoverRefused ? 4 : ompTakeover ? 2 : 0) + (act ? 1 : 0)`.
  */
 const computerPromptRenders = new Map<string, (string | undefined)[]>();
 
 function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"], act: boolean): string {
 	const ompTakeover = !modelChoosesTakeover(mode);
+	const takeoverRefused = mode === "refuse";
 	let renders = computerPromptRenders.get(template);
 	if (!renders) computerPromptRenders.set(template, (renders = []));
-	const slot = (ompTakeover ? 2 : 0) + (act ? 1 : 0);
-	return (renders[slot] ??= prompt.render(template, { ompTakeover, act }));
+	const slot = (takeoverRefused ? 4 : ompTakeover ? 2 : 0) + (act ? 1 : 0);
+	return (renders[slot] ??= prompt.render(template, { ompTakeover, takeoverRefused, act }));
 }
 
 /** Create the enabled-only computer host prelude for one tool session. */
@@ -222,7 +224,14 @@ export function createComputerPrelude(
 				isActEnabled(session),
 			);
 		},
-		inlineDocumentation: true,
+		summary: "Drive native desktop windows, screenshots, input, accessibility trees, and clipboard",
+		get firstCallDocumentation() {
+			return renderComputerPrompt(
+				computerPreludeAssets.firstCallDocumentation,
+				cfgComputerTakeover.get(session.settings),
+				isActEnabled(session),
+			);
+		},
 		javascript: computerPreludeAssets.javascript,
 		python: computerPreludeAssets.python,
 		exports: ["computer"],

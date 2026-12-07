@@ -3181,6 +3181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reconcileSettingsGatedTools: config.reconcileSettingsGatedTools,
 			rebuildSystemPrompt: config.rebuildSystemPrompt,
 			getMcpServerInstructions: config.getMcpServerInstructions,
+			canInspectMcpServer: config.canInspectMcpServer,
 			bindsMcpToEval: config.bindsMcpToEval,
 			evalBoundToolNames: config.evalBoundToolNames,
 			toolCommands: config.toolCommands,

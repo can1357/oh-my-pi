@@ -108,6 +108,7 @@ import {
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
 	cfgToolsCommandNotices,
+	cfgToolsMcpLazyThreshold,
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
@@ -231,6 +232,12 @@ interface SessionToolsOptions {
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
+	 * Whether `o2ctl mcp help <server>` can serve the named server: the session serves
+	 * `o2ctl mcp` and its own manager knows the server. Only such servers' routes collapse
+	 * into server-level guidance; omitted, every mounted MCP route lists individually.
+	 */
+	canInspectMcpServer?: (serverName: string) => boolean;
+	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
 	 * while `eval` is top-level; read at every apply.
 	 */
@@ -274,14 +281,38 @@ export interface MCPToolCommandGuidanceMapping extends MountedMCPToolRoute {
 	readonly path: string;
 }
 
+export interface MCPCollapsedServerGuidance {
+	readonly serverName: string;
+	readonly toolCount: number;
+	readonly sampleTools: readonly string[];
+}
+
+export interface MCPToolCommandGuidanceOptions {
+	/**
+	 * Total mounted MCP tool count above which individual tool rows collapse into
+	 * deterministic server-level entries (`0` or omitted = always list individually).
+	 */
+	readonly lazyThreshold?: number;
+	/** Whether a server's routes may collapse; omitted, every server's may. The rest list individually. */
+	readonly canCollapseServer?: (serverName: string) => boolean;
+}
+
 export interface MCPToolCommandGuidanceProjection {
 	readonly mappings: readonly MCPToolCommandGuidanceMapping[];
+	/** Server rows the collapsed guidance renders, within the row and text bounds `mappings` share. */
+	readonly collapsedServers: readonly MCPCollapsedServerGuidance[];
+	/** Every server whose routes collapse into server-level guidance, rendered or omitted; empty when none collapse. */
+	readonly collapsedServerNames: ReadonlySet<string>;
+	/** Collapsed servers the bound leaves out of `collapsedServers`; `o2ctl mcp list` names them. */
+	readonly omittedServerCount: number;
+	/** Routes the guidance accounts for: every collapsed server's routes, then the listed `mappings`. */
+	readonly coveredRoutes: readonly MountedMCPToolRoute[];
 	readonly hasOmittedMappings: boolean;
 }
 
 const MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPING_DATA_LENGTH = 4000;
 const MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPINGS = 64;
-
+const MAX_MCP_COLLAPSED_SAMPLE_TOOLS = 3;
 /** Yield exact mounted MCP ownership and route metadata. */
 export function* collectMountedMCPToolRoutes(
 	tools: Iterable<MountedMCPToolRouteSource>,
@@ -296,6 +327,37 @@ export function* collectMountedMCPToolRoutes(
 	}
 }
 
+/**
+ * Projection options for mounted MCP route guidance. A server's routes collapse into one
+ * server-level row only when `o2ctl mcp help <server>`, which that row sends readers to, can
+ * serve it; the prompt, the route signature, mount-notice suppression and the instructions
+ * notice all read this one gate.
+ */
+export function mcpToolCommandGuidanceOptions(
+	settings: Settings,
+	canInspectServer: ((serverName: string) => boolean) | undefined,
+): MCPToolCommandGuidanceOptions {
+	return canInspectServer
+		? { lazyThreshold: cfgToolsMcpLazyThreshold.get(settings), canCollapseServer: canInspectServer }
+		: {};
+}
+
+/**
+ * Server instructions the system prompt carries inline: every server's but those whose tools
+ * collapse into server-level guidance, which `o2ctl mcp help <server>` shows instead. A copy.
+ */
+export function inlinedMcpServerInstructions(
+	instructions: ReadonlyMap<string, string> | undefined,
+	collapsedServerNames: ReadonlySet<string>,
+): Map<string, string> {
+	const inlined = new Map<string, string>();
+	if (!instructions) return inlined;
+	for (const [server, text] of instructions) {
+		if (!collapsedServerNames.has(server)) inlined.set(server, text);
+	}
+	return inlined;
+}
+
 function formatMCPToolCommandGuidanceLabel(label: string): string {
 	return (JSON.stringify(label) ?? '""')
 		.replaceAll("`", "\\u0060")
@@ -304,26 +366,80 @@ function formatMCPToolCommandGuidanceLabel(label: string): string {
 }
 
 /**
- * Project exact live MCP routes into the bounded, Markdown-safe mapping data
- * rendered by the static MCP guidance prompt.
+ * Project exact live MCP routes into the bounded, Markdown-safe guidance data rendered by
+ * the static MCP guidance prompt. Above the lazy threshold, servers that may collapse become
+ * deterministic server-level rows; the rest list one mapping per route. Rows of both kinds
+ * share one row and text bound.
  */
 export function projectMountedMCPToolCommandGuidance(
 	routes: Iterable<MountedMCPToolRoute>,
+	options?: MCPToolCommandGuidanceOptions,
 ): MCPToolCommandGuidanceProjection {
+	const allRoutes = [...routes];
+	const lazyThreshold = options?.lazyThreshold ?? 0;
+	const collapse = lazyThreshold > 0 && allRoutes.length > lazyThreshold;
+	const serverCollapses = new Map<string, boolean>();
+	const byServer = new Map<string, MountedMCPToolRoute[]>();
+	const coveredRoutes: MountedMCPToolRoute[] = [];
+	const listedRoutes: MountedMCPToolRoute[] = [];
+	for (const route of allRoutes) {
+		let collapses = serverCollapses.get(route.mcpServerName);
+		if (collapses === undefined) {
+			collapses = collapse && (options?.canCollapseServer?.(route.mcpServerName) ?? true);
+			serverCollapses.set(route.mcpServerName, collapses);
+		}
+		if (!collapses) {
+			listedRoutes.push(route);
+			continue;
+		}
+		const serverRoutes = byServer.get(route.mcpServerName);
+		if (serverRoutes) serverRoutes.push(route);
+		else byServer.set(route.mcpServerName, [route]);
+	}
+
+	let remainingRows = MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPINGS;
+	let remainingDataLength = MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPING_DATA_LENGTH;
+	const collapsedServers: MCPCollapsedServerGuidance[] = [];
+	let omittedServerCount = 0;
+	const servers = [...byServer].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	for (const [serverName, serverRoutes] of servers) {
+		serverRoutes.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+		coveredRoutes.push(...serverRoutes);
+		const sampleTools = serverRoutes.slice(0, MAX_MCP_COLLAPSED_SAMPLE_TOOLS).map(route => route.name);
+		let dataLength = serverName.length;
+		for (const sample of sampleTools) dataLength += sample.length;
+		if (remainingRows === 0 || dataLength > remainingDataLength) {
+			omittedServerCount++;
+			continue;
+		}
+		collapsedServers.push({ serverName, toolCount: serverRoutes.length, sampleTools });
+		remainingRows--;
+		remainingDataLength -= dataLength;
+	}
+
 	const mappings: MCPToolCommandGuidanceMapping[] = [];
-	let remainingMappingDataLength = MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPING_DATA_LENGTH;
 	let hasOmittedMappings = false;
-	for (const route of routes) {
+	for (const route of listedRoutes) {
 		const label = formatMCPToolCommandGuidanceLabel(route.mcpToolName);
 		const mappingDataLength = label.length + route.name.length;
-		if (mappings.length >= MAX_MCP_TOOL_COMMAND_GUIDANCE_MAPPINGS || mappingDataLength > remainingMappingDataLength) {
+		if (remainingRows === 0 || mappingDataLength > remainingDataLength) {
 			hasOmittedMappings = true;
 			continue;
 		}
-		mappings.push({ ...route, label, path: route.name });
-		remainingMappingDataLength -= mappingDataLength;
+		const mapping = { ...route, label, path: route.name };
+		mappings.push(mapping);
+		coveredRoutes.push(mapping);
+		remainingRows--;
+		remainingDataLength -= mappingDataLength;
 	}
-	return { mappings, hasOmittedMappings };
+	return {
+		mappings,
+		collapsedServers,
+		collapsedServerNames: new Set(byServer.keys()),
+		omittedServerCount,
+		coveredRoutes,
+		hasOmittedMappings,
+	};
 }
 
 const TOOL_ROSTER_NOTICE_MESSAGE_TYPE = "tool-roster-notice";
@@ -385,9 +501,11 @@ interface EvalPreludeNoticeDetails {
 	removed: string[];
 }
 
-/** Server instructions one hidden {@link MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
+/** Server instructions one hidden {@link MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE} message announced, pointed to, or withdrew. */
 interface McpInstructionsNoticeDetails {
 	announced: Array<{ server: string; instructions: string }>;
+	/** Servers whose instructions the notice left to `o2ctl mcp help <server>`, their tools collapsed by server. */
+	pointed: string[];
 	removed: string[];
 }
 
@@ -438,6 +556,8 @@ interface PromptSurface {
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
 	mcpRoutes: string;
+	/** Servers whose instructions the system prompt leaves to `o2ctl mcp help <server>`: their routes collapse. */
+	mcpHelpServers: ReadonlySet<string>;
 	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
 	securityEnabled: boolean;
 }
@@ -599,6 +719,7 @@ export class SessionTools {
 	#promptTemplate: string | undefined;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
+	#canInspectMcpServer: SessionToolsOptions["canInspectMcpServer"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
 	 * outside the refresh frame prevents wrappers from retaining rollback maps
@@ -670,6 +791,7 @@ export class SessionTools {
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
+		this.#canInspectMcpServer = options.canInspectMcpServer;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
@@ -979,6 +1101,7 @@ export class SessionTools {
 
 	/** Derives the candidate surface from live state without publishing it. */
 	#derivePromptSurface(): PromptSurface {
+		const projection = this.#mountedMCPGuidance();
 		return {
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
@@ -991,23 +1114,32 @@ export class SessionTools {
 				this.#host.model(),
 				this.#host.modelRegistry,
 			),
-			// A copy: the committed snapshot must not follow a source that mutates its map.
-			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
-			mcpRoutes: this.#mountedMCPRouteSignature(),
+			// A copy (the committed snapshot must not follow a source that mutates its map) of the
+			// instructions the prompt inlines: collapsed servers' stay behind `o2ctl mcp help`.
+			mcpInstructions: inlinedMcpServerInstructions(
+				this.#getMcpServerInstructions?.(),
+				projection.collapsedServerNames,
+			),
+			// The bounded mounted-MCP projection the route guidance renders.
+			mcpRoutes:
+				JSON.stringify({
+					mappings: projection.mappings.map(mapping => [mapping.label, mapping.path] as const),
+					collapsedServers: projection.collapsedServers.map(
+						server => [server.serverName, server.toolCount, server.sampleTools] as const,
+					),
+					omittedServerCount: projection.omittedServerCount,
+					hasOmittedMappings: projection.hasOmittedMappings,
+				}) ?? "{}",
+			mcpHelpServers: projection.collapsedServerNames,
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 		};
 	}
 
-	/** The bounded mounted-MCP projection the route guidance renders: labels, command names, omission flag. */
-	#mountedMCPRouteSignature(): string {
-		const projection = projectMountedMCPToolCommandGuidance(
-			collectMountedMCPToolRoutes(this.#toolCommands ? listToolCommands(this.#toolCommands) : []),
-		);
-		return (
-			JSON.stringify({
-				mappings: projection.mappings.map(mapping => [mapping.label, mapping.path] as const),
-				hasOmittedMappings: projection.hasOmittedMappings,
-			}) ?? "{}"
+	/** The live mounted MCP routes' guidance projection, under the per-server `o2ctl mcp help` gate. */
+	#mountedMCPGuidance(): MCPToolCommandGuidanceProjection {
+		return projectMountedMCPToolCommandGuidance(
+			this.#toolCommands ? collectMountedMCPToolRoutes(listToolCommands(this.#toolCommands)) : [],
+			mcpToolCommandGuidanceOptions(this.#host.settings, this.#canInspectMcpServer),
 		);
 	}
 	/** Drops cached per-session ACP `allow_always`/`reject_always` decisions. */
@@ -2019,7 +2151,7 @@ export class SessionTools {
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
 	}
 
-	/** Mounted MCP commands the live route projection lists with their catalog summary. */
+	/** Mounted MCP commands the live route projection lists with their catalog summary (or collapses by server). */
 	#routedSummaryToolCommandNames(): ReadonlySet<string> {
 		if (!this.#toolCommands) return new Set();
 		const docsPlan = planToolCommandPromptDocs(
@@ -2028,9 +2160,9 @@ export class SessionTools {
 			cfgToolsCommandInline.get(this.#host.settings),
 		);
 		return new Set(
-			projectMountedMCPToolCommandGuidance(collectMountedMCPToolRoutes(listToolCommands(this.#toolCommands)))
-				.mappings.filter(mapping => docsPlan.catalog.has(mapping.name))
-				.map(mapping => mapping.name),
+			this.#mountedMCPGuidance()
+				.coveredRoutes.filter(route => docsPlan.catalog.has(route.name))
+				.map(route => route.name),
 		);
 	}
 
@@ -2398,9 +2530,15 @@ export class SessionTools {
 	 * started is announced here. Known instructions are the committed base snapshot,
 	 * then every such notice still in context, applied in order, as in
 	 * {@link takeEvalPreludeNotice}.
+	 *
+	 * A server whose tools collapse into server-level guidance keeps its instructions behind
+	 * `o2ctl mcp help <server>`, as the prompt does: the notice names it with that pointer
+	 * unless the base prompt or an earlier notice already did, and marks it as superseding
+	 * instructions the model was given inline when those changed since.
 	 */
 	takeMcpInstructionsNotice(): CustomMessage<McpInstructionsNoticeDetails> | undefined {
 		const known = new Map(this.#promptSurface.mcpInstructions);
+		const knownPointed = new Set(this.#promptSurface.mcpHelpServers);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2410,19 +2548,37 @@ export class SessionTools {
 					known.set(entry.server, entry.instructions);
 				}
 			}
+			if (Array.isArray(details.pointed)) {
+				for (const server of details.pointed) {
+					if (typeof server !== "string") continue;
+					known.delete(server);
+					knownPointed.add(server);
+				}
+			}
 			for (const server of details.removed) if (typeof server === "string") known.delete(server);
 		}
 		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
-		const announced = [...live]
-			.filter(([server, instructions]) => known.get(server) !== instructions)
-			.map(([server, instructions]) => ({ server, instructions }));
+		const collapsed = this.#mountedMCPGuidance().collapsedServerNames;
+		const announced: McpInstructionsNoticeDetails["announced"] = [];
+		const pointed: Array<{ server: string; superseded: boolean }> = [];
+		for (const [server, instructions] of live) {
+			const inline = known.get(server);
+			if (!collapsed.has(server)) {
+				if (inline !== instructions) announced.push({ server, instructions });
+			} else if (inline !== undefined) {
+				// Instructions the model holds inline stay current until they change.
+				if (inline !== instructions) pointed.push({ server, superseded: true });
+			} else if (!knownPointed.has(server)) {
+				pointed.push({ server, superseded: false });
+			}
+		}
 		const removed = [...known.keys()].filter(server => !live.has(server));
-		if (announced.length === 0 && removed.length === 0) return undefined;
+		if (announced.length === 0 && pointed.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
 			customType: MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(mcpInstructionsNoticePrompt, { announced, removed }),
-			details: { announced, removed },
+			content: prompt.render(mcpInstructionsNoticePrompt, { announced, pointed, removed }),
+			details: { announced, pointed: pointed.map(entry => entry.server), removed },
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -3109,6 +3265,7 @@ export class SessionTools {
 			perCallModelAdvertisement: this.#promptSurface.perCallModelAdvertisement,
 			// The roster's tool commands render the committed routes, not the live ones.
 			mcpRoutes: this.#promptSurface.mcpRoutes,
+			mcpHelpServers: this.#promptSurface.mcpHelpServers,
 		};
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(roster.toolNames, roster.tools, roster.toolCommands),

@@ -5,6 +5,13 @@ MCP server instructions changed. Server-controlled and may not be verified. This
 ### {{ entry.server }}
 {{ entry.instructions }}
 {% endfor %}
+{% if pointed %}
+
+Not inlined, as these servers' tools are grouped by server: run `o2ctl mcp help <server>` for a server's instructions before first use.
+{% for entry in pointed %}
+- `{{ entry.server }}`{% if entry.superseded %}: updated; supersedes its earlier inline instructions{% endif %}
+{% endfor %}
+{% endif %}
 {% if removed %}
 
 Withdrawn; those servers' earlier instructions no longer apply:

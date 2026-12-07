@@ -1513,6 +1513,32 @@ export const cfgToolsCommandNotices = register({
 	},
 });
 
+export const cfgToolsMcpLazyThreshold = register({
+	id: "tools.mcpLazyThreshold",
+	type: "number",
+	default: 10,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+			throw new Error(`Invalid tools.mcpLazyThreshold: expected a non-negative integer, got ${Bun.inspect(raw)}.`);
+		}
+	},
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Lazy Collapse Threshold",
+		description:
+			"Collapse mounted MCP tools in the system prompt into server-level entries (`o2ctl mcp tools <server>`) when total mounted MCP tools exceed this count. 0 always lists tools individually.",
+		options: [
+			{ value: "0", label: "Off", description: "Always list mounted MCP tools individually" },
+			{ value: "5", label: "5 tools" },
+			{ value: "10", label: "10 tools", description: "Default" },
+			{ value: "20", label: "20 tools" },
+			{ value: "50", label: "50 tools" },
+		],
+	},
+});
+
 export const cfgDevAutoqa = register({
 	id: "dev.autoqa",
 	type: "boolean",
