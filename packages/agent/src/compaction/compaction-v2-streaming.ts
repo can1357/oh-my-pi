@@ -213,10 +213,8 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 export function buildCompactionV2Request(
 	model: Model,
 	input: unknown[],
-	instructions: string,
+	systemPrompt: readonly string[] | string,
 	options?: {
-		/** Individual prompt blocks, when available, for the standard Responses instruction prefix. */
-		systemPrompt?: readonly string[];
 		systemRole?: OpenAICompatPolicy["messages"]["systemRole"];
 		tools?: unknown[];
 		reasoning?: { effort: string; summary: string };
@@ -229,20 +227,22 @@ export function buildCompactionV2Request(
 	const cacheOptions = { sessionId: options?.sessionId, promptCacheKey: options?.promptCacheKey };
 	const promptCacheKey = getOpenAIPromptCacheKey(cacheOptions);
 	const developerInstructions =
-		model.api === "openai-responses" &&
+		compactionV2Api(model) === "openai-responses" &&
 		!model.useResponsesLite &&
 		usesInlineDeveloperInstructions(
-			model as Model<"openai-responses">,
+			model.compat !== undefined && "uncachedInstructions" in model.compat && model.compat.uncachedInstructions,
 			options?.systemRole ??
 				resolveOpenAICompatPolicy(model, { endpoint: "responses", reasoning: options?.reasoning?.effort }).messages
 					.systemRole,
 		)
-			? buildResponsesDeveloperInstructions(options?.systemPrompt ?? instructions)
+			? buildResponsesDeveloperInstructions(systemPrompt)
 			: undefined;
 	const body: OpenAICodexCompactionBody = {
 		model: resolveCompactionV2Model(model),
 		input: developerInstructions?.length ? [...developerInstructions, ...input] : input,
-		...(developerInstructions ? {} : { instructions }),
+		...(developerInstructions
+			? {}
+			: { instructions: typeof systemPrompt === "string" ? systemPrompt : systemPrompt.join("\n\n") }),
 		stream: true,
 		store: false,
 		...(options?.reasoning || model.useResponsesLite

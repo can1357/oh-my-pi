@@ -1232,10 +1232,10 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 
 /** Whether a Responses request sends its instructions as inline developer messages. */
 export function usesInlineDeveloperInstructions(
-	model: Model<"openai-responses">,
+	uncachedInstructions: boolean,
 	systemRole: OpenAICompatPolicy["messages"]["systemRole"],
 ): boolean {
-	return systemRole === "developer" || model.compat.uncachedInstructions;
+	return systemRole === "developer" || uncachedInstructions;
 }
 
 function encodeChatCompletionsDisabledReasoning(

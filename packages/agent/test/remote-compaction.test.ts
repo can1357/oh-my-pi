@@ -1298,6 +1298,8 @@ describe("requestCompactionV2Streaming", () => {
 
 	test("negotiates Codex V2 compaction for an explicit Responses endpoint", async () => {
 		const model = makeModel<Api>("openai-responses", {
+			id: "gpt-6.2-sol",
+			baseUrl: "https://responses.example/v1",
 			remoteCompaction: {
 				...V2_ON,
 				api: "openai-codex-responses",
@@ -1306,12 +1308,21 @@ describe("requestCompactionV2Streaming", () => {
 		});
 		const { fetch, requests } = recordFetch();
 
-		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, v2Request(model), undefined, { fetch });
+		const promptCacheKey = "codex-override-thread";
+		const request = v2Request(model, { promptCacheKey });
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, { fetch });
 
 		const [{ headers, body }] = requests;
 		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
 		expect(headers.get("x-openai-internal-codex-residency")).toBe("us");
 		expect(body.client_metadata?.["x-codex-installation-id"]).toBe(TEST_INSTALLATION_ID);
+		expect(body.input?.[0]).toEqual({
+			id: `msg_${Bun.randomUUIDv5("instructions", Bun.randomUUIDv5(promptCacheKey, "oid"))}`,
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "instructions" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
 	});
 
 	test.each([
@@ -2257,6 +2268,24 @@ describe("compact() remote compaction", () => {
 		expect(retained).toContain("older plain request");
 		expect(retained).toContain("run the release skill");
 		expect(retained).not.toContain("attached file note");
+	});
+
+	test("ignores whitespace-only prompt blocks when sizing inline V2 compaction instructions", async () => {
+		const preparation = v2Preparation({ recentMessages: [] });
+		const model = v2Model({ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", contextWindow: 1_024 });
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(preparation, model, {
+			fetch,
+			remoteSystemPrompt: ["base instructions", "\t \n".repeat(2_048), "workspace instructions"],
+		});
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.body.input?.slice(0, 2)).toEqual([
+			{ role: "developer", content: "base instructions" },
+			{ role: "developer", content: "workspace instructions" },
+		]);
+		expect(requests[0]?.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
 	test("rewrites an oversized trailing tool output before V2 streaming compaction", async () => {
