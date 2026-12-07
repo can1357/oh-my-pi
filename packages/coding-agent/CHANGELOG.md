@@ -6,7 +6,7 @@
 
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-- Added attaching the browser tool to a `ws://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes
+- Added attaching the browser tool to a `ws://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
