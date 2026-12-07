@@ -1,0 +1,152 @@
+import { afterAll, beforeEach, describe, expect, it } from "bun:test";
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import { resetGdeltRequestSlotsForTests, searchGdelt } from "@oh-my-pi/pi-coding-agent/web/search/providers/gdelt";
+import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+
+const authStorage = createInMemoryAuthStorage();
+const modelRegistry = new ModelRegistry(authStorage);
+const gdeltModel = modelRegistry.find("web", "gdelt")!;
+
+afterAll(() => {
+	authStorage.close();
+});
+
+/** Serves `body` (JSON for objects, text otherwise) and records every request URL. */
+function captureFetch(body: unknown = { articles: [] }, status = 200) {
+	const urls: URL[] = [];
+	const fetchMock: FetchImpl = input => {
+		urls.push(new URL(typeof input === "string" ? input : input.toString()));
+		return Promise.resolve(
+			typeof body === "string" ? new Response(body, { status }) : Response.json(body, { status }),
+		);
+	};
+	return { fetchMock, urls };
+}
+
+function makeParams(query: string, fetch: FetchImpl): SearchParams {
+	return {
+		query,
+		authStorage,
+		model: gdeltModel,
+		modelRegistry,
+		systemPrompt: "GDELT search test prompt",
+		fetch,
+	};
+}
+
+describe("GDELT search provider", () => {
+	beforeEach(() => {
+		resetGdeltRequestSlotsForTests();
+	});
+
+	it("maps phrases, exclusions, OR groups, sites, and date bounds onto DOC API parameters", async () => {
+		const capture = captureFetch();
+
+		await searchGdelt({
+			...makeParams(
+				'"rate cut" (ecb OR fed) -crypto intitle:inflation site:reuters.com site:apnews.com/hub -site:example.com after:2026-11-01 before:2026-11-08',
+				capture.fetchMock,
+			),
+			recency: "day",
+			limit: 7,
+		});
+
+		expect(capture.urls.map(url => url.origin + url.pathname)).toEqual([
+			"https://api.gdeltproject.org/api/v2/doc/doc",
+		]);
+		expect(Object.fromEntries(capture.urls[0]!.searchParams)).toEqual({
+			query: '"rate cut" (ecb OR fed) -crypto inflation (domain:reuters.com OR domain:apnews.com) -domain:example.com',
+			mode: "artlist",
+			format: "json",
+			sort: "hybridrel",
+			maxrecords: "7",
+			startdatetime: "20261101000000",
+			enddatetime: "20261108000000",
+		});
+	});
+
+	it.each([
+		["day", "1d"],
+		["week", "1w"],
+		["month", "1m"],
+		["year", "3m"],
+	] as const)("maps recency %s to timespan %s when the query has no date bound", async (recency, timespan) => {
+		const capture = captureFetch();
+
+		await searchGdelt({ ...makeParams("semiconductor export controls", capture.fetchMock), recency });
+
+		const params = capture.urls[0]!.searchParams;
+		expect(params.get("timespan")).toBe(timespan);
+		expect(params.has("startdatetime")).toBe(false);
+	});
+
+	it("searches a site-only query by domain", async () => {
+		const capture = captureFetch();
+
+		await searchGdelt(makeParams("site:bbc.co.uk", capture.fetchMock));
+
+		expect(capture.urls[0]!.searchParams.get("query")).toBe("domain:bbc.co.uk");
+	});
+
+	it("rejects a query with neither keywords nor a site without calling GDELT", async () => {
+		const capture = captureFetch();
+
+		await expect(searchGdelt(makeParams("after:2026-11-01", capture.fetchMock))).rejects.toMatchObject({
+			provider: "gdelt",
+			status: 400,
+		});
+		expect(capture.urls).toHaveLength(0);
+	});
+
+	it("maps articles to sources with the crawl time and origin, skipping articles without a URL", async () => {
+		const capture = captureFetch({
+			articles: [
+				{
+					url: "https://www.reuters.com/markets/ecb-cut",
+					title: "  ECB   cuts rates  ",
+					seendate: "20261206T143000Z",
+					domain: "reuters.com",
+					sourcecountry: "United States",
+					language: "English",
+				},
+				{ title: "No link" },
+				{ url: "https://example.org/untitled", seendate: "not a date" },
+			],
+		});
+
+		const result = await searchGdelt(makeParams("ecb rates", capture.fetchMock));
+
+		expect(result.provider).toBe("gdelt");
+		expect(result.sources).toMatchObject([
+			{
+				title: "ECB cuts rates",
+				url: "https://www.reuters.com/markets/ecb-cut",
+				snippet: "reuters.com · United States · English",
+				publishedDate: "2026-12-06T14:30:00Z",
+			},
+			{ title: "https://example.org/untitled", url: "https://example.org/untitled", publishedDate: undefined },
+		]);
+	});
+
+	it("reports GDELT's plain-text query rejection as a 400", async () => {
+		const capture = captureFetch("The specified phrase is too short.");
+
+		const error = await searchGdelt(makeParams('"ab"', capture.fetchMock)).catch(err => err);
+
+		expect(error).toBeInstanceOf(SearchProviderError);
+		expect(error).toMatchObject({ provider: "gdelt", status: 400 });
+		expect(error.message).toContain("The specified phrase is too short.");
+	});
+
+	it("reports the five-second throttle as a 429", async () => {
+		const capture = captureFetch("Please limit requests to one every 5 seconds.", 429);
+
+		await expect(searchGdelt(makeParams("ukraine", capture.fetchMock))).rejects.toMatchObject({
+			provider: "gdelt",
+			status: 429,
+		});
+	});
+});
