@@ -84,6 +84,6 @@ describe("/fork slash command", () => {
 		expect(await h.run("/fork pane extra")).toBe(true);
 		expect(h.handleForkCommand).not.toHaveBeenCalled();
 		expect(h.showError).toHaveBeenCalledTimes(1);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });

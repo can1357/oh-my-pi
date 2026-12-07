@@ -1,15 +1,13 @@
 """Graceful shutdown drain + kill behavior on WorkerPool.
 
-These tests poke `WorkerPool` directly: they don't spin up a dispatcher loop
-or omp subprocess. The contract under test is `stop()`'s drain-then-kill
-sequence and `_run_event`'s shutting-down branch that leaves the DB row in
-`running` so `reset_stuck_running()` can requeue it.
+These tests exercise the drain-then-kill sequence and resume behavior
+without spawning an omp subprocess.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import closing, suppress
 
 import pytest
 
@@ -139,116 +137,66 @@ async def test_stop_drains_inflight_within_timeout(settings: Settings, db: Datab
 
 
 @pytest.mark.asyncio
-async def test_stop_fires_kill_hook_when_drain_exceeds_timeout(settings: Settings, db: Database) -> None:
-    """When drain times out, stop() pops and runs the registered cancel hook.
-
-    The DB row stays `running` because `_run_event` (not exercised here) is
-    the only path that mutates state, and even when triggered post-kill the
-    shutting_down flag suppresses `mark_event(..., 'failed')`.
-    """
-    pool = _make_pool(settings, db)
-    db.record_event(
-        delivery_id="d-blocked",
-        event_type="issues",
-        repo="octo/widget",
-        issue_key="octo/widget#1",
-        payload={"action": "opened"},
-        state="running",
-    )
-
-    hook_called = asyncio.Event()
-    pool._cancel_hooks["d-blocked"] = hook_called.set  # noqa: SLF001
-
-    never = asyncio.Event()
-
-    async def _park() -> None:
-        await never.wait()
-
-    blocked = asyncio.create_task(_park())
-    pool._inflight_tasks[blocked] = "d-blocked"  # noqa: SLF001
-
-    try:
-        await pool.stop(drain_timeout=0.05, kill_timeout=0.05)
-
-        assert hook_called.is_set()
-        stored = db.get_event("d-blocked")
-        assert stored is not None
-        assert stored.state == "running"
-    finally:
-        blocked.cancel()
-        with suppress(asyncio.CancelledError):
-            await blocked
-
-
-@pytest.mark.asyncio
-async def test_run_event_skips_mark_event_when_shutting_down(
-    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("use_hook", [True, False])
+async def test_stop_preserves_immediate_resume_after_crash_budget_is_exhausted(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch, use_hook: bool
 ) -> None:
-    """During shutdown, a dispatch exception on a deliberately-cancelled delivery leaves the row untouched."""
+    settings.event_max_retries = 0
     pool = _make_pool(settings, db)
-    pool._shutting_down = True  # noqa: SLF001
-    pool._shutdown_cancelled.add("d-shutdown")  # noqa: SLF001
-
     db.record_event(
         delivery_id="d-shutdown",
         event_type="issues",
         repo="octo/widget",
         issue_key="octo/widget#1",
         payload={"action": "opened"},
-        state="running",
     )
+    assert db.claim_next_event() is not None
+    assert db.reset_stuck_running(max_retries=0, retry_delay_seconds=settings.retry_delay_seconds) == 1
+    assert db.requeue_event("d-shutdown", from_states=("failed",))
+    row = db.claim_next_event()
+    assert row is not None
 
-    async def fake_dispatch(self: WorkerPool, r: EventRow, *, slot_uid: int | None = None) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    async def blocked_dispatch(self: WorkerPool, row: EventRow, *, slot_uid: int | None = None) -> None:
+        if use_hook:
+            self._arm_cancel(row.delivery_id, lambda: loop.call_soon_threadsafe(interrupted.set))  # noqa: SLF001
+        started.set()
+        await interrupted.wait()
         raise RuntimeError("omp died")
 
-    monkeypatch.setattr(WorkerPool, "_dispatch", fake_dispatch)
-    await pool._run_event(_row("d-shutdown"))  # noqa: SLF001
-
-    stored = db.get_event("d-shutdown")
-    assert stored is not None
-    assert stored.state == "running"
-    assert stored.last_error is None
-
-
-@pytest.mark.asyncio
-async def test_stop_cancels_hookless_inflight_task(settings: Settings, db: Database) -> None:
-    """A task claimed but stuck pre-hook MUST be cancelled by stop(), not allowed to spawn omp.
-
-    Reproduces the P1 finding: pre-fix, stop()'s kill phase iterated cancel
-    hooks only, so an in-flight task without a hook (still waiting on the
-    semaphore or inside RpcClient.__enter__) was left running and could
-    proceed to spawn a fresh subprocess after stop() returned.
-    """
-    pool = _make_pool(settings, db)
-
-    reached_spawn = False
-    pre_hook_started = asyncio.Event()
-
-    async def stuck_pre_hook() -> None:
-        nonlocal reached_spawn
-        pre_hook_started.set()
-        # Simulate waiting on a slow resource (semaphore / RpcClient.__enter__);
-        # we never get a chance to register a cancel hook.
-        try:
-            await asyncio.sleep(5.0)
-        except asyncio.CancelledError:
-            raise
-        # Pre-fix: this line was reachable after stop() returned.
-        reached_spawn = True
-
-    task = asyncio.create_task(stuck_pre_hook())
-    pool._inflight_tasks[task] = "d-hookless"  # noqa: SLF001
+    monkeypatch.setattr(WorkerPool, "_dispatch", blocked_dispatch)
+    task = asyncio.create_task(pool._run_event(row))  # noqa: SLF001
+    pool._inflight_tasks[task] = row.delivery_id  # noqa: SLF001
     try:
-        await asyncio.wait_for(pre_hook_started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await pool.stop(drain_timeout=0, kill_timeout=1.0)
 
-        await pool.stop(drain_timeout=0.05, kill_timeout=0.2)
+        assert task.done()
+        assert task.cancelled() == (not use_hook)
+        assert interrupted.is_set() is use_hook
+        stored = db.get_event(row.delivery_id)
+        assert stored is not None and stored.state == "running"
+        assert stored.last_error == row.last_error  # shutdown is not a new failure
 
-        # Give the event loop a tick for cancellation to settle, then assert.
-        await asyncio.sleep(0)
-        assert task.done(), "stop() must terminate hookless in-flight tasks"
-        assert task.cancelled(), "hookless task must be cancelled, not left running"
-        assert reached_spawn is False, "task body must not progress past stop()"
-        assert "d-hookless" in pool._shutdown_cancelled  # noqa: SLF001
+        with closing(Database(db.path)) as restarted:
+            assert (
+                restarted.reset_stuck_running(
+                    max_retries=settings.event_max_retries, retry_delay_seconds=settings.retry_delay_seconds
+                )
+                == 1
+            )
+            resumed = restarted.claim_next_event()
+            assert resumed is not None and resumed.delivery_id == row.delivery_id
+            # An abrupt exit after the graceful resume is counted again.
+            restarted.reset_stuck_running(
+                max_retries=settings.event_max_retries, retry_delay_seconds=settings.retry_delay_seconds
+            )
+            failed = restarted.get_event(row.delivery_id)
+            assert failed is not None and failed.state == "failed"
+            assert "crash 2" in (failed.last_error or "")
     finally:
         if not task.done():
             task.cancel()
@@ -257,22 +205,39 @@ async def test_stop_cancels_hookless_inflight_task(settings: Settings, db: Datab
 
 
 @pytest.mark.asyncio
+async def test_stop_preserves_a_claim_in_progress(
+    settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _make_pool(settings, db)
+    db.record_event(delivery_id="d-claim", event_type="issues", repo=None, issue_key=None, payload={})
+    claimed = asyncio.Event()
+    claim_next = WorkerPool._claim_next_unique  # noqa: SLF001
+
+    async def finish_claim_during_shutdown(self: WorkerPool) -> EventRow | None:
+        row = await claim_next(self)
+        claimed.set()
+        await self._stop.wait()  # noqa: SLF001
+        return row
+
+    monkeypatch.setattr(WorkerPool, "_claim_next_unique", finish_claim_during_shutdown)
+    await pool.start()
+    try:
+        await asyncio.wait_for(claimed.wait(), timeout=1.0)
+    finally:
+        await asyncio.wait_for(pool.stop(drain_timeout=0), timeout=1.0)
+
+    db.reset_stuck_running(max_retries=0, retry_delay_seconds=settings.retry_delay_seconds)
+    resumed = db.claim_next_event()
+    assert resumed is not None and resumed.delivery_id == "d-claim"
+
+
+@pytest.mark.asyncio
 async def test_run_event_marks_failed_for_unrelated_failure_during_drain(
     settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A dispatch that fails for its own reasons during the drain window MUST still mark failed.
-
-    Reproduces the P2 finding: pre-fix, `_shutting_down=True` alone gated
-    the suppression branch, so any exception raised during the drain
-    window was masked and the row was silently requeued on the next
-    start(). After the fix, only deliveries in `_shutdown_cancelled`
-    (the ones stop() actually interrupted) get the suppression.
-    """
+    """Only deliberate interruptions are resumed; unrelated drain failures still fail."""
     pool = _make_pool(settings, db)
-    pool._shutting_down = True  # noqa: SLF001
-    monkeypatch.setattr(settings, "event_max_retries", 0)  # assert terminal failure, not retry
-    # Crucially: this delivery is NOT in `_shutdown_cancelled` — stop()
-    # never targeted it. Its failure is its own.
+    settings.event_max_retries = 0
 
     db.record_event(
         delivery_id="d-real-fail",
@@ -283,11 +248,20 @@ async def test_run_event_marks_failed_for_unrelated_failure_during_drain(
         state="running",
     )
 
+    started = asyncio.Event()
+
     async def fake_dispatch(self: WorkerPool, r: EventRow, *, slot_uid: int | None = None) -> None:
+        started.set()
+        await self._stop.wait()  # noqa: SLF001
         raise RuntimeError("genuine bug, not shutdown")
 
     monkeypatch.setattr(WorkerPool, "_dispatch", fake_dispatch)
-    await pool._run_event(_row("d-real-fail"))  # noqa: SLF001
+    task = asyncio.create_task(pool._run_event(_row("d-real-fail")))  # noqa: SLF001
+    pool._inflight_tasks[task] = "d-real-fail"  # noqa: SLF001
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+    finally:
+        await pool.stop(drain_timeout=1.0)
 
     stored = db.get_event("d-real-fail")
     assert stored is not None

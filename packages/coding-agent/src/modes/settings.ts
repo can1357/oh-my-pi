@@ -1,7 +1,6 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
-import { cfgReadToolResultPreview } from "../tools/settings";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import {
@@ -344,15 +343,16 @@ export const cfgTerminalShowImages = register({
 	},
 });
 
-export const cfgImagesAutoResize = register({
-	id: "images.autoResize",
+export const cfgImagesNoAutoResize = register({
+	id: "images.noAutoResize",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Auto-Resize Images",
-		description: "Resize large images to 2000x2000 max for better model compatibility",
+		label: "Keep Original Image Size",
+		description:
+			"Stop resizing large images to 1568px max for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
 	},
 });
 
@@ -391,7 +391,7 @@ export const cfgTuiMaxInlineImages = register({
 	type: "number",
 	default: 8,
 	description:
-		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit).",
+		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit). Terminals using the iTerm2 image protocol always keep every image.",
 });
 
 export const cfgTuiResizeScrollback = register({
@@ -688,6 +688,19 @@ export const cfgTuiTitleState = register({
 		label: "Terminal Title Run State",
 		description:
 			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+	},
+});
+
+export const cfgTuiTitlePrefix = register({
+	id: "tui.titlePrefix",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Terminal Title Prefix",
+		description:
+			"Text put before omp's terminal title (e.g. an emoji per profile, '🔵 π > project'); empty for none. An extension's own title is shown as is",
 	},
 });
 
@@ -1023,17 +1036,6 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 		],
 	},
 });
-/** Transcript display preferences the shell applies to its tool, message and image blocks. */
-export const cfgTranscriptDisplay = combine({
-	toolActivity: cfgDisplayToolActivity,
-	shellVisualization: cfgDisplayShellVisualization,
-	readToolResultPreview: cfgReadToolResultPreview,
-	showImages: cfgTerminalShowImages,
-	cacheMissMarker: cfgDisplayCacheMissMarker,
-	showTokenUsage: cfgDisplayShowTokenUsage,
-	showTurnTime: cfgDisplayShowTurnTime,
-	advisorCollapsedLines: cfgDisplayAdvisorCollapsedLines,
-});
 
 export const cfgDisplayCollapseCompacted = register({
 	id: "display.collapseCompacted",
@@ -1303,6 +1305,50 @@ export const cfgBareExitOnEmptySession = register({
 	},
 });
 
+export const cfgConfirmExit = register({
+	id: "input.confirmExit",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Exit Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+d")} on an empty editor does before quitting: nothing (quit at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmClear = register({
+	id: "input.confirmClear",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Clear Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+c")} on a non-empty prompt does before clearing it: nothing (clear at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmInterrupt = register({
+	id: "input.confirmInterrupt",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Confirm Stopping a Turn",
+		get description() {
+			return `${formatKeyHint("escape")} on a running main-agent turn asks before stopping it; the stop control still stops at once`;
+		},
+	},
+});
+
 export const cfgBareSlashCommands = register({
 	id: "input.bareSlashCommands",
 	type: "boolean",
@@ -1316,11 +1362,46 @@ export const cfgBareSlashCommands = register({
 	},
 });
 
+/** Submitted texts that can act as the continue shortcut. */
+const CONTINUE_SHORTCUTS: readonly string[] = [".", "c"];
+
+export const cfgContinueShortcuts = register({
+	id: "input.continueShortcuts",
+	type: "array",
+	default: CONTINUE_SHORTCUTS,
+	items: { values: CONTINUE_SHORTCUTS, label: "continue shortcut" },
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Continue Shortcuts",
+		description:
+			"Submitting exactly one of these resumes the agent without sending a message, interrupting a running turn; unselected ones are sent as normal messages",
+		options: [
+			{ value: ".", label: "." },
+			{
+				value: "c",
+				label: "c",
+				description: "Sent as a normal reply while a /guided-goal interview asks questions",
+			},
+		],
+	},
+});
+
+/**
+ * Whether submitting exactly `text` is a configured continue shortcut. While the agent is
+ * `answering` questions (a /guided-goal interview) a letter or digit is a plausible reply,
+ * so only punctuation shortcuts apply.
+ */
+export function isContinueShortcut(settings: Settings, text: string, answering: boolean): boolean {
+	if (answering && /[\p{L}\p{N}]/u.test(text)) return false;
+	return cfgContinueShortcuts.get(settings).includes(text);
+}
+
 export const cfgTreeFilterMode = register({
 	id: "treeFilterMode",
 	type: "enum",
 	values: TREE_FILTER_MODES,
-	default: "default",
+	default: "branches",
 	ui: {
 		tab: "interaction",
 		group: "Input",

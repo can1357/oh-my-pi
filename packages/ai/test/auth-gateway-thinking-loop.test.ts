@@ -1,5 +1,4 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { scheduler } from "node:timers/promises";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { startMockGateway } from "./helpers/tai7";
 
@@ -21,22 +20,18 @@ const chat = (model: string, extra: object = {}) => ({
 	...extra,
 });
 
-describe("auth-gateway non-streaming thinking-loop retries", () => {
-	it("returns an error after three guarded looping attempts", async () => {
+describe("auth-gateway non-streaming thinking loops", () => {
+	it("returns an error when the loop continuation loops too", async () => {
 		await using gw = await startMockGateway({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-		for (let i = 0; i < 4; i++) {
+		for (let i = 0; i < 3; i++) {
 			gw.mock.push({ content: [{ type: "thinking", thinking: loopThinking() }, "Unreachable cooked answer."] });
 		}
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const res = await gw.post("/v1/chat/completions", chat("google/gemini-3.5-flash"));
-			expect(res.status).toBe(502);
-			expect(await res.json()).toHaveProperty("error");
-			expect(gw.mock.calls).toHaveLength(3);
-			expect(gw.mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-		}
+		const res = await gw.post("/v1/chat/completions", chat("google/gemini-3.5-flash"));
+		expect(res.status).toBe(502);
+		expect(await res.json()).toHaveProperty("error");
+		// The looping request plus its one continuation.
+		expect(gw.mock.calls).toHaveLength(2);
+		expect(gw.mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
 	});
 
 	it("still surfaces a non-loop upstream error as a single 502", async () => {

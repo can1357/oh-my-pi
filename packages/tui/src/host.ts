@@ -23,7 +23,7 @@ import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOp
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
-import { isTernPane } from "./driver/caps/identity";
+import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
@@ -245,6 +245,15 @@ export function nativeSupports(kind: string): boolean {
 }
 
 /**
+ * Whether the terminal drawing this process's surface natively lists feature
+ * `name` (reactive), such as `styles` for program stylesheets. False while a
+ * host renders terminal rows, and until the terminal's `hello` reply names it.
+ */
+export function nativeFeature(name: string): boolean {
+	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+}
+
+/**
  * How long an optimistic native start (a Tern pane) waits for the terminal's
  * `hello` reply before it falls back to the terminal renderer.
  */
@@ -440,6 +449,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
+			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
