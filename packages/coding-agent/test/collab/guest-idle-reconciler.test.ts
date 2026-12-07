@@ -11,11 +11,21 @@ import {
 } from "@oh-my-pi/pi-coding-agent/collab/guest";
 
 it.each([
-	// Idle state frame: close the meter and only the turn's row (a compaction or retry row is not the turn's).
-	["idle state", reconcileGuestIdleHostState, false, { end: 1, start: 0, clear: [["turn"]], ensure: 0 }],
+	// Idle state frame: close the meter and clear any stale working row (turn, compaction, or retry).
+	[
+		"idle state",
+		reconcileGuestIdleHostState,
+		false,
+		{ end: 1, start: 0, clear: [["turn"], ["retry"], ["compaction"]], ensure: 0 },
+	],
 	// Streaming state frame: live turns keep the meter open.
 	["streaming state", reconcileGuestIdleHostState, true, { end: 0, start: 0, clear: [], ensure: 0 }],
-	["idle snapshot", reconcileGuestSnapshotHostState, false, { end: 1, start: 0, clear: [["turn"]], ensure: 0 }],
+	[
+		"idle snapshot",
+		reconcileGuestSnapshotHostState,
+		false,
+		{ end: 1, start: 0, clear: [["turn"], ["retry"], ["compaction"]], ensure: 0 },
+	],
 	// F4: a guest that missed `agent_start` mid-stream showed no spinner while the host kept working.
 	["streaming snapshot", reconcileGuestSnapshotHostState, true, { end: 0, start: 1, clear: [], ensure: 1 }],
 ] as const)("reconciles a guest's activity UI from an %s", (_, reconcile, streaming, expected) => {
@@ -36,4 +46,22 @@ it.each([
 		ensure: ensureWorkingRow.mock.calls.length,
 	};
 	expect(received).toEqual(expected);
+});
+
+it("preserves compaction and retry working rows when the host reports them active", () => {
+	const markActivityEnd = mock(() => {});
+	const clearWorking = mock((_kind?: string) => true);
+	reconcileGuestIdleHostState(
+		{
+			statusLine: { markActivityEnd },
+			clearWorking,
+		},
+		false,
+		{
+			isCompacting: true,
+			isRetrying: true,
+		},
+	);
+	expect(markActivityEnd).toHaveBeenCalledTimes(1);
+	expect(clearWorking.mock.calls).toEqual([["turn"]]);
 });

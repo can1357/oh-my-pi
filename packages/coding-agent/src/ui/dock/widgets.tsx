@@ -86,6 +86,17 @@ export class HookWidgetsModel {
 		this.#above.set([]);
 		this.#below.set([]);
 	}
+
+	/** Snapshot the currently registered widget entries for later selective removal. */
+	captureEntries(): Set<WidgetEntry> {
+		return new Set([...this.#above.peek(), ...this.#below.peek()]);
+	}
+
+	/** Remove only widget entries present in `captured`, preserving any added afterward. */
+	clearCaptured(captured: ReadonlySet<WidgetEntry>): void {
+		this.#above.set(this.#above.peek().filter(entry => !captured.has(entry)));
+		this.#below.set(this.#below.peek().filter(entry => !captured.has(entry)));
+	}
 }
 
 function isRows(content: WidgetContent): content is WidgetRows {

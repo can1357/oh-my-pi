@@ -1439,8 +1439,6 @@ export class CommandController {
 	}
 
 	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
-		this.ctx.clearTransientSessionUi();
-
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
@@ -1448,10 +1446,7 @@ export class CommandController {
 			}
 		}
 		if (!(await this.ctx.session.newSession(options))) return;
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
+		// Unfocus any subagent before resetting the transcript so the new session starts on main.
 		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.resetObserverRegistry();
@@ -1499,10 +1494,11 @@ export class CommandController {
 		// Drop the rendered transcript so the UI matches the now-empty model
 		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
 		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+		this.ctx.eventController.resetTranscriptAnchors();
 		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.clearTransientSessionUi();
+		this.ctx.resetTranscript();
 		const noun = result.droppedCount === 1 ? "message" : "messages";
 		this.ctx.present(() =>
 			successLineView(`Context reset — ${result.droppedCount} ${noun} dropped; session continues.`),
@@ -2336,11 +2332,16 @@ export class CommandController {
 
 		let outcome: CompactionOutcome = "ok";
 		try {
+			if (!background && session === this.ctx.session) this.ctx.setManualCompacting(true);
 			try {
 				await session.compact(instructions, options);
 			} finally {
 				if (background) this.ctx.hud.status.background.run.set(undefined);
-				else this.ctx.clearWorking("maintenance");
+				else {
+					if (session === this.ctx.session) this.ctx.setManualCompacting(false);
+					this.ctx.clearWorking("maintenance");
+					if (inView() && !session.isRunActive) this.ctx.eventController.resetTerminalProgress();
+				}
 			}
 			if (inView()) {
 				this.ctx.rebuildChatFromMessages();

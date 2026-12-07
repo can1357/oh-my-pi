@@ -39,6 +39,7 @@ import {
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
+import type { WorkingSpec } from "../../ui/dock";
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
@@ -1323,8 +1324,11 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#displaceablePollComponent = undefined;
-		this.#displaceableTodo = undefined;
+		this.#resolveDisplaceablePoll();
+		this.#resolveDisplaceableTodo();
+		this.#showingAsyncWait = false;
+		this.#stoppedWaiting = false;
+		this.#compactionOwnsProgress = false;
 		this.#todoSnapshotsInHistory.clear();
 		this.#lastTtsrNotification = undefined;
 		this.#streamingReveal.stop();
@@ -1383,6 +1387,23 @@ export class EventController {
 		if (!this.#terminalProgressActive) return;
 		this.ctx.setTerminalProgress(false);
 		this.#terminalProgressActive = false;
+	}
+
+	/** Clear terminal progress (OSC 9;4) and release any compaction ownership. */
+	resetTerminalProgress(): void {
+		this.#compactionOwnsProgress = false;
+		this.#setTerminalProgress(false);
+	}
+
+	/** Sync terminal progress (OSC 9;4) with an in-flight auto-compaction. */
+	syncCompactionProgress(): void {
+		this.#setTerminalProgress(true);
+		this.#compactionOwnsProgress = this.#terminalProgressActive;
+	}
+
+	/** Return whether `toolCallId` is currently parked as a background tool call. */
+	hasBackgroundCall(toolCallId: string): boolean {
+		return this.#backgroundCallIds.has(toolCallId);
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
@@ -2622,9 +2643,8 @@ export class EventController {
 		const runActive = this.ctx.session.isRunActive;
 		if (view !== this.ctx.session && runActive) {
 			// A focused worker's run ended while main's run goes on: tear down
-			// only what the viewed worker owns (its working row); main's status stays
-			// `working` until main's own `agent_end`.
-			this.ctx.clearWorking("turn");
+			// what the viewed worker owns while preserving main's OSC 9;4/7501 `working` status.
+			await this.#finishAgentEnd(event, { focusedWorkerEnd: true });
 			return;
 		}
 		if (stoppedWaiting) {
@@ -2637,7 +2657,7 @@ export class EventController {
 				);
 			}
 		} else {
-			if (!runActive) setRunStatus(this.#settledRunStatus(event));
+			if (!runActive) setRunStatus(this.settledRunStatus(event));
 			await this.#finishAgentEnd(event);
 		}
 		reportProgramResume();
@@ -2704,7 +2724,7 @@ export class EventController {
 	 * retry leaves the user at the prompt). Reads the turn's own `agent_end`
 	 * messages for the reason `sendErrorNotification` does.
 	 */
-	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>): RunFlowStatus {
+	settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>): RunFlowStatus {
 		if (this.#retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
@@ -2714,16 +2734,16 @@ export class EventController {
 
 	async #finishAgentEnd(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
-		options?: { interrupted?: boolean },
+		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#showingAsyncWait = false;
-		this.#setTerminalProgress(false);
+		if (!options?.focusedWorkerEnd) this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");
-		await this.ctx.flushPendingModelSwitch();
+		if (!options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -2735,11 +2755,12 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		this.ctx.flushPendingCommandOutput();
+		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
+		if (options?.focusedWorkerEnd) return;
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
 		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
 		if (this.ctx.yieldCompaction) {
@@ -2751,7 +2772,7 @@ export class EventController {
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;
-		if (this.#settledRunStatus(event).state === "done") this.composerPrediction.request();
+		if (this.settledRunStatus(event).state === "done") this.composerPrediction.request();
 		this.sendErrorNotification(event);
 		this.sendCompletionNotification(event);
 	}
@@ -2766,6 +2787,12 @@ export class EventController {
 		if (!this.ctx.viewSession.isStreaming) return;
 		if (this.ctx.working === "compaction" || this.ctx.working === "retry") return;
 		this.ctx.ensureWorkingRow();
+	}
+
+	readonly #compactionWorkingSpecs = new WeakMap<object, WorkingSpec>();
+
+	compactionWorkingSpec(session: object): WorkingSpec | undefined {
+		return this.#compactionWorkingSpecs.get(session);
 	}
 
 	async #handleAutoCompactionStart(
@@ -2796,12 +2823,14 @@ export class EventController {
 							: "Auto context-full maintenance";
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
 		// instead of cancelling (#2819), so the row offers no cancel then.
-		this.ctx.showWorking("compaction", {
+		const spec: WorkingSpec = {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
 			variant: { kind: "compaction" },
 			interruptKey: this.ctx.maintenanceInterruptKey(),
-		});
+		};
+		this.#compactionWorkingSpecs.set(this.ctx.viewSession, spec);
+		this.ctx.showWorking("compaction", spec);
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
@@ -2809,6 +2838,7 @@ export class EventController {
 			this.#compactionOwnsProgress = false;
 			this.#setTerminalProgress(false);
 		}
+		this.#compactionWorkingSpecs.delete(this.ctx.viewSession);
 		this.ctx.clearWorking("compaction");
 		const isHandoffAction = event.action === "handoff";
 		const isRemoteAction = event.action === "remote";

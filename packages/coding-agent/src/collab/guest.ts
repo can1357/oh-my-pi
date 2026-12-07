@@ -35,6 +35,7 @@ import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
+import { setRunStatus } from "../utils/run-status";
 import { setSessionTerminalTitle } from "../utils/title-generator";
 import { importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -100,6 +101,12 @@ export interface GuestIdleReconcilerCtx {
 	clearWorking: InteractiveModeContext["clearWorking"];
 }
 
+/** Host-side flags that suppress clearing the matching guest working row. */
+export interface GuestIdleHostFlags {
+	readonly isCompacting?: boolean;
+	readonly isRetrying?: boolean;
+}
+
 /**
  * Close the guest UI state held open by an earlier `agent_start` whose
  * matching `agent_end` never reached us — most often because a reconnect
@@ -111,10 +118,16 @@ export interface GuestIdleReconcilerCtx {
  *
  * Exported for direct unit testing.
  */
-export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestIdleHostState(
+	ctx: GuestIdleReconcilerCtx,
+	isStreaming: boolean,
+	flags?: GuestIdleHostFlags,
+): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
 	ctx.clearWorking("turn");
+	if (!flags?.isRetrying) ctx.clearWorking("retry");
+	if (!flags?.isCompacting) ctx.clearWorking("compaction");
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
@@ -128,13 +141,17 @@ export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerC
 	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
-export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestSnapshotHostState(
+	ctx: GuestSnapshotActivityReconcilerCtx,
+	isStreaming: boolean,
+	flags?: GuestIdleHostFlags,
+): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
 		ctx.ensureWorkingRow();
 		return;
 	}
-	reconcileGuestIdleHostState(ctx, false);
+	reconcileGuestIdleHostState(ctx, false, flags);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
@@ -566,7 +583,10 @@ export class CollabGuestLink {
 		this.#clearTransientUi();
 		this.#clearAgentMirror();
 		this.state = pending.state;
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming);
+		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming, {
+			isCompacting: Boolean(pending.state.isCompacting),
+			isRetrying: Boolean(pending.state.isRetrying),
+		});
 		this.#reconcileLifecycle(pending.state.isStreaming);
 		this.#applyHostState(pending.state);
 		this.#ctx.resetObserverRegistry();
@@ -676,7 +696,10 @@ export class CollabGuestLink {
 				this.#applyHostState(frame.state);
 				setSessionTerminalTitle(frame.state.sessionName, frame.state.cwd);
 				this.#updateStatusSegment();
-				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming);
+				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming, {
+					isCompacting: Boolean(frame.state.isCompacting),
+					isRetrying: Boolean(frame.state.isRetrying),
+				});
 				this.#reconcileLifecycle(frame.state.isStreaming);
 				break;
 			}
@@ -999,6 +1022,8 @@ export class CollabGuestLink {
 		this.#ctx.syncRunningSubagentBadge();
 		this.#ctx.resetObserverRegistry();
 		this.#clearTransientUi();
+		this.#ctx.eventController.resetTerminalProgress();
+		setRunStatus({ state: "idle" });
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
 		if (this.#returnSessionFile) {

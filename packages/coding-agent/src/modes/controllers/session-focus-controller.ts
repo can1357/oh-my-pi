@@ -233,6 +233,7 @@ export class SessionFocusController {
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
 			this.ctx.unsubscribe?.();
@@ -358,8 +359,23 @@ export class SessionFocusController {
 		if (target.isStreaming || target.runStartedAt !== undefined) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		} else if (target.isCompacting) {
+			const isMaintenance = target === this.ctx.session && this.ctx.isManualCompacting;
+			const saved = !isMaintenance ? this.ctx.eventController.compactionWorkingSpec(target) : undefined;
+			this.ctx.showWorking(isMaintenance ? "maintenance" : "compaction", {
+				label: saved?.label ?? (isMaintenance ? "Compacting…" : "Auto context-full maintenance…"),
+				startedAt: saved?.startedAt ?? Date.now(),
+				variant: saved?.variant ?? { kind: "compaction" },
+				interruptKey: this.ctx.maintenanceInterruptKey(),
+			});
+			if (!isMaintenance) this.ctx.eventController.syncCompactionProgress();
 		} else {
-			setRunStatus({ state: "idle" });
+			const mainBusy =
+				target !== this.ctx.session && (this.ctx.session.isRunActive || this.ctx.session.isCompacting);
+			if (!mainBusy) {
+				this.ctx.eventController.resetTerminalProgress();
+				setRunStatus({ state: "idle" });
+			}
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
