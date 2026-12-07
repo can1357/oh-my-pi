@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **Moonshot** — `packages/coding-agent/src/web/search/providers/moonshot.ts`
+   - **Moonshot**: `packages/coding-agent/src/web/search/providers/moonshot.ts`
       - Availability: credentials for the selected `moonshot` model (the Kimi Open Platform key, `MOONSHOT_API_KEY`); Kimi Code keys stay with the `kimi` engine.
       - Querying: POST `<model.baseUrl>/tools/search_pro` (Web Search Pro) with `text_query`, `limit` (`num_search_results ?? limit`, default `5`, max `20`), and `timeout_seconds` (the transport timeout, 1 to 60). Up to five `site:` hosts map to `sites`; `after:`/`before:` (or `recency`) map to `time_window.start` / `end`.
       - Each result's first non-empty passage (`chunks[].text`) becomes its snippet, falling back to `snippet`; `date` becomes `publishedDate`. No synthesized answer.
