@@ -8,15 +8,12 @@ provider "google-ai-ultra" {
 	// hosts carry other limits, prices, and display names.
 	skip-cross-provider-reference-fills #true
 	use-model-names-in-picker #true
-	// Every row carries a zero rate card because plan quota covers the request,
-	// so an undeclared zero would render as `free` pricing. These models are
-	// included in the signed-in plan instead.
-	pricing-status "included"
 
 	// The per-user quota scope authorizes generation only: models.list and
 	// models.get answer 403, so the roster is the four release IDs Google
 	// serves on the plan (anything else is refused before inference). Limits
-	// are Google's published ones. Plan usage, so no token price.
+	// are Google's published ones. Plan quota covers the request; seeded at $0
+	// so `pricing-peer` mirrors `google`'s Gemini API list price at build time.
 	seed api="google-interactions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" precedence="seed" {
 		model "gemini-4-hydrogen" name="Gemini 4 Hydrogen" {
 			reasoning #true
