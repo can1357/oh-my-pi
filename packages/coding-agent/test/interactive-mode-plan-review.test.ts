@@ -638,6 +638,190 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(true);
 	});
 
+	it("executes exactly the externally approved text from a hidden review in the new session", async () => {
+		await planReady("# Original");
+		const originalSessionId = session.sessionManager.getSessionId();
+		const prompt = stubPrompt();
+		const opened = Promise.withResolvers<string>();
+		const runner = await loadExtensions(
+			planReviewRecorder("external", event => opened.resolve(event.reviewId)).extension,
+		);
+		const clear = mode.handleClearCommand.bind(mode);
+		vi.spyOn(mode, "handleClearCommand").mockImplementation(async (...args) => {
+			await writePlan("# Late disk change during handoff");
+			await clear(...args);
+		});
+		const approval = approve();
+		const id = await opened.promise;
+		const ctx = runner.createContext();
+		expect(ctx.hidePlanReview?.("wrong-id")).toBe(false);
+		expect(ctx.hidePlanReview?.(id)).toBe(true);
+		expect(mode.shell.overlays.open()).toBe(false);
+		expect(mode.getPendingPlanReview()?.reviewId).toBe(id);
+		expect(await mode.openPlanReview()).toBe(true);
+		expect(mode.shell.overlays.open()).toBe(true);
+		expect(mode.getPendingPlanReview()?.reviewId).toBe(id);
+		expect(ctx.hidePlanReview?.(id)).toBe(true);
+		await writePlan("# Disk changed");
+		expect(await ctx.readPlanReviewContent?.(id)).toBe("# Disk changed");
+		const planContent = "  # Reviewed elsewhere\n\n  Keep the spacing. $&\n\n\n";
+		expect(mode.resolvePlanReview(id, "save", { planContent })).toBe(false);
+		expect(mode.resolvePlanReview(id, "execute", { planContent: " " })).toBe(false);
+		expect(ctx.resolvePlanReview(id, "execute", { planContent })).toBe(true);
+		expect(ctx.resolvePlanReview(id, "execute", { planContent: "# Too late" })).toBe(false);
+		await approval;
+		expect(session.sessionManager.getSessionId()).not.toBe(originalSessionId);
+		expect(await Bun.file(localPath(PLAN)).text()).toBe(planContent);
+		const calls = prompt.mock.calls.filter(isPlanApprovedCall);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.[0]).toContain(planContent);
+		expect(calls[0]?.[0]).not.toContain("Late disk change");
+	});
+
+	it("does not dispatch external approval when a session switch starts before handoff", async () => {
+		await planReady();
+		const prompt = stubPrompt();
+		const opened = Promise.withResolvers<string>();
+		await loadExtensions(planReviewRecorder("external", event => opened.resolve(event.reviewId)).extension);
+		const approval = approve();
+		const id = await opened.promise;
+		expect(mode.resolvePlanReview(id, "execute", { planContent: "# External" })).toBe(true);
+		await mode.prepareSessionSwitch();
+		await approval;
+		expect(prompt).not.toHaveBeenCalled();
+		expect(await mode.readPlanReviewContent(id)).toBeUndefined();
+	});
+
+	it.each(["keep", "compact"] as const)("uses exact external text for %s", async choice => {
+		await planReady();
+		contextUsage(undefined);
+		const prompt = stubPrompt();
+		const compact = vi.spyOn(mode, "handleCompactCommand").mockResolvedValue("ok");
+		const planContent = "# External\n\n\nExact spacing\n\n";
+		await loadExtensions(
+			planReviewRecorder("external", (event, ctx) => {
+				expect(ctx.resolvePlanReview(event.reviewId, choice, { planContent })).toBe(true);
+			}).extension,
+		);
+		await approve();
+		expect(compact).toHaveBeenCalledTimes(choice === "compact" ? 1 : 0);
+		expect(prompt.mock.calls.find(isPlanApprovedCall)?.[0]).toContain(planContent);
+		expect(await Bun.file(localPath(PLAN)).text()).toBe(planContent);
+	});
+
+	it.each(["teardown", "handoff"] as const)("does not dispatch into a session switched during %s", async phase => {
+		await enterPlanMode();
+		const prompt = stubPrompt();
+		const reached = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const clear = mode.handleClearCommand.bind(mode);
+		if (phase === "teardown") {
+			const restore = session.restoreNonMCPToolPresentation.bind(session);
+			vi.spyOn(session, "restoreNonMCPToolPresentation").mockImplementationOnce(async (...args) => {
+				await restore(...args);
+				reached.resolve();
+				await resume.promise;
+			});
+		} else {
+			vi.spyOn(mode, "handleClearCommand").mockImplementationOnce(async (...args) => {
+				await clear(...args);
+				reached.resolve();
+				await resume.promise;
+			});
+		}
+		await loadExtensions(
+			planReviewRecorder("external", (event, ctx) => {
+				expect(ctx.resolvePlanReview(event.reviewId, "execute", { planContent: "# External" })).toBe(true);
+			}).extension,
+		);
+		const approval = approve();
+		await reached.promise;
+		try {
+			await clear();
+		} finally {
+			resume.resolve();
+		}
+		await approval;
+		expect(prompt.mock.calls.filter(isPlanApprovedCall)).toEqual([]);
+		expect(await Bun.file(localPath(PLAN)).exists()).toBe(false);
+	});
+
+	it("does not dispatch an approved plan into an in-place fork during handoff", async () => {
+		await planReady();
+		const prompt = stubPrompt();
+		const reached = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		vi.spyOn(mode, "reloadTodos").mockImplementationOnce(async () => {
+			reached.resolve();
+			await resume.promise;
+		});
+		await loadExtensions(
+			planReviewRecorder("external", (event, ctx) => {
+				expect(ctx.resolvePlanReview(event.reviewId, "execute", { planContent: "# External" })).toBe(true);
+			}).extension,
+		);
+		const approval = approve();
+		await reached.promise;
+		try {
+			const destination = session.sessionManager.getSessionId();
+			session.sessionManager.appendMessage({ role: "user", content: "Fork fixture", timestamp: Date.now() });
+			session.sessionManager.appendMessage(assistantWithUsage());
+			await session.sessionManager.flush();
+			expect(await session.fork()).toBe(true);
+			expect(session.sessionManager.getSessionId()).not.toBe(destination);
+		} finally {
+			resume.resolve();
+		}
+		await approval;
+		expect(await Bun.file(localPath(PLAN)).exists()).toBe(false);
+		expect(prompt.mock.calls.filter(isPlanApprovedCall)).toEqual([]);
+	});
+
+	it("does not replace a fork that wins before queued execution creates its session", async () => {
+		await planReady();
+		const prompt = stubPrompt();
+		const forkStarted = Promise.withResolvers<void>();
+		const finishFork = Promise.withResolvers<void>();
+		const queued = Promise.withResolvers<void>();
+		const opened = Promise.withResolvers<string>();
+		await loadExtensions(planReviewRecorder("external", event => opened.resolve(event.reviewId)).extension);
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "Fork fixture", timestamp: Date.now() });
+		manager.appendMessage(assistantWithUsage());
+		await manager.flush();
+		const fork = manager.fork.bind(manager);
+		let forkId: string | undefined;
+		vi.spyOn(manager, "fork").mockImplementationOnce(async (...args) => {
+			forkStarted.resolve();
+			await finishFork.promise;
+			const result = await fork(...args);
+			forkId = manager.getSessionId();
+			return result;
+		});
+		const create = session.newSession.bind(session);
+		vi.spyOn(session, "newSession").mockImplementationOnce((...args) => {
+			const transition = create(...args);
+			queued.resolve();
+			return transition;
+		});
+		const approval = approve();
+		const id = await opened.promise;
+		const forking = session.fork();
+		await forkStarted.promise;
+		try {
+			expect(mode.resolvePlanReview(id, "execute", { planContent: "# External" })).toBe(true);
+			await queued.promise;
+		} finally {
+			finishFork.resolve();
+		}
+		expect(await forking).toBe(true);
+		if (forkId === undefined) throw new Error("Expected the in-place fork to acquire a session ID");
+		await approval;
+		expect(manager.getSessionId()).toBe(forkId);
+		expect(await Bun.file(localPath(PLAN)).text()).not.toBe("# External");
+		expect(prompt.mock.calls.filter(isPlanApprovedCall)).toEqual([]);
+	});
+
 	it("executes a remote approval on the extension's selected tier and reports the tiers", async () => {
 		await enterPlanMode({ default: SONNET, slow: OPUS, plan: SONNET });
 		contextUsage(undefined);
@@ -821,6 +1005,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 		const approval = approve();
 		const requested = await opened.promise;
+		expect(mode.hidePlanReview(requested.reviewId)).toBe(true);
 		await interrupt();
 		expect(mode.resolvePlanReview(requested.reviewId, "refine", { feedback: "too late" })).toBe(false);
 		await approval;

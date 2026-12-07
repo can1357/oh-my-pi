@@ -1022,8 +1022,9 @@ export interface ExtensionContext {
 	 * `refine` needs non-empty `input.feedback`, which is sent as the next planning prompt.
 	 * `save` writes the plan under its default file name without the path prompt; the review
 	 * stays open and still takes an answer (no `plan_review_resolved`).
-	 * Approvals execute the plan as it is when picked (in-overlay edits, else the plan
-	 * file), which may differ from the `planContent` that `plan_review_requested` reported.
+	 * Approvals execute `input.planContent` verbatim when supplied, otherwise the plan as
+	 * it is when picked (in-overlay edits, else the plan file). Blank content or content
+	 * supplied for a non-approval choice is refused.
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
@@ -1031,7 +1032,11 @@ export interface ExtensionContext {
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
 	 * or the mode has no plan review.
 	 */
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: PlanReviewInput): boolean;
+	/** Hide the terminal picker without settling its pending review. `openPlanReview()` restores it. */
+	hidePlanReview?(reviewId: string, status?: string): boolean;
+	/** Read the text a native pick would use, or undefined if this review is no longer answerable. */
+	readPlanReviewContent?(reviewId: string): Promise<string | undefined>;
 	/**
 	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it
 	 * with `options` re-measured for the currently selected tier, or `undefined`. Lets an extension that
@@ -1736,6 +1741,12 @@ export interface ToolApprovalResolvedEvent {
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
+export interface PlanReviewInput {
+	feedback?: string;
+	role?: string;
+	planContent?: string;
+}
+
 /**
  * A choice of the interactive plan review, delivered in order by `plan_review_requested`. The overlay
  * shows `refine` only while the plan has comments; it is always answerable with feedback.
@@ -2822,11 +2833,9 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
-	resolvePlanReview?: (
-		reviewId: string,
-		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
-	) => boolean;
+	resolvePlanReview?: (reviewId: string, choice: PlanReviewChoice, input?: PlanReviewInput) => boolean;
+	hidePlanReview?: NonNullable<ExtensionContext["hidePlanReview"]>;
+	readPlanReviewContent?: NonNullable<ExtensionContext["readPlanReviewContent"]>;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
 	openPlanReview?: () => Promise<boolean>;
 	sessionModes?: ExtensionSessionModes;

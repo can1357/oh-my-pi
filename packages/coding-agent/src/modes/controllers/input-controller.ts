@@ -1852,6 +1852,8 @@ export class InputController {
 				return;
 			}
 
+			this.ctx.cancelHiddenPlanReview();
+
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {

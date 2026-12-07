@@ -414,6 +414,8 @@ export class ExtensionUiController {
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
+			hidePlanReview: (reviewId, status) => this.ctx.hidePlanReview(reviewId, status),
+			readPlanReviewContent: reviewId => this.ctx.readPlanReviewContent(reviewId),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
 			openPlanReview: () => this.ctx.openPlanReview({ fromExtension: true }),
 			sessionModes: this.ctx.sessionModes,

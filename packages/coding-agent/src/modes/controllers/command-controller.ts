@@ -1448,14 +1448,18 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(
+		options?: NewSessionOptions,
+		label: string = "New session started",
+		ownsSource?: () => boolean,
+	): Promise<void> {
 		if (this.ctx.session.isCompacting) {
 			this.ctx.session.abortCompaction();
 			while (this.ctx.session.isCompacting) {
 				await Bun.sleep(10);
 			}
 		}
-		if (!(await this.ctx.session.newSession(options))) return;
+		if (!(await this.ctx.session.newSession(options, ownsSource))) return;
 		// Unfocus any subagent before resetting the transcript so the new session starts on main.
 		await this.ctx.unfocusSession();
 		this.ctx.eventController.resetTranscriptAnchors();
@@ -1474,8 +1478,8 @@ export class CommandController {
 		this.ctx.shell.host?.replayHistory();
 	}
 
-	async handleClearCommand(): Promise<void> {
-		await this.#runNewSessionFlow();
+	async handleClearCommand(options?: NewSessionOptions, ownsSource?: () => boolean): Promise<void> {
+		await this.#runNewSessionFlow(options, undefined, ownsSource);
 	}
 
 	async handleFreshCommand(): Promise<void> {

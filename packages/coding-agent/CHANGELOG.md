@@ -257,6 +257,9 @@
 - Added `input.continueShortcuts` to control which of `.` and `c` continue the session. Set it to `[]` to send both as normal messages. RPC `get_state` reports the active shortcuts in `continueShortcuts` ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
 - Added `omp browser-relay chill` to restart Chrome, restore its tabs, and hide the debugging banner while omp controls tabs.
 - Home and End now jump to the first and last sessions in `/resume`.
+### Added
+
+- Interactive extensions can hide and restore the pending plan picker and approve the exact plan text shown by an external reviewer.
 
 ### Fixed
 
