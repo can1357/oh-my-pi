@@ -52,6 +52,8 @@ fallbackImageCountBudget: 50 # or: off
 
 How many images one request may carry when no catalog rule names the host and the model entry sets no `imageCountBudget`, which covers newly discovered models too. Default 5. Above the limit, OMP drops the oldest images. `off` sends every image and leaves the endpoint to reject an oversized request; byte limits still apply. An `imageCountBudget` on a model entry, or a catalog rule for the host, takes precedence.
 
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
 ### Provider icons (`providerIcons`)
 
 ```yaml
@@ -731,6 +733,8 @@ If every metadata route is unavailable, discovery falls back to the OpenAI-compa
 ### Bifrost provider discovery
 
 When `bifrost` has a credential (`BIFROST_API_KEY` or stored `/login bifrost` auth), runtime discovery reads the gateway's `GET /models` roster from the provider `baseUrl` / `models.yml` config, otherwise `BIFROST_BASE_URL`, otherwise `http://localhost:8080/v1`. Model ids keep Bifrost's `<bifrost-provider>/<model>` form. Chat models use `openai-completions`; decision models become `openai-decisions` judges on `POST {baseUrl}/decisions`. The roster is authoritative and cached per key and base URL. Row mapping, decision-model detection, and judge retry guidance are in [Bifrost](provider-quirks.md#bifrost-bifrost).
+
+When a native judgment's response carries Bifrost routing headers saying it was served by a model other than the one sent (`x-bifrost-routing-info-requested-provider`/`-requested-model` echo the sent selector and `x-bifrost-routing-info-provider`/`-model` name a different model, as after a routing-rule rewrite or a fallback to another model), the result records that route as `gatewayRoute`. Such an answer is not cached, and when the response reports no cost its tokens are priced from the catalog entry for the served model: `<judge provider>/<provider>/<model>`, then `<provider>/<model>`. Entries with unknown pricing are skipped (a declared free tier counts as priced); if none is priced, the configured judge model's rates apply. A judgment split into several requests prices each request at its own route.
 
 ### OpenRouter-fronting discovery
 
