@@ -1468,7 +1468,9 @@ function applyCodexStableEffort(
 	body: RequestBody,
 	options: OpenAICodexResponsesOptions | undefined,
 ): void {
-	if (!model.compat.supportsConfigurationUpdate || options?.codexCompaction) return;
+	// Compaction requests skip the planner (V1 `/responses/compact` rejects the
+	// items) unless they re-issue the turn and fork its controls (V2).
+	if (!model.compat.supportsConfigurationUpdate || (options?.codexCompaction && !options.forkEffortControls)) return;
 	const effort = body.reasoning?.effort;
 	if (effort === undefined || effort === "none" || !body.input) return;
 	const providerState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1479,6 +1481,7 @@ function applyCodexStableEffort(
 		id => `${model.id}\u0000${id}`,
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		options?.forkEffortControls,
 	);
 	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {

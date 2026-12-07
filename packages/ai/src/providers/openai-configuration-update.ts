@@ -18,8 +18,10 @@
  *
  * Wire constraints (OpenAI reasoning guide): the GPT-6 family supports the item
  * in standard (not `pro`) reasoning mode, adjacent updates are rejected, and
- * `/responses/compact` rejects histories containing them — compaction
- * requests are built outside this planner and never carry the items.
+ * `/responses/compact` rejects histories containing them — V1 compaction is
+ * built outside this planner and never carries the items. V2 compaction
+ * re-issues the turn on `/responses` and replays them from a forked state
+ * (`forkEffortControls`), so it reads the turn's cached prefix.
  */
 
 /** `configuration_update` input item; only `reasoning.effort` is updatable. */
@@ -78,21 +80,22 @@ function getOpenAIEffortControlState<TEffort extends string>(
 
 /**
  * Control state a Responses or Codex request plans against. A side request
- * (`parentSessionId`) gets a throwaway copy of its parent's state, fresh when
- * the parent has none: it replays the parent's updates, and its own effort
- * change never reaches the parent. Other requests get their session's state.
+ * (`parentSessionId`) or a `fork` of its own session gets a throwaway copy of
+ * the source state, fresh when it has none: it replays the source's updates,
+ * and its own effort change never reaches the source. Other requests get
+ * their session's state.
  */
 export function resolveOpenAIEffortControlState<TEffort extends string>(
 	states: Map<string, OpenAIEffortControlState<TEffort>>,
 	keyOf: (sessionId: string) => string,
 	sessionId: string,
 	parentSessionId: string | undefined,
+	fork = false,
 ): OpenAIEffortControlState<TEffort> {
-	if (parentSessionId === undefined || parentSessionId === sessionId) {
-		return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
-	}
-	const parent = states.get(keyOf(parentSessionId));
-	return parent ? { ...structuredClone(parent), sessionId } : createOpenAIEffortControlState(sessionId);
+	const ownSession = parentSessionId === undefined || parentSessionId === sessionId;
+	if (ownSession && !fork) return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
+	const source = states.get(keyOf(ownSession ? sessionId : parentSessionId));
+	return source ? { ...structuredClone(source), sessionId } : createOpenAIEffortControlState(sessionId);
 }
 
 /** Release one conversation's effort state from the Responses and Codex `releaseSession` implementations. */

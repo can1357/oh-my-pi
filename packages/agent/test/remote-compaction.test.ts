@@ -34,6 +34,7 @@ import {
 	buildTransformedCodexRequestBody,
 	type OpenAICodexCompactionBody,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
@@ -1681,6 +1682,79 @@ describe("Responses Lite remote compaction", () => {
 
 		expect(normalBody.text).toMatchObject({ verbosity: "low" });
 		expect(requests[0]!.body.text).toEqual(normalBody.text);
+	});
+
+	test("V2 compaction replays a mid-session effort change and leaves the session's controls alone", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const live = { sessionId: "codex-effort-session", providerSessionState: new Map<string, ProviderSessionState>() };
+		const turn = (messages: UserMessage[], reasoning: "low" | "high") =>
+			buildTransformedCodexRequestBody(model, { systemPrompt, messages }, { ...live, reasoning });
+		const users = ["one", "two", "three"].map((content, i): UserMessage => ({
+			role: "user",
+			content,
+			timestamp: i + 1,
+		}));
+		const effortItems = (input: unknown[] | undefined) =>
+			(input ?? []).filter(item => isRecord(item) && item.type === "configuration_update");
+
+		await turn(users.slice(0, 1), "low");
+		const switched = await turn(users.slice(0, 2), "high");
+		const { fetch, requests } = recordFetch();
+		await compact(
+			v2Preparation({ messagesToSummarize: users.slice(0, 2) }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				...live,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				// Compaction's own effort differs from the session's: it must not become a recorded change.
+				thinkingLevel: ThinkingLevel.Medium,
+			},
+		);
+		const next = await turn(users, "high");
+
+		const { body } = requests[0]!;
+		expect(effortItems(switched.input)).toEqual([{ type: "configuration_update", reasoning: { effort: "high" } }]);
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(JSON.stringify(body.input?.slice(0, switched.input?.length))).toBe(JSON.stringify(switched.input));
+		expect(effortItems(next.input)).toEqual(effortItems(switched.input));
+	});
+
+	test("Responses V2 compaction replays a mid-session effort change", async () => {
+		const model = v2Model({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = { sessionId: "responses-effort-session", promptCacheKey: "responses-effort-session" };
+		const state = getOpenAIResponsesProviderSessionState(model, providerSessionState);
+		const users = ["one", "two"].map((content, i): UserMessage => ({ role: "user", content, timestamp: i + 1 }));
+		buildParams(model, { systemPrompt, messages: users.slice(0, 1) }, { ...options, reasoning: "low" }, state);
+		const { params: switched } = buildParams(
+			model,
+			{ systemPrompt, messages: users },
+			{ ...options, reasoning: "high" },
+			state,
+		);
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation({ messagesToSummarize: users }), model, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+			sessionId: options.sessionId,
+			promptCacheKey: options.promptCacheKey,
+			providerSessionState,
+			thinkingLevel: ThinkingLevel.High,
+		});
+
+		const { body } = requests[0]!;
+		expect(switched.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
 	});
 
 	test("V2 compaction rides the live Lite WebSocket in the turn's shape and resets its append baseline", async () => {
