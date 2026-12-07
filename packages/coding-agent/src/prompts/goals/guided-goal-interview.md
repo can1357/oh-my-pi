@@ -11,7 +11,7 @@ No objective stated — ask what user wants to achieve.
 {% endif %}
 
 Before other work, interview in normal conversation:
-- While a field is missing, ask exactly one concise question and stop for the answer. Do not call tools during these question turns.
+- While a field is missing, ask exactly one concise question and stop for the answer. No tool calls, preamble, or other work during these question turns.
 - Each turn: highest-value missing field. Aim ≤6 questions; if answers remain vague, draft best objective and use the confirmation action below.
 - Questions/draft: project real stack, conventions, constraints; not generic advice.
 - Preserve every user-stated constraint and success criterion.

@@ -758,6 +758,21 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(mode.isGuidedGoalInterviewActive()).toBe(true);
 		});
 
+		it("reports an aborted confirmation as an interruption, not a decline", async () => {
+			await startInterview();
+			const controller = new AbortController();
+			const creating = new GoalTool(toolSession).execute(
+				"call-1",
+				{ op: "create", objective: "Ship it" },
+				controller.signal,
+			);
+			await terminal.waitFor(rows => rows.join("\n").includes("Confirm goal and start working?"));
+			controller.abort();
+			await expect(creating).rejects.toMatchObject({ name: "AbortError" });
+			expect(session.getGoalModeState()).toBeUndefined();
+			expect(mode.isGuidedGoalInterviewActive()).toBe(true);
+		});
+
 		it("restores an unfinished interview and its confirmation action from the journal", async () => {
 			vi.spyOn(session, "prompt").mockResolvedValue(true);
 			await mode.handleGuidedGoalCommand("ship it");
@@ -784,6 +799,18 @@ describe("InteractiveMode goal mode integration", () => {
 			// Abandoned for real work: the interview is tool-free, so tool use ends it.
 			await endTurn([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x" } }]);
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+		});
+
+		it("does not restore an ended interview or its confirmation on reconciliation", async () => {
+			await startInterview();
+			await endTurn([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x" } }]);
+			await initMode();
+			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+			expect(session.getEnabledToolNames()).not.toContain("goal");
+			const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
+			await new GoalTool(toolSession).execute("call-2", { op: "create", objective: "Ship it" });
+			expect(confirm).not.toHaveBeenCalled();
+			expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { objective: "Ship it" } });
 		});
 
 		it("does not leave the interview active when the kickoff fails", async () => {

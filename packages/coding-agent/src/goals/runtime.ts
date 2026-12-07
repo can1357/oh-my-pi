@@ -404,8 +404,9 @@ export class GoalRuntime {
 		signal?: AbortSignal,
 	): Promise<GoalModeState | undefined> {
 		const confirm = this.#createConfirmation;
-		if (confirm && (!(await confirm(input, signal)) || confirm !== this.#createConfirmation)) return undefined;
+		const approved = confirm ? await confirm(input, signal) : true;
 		signal?.throwIfAborted();
+		if (!approved || confirm !== this.#createConfirmation) return undefined;
 		return await this.createGoal(input);
 	}
 
