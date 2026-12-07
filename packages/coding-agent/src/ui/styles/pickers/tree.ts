@@ -19,7 +19,7 @@ import {
 	scrollWindow,
 	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { padTo, truncate } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { caretField } from "./common";
@@ -110,7 +110,8 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as TspPickerProps & { term: TreeLookTerm };
 	const term = props.term;
 	const inner = Math.max(1, width - 4);
-	const head = ["", truncate(theme.style("muted", help(theme)), inner, theme.symbols.ellipsis)];
+	const helpRows = wrap(theme.style("muted", help(theme)), inner);
+	const head = ["", ...helpRows];
 	head.push(caretField(theme, `${theme.style("muted", "Search:")} `, term.field.text, term.field.cursor, inner));
 	const body: string[] = [""];
 	const hits: Hit[] = [];
@@ -141,7 +142,9 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			);
 	} else {
 		const selectedIndex = term.entries.findIndex(row => row.id === props.selected);
-		const { start, end } = scrollWindow(term.entries.length, selectedIndex, term.maxRows);
+		// Rows the wrapped help takes past its first come out of the list, keeping the panel's height.
+		const maxRows = Math.max(1, term.maxRows - (helpRows.length - 1));
+		const { start, end } = scrollWindow(term.entries.length, selectedIndex, maxRows);
 		const overflow = term.entries.length > end - start;
 		const rowWidth = overflow ? inner - 1 : inner;
 		const bar = overflow ? scrollbar(theme, term.entries.length, start, end - start) : undefined;
