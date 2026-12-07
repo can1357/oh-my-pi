@@ -26,12 +26,11 @@ import {
 import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload, ProviderPayload } from "../types";
 import { copyCursorExecResolved } from "./block-symbols";
 import { dropReasoningDetailsEnvelopes, isReasoningField, parseReasoningDetailsSignature } from "./reasoning-source";
+import { quotedCodeSpans } from "./text-tool-call-leak";
 
 // Structural DSML tags in either pipe spelling (fullwidth `｜` U+FF5C or ASCII),
 // including doubled delimiters and the observed malformed ` calls` wrapper.
 const DSML_TAG_PATTERN = /<\s*\/?\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*(?:tool_calls|invoke|parameter|calls)\b[^<>]*>?/gu;
-// Code the model deliberately quoted (fences, inline spans) is not a leak.
-const QUOTED_CODE_PATTERN = /(```|~~~)[\s\S]*?(?:\1|$)|`[^`\n]*`/g;
 // The identifier-only line a degraded model writes in place of
 // `<｜DSML｜invoke name="…">` (e.g. `bash\n<｜DSML｜parameter …>`): part of the
 // broken call, so it goes with the markup.
@@ -129,7 +128,8 @@ export function stripDsmlToolMarkup(text: string): string | undefined {
 		if (stripped !== segment) changed = true;
 		out += stripped;
 	};
-	for (const quoted of text.matchAll(QUOTED_CODE_PATTERN)) {
+	// Code the model deliberately quoted (fences, inline spans) is not a leak.
+	for (const quoted of quotedCodeSpans(text)) {
 		flush(quoted.index);
 		out += quoted[0];
 		cursor = quoted.index + quoted[0].length;

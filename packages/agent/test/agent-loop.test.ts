@@ -493,7 +493,7 @@ describe("agentLoop with AgentMessage", () => {
 		}
 		const { messages, mock } = await runLoop({ mock: deepseek(leakForever()) });
 
-		// Initial sample + MAX_DSML_LEAK_NUDGES (2) corrections, then the loop yields.
+		// Initial sample + MAX_TEXT_TOOL_CALL_NUDGES (2) corrections, then the loop yields.
 		expect(mock.calls).toHaveLength(3);
 		expect(messages.at(-1)?.role).toBe("assistant");
 		// Even the turn past the nudge cap is committed without the markup.
@@ -516,6 +516,96 @@ describe("agentLoop with AgentMessage", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
+	});
+
+	// A host whose parser could not read the model's call (malformed JSON or tags) leaves it as text in
+	// a `stop` turn without a call. Shapes from benchmark sessions, renamed to the offered `echo` tool.
+	it.each([
+		["bare call JSON", "", '{"name":"echo","args":{"value":"src/kea/reducer.ts:104-231}}'],
+		[
+			"<tool_call> JSON blocks, the first naming no offered tool",
+			"Killing the experiment and starting the real flow.",
+			'\n<tool_call>\n{"name": "write proc://bg_5/kill", "content": ""}}\n</tool_call>\n<tool_call>\n{"name": "echo", "arguments": {"value": "make depend"}}\n</tool_call>',
+		],
+		[
+			"<tool_call>-wrapped <function=…> markup",
+			"Let me study the existing code thoroughly first.",
+			"<tool_call>\n<function=echo>\n<parameter=value>\nark/type/type.ts\n</parameter>\n<parameter=280-310\n</parameter>\n</function>\n</tool_call>",
+		],
+		[
+			"bare <function=…> markup",
+			"Reading the parser.",
+			"\n<function=echo>\n<parameter=value>\nark/type/type.ts\n</parameter>\n</function>",
+		],
+	])(
+		"re-samples with a failure nudge when a turn ends with a tool call written as %s",
+		async (_label, prose, leak) => {
+			const executed: string[] = [];
+			let retryContext: Message[] = [];
+			const { messages, mock } = await runLoop({
+				tools: [echoTool(executed)],
+				responses: [
+					{ content: [`${prose}${leak}`] },
+					context => {
+						retryContext = context.messages;
+						return { content: [call("echo", { value: "retried" })] };
+					},
+					DONE,
+				],
+				convertToLlm: developerConverter,
+			});
+
+			// One recovery request, whose real call runs; the call written as text never does.
+			expect(mock.calls).toHaveLength(3);
+			expect(executed).toEqual(["retried"]);
+			expect(messages.map(m => m.role)).toEqual([
+				"user",
+				"assistant",
+				"developer",
+				"assistant",
+				"toolResult",
+				"assistant",
+			]);
+			// History keeps the prose before the call, never the call itself.
+			expect((messages[1] as AssistantMessage).content).toEqual(prose ? [{ type: "text", text: prose }] : []);
+			expect(retryContext.at(-1)?.role).toBe("developer");
+			expect(textOf(retryContext.at(-1))).toContain("`echo`");
+		},
+	);
+
+	it.each([
+		["a fenced JSON example", 'Call it like this:\n```json\n{"name": "echo", "arguments": {"value": "x"}}\n```'],
+		// Markdown renders an unclosed fence as code to the end, so the example still ends the answer.
+		[
+			"a JSON example in a fence left open",
+			'Call it like this:\n```json\n{"name": "echo", "arguments": {"value": "x"}}',
+		],
+		[
+			"a call naming a tool the session does not offer",
+			'<tool_call>\n{"name": "browser_open", "arguments": {"url": "https://example.com"}}\n</tool_call>',
+		],
+		[
+			"a call quoted before the end of the answer",
+			'<tool_call>{"name": "echo", "arguments": {"value": "x"}}</tool_call> is how a call is written.',
+		],
+	])("ends the turn on a final answer with %s", async (_label, answer) => {
+		const { messages, mock } = await runLoop({ tools: [echoTool()], responses: [{ content: [answer] }] });
+
+		expect(mock.calls).toHaveLength(1);
+		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: answer }]);
+	});
+
+	it("stops nudging after repeated tool calls written as text", async () => {
+		function* leakForever(): Generator<MockResponse> {
+			while (true) yield { content: ['Reading.\n{"name":"echo","args":{"value":"x"}}'] };
+		}
+		const { messages, mock } = await runLoop({ tools: [echoTool()], responses: leakForever() });
+
+		// Initial sample + MAX_TEXT_TOOL_CALL_NUDGES (2) corrections, then the loop yields.
+		expect(mock.calls).toHaveLength(3);
+		expect(messages.filter(message => message.role === "developer")).toHaveLength(2);
+		// Even the turn past the nudge cap is committed without the call.
+		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: "Reading." }]);
 	});
 
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {

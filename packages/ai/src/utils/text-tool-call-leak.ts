@@ -1,0 +1,181 @@
+/**
+ * Removal of a tool call the model wrote as text at the end of its turn.
+ *
+ * Models on OpenAI-compatible hosts sometimes end a turn with their call written
+ * into `content` instead of made as a structured call: a hermes/Qwen
+ * `<tool_call>` block, Qwen3-Coder `<function=…>` markup, or a bare
+ * `{"name": …, "arguments": …}` object, usually because a malformed call (an
+ * unclosed string or tag) defeated the host's parser. Such a turn carries no
+ * call, so the agent would stop as if the model had finished. Callers strip the
+ * call before the message is committed (replaying it teaches the model to keep
+ * writing calls as text, as with DSML in `./dsml-leak`) and tell the model the
+ * call failed; text is never executed as a call.
+ *
+ * Detection is structural, not per model: only the end of a `stop` turn's final
+ * text block counts, the call must name a tool the request offered, and code the
+ * model quoted (fences, inline spans) is never a call, so an answer that shows a
+ * call as an example still ends the turn.
+ */
+
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { matchClose, type SpanSkip } from "../dialect/bracket-scan";
+import { parseCompleteToolName } from "../dialect/coercion";
+import type { AssistantMessage, OpenAIResponsesHistoryPayload, ProviderPayload, Tool } from "../types";
+
+// Code the model deliberately quoted (fences, inline spans) is not a tool call.
+const QUOTED_CODE_PATTERN = /(```|~~~)[\s\S]*?(?:\1|$)|`[^`\n]*`/g;
+const TOOL_CALL_OPEN = "<tool_call>";
+const TOOL_CALL_CLOSE = "</tool_call>";
+const FUNCTION_OPEN = "<function=";
+const FUNCTION_CLOSE = "</function>";
+// Where a call written as text can start: a `<tool_call>` wrapper, `<function=…>`
+// markup, or a JSON object that opens a line.
+const CALL_START = /<tool_call>|<function=|(?<=^[ \t]*)\{(?=\s*"name"\s*:)/gm;
+// `<function=NAME>`, bare or as the body of a `<tool_call>` wrapper.
+const FUNCTION_HEAD = /^\s*<function=([^\s<>]+)>/;
+// A bare JSON call names its tool first, then its arguments under any of the keys models use for them.
+const JSON_CALL_HEAD = /^\{\s*"name"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"(?:arguments|args|parameters)"\s*:/;
+const NON_WHITESPACE = /\S/g;
+
+/** Spans of `text` the model deliberately quoted as code (fences, inline code), in text order. */
+export function quotedCodeSpans(text: string) {
+	return text.matchAll(QUOTED_CODE_PATTERN);
+}
+
+/** One call written as text: the tool it names and the index just past it (the text length when it never closed). */
+interface TextCall {
+	readonly name: string;
+	readonly end: number;
+}
+
+type TextCallParser = (text: string, at: number) => TextCall | undefined;
+
+/** A `<tool_call>` block at `at`, named by its hermes JSON or Qwen `<function=…>` body. */
+const parseWrappedCall: TextCallParser = (text, at) => {
+	if (!text.startsWith(TOOL_CALL_OPEN, at)) return undefined;
+	const bodyStart = at + TOOL_CALL_OPEN.length;
+	const close = text.indexOf(TOOL_CALL_CLOSE, bodyStart);
+	const body = close === -1 ? text.slice(bodyStart) : text.slice(bodyStart, close);
+	const name = parseCompleteToolName(body) ?? FUNCTION_HEAD.exec(body)?.[1];
+	if (name === undefined) return undefined;
+	return { name, end: close === -1 ? text.length : close + TOOL_CALL_CLOSE.length };
+};
+
+/** Bare Qwen3-Coder `<function=…>` markup at `at`. */
+const parseFunctionCall: TextCallParser = (text, at) => {
+	if (!text.startsWith(FUNCTION_OPEN, at)) return undefined;
+	const name = FUNCTION_HEAD.exec(text.slice(at))?.[1];
+	if (name === undefined) return undefined;
+	const close = text.indexOf(FUNCTION_CLOSE, at);
+	return { name, end: close === -1 ? text.length : close + FUNCTION_CLOSE.length };
+};
+
+/** A bare JSON call object at `at`; one whose string or braces never close runs to the end of the text. */
+const parseJsonCall: TextCallParser = (text, at) => {
+	const rest = text.slice(at);
+	const name = JSON_CALL_HEAD.test(rest) ? parseCompleteToolName(rest) : undefined;
+	if (name === undefined) return undefined;
+	const close = matchClose(text, at, "{", "}", skipJsonString);
+	return { name, end: close === -1 ? text.length : close + 1 };
+};
+
+/** Index just past the JSON string opening at `i` (the text length when it never closes); -1 when none opens there. */
+const skipJsonString: SpanSkip = (text, i) => {
+	if (text[i] !== '"') return -1;
+	for (let j = i + 1; j < text.length; j++) {
+		if (text[j] === "\\") j++;
+		else if (text[j] === '"') return j + 1;
+	}
+	return text.length;
+};
+
+/** Names of the calls running from `start` to the end of `text` with only whitespace between them; `undefined` when anything else is there. */
+function trailingCallNames(text: string, start: number, parse: TextCallParser): string[] | undefined {
+	const names: string[] = [];
+	for (let at = start; at < text.length;) {
+		const call = parse(text, at);
+		if (call === undefined) return undefined;
+		names.push(call.name);
+		NON_WHITESPACE.lastIndex = call.end;
+		at = NON_WHITESPACE.exec(text)?.index ?? text.length;
+	}
+	return names;
+}
+
+/** Where the calls `text` ends with start, outside quoted code, and the first offered tool they name. */
+function findTrailingTextToolCall(
+	text: string,
+	isOffered: (name: string) => boolean,
+): { start: number; tool: string } | undefined {
+	let quoted: RegExpExecArray[] | undefined;
+	for (const match of text.matchAll(CALL_START)) {
+		const start = match.index;
+		quoted ??= [...quotedCodeSpans(text)];
+		if (quoted.some(span => start >= span.index && start < span.index + span[0].length)) continue;
+		const parse =
+			match[0] === TOOL_CALL_OPEN
+				? parseWrappedCall
+				: match[0] === FUNCTION_OPEN
+					? parseFunctionCall
+					: parseJsonCall;
+		const names = trailingCallNames(text, start, parse);
+		if (names === undefined) continue;
+		// The earliest start covers every later one, so its names decide.
+		const tool = names.find(isOffered);
+		return tool === undefined ? undefined : { start, tool };
+	}
+	return undefined;
+}
+
+/**
+ * `payload` with the trailing call cut from its last `message` item's final
+ * `output_text` as well: same-model replay sends these items verbatim, so a call
+ * cut only from `content` would go back to the model as it was written.
+ * `undefined` when it is not a Responses payload or that text ends in no such call.
+ */
+function cutPayloadTextToolCall(
+	payload: ProviderPayload | undefined,
+	isOffered: (name: string) => boolean,
+): OpenAIResponsesHistoryPayload | undefined {
+	if (payload?.type !== "openaiResponsesHistory") return undefined;
+	const index = payload.items.findLastIndex(item => item.type === "message");
+	const item = payload.items[index];
+	const parts = item?.content;
+	if (!item || !Array.isArray(parts)) return undefined;
+	const part: unknown = parts.at(-1);
+	if (!isRecord(part) || typeof part.text !== "string") return undefined;
+	const call = findTrailingTextToolCall(part.text, isOffered);
+	if (call === undefined) return undefined;
+	const text = part.text.slice(0, call.start).trimEnd();
+	const content = text.length > 0 ? parts.with(-1, { ...part, text }) : parts.slice(0, -1);
+	const items =
+		content.length > 0 ? payload.items.with(index, { ...item, content }) : payload.items.toSpliced(index, 1);
+	return { ...payload, items };
+}
+
+/**
+ * Strip the tool call `message` wrote as text at the end of its final text
+ * block, when the turn ended (`stop`) without a structured call and the call
+ * names one of `tools`. The block keeps the text before the call and is dropped
+ * when nothing else is left; the native Responses replay payload is cut the same
+ * way. Returns the first offered tool the call names, or `undefined` when the
+ * turn ended normally (no such call, or one naming only unknown tools).
+ */
+export function removeTrailingTextToolCall(
+	message: AssistantMessage,
+	tools: readonly Pick<Tool, "name">[],
+): string | undefined {
+	if (message.stopReason !== "stop" || message.content.some(block => block.type === "toolCall")) return undefined;
+	const index = message.content.findLastIndex(block => block.type === "text");
+	const block = message.content[index];
+	if (block?.type !== "text") return undefined;
+	const isOffered = (name: string): boolean => tools.some(tool => tool.name === name);
+	const call = findTrailingTextToolCall(block.text, isOffered);
+	if (call === undefined) return undefined;
+	const text = block.text.slice(0, call.start).trimEnd();
+	message.content =
+		text.length > 0 ? message.content.with(index, { ...block, text }) : message.content.toSpliced(index, 1);
+	const payload = cutPayloadTextToolCall(message.providerPayload, isOffered);
+	if (payload) message.providerPayload = payload;
+	return call.tool;
+}

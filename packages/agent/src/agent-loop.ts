@@ -56,7 +56,8 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { removeTrailingTextToolCall } from "@oh-my-pi/pi-ai/utils/text-tool-call-leak";
+import { cloneJsonTree, Laps, logger, prompt, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -89,6 +90,7 @@ import {
 	transformToolResultMessage,
 } from "./tool-context";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
+import textToolCallLeakPrompt from "./prompts/text-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
 	AgentEvent,
@@ -159,12 +161,13 @@ const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 const MAX_PAUSED_TURN_CONTINUATIONS = 8;
 
 /**
- * Cap on consecutive "tool call failed" nudges for a turn that ended with raw
- * DeepSeek DSML tool-call markup in its text and no structured call. A model
- * that keeps leaking after this many corrections is left to yield. Resets
- * whenever a turn carries tool calls.
+ * Cap on consecutive "tool call failed" nudges for a turn that wrote its tool
+ * call as text (unhealed DSML, a `<tool_call>` or `<function=…>` block, bare
+ * call JSON) and made no structured call. A model that keeps doing it after
+ * this many corrections is left to yield. Resets whenever a turn carries tool
+ * calls.
  */
-const MAX_DSML_LEAK_NUDGES = 2;
+const MAX_TEXT_TOOL_CALL_NUDGES = 2;
 
 /**
  * Cap on consecutive forced escalations for a single soft tool requirement.
@@ -1378,7 +1381,7 @@ async function runLoopBody(
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
-		let dsmlLeakNudges = 0;
+		let textToolCallNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
@@ -1900,9 +1903,10 @@ async function runLoopBody(
 					hasMoreToolCalls = false;
 				}
 
+				const leakNudge = textToolCallLeaks.get(message);
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
-					dsmlLeakNudges = 0;
+					textToolCallNudges = 0;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -1919,21 +1923,17 @@ async function runLoopBody(
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
-					dsmlLeakMessages.has(message) &&
-					dsmlLeakNudges < MAX_DSML_LEAK_NUDGES
+					leakNudge !== undefined &&
+					textToolCallNudges < MAX_TEXT_TOOL_CALL_NUDGES
 				) {
-					// DeepSeek wrote its tool call as raw DSML text the healer could not
-					// recover (often missing the opening envelope). The markup was
-					// stripped before commit; without a nudge the loop would yield as if
-					// the model were done, so tell it the call failed and re-sample.
-					const nudge = injectExecutionAdditionalContext(
-						currentContext,
-						newMessages,
-						stream,
-						dsmlToolCallLeakPrompt,
-					);
+					// The model wrote its tool call as text (unhealed DSML, a `<tool_call>`
+					// or `<function=…>` block, bare call JSON) that no parser turned into a
+					// call. The text was stripped before commit; without a nudge the loop
+					// would yield as if the model were done, so tell it the call failed and
+					// re-sample.
+					const nudge = injectExecutionAdditionalContext(currentContext, newMessages, stream, leakNudge);
 					if (nudge) additionalMessages.push(nudge);
-					dsmlLeakNudges++;
+					textToolCallNudges++;
 					hasMoreToolCalls = true;
 				}
 
@@ -2523,13 +2523,15 @@ async function streamAssistantResponse(
 							}
 						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
-						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
+						const dsmlLeak = dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
 						// dispatch — so a single mutation is the source of truth for all three.
 						if (config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 						}
+						const leakNudge = textToolCallLeakNudge(finalMessage, dsmlLeak, context.tools);
+						if (leakNudge) textToolCallLeaks.set(finalMessage, leakNudge);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
 						// actually dispatch. The same gate keeps stream sessions from reaching
@@ -2788,12 +2790,13 @@ async function streamAssistantResponse(
 						throw new HarmonyLeakInterruption(detection, removed, recovered);
 					}
 				}
-				const dsmlLeakNudge = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
+				const dsmlLeak = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
+				const leakNudge = textToolCallLeakNudge(trailing, dsmlLeak, context.tools);
 				trailing = snapshotAssistantMessage(trailing);
-				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
+				if (leakNudge) textToolCallLeaks.set(trailing, leakNudge);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
@@ -3046,8 +3049,12 @@ interface PreparedToolCall {
 	prepareError?: unknown;
 }
 
-/** Committed assistant messages whose unhealed DSML tool-call markup was stripped; the loop answers them with a failure nudge. */
-const dsmlLeakMessages = new WeakSet<AssistantMessage>();
+/**
+ * Committed assistant messages that wrote their tool call as text and made
+ * none (the text was stripped before commit), mapped to the failure nudge the
+ * loop answers them with.
+ */
+const textToolCallLeaks = new WeakMap<AssistantMessage, string>();
 
 /**
  * Strip unhealed DSML markup from a finalized turn before anything dispatches
@@ -3057,6 +3064,24 @@ const dsmlLeakMessages = new WeakSet<AssistantMessage>();
 function removeDsmlLeak(message: AssistantMessage): boolean {
 	const hasToolCall = message.content.some(block => block.type === "toolCall");
 	return removeDsmlToolMarkupLeak(message) && message.stopReason === "stop" && !hasToolCall;
+}
+
+/**
+ * The failure nudge owed by a finalized turn that wrote its tool call as text
+ * and made none: unhealed DSML that {@link removeDsmlLeak} already stripped, or
+ * a call naming one of `tools` at the end of its text, stripped here. Runs after
+ * `transformAssistantMessage`, so a host rewrite that turns such text into a
+ * real call wins. Not gated per model: the call must name an offered tool and
+ * end the turn's text outside quoted code, which no plain answer does.
+ */
+function textToolCallLeakNudge(
+	message: AssistantMessage,
+	dsmlLeak: boolean,
+	tools: AgentContext["tools"],
+): string | undefined {
+	if (dsmlLeak) return dsmlToolCallLeakPrompt;
+	const tool = tools ? removeTrailingTextToolCall(message, tools) : undefined;
+	return tool === undefined ? undefined : prompt.render(textToolCallLeakPrompt, { tool });
 }
 
 /**

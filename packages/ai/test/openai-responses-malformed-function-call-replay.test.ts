@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
+import { removeTrailingTextToolCall } from "@oh-my-pi/pi-ai/utils/text-tool-call-leak";
 import { assistantMessage, replayInput, responsesModel, type WireItem } from "./helpers/tai4";
 
 const model = responsesModel();
@@ -84,4 +85,23 @@ it("replays a DSML-cleaned turn without the leaked markup in its text, reasoning
 		expect.objectContaining({ type: "message", content: [{ type: "output_text", text: "Checking." }] }),
 	);
 	expect(callArgs(input, "call_1")).toEqual({ i: "Read the struct", path: "src/dict.rs" });
+});
+
+it("replays a turn cut of its trailing text tool call without the call in its native message", () => {
+	const leak = 'Planning the work.\n<tool_call>\n{"name": "todo", "arguments": {"op": "init"}}\n</tool_call>';
+	const previous = withNativeHistory([
+		{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc_1" },
+		{ type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: leak }] },
+	]);
+	previous.stopReason = "stop";
+	previous.content = [{ type: "text", text: leak }];
+
+	expect(removeTrailingTextToolCall(previous, [{ name: "todo" }])).toBe("todo");
+	const input = replayInput(model, [previous]);
+
+	expect(JSON.stringify(input)).not.toContain("tool_call");
+	expect(input).toContainEqual(
+		expect.objectContaining({ type: "message", content: [{ type: "output_text", text: "Planning the work." }] }),
+	);
+	expect(input).toContainEqual(expect.objectContaining({ type: "reasoning", encrypted_content: "enc_1" }));
 });
