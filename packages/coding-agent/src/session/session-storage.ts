@@ -221,9 +221,14 @@ export interface SessionStorage {
 	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
+	/**
+	 * Delete a session transcript and its artifacts, then purge the session's
+	 * rows from history.db and stats.db (`purgeDeletedSessionRows`), and from
+	 * `recapJournalPath` when the session journals its recaps there.
+	 */
 	deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
@@ -1529,7 +1534,7 @@ export class FileSessionStorage implements SessionStorage {
 	 */
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		// Read the id while the transcript is still here. Rows are purged only
 		// once that transcript is gone, so a failed unlink does not drop
@@ -1924,7 +1929,7 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 	deleteSessionWithArtifacts(
 		_sessionPath: string,
-		_options?: { historyDbPath?: string; statsDbPath?: string },
+		_options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		return Promise.resolve();
 	}

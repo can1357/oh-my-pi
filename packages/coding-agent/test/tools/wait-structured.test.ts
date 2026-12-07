@@ -187,9 +187,9 @@ describe("running task progress in wait and jobs rows", () => {
 		type: "task" | "bash",
 		label: string,
 		progress?: Array<Record<string, unknown>>,
-		options: { id?: string; agentId?: string } = {},
+		options: { id?: string; agentId?: string; outcome?: PromiseWithResolvers<AsyncJobRunResult> } = {},
 	): Promise<string> {
-		const pending = Promise.withResolvers<AsyncJobRunResult>();
+		const { outcome: pending = Promise.withResolvers<AsyncJobRunResult>(), ...jobOptions } = options;
 		pendingRuns.push(pending);
 		const reported = Promise.withResolvers<void>();
 		const jobId = manager.register(
@@ -202,7 +202,7 @@ describe("running task progress in wait and jobs rows", () => {
 				reported.resolve();
 				return pending.promise;
 			},
-			{ ownerId: SELF_ID, ...options },
+			{ ownerId: SELF_ID, ...jobOptions },
 		);
 		await reported.promise;
 		return jobId;
@@ -259,4 +259,47 @@ describe("running task progress in wait and jobs rows", () => {
 		const jobId = await running("task", "Cheap", [{ requests: 2, cost: 0.0031 }]);
 		expect(rowOf(jobId)).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
 	});
+
+	test("a task waiting on an automatic retry reports the countdown without the provider error", async () => {
+		const jobId = await running("task", "Limited", [
+			{
+				requests: 7,
+				retryState: {
+					attempt: 7,
+					maxAttempts: 10,
+					delayMs: 3_600_000,
+					startedAtMs: Date.now(),
+					errorMessage: "Codex error event: \x1b[31mThe usage limit\x1b[0m\nhas been reached",
+				},
+			},
+		]);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · retrying 7\/10 in (59m\S*|1h\S*) · 7 req$/);
+	});
+
+	for (const recovered of [true, false]) {
+		test(`a due retry reports ${recovered ? "only its successful result" : "the refusal only after failing"}`, async () => {
+			const error = "Refusal (reasoning_extraction): Blocked";
+			const outcome = Promise.withResolvers<AsyncJobRunResult>();
+			const jobId = await running(
+				"task",
+				"OverlayEngine",
+				[{ retryState: { attempt: 1, maxAttempts: 1, delayMs: 0, startedAtMs: Date.now(), errorMessage: error } }],
+				{ outcome },
+			);
+			expect(rowOf(jobId)).toMatch(/ — \S+ · retry 1\/1 due$/);
+			expect(render([jobId])).not.toContain(error);
+
+			if (recovered) outcome.resolve({ text: "Implemented the overlay engine" });
+			else outcome.reject(new Error(error));
+			await manager.getJob(jobId)!.promise;
+			const result = render([jobId]);
+			expect(result).not.toContain("retry 1/1 due");
+			if (recovered) {
+				expect(result).toContain("Implemented the overlay engine");
+				expect(result).not.toContain(error);
+			} else {
+				expect(result).toContain(`Error: ${error}`);
+			}
+		});
+	}
 });

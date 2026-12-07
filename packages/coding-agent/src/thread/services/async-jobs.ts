@@ -251,6 +251,7 @@ function serveManager(
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
+		transferJobs: (manager, jobIds, ownerId) => manager.transferJobs(jobIds, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),

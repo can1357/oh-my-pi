@@ -37,6 +37,7 @@ import type { KeyEvent, UiEvent } from "../events";
 import type { UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
+import { stringifyTspJson } from "./apc";
 import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
@@ -217,6 +218,11 @@ export class NativeBackend {
 	/** Describe again the settled block holding `node` (see {@link Host.redescribe}). */
 	redescribe(node: UiNode): void {
 		this.#reconciler?.redescribe(node);
+	}
+
+	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#reconciler?.renew();
 	}
 
 	/** Open (or adopt) the surface on `connection` and send the first frame. */
@@ -422,7 +428,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? JSON.stringify(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.

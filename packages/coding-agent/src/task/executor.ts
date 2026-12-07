@@ -62,14 +62,17 @@ import { type OverlayLayers, Settings } from "../config/settings";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
-import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
+import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
+import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
+import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
+import subagentJobsBlockTemplate from "../prompts/system/subagent-jobs-block.md" with { type: "text" };
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import {
@@ -95,7 +98,7 @@ import {
 	type PromptOptions,
 } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
-import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
@@ -170,6 +173,7 @@ import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants 
 import { assembleYieldResult } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
+	cfgTaskAgentMcp,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 	cfgTaskSoftRequestBudgetNotice,
@@ -181,6 +185,8 @@ import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	cfgTaskPendingJobs,
+	type TaskPendingJobs,
 	taskEffortCeiling,
 } from "./settings";
 import {
@@ -294,8 +300,8 @@ function sameFields(a: object, b: object): boolean {
 	return true;
 }
 
-/** Events the run monitor tracks: the core loop events plus the session's `agent_pause`. */
-type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" }>;
+/** Events the run monitor tracks: the core loop events plus the session's `agent_pause` and `todo_reminder`. */
+type MonitoredEvent = AgentEvent | Extract<AgentSessionEvent, { type: "agent_pause" | "todo_reminder" }>;
 
 /** Event types the run monitor tracks for progress and output. */
 const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
@@ -310,6 +316,7 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 	"tool_execution_start",
 	"tool_execution_update",
 	"tool_execution_end",
+	"todo_reminder",
 ]);
 
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
@@ -647,6 +654,8 @@ export interface ExecutorOptions {
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers the spawning session is limited to (absent = every server); the child's `mcp:` narrows it further. */
+	mcpServers?: readonly string[];
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
 	/** Secret tokens the spawning session has authorized for this child. */
@@ -1547,13 +1556,6 @@ interface SubagentRunMonitor {
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
-	/**
-	 * Latch or clear the reminder ladder's forced final `yield`. While set, the
-	 * next accepted `yield` is terminal even when it carries incremental
-	 * section labels, so a model pinned to `yield` by `toolChoice` cannot
-	 * satisfy the pin forever without ending the run.
-	 */
-	markFinalYieldForced(forced: boolean): void;
 	/** Epoch ms when the run's terminal `yield` was recorded; undefined while none is latched. */
 	yieldAcceptedAt(): number | undefined;
 	runtimeLimitExceeded(): boolean;
@@ -1606,11 +1608,15 @@ interface SubagentRunMonitor {
 	lastAssistantSalvageText(): string | undefined;
 	/**
 	 * Text of the last assistant turn that read as a report — prose, with no
-	 * further work started. Source for `yield`'s data-less finalize.
+	 * further work started. A todo reminder's reply that only reconciles the
+	 * list adds its closing prose to that report instead of replacing it.
+	 * Source for `yield`'s data-less finalize.
 	 */
 	lastReportTurnText(): string | undefined;
 	/** Whether any assistant message ended while this monitor was attached. */
 	sawAssistantMessage(): boolean;
+	/** Whether the run received a tool result but never answered or reported after it. */
+	hasUnansweredToolResult(): boolean;
 	/** Final raw output: end-of-run assistant text when available, else accumulated chunks. */
 	rawOutput(): string;
 	scheduleProgress(flush?: boolean): void;
@@ -1698,6 +1704,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const finalOutputChunks: string[] = [];
 	/** The last stopped loop reported its messages on `agent_pause` and no loop started since. */
 	let pausedLoopCollected = false;
+	/** The current loop has produced an assistant message; input before it is the loop's prompt. */
+	let loopAnswered = false;
 	const RECENT_OUTPUT_TAIL_BYTES = 8 * 1024;
 	let recentOutputTail = "";
 	let recentOutputDirty = false;
@@ -1720,8 +1728,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 * run of yield-only turns bypass the budget entirely.
 	 */
 	let budgetCheckDeferred = false;
-	/** True while the reminder ladder's forced final `yield` is outstanding. */
-	let finalYieldForced = false;
 	let yieldInvalidatedByAsync = false;
 	/** Epoch ms the current terminal yield was recorded; cleared when it is invalidated. */
 	let yieldAcceptedAt: number | undefined;
@@ -1755,7 +1761,30 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// following the last such call qualifies. A text-less yield turn may still
 	// finalize the preceding report.
 	let lastReportTurnText: string | undefined;
+	// Set by a todo reminder until the reply to it does work, or new input (a
+	// prompt or a message) arrives. The reminder restarts a run the model had
+	// ended on its report: `todo` calls in the reply only reconcile the list
+	// with that report, and the reply's closing prose adds to it.
+	let answeringTodoReminder = false;
+	// The reminder reply's latest prose after its last `todo` call. The loop
+	// may re-sample past a prose-only message (a paused turn, a recovered tool
+	// call), so only the reply's last prose closes it.
+	let reminderClosingText: string | undefined;
+	const reportTurnText = (): string | undefined => {
+		if (!answeringTodoReminder || reminderClosingText === undefined) return lastReportTurnText;
+		// A closing that restates the report already carries it.
+		if (lastReportTurnText === undefined || reminderClosingText.includes(lastReportTurnText.trim())) {
+			return reminderClosingText;
+		}
+		return `${lastReportTurnText}\n\n${reminderClosingText}`;
+	};
+	const endTodoReminderReply = (): void => {
+		lastReportTurnText = reportTurnText();
+		answeringTodoReminder = false;
+		reminderClosingText = undefined;
+	};
 	let sawAssistantMessage = false;
+	let awaitingToolReply = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 
 	const abortActiveSession = (): Promise<void> => {
@@ -2177,7 +2206,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			// pinned `toolChoice` to `yield`, an incremental section satisfies
 			// the pin without terminating the run, so re-prompting loops
 			// forever: take the section as the final report it was asked for.
-			yieldCalled = !incremental || finalYieldForced || item?.complete === true || item?.status === "aborted";
+			yieldCalled =
+				!incremental ||
+				(activeSession !== null && activeSession.forcedFinalYield) ||
+				item?.complete === true ||
+				item?.status === "aborted";
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
 			if (yieldCalled) {
@@ -2415,7 +2448,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							result: event.result,
 							isError: event.isError,
 						}) === true;
-					const forcedFinalYield = event.toolName === "yield" && finalYieldForced && yieldCalled;
+					const forcedFinalYield =
+						event.toolName === "yield" && yieldCalled && activeSession !== null && activeSession.forcedFinalYield;
 					endsRun = wantsTerminate || forcedFinalYield;
 					if (
 						endsRun &&
@@ -2561,6 +2595,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// Reasoning and prose end with the response; a call it wrote stays until it runs.
 					if (!streamingCall) setStreaming(undefined);
 					sawAssistantMessage = true;
+					loopAnswered = true;
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
@@ -2568,6 +2603,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
 						let completedServerWork = false;
+						let reconciledTodos = false;
 						for (const block of messageContent) {
 							if (!isRecord(block)) continue;
 							if (block.type === "text" && typeof block.text === "string") {
@@ -2583,18 +2619,39 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 								}
 								continue;
 							}
-							if (isCursorExecResolved(block)) completedServerWork = true;
+							if (answeringTodoReminder && block.name === "todo") reconciledTodos = true;
+							else if (isCursorExecResolved(block)) completedServerWork = true;
 							else startedMoreWork = true;
 							turnText.length = 0;
 						}
-						// Locally runnable calls make all prose in or before this turn
-						// mid-work narration. Cursor exec-resolved calls already ran, so
-						// text after the last one is a report; without such text, prior
-						// prose predates that work and is invalidated.
 						const text = turnText.join("\n");
-						if (startedMoreWork) lastReportTurnText = undefined;
-						else if (text.trim()) lastReportTurnText = text;
-						else if (completedServerWork) lastReportTurnText = undefined;
+						const hasText = text.trim().length > 0;
+						// A reminder reply's failed attempt is retried: its calls never
+						// ran, so only server work it completed counts.
+						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+						const failedAttempt = stopReason === "error" || stopReason === "aborted";
+						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
+						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
+						if (answeringTodoReminder && !didWork) {
+							// A reminder reply that does no work stands by the report it
+							// follows; its latest prose after its last `todo` call closes it.
+							if (!failedAttempt && (reconciledTodos || hasText)) {
+								reminderClosingText = hasText ? text : undefined;
+							}
+						} else {
+							// Work ends a reminder reply: the report it followed predates it.
+							if (answeringTodoReminder) {
+								answeringTodoReminder = false;
+								reminderClosingText = undefined;
+							}
+							// Locally runnable calls make all prose in or before this turn
+							// mid-work narration. Cursor exec-resolved calls already ran, so
+							// text after the last one is a report; without such text, prior
+							// prose predates that work and is invalidated.
+							if (startedMoreWork) lastReportTurnText = undefined;
+							else if (hasText) lastReportTurnText = text;
+							else if (completedServerWork) lastReportTurnText = undefined;
+						}
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
@@ -2602,6 +2659,14 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// lets a run of yield-only turns never account for a request.
 					if (yieldCallPending) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();
+				} else if (role === "toolResult") {
+					awaitingToolReply = true;
+				} else if (role === "user" || role === "custom" || (role === "developer" && !loopAnswered)) {
+					// A prompt or message ends a reminder reply. A synthetic prompt is a
+					// developer message that opens its loop; developer context the loop
+					// injects mid-turn (a tool-call correction) stays part of the reply,
+					// and the reply's own retries re-sample without new input.
+					endTodoReminderReply();
 				}
 				// Extract and accumulate usage (prefer message.usage, fallback to event.usage)
 				const eventUsage = isRecord(event) && "usage" in event ? event.usage : undefined;
@@ -2647,6 +2712,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 
 			case "agent_start":
 				pausedLoopCollected = false;
+				loopAnswered = false;
+				break;
+
+			case "todo_reminder":
+				endTodoReminderReply();
+				answeringTodoReminder = true;
 				break;
 
 			case "agent_pause":
@@ -2792,9 +2863,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
-		markFinalYieldForced: (forced: boolean) => {
-			finalYieldForced = forced;
-		},
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		terminalError: () => terminalError,
@@ -2833,6 +2901,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldFailed = false;
 			yieldAcceptedAt = undefined;
 			yieldInvalidatedByAsync = false;
+			awaitingToolReply = false;
 		},
 		// A soft stop that never escalated still identifies as a budget abort so
 		// the lifecycle can park the agent as resumable instead of killing it.
@@ -2880,8 +2949,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		attach,
 		captureSalvage,
 		lastAssistantSalvageText: () => lastAssistantSalvageText,
-		lastReportTurnText: () => lastReportTurnText,
+		lastReportTurnText: reportTurnText,
 		sawAssistantMessage: () => sawAssistantMessage,
+		hasUnansweredToolResult: () => !yieldCalled && awaitingToolReply && reportTurnText() === undefined,
 		rawOutput: () => (finalOutputChunks.length > 0 ? finalOutputChunks.join("") : outputChunks.join("")),
 		scheduleProgress,
 		finish: () => {
@@ -2904,6 +2974,8 @@ interface DriveOutcome {
 	error?: string;
 	aborted: boolean;
 	abortReasonText?: string;
+	/** Bash jobs the run handed to its parent when it finished (`task.pendingJobs: handoff`). */
+	handedOffJobs?: HandedOffJob[];
 }
 
 /**
@@ -2936,6 +3008,30 @@ function stepReport(monitor: SubagentRunMonitor, structured: boolean, firstYield
 const MAX_YIELD_RETRIES = 3;
 const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
+const UNANSWERED_TOOL_RESULT = "Subagent ended after a tool result without answering or yielding";
+
+/** `id (label), …`: the running jobs a notice names. */
+function formatJobList(jobs: readonly { id: string; label?: string }[]): string {
+	return jobs.map(job => (job.label ? `${job.id} (${job.label})` : job.id)).join(", ");
+}
+
+/** `task.pendingJobs` as one run applies it; see {@link pendingJobsPolicy}. */
+type PendingJobsPolicy = { mode: "block" } | { mode: "handoff"; parentId: string };
+
+/**
+ * How a run treats background jobs still running when it pauses (`task.pendingJobs`): `handoff`
+ * needs a parent to take them and a workspace that outlives the run, so without either the run
+ * waits on its jobs (undefined).
+ */
+function pendingJobsPolicy(
+	settings: Settings,
+	parentId: string | undefined,
+	isolated: boolean,
+): PendingJobsPolicy | undefined {
+	const mode = cfgTaskPendingJobs.get(settings);
+	if (mode === "block") return { mode };
+	return parentId === undefined || isolated ? undefined : { mode, parentId };
+}
 
 class PromptDispatchError extends Error {}
 
@@ -2982,9 +3078,16 @@ async function driveSessionToResult(
 		steps?: StepProgress;
 		/** Where what each prompt before the last delivered goes; unset, the reports go nowhere. */
 		stepReports?: StepReportRoute;
+		/**
+		 * `task.pendingJobs` as the run applies it. `handoff` passes the bash jobs still running at a
+		 * finish to `parentId`; `block` answers every turn end that leaves owned jobs running with a
+		 * reminder. Unset, a paused run waits for its jobs.
+		 */
+		pendingJobs?: PendingJobsPolicy;
 	} = {},
 ): Promise<DriveOutcome> {
-	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports } = options;
+	const { solutionSpace, onPromptBusy, restore, continuing, steps, stepReports, pendingJobs } = options;
+	const handedOffJobs: HandedOffJob[] = [];
 	const structured = options.structured !== false;
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
@@ -3022,7 +3125,7 @@ async function driveSessionToResult(
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
-			if (forceFinalYield) monitor.markFinalYieldForced(true);
+			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
 				return;
@@ -3031,7 +3134,7 @@ async function driveSessionToResult(
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
-			if (forceFinalYield) monitor.markFinalYieldForced(false);
+			if (forceFinalYield) session.forcedFinalYield = false;
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
 			}
@@ -3160,7 +3263,7 @@ async function driveSessionToResult(
 				} finally {
 					if (retriesForced) {
 						retriesForced = false;
-						monitor.markFinalYieldForced(false);
+						session.forcedFinalYield = false;
 					}
 				}
 			}
@@ -3186,12 +3289,31 @@ async function driveSessionToResult(
 		// Suppressed (acknowledged / wait-watched) jobs never re-wake the run
 		// and are reaped at teardown.
 		//
-		// Before blocking on running jobs after a yield, tell the model ONCE
-		// what it is waiting on so it can stand by or cancel the job. A turn
-		// without a yield waits for its run to end without an extra notice.
+		// `task.pendingJobs` decides what a paused run does about its own
+		// running jobs. `block` answers every pause with a reminder until they
+		// settle. `handoff` passes its bash jobs to the parent once the run
+		// finished (a yield, or any turn end without `yield`), so the result
+		// returns now; eval cells and child agents cannot outlive the session
+		// and still hold the run. Before blocking on running jobs after a
+		// yield, tell the model ONCE what it is waiting on so it can stand by
+		// or cancel the job. A turn without a yield waits for its run to end
+		// without an extra notice.
 		// Runs that exhaust the ladder once their run ended, or hit a terminal
 		// model error, skip the barrier; teardown reaps their jobs. Each step
 		// settles the same way before the next one is sent.
+		/** Sends a synthetic notice turn and waits for it; a failed turn leaves the run to settle as it is. */
+		const sendNotice = async (text: string, label: string): Promise<void> => {
+			try {
+				await dispatchPrompt(text, { attribution: "agent", synthetic: true }, label);
+				await awaitAbortable(session.waitForIdle());
+			} catch (err) {
+				if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;
+				logger.warn("Subagent notice turn failed", {
+					label,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
@@ -3212,7 +3334,32 @@ async function driveSessionToResult(
 					if (monitor.yieldCalled()) break;
 					continue;
 				}
-				if (!monitor.yieldCalled()) {
+				const yielded = monitor.yieldCalled();
+				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
+				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
+					const running = session.getAsyncJobSnapshot()?.running ?? [];
+					if (running.length > 0) {
+						const reminder = prompt.render(subagentJobsBlockTemplate, {
+							count: running.length,
+							multiple: running.length > 1,
+							jobs: formatJobList(running),
+							structured,
+							yielded,
+							workPool: session.getWorkPoolYieldItems().length > 0,
+						});
+						await sendNotice(reminder, "pending-jobs reminder");
+						continue;
+					}
+				}
+				if (pendingJobs?.mode === "handoff" && (yielded || !structured)) {
+					const jobs = session.handOffBashJobs(pendingJobs.parentId);
+					if (jobs.length > 0) {
+						handedOffJobs.push(...jobs);
+						// Re-evaluate: the run ends unless something else can still wake it.
+						continue;
+					}
+				}
+				if (!yielded) {
 					await awaitAbortable(session.waitForRunEnd());
 					continue;
 				}
@@ -3220,23 +3367,13 @@ async function driveSessionToResult(
 					asyncPendingNoticeSent = true;
 					const running = session.getAsyncJobSnapshot()?.running ?? [];
 					if (running.length > 0) {
-						const jobs = running.map(job => `${job.id}${job.label ? ` (${job.label})` : ""}`).join(", ");
 						const notice = prompt.render(subagentAsyncPendingTemplate, {
 							count: running.length,
 							multiple: running.length > 1,
-							jobs,
+							jobs: formatJobList(running),
 							workPool: session.getWorkPoolYieldItems().length > 0,
 						});
-						try {
-							await dispatchPrompt(notice, { attribution: "agent", synthetic: true }, "async-pending notice");
-							await awaitAbortable(session.waitForIdle());
-						} catch (err) {
-							if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;
-							// Other notice-turn failures leave the pending jobs to settle passively.
-							logger.warn("Subagent async-pending notice failed", {
-								error: err instanceof Error ? err.message : String(err),
-							});
-						}
+						await sendNotice(notice, "async-pending notice");
 						// Re-evaluate: the notice turn may have cancelled, watched, or
 						// absorbed the jobs — or already re-yielded.
 						continue;
@@ -3257,7 +3394,9 @@ async function driveSessionToResult(
 			const delivered = structured
 				? monitor.yieldCalled()
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (!delivered || abortSignal.aborted || monitor.budgetStopRequested()) break;
+			if (!delivered || monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) {
+				break;
+			}
 			if (stepReports) {
 				const report = stepReport(monitor, structured, stepYieldStart);
 				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
@@ -3304,7 +3443,9 @@ async function driveSessionToResult(
 		// A budget-stopped run that still produced no result (no yield, or no
 		// clean final message) is a budget abort: surface the precise reason
 		// instead of a generic missing-result failure.
-		const delivered = structured ? monitor.yieldCalled() : lastAssistant?.stopReason === "stop";
+		const delivered = structured
+			? monitor.yieldCalled()
+			: lastAssistant?.stopReason === "stop" && !monitor.hasUnansweredToolResult();
 		if (!delivered && monitor.budgetStopRequested() && !aborted) {
 			aborted = true;
 			abortReasonText ??= monitor.resolveAbortReasonText();
@@ -3354,9 +3495,19 @@ async function driveSessionToResult(
 			}
 			if (exitCode === 0) exitCode = 1;
 		}
+		if (error === undefined && !aborted && exitCode === 0 && monitor.hasUnansweredToolResult()) {
+			exitCode = 1;
+			error = UNANSWERED_TOOL_RESULT;
+		}
 	}
 
-	return { exitCode, error, aborted, abortReasonText };
+	return {
+		exitCode,
+		error,
+		aborted,
+		abortReasonText,
+		...(handedOffJobs.length > 0 ? { handedOffJobs } : {}),
+	};
 }
 
 interface FinalizeRunArgs {
@@ -3372,6 +3523,7 @@ interface FinalizeRunArgs {
 		abortReason?: string;
 		durationMs: number;
 		refused?: boolean;
+		handedOffJobs?: HandedOffJob[];
 	};
 	index: number;
 	id: string;
@@ -3622,6 +3774,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		extractedToolData: progress.extractedToolData,
 		retryFailure: progress.retryFailure,
 		outputMeta,
+		handedOffJobs: done.handedOffJobs,
 	};
 }
 
@@ -3724,9 +3877,14 @@ async function relayWakeTurnOutput(args: {
 	finalizeError: unknown;
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
+	/** Parent that still needs a failure notice when no job could carry it. */
+	failureOwnerId: string | undefined;
 }): Promise<void> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
+	if (args.failureOwnerId && !sources.some(source => source.from === args.failureOwnerId)) {
+		sources.push({ from: args.failureOwnerId });
+	}
 	if (sources.length === 0) return;
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
@@ -3895,6 +4053,8 @@ export interface ObserveSubagentRunOptions {
 
 /** A run {@link observeSubagentRun} reports until {@link ObservedSubagentRun.end}. */
 export interface ObservedSubagentRun {
+	/** The run's report so far: its last report turn, as a message-result subagent's result is. */
+	report(): string | undefined;
 	/** Publish the run's final progress and settled lifecycle frame, then stop reporting it. */
 	end(status: SubagentRunEnd): void;
 }
@@ -3927,6 +4087,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
+		report: () => monitor.lastReportTurnText(),
 		end: status => {
 			detach();
 			monitor.takeActiveSession();
@@ -4125,16 +4286,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				lastAssistant?.stopReason === "error"
 					? attributeSubagentError(lastAssistant.errorMessage, lastAssistant)
 					: undefined;
-			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			const reportedError = providerError ?? turnMonitor.terminalError();
+			const thrown = reportedError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			const unanswered =
+				!aborted && reportedError === undefined && thrown === undefined && turnMonitor.hasUnansweredToolResult();
+			const settledError = unanswered ? UNANSWERED_TOOL_RESULT : reportedError;
 			const error =
-				providerError ??
+				settledError ??
 				(thrown instanceof Error
 					? thrown.stack || thrown.message
 					: thrown === undefined
 						? undefined
 						: String(thrown));
 			const errorForPeer =
-				providerError ??
+				settledError ??
 				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
 			turnMonitor.finish();
 			if (yielded) {
@@ -4216,6 +4381,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// yielded nor produced a message result leaves the previous turn's
 				// output there, which `agent://<id>` must not be offered for.
 				const outputPublished = result?.outputPath !== undefined;
+				let notifiedOwnerId = wakeJob?.ownerId;
 				if (wakeJob && (yielded || messageResult) && result) {
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					const structured = result.structuredOutput;
@@ -4231,7 +4397,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				} else if (wakeJob && yielded) {
 					const message = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
 					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
-				} else if (wakeJob) {
+				} else if (wakeJob || unanswered) {
 					const outcome = { error: errorForPeer, aborted, finalizeError };
 					const text = buildWakeRelayBody({
 						...outcome,
@@ -4240,10 +4406,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						result,
 						turnText,
 						abortReason,
-						alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
+						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
 					});
-					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
-					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
+					if (wakeJob) {
+						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
+						else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
+					} else if (ownerId && session.asyncJobManager) {
+						// No execution slot is needed to report a turn that already stopped.
+						try {
+							session.asyncJobManager.publishFailed("task", id, text, { id, agentId: id, ownerId });
+							notifiedOwnerId = ownerId;
+						} catch (error) {
+							logger.warn("Subagent failure delivery failed", { id, error: String(error) });
+						}
+					}
 				}
 				// Unconditional: a failed, cancelled, empty, or even un-finalized
 				// wake turn must still tell whoever woke it, or a `send await:true`
@@ -4260,7 +4436,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						aborted,
 						abortReason,
 						finalizeError,
-						jobOwnerId: wakeJob?.ownerId,
+						jobOwnerId: notifiedOwnerId,
+						failureOwnerId: unanswered && !notifiedOwnerId ? ownerId : undefined,
 					});
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
@@ -4631,6 +4808,8 @@ async function driveFollowUpTurn(
 				continuing: options.continuing,
 				steps: options.steps,
 				stepReports: parentId ? { from: id, to: parentId } : undefined,
+				// Isolated agents get no follow-up turns: their workspace is gone after the run.
+				pendingJobs: pendingJobsPolicy(session.settings, parentId, false),
 				onPromptBusy: async () => {
 					attemptUnsubscribe();
 					logger.debug("Subagent follow-up lost the prompt race to an IRC wake; backing off", { id });
@@ -4710,6 +4889,8 @@ interface SubagentPromptInputs {
 	structured: boolean;
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
+	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
+	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
 	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
 	ircRoot: { sessionFile?: string };
@@ -4799,6 +4980,7 @@ function buildSubagentSessionOptions(
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+				pendingJobs: inputs.pendingJobs,
 				// Read the live item set through the registry instead of capturing the session, which
 				// would pin its whole graph past park. A revive builds while the registry session is
 				// null, so it renders the cleared set rather than the launch-time pooled instructions.
@@ -5004,7 +5186,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
 			? followMCPTools(
-					mcpManager,
+					scopeMCPManager(mcpManager, capture.spec.options.mcpServers),
 					{
 						scope: reopened.getSessionId(),
 						grants: expectedAgentRef.history?.mcpToolGrants,
@@ -5096,6 +5278,13 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
+	if (options.mcpManager) {
+		const { manager, servers } = unscopeMCPManager(options.mcpManager);
+		if (servers !== undefined) {
+			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
+		}
+	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -5119,6 +5308,35 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
 	return runSubprocessOnThisThread(request.options);
+}
+
+/**
+ * The parent skills the child session gets. Without an agent `skills` allowlist, `options.skills` unchanged; with
+ * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
+ * `skill://` references still resolve.
+ */
+function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
+	const { skills, agent, autoloadSkills } = options;
+	if (skills === undefined || agent.skills === undefined) return skills;
+	const allowed = filterSkillsByAllowlist(skills, agent.skills);
+	const unlisted = (autoloadSkills ?? [])
+		.filter(skill => !allowed.some(kept => kept.name === skill.name))
+		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
+	return unlisted.length === 0 ? allowed : [...allowed, ...unlisted];
+}
+
+/**
+ * The `session_init` fields for an agent that declares a `skills` allowlist: the names of the skills the child got,
+ * and which of them stay unlisted, so cold revival restores the same list. Empty when the agent declares none; a
+ * revived child then rediscovers its skills.
+ */
+function narrowedSkillsInit(
+	agent: AgentDefinition,
+	skills: readonly Skill[] | undefined,
+): { skills?: string[]; hiddenSkills?: string[] } {
+	if (agent.skills === undefined || skills === undefined) return {};
+	const hiddenSkills = skills.filter(skill => skill.hide === true).map(skill => skill.name);
+	return { skills: skills.map(skill => skill.name), ...(hiddenSkills.length > 0 ? { hiddenSkills } : {}) };
 }
 
 /**
@@ -5217,6 +5435,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// TTL before an adopted idle subagent is parked by the lifecycle manager.
 	// <= 0 disables parking (the session stays live until process teardown).
 	const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settings)) || 0);
+	const pendingJobs = pendingJobsPolicy(settings, options.parentAgentId, worktree !== undefined);
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
@@ -5350,6 +5569,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		let aborted = false;
 		let abortReasonText: string | undefined;
 		let refused = false;
+		let handedOffJobs: HandedOffJob[] | undefined;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5654,7 +5874,21 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 
-			const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
+			const mcpOverrides = cfgTaskAgentMcp.get(settings);
+			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
+				? parseAgentMcp(mcpOverrides[agent.name])
+				: agent.mcp;
+			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
+			const parentMcp = options.mcpManager;
+			if (declaredMcp?.length && parentMcp) {
+				// Looks up only the declared names: `listServers()` would summarize every server's tools per spawn.
+				const unknown = declaredMcp.filter(name => parentMcp.describeServer(name) === undefined);
+				if (unknown.length > 0) {
+					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
+				}
+			}
+			const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 			const mcpManager = enableMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -5720,7 +5954,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					noContextFiles: options.noContextFiles,
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
-					skills: options.skills,
+					skills: subagentSkills(options),
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
@@ -5752,6 +5986,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
+					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
 					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
@@ -5769,6 +6004,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
+					pendingJobs: pendingJobs?.mode,
 					ircEnabled,
 					ircRoot: {},
 					ircRenders: new Map(),
@@ -5788,7 +6024,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session startup is replayed on bind instead of lost.
 			const mcpFollower = mcpManager
 				? followMCPTools(
-						mcpManager,
+						scopeMCPManager(mcpManager, mcpServers),
 						{
 							scope: sessionManager.getSessionId(),
 							seed: options.mcpToolScope,
@@ -5957,6 +6193,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
+				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.
+				...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
@@ -5964,11 +6202,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				memory: agent.memory,
+				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
@@ -6038,6 +6278,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				structured,
 				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
 				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				pendingJobs,
 			});
 			// Acceptance boundary (#11079): the run's final result is settled, so
 			// stamp the lifecycle and terminalize a ref the run-state mirror left
@@ -6049,6 +6290,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			error = outcome.error;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
+			handedOffJobs = outcome.handedOffJobs;
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
@@ -6212,6 +6454,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
 			refused,
+			handedOffJobs,
 		};
 	};
 

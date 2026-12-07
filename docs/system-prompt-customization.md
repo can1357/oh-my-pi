@@ -121,6 +121,8 @@ Treat both sides of this boundary as prompt input. Protect template files like o
 
 `SYSTEM.md`, `APPEND_SYSTEM.md`, `--system-prompt`, and `--append-system-prompt` remain plain text. They are values inserted into bundled templates; their contents are not recursively compiled.
 
+`@path` imports in `SYSTEM.md`, `APPEND_SYSTEM.md`, and a file passed to `--append-system-prompt` are expanded the same way as in context files, relative to the importing file. Literal `--append-system-prompt` text is used as is.
+
 For example, if `SYSTEM.md` contains:
 
 ```text
@@ -246,7 +248,7 @@ The default template renders a personality block chosen by the `personality` set
 Follow ASD-STE100 Simplified Technical English for all responses.
 ```
 
-Only the agent directory is checked (`~/.omp/agent` by default; profile- and XDG-aware) — there is no project-level or other-config-base lookup. `personality: none` still omits the block entirely (subagents always run with `none`), and an empty or unreadable file falls back to the configured preset with a logged warning.
+Only the agent directory is checked (`~/.omp/agent` by default; profile- and XDG-aware) — there is no project-level or other-config-base lookup. `personality: none` still omits the block entirely (subagents always run with `none`), as does print mode (`-p`, `--mode json`), and an empty or unreadable file falls back to the configured preset with a logged warning.
 
 ### Customize automatic session titles
 
