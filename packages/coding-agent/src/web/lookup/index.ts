@@ -3,6 +3,7 @@
  * skipping unconfigured ones and falling through on failure.
  */
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import { OsmLookupBackend } from "./providers/osm";
 import { ParallelLookupBackend } from "./providers/parallel";
 import {
 	type LookupBackend,
@@ -17,11 +18,13 @@ export * from "./types";
 
 export const LOOKUP_BACKENDS: Readonly<Record<LookupProviderId, LookupBackend>> = {
 	parallel: new ParallelLookupBackend(),
+	osm: new OsmLookupBackend(),
 };
 
 /** Backends `auto` tries for each kind, in order. A kind with no entry has no backend yet. */
 export const LOOKUP_DEFAULT_ORDER: Readonly<Record<LookupKind, readonly LookupProviderId[]>> = {
-	places: ["parallel"],
+	// Keyless OpenStreetMap answers places when Parallel is not configured or fails.
+	places: ["parallel", "osm"],
 	shopping: ["parallel"],
 	flights: ["parallel"],
 	hotels: ["parallel"],

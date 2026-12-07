@@ -322,8 +322,11 @@ describe("lookup backend selection", () => {
 	it("names the key to set when no backend for the kind is configured", async () => {
 		const http = fixture({ results: [] });
 		await expect(
-			runLookup({ kind: "places", query: "ramen" }, { authStorage: storage(undefined), fetch: http.fetch }),
-		).rejects.toThrow('No lookup backend for "places" is configured: set PARALLEL_API_KEY (Parallel).');
+			runLookup(
+				{ kind: "shopping", query: "espresso grinder" },
+				{ authStorage: storage(undefined), fetch: http.fetch },
+			),
+		).rejects.toThrow('No lookup backend for "shopping" is configured: set PARALLEL_API_KEY (Parallel).');
 		expect(http.fetch).not.toHaveBeenCalled();
 	});
 

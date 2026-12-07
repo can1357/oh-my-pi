@@ -115,6 +115,7 @@ export const cfgLookupProvider = register({
 		options: [
 			{ value: "auto", label: "Auto", description: "First configured backend that serves the kind" },
 			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
+			{ value: "osm", label: "OpenStreetMap", description: "Places only; keyless (Nominatim and Overpass)" },
 		],
 	},
 });
