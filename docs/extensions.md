@@ -436,6 +436,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `sessionManager` (read-only)
 - `modelRegistry`, `model`
 - `models` (read-only model query — see below)
+- `judge(purpose)` (optional; the session's judge — see below)
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
 - `getContextUsage()`
 - `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
@@ -559,6 +560,40 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).
 const current = ctx.models.current();
 const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) !== ctx.models.family(current));
+```
+
+### Session judge (`ctx.judge`)
+
+`ctx.judge(purpose)` returns the session's judge: the model the `judge` role names, with its `retry.fallbackChains.judge` entries, the shared answer cache, and the session's cost gate. It returns `undefined` when the role resolves to no native judge. The method is optional, so feature-test it on hosts that predate it. The returned judge does not advertise image support, so leave out images and `box` questions.
+
+Each `judge()` call resolves against the session that is active when the call starts, so a judge kept across `/new` or `/resume` spends against the new session. The call is cancelled when the handler or tool call that makes it is aborted or times out, and also by any `signal` you pass.
+
+A call that reaches the provider is billed to the session, counted against its cost gate, and journaled as a `model_usage` entry labeled `purpose`. A call answered entirely from the answer cache is not billed or journaled, but it can still emit a `judgment` telemetry span. The journal therefore lists billed calls, not every call.
+
+`state` is sent to the judge provider. The answer cache also stores the full `state` text on this machine (`~/.omp/cache/judgment-cache.db`) next to each answer; the session journal keeps only its hash. Send only fields you chose for the question. Never send raw tool input, because commands, arguments and paths can contain credentials.
+
+A judgment is a probability, not an enforcement check. Use it for hints and labels, not as a security boundary.
+
+Keep the questions in a JSON file beside the extension and load them with `judgeQuestions`, the same shape OMP's own judged features use:
+
+```json
+{ "transient": { "instructions": "Do failures of this tool usually clear on a retry?" } }
+```
+
+```ts
+// Advisory: the hint goes to the model and never blocks a call. Only the tool name reaches the judge.
+import { judgeQuestions } from "@oh-my-pi/pi-ai";
+import questionFile from "./retry-hint.json" with { type: "json" };
+
+const QUESTIONS = judgeQuestions(questionFile);
+
+pi.on("tool_result", async (event, ctx) => {
+	const judge = ctx.judge?.("retry-hint");
+	if (!judge || !event.isError) return;
+	const { answers } = await judge.judge({ state: { tool: event.toolName }, questions: QUESTIONS });
+	if (answers.transient.noul > 0.7)
+		return { additionalContext: `${event.toolName} failures are often transient; one retry is reasonable.` };
+});
 ```
 
 ## 3) Command context (`ExtensionCommandContext`)

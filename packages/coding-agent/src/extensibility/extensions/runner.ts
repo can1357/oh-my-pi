@@ -685,6 +685,8 @@ export class ExtensionRunner {
 	/** Link schemes already reported as claimed by more than one extension. */
 	#warnedLinkSchemes = new Set<string>();
 	#toolRegistrationScope = new AsyncLocalStorage<ToolRegistrationScope>();
+	/** The abort signal of the registered-tool `execute` running in this async context. */
+	#toolInvocationSignal = new AsyncLocalStorage<AbortSignal | undefined>();
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
@@ -1014,7 +1016,7 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
+	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`) and `ctx.judge`,
 	 * billed to this session's usage ledger and backed by the shared judgment cache.
 	 */
 	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
@@ -2127,6 +2129,11 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
+	/** Runs a registered tool's `execute` so the judgments and ephemeral turns it starts cancel with `signal`. */
+	runToolInvocation<T>(signal: AbortSignal | undefined, execute: () => T): T {
+		return this.#toolInvocationSignal.run(signal, execute);
+	}
+
 	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
@@ -2161,6 +2168,20 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		// The caller's signal plus the signal of the handler or tool call that is running when the call
+		// starts, so a judge saved in one call follows the call that uses it. Async work that outlives
+		// its call still reads that call's signal. A closed handler scope still counts when its signal
+		// aborted, so a handler that keeps running past its timeout cannot start an uncancelled call.
+		const callSignal = (callerSignal: AbortSignal | undefined): AbortSignal | undefined => {
+			const registrationScope = this.#toolRegistrationScope.getStore();
+			const scopeSignal = registrationScope?.signal;
+			const signals = [
+				callerSignal,
+				this.#toolInvocationSignal.getStore(),
+				registrationScope && (!registrationScope.closed || scopeSignal?.aborted) ? scopeSignal : undefined,
+			].filter((signal): signal is AbortSignal => signal !== undefined);
+			return signals.length ? AbortSignal.any(signals) : undefined;
+		};
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2179,6 +2200,19 @@ export class ExtensionRunner {
 				return getModel();
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			judge: purpose => {
+				const judge = this.getJudge(purpose);
+				if (!judge) return undefined;
+				return {
+					label: judge.label,
+					// Re-resolved per call: a judge kept across `/new` or `/resume` spends against the active session.
+					judge: async (request, options) => {
+						const active = this.getJudge(purpose);
+						if (!active) throw new Error(`${purpose}: the session has no native judge`);
+						return active.judge(request, { ...options, signal: callSignal(options?.signal) });
+					},
+				};
+			},
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
@@ -2204,14 +2238,6 @@ export class ExtensionRunner {
 						if (this.#ephemeralTurnBlocker.getStore()) {
 							throw new Error("runEphemeralTurn cannot be called recursively from an ephemeral turn hook");
 						}
-						// Resolve at call time so a running handler's cancellation is inherited.
-						// A saved context must not retain a completed handler's stale signal.
-						const registrationScope = this.#toolRegistrationScope.getStore();
-						const signals = [
-							options.signal,
-							delegation?.signal,
-							registrationScope && !registrationScope.closed ? registrationScope.signal : undefined,
-						].filter((signal): signal is AbortSignal => signal !== undefined);
 						// Only hooks reached inside the side-turn pipeline are blocked. The caller's own
 						// delivery callback runs outside the guard so work it starts (lazy subscriptions,
 						// timers) does not inherit a permanent block on later consultations.
@@ -2223,7 +2249,7 @@ export class ExtensionRunner {
 							onTextDelta: onTextDelta
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
-							signal: signals.length ? AbortSignal.any(signals) : undefined,
+							signal: callSignal(options.signal),
 						};
 						return await this.#ephemeralTurnBlocker.run("ephemeral turn", () => runEphemeralTurn(request));
 					}

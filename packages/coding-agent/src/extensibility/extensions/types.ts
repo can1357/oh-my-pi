@@ -64,6 +64,7 @@ import type {
 	AssistantMessageEventStream,
 	Context,
 	ImageContent,
+	Judge,
 	Model,
 	ModelSpec,
 	ProviderResponseMetadata,
@@ -904,6 +905,14 @@ export interface ExtensionContext {
 	model: Model | undefined;
 	/** Read-only model query facade: list / current / resolve / family. */
 	models: ExtensionModelQuery;
+	/**
+	 * The session's judge, labeled `purpose` in the usage journal and the judgment span:
+	 * the `judge` role and its fallback chain, the shared answer cache, and the session's
+	 * cost gate. Undefined when the role resolves to no native judge. Each `judge()` call
+	 * resolves against the session active at that moment, and is cancelled with the running
+	 * handler or tool call as well as by any `signal` passed in.
+	 */
+	judge?(purpose: string): Judge | undefined;
 	/** Whether the agent is idle (not streaming) */
 	isIdle(): boolean;
 	/** Abort the current agent operation */
