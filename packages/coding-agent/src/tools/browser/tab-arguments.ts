@@ -13,8 +13,11 @@ export function pressArgs<S>(
 /**
  * An element lookup that can be used before it settles: every method call waits for the handle, then calls it, so
  * `tab.id(n).click()` works inside `tab.run` the way it does in the cell, and `(await tab.id(n)).click()` still does.
+ *
+ * It is a thenable, not a `Promise`: `bindRunFacade` collapses a native promise to its settled value, which would
+ * strip the element methods from the `tab` a run receives.
  */
-export type PendingElement<T extends object> = Promise<T> & {
+export type PendingElement<T extends object> = Pick<Promise<T>, "then" | "catch" | "finally"> & {
 	[K in keyof T]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 };
 
@@ -22,15 +25,17 @@ export type PendingElement<T extends object> = Promise<T> & {
 export function pendingElement<T extends object>(pending: Promise<T>): PendingElement<T> {
 	// A rejection surfaces where the caller awaits a method or the lookup; an unused lookup must not crash the run.
 	pending.catch(() => undefined);
-	return new Proxy(pending, {
+	const settlement: Record<PropertyKey, unknown> = {
+		// oxlint-disable-next-line unicorn/no-thenable -- the lookup is awaitable by design: `await tab.id(n)` resolves the handle.
+		then: pending.then.bind(pending),
+		catch: pending.catch.bind(pending),
+		finally: pending.finally.bind(pending),
+	};
+	return new Proxy(settlement, {
 		get(target, property) {
-			if (property === "then" || property === "catch" || property === "finally") {
-				const method = Reflect.get(target, property) as (...args: unknown[]) => unknown;
-				return method.bind(target);
-			}
-			if (typeof property === "symbol") return Reflect.get(target, property);
+			if (typeof property === "symbol" || Object.hasOwn(target, property)) return target[property];
 			return async (...args: unknown[]) => {
-				const handle = (await target) as Record<string, unknown>;
+				const handle = (await pending) as Record<string, unknown>;
 				const method = handle[property];
 				if (typeof method !== "function") throw new ToolError(`element.${property} is not a function`);
 				return await method.apply(handle, args);
