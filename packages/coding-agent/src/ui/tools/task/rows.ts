@@ -13,7 +13,6 @@ import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { stripGeneratedOutputNotice, stripTrailingNotice } from "../../../tools/output-meta-format";
 import type {
 	AgentProgress,
 	FindingDetails,
@@ -742,17 +741,9 @@ export function toolCallDetail(
 	return intent ? shortenEmbeddedPaths(toolIntentLabel(intent)) : shortenToolArgumentPaths(args ?? "", argsKey);
 }
 
-/** The agent's recent output, newest last, without runner notices. */
+/** The agent's recent output, oldest first; notice-like assistant lines are kept. */
 function recentOutputText(recent: readonly string[]): string {
-	let text = sanitizeText([...recent].reverse().join("\n")).trimEnd();
-	for (;;) {
-		const next = stripTrailingNotice(
-			stripGeneratedOutputNotice(text),
-			line => /^\[took \d+(?:\.\d+)?s\]$/u.test(line) || /^\[exit code -?\d+\]$/u.test(line),
-		);
-		if (next === text) return text;
-		text = next;
-	}
+	return sanitizeText([...recent].reverse().join("\n")).trimEnd();
 }
 
 /** A live (or finished, not yet settled) agent: its status row, stage, current tool, retry and extracted data. */
