@@ -275,6 +275,7 @@
 - Fixed the raw SSE debug view staying empty while secret redaction is on; provider frames are now shown with secrets masked
 - Fixed Bash and eval file-change previews freezing the terminal on large edits; changes that exceed the preview limit are still listed
 - Fixed terminal pauses when loading Git tags in repositories with many tags
+- Fixed oversized OpenAI remote-compaction state being truncated when sessions were saved, causing `invalid_encrypted_content` errors after reload ([#21619](https://github.com/can1357/oh-my-pi/pull/21619) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed todo "Task not found" errors to explain tasks are named by exact text and list open task labels ([#20822](https://github.com/can1357/oh-my-pi/issues/20822))
 - Fixed omp crashing on startup on Windows when a junction-linked plugin is refused (e.g. inside Tern or over SSH); the plugin is now skipped with a warning ([#14315](https://github.com/can1357/oh-my-pi/issues/14315))
 - Fixed Cursor sessions growing by megabytes per turn: server records are stored once in the session blob store ([#15816](https://github.com/can1357/oh-my-pi/issues/15816))
