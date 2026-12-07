@@ -278,6 +278,171 @@ describe("delegation from the live wire to the working agent", () => {
 		},
 	);
 
+	test.each(["before delegation", "after delegation", "after next user"] as const)(
+		"later handoffs omit delegated dialogue and acknowledgements finalized %s",
+		async when => {
+			const peer = await startVoicePeer();
+			const first = "Let's do XYZ.";
+			const next = "Awesome, now let's do ABC.";
+			peer.create("first", "user");
+			peer.done("first", "user", first);
+			if (when === "before delegation") {
+				peer.create("ack", "assistant");
+				peer.done("ack", "assistant", "On it.");
+			}
+			peer.delegate("first-work", "first");
+			if (when !== "before delegation") {
+				peer.create("ack", "assistant");
+				if (when === "after delegation") peer.done("ack", "assistant", "On it.");
+			}
+			await peer.admitAll();
+			peer.emit({ type: "agent_end", messages: [answer("XYZ is done.")] });
+			peer.create("result", "assistant");
+			peer.done("result", "assistant", "XYZ is done.");
+			peer.create("next", "user");
+			peer.done("next", "user", next);
+			if (when === "after next user") peer.done("ack", "assistant", "On it.");
+			peer.delegate("next-work", "next");
+			expect(peer.requests).toEqual([first, next]);
+			await peer.controller.stop();
+		},
+	);
+
+	test.each(["before discussion", "during discussion", "after delegation"] as const)(
+		"both sides of new voice discussion survive worker completion %s without repeating earlier work",
+		async completion => {
+			const peer = await startVoicePeer();
+			const first = "Let's do XYZ.";
+			peer.create("first", "user");
+			peer.done("first", "user", first);
+			peer.delegate("first-work", "first");
+			await peer.admitAll();
+			if (completion === "before discussion") {
+				peer.emit({ type: "agent_end", messages: [answer("XYZ is done.")] });
+			}
+			peer.create("ack", "assistant");
+			peer.done("ack", "assistant", "I'll work on XYZ.");
+			const dialogue = [
+				["user", "Hello."],
+				["assistant", "Hi. What's up?"],
+				["user", "Not much. How are you?"],
+				["assistant", "I'm good! Want to work on MNO?"],
+			] as const;
+			for (const [index, [role, text]] of dialogue.entries()) {
+				peer.create(`chat-${index}`, role);
+				if (completion === "during discussion" && index === 2) {
+					peer.delta(`chat-${index}`, "Not much.");
+					peer.emit({ type: "agent_end", messages: [answer("XYZ is done.")] });
+					peer.delta(`chat-${index}`, " How are you?");
+				}
+				peer.done(`chat-${index}`, role, text);
+			}
+			const current = "Yeah, let's do that.";
+			peer.create("next", "user");
+			peer.done("next", "user", current);
+			peer.delegate("next-work", "next");
+			if (completion === "after delegation") {
+				expect(peer.requests).toEqual([first]);
+				peer.emit({ type: "agent_end", messages: [answer("XYZ is done.")] });
+			}
+			expect(peer.requests).toHaveLength(2);
+			const request = peer.requests[1]!;
+			expect(peer.requests[0]).toBe(first);
+			expect(request).not.toContain("XYZ");
+			let previous = -1;
+			for (const text of [...dialogue.map(([, text]) => text), current]) {
+				expect(request.split(text)).toHaveLength(2);
+				expect(request.indexOf(text)).toBeGreaterThan(previous);
+				previous = request.indexOf(text);
+			}
+			await peer.controller.stop();
+		},
+	);
+
+	test("multiple voice discussions during active work queue disjoint handoffs in conversation order", async () => {
+		const peer = await startVoicePeer();
+		const first = "List the cedar logs.";
+		peer.create("first", "user");
+		peer.done("first", "user", first);
+		peer.delegate("first-work", "first");
+		await peer.admitAll();
+		const discussions = [
+			[
+				["user", "Group the logs by age afterwards."],
+				["assistant", "Should I use creation time or modification time?"],
+				["user", "Use modification time."],
+			],
+			[
+				["user", "What should we do with empty logs?"],
+				["assistant", "Keep them in a separate report."],
+				["user", "Yes, do that too."],
+			],
+		] as const;
+		for (const [index, dialogue] of discussions.entries()) {
+			peer.create(`ack-${index}`, "assistant");
+			peer.done(`ack-${index}`, "assistant", "I'll queue that.");
+			for (const [turn, [role, text]] of dialogue.entries()) {
+				peer.create(`discussion-${index}-${turn}`, role);
+				peer.done(`discussion-${index}-${turn}`, role, text);
+			}
+			peer.delegate(`work-${index}`, `discussion-${index}-2`);
+		}
+		expect(peer.requests).toEqual([first]);
+		for (const [index, dialogue] of discussions.entries()) {
+			peer.emit({ type: "agent_end", messages: [answer("Previous request finished.")] });
+			expect(peer.requests).toHaveLength(index + 2);
+			const request = peer.requests[index + 1]!;
+			expect(request).not.toContain(first);
+			expect(request).not.toContain("I'll queue that.");
+			let previous = -1;
+			for (const [, text] of dialogue) {
+				expect(request.split(text)).toHaveLength(2);
+				expect(request.indexOf(text)).toBeGreaterThan(previous);
+				previous = request.indexOf(text);
+			}
+			for (const [other, otherDialogue] of discussions.entries()) {
+				if (other === index) continue;
+				for (const [, text] of otherDialogue) expect(request).not.toContain(text);
+			}
+			await peer.admitAll();
+		}
+		await peer.controller.stop();
+	});
+
+	test("long undelegated discussions retain every turn and full transcript through the referenced ID", async () => {
+		const peer = await startVoicePeer();
+		const discussion: string[] = [];
+		for (let i = 0; i < 20; i++) {
+			const role = i % 2 === 0 ? "user" : "assistant";
+			const text = `Point ${i}: ${"full transcript ".repeat(100)}end of point ${i}.`;
+			discussion.push(text);
+			peer.create(`discussion-${i}`, role);
+			peer.delta(`discussion-${i}`, text);
+			peer.done(`discussion-${i}`, role, text);
+			peer.done(`discussion-${i}`, role, text);
+		}
+		const current = "Apply the entire plan in that order.";
+		const later = "Now commit the changes.";
+		peer.create("request", "user");
+		peer.done("request", "user", current);
+		peer.create("later", "user");
+		peer.done("later", "user", later);
+		peer.delegate("work", "request");
+		const request = peer.requests[0]!;
+		let previous = -1;
+		for (const text of [...discussion, current]) {
+			expect(request.split(text)).toHaveLength(2);
+			expect(request.indexOf(text)).toBeGreaterThan(previous);
+			previous = request.indexOf(text);
+		}
+		expect(request).not.toContain(later);
+		await peer.admitAll();
+		peer.emit({ type: "agent_end", messages: [answer("Plan applied.")] });
+		peer.delegate("later-work", "later");
+		expect(peer.requests).toEqual([request, later]);
+		await peer.controller.stop();
+	});
+
 	test("a missing turn.done uses the matching draft, including deltas during the 1500 ms grace period", async () => {
 		const peer = await startVoicePeer();
 		vi.useFakeTimers();
@@ -368,7 +533,7 @@ describe("delegation from the live wire to the working agent", () => {
 		peer.delegate("first-work", "cedar", "replayed after completion");
 		// All context sends are serialized promises; let them reach the transport before stopping it.
 		await setImmediate();
-		expect(peer.requests).toEqual([expect.stringContaining(firstRequest), expect.stringContaining(secondRequest)]);
+		expect(peer.requests).toEqual([firstRequest, secondRequest]);
 		const spoken = peer.replies.map(reply => [
 			reply.delegation_item_id,
 			reply.content.map(part => part.text).join(""),

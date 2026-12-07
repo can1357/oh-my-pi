@@ -2,41 +2,35 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import codexHandoffTemplate from "./prompts/codex-handoff.md" with { type: "text" };
 import type { LiveServerEvent } from "./protocol";
 
-const RECENT_TURNS = 12;
-const PRIOR_TURN_CHARS = 1_000;
-
 interface Turn {
 	id?: string;
 	role?: "user" | "assistant";
 	text: string;
 	final: boolean;
-	captures: number;
 }
 
 export interface CapturedCodexTurn {
 	/** True once the target has received an authoritative turn.done. */
 	readonly final: boolean;
 	request(): string | undefined;
-	/** Stop retaining the target for late updates outside the history window. */
+	/** Stop retaining the captured dialogue for late transcript updates. */
 	release(): void;
 }
 
 /** Reconstruction from Codex turn frames only; display transcripts can repeat the same speech. */
 export class CodexTurnHistory {
-	readonly #recent: Turn[] = [];
-	readonly #byId = new Map<string, Turn>();
+	readonly #undelegated: Turn[] = [];
+	/** Null entries retain retired IDs without retaining their transcript text. */
+	readonly #byId = new Map<string, Turn | null>();
+	#hasDelegated = false;
 
-	#turn(id?: string): Turn {
+	#turn(id?: string): Turn | null {
 		if (id !== undefined) {
 			const existing = this.#byId.get(id);
-			if (existing) return existing;
+			if (existing !== undefined) return existing;
 		}
-		const turn: Turn = { id, text: "", final: false, captures: 0 };
-		if (this.#recent.length === RECENT_TURNS) {
-			const oldest = this.#recent.shift()!;
-			if (oldest.id !== undefined && !oldest.captures) this.#byId.delete(oldest.id);
-		}
-		this.#recent.push(turn);
+		const turn: Turn = { id, text: "", final: false };
+		this.#undelegated.push(turn);
 		if (id !== undefined) this.#byId.set(id, turn);
 		return turn;
 	}
@@ -45,7 +39,7 @@ export class CodexTurnHistory {
 		switch (event.type) {
 			case "turn.created": {
 				const turn = this.#turn(event.turn.id);
-				if (!turn.role) {
+				if (turn && !turn.role) {
 					turn.role = event.turn.role;
 					turn.text = event.turn.transcript + turn.text;
 				}
@@ -53,11 +47,12 @@ export class CodexTurnHistory {
 			}
 			case "turn.delta": {
 				const turn = this.#turn(event.turnId);
-				if (!turn.final) turn.text += event.delta;
+				if (turn && !turn.final) turn.text += event.delta;
 				break;
 			}
 			case "turn.done": {
 				const turn = this.#turn(event.turn.id);
+				if (!turn) break;
 				turn.role = event.turn.role;
 				turn.text = event.turn.transcript;
 				turn.final = true;
@@ -68,18 +63,14 @@ export class CodexTurnHistory {
 
 	capture(turnId?: string): CapturedCodexTurn {
 		// Reserving an unseen ID here fences off any unrelated speech that arrives during the wait.
-		const target = turnId === undefined ? this.#recent.findLast(turn => turn.role === "user") : this.#turn(turnId);
-		const prior: string[] = [];
-		const end = target ? this.#recent.indexOf(target) : -1;
-		for (let i = 0; i < end; i++) {
-			const { role, text } = this.#recent[i]!;
-			if (!role || !text.trim()) continue;
-			const snippet = text.length > PRIOR_TURN_CHARS ? `${text.slice(0, PRIOR_TURN_CHARS)}…` : text;
-			prior.push(`${role === "user" ? "User" : "Assistant"}: ${snippet.trim()}`);
-		}
-		const dialogue = prior.join("\n");
-		if (target) target.captures++;
-		let released = false;
+		const candidate =
+			turnId === undefined ? this.#undelegated.findLast(turn => turn.role === "user") : this.#turn(turnId);
+		const end = candidate ? this.#undelegated.indexOf(candidate) : -1;
+		// Claim the prefix now, not when dispatched: overlapping handoffs own disjoint dialogue.
+		const captured = end < 0 ? [] : this.#undelegated.splice(0, end + 1);
+		const target = captured.at(-1);
+		const includeLeadingAssistant = !this.#hasDelegated;
+		if (target) this.#hasDelegated = true;
 		return {
 			get final() {
 				return target?.final ?? false;
@@ -87,14 +78,23 @@ export class CodexTurnHistory {
 			request() {
 				// An explicit user_bidi_turn_id also identifies a draft when only its deltas arrived.
 				if (!target || target.role === "assistant" || !target.text.trim()) return undefined;
+				const prior: string[] = [];
+				// Leading assistant turns after a handoff are acknowledgements or spoken work results.
+				let includeAssistant = includeLeadingAssistant;
+				for (const turn of captured) {
+					if (turn === target) break;
+					const { role, text } = turn;
+					if (role === "user") includeAssistant = true;
+					if (!role || !text.trim() || !includeAssistant) continue;
+					prior.push(`${role === "user" ? "User" : "Assistant"}: ${text.trim()}`);
+				}
+				const dialogue = prior.join("\n");
 				return dialogue ? prompt.render(codexHandoffTemplate, { dialogue, request: target.text }) : target.text;
 			},
 			release: () => {
-				if (!target || released) return;
-				released = true;
-				target.captures--;
-				if (target.id !== undefined && !target.captures && !this.#recent.includes(target))
-					this.#byId.delete(target.id);
+				for (const turn of captured) {
+					if (turn.id !== undefined) this.#byId.set(turn.id, null);
+				}
 			},
 		};
 	}

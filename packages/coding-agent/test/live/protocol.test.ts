@@ -11,7 +11,7 @@ import {
 } from "../../src/live/protocol";
 
 describe("Codex turn history", () => {
-	test("a held early capture survives eviction without incorporating intervening speech", () => {
+	test("a held early capture keeps its target without incorporating intervening speech", () => {
 		const history = new CodexTurnHistory();
 		history.observe({ type: "turn.done", turn: { id: "context", role: "assistant", transcript: "There are two." } });
 		const target = history.capture("target");
@@ -33,6 +33,49 @@ describe("Codex turn history", () => {
 		expect(final).not.toContain("stale");
 		expect(target.final).toBe(true);
 		target.release();
+	});
+
+	test("late frames and repeated handoffs cannot reintroduce retired turn IDs", () => {
+		const history = new CodexTurnHistory();
+		history.observe({
+			type: "turn.done",
+			turn: { id: "first", role: "user", transcript: "Update the health system." },
+		});
+		const first = history.capture("first");
+		expect(first.request()).toBe("Update the health system.");
+		const overlapping = history.capture("first");
+		expect(overlapping.request()).toBeUndefined();
+		overlapping.release();
+		first.release();
+		history.observe({ type: "turn.created", turn: { id: "first", role: "user", transcript: "Old request" } });
+		history.observe({ type: "turn.delta", turnId: "first", delta: " replayed" });
+		history.observe({ type: "turn.done", turn: { id: "first", role: "user", transcript: "Old request replayed" } });
+		const replayed = history.capture("first");
+		expect(replayed.request()).toBeUndefined();
+		replayed.release();
+		history.observe({ type: "turn.done", turn: { id: "next", role: "user", transcript: "Now add room walls." } });
+		const next = history.capture("next");
+		expect(next.request()).toBe("Now add room walls.");
+		next.release();
+	});
+
+	test("captured prior turns receive late final transcripts by ID without leaking into the next handoff", () => {
+		const history = new CodexTurnHistory();
+		history.observe({ type: "turn.created", turn: { id: "context", role: "user", transcript: "Draft plan" } });
+		const first = history.capture("first");
+		history.observe({ type: "turn.done", turn: { id: "next", role: "user", transcript: "A separate task." } });
+		const next = history.capture("next");
+		history.observe({
+			type: "turn.done",
+			turn: { id: "context", role: "user", transcript: "Health first, damage detection second." },
+		});
+		history.observe({ type: "turn.done", turn: { id: "first", role: "user", transcript: "Use that ordering." } });
+		expect(first.request()).toContain("Health first, damage detection second.");
+		expect(first.request()).not.toContain("Draft plan");
+		expect(first.request()).not.toContain("A separate task.");
+		expect(next.request()).toBe("A separate task.");
+		next.release();
+		first.release();
 	});
 
 	test("an ID-less capture never borrows subsequent speech or the assistant's turn", () => {

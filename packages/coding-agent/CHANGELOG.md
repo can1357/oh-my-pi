@@ -5,6 +5,8 @@
 ### Fixed
 
 - Fixed built-in Codex `/live` sending only the last few words of a spoken request to the working agent ([#22138](https://github.com/can1357/oh-my-pi/pull/22138) by [@LlemonDuck](https://github.com/LlemonDuck)).
+- Fixed `/live` repeating already-delegated dialogue and spoken acknowledgements in later requests, while preserving new voice discussion.
+- Fixed built-in Codex `/live` dropping the start of long spoken requests; undelegated dialogue is now preserved without turn-count or character limits.
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 
