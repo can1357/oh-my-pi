@@ -73,6 +73,8 @@ const liveSessions = new Set<CloudBrowserSession>();
 /** Creates still in flight: the vendor may bill a session before omp has its id. */
 const pendingCreates = new Set<Promise<unknown>>();
 let cancelExitRelease: (() => void) | undefined;
+/** How long omp's exit waits to release sessions: a create's request timeout plus a release's, with margin. */
+const EXIT_RELEASE_DEADLINE_MS = 45_000;
 
 /**
  * The account `provider` sessions use: a stored credential for the provider id, else its environment variable, and
@@ -118,7 +120,8 @@ export async function openCloudBrowserSession(
 		async () => {
 			await releaseCloudBrowserSessions();
 		},
-		{ exitOnly: true },
+		// Past postmortem's 10 s pass: a create may still wait out its 30 s request timeout, then the 10 s release.
+		{ exitOnly: true, deadlineMs: EXIT_RELEASE_DEADLINE_MS, waitMessage: "Releasing cloud browser sessions" },
 	);
 	const opening = (async () => {
 		const created = await vendor.create({
