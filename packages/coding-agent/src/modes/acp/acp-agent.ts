@@ -47,6 +47,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
+import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -433,6 +434,8 @@ type ManagedSessionRecord = {
 	// mode (restored on exit), and a switch deferred while a turn streams (applied before the next prompt).
 	planPreviousModel: { model: Model | undefined; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
 	pendingModelSwitch: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
+	// Mode and model/thinking changes run one at a time (ACP dispatches requests concurrently).
+	modelChangeQueue: Promise<void>;
 };
 
 type ReplayableMessage = {
@@ -1221,7 +1224,7 @@ export class AcpAgent implements Agent {
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		await this.#applyModeChange(record, params.modeId);
+		await this.#serializeModelChange(record, () => this.#applyModeChange(record, params.modeId));
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
@@ -1236,22 +1239,26 @@ export class AcpAgent implements Agent {
 			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
 		}
 
-		switch (params.configId) {
-			case MODE_CONFIG_ID:
-				await this.#applyModeChange(record, params.value);
-				break;
-			case MODEL_CONFIG_ID:
-				// An explicit client selection wins over a plan-mode switch still waiting for the turn to end.
-				record.pendingModelSwitch = undefined;
-				await this.#setModelById(record.session, params.value);
-				break;
-			case THINKING_CONFIG_ID:
-				record.pendingModelSwitch = undefined;
-				this.#setThinkingLevelById(record.session, params.value);
-				break;
-			default:
-				throw new Error(`Unknown ACP config option: ${params.configId}`);
-		}
+		const configId = params.configId;
+		const value = params.value;
+		await this.#serializeModelChange(record, async () => {
+			switch (configId) {
+				case MODE_CONFIG_ID:
+					await this.#applyModeChange(record, value);
+					break;
+				case MODEL_CONFIG_ID:
+					await this.#setModelById(record.session, value);
+					// An accepted client selection wins over a plan-mode switch still waiting for the turn to end.
+					record.pendingModelSwitch = undefined;
+					break;
+				case THINKING_CONFIG_ID:
+					this.#setThinkingLevelById(record.session, value);
+					record.pendingModelSwitch = undefined;
+					break;
+				default:
+					throw new Error(`Unknown ACP config option: ${configId}`);
+			}
+		});
 
 		// When mode is changed via the generic config-option API, mirror the
 		// `current_mode_update` notification that `setSessionMode` emits so
@@ -1323,10 +1330,7 @@ export class AcpAgent implements Agent {
 					await previousTurn.cleanup;
 				}
 				this.#throwIfRecordClosed(record);
-				const pendingModelSwitch = record.pendingModelSwitch;
-				if (pendingModelSwitch) {
-					await this.#switchModel(record, pendingModelSwitch.model, pendingModelSwitch.thinkingLevel);
-				}
+				await this.#applyPendingModelSwitch(record, cancellation);
 
 				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
@@ -1956,6 +1960,7 @@ export class AcpAgent implements Agent {
 			if (!forked) {
 				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
+			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
@@ -1979,6 +1984,7 @@ export class AcpAgent implements Agent {
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
+			await this.#leaveJournaledPlanMode(session);
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
@@ -2049,6 +2055,7 @@ export class AcpAgent implements Agent {
 			pendingCompactionNotifications: undefined,
 			planPreviousModel: undefined,
 			pendingModelSwitch: undefined,
+			modelChangeQueue: Promise.resolve(),
 		};
 	}
 
@@ -2629,9 +2636,10 @@ export class AcpAgent implements Agent {
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
 			const previous = session.getPlanModeState();
+			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
 				enabled: true,
-				planFilePath: previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL,
+				planFilePath,
 				workflow: previous?.workflow ?? "parallel",
 				reentry: previous !== undefined,
 			});
@@ -2640,23 +2648,50 @@ export class AcpAgent implements Agent {
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
-			if (!previous?.enabled) await this.#applyPlanModeModel(record);
+			if (previous?.enabled) return;
+			await this.#applyPlanModeModel(record);
+			// Journal the pre-plan selection so a reopened session can return to it (#openStoredSession).
+			const prePlan = record.planPreviousModel;
+			session.sessionManager.appendModeChange("plan", {
+				planFilePath,
+				...(prePlan?.model
+					? {
+							prePlanModelIdentity: formatModelStringWithRouting(prePlan.model),
+							...(prePlan.thinkingLevel !== undefined ? { prePlanThinkingLevel: prePlan.thinkingLevel } : {}),
+						}
+					: {}),
+			});
 		} else {
+			const wasPlanning = session.getPlanModeState()?.enabled === true;
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
 			await this.#restorePrePlanModel(record);
+			if (wasPlanning) session.sessionManager.appendModeChange("none");
 		}
+	}
+
+	/** Run mode and model/thinking changes one at a time so the latest request's selection wins. */
+	#serializeModelChange<T>(record: ManagedSessionRecord, run: () => Promise<T>): Promise<T> {
+		const result = record.modelChangeQueue.then(run);
+		record.modelChangeQueue = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
 	}
 
 	/** Mirror `InteractiveMode.#applyPlanModeModel`: switch to the `plan` role model on entry. */
 	async #applyPlanModeModel(record: ManagedSessionRecord): Promise<void> {
 		const session = record.session;
-		record.planPreviousModel = { model: session.model, thinkingLevel: session.configuredThinkingLevel() };
-		const transition = resolvePlanModelTransition(
-			session.model,
-			session.resolveRoleModelWithThinking("plan"),
-			session.isStreaming,
-		);
+		const resolved = session.resolveRoleModelWithThinking("plan");
+		if (!resolved.model) return;
+		// A restore still queued from leaving plan mode mid-turn is the selection plan mode returns to.
+		const pending = record.pendingModelSwitch;
+		record.planPreviousModel = pending
+			? { model: pending.model, thinkingLevel: pending.thinkingLevel }
+			: { model: session.model, thinkingLevel: session.configuredThinkingLevel() };
+		record.pendingModelSwitch = undefined;
+		const transition = resolvePlanModelTransition(session.model, resolved, session.isStreaming);
 		if (transition.kind === "thinking") session.setThinkingLevel(transition.thinkingLevel);
 		else if (transition.kind === "apply") await this.#switchModel(record, transition.model, transition.thinkingLevel);
 	}
@@ -2691,6 +2726,56 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.warn("ACP plan mode model switch failed", { acpSessionId: record.protocolSessionId, error });
 		}
+	}
+
+	/**
+	 * Apply a plan-mode switch deferred by a streaming turn before a client prompt dispatches. An agent-started
+	 * run (IRC wake, background delivery) streams without a `promptTurn` to wait on, and `AgentSession.prompt()`
+	 * would wait it out and then send on the old model, so wait for it here — again if another run starts
+	 * before the switch lands and defers it once more.
+	 */
+	async #applyPendingModelSwitch(
+		record: ManagedSessionRecord,
+		cancellation: PromptDispatchCancellation,
+	): Promise<void> {
+		while (record.pendingModelSwitch && !cancellation.cancelled) {
+			if (record.session.isStreaming) {
+				await record.session.waitForIdle();
+				this.#throwIfRecordClosed(record);
+				// Still streaming after the wait (a prompt still being prepared): keep the switch deferred
+				// instead of spinning; the session waits that work out itself.
+				if (record.session.isStreaming || cancellation.cancelled) return;
+			}
+			await this.#serializeModelChange(record, async () => {
+				const pending = record.pendingModelSwitch;
+				if (pending) await this.#switchModel(record, pending.model, pending.thinkingLevel);
+			});
+		}
+	}
+
+	/**
+	 * ACP reopens every session in Default mode. A session journaled in plan mode (by ACP or the TUI) would
+	 * otherwise restore the plan model and effort with nothing left to return from, so restore the journaled
+	 * pre-plan selection and record the exit.
+	 */
+	async #leaveJournaledPlanMode(session: AgentSession): Promise<void> {
+		const context = session.sessionManager.buildSessionContext();
+		if (context.mode !== "plan") return;
+		const identity = context.modeData?.prePlanModelIdentity;
+		const thinkingLevel = context.modeData?.prePlanThinkingLevel;
+		const model =
+			typeof identity === "string" ? resolveExactModelIdentity(identity, session.modelRegistry) : undefined;
+		if (model) {
+			try {
+				await session.setModelTemporary(
+					model,
+					typeof thinkingLevel === "string" ? parseConfiguredThinkingLevel(thinkingLevel) : undefined,
+				);
+			} catch (error) {
+				logger.warn("ACP could not restore the pre-plan model of a reopened session", { identity, error });
+			}
+		}
+		session.sessionManager.appendModeChange("none");
 	}
 
 	/**
@@ -2758,7 +2843,7 @@ export class AcpAgent implements Agent {
 		session.setPlanReferencePath(planFilePath);
 		session.setPlanProposalHandler?.(null);
 		session.setPlanModeState(undefined);
-		await this.#restorePrePlanModel(record);
+		await this.#serializeModelChange(record, () => this.#restorePrePlanModel(record));
 		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
 		let autosaveFailed = false;
 		try {

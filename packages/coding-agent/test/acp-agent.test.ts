@@ -216,11 +216,13 @@ class FakeAgentSession {
 	get modelRegistry(): {
 		getApiKey: (model: Model) => Promise<string>;
 		awaitBackgroundRefresh: () => Promise<void>;
+		getAvailable: () => Model[];
 		authStorage?: AuthStorage;
 	} {
 		return {
 			getApiKey: async () => "test-key",
 			awaitBackgroundRefresh: async () => {},
+			getAvailable: () => this.#models,
 			...(this.authStorage ? { authStorage: this.authStorage } : {}),
 		};
 	}
@@ -302,7 +304,11 @@ class FakeAgentSession {
 		};
 	}
 
+	/** Holds `setModelTemporary` before it lands, like the real metadata refresh. */
+	modelSwitchGate: Promise<void> | undefined;
+
 	async setModelTemporary(model: Model, thinkingLevel?: string): Promise<void> {
+		await this.modelSwitchGate;
 		await this.setModel(model);
 		this.setThinkingLevel(thinkingLevel);
 	}
@@ -668,6 +674,17 @@ function promptText(harness: AgentHarness, sessionId: string, text: string) {
 	return harness.agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
 }
 
+/** Records the model each `session.prompt()` dispatches on. */
+function recordPromptModels(session: FakeAgentSession): Array<string | undefined> {
+	const models: Array<string | undefined> = [];
+	const prompt = session.prompt.bind(session);
+	session.prompt = async text => {
+		models.push(session.model?.id);
+		return prompt(text);
+	};
+	return models;
+}
+
 async function storeSession(harness: AgentHarness, messages: StoredMessage[]): Promise<FakeAgentSession> {
 	const stored = new FakeAgentSession(harness.cwdA);
 	harness.sessions.push(stored);
@@ -885,22 +902,97 @@ describe("ACP agent", () => {
 		expect([session.model?.id, session.thinkingLevel]).toEqual([TEST_MODELS[0]!.id, "low"]);
 	});
 
-	it("defers a plan-mode model switch requested mid-turn until the next prompt", async () => {
+	it("applies a plan-mode switch deferred by an agent-started run before the next prompt", async () => {
 		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
 		session.planRole = { model: TEST_MODELS[1]! };
-		const modelAtPrompt: Array<string | undefined> = [];
-		const prompt = session.prompt.bind(session);
-		session.prompt = async text => {
-			modelAtPrompt.push(session.model?.id);
-			return prompt(text);
-		};
+		const modelAtPrompt = recordPromptModels(session);
 
+		// An IRC wake or background delivery streams with no ACP prompt turn to wait on.
 		session.isStreaming = true;
 		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
 		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
+		session.waitForIdleBlocker = async () => {
+			session.isStreaming = false;
+		};
+		await promptText(harness, sessionId, "plan it");
+		expect(modelAtPrompt).toEqual([TEST_MODELS[1]!.id]);
+	});
+
+	it("does not hang a prompt when the session still streams after waiting for idle", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.planRole = { model: TEST_MODELS[1]! };
+		const modelAtPrompt = recordPromptModels(session);
+
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		// waitForIdle returns while a prompt is still being prepared; the switch stays deferred.
+		await promptText(harness, sessionId, "plan it");
+		expect(modelAtPrompt).toEqual([TEST_MODELS[0]!.id]);
+	});
+
+	it("re-entering plan mid-turn drops the queued Default restore and still returns to it on exit", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.thinkingLevel = "low";
+		session.planRole = { model: TEST_MODELS[1]!, thinkingLevel: "high" };
+		const modelAtPrompt = recordPromptModels(session);
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		session.isStreaming = false;
+		await promptText(harness, sessionId, "keep planning");
+		expect(modelAtPrompt).toEqual([TEST_MODELS[1]!.id]);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		expect([session.model?.id, session.thinkingLevel]).toEqual([TEST_MODELS[0]!.id, "low"]);
+	});
+
+	it("a Default request during an in-flight plan switch ends on the pre-plan model", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.planRole = { model: TEST_MODELS[1]! };
+		const gate = Promise.withResolvers<void>();
+		session.modelSwitchGate = gate.promise;
+
+		const plan = harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		const reset = harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		gate.resolve();
+		await Promise.all([plan, reset]);
+		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
+		expect(session.planModeState).toBeUndefined();
+	});
+
+	it("a rejected model selection keeps the deferred plan switch", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.planRole = { model: TEST_MODELS[1]! };
+		const modelAtPrompt = recordPromptModels(session);
+
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await expect(
+			harness.agent.setSessionConfigOption({ sessionId, configId: "model", value: "nope/missing" }),
+		).rejects.toThrow(/Unknown ACP model/);
 		session.isStreaming = false;
 		await promptText(harness, sessionId, "plan it");
 		expect(modelAtPrompt).toEqual([TEST_MODELS[1]!.id]);
+	});
+
+	it("reopens a session closed in plan mode on its pre-plan model and effort", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("plan this")]);
+		// The reopened session comes back on the plan model (the fake starts on TEST_MODELS[0]).
+		stored.sessionManager.appendModeChange("plan", {
+			planFilePath: "local://PLAN.md",
+			prePlanModelIdentity: MODEL_B,
+			prePlanThinkingLevel: "low",
+		});
+		await stored.sessionManager.flush();
+
+		const loaded = await loadSession(harness, stored.sessionId);
+		const reopened = harness.sessions.at(-1)!;
+		expect(configValue(loaded, "mode")).toBe("default");
+		expect([reopened.model?.id, reopened.thinkingLevel]).toEqual([TEST_MODELS[1]!.id, "low"]);
+		expect(reopened.sessionManager.buildSessionContext().mode).toBe("none");
 	});
 
 	it("plan approval mid-turn returns to the pre-plan model before the next prompt", async () => {
