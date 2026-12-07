@@ -8,7 +8,11 @@ import {
 	openCloudBrowserSession,
 	releaseCloudBrowserSessions,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
-import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
+import {
+	type CloudProfileStore,
+	fileProfileStore,
+	profileKey,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -127,7 +131,7 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls[0].headers["steel-api-key"]).toBe(API_KEY);
 		expect(vendor.calls[0].body).toEqual({ persistProfile: true });
 		expect(vendor.calls[3].body).toEqual({ persistProfile: true, profileId: "prof-1" });
-		expect(profiles.ids.get("steel:work")).toBe("prof-1");
+		expect([...profiles.ids.values()]).toEqual(["prof-1"]);
 	});
 
 	it("Browserbase: makes a persisted context once, shows the debugger live view and requests release", async () => {
@@ -214,7 +218,7 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls[1].body).toEqual({ profileId: "p-work" });
 		expect(vendor.calls[2].body).toEqual({ action: "stop" });
 		expect(vendor.calls[1].headers["x-browser-use-api-key"]).toBe(API_KEY);
-		expect(profiles.ids.get("browser-use:work")).toBe("p-work");
+		expect([...profiles.ids.values()]).toEqual(["p-work"]);
 	});
 
 	it("releases a session whose response lacks its CDP URL, and keeps the key out of vendor errors", async () => {
@@ -246,13 +250,56 @@ describe("cloud browser vendors", () => {
 			"POST /v1/sessions/bb2": { body: {} },
 		});
 		const profiles = memoryProfiles();
-		profiles.ids.set("browserbase:work", "ctx-gone");
+		const key = profileKey("browserbase", { apiKey: API_KEY, baseUrl: "https://api.browserbase.com" }, "work");
+		profiles.ids.set(key, "ctx-gone");
 		const session = await open("browserbase", vendor, { profile: "work", profiles });
 		await session.release();
-		expect(profiles.ids.get("browserbase:work")).toBe("ctx-new");
+		expect(profiles.ids.get(key)).toBe("ctx-new");
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
 			browserSettings: { context: { id: "ctx-new", persist: true } },
 		});
+	});
+
+	it("keeps each account's context when the API key switches and back", async () => {
+		// Two Browserbase accounts behind one endpoint: a context id exists only for the key that created it, and
+		// context names are unique per account.
+		const contexts = new Map<string, string>();
+		const account = (call: Call) => call.headers["x-bb-api-key"];
+		const vendor = fakeVendor({
+			"POST /v1/contexts": call => {
+				const id = `ctx-${account(call)}`;
+				if (contexts.has(id)) return { status: 409, body: { message: "Context name already exists" } };
+				contexts.set(id, account(call));
+				return { status: 201, body: { id } };
+			},
+			...Object.fromEntries(
+				["ctx-key-a", "ctx-key-b"].map(id => [
+					`GET /v1/contexts/${id}`,
+					(call: Call): Reply =>
+						contexts.get(id) === account(call)
+							? { body: { id } }
+							: { status: 404, body: { message: "Context not found" } },
+				]),
+			),
+			"POST /v1/sessions": { status: 201, body: { id: "bb3", connectUrl: "wss://connect.browserbase.com/bb3" } },
+			"GET /v1/sessions/bb3/debug": { body: {} },
+			"POST /v1/sessions/bb3": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		for (const key of ["key-a", "key-b", "key-a"]) {
+			const session = await open("browserbase", vendor, {
+				profile: "work",
+				profiles,
+				env: { BROWSERBASE_API_KEY: key },
+			});
+			await session.release();
+		}
+		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
+		expect(sessions.map(call => [account(call), call.body])).toEqual([
+			["key-a", { browserSettings: { context: { id: "ctx-key-a", persist: true } } }],
+			["key-b", { browserSettings: { context: { id: "ctx-key-b", persist: true } } }],
+			["key-a", { browserSettings: { context: { id: "ctx-key-a", persist: true } } }],
+		]);
 	});
 
 	it("keeps every profile id recorded at the same time", async () => {

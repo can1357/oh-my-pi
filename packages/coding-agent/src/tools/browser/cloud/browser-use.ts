@@ -15,7 +15,7 @@ import {
  * name (the list searches names), else a new profile with that name.
  */
 async function profileId(request: CloudSessionRequest, profile: string, headers: Record<string, string>) {
-	const key = profileKey("browser-use", profile);
+	const key = profileKey("browser-use", request, profile);
 	const known = await liveStoredId(request, "Browser Use", key, id => `/profiles/${id}`, headers);
 	if (known) return known;
 	const listed = await cloudRequest(request, "Browser Use", "GET", `/profiles?query=${encodeURIComponent(profile)}`, {
