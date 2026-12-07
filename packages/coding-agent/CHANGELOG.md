@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 - Fixed `edit` calls in other harnesses' replace shapes (`edits: [{oldText, newText}]`, also JSON-encoded, or flat `old_str`/`new_str`) failing validation in every edit mode: they now apply as replacements, a multi-line patch sent in the `i` field runs as the edit, and a call's `path` is no longer taken for the hashline patch ([#22068](https://github.com/can1357/oh-my-pi/pull/22068) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
