@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
 import { type } from "@oh-my-pi/omptype";
 import type {
+	AdaptedToolArguments,
 	AgentTool,
 	AgentToolContext,
 	AgentToolResult,
@@ -963,6 +964,45 @@ export type ReadToolInput = typeof readSchema.infer;
 
 type ReadParams = ReadToolInput;
 
+/** Range arguments other harnesses' read tools take; `read` takes a range as a selector on `path`. */
+const RANGE_ARGUMENTS = ["offset", "limit", "start_line", "end_line", "view_range", "range"] as const;
+
+/** A line number sent as a number or a numeric string; undefined for anything else. */
+function sentLineNumber(value: unknown): number | undefined {
+	if (typeof value === "number") return Number.isFinite(value) ? Math.trunc(value) : undefined;
+	return typeof value === "string" && /^\s*-?\d+\s*$/.test(value) ? Number.parseInt(value, 10) : undefined;
+}
+
+/** Lines `from` through `to` as a selector; with no usable end (absent, -1, or before `from`) through the last line. */
+function lineSpan(from: number, to: number | undefined): string {
+	const start = Math.max(1, from);
+	return to !== undefined && to >= start ? `${start}-${to}` : `${start}-`;
+}
+
+/**
+ * The selector for the lines a call names through range arguments: `offset`/`limit` (`limit` lines from line
+ * `offset`), `start_line`/`end_line`, `view_range: [a, b]` (`b` of -1 runs to the end) or `range: "a-b"`.
+ * Undefined when they name no lines.
+ */
+function rangeArgumentSelector(args: Record<string, unknown>): string | undefined {
+	const offset = sentLineNumber(args.offset);
+	const limit = sentLineNumber(args.limit);
+	if (offset !== undefined || limit !== undefined) {
+		const start = Math.max(1, offset ?? 1);
+		if (limit !== undefined && limit > 0) return `${start}-${start + limit - 1}`;
+		return offset === undefined ? undefined : `${start}-`;
+	}
+	const startLine = sentLineNumber(args.start_line);
+	const endLine = sentLineNumber(args.end_line);
+	if (startLine !== undefined || endLine !== undefined) return lineSpan(startLine ?? 1, endLine);
+	if (Array.isArray(args.view_range)) {
+		const first = sentLineNumber(args.view_range[0]);
+		return first === undefined ? undefined : lineSpan(first, sentLineNumber(args.view_range[1]));
+	}
+	const range = typeof args.range === "string" ? /^\s*(\d+)\s*-\s*(\d*)\s*$/.exec(args.range) : null;
+	return range ? lineSpan(Number(range[1]), range[2] ? Number(range[2]) : undefined) : undefined;
+}
+
 /**
  * The source window a text read showed, on the result's details (never serialized), for the Spotlight
  * experiment's shaping. Recorded only while the session shapes tool output.
@@ -1280,6 +1320,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
+
+	/**
+	 * A range sent the way other harnesses' read tools take it ({@link rangeArgumentSelector}) becomes the line
+	 * selector on `path`, so the call reads those lines instead of the whole file. A selector `path` already
+	 * carries wins; either way the range arguments are dropped.
+	 */
+	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
+		const readPath = args.path;
+		if (typeof readPath !== "string" || !RANGE_ARGUMENTS.some(key => Object.hasOwn(args, key))) return undefined;
+		const selector = splitPathAndSel(readPath).sel === undefined ? rangeArgumentSelector(args) : undefined;
+		const adapted: Record<string, unknown> = {
+			...args,
+			path: selector === undefined ? readPath : `${readPath}:${selector}`,
+		};
+		for (const key of RANGE_ARGUMENTS) delete adapted[key];
+		return { arguments: adapted };
+	}
 
 	constructor(
 		private readonly session: ToolSession,

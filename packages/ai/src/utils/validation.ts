@@ -1679,7 +1679,7 @@ type ValidationContext =
  * to recompute-on-call instead of throwing on assignment.
  */
 const kValidationContext = Symbol("ai.validationContext");
-function getValidationContext(tool: Tool): ValidationContext {
+function getValidationContext(tool: Pick<Tool, "parameters">): ValidationContext {
 	return stamp(tool.parameters as object, kValidationContext, params =>
 		isArkSchema(params)
 			? { kind: "arktype", ark: params, json: arkToWireSchema(params) }
@@ -1962,6 +1962,11 @@ export interface ValidateToolArgumentsOptions {
 	 * fields the model sent rather than run without them.
 	 */
 	keepUnknownRootKeys?: boolean;
+	/**
+	 * Schema to validate against instead of `tool.parameters`: a shape the tool
+	 * reads but does not advertise (`AgentTool.adaptArguments`).
+	 */
+	parameters?: Tool["parameters"];
 }
 
 /**
@@ -1983,7 +1988,7 @@ export function validateToolArguments(
 			`Validation failed for tool "${toolCall.name}": Tool call arguments are not valid JSON.\nParse Error: ${parseError}\nRaw JSON:\n${truncatedRawJson}`,
 		);
 	}
-	const ctx = getValidationContext(tool);
+	const ctx = getValidationContext(options.parameters ? { parameters: options.parameters } : tool);
 	const { json } = ctx;
 
 	// Always normalize first — strip null/string "null" from optional fields,
