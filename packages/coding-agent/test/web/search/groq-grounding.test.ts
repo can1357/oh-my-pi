@@ -25,7 +25,7 @@ interface Seen {
 async function run(
 	grounding: WebSearchGrounding,
 	model: { provider: string; id: string; api: Api; baseUrl: string },
-	reply: unknown | (() => Response),
+	reply: object | Response,
 	overrides: Partial<SearchParams> = {},
 ) {
 	const authStorage = createInMemoryAuthStorage();
@@ -37,7 +37,7 @@ async function run(
 		seen.url = String(input);
 		seen.headers = new Headers(init?.headers);
 		seen.body = JSON.parse(String(init?.body));
-		return typeof reply === "function" ? (reply as () => Response)() : Response.json(reply);
+		return reply instanceof Response ? reply : Response.json(reply);
 	};
 	const provider = await getGroundedSearchProvider(grounding);
 	const selected = buildModel({
@@ -111,6 +111,7 @@ describe("Groq browser_search grounding", () => {
 		const { response, seen } = await run("groq", model, reply);
 
 		expect(seen.url).toBe("https://api.groq.example/openai/v1/chat/completions");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.body).toMatchObject({
 			model: "openai/gpt-oss-120b",
 			tools: [{ type: "browser_search" }],
@@ -125,8 +126,64 @@ describe("Groq browser_search grounding", () => {
 		expect(response).toMatchObject({ provider: "groq", answer: "Bun 2 shipped.", usage: { searchRequests: 1 } });
 	});
 
+	/** A completion whose `executed_tools` are `tools`. */
+	const completion = (tools: object[]) => ({
+		id: "chatcmpl-2",
+		choices: [{ message: { role: "assistant", content: "answer", executed_tools: tools } }],
+	});
+
+	it("caps sources after scope so an in-scope hit past the cap survives", async () => {
+		const reply = completion([
+			{
+				type: "browser.search",
+				search_results: {
+					results: [
+						{ title: "Off", url: "https://other.test/a" },
+						{ title: "On", url: "https://example.com/b" },
+					],
+				},
+			},
+		]);
+		const { response } = await run("groq", model, reply, { query: "site:example.com bun", numSearchResults: 1 });
+		expect(response?.sources.map(source => source.url)).toEqual(["https://other.test/a", "https://example.com/b"]);
+	});
+
+	it("counts executed search actions by name, not by tool category", async () => {
+		// Shape from LiteLLM's EXECUTED_TOOLS_THREE_SEARCHES_TWO_OPENS Groq fixture.
+		const reply = completion([
+			{ name: "browser.search", type: "browser_search" },
+			{ name: "browser.open", type: "function" },
+			{ name: "browser.search", type: "browser_search" },
+			{ type: "browser_search" },
+			{ name: "browser.open", type: "browser_search" },
+			{ name: "browser.find", type: "browser.find" },
+			{ type: "browser.search", search_results: { results: [{ title: "Bun", url: "https://bun.sh/" }] } },
+		]);
+		const { response } = await run("groq", model, reply);
+		expect(response?.usage?.searchRequests).toBe(4);
+	});
+
+	it("is unavailable on a regional Groq endpoint and refuses an explicit search there before sending", async () => {
+		const reply = completion([]);
+		const regional = await run("groq", { ...model, baseUrl: "https://eu.groq.com/openai/v1" }, reply);
+		const global = await run("groq", { ...model, baseUrl: "https://api.groq.com/openai/v1" }, reply);
+		expect(regional.available).toBe(false);
+		expect(regional.seen.url).toBeUndefined();
+		expect(regional.error).toMatchObject({ provider: "groq", status: 400 });
+		expect(global.available).toBe(true);
+	});
+
+	it("keeps the default cap for a zero or fractional result count", async () => {
+		const urls = Array.from({ length: 3 }, (_, i) => ({ title: `R${i}`, url: `https://bun.sh/${i}` }));
+		const reply = completion([{ type: "browser.search", search_results: { results: urls } }]);
+		const zero = await run("groq", model, reply, { numSearchResults: 0 });
+		const fractional = await run("groq", model, reply, { numSearchResults: 1.5 });
+		expect(zero.response?.sources).toHaveLength(3);
+		expect(fractional.response?.sources).toHaveLength(1);
+	});
+
 	it("classifies a 401 as an authorization failure", async () => {
-		const { error } = await run("groq", model, () => new Response("invalid api key", { status: 401 }));
+		const { error } = await run("groq", model, new Response("invalid api key", { status: 401 }));
 		expect(error).toMatchObject({ provider: "groq", status: 401 });
 	});
 });

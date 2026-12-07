@@ -1,8 +1,10 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { asRecord } from "@oh-my-pi/pi-utils";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
+import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery, scopeConstraints } from "../query";
 import type { SearchResponse, SearchSource, SearchUsage } from "../types";
 import { SearchProviderError } from "../types";
+import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import {
@@ -14,6 +16,26 @@ import {
 } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
+const MAX_NUM_RESULTS = 20;
+/** `executed_tools` actions that ran a search; `browser.open` and `browser.find` read pages and are not searches. */
+const SEARCH_ACTIONS: Record<string, true> = { "browser.search": true, browser_search: true };
+
+/**
+ * Groq serves `browser_search` only on its global endpoint (the catalog's
+ * `groq` endpoint); regional and sovereign `*.groq.com` endpoints do not
+ * offer the tool. A non-Groq host (a proxy or gateway) is taken to forward
+ * to the global endpoint.
+ */
+function supportsBrowserSearch(model: Model<Api>): boolean {
+	let host: string;
+	try {
+		host = new URL(model.baseUrl).hostname;
+	} catch {
+		return false;
+	}
+	if (host !== "groq.com" && !host.endsWith(".groq.com")) return true;
+	return isCatalogEndpointUrl({ ...model, provider: "groq" }, model.baseUrl);
+}
 
 /**
  * Groq's server-side `browser_search` tool on the GPT-OSS models
@@ -21,8 +43,7 @@ const DEFAULT_NUM_RESULTS = 10;
  * Groq runs the search loop itself and returns what it read in
  * `message.executed_tools`.
  */
-function buildRequestBody(params: SearchParams): Record<string, unknown> {
-	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+function buildRequestBody(params: SearchParams, parsed: StructuredQuery): Record<string, unknown> {
 	const query = parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query;
 	const body: Record<string, unknown> = {
 		model: params.model.requestModelId ?? params.model.id,
@@ -62,14 +83,36 @@ function executedToolSources(executedTools: unknown[]): SearchSource[] {
 	return sources;
 }
 
-/** Map a Groq chat completion that ran `browser_search`. */
-export function parseGroqBrowserSearch(payload: unknown, limit: number): SearchResponse {
+/**
+ * Keep sources until `limit` of them are in `query`'s scope. Off-scope sources
+ * met on the way stay so the pipeline drops and reports them; capping before
+ * the scope filter would hide an in-scope hit that Groq already returned.
+ */
+function capSources(sources: SearchSource[], limit: number, query: StructuredQuery | undefined): SearchSource[] {
+	const scope = query && scopeConstraints(query);
+	if (!scope) return sources.slice(0, limit);
+	const kept: SearchSource[] = [];
+	let inScope = 0;
+	for (const source of sources) {
+		if (inScope >= limit) break;
+		kept.push(source);
+		if (scope.matches(source)) inScope++;
+	}
+	return kept;
+}
+
+/** Map a Groq chat completion that ran `browser_search`; `query` scopes the local `limit` cap. */
+export function parseGroqBrowserSearch(payload: unknown, limit: number, query?: StructuredQuery): SearchResponse {
 	const response = asRecord(payload);
 	const choices = response?.choices;
 	const message = Array.isArray(choices) ? asRecord(asRecord(choices[0])?.message) : null;
 	if (!message) throw new SearchProviderError("groq", "Groq returned an invalid chat completion", 502);
 	const executedTools = Array.isArray(message.executed_tools) ? message.executed_tools : [];
-	const searches = executedTools.filter(tool => /search/.test(String(asRecord(tool)?.type ?? ""))).length;
+	const searches = executedTools.filter(tool => {
+		const record = asRecord(tool);
+		const action = record?.name ?? record?.type;
+		return typeof action === "string" && SEARCH_ACTIONS[action] === true;
+	}).length;
 	const usage = asRecord(response?.usage);
 	const parsedUsage: SearchUsage = {};
 	if (typeof usage?.prompt_tokens === "number") parsedUsage.inputTokens = usage.prompt_tokens;
@@ -79,7 +122,7 @@ export function parseGroqBrowserSearch(payload: unknown, limit: number): SearchR
 	return {
 		provider: "groq",
 		answer: typeof message.content === "string" ? message.content.trim() || undefined : undefined,
-		sources: executedToolSources(executedTools).slice(0, limit),
+		sources: capSources(executedToolSources(executedTools), limit, query),
 		usage: Object.keys(parsedUsage).length > 0 ? parsedUsage : undefined,
 		model: normalizeSearchText(response?.model),
 		requestId: normalizeSearchText(response?.id),
@@ -89,7 +132,17 @@ export function parseGroqBrowserSearch(payload: unknown, limit: number): SearchR
 
 /** Run one Groq chat completion with the built-in `browser_search` tool. */
 export async function searchGroq(params: SearchParams): Promise<SearchResponse> {
-	const limit = params.numSearchResults ?? params.limit ?? DEFAULT_NUM_RESULTS;
+	if (!supportsBrowserSearch(params.model)) {
+		throw new SearchProviderError(
+			"groq",
+			`Groq browser_search is not available on ${params.model.baseUrl}; regional and sovereign Groq endpoints do not offer it`,
+			400,
+		);
+	}
+	const limit = Math.floor(
+		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+	);
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	return withAuth(
 		keyOrResolver,
@@ -104,7 +157,7 @@ export async function searchGroq(params: SearchParams): Promise<SearchResponse> 
 						Authorization: `Bearer ${apiKey}`,
 						"Content-Type": "application/json",
 					},
-					body: JSON.stringify(buildRequestBody(params)),
+					body: JSON.stringify(buildRequestBody(params, parsed)),
 					signal: withHardTimeout(params.signal, params.timeoutMs),
 				},
 			);
@@ -125,7 +178,7 @@ export async function searchGroq(params: SearchParams): Promise<SearchResponse> 
 			} catch {
 				throw new SearchProviderError("groq", "Groq returned invalid JSON", 502);
 			}
-			return parseGroqBrowserSearch(payload, limit);
+			return parseGroqBrowserSearch(payload, limit, parsed);
 		},
 		{
 			signal: params.signal,
@@ -140,6 +193,12 @@ export class GroqGroundedProvider extends SearchProvider {
 	readonly label = "Groq";
 
 	isAvailable(authStorage: AuthStorage, model?: Model<Api>): boolean {
+		if (model && !supportsBrowserSearch(model)) return false;
+		return this.isExplicitlyAvailable(authStorage, model);
+	}
+
+	/** An explicit pick on a regional endpoint reaches `search`, which says why it cannot run. */
+	override isExplicitlyAvailable(authStorage: AuthStorage, model?: Model<Api>): boolean {
 		return authStorage.keys.source(model?.provider ?? "groq") !== undefined;
 	}
 
