@@ -100,6 +100,20 @@ export const cfgExtendedContext = register({
 	},
 });
 
+// Per-turn resource meter
+export const cfgContextTurnMeter = register({
+	id: "context.turnMeter",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "General",
+		label: "Turn Resource Meter",
+		description:
+			"After tool turns, append a compact 1-line meter to the model context: turn count, context fullness, cumulative and cached tokens, cost, and active work time. Earlier meters are never rewritten, so the prompt cache stays warm",
+	},
+});
+
 // Compaction
 export const cfgCompactionEnabled = register({
 	id: "compaction.enabled",

@@ -665,6 +665,7 @@ const ARG_SCHEMAS: Record<string, ArgSchema> = {
 	rewind: argSchema("goal report"),
 	context_notes: argSchema("text"),
 	new_context: argSchema("text"),
+	prune_context: argSchema("mode limit# keepRecent# toolCallIds minTokens# summary"),
 	memory_edit: argSchema("op id content importance# replacement_id"),
 	retain: argSchema("items content context scope"),
 	recall: argSchema("query"),

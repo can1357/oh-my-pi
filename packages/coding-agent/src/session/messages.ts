@@ -1196,9 +1196,61 @@ registerMessageCacheInvalidator(message => {
 	convertGeneration++;
 });
 
+/** Read an image-prune / client history-rewrite marker attached to a non-user message. */
+function readHistoryRewriteAt(message: AgentMessage): number | undefined {
+	if (
+		message.role === "assistant" ||
+		message.role === "user" ||
+		message.role === "branchSummary" ||
+		message.role === "compactionSummary"
+	) {
+		return undefined;
+	}
+	if (
+		"historyRewriteAt" in message &&
+		typeof message.historyRewriteAt === "number" &&
+		Number.isFinite(message.historyRewriteAt)
+	) {
+		return message.historyRewriteAt;
+	}
+	return undefined;
+}
+
+/** Propagate a rewrite marker onto converted LLM messages so prefix-bound thinking invalidation honors it. */
+function attachHistoryRewriteAt(messages: Message[], rewriteAt: number | undefined): Message[] {
+	if (rewriteAt === undefined || messages.length === 0) return messages;
+	const targetIndex = messages.findIndex(
+		msg => msg.role === "user" || msg.role === "developer" || msg.role === "toolResult",
+	);
+	if (targetIndex >= 0) {
+		const target = messages[targetIndex]!;
+		if (target.role === "user" || target.role === "developer") {
+			messages[targetIndex] = {
+				...target,
+				historyRewriteAt: Math.max(target.historyRewriteAt ?? rewriteAt, rewriteAt),
+			};
+			return messages;
+		}
+		if (target.role === "toolResult") {
+			messages[targetIndex] = {
+				...target,
+				prunedAt: Math.max(target.prunedAt ?? rewriteAt, rewriteAt),
+			};
+			return messages;
+		}
+	}
+	return messages;
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
+	const converted = convertOneCore(m, interruptedNext, obfuscator);
+	const rewriteAt = readHistoryRewriteAt(m);
+	return rewriteAt === undefined ? converted : attachHistoryRewriteAt(converted, rewriteAt);
+}
+
+function convertOneCore(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
 	switch (m.role) {
 		case "bashExecution":
 			if (m.excludeFromContext) {
