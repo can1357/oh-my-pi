@@ -392,7 +392,11 @@ function httpError(
 	headers: Headers,
 	modelId: string,
 ): AIError.GoogleApiError {
-	const detail = error?.message?.trim() || bodyText.trim() || "Unknown error";
+	const detail =
+		error?.message?.trim() ||
+		AIError.summarizeHtmlErrorBody(bodyText, status, headers.get("content-type")) ||
+		bodyText.trim() ||
+		"Unknown error";
 	const code = error?.code !== undefined && error.code !== status ? ` ${error.code}` : "";
 	const fail = (message: string) =>
 		new AIError.GoogleApiError(message, status, {
