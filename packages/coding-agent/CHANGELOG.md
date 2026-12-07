@@ -8,6 +8,11 @@
 - The default `compaction.methodOrder` now tries lossless `shake` right after `remote` (remote → shake → snapcompact → handoff → soft), and idle compaction moves on to the next method when shake frees too little ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 - Automatic shake no longer elides content it cannot save to a recovery artifact; with a full or read-only artifact directory, maintenance moves on to the next compaction method ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
