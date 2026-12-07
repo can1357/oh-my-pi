@@ -3,7 +3,7 @@
  *
  * Queries the public, keyless EDGAR full-text search API, which indexes the
  * text of every EDGAR filing and exhibit since 2001. The search pipeline
- * routes queries scoped to `site:sec.gov` here first.
+ * routes queries scoped to `site:sec.gov/Archives` or `site:efts.sec.gov` here first.
  */
 import { $env, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
@@ -131,9 +131,11 @@ export async function searchSecEdgar(params: SearchParams): Promise<SearchRespon
 	if (!response.ok) {
 		const errorText = await readLimitedText(response, "sec", MAX_ERROR_BYTES, true);
 		if (response.status === 403) {
+			// SEC answers both an undeclared client and its 10 requests/second threshold with the same 403 page.
+			const detail = normalizeSearchText(errorText.replace(/<[^>]*>/g, " "))?.slice(0, 200);
 			throw new SearchProviderError(
 				"sec",
-				"SEC EDGAR refused the request (403). Set SEC_EDGAR_USER_AGENT to a name and contact email.",
+				`SEC EDGAR refused the request (403): rate-limited, or the client is undeclared (set SEC_EDGAR_USER_AGENT to a name and contact email).${detail ? ` ${detail}` : ""}`,
 				403,
 			);
 		}

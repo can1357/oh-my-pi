@@ -285,13 +285,20 @@ async function executeSearch(
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
 	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	// Vertical engines: general engines index HN threads sparsely and late and
-	// do not search filing text, so a query whose every `site:` (with or
-	// without a path) is Hacker News or SEC tries that engine's API first.
-	const siteHostsOf = parsedQuery.sites.map(site => site.split("/", 1)[0]!);
-	if (!params.model && siteHostsOf.length > 0) {
-		if (siteHostsOf.every(host => host === "news.ycombinator.com")) {
+	// do not search filing text. A query whose every `site:` is Hacker News
+	// (with or without a path), or EDGAR filings (`sec.gov/Archives`,
+	// `efts.sec.gov`), tries that engine's API first. Other sec.gov pages
+	// (rules, releases, bulletins) stay with the configured engines.
+	if (!params.model && parsedQuery.sites.length > 0) {
+		const sites = parsedQuery.sites.map(site => site.toLowerCase().split("/"));
+		if (sites.every(([host]) => host === "news.ycombinator.com")) {
 			expanded = preferWebEngine(expanded, pool, "hackernews");
-		} else if (siteHostsOf.every(host => host === "sec.gov" || host.endsWith(".sec.gov"))) {
+		} else if (
+			sites.every(
+				([host, path]) =>
+					host === "efts.sec.gov" || ((host === "sec.gov" || host === "www.sec.gov") && path === "archives"),
+			)
+		) {
 			expanded = preferWebEngine(expanded, pool, "sec");
 		}
 	}

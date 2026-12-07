@@ -196,7 +196,7 @@ describe("SEC EDGAR full-text search provider", () => {
 		});
 	});
 
-	it("names SEC_EDGAR_USER_AGENT when SEC refuses the request", async () => {
+	it("names SEC_EDGAR_USER_AGENT and keeps SEC's reason when SEC refuses the request", async () => {
 		const capture = captureFetch("<html>Undeclared Automated Tool</html>", 403);
 
 		const error = await searchSecEdgar(makeParams("merger", capture.fetchMock)).catch(err => err);
@@ -204,5 +204,6 @@ describe("SEC EDGAR full-text search provider", () => {
 		expect(error).toBeInstanceOf(SearchProviderError);
 		expect(error).toMatchObject({ provider: "sec", status: 403 });
 		expect(error.message).toContain("SEC_EDGAR_USER_AGENT");
+		expect(error.message).toContain("Undeclared Automated Tool");
 	});
 });

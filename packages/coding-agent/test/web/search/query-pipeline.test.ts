@@ -144,18 +144,23 @@ describe("web search directive pipeline", () => {
 			"brave",
 		],
 		[
-			"routes an SEC-only query to the EDGAR engine ahead of the role's engine",
-			{ query: '"going concern" site:sec.gov site:www.sec.gov/Archives' },
+			"routes an EDGAR-filings query to the EDGAR engine ahead of the role's engine",
+			{ query: '"going concern" site:www.sec.gov/Archives site:efts.sec.gov' },
 			"sec",
 		],
 		[
-			"keeps the role's engine when a non-SEC site shares an SEC query",
-			{ query: '"going concern" site:sec.gov site:reuters.com' },
+			"keeps the role's engine for sec.gov pages other than filings",
+			{ query: '"staff accounting bulletin 121" site:sec.gov' },
 			"brave",
 		],
 		[
-			"keeps a per-request model selector for an SEC-only query",
-			{ query: '"going concern" site:sec.gov', model: "web/brave" },
+			"keeps the role's engine when a non-SEC site shares an EDGAR query",
+			{ query: '"going concern" site:sec.gov/Archives site:reuters.com' },
+			"brave",
+		],
+		[
+			"keeps a per-request model selector for an EDGAR-filings query",
+			{ query: '"going concern" site:sec.gov/Archives', model: "web/brave" },
 			"brave",
 		],
 	])("%s", async (_name, params, expected) => {
