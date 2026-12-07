@@ -1447,6 +1447,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
 		for (const spawn of asyncSpawns) {
+			// A cancellation that lands while a queued item is re-resolving its
+			// policy must not be converted into a detached job. Once the call is
+			// aborted before admission, release its reservation and let the
+			// call-level failure path settle the tool result.
+			if (signal?.aborted) {
+				spawn.run?.discard("task call aborted before background admission");
+				spawn.externalIdReservation?.release();
+				spawn.progress.status = "aborted";
+				failedSchedules.push(`${spawn.agentId}: Task execution was cancelled.`);
+				continue;
+			}
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,

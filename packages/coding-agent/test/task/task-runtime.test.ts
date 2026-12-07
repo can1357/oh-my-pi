@@ -3200,6 +3200,52 @@ describe("task tool external model validation", () => {
 			true,
 		);
 	});
+
+	it("does not admit a detached job aborted during the queued identity recheck", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: () => {} });
+		const started = Promise.withResolvers<void>();
+		let preflightCalls = 0;
+		let spawned = false;
+		const runtime = fakeRuntime({
+			onSpawn: () => {
+				spawned = true;
+			},
+		});
+		runtime.preflight = () => {
+			preflightCalls += 1;
+			if (preflightCalls < 2) return;
+			started.resolve();
+			return new Promise(() => {});
+		};
+		TaskRuntimeRegistry.global().register(runtime, "ext");
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		const sess = Object.assign(session({ "async.enabled": true }, [EXTERNAL_AGENT]), {
+			asyncJobManager: manager,
+			agentRegistry: AgentRegistry.global(),
+			getSessionId: () => "session-abort-admission",
+			getAgentId: () => "Main",
+		});
+		try {
+			const tool = await TaskTool.create(sess);
+			const parent = new AbortController();
+			const pending = tool.execute(
+				"tc-abort-admission",
+				{ agent: "remote", task: "Stalled queued identity." },
+				parent.signal,
+			);
+			await started.promise;
+			parent.abort();
+			const result = await pending;
+			expect(result.details?.async?.jobId).toBeUndefined();
+			expect(manager.getRunningJobs()).toHaveLength(0);
+			expect(spawned).toBe(false);
+		} finally {
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	});
 });
 
 describe("task tool external identity", () => {
