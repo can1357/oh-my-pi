@@ -8,6 +8,11 @@
 - `hashline` edits whose body restates the unchanged line just above or below the range now drop that line with a warning when the result is broken with it and valid without it (checked across all of a file's hunks together, by bracket balance where the file can't be parsed); results that are valid as written are applied or refused as before ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
 - `hashline` `PUT N*:` on a one-line statement now replaces that line, with a warning, instead of being rejected ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
