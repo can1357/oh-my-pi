@@ -13,6 +13,13 @@ import { HttpSession } from "./http-session";
 /** Default cookie jar for reads without an explicit session or transport. */
 export const sharedHttpSession = new HttpSession((input, init) => fetch(input, init));
 
+/**
+ * A page attempt under any user agent but the ladder's last gives up after this long without response
+ * headers, so the next agent is tried. Some servers answer an agent they refuse with silence instead of a
+ * status, so without this each refused attempt waits out the whole timeout.
+ */
+export const PAGE_STALL_MS = 5_000;
+
 interface ReadOptions extends ReaderOptions {
 	session?: HttpSession;
 	signal?: AbortSignal;
@@ -76,6 +83,16 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				requestHeaders = Array.from(merged, ([name, value]) => ({ name, value }));
 			}
 			const cap = maxBytes === undefined ? step.maxBytes : Math.min(step.maxBytes ?? maxBytes, maxBytes);
+			// The native reader asks a page attempt to wait out a 429 (`retry: "rate-limit"`) only under the
+			// ladder's last user agent, so `"none"` on a page attempt means another agent follows
+			// (`Reader::request` in crates/web/src/reader.rs). That agent's request is a bodyless GET, so a
+			// caller's own non-GET method or body keeps the full timeout instead of being reissued as one.
+			const callerRequest =
+				initial && (body !== undefined || (method !== undefined && method.toUpperCase() !== "GET"));
+			const rotates =
+				(step.purpose === "page" || step.purpose === "ua-retry" || step.purpose === "refresh") &&
+				step.retry === "none" &&
+				!callerRequest;
 			response = await http.request({
 				url: target,
 				method: initial ? (method ?? step.method) : step.method,
@@ -85,6 +102,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				skipBody,
 				retry: step.retry,
 				timeoutMs,
+				stallMs: rotates ? PAGE_STALL_MS : undefined,
 				signal,
 			});
 			if (initial || step.purpose === "ua-retry" || step.purpose === "refresh") pageStatus = response.status;
