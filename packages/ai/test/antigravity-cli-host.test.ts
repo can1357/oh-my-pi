@@ -11,7 +11,7 @@ import {
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, UserMessage } from "@oh-my-pi/pi-ai/types";
-import { testModel } from "./helpers/uai2";
+import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
 	delayMs: number;
@@ -102,6 +102,24 @@ class Harness {
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 0 };
 }
+
+it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
+		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
+			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+		);
+		expect(harness.sessions).toEqual([]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
 
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
