@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- Fixed the composer bar in Tern changing shape when the session finishes loading: the model chip shows its chevron from the first frame, the thinking-effort ring no longer sweeps in a second time, and the context meter no longer empties and refills
+- Fixed clicks on the Tern composer bar (model, context, thinking effort) being ignored while the session loads; they now take effect once it is ready
 - Fixed SmolLM word completion dropping all suggestions when its worker stops; n-gram suggestions continue while SmolLM waits to retry ([#22091](https://github.com/can1357/oh-my-pi/issues/22091))
 - Fixed bash `rm` on Windows failing with "Permission denied" on read-only files where Windows refuses to delete them as is, such as inside an AppContainer ([#22084](https://github.com/can1357/oh-my-pi/issues/22084))
 - Fixed typing freezing for seconds while Mnemopi recalled, retained or consolidated memories on a large memory store; Mnemopi's database work now runs on a background thread ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
