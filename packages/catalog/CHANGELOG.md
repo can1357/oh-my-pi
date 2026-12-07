@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the keyless `web/sec` SEC EDGAR full-text search engine model outside the `web` role defaults
+- Added the keyless `web/sec` SEC EDGAR full-text search engine model outside the `web` role defaults ([#22075](https://github.com/can1357/oh-my-pi/pull/22075) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
