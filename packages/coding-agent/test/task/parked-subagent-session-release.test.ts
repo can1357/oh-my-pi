@@ -5,96 +5,47 @@
  * that closure keeps reachable is retained for the life of the process; a
  * reviver that pins the disposed session leaks one full session graph per
  * spawned subagent.
+ *
+ * Each check runs in a probe process of its own with concurrent JIT compilation
+ * off: in a process whose earlier files made the session code hot, an
+ * optimizing-JIT plan still in the background compile worklist keeps what it
+ * refers to reachable until a compiler thread finishes it, so a collection
+ * there says nothing about what the reviver holds.
  */
-import { expect, it, vi } from "bun:test";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
-import { localSession } from "../helpers/local-session";
-import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
+import { expect, it } from "bun:test";
+import * as path from "node:path";
 
-const AGENT_ID = "ParkedRelease";
-const MOCK_API_SOURCE = "test/parked-subagent-session-release";
+const probePath = path.join(import.meta.dir, "..", "fixtures", "parked-subagent-release-probe.ts");
 
-const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
-
-/** Kept out of the test body so no strong local binding outlives the capture. */
-function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
-	const session = AgentRegistry.global().get(id)?.session;
-	if (!session) throw new Error(`subagent ${id} has no live session to observe`);
-	return new WeakRef(localSession(session));
+interface ProbeResult {
+	collected: boolean;
+	waitedMs: number;
+	parked?: { status: string; session: string | null };
+	adoptedAtPark?: boolean;
+	adoptedAfter?: boolean;
+	revivedSetting?: boolean;
 }
 
-/** Makes a settings write in the live session's own overlay, then observes the overlay weakly (outside the test body). */
-function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
-	const session = localSession(AgentRegistry.global().get(id)?.session);
-	cfgContextPromotionEnabled.set(session, true);
-	return new WeakRef(session.settings);
-}
-
-/**
- * Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings.
- * `offline` runs under `models.offline`, which installs a dispatch-model guard on the session spec.
- */
-async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{ release(): void; close(): void }> {
-	const cwd = workspace.join("home", "work");
-	const artifactsDir = workspace.join("artifacts");
-
-	const authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
-	const mock = createMockModel({
-		handler: context =>
-			(context.tools ?? []).some(tool => tool.name === "yield")
-				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-				: { content: ["label"] },
+/** Runs the probe for `watched` in a process of its own; `held` keeps the watched object (the control). */
+async function probe(
+	watched: "session" | "settings",
+	reference: "dropped" | "held",
+	offline = false,
+): Promise<ProbeResult> {
+	const child = Bun.spawn([process.execPath, probePath, watched, reference, offline ? "offline" : "default"], {
+		cwd: path.join(import.meta.dir, "../../../.."),
+		// Test runtime, as this process is: keeps the subagent off the user's daemon and the OS keychain.
+		env: { ...process.env, PI_TEST_RUNTIME: "1", BUN_JSC_useConcurrentJIT: "0" },
+		stdout: "pipe",
+		stderr: "pipe",
 	});
-	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	const availableSpy = vi
-		.spyOn(modelRegistry, "getAvailable")
-		.mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
-	try {
-		const result = await runSubprocess({
-			cwd,
-			artifactsDir,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			task: "report done",
-			index: 0,
-			id: AGENT_ID,
-			modelOverride: "mock/mock-model",
-			authStorage,
-			modelRegistry,
-			settings: quietWorkerSettings({
-				"async.enabled": false,
-				"todo.enabled": false,
-				modelRoles: { default: "mock/mock-model" },
-				...(opts.offline ? { "models.offline": true } : {}),
-			}),
-			enableLsp: false,
-			enableMCP: false,
-			enableIrc: false,
-			...(opts.offline ? { parentActiveProvider: "mock" } : {}),
-		});
-		expect(result.exitCode).toBe(0);
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
-	return {
-		// Recorded mock calls carry stream options with closures bound to the session.
-		release: () => {
-			mock.reset();
-			availableSpy.mockRestore();
-		},
-		close: () => authStorage.close(),
-	};
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(exitCode, stderr).toBe(0);
+	return JSON.parse(stdout) as ProbeResult;
 }
 
 it.each([
@@ -103,39 +54,37 @@ it.each([
 ])(
 	"releases a parked keep-alive subagent's session while the agent stays revivable ($name)",
 	async ({ offline }) => {
-		const run = await runKeptAliveSubagent({ offline });
-		try {
-			const sessionRef = weakRefToLiveSession(AGENT_ID);
-			await AgentLifecycleManager.global().park(AGENT_ID);
-			expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
-			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
-
-			run.release();
-			expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
-			// Still adopted after collection: the release did not come from dropping the reviver.
-			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
-		} finally {
-			run.close();
-		}
+		const result = await probe("session", "dropped", offline);
+		expect(result.parked).toEqual({ status: "parked", session: null });
+		expect(result.adoptedAtPark).toBe(true);
+		expect(result.collected, `the parked session is still reachable after ${result.waitedMs} ms of collections`).toBe(
+			true,
+		);
+		// Still adopted after collection: the release did not come from dropping the reviver.
+		expect(result.adoptedAfter).toBe(true);
 	},
 	30_000,
 );
 
 it("parks without retaining the run's settings overlay and revives with the settings it wrote", async () => {
-	const run = await runKeptAliveSubagent();
-	try {
-		// A write the subagent made to its own settings during the run.
-		const settingsRef = writeAndObserveLiveSettings(AGENT_ID);
+	const result = await probe("settings", "dropped");
+	// The reviver held the run's whole overlay — merged view, memoized values, listener buckets —
+	// for as long as the parked agent stayed adopted.
+	expect(
+		result.collected,
+		`the run's settings overlay is still reachable after ${result.waitedMs} ms of collections`,
+	).toBe(true);
+	expect(result.revivedSetting).toBe(true);
+}, 30_000);
 
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		run.release();
-		// The reviver held the run's whole overlay — merged view, memoized values, listener buckets —
-		// for as long as the parked agent stayed adopted.
-		expect(await collected(settingsRef, COLLECT_DEADLINE_MS)).toBe(true);
+it("keeps a parked session something else still holds (control)", async () => {
+	expect((await probe("session", "held")).collected, "the probe's own reference let the parked session go").toBe(
+		false,
+	);
+}, 30_000);
 
-		const revived = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
-		expect(cfgContextPromotionEnabled.get(revived)).toBe(true);
-	} finally {
-		run.close();
-	}
+it("keeps a run's settings overlay something else still holds (control)", async () => {
+	expect((await probe("settings", "held")).collected, "the probe's own reference let the settings overlay go").toBe(
+		false,
+	);
 }, 30_000);
