@@ -13,6 +13,7 @@
 - Agent definitions accept `mcp:` to choose which MCP servers a subagent sees (`none`, or a list of server names); tools, instructions and resources of other servers are hidden from it and from the agents it spawns ([#8599](https://github.com/can1357/oh-my-pi/issues/8599)).
 - Added `relocateForeignReasoning` (Model → Thinking, off by default) to keep code blocks and technical notes from other models' reasoning in their tool results after switching to Claude, instead of dropping that reasoning.
 - Added `task.pendingJobs` to choose what happens when a subagent finishes with background jobs still running: `handoff` (default) returns its result at once and passes its running bash jobs to the parent, naming them in the result; `block` keeps reminding the subagent to wait for or cancel its jobs before it may end a turn.
+- Added `builtin:minimal` (alias `builtin:freehand`) to `systemPromptTemplates` for a lean system prompt profile tailored to frontier models ([#22168](https://github.com/can1357/oh-my-pi/pull/22168) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
 
