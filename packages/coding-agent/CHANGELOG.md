@@ -14,6 +14,7 @@
 - `omp gc --archive` no longer moves a session while a running process owns it or any session nested in its artifacts ([#22121](https://github.com/can1357/oh-my-pi/issues/22121)).
 - ACP sessions now use the configured `plan` role model and thinking effort in plan mode, then restore their previous selection on exit ([#22112](https://github.com/can1357/oh-my-pi/issues/22112)).
 - Fixed terminal state (raw mode, input listeners, and playback cleanup) occasionally remaining active after exiting ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- MCP servers that answer `initialize` with HTTP 429 and `Retry-After` now get one reconnect attempt, with the stated delay parsed and capped at 5 minutes, instead of staying failed until `/mcp reconnect` ([#19266](https://github.com/can1357/oh-my-pi/pull/19266) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.8] - 2026-12-07
 
