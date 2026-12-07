@@ -1711,6 +1711,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const shouldAddHashLines = !rawSelector && displayMode.hashLines;
 		const shouldAddLineNumbers = rawSelector ? false : shouldAddHashLines ? false : displayMode.lineNumbers;
+		const rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
@@ -1836,14 +1837,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		let outputText: string;
 		if (!rawSelector && fullLines && visibleSpans.length > 0) {
-			if (buffered && !spansCoverEveryLine(visibleSpans, fullLines.length)) {
+			if (rowPrefixes && buffered && !spansCoverEveryLine(visibleSpans, fullLines.length)) {
 				await warmBlockContext({ path: absolutePath, text: buffered.normalizedText });
 			}
 			const entries = buildLineEntriesWithBlockContext(
 				fullLines,
 				visibleSpans,
 				{ path: absolutePath, text: buffered?.normalizedText },
-				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber) },
+				// Plain rows could not tell an off-window block boundary from the selection.
+				{ lineText: blockContextLineText(cuts, contextMaxColumns, displayLineByNumber), blockContext: rowPrefixes },
 			);
 			const firstLine = entries.find(entry => entry.kind === "line");
 			displayContent = {
@@ -1876,7 +1878,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const details: ReadToolDetails = {
 			...(displayContent && { displayContent }),
-			rowPrefixes: shouldAddHashLines || shouldAddLineNumbers,
+			rowPrefixes,
 			raw: rawSelector || undefined,
 		};
 		if (notices.length > 0) {
@@ -2916,7 +2918,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					for (let i = 0; i < displayLines.length; i++) {
 						displayLineByNumber.set(startLineDisplay + i, displayLines[i] ?? "");
 					}
-					const bracketContextFullLines = rawSelector ? undefined : buffered?.addressableLines;
+					// Plain rows could not tell an off-window block boundary from the selection.
+					const bracketContextFullLines =
+						!rawSelector && displayMode.lineNumbers ? buffered?.addressableLines : undefined;
 					const displayedEndLine = startLineDisplay + Math.max(0, displayLines.length - 1);
 
 					let selectedContent = displayLines.join("\n");
