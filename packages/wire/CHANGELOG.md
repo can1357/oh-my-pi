@@ -18,6 +18,9 @@
 ### Added
 
 - Added `chatPart` to every node's common props: the part a block of `main` plays in a transcript (`note`, `notice`, `reply` and the rest of Tern's chat parts) ([#21508](https://github.com/can1357/oh-my-pi/pull/21508) by [@Xytronix](https://github.com/Xytronix))
+### Fixed
+
+- Collab clients can restart an incremental transcript read when a rewrite invalidates their cursor ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
