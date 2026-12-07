@@ -80,6 +80,16 @@
 - Fixed OpenRouter Gemini models losing surrounding text from tool results.
 - Google, OpenAI, and Anthropic HTTP errors no longer include HTML error-page boilerplate. Google streams now retry transient Cloudflare 520–524 errors, connection resets, and Gemini malformed-response errors that occur before any output ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
 - Antigravity CLI models now receive full tool results even when the output exceeds the roughly 10 KB MCP limit, avoiding repeated reads caused by truncated previews ([#22175](https://github.com/can1357/oh-my-pi/issues/22175)).
+- Antigravity CLI keeps its live conversation when the model plans several tool calls in one response, running them as consecutive steps instead of replaying the whole history into a new conversation ([#22176](https://github.com/can1357/oh-my-pi/issues/22176))
+- Fixed concurrent omp sessions signing out locally stored OAuth accounts when an auth broker is configured and one session has already spent the refresh token.
+- Antigravity CLI keeps the live conversation across `/shake` elisions and rejects an oversized history replay instead of silently losing the latest prompt ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
+- Anthropic OAuth tokens that reject Claude Code `anthropic-beta` values (e.g. WIF workspace tokens refusing `tool-provenance-2026-10-26`) no longer fail every turn with HTTP 400: the refused betas are dropped on retry and for the rest of the session ([#22197](https://github.com/can1357/oh-my-pi/issues/22197))
+- Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
+- Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
+- Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Antigravity CLI models now see the full result of tools whose output exceeds agy's ~10 KB MCP limit instead of a truncated preview pointing at a file they cannot open, which made them re-run the same `read` ([#22175](https://github.com/can1357/oh-my-pi/issues/22175))
+- Error classification now recognizes Bedrock `content_filtered` message stops, Anthropic's "Output blocked by content filtering policy", Gemini's "blocked by content filters" wording, and gateway `Output blocked by content_filtering policy` blocks as non-retryable content blocks, while a transient filter-service outage stays retryable ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.4.8] - 2026-12-07
 
@@ -243,7 +253,6 @@
 - Z.AI account ranking now handles usage reports that have multiple quota meters or no absolute credit values ([#9979](https://github.com/can1357/oh-my-pi/pull/9979) by [@aleister1102](https://github.com/aleister1102)).
 - Pi-native streaming now honors a configured `Authorization` header regardless of capitalization and falls back to the API key when the header is missing or empty ([#20472](https://github.com/can1357/oh-my-pi/pull/20472) by [@enieuwy](https://github.com/enieuwy)).
 - Requests canceled while they are being prepared are no longer sent, even when a custom `fetch` ignores abort signals ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).
-- Error classification now recognizes Bedrock `content_filtered` message stops, Anthropic's "Output blocked by content filtering policy" and Gemini's "blocked by content filters" wording as non-retryable content blocks ([#17304](https://github.com/can1357/oh-my-pi/pull/17304) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.3.0] - 2026-11-28
 
