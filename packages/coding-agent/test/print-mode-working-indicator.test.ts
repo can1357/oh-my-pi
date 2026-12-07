@@ -181,7 +181,6 @@ describe("print mode working indicator", () => {
 		const delayed = createDelayedSession("json answer");
 		await runDelayed(delayed, { mode: "json" }, () => {
 			expect(stdio.err()).toBe("");
-			expect(delayed.textOutputCommitted()).toBe(true);
 		});
 	});
 

@@ -309,7 +309,10 @@ export interface TurnRecoveryHost {
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
-	/** Whether streamed text has already been committed to the active output sink. */
+	/**
+	 * Whether streamed text is final for the active output sink: a replay would duplicate it. False when the sink
+	 * buffers text (text print mode, subagents) or marks a failed attempt as discarded (`--mode json`).
+	 */
 	textOutputCommitted(): boolean;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
@@ -1921,10 +1924,11 @@ export class TurnRecovery {
 	 * Thinking-only partials are safe to discard and replay: reasoning models
 	 * routinely stall after long thinking with no visible output, and duplicated
 	 * thinking display is materially lower harm than duplicated final text.
-	 * Whitespace-only and buffered text are likewise safe since nothing meaningful
-	 * reached the user. Committed text, generated images, server tools, and retained
-	 * tool calls are NOT safe: each has already rendered or may have side effects,
-	 * so replaying the turn can duplicate user-visible output or work.
+	 * Whitespace-only and uncommitted text are likewise safe: the sink either
+	 * buffered it or lets its consumer discard the failed attempt. Committed
+	 * text, generated images, server tools, and retained tool calls are NOT
+	 * safe: each has already rendered or may have side effects, so replaying
+	 * the turn can duplicate user-visible output or work.
 	 */
 	#hasReplayUnsafeOutput(message: AssistantMessage): boolean {
 		return message.content.some(
