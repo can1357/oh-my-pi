@@ -174,6 +174,13 @@ import {
 import { ThinkingSelector } from "../../ui/overlays/pickers/thinking-selector";
 import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
 import { PluginSelector } from "../../ui/overlays/plugins/selector";
+import {
+	formatWorkspaceRestoreConfirmation,
+	type SnapshotFileChange,
+	summarizeWorkspaceRestore,
+	type WorkspaceRestorePlan,
+	type WorkspaceRestoreSummary,
+} from "../../session/workspace-snapshots";
 import { createPluginSettingsPage } from "../../ui/overlays/plugins/settings";
 import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settings/settings";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
@@ -1709,6 +1716,73 @@ export class SelectorController {
 			const at = branch.findIndex(e => e.id === entryId);
 			const dropped =
 				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
+			// Offer workspace file restoration when a pre-turn snapshot exists and files changed since it.
+			// Every file check and confirmation runs before the conversation moves, and files change only
+			// once it has, so cancelling at any step leaves the disk untouched. The manager is held across
+			// the switch: the new session gets its own, which does not know this session's history.
+			const snapshots = this.ctx.session.workspaceSnapshots;
+			const snapshot = turn ? undefined : await snapshots.snapshotForEntryAsync(entryId);
+			let restoreFilesMode: "both" | "files-only" | "conversation-only" = "conversation-only";
+			let approvedPlan: WorkspaceRestorePlan | undefined;
+			if (snapshot) {
+				let changes: SnapshotFileChange[] = [];
+				try {
+					changes = await snapshots.changedSince(snapshot.id);
+				} catch (error) {
+					this.ctx.showWarning(
+						`File restore unavailable (${errorMessage(error)}); rewinding the conversation only`,
+					);
+				}
+				if (changes.length > 0) {
+					const fileLabel = `${changes.length} ${changes.length === 1 ? "file" : "files"}`;
+					const bothLabel = `Rewind conversation and files (${fileLabel})`;
+					const convOnlyLabel = "Rewind conversation only";
+					const filesOnlyLabel = `Restore files only (${fileLabel})`;
+					const choice = await this.ctx.showHookSelector("Restore workspace files?", [
+						bothLabel,
+						convOnlyLabel,
+						filesOnlyLabel,
+					]);
+					if (choice === undefined) {
+						done();
+						this.ctx.showStatus("Rewind cancelled");
+						return;
+					}
+					if (choice === bothLabel) restoreFilesMode = "both";
+					else if (choice === filesOnlyLabel) restoreFilesMode = "files-only";
+				}
+			}
+			if (snapshot && restoreFilesMode !== "conversation-only") {
+				const plan = await snapshots.planRestore(snapshot.id);
+				if (plan.conflicts.length > 0 || plan.deleted.length > 0) {
+					const confirm = await this.ctx.showHookSelector(
+						formatWorkspaceRestoreConfirmation(
+							plan.conflicts.length > 0 ? "Overwrite external edits" : "Restore workspace files",
+							plan,
+						),
+						[plan.conflicts.length > 0 ? "Overwrite external edits" : "Confirm", "Cancel"],
+					);
+					if (confirm !== "Overwrite external edits" && confirm !== "Confirm") {
+						done();
+						this.ctx.showStatus(
+							plan.conflicts.length > 0
+								? "Rewind cancelled (conflicting external edits kept)"
+								: "Rewind cancelled",
+						);
+						return;
+					}
+				}
+				approvedPlan = plan;
+			}
+			if (snapshot && restoreFilesMode === "files-only") {
+				const summary = summarizeWorkspaceRestore(await snapshots.restoreTo(snapshot.id, { approvedPlan }));
+				this.ctx.statusLine.refreshVcs();
+				done();
+				if (summary.outcome === "partial") this.ctx.showWarning(`Workspace partially restored (${summary.text})`);
+				else if (summary.outcome === "unchanged") this.ctx.showStatus("Workspace already matches the snapshot");
+				else this.ctx.showStatus(`Workspace restored (${summary.text})`);
+				return;
+			}
 			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
 			const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
 				? this.ctx.sessionManager.getSessionFile()
@@ -1721,6 +1795,16 @@ export class SelectorController {
 				done();
 				this.ctx.showStatus("Rewind cancelled");
 				return;
+			}
+			let fileRestore: WorkspaceRestoreSummary | undefined;
+			let fileRestoreError: string | undefined;
+			if (snapshot && restoreFilesMode === "both") {
+				try {
+					fileRestore = summarizeWorkspaceRestore(await snapshots.restoreTo(snapshot.id, { approvedPlan }));
+				} catch (error) {
+					// The conversation already moved; report the files and still show where it landed.
+					fileRestoreError = errorMessage(error);
+				}
 			}
 			const fastRewind =
 				treeRewind !== undefined &&
@@ -1745,18 +1829,31 @@ export class SelectorController {
 			}
 			const rewound =
 				dropped > 0 ? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}` : "Rewound to selected point";
+			if (fileRestore || fileRestoreError !== undefined) this.ctx.statusLine.refreshVcs();
+			const filesRestored = fileRestore !== undefined && fileRestore.outcome !== "unchanged";
+			const suffix = fileRestore
+				? fileRestore.outcome === "unchanged"
+					? " (files already matched)"
+					: ` (${fileRestore.text})`
+				: "";
 			this.ctx.showStatus(
-				`${rewound} in a new session`,
+				`${rewound} in a new session${suffix}`,
 				sourceFile
 					? {
 							action: {
 								act: "undo",
-								label: "Undo",
+								// Undo returns to the old conversation only; restored files stay restored.
+								label: filesRestored ? "Undo conversation rewind" : "Undo",
 								run: () => void this.#undoRewind(sourceFile, isUserTarget ? draft : undefined),
 							},
 						}
 					: undefined,
 			);
+			if (fileRestoreError !== undefined) {
+				this.ctx.showError(`Conversation rewound, but workspace files were not restored: ${fileRestoreError}`);
+			} else if (fileRestore?.outcome === "partial") {
+				this.ctx.showWarning(`Workspace partially restored (${fileRestore.text})`);
+			}
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

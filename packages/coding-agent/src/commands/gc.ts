@@ -14,6 +14,7 @@ export default class Gc extends Command {
 		"agent-dir": Flags.string({ description: "Agent directory to maintain" }),
 		blobs: Flags.boolean({ description: "Sweep unreferenced blobs" }),
 		archive: Flags.boolean({ description: "Archive cold sessions" }),
+		snapshots: Flags.boolean({ description: "Sweep orphaned workspace file snapshots" }),
 		wal: Flags.boolean({ description: "Checkpoint history/model database WAL files" }),
 		stale: Flags.boolean({
 			description: "Prune dangling session markers/breadcrumbs and old debug reports and collab replicas",
@@ -44,6 +45,7 @@ export default class Gc extends Command {
 				json: flags.json,
 				agentDir: flags["agent-dir"],
 				blobs: flags.blobs,
+				snapshots: flags.snapshots,
 				archive: flags.archive,
 				wal: flags.wal,
 				stale: flags.stale,

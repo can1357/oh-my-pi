@@ -105,6 +105,7 @@ import {
 	escapeXmlText,
 	formatDuration,
 	getAgentDbPath,
+	getAgentDir,
 	isBunTestRuntime,
 	isInteractiveHost,
 	isRecord,
@@ -289,7 +290,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { resolveApproval, resolveToolTier } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -451,6 +452,15 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
+import { cfgRewindFileSnapshots, cfgRewindSnapshotMaxFileBytes } from "./workspace-snapshot-settings";
+import {
+	changedPathsBetween,
+	WorkspaceSnapshotManager,
+	type WorkspaceRestoreOptions,
+	type WorkspaceRestorePlan,
+	type WorkspaceRestoreResult,
+	type WorkspaceSnapshotRecord,
+} from "./workspace-snapshots";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -1548,6 +1558,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#anthropicSlowModeLane: string | undefined;
 	/** `<lane>#<window>` of the wrap-up window this session already told the model about. */
 	#anthropicWrapUpHinted: string | undefined;
+	/** Per-turn content-addressed workspace snapshot store for `/rewind` and `/undo`. */
+	#workspaceSnapshots: WorkspaceSnapshotManager;
+	/** Pending async pre-turn snapshots keyed by the user-task message awaiting its persisted entry id. */
+	#pendingTurnSnapshots = new WeakMap<AgentMessage, Promise<WorkspaceSnapshotRecord | null>>();
+	/** True when the active user turn started a workspace snapshot checkpoint. */
+	#turnHasActiveCheckpoint = false;
+	/** True when the active prompt ran at least one non-read tool and needs a post-turn baseline. */
+	#turnHadMutatingTool = false;
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -2923,6 +2941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 		};
 		this.#stats = new SessionStatsTracker(statsHost);
+		this.#workspaceSnapshots = this.#createWorkspaceSnapshotManager();
 		const memoryHost: SessionMemoryHost = {
 			agent: this.agent,
 			settings: this.settings,
@@ -5219,6 +5238,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A digest entry carries no persistence key, so the memo stays valid across it.
 		if (message.role === "assistant") this.#tools.recordReplyPrompt(message);
 		const entryId = this.sessionManager.appendMessage(message);
+		this.#linkPendingWorkspaceSnapshot(message, entryId);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
 		}
@@ -5341,7 +5361,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
-				this.sessionManager.appendCustomMessageEntry(
+				const entryId = this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
 					message.display,
@@ -5353,6 +5373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
 				);
+				this.#linkPendingWorkspaceSnapshot(message, entryId);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -6705,6 +6726,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		const runner = this.#extensionRunner;
+		const metadata = ctx.toolCall.providerMetadata;
+		const computer = metadata?.type === "computer" ? metadata : undefined;
+		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
+		if (resolveToolTier(ctx.tool, approvalArgs) !== "read") {
+			if (this.#turnHasActiveCheckpoint) this.#turnHadMutatingTool = true;
+			await this.#workspaceSnapshots.waitForPendingCheckpoint(signal);
+		}
 		runner?.markLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
 		const ttsrResult = await this.#ttsr.beforeToolCall(ctx);
 		if (ttsrResult) {
@@ -6712,14 +6740,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return ttsrResult;
 		}
 		if (!runner?.hasHandlers("tool_call")) return undefined;
-		const metadata = ctx.toolCall.providerMetadata;
-		const computer = metadata?.type === "computer" ? metadata : undefined;
 		// Parity with the wrapper's pre-emit short-circuit: an already-denied
 		// call never reaches extensions. Deny is mode-independent (tool decision
 		// or user policy), so resolving under the most permissive mode is exact;
 		// the wrapper still enforces the mode-accurate gate before execution.
 		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
-		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
 			return undefined;
 		}
@@ -6836,6 +6861,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
+		if (!options?.continuing) {
+			const needsBaseline = this.#turnHasActiveCheckpoint && this.#turnHadMutatingTool;
+			this.#turnHasActiveCheckpoint = false;
+			this.#turnHadMutatingTool = false;
+			if (needsBaseline && this.#shouldSnapshotWorkspace()) {
+				this.#trackPostPromptTask(this.#workspaceSnapshots.capturePostTurnBaseline());
+			}
+		}
 		this.#scheduleRunCheck();
 	}
 
@@ -9028,6 +9061,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
 
+	/** Per-turn workspace snapshot store used by `/rewind` and `/undo`. */
+	get workspaceSnapshots(): WorkspaceSnapshotManager {
+		return this.#workspaceSnapshots;
+	}
+
+	/** Compute a non-mutating restore plan for the most recent completed turn on the active branch. */
+	async planUndoLastWorkspaceTurn(): Promise<{
+		snapshot: WorkspaceSnapshotRecord;
+		plan: WorkspaceRestorePlan;
+	} | null> {
+		const activeEntryIds = new Set(this.sessionManager.getBranch().map(entry => entry.id));
+		const turn = await this.#workspaceSnapshots.findLatestRestorableTurn(activeEntryIds);
+		if (!turn) return null;
+		const paths = new Set(changedPathsBetween(turn.checkpoint, turn.baseline));
+		const plan = await this.#workspaceSnapshots.planRestore(turn.checkpoint.id, {
+			paths,
+			baselineId: turn.baseline.id,
+		});
+		return { snapshot: turn.checkpoint, plan };
+	}
+
+	/** Restore workspace files touched by the most recent completed turn on the active branch. */
+	async undoLastWorkspaceTurn(
+		options?: WorkspaceRestoreOptions,
+	): Promise<{ snapshot: WorkspaceSnapshotRecord; result: WorkspaceRestoreResult } | null> {
+		const activeEntryIds = new Set(this.sessionManager.getBranch().map(entry => entry.id));
+		const turn = await this.#workspaceSnapshots.findLatestRestorableTurn(activeEntryIds);
+		if (!turn) return null;
+		const paths = new Set(changedPathsBetween(turn.checkpoint, turn.baseline));
+		const result = await this.#workspaceSnapshots.restoreTo(turn.checkpoint.id, {
+			...options,
+			paths,
+			baselineId: turn.baseline.id,
+		});
+		return { snapshot: turn.checkpoint, result };
+	}
+
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
@@ -10729,6 +10799,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				this.#beginUserTaskWorkspaceCheckpoint(message, prompt);
 				const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
 					nudge => nudge !== undefined,
 				);
@@ -10851,6 +10922,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
+					if (origin === "direct") {
+						this.#beginUserTaskWorkspaceCheckpoint(message, prompt);
+					}
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
@@ -14108,6 +14182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration++;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
+			this.#resetWorkspaceSnapshots();
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
@@ -14266,6 +14341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
 			this.#scheduledPrompts.reload();
+			this.#resetWorkspaceSnapshots();
 			this.#memory.rekeyForCurrentSessionId();
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -14336,6 +14412,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		this.#resetWorkspaceSnapshots();
 	}
 
 	// =========================================================================
@@ -14514,6 +14591,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
+		});
+	}
+
+	#createWorkspaceSnapshotManager(): WorkspaceSnapshotManager {
+		return new WorkspaceSnapshotManager({
+			workdir: this.sessionManager.getCwd(),
+			sessionId: this.sessionManager.getSessionId(),
+			storeRoot: path.join(this.settings.getAgentDir(), "snapshots"),
+			maxFileBytes: cfgRewindSnapshotMaxFileBytes.get(this.settings),
+		});
+	}
+
+	#resetWorkspaceSnapshots(): void {
+		this.#turnHasActiveCheckpoint = false;
+		this.#turnHadMutatingTool = false;
+		this.#pendingTurnSnapshots = new WeakMap();
+		this.#workspaceSnapshots = this.#createWorkspaceSnapshotManager();
+	}
+
+	#shouldSnapshotWorkspace(): boolean {
+		if (cfgRewindFileSnapshots.get(this.settings) !== true) return false;
+		if (this.#agentKind !== "main") return false;
+		if (!this.sessionManager.getSessionFile()) return false;
+		// Never write snapshots into the user's real agentDir when running with in-memory Settings.isolated().
+		if (
+			this.settings.getStorage() === null &&
+			path.resolve(this.settings.getAgentDir()) === path.resolve(getAgentDir())
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	#beginUserTaskWorkspaceCheckpoint(message: AgentMessage, label: string): void {
+		if (!this.#isUserTask(message) || !this.#shouldSnapshotWorkspace()) return;
+		if (this.#turnHasActiveCheckpoint && this.#turnHadMutatingTool) {
+			this.#turnHadMutatingTool = false;
+			void this.#workspaceSnapshots.capturePostTurnBaseline();
+		}
+		this.#turnHasActiveCheckpoint = true;
+		const pending = this.#workspaceSnapshots.checkpointAsync({
+			label: label.trim().slice(0, 80) || "turn",
+		});
+		this.#pendingTurnSnapshots.set(message, pending);
+	}
+
+	#linkPendingWorkspaceSnapshot(message: AgentMessage, entryId: string): void {
+		const pending = this.#pendingTurnSnapshots.get(message);
+		if (!pending) return;
+		this.#pendingTurnSnapshots.delete(message);
+		const manager = this.#workspaceSnapshots;
+		void pending.then(record => {
+			if (record) manager.linkEntryId(record.id, entryId);
 		});
 	}
 
@@ -16232,6 +16362,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
+			if (
+				switchingToDifferentSession ||
+				path.resolve(this.sessionManager.getCwd()) !== path.resolve(previousSessionState.cwd)
+			) {
+				this.#resetWorkspaceSnapshots();
+			}
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			return true;
 		} catch (error) {
@@ -16515,6 +16651,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#resetWorkspaceSnapshots();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
@@ -16651,6 +16788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#resetWorkspaceSnapshots();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
