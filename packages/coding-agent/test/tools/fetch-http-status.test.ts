@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -192,6 +192,88 @@ describe("read URL answered by a bot wall", () => {
 		);
 
 		expect(result.text).toContain("A challenge page carries markers");
+		expect(result.remoteCalls).toEqual([]);
+	});
+});
+
+describe("read URL a site refuses", () => {
+	const servers: Bun.Server<undefined>[] = [];
+	const saved = { key: process.env.STEEL_API_KEY, base: process.env.STEEL_BASE_URL };
+	beforeEach(() => {
+		delete process.env.STEEL_API_KEY;
+		delete process.env.STEEL_BASE_URL;
+	});
+	afterEach(() => {
+		for (const server of servers) server.stop(true);
+		servers.length = 0;
+		for (const [name, value] of [
+			["STEEL_API_KEY", saved.key],
+			["STEEL_BASE_URL", saved.base],
+		] as const) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
+
+	async function read() {
+		// Akamai's plain refusal: a 403 with no wall header the reader can name.
+		const server = Bun.serve({
+			port: 0,
+			fetch: () =>
+				new Response("<html><body><h1>Access Denied</h1></body></html>", {
+					status: 403,
+					headers: { "content-type": "text/html" },
+				}),
+		});
+		servers.push(server);
+		const origin = `http://127.0.0.1:${server.port}`;
+		const remoteCalls: { url: string; key: string | null; body: unknown }[] = [];
+		const transport = mockFetch(async (input, init) => {
+			const url = String(input);
+			if (new URL(url).origin === origin) return fetch(input, init);
+			const headers = new Headers(init?.headers);
+			remoteCalls.push({
+				url,
+				key: headers.get("steel-api-key"),
+				body: init?.body ? JSON.parse(String(init.body)) : undefined,
+			});
+			if (url === "https://api.steel.dev/v1/scrape") {
+				return Response.json({ content: { markdown: POST_MARKDOWN }, metadata: { statusCode: 200 } });
+			}
+			return new Response(`Markdown Content:\n${POST_MARKDOWN}`);
+		});
+		const result = await new ReadTool(makeSession(transport)).execute("call", {
+			path: `${origin}/groceries/search?query=milk`,
+		});
+		return {
+			method: result.details?.method,
+			notes: result.details?.notes?.join("\n") ?? "",
+			text: result.content.find(block => block.type === "text")?.text ?? "",
+			remoteCalls,
+			origin,
+		};
+	}
+
+	it("reads a refused page through Steel when a Steel key is set, and through no other reader", async () => {
+		process.env.STEEL_API_KEY = "steel-test-key";
+		const result = await read();
+
+		expect(result.method).toBe("steel");
+		expect(result.text).toContain("# Software 2.0");
+		expect(result.remoteCalls).toEqual([
+			{
+				url: "https://api.steel.dev/v1/scrape",
+				key: "steel-test-key",
+				body: { url: `${result.origin}/groceries/search?query=milk`, format: ["markdown"] },
+			},
+		]);
+	});
+
+	it("keeps a refused page private without Steel", async () => {
+		const result = await read();
+
+		expect(result.method).toBe("failed");
+		expect(result.text).toContain("Failed to fetch URL (HTTP 403)");
 		expect(result.remoteCalls).toEqual([]);
 	});
 });

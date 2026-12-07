@@ -6,8 +6,9 @@
 //! declines, the page is read. Escalation order for the page itself: the
 //! user-agent ladder (rotating on refusal statuses and bot walls), then the
 //! headless browser (`Step::Browse`) when `Options::browser` is on, then the
-//! remote readers ([`crate::remote`]) for a 2xx challenge (never for a
-//! refusal). A readable HTML page then tries, in order: a page-specific
+//! remote readers ([`crate::remote`]) for a 2xx challenge; a refusal goes only
+//! to the remote readers that read refusals (a hosted browser such as Steel).
+//! A readable HTML page then tries, in order: a page-specific
 //! Markdown alternate, `Accept: text/markdown` negotiation, the preferred
 //! remote reader when `Options::prefer_remote` is on, and the local rendering.
 //! A rendering with nothing in it tries the page's feed alternates, llms.txt
@@ -81,7 +82,8 @@ pub struct Options {
 	/// `User-Agent` of site-handler API requests that set none.
 	pub api_user_agent:   String,
 	/// Remote readers in priority order, tried after the user-agent ladder and
-	/// the browser fail on a 2xx wall or a page that renders to nothing.
+	/// the browser fail on a 2xx wall or a page that renders to nothing; on a
+	/// refusal, only those whose kind reads refusals.
 	pub remote:           Vec<remote::Backend>,
 	/// Try the first remote reader before the local rendering of HTML pages.
 	pub prefer_remote:    bool,
@@ -382,6 +384,9 @@ pub struct Reader {
 	compressed: bool,
 	/// Next remote backend to try.
 	remote:     usize,
+	/// The page was refused: remote readers that do not read refusals are
+	/// skipped.
+	refused:    bool,
 	notes:      Vec<String>,
 	pending:    Pending,
 	context:    sites::Context,
@@ -415,6 +420,7 @@ impl Reader {
 			probed: false,
 			compressed: false,
 			remote: 0,
+			refused: false,
 			notes: Vec::new(),
 			pending: Pending::Idle,
 			context,
@@ -1198,6 +1204,9 @@ impl Reader {
 		while let Some(backend) = self.options.remote.get(self.remote) {
 			let index = self.remote;
 			self.remote += 1;
+			if self.refused && !backend.kind.reads_refusals() {
+				continue;
+			}
 			if let Some(request) = remote::request(backend, &url) {
 				self.pending =
 					Pending::Remote { backend: index, url, fallback: Box::new(fallback), reason };
@@ -1282,11 +1291,24 @@ impl Reader {
 			|| status == 0
 			|| BLOCKED_STATUSES.contains(&status)
 			|| BROWSE_STATUSES.contains(&status);
-		// Remote readers only get a page whose wall served a challenge: a refusal
-		// stays private.
+		// Remote readers get a page whose wall served a challenge. A refusal
+		// goes only to a reader that reads refusals (a hosted browser the user
+		// set up); the text readers never see it.
+		let refusal =
+			!(200..300).contains(&status) && (wall.is_some() || BLOCKED_STATUSES.contains(&status));
 		let remote = match &wall {
-			Some(name) if (200..300).contains(&status) && !self.options.raw => {
+			_ if self.options.raw => None,
+			Some(name) if (200..300).contains(&status) => {
 				Some(format!("Direct fetch was stopped by bot protection ({name}, HTTP {status})"))
+			},
+			_ if refusal && self.options.remote.iter().any(|b| b.kind.reads_refusals()) => {
+				self.refused = true;
+				Some(match &wall {
+					Some(name) => {
+						format!("Direct fetch was refused by bot protection ({name}, HTTP {status})")
+					},
+					None => format!("Direct fetch was refused (HTTP {status})"),
+				})
 			},
 			_ => None,
 		};
@@ -2213,6 +2235,75 @@ mod tests {
 		let refused = pump(jina(), "https://x.test/q/1", |_| cloudflare(), no_browser);
 		assert!(matches!(refused.output, Output::Failed { status: 403, .. }));
 		assert!(!refused.purposes().contains(&Purpose::Remote));
+	}
+
+	fn steel() -> Options {
+		let mut options = jina();
+		options.remote.push(remote::Backend {
+			kind:     remote::Kind::Steel,
+			api_key:  Some("k".to_owned()),
+			base_url: None,
+		});
+		options
+	}
+
+	const STEEL_POST: &str = "{\"content\":{\"markdown\":\"# Results for milk\\n\\nWhole milk 2 \
+	                          pints, semi-skimmed milk 4 pints, skimmed milk 1 pint, oat drink 1 \
+	                          litre, lactose-free milk 1 \
+	                          litre.\"},\"metadata\":{\"statusCode\":200}}";
+
+	#[test]
+	fn a_refusal_goes_only_to_a_refusal_reader_after_the_browser() {
+		let run = pump(
+			Options { browser: true, ..steel() },
+			"https://shop.test/search?q=milk",
+			|request| match request.purpose {
+				Purpose::Remote => response(200, "application/json", STEEL_POST),
+				_ => response(403, "text/html", "<html><body>Access Denied</body></html>"),
+			},
+			|_| response(403, "text/html", "<html><body>Access Denied</body></html>"),
+		);
+		let page = run.page();
+		assert_eq!(page.strategy, "steel");
+		assert!(page.content.starts_with("# Results for milk"));
+		assert!(
+			page
+				.notes
+				.iter()
+				.any(|n| n == "Direct fetch was refused (HTTP 403); read through steel")
+		);
+		assert_eq!(run.browsed, ["https://shop.test/search?q=milk"]);
+		// Jina never sees the refused URL; Steel is the only remote request.
+		let remote: Vec<&str> = run
+			.requests
+			.iter()
+			.filter(|r| r.0 == Purpose::Remote)
+			.map(|r| r.1.as_str())
+			.collect();
+		assert_eq!(remote, ["https://api.steel.dev/v1/scrape"]);
+
+		let failed = pump(
+			steel(),
+			"https://x.test/q/1",
+			|request| match request.purpose {
+				Purpose::Remote => response(500, "application/json", "{\"message\":\"x\"}"),
+				_ => cloudflare(),
+			},
+			no_browser,
+		);
+		let Output::Failed { status, notes, .. } = &failed.output else {
+			panic!("expected failure, got {:?}", failed.output);
+		};
+		assert_eq!(*status, 403);
+		assert!(
+			notes
+				.iter()
+				.any(|n| n == "No remote reader returned the page")
+		);
+
+		let raw =
+			pump(Options { raw: true, ..steel() }, "https://x.test/q/1", |_| cloudflare(), no_browser);
+		assert!(!raw.purposes().contains(&Purpose::Remote));
 	}
 
 	#[test]

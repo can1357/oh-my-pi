@@ -213,15 +213,21 @@ async function remoteReaderOptions(settings: Settings) {
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
-	const [parallelKey, firecrawlKey, jinaCredential] = await Promise.all([
+	const [parallelKey, firecrawlKey, jinaCredential, steelCredential] = await Promise.all([
 		findParallelApiKey(storage),
 		findFirecrawlApiKey(storage),
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
+		findCredential(storage, getEnvApiKey("steel"), "steel"),
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	// Steel is a hosted browser: the only reader that also gets pages the site refused.
+	// A self-hosted Steel Browser (`STEEL_BASE_URL`) needs no key.
+	const steelKey = steelCredential?.trim() || undefined;
+	const steelBaseUrl = process.env.STEEL_BASE_URL?.trim() || undefined;
+	if (steelKey || steelBaseUrl) remote.push({ kind: "steel", apiKey: steelKey, baseUrl: steelBaseUrl });
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
