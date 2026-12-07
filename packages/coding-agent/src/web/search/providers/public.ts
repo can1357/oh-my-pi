@@ -189,6 +189,10 @@ export class PublicWebProvider extends KeylessSearchProvider {
 		return false;
 	}
 
+	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
+		return true;
+	}
+
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchPublicWeb(params);
 	}

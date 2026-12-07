@@ -131,11 +131,7 @@ export abstract class SearchProvider {
 
 /** Base class for search providers that require no API key or user credential. */
 export abstract class KeylessSearchProvider extends SearchProvider {
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
+	isAvailable(_authStorage?: AuthStorage): boolean {
 		return true;
 	}
 
