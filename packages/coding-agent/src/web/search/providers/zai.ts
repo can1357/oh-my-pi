@@ -1,15 +1,26 @@
 /**
- * Z.AI Web Search Provider
+ * Z.AI Web Search Providers
  *
- * Calls Z.AI's remote MCP server (`webSearchPrime`) and adapts results into
- * the unified SearchResponse shape used by the web search tool.
+ * `ZaiProvider` (`web/zai`) calls Z.AI's remote MCP server (`webSearchPrime`);
+ * `ZaiGroundedProvider` (the `zai-api` grounding of Z.AI and Zhipu GLM models)
+ * calls the Web Search API on the selected model's own key and host. Both adapt
+ * results into the unified SearchResponse shape used by the web search tool.
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import {
+	type Api,
+	type ApiKey,
+	type AuthStorage,
+	type FetchImpl,
+	getEnvApiKey,
+	type Model,
+	withAuth,
+} from "@oh-my-pi/pi-ai";
+import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
+import { asRecord, isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax } from "../query";
-import { dateToAgeSeconds } from "../utils";
+import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
@@ -17,6 +28,10 @@ import { classifyProviderHttpError, withHardTimeout } from "./utils";
 const ZAI_MCP_URL = "https://api.z.ai/api/mcp/web_search_prime/mcp";
 const ZAI_TOOL_NAME = "web_search_prime";
 const DEFAULT_NUM_RESULTS = 10;
+/** Web Search API path on the selected model's host: https://docs.z.ai/api-reference/tools/web-search */
+const ZAI_WEB_SEARCH_PATH = "/api/paas/v4/web_search";
+/** Web Search API `count` ceiling on both hosts (`1-50`, default `10`). */
+const MAX_WEB_SEARCH_RESULTS = 50;
 
 /**
  * webSearchPrime exposes no native filter args (the Web Search API's
@@ -33,6 +48,12 @@ const ZAI_QUERY_SYNTAX: QuerySyntax = {
 	inUrl: true,
 	filetype: true,
 };
+
+/** `params.query` with its directives re-emitted in search-prime's inline operator syntax. */
+function zaiQuery(params: SearchParams): string {
+	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
+	return parsed.hasDirectives ? formatQuery(parsed, ZAI_QUERY_SYNTAX) : params.query;
+}
 
 export interface ZaiSearchParams {
 	query: string;
@@ -438,9 +459,8 @@ export class ZaiProvider extends SearchProvider {
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		const { fetch: fetchOverride } = params as ZaiProviderSearchParams;
-		const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 		return searchZai({
-			query: parsed.hasDirectives ? formatQuery(parsed, ZAI_QUERY_SYNTAX) : params.query,
+			query: zaiQuery(params),
 			num_results: params.numSearchResults ?? params.limit,
 			signal: params.signal,
 			timeoutMs: params.timeoutMs,
@@ -448,5 +468,97 @@ export class ZaiProvider extends SearchProvider {
 			sessionId: params.sessionId,
 			fetch: fetchOverride,
 		});
+	}
+}
+
+/**
+ * A failed Web Search API reply. Z.AI's envelope (`{"error":{"code":"1113","message":"…"}}`,
+ * https://docs.z.ai/api-reference/api-code) names the business reason (bad key, no balance,
+ * an expired or non-covering Coding Plan) that the status alone does not, so it is surfaced
+ * verbatim with the HTTP status: a 429 starts the chain's rate-limit cooldown.
+ */
+function webSearchApiError(status: number, body: string): SearchProviderError {
+	const error = asRecord(asRecord(tryParseJson(body))?.error);
+	const message = asString(error?.message);
+	if (message) {
+		const code = error?.code;
+		const suffix = typeof code === "string" || typeof code === "number" ? ` (code ${code})` : "";
+		return new SearchProviderError("zai-api", `Z.AI web search error ${status}${suffix}: ${message}`, status);
+	}
+	return (
+		classifyProviderHttpError("zai-api", status, body) ??
+		new SearchProviderError("zai-api", `Z.AI web search error ${status}: ${body}`, status)
+	);
+}
+
+/** Sources from a Web Search API reply: `search_result[]` items share the MCP tool's shape. */
+function parseWebSearchApiResponse(payload: unknown): SearchResponse {
+	const record = asRecord(payload);
+	if (!record || !Array.isArray(record.search_result)) {
+		throw new SearchProviderError("zai-api", "Z.AI web search returned no search_result array", 502);
+	}
+	return {
+		provider: "zai-api",
+		sources: toSources(record.search_result),
+		requestId: asString(record.request_id) ?? asString(record.id) ?? undefined,
+		usage: { searchRequests: 1 },
+		authMode: "api_key",
+	};
+}
+
+/**
+ * One Web Search API request on the selected model's key and host. `api.z.ai` runs
+ * `search-prime`; the mainland endpoint (open.bigmodel.cn) lists no `search-prime` and
+ * requires `search_intent`, so it runs its premium `search_pro` engine
+ * (https://docs.bigmodel.cn/api-reference/%E5%B7%A5%E5%85%B7-api/%E7%BD%91%E7%BB%9C%E6%90%9C%E7%B4%A2).
+ */
+async function searchZaiWebSearchApi(params: SearchParams): Promise<SearchResponse> {
+	const { model, modelRegistry } = params;
+	// `count` is an integer in 1..50; the tool schema allows any number.
+	const count = Math.floor(
+		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_WEB_SEARCH_RESULTS),
+	);
+	const query = zaiQuery(params);
+	const body = modelMatchesHost(model, "zhipu")
+		? { search_engine: "search_pro", search_query: query, search_intent: false, count }
+		: { search_engine: "search-prime", search_query: query, count };
+	const url = `${new URL(model.baseUrl).origin}${ZAI_WEB_SEARCH_PATH}`;
+	return withAuth(
+		modelRegistry.resolver(model, params.sessionId),
+		async apiKey => {
+			const configuredHeaders = await modelRegistry.resolveModelHeaders(model, params.signal);
+			const response = await (params.fetch ?? fetch)(url, {
+				method: "POST",
+				headers: { ...configuredHeaders, Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				signal: withHardTimeout(params.signal, params.timeoutMs),
+			});
+			const text = await response.text();
+			if (!response.ok) throw webSearchApiError(response.status, text);
+			return parseWebSearchApiResponse(tryParseJson(text));
+		},
+		{
+			signal: params.signal,
+			missingKeyMessage: `Z.AI credentials not found for selected provider "${model.provider}".`,
+			// Search entitlement can differ from chat on the same key: the standard endpoint bills a
+			// Compatible Coding Plan key to the account balance, not the plan
+			// (https://docs.z.ai/devpack/notice/api-key-management). A refusal here must not rotate
+			// away from, block, or retry past the session's chat credential.
+			isAuthError: () => false,
+		},
+	);
+}
+
+/** Grounding for Z.AI and Zhipu GLM models: the Web Search API on the model's own key and host. */
+export class ZaiGroundedProvider extends SearchProvider {
+	readonly id = "zai-api";
+	readonly label = "Z.AI API";
+
+	isAvailable(authStorage: AuthStorage, model?: Model<Api>): boolean {
+		return authStorage.keys.source(model?.provider ?? "zai") !== undefined;
+	}
+
+	search(params: SearchParams): Promise<SearchResponse> {
+		return searchZaiWebSearchApi(params);
 	}
 }

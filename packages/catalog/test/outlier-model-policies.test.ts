@@ -38,6 +38,8 @@ test("api-level kinds and chat providers' grounding capability", () => {
 		["xai", "openai-responses", "xai"],
 		["xai-oauth", "openai-responses", "xai"],
 		["openrouter", "openrouter", "openrouter"],
+		["zai", "anthropic-messages", "zai-api"],
+		["zhipu-coding-plan", "openai-completions", "zai-api"],
 	] as const;
 	for (const [provider, api, webSearch] of grounding) expect(probe(provider, api).webSearch).toBe(webSearch);
 	// OpenAI grounding excludes Realtime-only models from Responses web search.

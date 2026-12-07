@@ -66,6 +66,7 @@
 - Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
 - Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
 - Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
+- Added the `zai-api` web-search grounding to `zai` and `zhipu-coding-plan` models, so GLM sessions search through Z.AI's Web Search API ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
 

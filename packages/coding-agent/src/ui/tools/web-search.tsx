@@ -101,6 +101,7 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
 	kagi: "Kagi",
 	jina: "Jina",
 	tavily: "Tavily",
+	"zai-api": "Z.AI",
 };
 
 const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API", oauth: "OAuth" };

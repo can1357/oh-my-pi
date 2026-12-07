@@ -4,6 +4,8 @@ provider "zai" {
 	default-model "glm-5.3"
 	env "ZAI_API_KEY"
 	discovery label="zAI"
+	// Z.AI's Web Search API (`/api/paas/v4/web_search`) on the model's own key and host.
+	web-search "zai-api"
 
 	// Seed GLM-5.3 because it is live on the Anthropic and coding endpoints but
 	// not yet advertised in `/v1/models`, which still tops out at glm-5.2. The
