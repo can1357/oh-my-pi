@@ -4797,27 +4797,33 @@ function labelLines(names: readonly string[], wrap: boolean): string[][] {
  * that balances the lines best, the second clipped if still too long. A
  * name with no such break clips on one line.
  * Category names ({@link labelLines}) and column headings
- * ({@link wrapHeader}) wrap through it.
+ * ({@link wrapHeader}) wrap through it. With `fitWords`, split only at spaces
+ * and use the provided fitter for an overlong token or line.
  */
-function wrapLabel(name: string, width: number, size: number, fit = fitText): string[] {
+function wrapLabel(name: string, width: number, size: number, fitWords?: typeof fitText): string[] {
+	const fit = fitWords ?? fitText;
 	let best: { lines: string[]; cost: number } | undefined;
 	let aside: { lines: string[]; cost: number } | undefined;
 	for (let at = 1; at < name.length; at++) {
 		const [before, after] = [name[at - 1]!, name[at]!];
 		const space = before === " ";
-		const camel = /[a-z]/.test(before) && /[A-Z]/.test(after);
-		if (!space && !camel && !"/._-,:+".includes(before) && after !== "(") continue;
+		if (!space) {
+			if (fitWords) continue;
+			const camel = /[a-z]/.test(before) && /[A-Z]/.test(after);
+			if (!camel && !"/._-,:+".includes(before) && after !== "(") continue;
+		}
 		const first = name.slice(0, at).trimEnd();
 		const second = name.slice(at).trimStart();
 		const firstWidth = measure(first, size);
-		if (!first || !second || firstWidth > width) continue;
+		if (!first || !second || (firstWidth > width && (!fitWords || first.includes(" ")))) continue;
 		// The longer line sets the cost (a first line filled as far as it goes where the rest overflows anyway);
 		// a break inside an identifier costs a little, so words part at spaces where they can.
 		const secondWidth = measure(second, size);
 		const cost = Math.max(firstWidth, secondWidth) + (space ? 0 : 8);
 		if (second.startsWith("(") && secondWidth <= width && (!aside || cost < aside.cost))
 			aside = { lines: [first, second], cost };
-		if (!best || cost < best.cost) best = { lines: [first, fit(second, width, size)], cost };
+		if (!best || cost < best.cost)
+			best = { lines: [firstWidth <= width ? first : fit(first, width, size), fit(second, width, size)], cost };
 	}
 	return (aside ?? best)?.lines ?? [fit(name, width, size)];
 }
@@ -5024,7 +5030,9 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 	const matrix = matrixColumns(spec).reduce((sum, column) => sum + column.width, 0);
 	const budget = Math.max(0, Math.min(MAX_LABEL_COLUMN, maxWidth) - badges - matrix);
 	const gap = groups ? Math.min(LABEL_GAP, budget) : 0;
-	const lines = categoryLines(spec);
+	const scorecard = spec.kind === "scorecard";
+	const names = scorecard ? (groups ? groups.flatMap(group => group.members) : spec.categories) : undefined;
+	const lines = names ? names.map(name => [name]) : categoryLines(spec);
 	const sizeAt = (at: number) =>
 		(lines[at]!.length > 1 ? WRAP_SIZE : LABEL_SIZE) * (strong.has(at) ? SEMIBOLD_WIDTH : 1);
 	let widest = 0;
@@ -5033,7 +5041,6 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 		for (const line of name) widest = Math.max(widest, measure(line, size));
 	}
 
-	const scorecard = spec.kind === "scorecard";
 	const headNames = groups?.map(group => group.name) ?? [];
 	const clipped = groups && !scorecard ? clipNames(headNames, groupChars(groups)) : headNames;
 	let heads = clipped.map(name => [name]);
@@ -5057,7 +5064,6 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 		const memberRoom = budget - gap - headWidth;
 		if (widest > memberRoom) {
 			widest = 0;
-			const names = scorecard ? (groups ? groups.flatMap(group => group.members) : spec.categories) : undefined;
 			for (const [at, name] of lines.entries()) {
 				if (names) {
 					const fitted = scorecardLabel(names[at]!, memberRoom, strong.has(at));
@@ -5093,15 +5099,20 @@ function scorecardLabel(name: string, width: number, bold: boolean): string[] {
 	const fit = (content: string, room: number, size: number): string => {
 		if (measure(content, size) <= room) return content;
 		const tail = /\s(\S+)$/.exec(content)?.[1];
-		for (let chars = content.length - 1; chars >= 7; chars--) {
-			const both = clipMiddle(content, chars);
-			if ((!tail || both.endsWith(tail)) && measure(both, size) <= room) return both;
-		}
 		if (tail) {
+			for (let chars = content.length - 1; chars >= 7; chars--) {
+				const both = clipMiddle(content, chars);
+				if (both.endsWith(tail) && measure(both, size) <= room) return both;
+			}
 			if (measure(`… ${tail}`, size) <= room) return `… ${tail}`;
 			if (measure(tail, size) <= room) return tail;
 		}
-		return fitCategoryText(content, room, size);
+		const token = tail ?? content;
+		for (let chars = token.length - 1; chars >= 3; chars--) {
+			const both = clipMiddle(token, chars);
+			if (measure(both, size) <= room) return both;
+		}
+		return room >= size ? "…" : "";
 	};
 	const lines = wrapLabel(name, width, WRAP_SIZE * weight, fit);
 	return lines.length > 1 ? lines : [fit(name, width, LABEL_SIZE * weight)];
