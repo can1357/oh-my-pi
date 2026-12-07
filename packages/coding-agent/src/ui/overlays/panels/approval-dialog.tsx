@@ -138,7 +138,10 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const drafting = () => options.draft?.hasDraft() ?? false;
 	const strict = options.strictKeys === true;
 	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
-	const current = () => (drafting() && !strict ? "deny" : selected());
+	// Navigating while drafting lifts that: the highlight follows the selection and
+	// Enter confirms it, so arrows reach the choices instead of a forced deny.
+	const navigated = signal(false);
+	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -167,6 +170,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const move = (delta: number) => {
 		const at = ids.indexOf(untrack(selected));
 		selected.set(ids[(at + delta + ids.length) % ids.length]!);
+		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
@@ -237,7 +241,24 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (draft && editing) {
+					// Select up/down still reach the choices while editing: an in-flight
+					// draft must not trap the highlight on deny (custom bindings honored).
+					// Strict keeps the arrows as the draft's, like every other key.
+					if (!strict && bindings.matches(key, "tui.select.up")) {
+						move(-1);
+						return true;
+					}
+					if (bindings.matches(key, "tui.select.down")) {
+						move(1);
+						return true;
+					}
 					// Strict: Enter never sends the draft, which would deny this call.
+					if (navigated() && !strict && bindings.matches(key, "tui.input.submit")) {
+						// Back on Deny the highlight means the draft again: submit steers.
+						if (untrack(selected) === "deny") draft.handleInput(key);
+						else if (armed()) choose(untrack(selected));
+						return true;
+					}
 					if (!(strict && bindings.matches(key, "tui.input.submit"))) draft.handleInput(key);
 					return true;
 				}
