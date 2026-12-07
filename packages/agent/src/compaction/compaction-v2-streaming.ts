@@ -13,6 +13,7 @@ import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/provi
 import {
 	applyCodexResponsesLiteShape,
 	moveCodexInstructionsToInput,
+	resolveCodexResponsesLite,
 	withCodexRoutingFieldsFirst,
 } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type {
@@ -206,6 +207,15 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 }
 
 /**
+ * Whether compaction to `model` takes the Responses Lite shape. It follows the
+ * normal Codex turn, not the model's discovered `useResponsesLite` flag: the
+ * backend caches the two requests together only when their shapes match.
+ */
+export function compactionUsesResponsesLite(model: Model): boolean {
+	return model.api === "openai-codex-responses" && resolveCodexResponsesLite();
+}
+
+/**
  * Build a V2 streaming compaction request from the body a normal turn sends
  * for the same context, so the request shares that turn's cached prefix. The
  * Codex compaction wire contract is applied on every adapter: top-level
@@ -224,7 +234,7 @@ export function buildCompactionV2Request(
 	},
 ): CompactionV2Request {
 	const body: OpenAICodexCompactionBody = { ...turnBody };
-	if (model.useResponsesLite) {
+	if (compactionUsesResponsesLite(model)) {
 		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
 		body.reasoning = { ...reasoning, context: "all_turns" };
 		const include = Array.isArray(body.include) ? body.include : [];
@@ -385,7 +395,7 @@ async function attemptCompactionV2Streaming(
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
-			responsesLite: model.useResponsesLite,
+			responsesLite: compactionUsesResponsesLite(model),
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -478,7 +488,7 @@ function buildCompactionV2Headers(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 		headers[OPENAI_HEADERS.CODEX_BETA_FEATURES] = OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2;
 		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.body.model, undefined);
-		if (model.useResponsesLite) {
+		if (compactionUsesResponsesLite(model)) {
 			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 		}
 	}
