@@ -10,7 +10,7 @@
 import { sleepUntil, tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
-import { clampNumResults, dateToAgeSeconds } from "../utils";
+import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, normalizeSearchText, readLimitedText, siteHosts, withHardTimeout } from "./utils";
@@ -22,6 +22,8 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
 /** GDELT answers 429 to clients sending more than one request every five seconds. */
 const MIN_REQUEST_INTERVAL_MS = 5_000;
+/** Longest a search waits for its turn behind other searches before it reports a saturated queue. */
+const MAX_QUEUE_WAIT_MS = 30_000;
 
 /**
  * `timespan` per `recency`. The DOC API searches a rolling three-month window,
@@ -90,7 +92,10 @@ function gdeltQuery(parsed: StructuredQuery): string {
 	const domains = siteHosts(parsed.sites).map(host => `domain:${host}`);
 	if (domains.length > 1) parts.push(`(${domains.join(" OR ")})`);
 	else parts.push(...domains);
-	parts.push(...siteHosts(parsed.excludedSites).map(host => `-domain:${host}`));
+	// A path-qualified exclusion (`-site:example.com/sports`) would drop the whole
+	// domain upstream; the central URL post-filter enforces those instead.
+	const excluded = parsed.excludedSites.filter(site => !site.includes("/"));
+	parts.push(...siteHosts(excluded).map(host => `-domain:${host}`));
 	return parts.join(" ").trim();
 }
 
@@ -121,27 +126,34 @@ function seenDateIso(seendate: string | null | undefined): string | undefined {
 	return `${year}-${month}-${day}T${hour}:${minute}:${second}Z`;
 }
 
+/**
+ * `seendate` is when GDELT first crawled the article, not when it was published,
+ * so it goes into the snippet as "first seen" instead of the publication fields
+ * that age display and date constraints read.
+ */
 function toSource(article: GdeltArticle): SearchSource | undefined {
-	if (!article.url) return undefined;
-	const publishedDate = seenDateIso(article.seendate);
-	const origin = [article.domain, article.sourcecountry, article.language].filter(Boolean).join(" · ");
+	if (typeof article.url !== "string" || !article.url) return undefined;
+	const seen = seenDateIso(article.seendate);
+	const origin = [article.domain, article.sourcecountry, article.language, seen && `first seen ${seen}`]
+		.filter(Boolean)
+		.join(" · ");
 	return {
 		title: normalizeSearchText(article.title) ?? article.url,
 		url: article.url,
 		snippet: origin || undefined,
-		publishedDate,
-		ageSeconds: dateToAgeSeconds(publishedDate),
 	};
 }
 
 /**
  * Search worldwide news articles through the GDELT DOC 2.0 API, ranked by
- * relevance blended with recency.
+ * `HybridRel`: textual relevance blended with outlet popularity.
  *
  * # Errors
  * {@link SearchProviderError} on a non-2xx response, a rejected query (GDELT
- * answers those with a 200 plain-text message), or an unparsable body;
- * transport failures and timeouts propagate from `fetch`.
+ * answers those with a 200 plain-text message, reported as 400), a malformed
+ * reply (502), or a search that waited {@link MAX_QUEUE_WAIT_MS} for its turn
+ * behind other searches (429); transport failures and timeouts propagate from
+ * `fetch`.
  */
 export async function searchGdelt(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -159,11 +171,22 @@ export async function searchGdelt(params: SearchParams): Promise<SearchResponse>
 		...windowParams(parsed, params.recency),
 	});
 
-	const signal = withHardTimeout(params.signal, params.timeoutMs);
-	await claimRequestSlot(signal);
+	// The process-wide queue gets its own budget, so a search queued behind
+	// others still gets the full transport timeout once it is dispatched.
+	try {
+		const queueTimeout = AbortSignal.timeout(MAX_QUEUE_WAIT_MS);
+		await claimRequestSlot(params.signal ? AbortSignal.any([params.signal, queueTimeout]) : queueTimeout);
+	} catch (error) {
+		if (params.signal?.aborted) throw error;
+		throw new SearchProviderError(
+			"gdelt",
+			`GDELT request queue is saturated: other searches held the one-request-per-5-seconds slot for ${MAX_QUEUE_WAIT_MS / 1000}s.`,
+			429,
+		);
+	}
 	const response = await (params.fetch ?? fetch)(`${GDELT_DOC_URL}?${search}`, {
 		headers: { Accept: "application/json" },
-		signal,
+		signal: withHardTimeout(params.signal, params.timeoutMs),
 	});
 	if (!response.ok) {
 		const errorText = await readLimitedText(response, "gdelt", MAX_ERROR_BYTES, true);
@@ -176,17 +199,25 @@ export async function searchGdelt(params: SearchParams): Promise<SearchResponse>
 		);
 	}
 	const body = await readLimitedText(response, "gdelt", MAX_RESPONSE_BYTES);
-	const data = tryParseJson<{ articles?: GdeltArticle[] | null }>(body);
-	if (!data) {
-		// Query errors ("The specified phrase is too short", an out-of-window date) arrive as 200 text.
+	const data = tryParseJson<unknown>(body);
+	if (data === undefined || data === null) {
+		// Query errors ("The specified phrase is too short", an out-of-window date)
+		// arrive as 200 plain text; anything that starts like JSON is a broken reply.
 		const message = normalizeSearchText(body.slice(0, MAX_ERROR_BYTES));
-		throw new SearchProviderError(
-			"gdelt",
-			message ? `GDELT rejected the query: ${message}` : "GDELT search returned invalid JSON",
-			message ? 400 : 502,
-		);
+		if (message && !/^[{[]/.test(message)) {
+			throw new SearchProviderError("gdelt", `GDELT rejected the query: ${message}`, 400);
+		}
+		throw new SearchProviderError("gdelt", "GDELT search returned invalid JSON", 502);
 	}
-	const sources = (data.articles ?? []).flatMap(article => toSource(article) ?? []).slice(0, count);
+	if (typeof data !== "object" || data === null || Array.isArray(data)) {
+		throw new SearchProviderError("gdelt", "GDELT search returned an unexpected reply", 502);
+	}
+	// An empty result is `{}`; anything else must be a list of article objects.
+	const articles = "articles" in data ? data.articles : [];
+	if (!Array.isArray(articles) || !articles.every(article => typeof article === "object" && article !== null)) {
+		throw new SearchProviderError("gdelt", "GDELT search returned malformed articles", 502);
+	}
+	const sources = (articles as GdeltArticle[]).flatMap(article => toSource(article) ?? []).slice(0, count);
 	return { provider: "gdelt", sources };
 }
 

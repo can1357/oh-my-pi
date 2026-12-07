@@ -58,7 +58,7 @@ describe("GDELT search provider", () => {
 
 		await searchGdelt({
 			...makeParams(
-				'"rate cut" (ecb OR fed) -crypto intitle:inflation site:reuters.com site:apnews.com/hub -site:example.com after:2026-11-01 before:2026-11-08',
+				'"rate cut" (ecb OR fed) -crypto intitle:inflation site:reuters.com site:apnews.com/hub -site:example.com -site:ft.com/sports after:2026-11-01 before:2026-11-08',
 				capture.fetchMock,
 			),
 			recency: "day",
@@ -112,7 +112,7 @@ describe("GDELT search provider", () => {
 		expect(capture.urls).toHaveLength(0);
 	});
 
-	it("maps articles to sources with the crawl time and origin, skipping articles without a URL", async () => {
+	it("maps articles to sources with origin and first-seen time, skipping articles without a URL", async () => {
 		const capture = captureFetch({
 			articles: [
 				{
@@ -135,11 +135,12 @@ describe("GDELT search provider", () => {
 			{
 				title: "ECB cuts rates",
 				url: "https://www.reuters.com/markets/ecb-cut",
-				snippet: "reuters.com · United States · English",
-				publishedDate: "2026-12-06T14:30:00Z",
+				snippet: "reuters.com · United States · English · first seen 2026-12-06T14:30:00Z",
 			},
-			{ title: "https://example.org/untitled", url: "https://example.org/untitled", publishedDate: undefined },
+			{ title: "https://example.org/untitled", url: "https://example.org/untitled", snippet: undefined },
 		]);
+		// Crawl time is not publication time: age display and date constraints must not read it.
+		expect(result.sources[0]).not.toHaveProperty("publishedDate");
 	});
 
 	it("reports GDELT's plain-text query rejection as a 400", async () => {
@@ -150,6 +151,19 @@ describe("GDELT search provider", () => {
 		expect(error).toBeInstanceOf(SearchProviderError);
 		expect(error).toMatchObject({ provider: "gdelt", status: 400 });
 		expect(error.message).toContain("The specified phrase is too short.");
+	});
+
+	it.each([
+		["a truncated JSON body", '{"articles":[{"url":"https://example.org/a"'],
+		["articles that are not a list", { articles: {} }],
+		["a null article", { articles: [null] }],
+	])("reports %s as a malformed 502 reply", async (_name, body) => {
+		const capture = captureFetch(body);
+
+		await expect(searchGdelt(makeParams("ukraine", capture.fetchMock))).rejects.toMatchObject({
+			provider: "gdelt",
+			status: 502,
+		});
 	});
 
 	it("reports the five-second throttle as a 429", async () => {
