@@ -2,11 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Fixed
 
 - Fixed `antigravity-cli` tearing down its live conversation and replaying full history whenever provider image-budget clamping omits an older image `agy` already received ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf))
 - Switching from Cursor (`cursor-agent`) back to a Claude target no longer replays Cursor's unsigned Claude thinking as an invalid `signature: ""` block or demoted assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
 - Idle `agy acp` subprocesses no longer accumulate in `providerSessionState` until multi-GB RAM exhaustion: an idle, turn-free Antigravity CLI host stops its ACP process after 10 minutes and reloads the on-disk conversation on the next turn; account rotation evicts the previous account's host for the same session, and abandoned tool boundaries are force-retired after 30 minutes ([#21757](https://github.com/can1357/oh-my-pi/issues/21757))
+- Judgment question ids named `__proto__` are kept in judgment requests and answers instead of being dropped ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.7] - 2026-12-06
 
@@ -81,7 +86,6 @@
 - Thinking-off requests for chat-completions models marked `thinking.dialectUnverified` probe the off encodings concurrently: the resolved one, `reasoning_effort: "none"`, `chat_template_kwargs` `thinking`/`enable_thinking` false, top-level `enable_thinking: false`, and `reasoning: { enabled: false }`. The first encoding that is accepted without reasoning is cached and sent. Effort requests probe the on format within the model's known levels. Requests with `forceReasoningOff` never probe and use only cached results.
 - Export `ToolEffect` and `effectWaitsFor` so callers can determine which earlier tool calls in the same message must finish before a call can run.
 - `usage.reports()` now estimates quota status for providers without a usage endpoint. Accounts that hit a usage limit are shown as exhausted until the provider’s stated reset time; other accounts are shown at 0% used while a sibling account is blocked.
-- Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 
@@ -101,7 +105,6 @@
 - GitHub Copilot’s Gemini models now preserve reasoning state across tool calls ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
 - Responses requests routed through Bedrock gateways now recover from encrypted reasoning account or provider mismatches by retrying once without the rejected reasoning ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
 - `auth.accountPolicies[].reservePct` now protects Extra Usage on usage-billed Anthropic Enterprise and Team seats. Sessions switch to a sibling account when the reserve threshold is reached and skip accounts with exhausted Extra Usage before sending a request ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
-- Judgment question ids named `__proto__` are kept in judgment requests and answers instead of being dropped ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926))
 - With an updated auth broker, a failed OAuth refresh no longer disables an account whose credentials another session has already rotated, even if the client hasn’t received the update. Older brokers still disable the account in this case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
 - Workers AI System One decision models such as Clef no longer require `CLOUDFLARE_ACCOUNT_ID` when the configured base URL has no `<account>` placeholder, and can read unwrapped System One responses from proxies ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
 - Antigravity CLI sessions now keep the active conversation when stale or uneventful tool results are pruned, preventing history replay from truncating the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
