@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 - Fixed `edit` calls in other harnesses' replace shapes (`edits: [{oldText, newText}]`, also JSON-encoded, or flat `old_str`/`new_str`) failing validation in every edit mode: they now apply as replacements, a multi-line patch sent in the `i` field runs as the edit, and a call's `path` is no longer taken for the hashline patch ([#22068](https://github.com/can1357/oh-my-pi/pull/22068) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `read`, `grep` and `web_search` calls that put their argument in the intent field `i` failing validation: a call missing `path` whose `i` is one token naming an existing file (selector allowed) reads it, and a call missing `pattern` whose `i` is one token searches for it. A call missing `query` that sends no field `web_search` doesn't declare searches for its `i`, unless `i` opens like an intent ("Searching …") or `PI_INTENT_PROMPT`/`PI_INTENT_DESC` replace the intent wording. An intent sentence or a field name in `i` is never used as the argument; such a call still fails, naming the missing field ([#22090](https://github.com/can1357/oh-my-pi/pull/22090) by [@abilliontokens](https://github.com/abilliontokens))
 
