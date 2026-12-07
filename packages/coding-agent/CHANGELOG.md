@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash `pgrep -f`, `pkill -f` and `pidwait -f` match a process with no command line, such as a zombie, by its name as the system tools do: `[name]` on Linux (`[name] <defunct>` for a zombie), which `pgrep -a` prints, and the kernel name on macOS, which `pgrep -lf` prints ([#21335](https://github.com/can1357/oh-my-pi/pull/21335) by [@sjawhar](https://github.com/sjawhar))
 ### Added
 
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
