@@ -11,6 +11,7 @@ test.each([
 	["local", "phonon-31m", "tts"],
 	["local", "fluid-speech-pro", "stt"],
 	["local", "parakeet-tdt-0.6b-v2", "stt"],
+	["local", "gigaam-multilingual-v2", "stt"],
 	["local", "nemotron-streaming-en-0.6b", "stt"],
 	["local", "whisper-large-v3-turbo", "stt"],
 	["local", "lfm2.5-230m", "tiny"],

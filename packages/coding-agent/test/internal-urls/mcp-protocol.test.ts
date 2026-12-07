@@ -90,11 +90,26 @@ describe("McpProtocolHandler", () => {
 		await expect(router.resolve("mcp://test://resource")).rejects.toThrow("No MCP manager");
 	});
 
-	it("requires resource URI in mcp URL", async () => {
-		const manager = createMockManager({ servers: ["server-a"] });
+	it("lists every connected server's resources and templates for a bare mcp:// once their catalogs load", async () => {
+		const resources = new Map<string, Catalog>();
+		const manager = createMockManager({
+			servers: ["docs", "items"],
+			resources,
+			ensureResources: async name => {
+				resources.set(
+					name,
+					name === "docs"
+						? catalog(["docs://guide.md"])
+						: catalog(["example://items/open"], ["example://items/{id}"]),
+				);
+			},
+		});
 		MCPManager.setInstance(manager);
-		const router = InternalUrlRouter.instance();
-		await expect(router.resolve("mcp://")).rejects.toThrow("mcp:// URL requires a resource URI");
+
+		const output = readText(await read("mcp://"));
+		expect(output).toContain("docs://guide.md (docs)");
+		expect(output).toContain("example://items/open (items)");
+		expect(output).toContain("example://items/{id} (items, template)");
 	});
 
 	it("returns error listing available resources when no server matches", async () => {

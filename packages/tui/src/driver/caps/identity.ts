@@ -120,13 +120,15 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	iterm2: profile("iterm2", "iterm", true, true, true, "osc9", { emojiVs16: "narrow", styledUnderlines: true }),
 	vscode: profile("vscode", null, true, true, true, "bell", { emojiVs16: "narrow" }),
 	alacritty: profile("alacritty", null, true, true, true, "bell", { emojiVs16: "narrow" }),
-	// Warp: Kitty graphics (macOS/Linux), no OSC 8; sync output left to the DECRQM probe.
-	warp: profile("warp", "kitty", true, false, false, "osc9", { jamoWidth: 1 }),
+	// Warp: images via iTerm2 protocol — its Kitty renderer ignores source
+	// rectangles (warpdotdev/warp#16424), squashing sliced placements into
+	// full-image strips. No OSC 8; sync output left to the DECRQM probe.
+	warp: profile("warp", "iterm", true, false, false, "osc9", { jamoWidth: 1 }),
 	orca: profile("orca", null, true, false, false, "bell", { jamoWidth: 2 }),
 	otty: profile("otty", "kitty", true, true, false, "osc99"),
 	// rio parses OSC 9/777, but Windows silently drops its unpackaged toast; BEL keeps the D-Bus fallback on Linux.
 	rio: profile("rio", "kitty", true, true, false, "bell", { emojiVs16: "wide" }),
-	rex: profile("rex", "kitty", true, true, false, "bell"),
+	rex: profile("rex", "kitty", true, true, false, "osc9", { styledUnderlines: true }),
 	tern: profile("tern", "kitty", true, true, true, "osc99"),
 	// Built on libghostty: wide jamo; clears OSC 9;4 progress after 15 s without an update.
 	monstar: profile("monstar", "kitty", true, true, true, "osc9", {
@@ -155,6 +157,7 @@ const PROGRAM_IDS: Readonly<Record<string, TerminalId>> = {
 	tern: "tern",
 	monstar: "monstar",
 	rex: "rex",
+	zed: "alacritty",
 	"xterm-kitty": "kitty",
 	"xterm-ghostty": "ghostty",
 	"xterm-rex": "rex",
@@ -167,20 +170,31 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 }
 
 /**
- * Detect the emulator from `env`. Emulator-specific markers win, then
- * `TERM_PROGRAM`, the iTerm2 marker forwarded over SSH (`LC_TERMINAL`), the
- * attached tmux client (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and
+ * Detect the emulator from `env`. Kitty and Alacritty set no `TERM_PROGRAM` of
+ * their own, so one started from another emulator's shell still carries that
+ * emulator's: their marker wins when their own `TERM` (`xterm-kitty`,
+ * `alacritty`, which an emulator started from them overwrites) is set beside
+ * it. Then a known `TERM_PROGRAM`, set by the emulator that owns the PTY,
+ * outranks the other emulator markers, which leak into apps launched from that
+ * emulator's shell. An unrecognized `TERM_PROGRAM` outside a multiplexer means
+ * an unknown emulator owns the PTY, so those markers are ignored; otherwise
+ * they come next. Then the iTerm2 marker forwarded over SSH (`LC_TERMINAL`),
+ * the attached tmux client (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and
  * finally the `COLORTERM` true-color fallback.
  */
 export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = []): TerminalId {
-	if (env.KITTY_WINDOW_ID) return "kitty";
-	if (env.GHOSTTY_RESOURCES_DIR) return "ghostty";
-	if (env.WEZTERM_PANE) return "wezterm";
-	if (env.ITERM_SESSION_ID) return "iterm2";
-	if (env.VSCODE_PID) return "vscode";
-	if (env.ALACRITTY_WINDOW_ID) return "alacritty";
+	if (env.KITTY_WINDOW_ID && env.TERM === "xterm-kitty") return "kitty";
+	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
 	const program = terminalIdFromProgram(env.TERM_PROGRAM);
 	if (program) return program;
+	if (!env.TERM_PROGRAM || classifyMultiplexer(env) !== null) {
+		if (env.KITTY_WINDOW_ID) return "kitty";
+		if (env.GHOSTTY_RESOURCES_DIR) return "ghostty";
+		if (env.WEZTERM_PANE) return "wezterm";
+		if (env.ITERM_SESSION_ID) return "iterm2";
+		if (env.VSCODE_PID) return "vscode";
+		if (env.ALACRITTY_WINDOW_ID) return "alacritty";
+	}
 	if (isWindowsTerminal(env)) return "windowsTerminal";
 	// iTerm2 forwards LC_TERMINAL over SSH; inside a multiplexer its OSC 1337 has no passthrough.
 	if (env.LC_TERMINAL?.toLowerCase() === "iterm2" && !insideMultiplexer(env)) return "iterm2";

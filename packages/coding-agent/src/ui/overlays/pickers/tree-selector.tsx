@@ -7,6 +7,7 @@
  * Shift+L labels it (the label editor takes the preview pane).
  */
 import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -25,6 +26,9 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
+import { sessionConversationTree } from "../../../session/conversation-tree";
+import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
+import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
 import { fuzzyMatch } from "../../../utils/fuzzy";
 import { replaceTabs } from "../../../utils/text-width";
@@ -36,10 +40,6 @@ import { matchesAppInterrupt, matchesSelectCancel, selectKeyId } from "../../../
 import { collectBlocks, type Target, targetCopy, turnPreview } from "./copy-selector";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { confirmKbd } from "../../keys/hints";
-
-/** Session-tree display filters. */
-export const TREE_FILTER_MODES = ["default", "no-tools", "user-only", "labeled-only", "all"] as const;
-export type TreeFilterMode = (typeof TREE_FILTER_MODES)[number];
 
 /** A persisted session entry as the tree shows it. */
 export type SessionTreeEntry = { id: string; parentId: string | null } & (
@@ -77,6 +77,7 @@ export interface TreeSelectorProps {
 }
 
 const FILTER_TABS = [
+	{ id: "branches", label: "Branches" },
 	{ id: "default", label: "Default" },
 	{ id: "no-tools", label: "No tools" },
 	{ id: "user-only", label: "User only" },
@@ -84,12 +85,14 @@ const FILTER_TABS = [
 	{ id: "all", label: "All" },
 ] as const;
 const FILTER_LABELS: Readonly<Record<TreeFilterMode, string>> = {
+	branches: "[branches]",
 	default: "[default]",
 	"no-tools": "[no-tools]",
 	"user-only": "[user]",
 	"labeled-only": "[labeled]",
 	all: "[all]",
 };
+/** Keys straight to an entry filter; Alt+B swaps between the graph and the entry list. */
 const FILTER_KEYS: Readonly<Record<string, TreeFilterMode>> = {
 	"alt+d": "default",
 	"alt+t": "no-tools",
@@ -105,6 +108,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	model_usage: true,
 	thinking_level_change: true,
 	service_tier_change: true,
+	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
 	session_init: true,
@@ -234,12 +238,53 @@ interface Row {
 	readonly lastSibling: boolean;
 	/** Per guide level above the row: whether the fork it hangs under still has branches below it. */
 	readonly guides: readonly boolean[];
+	/** A row of the Branches tab: a split or a branch's end, on the entry Enter switches to. */
+	readonly branch?: ConversationRow;
+}
+
+/**
+ * The session's branches as its conversation tree (the Branches tab): every leaf of the session tree, the current
+ * branch first, merged (`buildConversationTree`) into splits snapped to their turn and leaves named by why
+ * they split. Each row stands on the entry Enter switches to: a split's last shared entry, or a leaf's last entry.
+ */
+function branchRows(
+	roots: readonly TreeSelectorNode[],
+	nodeById: ReadonlyMap<string, TreeSelectorNode>,
+	leafId: string | null,
+): Row[] {
+	const tree = sessionConversationTree(roots, leafId);
+	const rows: Row[] = [];
+	const placed = new Set<string>();
+	// A leaf moved back onto a split (the current leaf, with nothing new after it) is that split's row.
+	for (const row of tree ? conversationRows(tree, true) : []) {
+		// A split before any entry (several roots) has nothing to switch to; a leaf where branches part (the current
+		// leaf, moved back without a new entry) is that split's row.
+		const node = row.at === undefined ? undefined : nodeById.get(row.at);
+		if (!node || placed.has(node.entry.id)) continue;
+		placed.add(node.entry.id);
+		rows.push({
+			node,
+			depth: row.shape.depth,
+			parent: undefined,
+			siblings: 1,
+			lastSibling: true,
+			guides: [],
+			branch: row,
+		});
+	}
+	return rows;
 }
 
 export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const leafId = props.currentLeafId;
 	const toolCalls = collectToolCalls(props.roots);
-	const partsOf = (entry: SessionTreeEntry): EntryPart[] => entryParts(entry, toolCalls);
+	// Item lists rebuild on every filter or search change; an entry's parts never change.
+	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
+	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
+		let parts = partsCache.get(entry);
+		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolCalls)));
+		return parts;
+	};
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
 	const parentOf = new Map<string, string | null>();
 	for (const root of props.roots) parentOf.set(root.entry.id, null);
@@ -258,40 +303,57 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			? nodes
 			: [...nodes].sort((a, b) => Number(activePath.has(b.entry.id)) - Number(activePath.has(a.entry.id)));
 
-	// Structural rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
-	const rows: Row[] = [];
-	const pending: Row[] = [];
-	/** Push `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
-	const pushSiblings = (
-		nodes: readonly TreeSelectorNode[],
-		depth: number,
-		parent: string | undefined,
-		guides: readonly boolean[],
-	): void => {
-		const ordered = activeFirst(nodes);
-		for (let index = ordered.length - 1; index >= 0; index--) {
-			const lastSibling = index === ordered.length - 1;
-			pending.push({ node: ordered[index]!, depth, parent, siblings: ordered.length, lastSibling, guides });
+	/**
+	 * Rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
+	 * Only `live` subtrees (those holding a row that shows) count as branches, so a fork whose other branches the
+	 * filter hides entirely reads as a linear chain; `shown` picks the rows emitted. `forks` collects the entries
+	 * whose branches nest.
+	 */
+	const layout = (
+		live: (node: TreeSelectorNode) => boolean,
+		shown: (node: TreeSelectorNode) => boolean,
+	): { rows: Row[]; forks: Set<string> } => {
+		const out: Row[] = [];
+		const forks = new Set<string>();
+		const pending: Row[] = [];
+		/** Push the live `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
+		const pushSiblings = (
+			nodes: readonly TreeSelectorNode[],
+			depth: number,
+			parent: string | undefined,
+			guides: readonly boolean[],
+		): void => {
+			const ordered = activeFirst(nodes).filter(live);
+			for (let index = ordered.length - 1; index >= 0; index--) {
+				const lastSibling = index === ordered.length - 1;
+				pending.push({ node: ordered[index]!, depth, parent, siblings: ordered.length, lastSibling, guides });
+			}
+		};
+		const liveRoots = props.roots.filter(live).length;
+		pushSiblings(props.roots, 0, undefined, []);
+		for (let row = pending.pop(); row; row = pending.pop()) {
+			if (shown(row.node)) out.push(row);
+			const { node, depth, parent, siblings, lastSibling, guides } = row;
+			const fork = node.children.filter(live).length > 1;
+			if (fork) forks.add(node.entry.id);
+			const childDepth = fork || (liveRoots > 1 && parent === undefined) ? depth + 1 : depth;
+			// A branch head keeps its fork's guide running down its own branch while siblings follow it:
+			// whatever the filter hides, the rows under it show where they hang.
+			const forkGuide = siblings > 1 && depth > 0;
+			let below = guides;
+			if (childDepth !== depth || forkGuide) {
+				const fresh = Array.from({ length: childDepth }, (_, level) => guides[level] ?? false);
+				if (forkGuide) fresh[depth - 1] = !lastSibling;
+				below = fresh;
+			}
+			pushSiblings(node.children, childDepth, node.entry.id, below);
 		}
+		return { rows: out, forks };
 	};
-	pushSiblings(props.roots, 0, undefined, []);
-	for (let row = pending.pop(); row; row = pending.pop()) {
-		rows.push(row);
-		const { node, depth, parent, siblings, lastSibling, guides } = row;
-		const childDepth =
-			node.children.length > 1 || (props.roots.length > 1 && parent === undefined) ? depth + 1 : depth;
-		// A branch head keeps its fork's guide running down its own branch while siblings follow it:
-		// whatever the filter hides, the rows under it show where they hang.
-		const forkGuide = siblings > 1 && depth > 0;
-		let below = guides;
-		if (childDepth !== depth || forkGuide) {
-			const fresh = Array.from({ length: childDepth }, (_, level) => guides[level] ?? false);
-			if (forkGuide) fresh[depth - 1] = !lastSibling;
-			below = fresh;
-		}
-		pushSiblings(node.children, childDepth, node.entry.id, below);
-	}
+	const everyNode = (): boolean => true;
+	const { rows } = layout(everyNode, everyNode);
 	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
+	const branches = branchRows(props.roots, nodeById, leafId);
 	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
 	/** `node`'s children as rendered (the branch holding the current leaf first). */
 	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
@@ -299,15 +361,20 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		if (!ordered) childOrder.set(node, (ordered = activeFirst(node.children)));
 		return ordered;
 	};
-	const branchPoints = new Set(
-		rows.filter(row => row.parent !== undefined && row.siblings > 1).map(row => row.parent!),
-	);
 	const maxVisible = Math.max(
 		1,
 		Math.min(Math.max(5, Math.floor(props.terminalHeight / 2)), props.terminalHeight - 8),
 	);
 
-	const filter = signal<TreeFilterMode>(props.initialFilterMode ?? "default");
+	/** The entry list's filter the graph swaps back to (`app.tree.graph`). */
+	let entryFilter: TreeFilterMode =
+		props.initialFilterMode && props.initialFilterMode !== "branches" ? props.initialFilterMode : "default";
+	// A session that never branched has no graph to show: it opens on the entry list.
+	const filter = signal<TreeFilterMode>(
+		props.initialFilterMode === "branches" && branches.length < 2
+			? entryFilter
+			: (props.initialFilterMode ?? "default"),
+	);
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const labels = signal(new Map(rows.filter(row => row.node.label).map(row => [row.node.entry.id, row.node.label!])));
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
@@ -341,7 +408,29 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const text = entrySearchText(entry, labels().get(entry.id));
 		return tokens.every(token => fuzzyMatch(token, text).matches);
 	};
-	const visible = computed(() => rows.filter(passes));
+	/** A Branches-tab row passes the search on what it reads. */
+	const passesBranch = (row: Row): boolean => {
+		const tokens = search().text.toLowerCase().split(/\s+/).filter(Boolean);
+		if (tokens.length === 0) return true;
+		const text = `${row.branch!.label} ${row.branch!.detail ?? ""} ${labels().get(row.node.entry.id) ?? ""}`;
+		return tokens.every(token => fuzzyMatch(token, text.toLowerCase()).matches);
+	};
+	/** The entry list as filtered: rows that pass, laid out over the branches that still show anything. */
+	const entryLayout = computed(() => {
+		const shown = new Set<string>();
+		const live = new Set<string>();
+		// Pre-order reversed visits children before their parent: a subtree is live when any row in it shows.
+		for (let at = rows.length - 1; at >= 0; at--) {
+			const node = rows[at]!.node;
+			if (passes(rows[at]!)) shown.add(node.entry.id);
+			if (shown.has(node.entry.id) || node.children.some(child => live.has(child.entry.id))) live.add(node.entry.id);
+		}
+		return layout(
+			node => live.has(node.entry.id),
+			node => shown.has(node.entry.id),
+		);
+	});
+	const visible = computed(() => (filter() === "branches" ? branches.filter(passesBranch) : entryLayout().rows));
 
 	/** The nearest visible row for `id`: itself, else its closest visible ancestor, else the first row. */
 	const nearestVisible = (id: string | null): string | null => {
@@ -376,10 +465,31 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const settle = (): void => {
 		if (visible().length > 0) anchor.set(nearestVisible(anchor()));
 	};
+	// Each entry's graph row: the first row (top to bottom) at or under it. A split precedes its branches, so the
+	// entries above a split take it and those below take the end of their branch.
+	const branchRowOf = new Map<string, string>();
+	for (const row of branches)
+		for (let id: string | null | undefined = row.node.entry.id; id && !branchRowOf.has(id); id = parentOf.get(id))
+			branchRowOf.set(id, row.node.entry.id);
+	/** The graph row of `id`'s branch, or of the nearest entry above it on one (bookkeeping no branch carries). */
+	const rowOf = (id: string | null): string | undefined => {
+		for (let at: string | null | undefined = id; at; at = parentOf.get(at)) {
+			const row = branchRowOf.get(at);
+			if (row) return row;
+		}
+		return undefined;
+	};
 	const setFilter = (mode: TreeFilterMode): void => {
-		filter.set(mode);
+		batch(() => {
+			// Into the graph, the selected entry's branch row takes the selection; back out, that row's entry keeps it.
+			if (mode === "branches" && filter() !== "branches") anchor.set(rowOf(anchor()) ?? anchor());
+			if (mode !== "branches") entryFilter = mode;
+			filter.set(mode);
+		});
 		settle();
 	};
+	/** `app.tree.graph`: the graph of branches, or back to the entry list as it was filtered. */
+	const swapGraph = (): void => setFilter(filter() === "branches" ? entryFilter : "branches");
 	const setSearch = (line: LineState): void => {
 		search.set(line);
 		settle();
@@ -470,6 +580,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	/** Select the previous/next visible branch in rendered order, wrapping, across nested forks. */
 	const moveBranch = (direction: -1 | 1): void => {
+		// The Branches tab lists only branches: the next one is the next row.
+		if (filter() === "branches") return move(direction, true);
 		const id = selected();
 		if (!id) return;
 		const { targets, indexByHead } = branchTargets();
@@ -553,6 +665,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				cycleFilter(1);
 				return true;
 		}
+		if (keybindings.matches(key, "app.tree.graph")) {
+			swapGraph();
+			return true;
+		}
 		const mode = FILTER_KEYS[key.id];
 		if (mode) {
 			setFilter(mode);
@@ -568,8 +684,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		return true;
 	};
 
-	const items = computed<TspPickerItem[]>(() =>
-		rows.map(row => {
+	const entryItems = (): TspPickerItem[] => {
+		const { rows: shown, forks } = entryLayout();
+		const depthOf = new Map(shown.map(row => [row.node.entry.id, row.depth]));
+		return rows.map(row => {
 			const entry = row.node.entry;
 			const message = messageOf(entry);
 			let kind: TspPickerItem["node"] = "marker";
@@ -583,14 +701,34 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			return {
 				id: entry.id,
 				label: partsOf(entry).map(partSpan),
-				depth: row.depth,
+				depth: depthOf.get(entry.id) ?? row.depth,
 				node: kind,
 				...(role ? { role } : {}),
-				...(branchPoints.has(entry.id) ? { open: true } : {}),
+				...(forks.has(entry.id) ? { open: true } : {}),
 				...(label ? { badges: [{ text: rowText(label), tone: "warning" as const }] } : {}),
 				...(activePath.has(entry.id) ? { dot: "accent" as const } : {}),
 			};
-		}),
+		});
+	};
+	const items = computed<TspPickerItem[]>(() =>
+		filter() === "branches"
+			? branches.map(row => {
+					const facts = row.branch!;
+					const label = labels().get(row.node.entry.id);
+					return {
+						id: row.node.entry.id,
+						label: [
+							{ t: rowText(facts.label), ...(facts.kind === "leaf" ? { s: "strong" } : { s: "muted" }) },
+							...(facts.detail ? [{ t: rowText(` · ${facts.detail}`), s: "dim" }] : []),
+						],
+						depth: row.depth,
+						node: facts.kind === "leaf" ? "user" : "marker",
+						...(facts.shape.parent ? { open: true } : {}),
+						...(label ? { badges: [{ text: rowText(label), tone: "warning" as const }] } : {}),
+						...(activePath.has(row.node.entry.id) ? { dot: "accent" as const } : {}),
+					};
+				})
+			: entryItems(),
 	);
 	const empty = (): TspText => {
 		if (rows.length === 0) return [{ t: "No entries found", s: "muted" }];
@@ -650,6 +788,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const shown = visible();
 		const lookRows: TreeLookRow[] = shown.map(row => {
 			const id = row.node.entry.id;
+			const facts = row.branch;
 			return {
 				id,
 				depth: row.depth,
@@ -658,7 +797,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				guides: row.guides,
 				active: activePath.has(id),
 				label: labels().get(id),
-				parts: partsOf(row.node.entry),
+				...(facts
+					? {
+							graph: { cells: facts.shape.cells, split: facts.kind === "split" },
+							parts: [
+								facts.kind === "leaf" ? { t: rowText(facts.label), strong: true } : { t: rowText(facts.label) },
+								...(facts.detail ? [{ t: rowText(` · ${facts.detail}`), s: "dim" }] : []),
+							],
+						}
+					: { parts: partsOf(row.node.entry) }),
 			};
 		});
 		const editor = labelEditor();
@@ -709,10 +856,32 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				}}
 				onAction={(act, event) => onAction(act, event.value)}
 			>
+				{graphPane}
 				{preview}
 			</picker>
 		</col>
 	);
+
+	/**
+	 * In Tern, above the preview on every tab: the conversation's lane graph (as `/resume`'s fork graph draws it),
+	 * the row of the selected entry's branch highlighted; a click selects a row, a double click switches to it.
+	 */
+	function graphPane(): JSXNode {
+		if (branches.length === 0 || !conversationGraphShown()) return null;
+		return (
+			<ConversationGraph
+				rows={() => branches.map(row => row.branch!)}
+				currentLeaf={leafId ?? undefined}
+				selected={() => rowOf(selected())}
+				onPick={(id, activate) => {
+					if (labelEditor()) return;
+					anchor.set(id);
+					// The row's own entry, even where the tab's filter hides it.
+					if (activate) props.onSelect(id, { summarize: false });
+				}}
+			/>
+		);
+	}
 
 	/** The selected entry (its kind, label and content), or the label editor while open (a reactive child). */
 	function preview(): JSXNode {

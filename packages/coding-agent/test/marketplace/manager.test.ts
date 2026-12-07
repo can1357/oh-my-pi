@@ -93,6 +93,29 @@ function pluginManagerAt(root: string): PluginManager {
 	return new PluginManager(root);
 }
 
+// Imports `local-dep` the way a plugin's own extension does: from the plugin's cached directory.
+function importCachedDependency(cachePath: string): { exitCode: number; value: string } {
+	const proc = Bun.spawnSync([process.execPath, "-e", "import { value } from 'local-dep'; console.log(value)"], {
+		cwd: cachePath,
+	});
+	return { exitCode: proc.exitCode, value: proc.stdout.toString().trim() };
+}
+
+/** A marketplace plugin whose package.json depends on a local `file:` package, so no network is needed. */
+function writePluginWithLocalDependency(root: string): { source: string; dependency: string } {
+	writeMarketplace(root, "deps-market", [{ name: "widget" }]);
+	const source = path.join(root, "plugins", "widget");
+	const dependency = path.join(source, "vendor", "local-dep");
+	put(path.join(dependency, "package.json"), { name: "local-dep", version: "1.0.0" });
+	put(path.join(dependency, "index.js"), "export const value = 42;\n");
+	put(path.join(source, "package.json"), {
+		name: "widget",
+		version: "1.0.0",
+		dependencies: { "local-dep": "file:./vendor/local-dep" },
+	});
+	return { source, dependency };
+}
+
 describe("MarketplaceManager", () => {
 	let root: string;
 	let manager: MarketplaceManager;
@@ -275,6 +298,92 @@ describe("MarketplaceManager", () => {
 		expect(fs.existsSync(path.join(root, "node_modules", "hello-plugin"))).toBe(false);
 		expect((await lock()).plugins["hello-plugin"]).toBeUndefined();
 		expect(await installedIds()).toEqual([]);
+	});
+
+	it("installs declared dependencies on install and upgrade, and keeps the old copy when one fails", async () => {
+		const { source, dependency } = writePluginWithLocalDependency(path.join(root, "marketplace"));
+		await manager.addMarketplace(path.join(root, "marketplace"));
+
+		const installed = await manager.installPlugin("widget", "deps-market");
+		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
+
+		put(path.join(dependency, "index.js"), "export const value = 43;\n");
+		const upgraded = await manager.upgradePlugin("widget@deps-market");
+		expect(importCachedDependency(upgraded.installPath)).toEqual({ exitCode: 0, value: "43" });
+
+		put(path.join(source, "package.json"), {
+			name: "widget",
+			version: "1.0.0",
+			dependencies: { missing: "file:./vendor/missing" },
+		});
+		await expect(manager.upgradePlugin("widget@deps-market")).rejects.toThrow(/install dependencies/);
+		expect(importCachedDependency(upgraded.installPath)).toEqual({ exitCode: 0, value: "43" });
+	});
+
+	it("doctor reports a marketplace plugin whose cached dependencies are missing, and repairs them with fix", async () => {
+		writePluginWithLocalDependency(path.join(root, "marketplace"));
+		await manager.addMarketplace(path.join(root, "marketplace"));
+		const installed = await manager.installPlugin("widget", "deps-market");
+		fs.rmSync(path.join(installed.installPath, "node_modules"), { recursive: true, force: true });
+
+		const check = "marketplace:widget@deps-market:dependencies";
+		const doctor = pluginManagerAt(root);
+		expect(await doctor.doctor()).toContainEqual({
+			name: check,
+			status: "error",
+			message: "Missing dependencies: local-dep",
+			fixed: false,
+		});
+		expect(await doctor.doctor({ fix: true })).toContainEqual({
+			name: check,
+			status: "ok",
+			message: "Installed missing dependencies: local-dep",
+			fixed: true,
+		});
+		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
+	});
+
+	it("doctor reports a cached plugin whose package.json cannot be read instead of failing", async () => {
+		writePluginWithLocalDependency(path.join(root, "marketplace"));
+		await manager.addMarketplace(path.join(root, "marketplace"));
+		const installed = await manager.installPlugin("widget", "deps-market");
+		fs.writeFileSync(path.join(installed.installPath, "package.json"), "{ not json");
+
+		const checks = await pluginManagerAt(root).doctor();
+		expect(checks.find(check => check.name === "marketplace:widget@deps-market:dependencies")).toMatchObject({
+			status: "error",
+			message: expect.stringMatching(/^Cannot read package\.json:/),
+		});
+	});
+
+	it("doctor checks a project-scope marketplace plugin's declared dependencies too", async () => {
+		const marketplace = path.join(root, "marketplace");
+		writePluginWithLocalDependency(marketplace);
+		const anchor = path.join(root, "anchor");
+		const projectPlugins = path.join(anchor, ".omp", "plugins");
+		const scoped = createManager(
+			path.join(root, "home", ".omp", "plugins"),
+			path.join(projectPlugins, "installed_plugins.json"),
+		);
+		await scoped.addMarketplace(marketplace);
+		const installed = await scoped.installPlugin("widget", "deps-market", { scope: "project" });
+		fs.rmSync(path.join(installed.installPath, "node_modules"), { recursive: true, force: true });
+
+		const check = "marketplace:widget@deps-market:dependencies";
+		const doctor = pluginManagerAt(anchor);
+		expect(await doctor.doctor()).toContainEqual({
+			name: check,
+			status: "error",
+			message: "Missing dependencies: local-dep",
+			fixed: false,
+		});
+		expect(await doctor.doctor({ fix: true })).toContainEqual({
+			name: check,
+			status: "ok",
+			message: "Installed missing dependencies: local-dep",
+			fixed: true,
+		});
+		expect(importCachedDependency(installed.installPath)).toEqual({ exitCode: 0, value: "42" });
 	});
 
 	it("installs mixed-case plugin names without duplicating them in the npm plugin list", async () => {

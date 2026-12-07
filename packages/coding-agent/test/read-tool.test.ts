@@ -18,7 +18,7 @@ it("resolves registered image attachments and lists their URIs for unknown ids",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 		getImageAttachments: () => [{ label: "Image #1", uri: "attachment://1", image, sourcePath }],
 	};
 	const tool = new ReadTool(session);

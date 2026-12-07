@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -135,6 +136,36 @@ describe("in-place transcript rebuild", () => {
 			attribution: "user",
 		});
 		expect(blocks().length).toBeGreaterThan(0);
+	});
+
+	it("restores atoms and attachment positions when a pending prompt is cancelled after newer input", () => {
+		const addMessageSpy = vi.spyOn(mode, "addMessageToChat");
+		const secret = { type: "secret", id: "session-fixture", ephemeral: true, n: 1 } as const;
+		const imageAtom = { type: "image", n: 1 } as const;
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const richText: readonly RichTextPart[] = ["Use ", secret, " ", imageAtom];
+		mode.startPendingSubmission({
+			text: "Use [Image #1]",
+			richText,
+			images: [image],
+			followUps: [{ text: "Next", richText: ["Next ", imageAtom], images: [image] }],
+		});
+		mode.rebuildChatFromMessages();
+		expect(addMessageSpy.mock.lastCall?.[0]).toMatchObject({ role: "user", richText });
+
+		mode.composer.setRichText(["Later ", imageAtom], [image]);
+		expect(mode.cancelPendingSubmission()).toBe(true);
+		expect(mode.composer.richText()).toEqual([
+			"=>\n1. Use ",
+			secret,
+			" ",
+			imageAtom,
+			"\n2. Next ",
+			{ type: "image", n: 2 },
+			"\nLater ",
+			{ type: "image", n: 3 },
+		]);
+		expect(mode.composer.pendingImages).toEqual([image, image, image]);
 	});
 
 	it.each([

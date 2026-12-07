@@ -8,7 +8,8 @@
  * OSC 66 text-sizing span is its declared width times its scale, and Hangul
  * Compatibility Jamo follow the runtime profile (`setJamoWidth`). Slicing,
  * truncation and wrapping run on the native width engine; `visibleWidth`
- * measures in JS and stays in exact parity with it.
+ * counts printable ASCII between escapes in JS and defers everything else
+ * to the native engine, so the two always agree.
  */
 import {
 	Ellipsis,
@@ -20,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, forEachEscape, SgrState, stripEscapes, tokens } from "./ansi";
+import { escapeLength, SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -36,20 +37,12 @@ const RESET = "\x1b[0m";
  */
 export type JamoWidth = "platform" | "unicode" | 1 | 2;
 
-const JAMO = /[\u3131-\u318e]/;
-const JAMO_FILLER = 0x3164;
-
 let jamoProfile: JamoWidth = "platform";
 let widthConfig = 0;
-/** Cells of a visible jamo and of the filler under the current profile (read from the native engine). */
-let jamoCells = 0;
-let fillerCells = 0;
 
 function syncJamo(): void {
 	// Wire encoding: 0 = platform default, 1 = narrow, 2 = wide, 3 = unicode.
 	setHangulCompatJamoWidthOverride(jamoProfile === "unicode" ? 3 : jamoProfile === "platform" ? 0 : jamoProfile);
-	jamoCells = nativeVisibleWidth("\u3141", TAB_WIDTH);
-	fillerCells = nativeVisibleWidth("\u3164", TAB_WIDTH);
 }
 syncJamo();
 
@@ -100,55 +93,26 @@ export function visibleWidth(text: string): number {
 	if (PRINTABLE_ASCII.test(text)) return text.length;
 	// Most styled rows are printable ASCII between complete escape sequences (prose, code): one
 	// cell per character. Anything else (wide or combining text, tabs, controls, OSC 66 spans,
-	// incomplete escapes) is measured in full.
+	// incomplete escapes) is measured in full by the native engine, so measuring agrees with
+	// slicing and truncation (`Bun.stringWidth` sums the code points of Indic conjuncts and
+	// other clusters the native engine draws narrower).
 	let width = 0;
 	let start = 0;
 	for (let i = text.indexOf("\x1b"); i !== -1; i = text.indexOf("\x1b", i)) {
 		const length = text.startsWith(OSC66, i) ? 0 : escapeLength(text, i);
-		if (length === 0) return measureWidth(text);
+		if (length === 0) return nativeVisibleWidth(text, TAB_WIDTH);
 		if (i > start) {
 			const run = text.slice(start, i);
-			if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+			if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
 			width += run.length;
 		}
 		i += length;
 		start = i;
 	}
-	if (start === 0) return measureWidth(text);
+	if (start === 0) return nativeVisibleWidth(text, TAB_WIDTH);
 	const run = text.slice(start);
-	if (!PRINTABLE_ASCII.test(run)) return measureWidth(text);
+	if (!PRINTABLE_ASCII.test(run)) return nativeVisibleWidth(text, TAB_WIDTH);
 	return width + run.length;
-}
-
-function measureWidth(text: string): number {
-	let measured = text;
-	let sized = 0;
-	if (text.includes("\x1b")) {
-		// `Bun.stringWidth` misreads string escapes (APC/DCS payloads count as
-		// text, OSC 66 payloads vanish): drop every complete escape and add
-		// OSC 66 spans back by their metadata.
-		measured = "";
-		let start = 0;
-		forEachEscape(text, (at, length) => {
-			if (at > start) measured += text.slice(start, at);
-			if (text.startsWith(OSC66, at)) sized += sizedWidth(text.slice(at, at + length));
-			start = at + length;
-		});
-		if (start < text.length) measured += text.slice(start);
-	}
-	let width = Bun.stringWidth(measured, { countAnsiEscapeCodes: false, ambiguousIsNarrow: true }) + sized;
-	if (measured.includes("\t")) {
-		for (let i = measured.indexOf("\t"); i !== -1; i = measured.indexOf("\t", i + 1)) width += TAB_WIDTH;
-	}
-	if (JAMO.test(measured)) {
-		// `Bun.stringWidth` draws every compatibility jamo (the filler included) wide.
-		for (let i = 0; i < measured.length; i++) {
-			const code = measured.charCodeAt(i);
-			if (code < 0x3131 || code > 0x318e) continue;
-			width += (code === JAMO_FILLER ? fillerCells : jamoCells) - 2;
-		}
-	}
-	return width;
 }
 
 /** One grapheme, or one escape sequence, of styled text. */
@@ -345,51 +309,4 @@ export function wrapChars(text: string, width: number): string[] {
 		}
 	}
 	return rows;
-}
-
-/** Leading spaces and tabs of styled text, in cells. */
-function indentWidth(text: string): number {
-	const plain = stripEscapes(text);
-	let cells = 0;
-	for (const char of plain) {
-		if (char === " ") cells++;
-		else if (char === "\t") cells += TAB_WIDTH;
-		else break;
-	}
-	return cells;
-}
-
-/**
- * Wrap with a hanging indent: continuation rows line up under the first row's
- * text after its first `hang` cells (default: the line's own leading
- * whitespace). A hang wider than half the row falls back to `wrap`.
- */
-export function wrapHanging(text: string, width: number, hang?: number): string[] {
-	if (width <= 0) return [];
-	const rows: string[] = [];
-	for (const line of text.split("\n")) {
-		const indent = hang ?? indentWidth(line);
-		const lineWidth = indent > 0 ? visibleWidth(line) : 0;
-		if (indent <= 0 || indent * 2 > width || lineWidth <= width) {
-			rows.push(...wrap(line, width));
-			continue;
-		}
-		const prefix = sliceCells(line, 0, indent, false);
-		const body = sliceCells(line, prefix.width, lineWidth - prefix.width, false).text;
-		rows.push(...wrapBeside(prefix.text, body, width));
-	}
-	return rows;
-}
-
-/**
- * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
- * others with `continuation` (default: blank cells as wide as `prefix`).
- * Content gets the width the prefix leaves (at least one cell).
- */
-export function wrapBeside(prefix: string, content: string, width: number, continuation?: string): string[] {
-	const prefixWidth = visibleWidth(prefix);
-	const next = continuation ?? spaces(prefixWidth);
-	const rows = wrap(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
-	if (rows.length === 0) return [prefix];
-	return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
 }

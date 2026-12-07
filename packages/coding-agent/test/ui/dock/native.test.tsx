@@ -133,11 +133,11 @@ test.each([
 	[
 		"queue",
 		[
-			{ label: "Steering", messages: ["also update the README"] },
-			{ label: "After yield", messages: ["then summarize\nthe diff"] },
+			{ kind: "steering", messages: ["also update the README"] },
+			{ kind: "follow-up", messages: ["then summarize\nthe diff"] },
 		],
 	],
-	["queueOne", [{ label: "Steering", messages: ["one"] }]],
+	["queueOne", [{ kind: "steering", messages: ["one"] }]],
 ] as const)("queued messages: %s", (fixture, groups) => {
 	const model = new QueueModel();
 	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));
@@ -145,6 +145,15 @@ test.each([
 		fixtures[fixture],
 		described(() => <QueuedMessages model={model} />),
 	);
+});
+
+test("queued secret atoms render as styled chips without exposing their reference token", () => {
+	const model = new QueueModel();
+	model.groups.set([{ kind: "steering", messages: [["use ", { type: "secret", id: "", ref: "opaque-token" }]] }]);
+	const tree = described(() => <QueuedMessages model={model} />);
+	const text = tree.c?.[0]?.c?.find(child => child.key === "text");
+	expect(text?.p?.spans).toEqual([{ t: "use " }, { t: expect.any(String), s: "warning strong" }]);
+	expect(JSON.stringify(tree)).not.toContain("opaque-token");
 });
 
 test("model cycle track", () => {

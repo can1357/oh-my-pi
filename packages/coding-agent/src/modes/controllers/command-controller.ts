@@ -1,7 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	CompactionCancelledError,
+	type CompactionOutcome,
+	ManualCompactionNoOpError,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	getEnvApiKey,
 	getProviderDetails,
@@ -43,7 +47,7 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove } from "../../session/session-move-notice";
@@ -82,7 +86,7 @@ import { TernError, type TernErrorKind, type TernForked, TernSocketClient } from
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
-import { shortenEmbeddedPaths } from "../../utils/render-utils";
+import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -95,9 +99,15 @@ import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/
 import { openPath } from "../../utils/open";
 import { resumeCommand } from "../../utils/resume-command";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
-import { collapseSharedUsageReports, formatLimitTitle, summarizeUsageResetCredits } from "../../session/usage-display";
+import {
+	bindExhaustedUsageWindows,
+	collapseSharedUsageReports,
+	formatLimitTitle,
+	summarizeUsageResetCredits,
+} from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
@@ -106,6 +116,7 @@ import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../c
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
 import {
 	createDefaultTerminalLaunchRequest,
+	detectTerminalLaunchMultiplexer,
 	getTerminalLaunchPlacement,
 	launchTerminal,
 	TerminalLaunchError,
@@ -202,6 +213,8 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 export class CommandController {
 	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
 	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
+	/** Bumped when a report opens or the transcript resets; a report built across an await opens only if it is unchanged. */
+	#reportEpoch = 0;
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
@@ -232,6 +245,7 @@ export class CommandController {
 	 * describe what is gone.
 	 */
 	clearCommandReport(): void {
+		this.#reportEpoch++;
 		this.#clearReport();
 		this.#closeReportSheet();
 	}
@@ -240,7 +254,7 @@ export class CommandController {
 		const report = this.#report;
 		if (!report || report.sheet) return false;
 		this.#report = undefined;
-		this.ctx.shell.dock.slot("report").clear();
+		this.ctx.shell.dismissDock("report");
 		report.dispose();
 		return true;
 	}
@@ -274,6 +288,7 @@ export class CommandController {
 			},
 		});
 		this.#report = { dispose, sheet };
+		this.#reportEpoch++;
 	}
 
 	/**
@@ -324,6 +339,7 @@ export class CommandController {
 		placement.set("inline");
 		this.ctx.shell.dock.slot("report").set(() => node);
 		this.#report = { dispose };
+		this.#reportEpoch++;
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
@@ -816,6 +832,11 @@ export class CommandController {
 				info += `\n${currentTheme().fg(color, glyph)} ${bold(a.name)} ${currentTheme().fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
 					info += `${currentTheme().fg("dim", "Model:")} ${a.model.provider}/${a.model.id}\n`;
+				} else if (a.unavailableModel !== undefined) {
+					const selector = sanitizeDisplayWarning(a.unavailableModel);
+					info += `${currentTheme().fg("warning", `Configured model "${selector}" is unavailable.`)}\n`;
+				} else if (a.status === "no_model") {
+					info += `${currentTheme().fg("dim", "No model is assigned to the 'advisor' role.")}\n`;
 				}
 				if (a.model && usageReports) {
 					const identity = resolveActiveAdvisorAccount(a.model.provider, a.sessionId);
@@ -971,7 +992,11 @@ export class CommandController {
 				return;
 			}
 			try {
-				usageReports = await provider.fetchUsageReports();
+				usageReports = await requestUsageReports({
+					settings: this.ctx.session.settings,
+					modelRegistry: this.ctx.session.modelRegistry,
+					fetchUsageReports: provider.fetchUsageReports.bind(provider),
+				});
 			} catch (error) {
 				this.ctx.showError(`Failed to fetch usage data: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -1040,14 +1065,18 @@ export class CommandController {
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	handleContextCommand(): void {
+	async handleContextCommand(): Promise<void> {
 		const session = this.ctx.session;
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
-		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+		// The estimate can wait on the first font scan. A report opened or a transcript reset
+		// meanwhile wins; turns landing meanwhile only age the savings lines.
+		const epoch = this.#reportEpoch;
+		const snapcompact = await estimateSessionSnapcompactSavings(session);
+		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;
@@ -1530,14 +1559,15 @@ export class CommandController {
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
-		const multiplexer = dependencies.classifyMultiplexer(environment);
+		const classified = dependencies.classifyMultiplexer(environment);
 		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
-		const tern = multiplexer === null ? resolveTernPane(environment) : null;
+		const tern = classified === null ? resolveTernPane(environment) : null;
 		if (tern) {
 			const refusal = await this.#forkIntoTern(tern, placement);
 			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
 			return;
 		}
+		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
@@ -1558,7 +1588,7 @@ export class CommandController {
 			return;
 		}
 
-		const childArgs = restartArgv(dependencies.argv(), undefined, FORK_LAUNCH_OVERRIDES);
+		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
 		if (hasForkApiKeyOverride(childArgs)) {
 			this.ctx.showError(
 				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
@@ -2321,7 +2351,10 @@ export class CommandController {
 				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
+			if (error instanceof ManualCompactionNoOpError) {
+				// Nothing changed and the transcript is already compact: callers proceed as after a summary.
+				if (inView()) this.ctx.showWarning(error.message);
+			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
 				if (inView()) this.ctx.showError("Compaction cancelled");
 			} else {
@@ -2667,7 +2700,7 @@ export function renderUsageReports(
 	usageModelSelectors: readonly string[] = [],
 	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
 ): string {
-	const displayReports = collapseSharedUsageReports(reports);
+	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];
 	const latestFetchedAt = Math.max(0, ...reports.map(report => report.fetchedAt ?? 0));
 	const headerSuffix = latestFetchedAt ? ` (${formatDuration(nowMs - latestFetchedAt)} ago)` : "";

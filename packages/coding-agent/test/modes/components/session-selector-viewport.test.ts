@@ -66,21 +66,18 @@ describe("session selector viewport", () => {
 		}
 	});
 
-	it("keeps the project heading above a scrolled selection even when the first session is offscreen", async () => {
-		const sessions = makeTitledSessions(45);
-		const picked = sessions[33]!;
-		const picker = mountSessionSelector(
-			{ sessions, currentSessionPath: picked.path, loadAllSessions: async () => ({ sessions }) },
-			{ columns: 80, rows: 20 },
-		);
+	it("jumps to the first and last result on Home and End, a typed query included", () => {
+		const picker = makeSelector(24);
 		try {
-			picker.press("tab");
-			await Promise.resolve();
-			const rendered = picker.screen();
-			expect(rendered.match(/work/g)).toHaveLength(1);
-			expect(rendered).not.toContain("TITLE_0");
-			expect(rendered.indexOf("work")).toBeLessThan(rendered.indexOf(picked.title!));
-			expect(picker.enter()?.id).toBe(picked.id);
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-0");
+			picker.press(..."TITLE_4");
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-4");
 		} finally {
 			picker.term.dispose();
 		}

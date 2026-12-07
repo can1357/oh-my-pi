@@ -239,12 +239,19 @@ impl ModeEngine for ReplaceEngine {
 		let Some(path) = args.path.as_ref().filter(|path| !path.is_empty()) else {
 			return Inspection::default();
 		};
+		// Introduced text only. Batch `edits[]` hold the replacements;
+		// `old_string` is removed text and must not be matched.
+		let introduced: Vec<&str> = Self::entries(args)
+			.into_iter()
+			.filter_map(|entry| entry.new_string)
+			.collect();
 		Inspection {
 			paths:    vec![path.clone()],
-			entries:  args
-				.new_string
-				.as_ref()
-				.map_or_default(|new_string| vec![(path.clone(), new_string.clone())]),
+			entries:  if introduced.is_empty() {
+				Vec::new()
+			} else {
+				vec![(path.clone(), introduced.join("\n"))]
+			},
 			file_ops: Vec::new(),
 		}
 	}

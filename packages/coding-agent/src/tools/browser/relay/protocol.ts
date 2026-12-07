@@ -14,6 +14,47 @@ export interface TabSnapshot {
 	pinned: boolean;
 	/** -1 when ungrouped. */
 	groupId: number;
+	/** The tab that opened this one (a popup, a `target=_blank` link); absent in older extensions. */
+	openerTabId?: number;
+	/** Chrome's load state (`loading`, `complete`, `unloaded`); absent from older extensions. */
+	status?: string;
+}
+
+/**
+ * One of Chrome's download items (`chrome.downloads`), as the extension forwards it on creation and on each change
+ * ({@link DOWNLOADS_PROTOCOL_VERSION}).
+ */
+export interface RelayDownloadItem {
+	id: number;
+	url: string;
+	finalUrl: string;
+	referrer: string;
+	/** Absolute path Chrome saves to, on Chrome's machine; "" until Chrome has chosen it. */
+	filename: string;
+	/** The name Chrome suggested before any rename or " (1)" suffix, once it has suggested one. */
+	suggestedFilename?: string;
+	mime: string;
+	/** -1 when unknown. */
+	totalBytes: number;
+	/** -1 when unknown. */
+	fileSize: number;
+	bytesReceived: number;
+	state: "in_progress" | "interrupted" | "complete";
+	/** Chrome's interrupt reason (`chrome.downloads.InterruptReason`), once interrupted. */
+	error?: string;
+	/** Chrome's danger verdict (`chrome.downloads.DangerType`); a dangerous download waits for the user. */
+	danger: string;
+	startTime: string;
+	endTime?: string;
+}
+
+/** The extension's answer to `allowDownloads`: Chrome's automatic-downloads setting for `origin` once it is done. */
+export interface AutomaticDownloadsSetting {
+	origin: string;
+	/** null when the browser exposes no `contentSettings` API, or the URL is no http(s) site. */
+	setting: "allow" | "block" | "ask" | null;
+	/** Whether this call turned the setting to allow. */
+	changed: boolean;
 }
 
 /** A CDP command the relay sends into a tab, or an event the extension forwards from one. */
@@ -23,6 +64,9 @@ interface CdpMessage {
 	method: string;
 	params?: Record<string, unknown>;
 }
+
+/** How `navigateTab` moves a tab: to `url`, through its history, or by reloading it. */
+export type TabNavigation = "goto" | "back" | "forward" | "reload";
 
 /** RPCs the relay may ask the extension to perform. */
 export type RelayRpcRequest =
@@ -34,12 +78,29 @@ export type RelayRpcRequest =
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
 	| { op: "activateTab"; tabId: number }
+	/**
+	 * Navigate a tab with Chrome's tab API, no debugger needed (Chrome keeps it out of PDF viewers and other
+	 * extensions' pages); answers `{ tab: TabSnapshot }` once the tab finished loading, or after `timeoutMs` as it is.
+	 */
+	| { op: "navigateTab"; tabId: number; action: TabNavigation; url?: string; timeoutMs: number }
 	/** Add tabs to the per-window omp group (created/reused by title), remembering prior membership. */
 	| { op: "group"; tabIds: number[]; title: string; color: string }
 	/** Return tabs to their pre-omp group (or ungroup); no-op for tabs the relay never grouped. */
 	| { op: "ungroup"; tabIds: number[] }
-	/** Where Chrome saved the download a driven page reported as `guid` (`Page.downloadWillBegin`), as a {@link FoundDownload}. */
-	| { op: "findDownload"; guid: string }
+	/** Let the site of `url` start several downloads without Chrome's prompt; answers an {@link AutomaticDownloadsSetting}. */
+	| { op: "allowDownloads"; url: string }
+	/**
+	 * Whether a driven tab wants its downloads named: while on, Chrome's filename choice for each new download waits
+	 * (briefly) for a `nameDownload`; while off it is never held.
+	 */
+	| { op: "nameDownloads"; active: boolean }
+	/** Chrome's filename choice for download `downloadId`: `filename` relative to Chrome's download folder, absent for Chrome's own. */
+	| { op: "nameDownload"; downloadId: number; filename?: string }
+	/**
+	 * Download `url` with the user's session as tab `tabId`'s own download (its `download` messages name the tab);
+	 * answers `{ downloadId }`, Chrome's download id.
+	 */
+	| { op: "download"; tabId: number; url: string }
 	/** Overlay lifecycle of a claimed tab: `mount` before the first input, `hide` resolves once invisible (captures). */
 	| { op: "overlay"; tabId: number; action: OverlayAction };
 
@@ -119,9 +180,6 @@ export const OVERLAY_HOST_TAG = "omp-overlay";
 /** Hello capability of an extension whose side panel sends {@link PanelCall}s. */
 export const PANEL_PROTOCOL_VERSION = 1;
 
-/** The extension's answer to `findDownload`: null when it paired no Chrome download with that report. */
-export type FoundDownload = { filename: string; state: "in_progress" | "interrupted" | "complete" } | null;
-
 /** An answer to a numbered request (`rpc` from the relay, `call` from the extension). */
 interface RequestResult {
 	id: number;
@@ -170,8 +228,11 @@ export function isHiddenFrame(value: unknown): value is HiddenFrame {
 	);
 }
 
-/** Hello capability of an extension that answers `findDownload`, advertised only while the browser exposes the `downloads` API. */
-export const DOWNLOADS_PROTOCOL_VERSION = 1;
+/**
+ * Hello capability of an extension that forwards Chrome's download items (`download` messages) and answers the
+ * `allowDownloads`/`nameDownloads`/`nameDownload` RPCs, advertised only while the browser exposes the `downloads` API.
+ */
+export const DOWNLOADS_PROTOCOL_VERSION = 2;
 /** Whether a peer reported a well-formed omp release version; stricter than `Bun.semver.order`, which ranks trailing text. */
 export function isOmpVersion(version: string): boolean {
 	return /^(?=.{5,64}$)\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/.test(version);
@@ -247,11 +308,14 @@ export type ExtToRelayMessage =
 	/** Whether the extension holds work a reload would destroy; self-update reloads wait while true. Sent on change. */
 	| { t: "busy"; busy: boolean }
 	| ({ t: "cdpEvent" } & CdpMessage)
-	| { t: "detached"; tabId: number; reason: string; relayInitiated?: boolean }
+	/** `url`: where the tab was going when Chrome detached on its own (its pending URL, else its URL), when known. */
+	| { t: "detached"; tabId: number; reason: string; relayInitiated?: boolean; url?: string }
 	| { t: "framesHidden"; tabId: number; frames: HiddenFrame[] }
 	| { t: "tabCreated"; tab: TabSnapshot }
 	| { t: "tabUpdated"; tab: TabSnapshot }
 	| { t: "tabRemoved"; tabId: number }
+	/** A download Chrome created or changed; `tabId` names the driven tab whose page reported it, when one did. */
+	| { t: "download"; download: RelayDownloadItem; tabId?: number }
 	| ({ t: "rpcResult" } & RequestResult);
 
 /** Native messaging host name registered by `omp browser-relay install`. */
@@ -266,7 +330,9 @@ export type ToNativeHost =
 	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string };
+	| { t: "relay"; line: string }
+	/** Extension → host heartbeat; the host consumes it and never forwards it. */
+	| { t: "ping" };
 
 /**
  * Native host → extension. Chat ports get `ready`, `rpc` and `exit`; link ports get `linked`, `relay` ({@link

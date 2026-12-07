@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { isThenable } from "../utils/ipc";
 import { throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 
@@ -23,10 +24,16 @@ export function isBrowserRunRejection(reason: unknown, owner: object): boolean {
 	);
 }
 
-/** Returns whether a rejection belongs to the marked browser run or its evaluated source file. */
+/**
+ * Returns whether a rejection belongs to the marked browser run or its evaluated source file.
+ * Callers ask only while the run is active. A non-`Error` value has no stack to attribute, and
+ * library code rejects with `Error`s, so the active run claims it; left unclaimed, it would kill
+ * the tab worker or the host process.
+ */
 export function isBrowserRunOwnedRejection(reason: unknown, owner: object, filename: string): boolean {
 	if (isBrowserRunRejection(reason, owner)) return true;
-	return reason instanceof Error && typeof reason.stack === "string" && reason.stack.includes(filename);
+	if (!(reason instanceof Error)) return true;
+	return typeof reason.stack === "string" && reason.stack.includes(filename);
 }
 
 type FloatingRejectionHandler = (reason: unknown) => void;
@@ -255,11 +262,6 @@ function recordContinuationFailure<TArgs extends unknown[], R>(
 			throw reason;
 		}
 	};
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-	if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
-	return typeof Reflect.get(value, "then") === "function";
 }
 
 function trackBrowserRunPromise<T>(

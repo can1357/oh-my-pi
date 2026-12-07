@@ -1653,7 +1653,13 @@ fn read_script_line(
 		ProbeResult::Bytes(Err(msg)) => {
 			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
 			vp.status = 1;
-			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+			if let FrameKind::Script { src, pos, aux, stdin, .. } = &mut top_frame(vp).kind {
+				// An input error is not EOF: don't let the parser finish a
+				// continued command or supply a partial here-document.
+				src.truncate(pos.0 as usize);
+				if let Some(aux) = aux {
+					aux.pending = None;
+				}
 				*stdin = false;
 			}
 			return None;

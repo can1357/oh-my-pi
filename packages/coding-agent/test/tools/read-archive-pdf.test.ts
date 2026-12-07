@@ -50,7 +50,7 @@ function makeSession(cwd: string): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated({ "images.autoResize": false, "read.renderMarkdown": true }),
+		settings: Settings.isolated({ "images.noAutoResize": true, "read.renderMarkdown": true }),
 	};
 }
 

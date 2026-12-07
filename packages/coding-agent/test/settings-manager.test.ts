@@ -129,6 +129,9 @@ const migrationCases: MigrationCase[] = [
 	[{ spelling: { autocomplete: false } }, { "spelling.autocomplete": "off" }],
 	[{ compaction: { strategy: "context-full", remoteEnabled: false } }, { "compaction.methodOrder": ["soft"] }],
 	[{ inspect_image: { mode: "on", timeoutMs: 42 } }, { "images.questionTimeoutMs": 42 }, { inspect_image: undefined }],
+	// Full-size images are an opt-in under the new key: an old `autoResize: false` must not carry over.
+	[{ images: { autoResize: false } }, { "images.noAutoResize": false }, { images: { autoResize: undefined } }],
+	[{ "images.autoResize": false }, { "images.noAutoResize": false }, { "images.autoResize": undefined }],
 	[
 		{ task: { isolation: { mode: "none" } } },
 		{ "task.isolation.enabled": false, "isolation.backend": "auto" },

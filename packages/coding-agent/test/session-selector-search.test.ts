@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { rankSessionSearchMatches } from "./helpers/session-selector";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
+import { SessionSelector, type SessionSelectorProps } from "../src/ui/overlays/pickers/session-selector";
 import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 // Literal matches show per keystroke; fuzzy typo matches and the debounced prompt-history lookup follow a pause.
@@ -33,7 +33,7 @@ const makeCorpus = (): SessionInfo[] =>
 const ids = (sessions: SessionInfo[]): string[] => sessions.map(s => s.id);
 const open: LayerTerminal[] = [];
 
-function makeHarness(sessions: SessionInfo[], history?: Record<string, string>) {
+function makeHarness(sessions: SessionInfo[], history?: Record<string, string>, props?: Partial<SessionSelectorProps>) {
 	const calls: string[] = [];
 	const matches = new Map(Object.entries(history ?? {}));
 	const historyMatcher = history
@@ -48,6 +48,7 @@ function makeHarness(sessions: SessionInfo[], history?: Record<string, string>) 
 			onSelect: () => {},
 			onCancel: () => {},
 			...(historyMatcher ? { historyMatcher } : {}),
+			...props,
 		}),
 	);
 	open.push(selector);
@@ -92,6 +93,105 @@ describe("session picker search", () => {
 		const fuzzy = ids(rankSessionSearchMatches(sessions, "zzmarkr"));
 		expect(fuzzy).toHaveLength(80);
 		expect(harness.filtered()).toEqual(fuzzy);
+	});
+
+	it("shows each session's model on its row and finds the session by it", () => {
+		const sessions = [
+			makeSession("a", { firstMessage: "fix the parser", model: "anthropic/claude-sonnet-4-5" }),
+			makeSession("b", { firstMessage: "fix the parser again", model: "openai/gpt-5.2" }),
+			makeSession("c", { firstMessage: "fix the parser thrice" }),
+		];
+		const harness = makeHarness(sessions);
+
+		// A regression drops the model from the row, so a session cannot be told apart by it.
+		const text = harness.selector.text(120);
+		expect(text).toContain("anthropic/claude-sonnet-4-5");
+		expect(text).toContain("openai/gpt-5.2");
+
+		harness.type("gpt-5");
+		expect(harness.filtered()).toEqual(["b"]);
+	});
+
+	it("truncates a long model on its own, keeping the row's size at a narrow width", () => {
+		const sessions = [
+			makeSession("a", { model: "anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name" }),
+			makeSession("b", { model: "openai/gpt-5.2" }),
+		];
+		const harness = makeHarness(sessions);
+
+		// The model joins the trailing metadata but truncates on its own, so a
+		// long one never costs the age or size their place on the row.
+		const wide = harness.selector.text(120);
+		expect(wide).toContain("openai/gpt-5.2");
+		expect(wide).toContain("anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name");
+
+		const narrow = harness.selector.text(80);
+		expect(narrow).toContain("openai/gpt-5.2");
+		expect(narrow).toContain("100B");
+		expect(narrow).toContain("…");
+		expect(narrow).not.toContain("claude-sonnet-4-5-20261015-extended-1955-very-long-name");
+	});
+
+	it("keeps a readable title beside the model on a narrow row", () => {
+		const harness = makeHarness([
+			makeSession("a", { firstMessage: "fix the session parser", model: "anthropic/claude-sonnet-4-5" }),
+		]);
+
+		// A regression lets the model take the title's columns, cutting it to a few characters.
+		expect(harness.selector.text(50)).toContain("fix the session parser");
+		expect(harness.selector.text(40)).toContain("fix the session parser");
+	});
+
+	it.each(["folder during fuzzy scan", "all projects after fuzzy scan"])(
+		"fuzzy-matches the completed %s listing without another keystroke",
+		async phase => {
+			const seed = makeSession("old", { title: "zzmarker" });
+			const fresh = makeSession("new", { title: "zzmarker new" });
+			const listing = Promise.withResolvers<SessionInfo[]>();
+			const allProjects = phase.startsWith("all projects");
+			const harness = allProjects
+				? makeHarness([seed], undefined, {
+						loadAllSessions: async () => ({ sessions: [seed], complete: listing.promise }),
+					})
+				: makeHarness([seed], undefined, { completeSessions: listing.promise });
+			harness.type("zzmarkr");
+			if (allProjects) {
+				harness.selector.press("tab");
+				await Promise.resolve();
+				vi.runAllTimers();
+				expect(harness.filtered()).toEqual(["old"]);
+			} else {
+				let clock = 0;
+				const now = vi.spyOn(performance, "now").mockImplementation(() => (clock += 5));
+				try {
+					vi.advanceTimersByTime(150);
+					expect(harness.filtered()).toEqual([]);
+				} finally {
+					now.mockRestore();
+				}
+			}
+			listing.resolve([seed, fresh]);
+			await listing.promise;
+			vi.runAllTimers();
+
+			expect(harness.filtered()).toEqual(ids(rankSessionSearchMatches([seed, fresh], "zzmarkr")));
+			expect(harness.filtered()).toContain("new");
+		},
+	);
+
+	it("does not restart a canceled search when a full listing arrives under a manually selected row", async () => {
+		const first = makeSession("first", { title: "zzmarkr" });
+		const second = makeSession("second", { title: "zzmarkr notes" });
+		const fresh = makeSession("late", { title: "zzmarker" });
+		const listing = Promise.withResolvers<readonly SessionInfo[]>();
+		const harness = makeHarness([first, second], undefined, { completeSessions: listing.promise });
+		harness.type("zzmarkr");
+		harness.selector.handleInput("\x1b[B");
+		listing.resolve([first, second, fresh]);
+		await listing.promise;
+		vi.runAllTimers();
+
+		expect(harness.filtered()).toEqual(["first", "second"]);
 	});
 
 	it("follows the latest query when it changes mid-typing", () => {

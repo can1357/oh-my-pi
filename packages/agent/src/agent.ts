@@ -54,6 +54,7 @@ import {
 	joinAdditionalContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	transformToolResultMessage,
 } from "./tool-context";
 import type {
 	AgentBeforeModelCall,
@@ -472,7 +473,10 @@ export class Agent {
 	#resolveRunningPrompt?: () => void;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
-	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	#transformToolCallArguments?: AgentToolCallingOptions["transformToolCallArguments"];
+	#prepareToolExecutionArguments?: AgentToolCallingOptions["prepareToolExecutionArguments"];
+	#transformToolResult?: AgentToolCallingOptions["transformToolResult"];
+	#sanitizeToolText?: AgentToolCallingOptions["sanitizeToolText"];
 	#speculativeToolExecution?: SpeculativeToolExecutionConfig;
 	#resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
 	#suggestFallbackToolNames?: () => Iterable<string>;
@@ -595,6 +599,9 @@ export class Agent {
 		this.#kimiApiFormat = opts.kimiApiFormat;
 		this.#preferWebsockets = opts.preferWebsockets;
 		this.#transformToolCallArguments = opts.transformToolCallArguments;
+		this.#prepareToolExecutionArguments = opts.prepareToolExecutionArguments;
+		this.#transformToolResult = opts.transformToolResult;
+		this.#sanitizeToolText = opts.sanitizeToolText;
 		this.#speculativeToolExecution = opts.speculativeToolExecution;
 		this.#resolveFallbackTool = opts.resolveFallbackTool;
 		this.#suggestFallbackToolNames = opts.suggestFallbackToolNames;
@@ -2012,14 +2019,20 @@ export class Agent {
 			const transform = this.#cursorOnToolResult;
 			if (transform) {
 				const pending = (async () => {
+					let updated = message;
 					try {
-						const updated = await transform(message);
-						if (updated) entry.toolResult = updated;
+						updated = (await transform(message)) ?? message;
 					} catch (error) {
+						const text = error instanceof Error ? error.message : String(error);
 						logger.warn("agent: cursor tool result transform failed", {
-							error: error instanceof Error ? error.message : String(error),
+							error: this.#sanitizeToolText?.(text) ?? text,
 						});
 					}
+					entry.toolResult = transformToolResultMessage(
+						updated,
+						this.#transformToolResult,
+						this.#sanitizeToolText,
+					);
 				})();
 				entry.pending = pending;
 				await pending;
@@ -2116,12 +2129,16 @@ export class Agent {
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
+			prepareToolExecutionArguments: this.#prepareToolExecutionArguments,
+			transformToolResult: this.#transformToolResult,
+			sanitizeToolText: this.#sanitizeToolText,
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
 			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
@@ -2277,15 +2294,16 @@ export class Agent {
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
 			const stoppedForAbort = loopSignal.aborted;
-			const errorMessage = stoppedForAbort
+			const rawErrorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
 				: err instanceof Error
 					? err.message
 					: String(err);
+			const errorMessage = this.#sanitizeToolText?.(rawErrorMessage) ?? rawErrorMessage;
 			const errorModel = requestModel ?? this.#state.model ?? model;
 			const errorStatus = stoppedForAbort ? undefined : AIError.status(err);
 			const errorId = stoppedForAbort
-				? errorMessage === "Request was aborted"
+				? rawErrorMessage === "Request was aborted"
 					? AIError.create(AIError.Flag.Abort)
 					: AIError.classify(loopSignal.reason) || undefined
 				: AIError.classify(err, errorModel.api) || undefined;
@@ -2361,7 +2379,10 @@ export class Agent {
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
-					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
+					const toolResult = transformToolResultMessage(
+						createSyntheticToolResultMessage(block, "error", errorMessage),
+						this.#transformToolResult,
+					);
 					this.#emit({
 						type: "tool_execution_start",
 						toolCallId: block.id,

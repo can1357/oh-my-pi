@@ -101,7 +101,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - if `params.model` is set (not in the model-facing schema; `omp q --model <selector>` sets it), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants).
 3. `web/hosted` expands to the active model's same-provider `webSearchModel` swap when available, then the active model itself, retaining only models with grounding. A failed swap falls through to the active model. An unexpandable placeholder is skipped automatically or fails explicitly. Each remaining candidate lazily loads its search engine or grounding backend (`gemini`, `anthropic`, `codex`, `openai`, `xai`, `openrouter`). Explicit candidates use `isExplicitlyAvailable()`, automatic ones use `isAvailable()`; unavailable explicit candidates record a failure while automatic ones are skipped.
-   GPT-5+ models on OpenAI Responses and Codex Responses use `gpt-6-luna` as the same-provider hosted-search swap target.
+   GPT-5+ models on OpenAI Responses and Codex Responses use `gpt-6-luna` as the same-provider hosted-search swap target. OpenAI healthcare configurations (`*-healthcare`) target themselves instead, so their search reaches the dedicated clinical index.
    If the swap has the active model's provider and id, only the active model is attempted, preserving session-specific configuration even when it is a separate object from the catalog entry.
 4. If no candidate was available and none failed, `executeSearch()` returns `Error: No web search model configured.` (or `No web search model matches selector "<model>".` when `params.model` was given) with `details.response.provider = "none"`.
 5. For each provider in order, `executeSearch()` calls `provider.search()` with:
@@ -174,6 +174,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Model: catalog `openai`-class GPT-5+ models on the `openai-responses` API declare this grounding, including compatible proxy hosts. Models without catalog grounding are not `web` candidates.
       - A generated answer is rejected unless the response includes an actual `web_search_call`. `usage.searchRequests` counts `search` actions, not `open_page` or `find_in_page`, and is omitted when there are none.
       - `site:` hosts map to `filters.allowed_domains`; other directives are re-emitted in the query. `max_tokens` passes through as `max_output_tokens`. Ignores `recency` and `temperature`.
+      - `providers.openaiExternalWebAccess: false` adds `external_web_access: false` to the tool: OpenAI searches only its cached index, without live page fetches; healthcare configurations search only their clinical index. Default `true` omits the field.
       - `num_search_results ?? limit` hard-caps parsed sources/citations locally (default `10`, max `100`); answer-cited URLs are collected first, so they survive the cap ahead of merely consulted sources. HTTP failures report OpenAI's structured `type`/`code`/`param`, never the free-form error message (which can echo a masked key).
       - Output may include `answer`, `sources`, `citations`, `searchQueries`, `usage`, `model`, `requestId`, `authMode: "api_key"`.
    - **OpenRouter** — `packages/coding-agent/src/web/search/providers/openrouter.ts`
@@ -197,9 +198,9 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output may include parsed free-text `answer`, `sources`, `requestId`.
    - **Exa** — `packages/coding-agent/src/web/search/providers/exa.ts`
       - Availability: available unless `exa.enabled=false`. `EXA_API_KEY` or a stored credential for `exa` selects the API; otherwise search uses the public MCP, which counts as keyless. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`.
+      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`. With a key, `exa.searchMode` picks the request: `lite` (default) sends `type: "lite"` with `contents.highlights` capped at 500 characters per result; `full` sends `type: "auto"` with per-result `contents.summary`, which Exa bills per page.
       - `limit` and `num_search_results` are collapsed together before dispatch.
-      - Output: synthesized `answer` from up to 3 result summaries, `sources`, `requestId`.
+      - Output: `sources` (snippets from highlights, else summary or text), `requestId`, and in `full` mode a synthesized `answer` from up to 3 result summaries.
    - **TinyFish** — `packages/coding-agent/src/web/search/providers/tinyfish.ts`
       - Availability: `TINYFISH_API_KEY` or `agent.db` credential for `tinyfish`.
       - Querying: GET `https://api.search.tinyfish.ai` with `X-API-Key` and `query`; `recency` maps to `recency_minutes`.
@@ -253,7 +254,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output: `sources`, `requestId`.
    - **Parallel** — `packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`
       - Availability: always available and first in the automatic chain, using authenticated search when configured and the credential-free MCP otherwise. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: authenticated requests POST `https://api.parallel.ai/v1beta/search` with `objective`, one search query, `mode:"fast"`, `excerpts.max_chars_per_result:10000`, and beta header `search-extract-2025-10-10`. Domain filters and `after:`/recency map to `source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://search.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
+      - Querying: authenticated requests POST `https://api.parallel.ai/v1/search` with `objective`, one required search query, `mode:"fast"`, and `max_chars_total:100000`. Domain filters and `after:`/recency map to `advanced_settings.source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://mcp.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
       - There is no provider fan-out here despite the name; the current adapter always sends a one-element `search_queries` array.
       - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..40`, default `10`.
       - Output: `sources`, `requestId`.
@@ -331,7 +332,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Tavily result count: default `5`, max `20` (`packages/coding-agent/src/web/search/providers/tavily.ts`).
 - Firecrawl result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/firecrawl.ts`).
 - Kimi result count: default `10`, max `20`; request timeout field fixed to `30` seconds (`packages/coding-agent/src/web/search/providers/kimi.ts`).
-- Parallel result count: default `10`, max `40`; per-result excerpt cap `10_000` chars (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
+- Parallel result count: default `10`, max `40`; excerpt budget `100_000` chars across all results (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - OpenAI API local sources/citations cap: `num_search_results` before `limit`, default `10`, max `100`; the count is not sent upstream (`packages/coding-agent/src/web/search/providers/openai.ts`).

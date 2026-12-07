@@ -1,6 +1,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { AUTO_THINKING, parseThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import { type ModelSpeed, parseModelSpeed } from "./service-tier";
 
 /** Opt-in selectors that can otherwise be literal model-id suffixes. */
 export interface ThinkingSuffixOptions {
@@ -52,6 +53,23 @@ export function splitThinkingSuffix(
 	if (colonIdx <= minColonIndex) return { base: pattern };
 	const level = parseThinkingSuffix(pattern.slice(colonIdx + 1), options);
 	return level ? { base: pattern.slice(0, colonIdx), level } : { base: pattern };
+}
+
+/**
+ * Split a `:<speed>` suffix off a model pattern, last or right before a thinking suffix:
+ * `opus:fast`, `opus:high:fast` and `opus:fast:high` all yield speed `fast` (the last two
+ * base `opus:high`). Without one, `base` is the input. Callers check literal ids first.
+ */
+export function splitSpeedSuffix(pattern: string): { base: string; speed?: ModelSpeed } {
+	const last = pattern.lastIndexOf(":");
+	if (last <= 0) return { base: pattern };
+	const tail = pattern.slice(last + 1);
+	const speed = parseModelSpeed(tail);
+	if (speed) return { base: pattern.slice(0, last), speed };
+	const previous = pattern.lastIndexOf(":", last - 1);
+	if (previous <= 0 || !parseThinkingSuffix(tail, MAX_THINKING_SUFFIX_OPTIONS)) return { base: pattern };
+	const inner = parseModelSpeed(pattern.slice(previous + 1, last));
+	return inner ? { base: `${pattern.slice(0, previous)}:${tail}`, speed: inner } : { base: pattern };
 }
 
 /**

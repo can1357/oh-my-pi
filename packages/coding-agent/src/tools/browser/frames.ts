@@ -1,5 +1,8 @@
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
+import { redactUrlForLog } from "../../utils/redact-url";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { truncateToWidth } from "../../utils/text-width";
 import { markHandled } from "../run-scope";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
@@ -18,6 +21,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -45,10 +49,12 @@ export interface BrowserFrameInfo {
 export interface BrowserFrameApi {
 	click(
 		selector: string,
-		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
+		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
 	): Promise<void>;
-	fill(selector: string, value: string): Promise<void>;
-	type(selector: string, text: string): Promise<void>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	fill(selector: string, value: string): Promise<string | undefined>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	type(selector: string, text: string): Promise<string | undefined>;
 	/** Press a keyboard key, optionally after focusing `selector`. */
 	press(key: string, options?: { selector?: string } | string): Promise<void>;
 	text(selector?: string): Promise<string>;
@@ -92,6 +98,8 @@ export interface FrameApiHooks {
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
+	/** Show the caller `text` (a fill's warning) at once. */
+	notice(text: string): void;
 }
 
 /** Run `use` on `handle`, then dispose it whatever happened. */
@@ -148,6 +156,49 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
+/** The refusal of a `tab.frame(query)` that matched no frame, listing the page's child frames. */
+export function noFrameError(query: string, children: readonly Pick<BrowserFrameInfo, "name" | "url">[]): ToolError {
+	const quoted = JSON.stringify(query);
+	if (children.length === 0) return new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
+	return new ToolError(
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or exact frame URL; iframe[src*="…"] selects a frame by part of its src. The page's child frames:\n${frameList(children)}`,
+	);
+}
+
+/** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
+function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
+	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
+		const redacted = redactUrlForLog(frame.url, "omit");
+		// A decoded path, or a URL too malformed to parse, holds whatever the page wrote: drop controls and cap its
+		// code units, since zero-width characters take no display width.
+		const location = redacted.startsWith("file:") ? shortenPath(filePathOf(redacted)) : redacted;
+		const label = sanitizeText(location.slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ");
+		// A page sets the name: cap its code units first, since zero-width characters take no display width.
+		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
+		const row = `- ${name ? `name ${name}, ` : ""}${label}`;
+		const shown = truncateToWidth(row, TRUNCATE_LENGTHS.LINE);
+		if (label !== frame.url || name !== quotedName || frame.name.length > TRUNCATE_LENGTHS.SHORT || shown !== row) {
+			shortened = true;
+		}
+		return shown;
+	});
+	if (frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS)
+		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
+	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
+	return lines.join("\n");
+}
+
+/** The path a `file:` URL names, or the URL itself when it names none here (a remote host on POSIX). */
+function filePathOf(url: string): string {
+	try {
+		return Bun.fileURLToPath(url);
+	} catch {
+		return url;
+	}
+}
+
 /** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
 export async function resolveFrame(
 	page: Page,
@@ -172,11 +223,18 @@ export async function resolveFrame(
 	} finally {
 		await element?.dispose().catch(() => undefined);
 	}
-	const frame = page
-		.frames()
-		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
-	return frame;
+	const frames = page.frames();
+	const frame = frames.find(
+		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
+	);
+	if (frame) return frame;
+	const mainFrame = page.mainFrame();
+	throw noFrameError(
+		selectorOrNameOrUrl,
+		frames
+			.filter(candidate => candidate !== mainFrame)
+			.map(candidate => ({ name: candidate.name(), url: candidate.url() })),
+	);
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
@@ -203,11 +261,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			matchOptions(selector),
 		);
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
-	const actOn = (
+	const actOn = <T>(
 		label: string,
 		selector: string,
 		resolve: (signal: AbortSignal) => Promise<ElementHandle>,
-		run: (handle: ElementHandle, signal: AbortSignal) => Promise<void>,
+		run: (handle: ElementHandle, signal: AbortSignal) => Promise<T>,
 	) =>
 		hooks.act(
 			label,
@@ -260,25 +318,32 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			},
 			{
 				selector,
+				// As the tab's wait: `hidden` and an explicit timeout keep only the parse check.
 				zeroMatchAfterMs:
-					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
-						? hooks.zeroMatchAfterMs
-						: undefined,
+					options?.state === "detached"
+						? undefined
+						: options?.timeout === undefined && !options?.hidden
+							? hooks.zeroMatchAfterMs
+							: Number.POSITIVE_INFINITY,
 			},
 		);
 	};
 	return {
-		click: (selector, options) => {
+		click: async (selector, options) => {
 			const label = call("click", selector);
-			return hooks.act(
+			return await hooks.act(
 				label,
-				hooks.actionOpMs,
+				clickOpTimeout({ actionOpMs: hooks.actionOpMs, budgetBound: hooks.waitMs() }, options?.waitUnobscured),
 				signal =>
 					withLiveElement(
 						() => actionHandle(label, selector, signal),
 						handle =>
 							withHandle(handle, live =>
-								clickElement(live, label, signal, { button: options?.button, count: options?.count }),
+								clickElement(live, label, signal, {
+									button: options?.button,
+									count: options?.count,
+									waitUnobscured: options?.waitUnobscured,
+								}),
 							),
 						signal,
 					),
@@ -291,7 +356,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				label,
 				selector,
 				signal => actionHandle(label, selector, signal),
-				(handle, signal) => fillViaHandle(handle, value, label, signal),
+				async (handle, signal) => {
+					const warning = await fillViaHandle(handle, value, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		type: (selector, text) => {
@@ -304,7 +373,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					if (!handle) throw new ToolError(`${label} matched no element`);
 					return handle;
 				},
-				(handle, signal) => typeIntoElement(handle, text, label, signal),
+				async (handle, signal) => {
+					const warning = await typeIntoElement(handle, text, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		press: (keyArg, optionsArg) => {

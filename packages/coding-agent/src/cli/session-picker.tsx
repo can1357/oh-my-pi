@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import type { SessionPickerOptions } from "../modes/view-model/apps/session-picker";
 import type {
+	SessionFamilyTreeLoader,
 	SessionHistoryMatcher,
 	SessionListing,
 	SessionSelectorEntry,
@@ -23,6 +24,7 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 	renameSession?(session: T, title: string): Promise<string | null>;
 	setSessionPinned?(session: T, pinned: boolean): Promise<void>;
 	loadAllSessions?(): Promise<SessionListing<T>>;
+	loadFamilyTree?: SessionFamilyTreeLoader;
 }
 
 /**
@@ -69,8 +71,10 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					scopeLabel={options.scopeLabel === false ? undefined : options.scopeLabel}
 					showCwd={options.showCwd}
 					terminalRows={screen.rows}
+					showOverlay={(view, options) => screen.shell.overlays.show(view, options)}
 					fillHeight
 					standalone
+					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}
 					projectName={options.scopeLabel === false ? undefined : path.basename(getProjectDir())}
 					onSelect={session => done.resolve(session as T)}
 					onCancel={() => done.resolve(null)}
@@ -86,6 +90,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 						host.setSessionPinned ? (session, pinned) => host.setSessionPinned!(session as T, pinned) : undefined
 					}
 					loadAllSessions={loadAll}
+					loadFamilyTree={host.loadFamilyTree}
 				/>
 			),
 			focus: sessionSelectorFocus,

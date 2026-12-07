@@ -175,6 +175,12 @@ const IGNORED_CLOSED_FIND: &str = "Ignored the last *** Find: the patch ended be
                                    Replace or other action. The other operations were applied; to \
                                    also change that text, send its *** Find again with an action.";
 
+/// Note for a `*** Replace Block` whose body quoted the old text before a
+/// `*** Replace`; the parser reads that text as a `*** Find`.
+const QUOTED_BLOCK_BODY: &str = "Matched the text between *** Replace Block and *** Replace as a \
+                                 *** Find. A *** Replace Block body is the new block alone; quote \
+                                 old text only under *** Find.";
+
 /// How a payload ends, which decides what a final `*** Find` without an
 /// action or a final empty `*** Replace Block:` means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -779,6 +785,9 @@ fn compile_sections(
 			action:     BlockAction,
 			selector:   &'a str,
 			body_start: usize,
+			/// A `*** Replace` under a body-less `*** Replace Block` restated its
+			/// action; another one is an error.
+			restated:   bool,
 		},
 	}
 	let cut = || Some(RewriteBody { lines: Vec::new(), action: Action::Cut });
@@ -825,14 +834,35 @@ fn compile_sections(
 			state = State::Idle;
 			find_all = false;
 		}
-		if let State::Block { action, selector, body_start } = state {
-			compile_block(&mut sections, action, selector, &lines[body_start..index], Tail::Closed)?;
-			if let Header::Action(next) = header {
-				return Err(parse_error(format!(
-					"Invalid block edit: {} already names its action. Start a new selector before {}.",
-					action.header(),
-					next.header()
-				)));
+		if let State::Block { action, selector, body_start, restated } = state {
+			let body = &lines[body_start..index];
+			let replace = !restated
+				&& matches!((action, &header), (BlockAction::Replace, Header::Action(Action::Replace)));
+			if replace && body.iter().all(|row| row.trim().is_empty()) {
+				// `*** Replace` restates the block's action; the replacement
+				// follows it.
+				state = State::Block { action, selector, body_start: index + 1, restated: true };
+				continue;
+			}
+			if replace {
+				// The rows before `*** Replace` quote the old text from the opening
+				// line on, so header and rows are a `*** Find` of that text.
+				let section = current_section(&mut sections);
+				section.headers = true;
+				section.warnings.push(QUOTED_BLOCK_BODY.to_owned());
+				find_lines.push(selector.to_owned());
+				find_lines.extend_from_slice(body);
+				state = State::Find;
+			} else {
+				compile_block(&mut sections, action, selector, body, Tail::Closed)?;
+				if let Header::Action(next) = header {
+					return Err(parse_error(format!(
+						"Invalid block edit: {} already names its action. Start a new selector before \
+						 {}.",
+						action.header(),
+						next.header()
+					)));
+				}
 			}
 		} else if !matches!(header, Header::Action(_)) {
 			if matches!(state, State::Find) && !finish_find(&mut find_lines, false) {
@@ -865,7 +895,7 @@ fn compile_sections(
 				if all {
 					return Err(parse_error(BLOCK_ALL_ERROR));
 				}
-				state = State::Block { action, selector, body_start: index + 1 };
+				state = State::Block { action, selector, body_start: index + 1, restated: false };
 				find_all = false;
 				continue;
 			},
@@ -938,7 +968,7 @@ fn compile_sections(
 	if matches!(state, State::Cut) {
 		put_lines = cut();
 	}
-	if let State::Block { action, selector, body_start } = state {
+	if let State::Block { action, selector, body_start, .. } = state {
 		compile_block(&mut sections, action, selector, &lines[body_start..], tail)?;
 	} else {
 		if matches!(state, State::Find) && !finish_find(&mut find_lines, streaming) {
@@ -3149,6 +3179,13 @@ fn collect_section(
 					Ok(())
 				});
 			}
+			// Every new cut supersedes the previous one, even when its
+			// selector is rejected. A later paste must not move the old block.
+			if matches!(action, Action::Cut)
+				&& let Some((unpasted, structural)) = cut.take()
+			{
+				collected.revoke(unpasted, unpasted_cut(unpasted, structural));
+			}
 			if state != State::Pattern || selector.is_none() && !pattern.has_content {
 				let number = collected.operations.len() + 1;
 				collected.poisoned = None;
@@ -3187,12 +3224,7 @@ fn collect_section(
 					)));
 					None
 				},
-				Action::Cut => {
-					if let Some((unpasted, structural)) = cut.replace((number, selector.is_some())) {
-						collected.revoke(unpasted, unpasted_cut(unpasted, structural));
-					}
-					Some(OperationRewrite::Cut)
-				},
+				Action::Cut => Some(OperationRewrite::Cut),
 				Action::Paste(at) => {
 					if let Some((cut, _)) = cut.take() {
 						Some(OperationRewrite::Paste { cut, at })
@@ -3231,6 +3263,14 @@ fn collect_section(
 				operations.push(literal_operation(source, rewrite, all, block, number)?);
 				Ok(())
 			});
+			if matches!(action, Action::Cut)
+				&& collected
+					.operations
+					.last()
+					.is_some_and(|operation| matches!(operation.rewrite, OperationRewrite::Cut))
+			{
+				cut = Some((number, block));
+			}
 			continue;
 		}
 		if selector.is_some() {

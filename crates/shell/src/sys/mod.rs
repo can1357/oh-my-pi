@@ -55,13 +55,16 @@ pub mod utmp;
 
 #[cfg(windows)]
 pub(crate) use crate::sys::spawn::break_console_groups;
+pub(crate) use crate::sys::{fs::host_path, pump::End, relay::Relays};
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,
 	relay::{ByteDecoder, OutputDecoding},
-	spawn::{Exits, Leftover, NativeSpawner, Sessions, SpawnConfig, dispositions_changed},
+	spawn::{
+		Exits, Leftover, NativeSpawner, Sessions, SpawnChanges, SpawnConfig, dispositions_changed,
+		has_seccomp_tracking,
+	},
 };
-pub(crate) use crate::sys::{pump::End, relay::Relays};
 
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.

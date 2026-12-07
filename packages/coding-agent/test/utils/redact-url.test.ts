@@ -18,6 +18,8 @@ describe("redactUrlForLog", () => {
 		["not a url?apiKey=zzz", "not a url"],
 		["not a url#t=zzz", "not a url"],
 		["http://user:pw@exa mple?x=1", "http://exa mple"],
+		["http://user:p/w@exa mple/a", "http://exa mple/a"],
+		["http://user:p@w@exa mple/a", "http://exa mple/a"],
 	])("drops query, fragment and userinfo of unparseable URL %p", (url, redacted) => {
 		expect(redactUrlForLog(url)).toBe(redacted);
 	});

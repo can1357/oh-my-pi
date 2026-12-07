@@ -16,9 +16,9 @@ Rate how complete the assigned task is, judged by its deliverables in the transc
 The rating {{previous.ago}} ago was {{previous.percent}}%{% if previous.stage %} ("{{previous.stage}}"){% endif %}. Update it from the work done since; lower it if more work turned up.
 {% endif %}
 Reply with ONLY one line of JSON, no code fence, no other text:
-{"pct": 40, "stage": "benchmarking the streaming decoder", "watch": "BENCH lines in bg_2 pipe:1, tok_s_stream higher is better, target 70% of roofline"}
+{"pct": 40, "stage": "benchmarking the streaming decoder", "watch": "BENCH lines in cargo-bench pipe:1, tok_s_stream higher is better, target 70% of roofline"}
 - `pct`: whole-number completion, 0–100.
 - `stage`: the task's current work item, as a short label (≤ 80 chars).
-- `watch`: optional (≤ 200 chars). Include it only when some output shows the task's progress as it runs: which job or output (e.g. `bg_2`, its `pipe:1`, a tool's results), which lines or metric, whether higher or lower is better, and the target if there is one. Omit it otherwise.
+- `watch`: optional (≤ 200 chars). Include it only when some output shows the task's progress as it runs: which job or output (e.g. `cargo-bench`, its `pipe:1`, a tool's results), which lines or metric, whether higher or lower is better, and the target if there is one. Omit it otherwise.
 NEVER use tools.
 </progress-check>

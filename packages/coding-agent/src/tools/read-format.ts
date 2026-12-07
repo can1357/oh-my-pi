@@ -49,6 +49,17 @@ export function appendReadNotice(text: string, notice: string, details: ReadTool
 	return text ? `${text}${separator}${notice}` : notice;
 }
 
+/** Like {@link appendReadNotice}, except a model-facing read whose ranges all miss a non-empty source gets the notice as its body, raw or not. */
+export function appendReadBoundsNotice(
+	text: string,
+	notice: string,
+	details: ReadToolDetails,
+	allPastNonEmptySource: boolean,
+	programmatic = false,
+): string {
+	return allPastNonEmptySource && !programmatic ? notice : appendReadNotice(text, notice, details);
+}
+
 /** Carry raw mode through readers that pass suffix-resolution metadata to the shared prefix emitter. */
 export function markRawSuffixResolution(resolution: ReadToolDetails["suffixResolution"], raw: boolean): void {
 	if (resolution && raw) resolution.raw = true;
@@ -349,6 +360,7 @@ export interface InMemoryTextOptions {
 	sourceInternal?: string;
 	entityLabel: string;
 	ignoreResultLimits?: boolean;
+	programmatic?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
 }
@@ -436,7 +448,9 @@ export async function buildInMemoryTextResult(
 				? `The ${options.entityLabel} is empty.`
 				: `Use :1- to read from the start, or :${totalLines} to read the last line.`;
 		const notice = `Line ${requestedStart + 1} is beyond end of ${options.entityLabel} (${totalLines} lines total). ${suggestion}`;
-		return resultBuilder.text(appendReadNotice("", notice, details)).done();
+		return resultBuilder
+			.text(appendReadBoundsNotice("", notice, details, text.length > 0, options.programmatic))
+			.done();
 	}
 
 	// Measure the range as a substring of `text` (equal to joining it) so a large range isn't
@@ -482,9 +496,10 @@ export async function buildInMemoryTextResult(
 	let emittedHashlineHeader = false;
 	let seenLines: number[] | undefined;
 	let rawSeenLines: number[] | undefined;
-	const formatText = (content: string, startNum: number): string => {
+	// Callers pass the displayed line count: raw content keeps its last line's terminator,
+	// so the count cannot be derived from the text.
+	const formatText = (content: string, startNum: number, lineCount: number): string => {
 		startNum += (options.sourceStartLine ?? 1) - 1;
-		const lineCount = countTextLines(content);
 		details.displayContent = {
 			text: content,
 			startLine: startNum,
@@ -531,7 +546,7 @@ export async function buildInMemoryTextResult(
 				firstLineBytes,
 			)}, exceeds ${formatBytes(maxBytes)} limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]`;
 		} else {
-			outputText = formatText(snippet.text, startLineDisplay);
+			outputText = formatText(snippet.text, startLineDisplay, countTextLines(snippet.text));
 		}
 
 		if (snippet.text.length === 0) {
@@ -550,7 +565,7 @@ export async function buildInMemoryTextResult(
 		const endLineDisplay = startLineDisplay + Math.max(0, outputLines - 1);
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, outputLines);
-			outputText = formatText(truncation.content, startLineDisplay);
+			outputText = formatText(truncation.content, startLineDisplay, outputLines);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLineDisplay), startLineDisplay);
 		}
@@ -571,7 +586,7 @@ export async function buildInMemoryTextResult(
 
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, userLimitedLines);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, userLimitedLines);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
@@ -579,7 +594,7 @@ export async function buildInMemoryTextResult(
 	} else {
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, endLine - startLine);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
@@ -697,7 +712,17 @@ export async function buildInMemoryMultiRangeResult(
 		const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`;
 		notices.push(`[Range ${bound} is beyond end of ${options.entityLabel} (${totalLines} lines total); skipped]`);
 	}
-	const finalText = notices.length > 0 ? appendReadNotice(outputText, notices.join("\n"), details) : outputText;
+	if (notices.length > 0) {
+		const notice = notices.join("\n");
+		const allRangesSkipped = outOfBounds.length === ranges.length;
+		outputText = appendReadBoundsNotice(
+			outputText,
+			notice,
+			details,
+			allRangesSkipped && text.length > 0,
+			options.programmatic,
+		);
+	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
@@ -710,7 +735,7 @@ export async function buildInMemoryMultiRangeResult(
 			options.sourceStartLine,
 		);
 	}
-	resultBuilder.text(finalText);
+	resultBuilder.text(outputText);
 	return resultBuilder.done();
 }
 export function decodeUtf8Text(bytes: Uint8Array): string | null {

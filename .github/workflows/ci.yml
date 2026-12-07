@@ -23,6 +23,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          # A root dependency change (lockfile/catalog/patches) affects every
          # job; without these a lockfile-only push shipped untested — and a
          # release retagged onto such a commit never triggered its run.
@@ -53,6 +57,10 @@ on:
          - "LICENSE"
          - "rust-toolchain.toml"
          - "rustfmt.toml"
+         - "tsconfig.base.json"
+         - "tsconfig.json"
+         - "tsconfig.tools.json"
+         - "types/**"
          - "bun.lock"
          - "bunfig.toml"
          - "package.json"
@@ -64,6 +72,13 @@ on:
             description: "Skip npm publish"
             type: boolean
             default: false
+         # A main push takes the mode from its release commit's `Signing:`
+         # line (scripts/release.ts --signing), else best-effort.
+         signing:
+            description: "Release signing: best-effort ships a file unsigned when signing it fails, required fails the release, skip signs nothing"
+            type: choice
+            options: [best-effort, required, skip]
+            default: best-effort
 
 # Release runs publish a `v*` tag pushed atomically with main HEAD; sharing
 # the cheap branch-wide `CI-refs/heads/main` group meant a later main push
@@ -117,6 +132,9 @@ jobs:
          # Canary tags publish to npm's canary dist-tag (derived script-side), mark
          # the GitHub release prerelease, and skip the stable-only brew tap.
          channel: ${{ steps.detect.outputs.channel }}
+         # best-effort, required or skip: the run's `signing` input, else the
+         # release commit's `Signing:` line, else best-effort.
+         signing: ${{ steps.detect.outputs.signing }}
       steps:
          # Only a main-branch run needs tags fetched, so `git tag --points-at
          # HEAD` can see the freshly-pushed `v*`. A tag-ref dispatch reads the
@@ -129,7 +147,16 @@ jobs:
          - name: Detect release tag at HEAD
            id: detect
            shell: bash
+           env:
+              SIGNING: ${{ inputs.signing }}
            run: |
+              signing=${SIGNING:-$(git log -1 --format=%B | sed -n 's/^Signing: //p' | tail -n 1)}
+              signing=${signing:-best-effort}
+              case $signing in
+                best-effort | required | skip) ;;
+                *) echo "::error::unknown signing mode $signing"; exit 1 ;;
+              esac
+              echo "signing=$signing" >> "$GITHUB_OUTPUT"
               is_release=false
               release_tag=""
               channel=stable
@@ -738,7 +765,11 @@ jobs:
    # parallel with the test fan-out; the needs are the two native_addons jobs,
    # whose artifacts supply their addons. bun cross-compiles every target;
    # macOS binaries are Developer ID signed and notarized here too
-   # (rcodesign). release_smoke then runs each binary on its own platform.
+   # (rcodesign). Windows legs Authenticode-sign their addon before embedding
+   # it, then the executable (scripts/codesign.ts); that addon is also
+   # what the npm leaf ships. Windows signing is best-effort: a file it cannot
+   # sign ships unsigned. release_smoke then runs each binary on its own
+   # platform.
    # Publishing (npm leaves, GitHub release, build.stencil.so, core npm) is gated on
    # release_gate downstream.
    release_binary:
@@ -806,6 +837,8 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
+         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -824,10 +857,34 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: ${{ matrix.native_targets }}
+         # The standalone binary writes its embedded addon to disk and loads it,
+         # where Windows judges the DLL on its own signature. Signed after the
+         # version stamp, which leaves an already stamped addon untouched.
+         # Every signing step follows the release's signing mode: best-effort
+         # (the default) leaves a file unsigned when Cloud KMS or the
+         # timestamp authority fails it, required fails the release, skip signs
+         # nothing. codesign.ts replaces a file only after checking its signature.
+         - name: Sign Windows native addon
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         - name: Upload embedded Windows native addon
+           if: matrix.platform == 'win32'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: natives-release-${{ matrix.target_id }}
+              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
+              if-no-files-found: error
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
            run: bun run ci:release:build-binaries
+         - name: Sign Windows release binary
+           if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           env:
+              BINARY: ${{ matrix.binary_path }}
+           run: bun scripts/codesign.ts sign "$BINARY"
          - name: Sign macOS binary
            # Replaces bun's signature with a Developer ID + hardened-runtime one
            # carrying the required JIT, Apple Events, and library-validation
@@ -954,7 +1011,25 @@ jobs:
            shell: pwsh
            env:
               BINARY: binaries/${{ matrix.binary }}
+              SIGNING: ${{ needs.release_metadata.outputs.signing }}
            run: |
+              # An unsigned file fails only when the release requires signing,
+              # else passes with a warning; a broken or foreign signature fails.
+              function Assert-StencilSigned([string] $Path) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+                if ($signature.Status -eq 'NotSigned') {
+                  if ($env:SIGNING -eq 'required') { throw "$Path is not Authenticode-signed" }
+                  Write-Output "::warning::$Path is not Authenticode-signed"
+                  return
+                }
+                if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode') {
+                  throw "Invalid embedded Authenticode signature on ${Path}: $($signature.Status)"
+                }
+                $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+                if ($publisher -cne 'Stencil Labs, Inc.') { throw "Unexpected publisher on ${Path}: $publisher" }
+                if ($null -eq $signature.TimeStamperCertificate) { throw "Missing Authenticode timestamp on $Path" }
+              }
+              Assert-StencilSigned $env:BINARY
               $runtimeDir = Join-Path $env:RUNNER_TEMP "omp-smoke"
               $env:HOME = Join-Path $runtimeDir "home"
               $env:USERPROFILE = $env:HOME
@@ -965,6 +1040,13 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $env:BINARY --smoke-test
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # The addon the binary wrote under the smoke HOME and loaded.
+              $addons = @(Get-ChildItem -LiteralPath $runtimeDir -Recurse -File -Filter 'pi_natives.*.node')
+              if ($addons.Count -eq 0) {
+                if ($env:SIGNING -eq 'required') { throw "--smoke-test left no native addon under $runtimeDir to check" }
+                Write-Output "::warning::--smoke-test left no native addon under $runtimeDir to check"
+              }
+              foreach ($addon in $addons) { Assert-StencilSigned $addon.FullName }
 
    # Publishes the six @oh-my-pi/pi-natives-<tag> leaf packages once
    # validation passes and every binary built. Runs on one linux runner: leaf
@@ -1024,6 +1106,14 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
+         # The exact addons release_binary's Windows legs embedded: signed there
+         # after the same stamp, when signing succeeded.
+         - name: Install the embedded Windows native addons
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              pattern: natives-release-win32-*
+              path: packages/natives/native
+              merge-multiple: true
          - name: Publish native leaf packages
            env:
               # Fallback auth: setup-node wrote an .npmrc referencing
@@ -1084,6 +1174,8 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: write
+         id-token: write
+         attestations: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1116,6 +1208,17 @@ jobs:
                 packages/coding-agent/binaries/omp-* \
                 packages/browser-relay/dist/omp-browser-relay-extension.zip \
                 LICENSE
+         # SHA256SUMS.txt.p7s: a detached, timestamped CMS signature from the
+         # Stencil Labs, Inc. code signing certificate, for checks without gh.
+         # Without it (best-effort or skip) the release ships the attestation alone.
+         - name: Sign checksum manifest
+           if: needs.release_metadata.outputs.signing != 'skip'
+           continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
+           run: bun scripts/codesign.ts sign-detached SHA256SUMS.txt
+         - name: Attest checksum manifest
+           uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+           with:
+              subject-path: SHA256SUMS.txt
          - name: Create GitHub Release
            uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
            with:
@@ -1126,6 +1229,7 @@ jobs:
                  packages/browser-relay/dist/omp-browser-relay-extension.zip
                  LICENSE
                  SHA256SUMS.txt
+                 SHA256SUMS.txt.p7s
               body_path: release-notes.md
               generate_release_notes: true
 

@@ -6,6 +6,7 @@ import {
 	encodeTsp,
 	parseTspApc,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 } from "@oh-my-pi/pi-tui/native/apc";
 
@@ -91,6 +92,7 @@ describe("TSP framing", () => {
 		{ ev: "comment", sf: "s:1", id: "a.doc", quote: "Alpha line", at: 3, note: "too vague" },
 		{ ev: "comment", sf: "s:1", id: "a.doc", comment: "c1", note: "name the API" },
 		{ ev: "uncomment", sf: "s:1", id: "a.doc", comment: "c1" },
+		{ ev: "range", sf: "s:1", id: "pk", from: 1200, to: 1236 },
 		{ ev: "change", sf: "s:1", id: "a.doc", text: "# Plan\n\nnew body\n" },
 		{ ev: "change", sf: "s:1", id: "a.img", value: { mime: "image/jpeg", data: "QUJD", w: 640, h: 480 } },
 		...[true, 5, "x", ["a"], null].map(value => ({ ev: "change", sf: "s", id: "p", item: "i", value })),
@@ -120,6 +122,8 @@ describe("TSP framing", () => {
 		{ ...picture, value: { mime: "image/png", data: "QUJD", w: 640 } },
 		{ ev: "toggle", sf: "s", id: "m", collapsed: true, open: null },
 		{ ev: "action", sf: "s", id: "m", act: "show", checked: "false" },
+		{ ev: "range", sf: "s:1", id: "pk", from: "1200", to: 1236 },
+		{ ev: "range", sf: "s:1", id: "pk", from: 1200 },
 		{ ev: "send", sf: "", id: "a", text: "x" },
 		{ ev: "ack" },
 		{ ev: "nope" },
@@ -137,5 +141,22 @@ describe("TSP framing", () => {
 			kinds: ["col"],
 			x: 2,
 		} as never);
+	});
+});
+
+describe("stringifyTspJson", () => {
+	const lone = (s: string) => /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(s);
+
+	it("replaces lone surrogates with U+FFFD and keeps pairs and literal escape text", () => {
+		const text = `a${String.fromCharCode(0xd800)}b${String.fromCharCode(0xdc00)}c😀d\\ud800e\\${String.fromCharCode(0xdbff)}`;
+		const json = stringifyTspJson({ text });
+		const parsed = JSON.parse(json) as { text: string };
+		expect(lone(parsed.text)).toBe(false);
+		expect(parsed.text).toBe("a\ufffdb\ufffdc😀d\\ud800e\\\ufffd");
+	});
+
+	it("leaves well-formed values unchanged", () => {
+		const value = { text: "plain 😀 \\u0041" };
+		expect(stringifyTspJson(value)).toBe(JSON.stringify(value));
 	});
 });

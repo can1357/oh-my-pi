@@ -50,7 +50,7 @@ import {
 	type ClipboardReadResult,
 	validateEmulateOptions,
 } from "../emulation";
-import type { BrowserFrameInfo } from "../frames";
+import { type BrowserFrameInfo, noFrameError } from "../frames";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { loadedKnownDevices, loadPuppeteer } from "../launch";
 import { parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
@@ -65,9 +65,10 @@ import type {
 	NetworkRouteOptions,
 } from "../network";
 import { normalizeAllowedDomains, urlMatcher } from "../network";
-import { resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
+import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
 import { DEFAULT_STYLE_PROPERTIES } from "../queries";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
+import { extractReadableFromHtml, type ReadableFormat } from "../readable";
 import {
 	enableReact,
 	REACT_HOOK_INIT_SOURCE,
@@ -116,7 +117,8 @@ import {
 	screenshotThreshold,
 	validateScreenshotOptions,
 } from "../screenshot";
-import { normalizeSelectOptions, type SelectOptionInput } from "../select-options";
+import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
 import {
 	type AriaSnapshotBaseline,
 	type AriaSnapshotDiffResult,
@@ -144,6 +146,8 @@ import {
 	writeStorageInPage,
 } from "../storage-state";
 import {
+	type ExtractOptions,
+	extractArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -1336,8 +1340,12 @@ export class TernTab implements InProcessRunTab {
 		const download: BrowserDownload = {
 			path: entry.path,
 			suggestedFilename: path.basename(entry.path),
+			filename: path.basename(entry.path),
 			url: entry.url,
+			finalUrl: entry.url,
+			mimeType: "",
 			bytes,
+			state: "complete",
 		};
 		this.#completedDownloads.push(download);
 		this.#unclaimedDownloads.push(download);
@@ -2268,16 +2276,23 @@ export class TernTab implements InProcessRunTab {
 		frame: FramePath,
 		count: number,
 		button: MouseButtonName = "left",
+		waitUnobscured?: number,
 	): Promise<void> {
 		const pressed = this.#button(button);
-		const box = await this.#target(label, selector, count === 2 ? "dblclick" : "click", frame);
+		// A covered target already waits out the action deadline here; `waitUnobscured` extends that deadline.
+		const timeout =
+			waitUnobscured === undefined ? undefined : clickOpTimeout(resolveOpTimeouts(this.#cellMs), waitUnobscured);
+		const box = await this.#target(label, selector, count === 2 ? "dblclick" : "click", frame, timeout);
 		await this.#clickAt(box, pressed, count);
 	}
 
 	// ─── Interaction ──────────────────────────────────────────────────────
 
 	/** Click the element's centre with a trusted mouse click, optionally with another button or click count. */
-	async click(selector: string, options?: { button?: MouseButtonName; count?: number }): Promise<void> {
+	async click(
+		selector: string,
+		options?: { button?: MouseButtonName; count?: number; waitUnobscured?: number },
+	): Promise<void> {
 		await this.clickIn(selector, null, options);
 	}
 
@@ -2285,15 +2300,27 @@ export class TernTab implements InProcessRunTab {
 	async clickIn(
 		selector: string | TernSelector,
 		frame: FramePath,
-		options?: { button?: MouseButtonName; count?: number },
+		options?: { button?: MouseButtonName; count?: number; waitUnobscured?: number },
 	): Promise<void> {
 		const count = Math.max(1, Math.floor(options?.count ?? 1));
-		await this.#clickSelector(`tab.click(${describe(selector)})`, selector, frame, count, options?.button);
+		await this.#clickSelector(
+			`tab.click(${describe(selector)})`,
+			selector,
+			frame,
+			count,
+			options?.button,
+			options?.waitUnobscured,
+		);
 	}
 
-	/** Double-click the element's centre. */
-	async dblclick(selector: string | TernSelector, frame: FramePath = null): Promise<void> {
-		await this.#clickSelector(`tab.dblclick(${describe(selector)})`, selector, frame, 2);
+	/** Double-click the element's centre; page code passes `{ waitUnobscured }` where handles pass their frame. */
+	async dblclick(
+		selector: string | TernSelector,
+		frameOrOptions: FramePath | { waitUnobscured?: number } = null,
+	): Promise<void> {
+		const frame = typeof frameOrOptions === "string" ? frameOrOptions : null;
+		const waitUnobscured = typeof frameOrOptions === "string" ? undefined : frameOrOptions?.waitUnobscured;
+		await this.#clickSelector(`tab.dblclick(${describe(selector)})`, selector, frame, 2, "left", waitUnobscured);
 	}
 
 	/** Move the pointer over the element's centre. */
@@ -2584,13 +2611,20 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Select `<select>` options by value, label, or zero-based index. */
-	async select(selector: string | TernSelector, ...values: SelectOptionInput[]): Promise<string[]> {
+	async select(selector: string | TernSelector, ...values: SelectOptionInput[]): Promise<SelectResult> {
 		const choices = normalizeSelectOptions(values, { coercePrimitives: true });
 		const spec = this.#spec(selector);
 		await this.#target(`tab.select(${describe(selector)})`, spec, "point", null);
 		return await this.#onKit(spec, null, (kitSpec, kitFrame) =>
-			this.#kit<string[]>("select", [kitSpec, choices], kitFrame),
+			this.#kit<SelectResult>("select", [kitSpec, choices], kitFrame),
 		);
+	}
+
+	/** Summarize the form `selector` names or sits in, that element's controls, or every form; see {@link FORM_SUMMARY_SOURCE}. */
+	async form(selector?: string | TernSelector): Promise<FormSummary | FormSummary[] | null> {
+		if (selector === undefined) return (await this.#eval(FORM_SUMMARY_SOURCE, [null], "page", null)) as FormSummary[];
+		if ((await this.count(selector)) === 0) return null;
+		return (await this.evaluateOnElement(this.#spec(selector), FORM_SUMMARY_SOURCE, [], null)) as FormSummary;
 	}
 
 	/**
@@ -3053,8 +3087,8 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Readable text/markdown of the page. */
-	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
-		const format = formatArg ?? "markdown";
+	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		return await this.#quickRead("tab.extract()", async () => {
 			const html = await this.pageContent();
 			const readable = await extractReadableFromHtml(html, this.#url, format, opts);
@@ -3246,20 +3280,24 @@ export class TernTab implements InProcessRunTab {
 	async frames(): Promise<BrowserFrameInfo[]> {
 		await this.#pull();
 		const children = await this.#kit<TernFrameInfo[]>("frames", []);
-		const result: BrowserFrameInfo[] = [{ id: "main", name: "", url: this.#url, parentId: null }];
-		for (const child of children) {
-			const parent = child.path.includes(".") ? child.path.slice(0, child.path.lastIndexOf(".")) : "main";
-			const info: BrowserFrameInfo = {
-				id: child.path,
-				name: child.name ?? child.id ?? "",
-				url: child.url ?? this.#frameUrls.get(child.path) ?? child.src ?? "",
-				parentId: parent,
-			};
-			if (child.id) info.selector = `iframe[id=${JSON.stringify(child.id)}]`;
-			else if (child.name) info.selector = `iframe[name=${JSON.stringify(child.name)}]`;
-			result.push(info);
-		}
-		return result;
+		return [
+			{ id: "main", name: "", url: this.#url, parentId: null },
+			...children.map(child => this.#frameInfo(child)),
+		];
+	}
+
+	/** A child frame as `frames()` reports it. */
+	#frameInfo(child: TernFrameInfo): BrowserFrameInfo {
+		const parent = child.path.includes(".") ? child.path.slice(0, child.path.lastIndexOf(".")) : "main";
+		const info: BrowserFrameInfo = {
+			id: child.path,
+			name: child.name ?? child.id ?? "",
+			url: child.url ?? this.#frameUrls.get(child.path) ?? child.src ?? "",
+			parentId: parent,
+		};
+		if (child.id) info.selector = `iframe[id=${JSON.stringify(child.id)}]`;
+		else if (child.name) info.selector = `iframe[name=${JSON.stringify(child.name)}]`;
+		return info;
 	}
 
 	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL. */
@@ -3274,15 +3312,21 @@ export class TernTab implements InProcessRunTab {
 			const found = await this.#kit<string | null>("frameOf", [spec]).catch(() => null);
 			if (found) return new TernFrame(this, found);
 		}
-		const match = (await this.frames()).find(
-			frame =>
-				frame.parentId !== null &&
-				(frame.id === selectorOrNameOrUrl ||
-					frame.name === selectorOrNameOrUrl ||
-					frame.url === selectorOrNameOrUrl),
+		await this.#pull();
+		const children = await this.#kit<TernFrameInfo[]>("frames", []);
+		const match = children.find(child => {
+			const info = this.#frameInfo(child);
+			return (
+				info.id === selectorOrNameOrUrl || info.name === selectorOrNameOrUrl || info.url === selectorOrNameOrUrl
+			);
+		});
+		if (match) return new TernFrame(this, match.path);
+		// The refusal lists each frame's live URL, or its resolved `src` when cross-origin: `#frameUrls` is keyed by
+		// frame path, which a removed sibling shifts onto another frame.
+		throw noFrameError(
+			selectorOrNameOrUrl,
+			children.map(child => ({ name: child.name ?? child.id ?? "", url: child.url ?? child.resolvedSrc ?? "" })),
 		);
-		if (!match) throw new ToolError(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)}) found no matching frame`);
-		return new TernFrame(this, match.id);
 	}
 
 	/** The confirm/prompt Tern holds for a decision. */
@@ -3615,8 +3659,23 @@ export class TernTab implements InProcessRunTab {
 		this.#downloadDir = resolved;
 	}
 
+	/** Saving a response body from the page needs Chromium's page protocol. */
+	async fetchFile(
+		_url: string,
+		_opts?: { timeout?: number; dir?: string; filename?: string },
+	): Promise<BrowserDownload> {
+		throw new ToolError(
+			'tab.fetchFile() is not supported on the Tern backend; open the tab with app: "relay" or "chromium"',
+		);
+	}
+
 	/** Wait for the next completed download. */
-	async waitForDownload(opts?: { timeout?: number }): Promise<BrowserDownload> {
+	async waitForDownload(opts?: { timeout?: number; dir?: string; filename?: string }): Promise<BrowserDownload> {
+		if (opts?.dir !== undefined || opts?.filename !== undefined) {
+			throw new ToolError(
+				"tab.waitForDownload({ dir, filename }) is not supported on the Tern backend; open the tab with a downloads folder instead",
+			);
+		}
 		if (!this.#downloadDir) await this.#enableDownloads();
 		const failedBefore = new Set(
 			[...this.#downloads].filter(([, entry]) => entry.state === "failed").map(([id]) => id),
@@ -3895,6 +3954,16 @@ export class TernTab implements InProcessRunTab {
 		return requireReactHookResult(envelope as ReactPageEnvelope<ReactSuspenseBoundary[]>);
 	}
 
+	/** In-page dialogs (modals, ARIA dialogs, open `<dialog>`s) shown now. */
+	async pageDialogs(): Promise<PageDialog[]> {
+		return (await this.#evalExpression(PAGE_DIALOGS_EXPRESSION, this.#signal)) as PageDialog[];
+	}
+
+	/** In-page dialog notifications: the Chromium tab worker watches for them; this backend does not. */
+	onDialog(_listener: (dialog: PageDialog) => unknown): () => void {
+		throw this.#unsupported("onDialog", "it does not watch the page for dialogs; poll tab.pageDialogs() instead");
+	}
+
 	/** Page-provided WebMCP tools: Chromium only. */
 	async webmcpList(_options: WebMcpListOptions = {}): Promise<WebMcpListResult> {
 		throw this.#unsupported("webmcpList", noWebMcp(this.product));
@@ -4169,7 +4238,7 @@ export class TernElementHandle {
 	}
 
 	/** Select options. */
-	async select(...values: SelectOptionInput[]): Promise<string[]> {
+	async select(...values: SelectOptionInput[]): Promise<SelectResult> {
 		return await this.#tab.select(this.#spec, ...values);
 	}
 

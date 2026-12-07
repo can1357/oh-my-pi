@@ -69,13 +69,6 @@ export interface TruncationSummaryOptions {
 	totalFileLines?: number;
 }
 
-export interface TruncationTextOptions {
-	direction: "head" | "tail" | "middle";
-	totalLines?: number;
-	totalBytes?: number;
-	maxBytes?: number;
-}
-
 /**
  * Fluent builder for OutputMeta.
  *
@@ -271,51 +264,6 @@ export class OutputMetaBuilder {
 			artifactId,
 			...(artifactElidedBytes ? { artifactElidedBytes } : {}),
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
-		};
-
-		return this;
-	}
-
-	/** Add truncation info from truncated output text. No-op if truncation not detected. */
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		const outputLines = text.length > 0 ? text.split("\n").length : 0;
-		const outputBytes = Buffer.byteLength(text, "utf-8");
-		const totalLines = options.totalLines ?? outputLines;
-		const totalBytes = options.totalBytes ?? outputBytes;
-
-		const truncated = totalLines > outputLines || totalBytes > outputBytes || false;
-		if (!truncated) return this;
-
-		const truncatedBy: "lines" | "bytes" =
-			options.maxBytes && outputBytes >= options.maxBytes
-				? "bytes"
-				: totalBytes > outputBytes
-					? "bytes"
-					: totalLines > outputLines
-						? "lines"
-						: "bytes";
-
-		let shownStart: number;
-		let shownEnd: number;
-
-		if (options.direction === "tail") {
-			shownStart = totalLines - outputLines + 1;
-			shownEnd = totalLines;
-		} else {
-			shownStart = 1;
-			shownEnd = outputLines;
-		}
-
-		this.#meta.truncation = {
-			direction: options.direction,
-			truncatedBy,
-			totalLines,
-			totalBytes,
-			outputLines,
-			outputBytes,
-			maxBytes: options.maxBytes,
-			shownRange: { start: shownStart, end: shownEnd },
-			nextOffset: options.direction === "head" ? shownEnd + 1 : undefined,
 		};
 
 		return this;
@@ -610,7 +558,9 @@ async function spillLargeResultToArtifact(
 		for (const part of textParts) totalBytes += Buffer.byteLength(part, "utf-8");
 		if (totalBytes <= threshold) return result;
 	}
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const joined = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	// This join can reconstruct a multiline secret split across content blocks.
+	const fullText = context?.toolSecrets?.sanitizeText(joined) ?? joined;
 
 	// Save the full output as an artifact so the elided bytes stay recoverable.
 	// In a persistent session this hits `Bun.write`, which can throw (disk full,
@@ -757,7 +707,8 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	const processed = await spillLargeResultToArtifact(safe, toolName, context);
 	const meta: OutputMeta | undefined = processed.details?.meta;
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
@@ -775,7 +726,8 @@ async function wrappedExecute(
 	let own: AgentToolResult;
 	let result: AgentToolResult;
 	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
 		if (context?.programmatic) return own;
@@ -801,7 +753,7 @@ async function wrappedExecute(
 		result = await shape({
 			tool: this.name,
 			toolCallId,
-			args: params,
+			args: context.toolSecrets?.sanitizeArguments(params, this.name) ?? params,
 			own,
 			result,
 			signal,
