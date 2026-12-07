@@ -92,7 +92,9 @@ describe("failed child evidence", () => {
 				output: "Findings: 42 rows.",
 				outputPath: artifactPath,
 				patchPath: path.join(artifactsDir, `${agentId}.patch`),
-			});
+				resolvedModel: "anthropic/claude-opus-5-5:high",
+				resolvedModelIsFallback: false,
+			};
 		});
 
 		const tool = await TaskTool.create(createSession(tempDir.path()));
@@ -107,9 +109,14 @@ describe("failed child evidence", () => {
 		expect(result.isError).toBe(true);
 		expect(salvaged?.exitCode).toBe(0);
 		expect(salvaged?.outputPath).toBe(artifactPath);
-		const failure = text?.type === "text" ? text.text : "";
-		expect(failure).toContain("exit 0.");
-		expect(failure).toContain(`Its output is at \`agent://${salvaged?.id}\``);
+		expect(text?.type === "text" ? text.text : "").toContain("The child finished before this failure: exit 0.");
+		expect(text?.type === "text" ? text.text : "").toContain(`Its output is at \`agent://${salvaged?.id}\``);
+		// The child resolved a model before the merge threw, so the failure the
+		// parent reads carries the model and the fallback verdict: the parent
+		// verifies which model ran without parsing the child's session JSONL
+		// (#16135 review).
+		expect(text?.type === "text" ? text.text : "").toContain('model="anthropic/claude-opus-5-5:high"');
+		expect(text?.type === "text" ? text.text : "").not.toContain("fallback=");
 		// The artifact the failure points at survives the run's cleanup.
 		const resolved = await new AgentProtocolHandler().resolve(parseInternalUrl(`agent://${salvaged?.id}`));
 		expect(resolved.content).toBe("Findings: 42 rows.");
