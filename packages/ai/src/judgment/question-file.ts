@@ -20,7 +20,14 @@
  * ```
  */
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { ChoiceQuestion, NoulQuestion, Question, Questions, ScoreQuestion } from "./types";
+import {
+	type ChoiceQuestion,
+	idMap,
+	type NoulQuestion,
+	type Question,
+	type Questions,
+	type ScoreQuestion,
+} from "./types";
 
 /** One question as a JSON question file writes it; {@link QuestionFor} gives its kind. */
 export interface QuestionSpec {
@@ -54,7 +61,7 @@ export type QuestionsFor<F extends QuestionFile> = { [K in keyof F]: QuestionFor
  */
 export function judgeQuestions<F extends QuestionFile>(file: F): QuestionsFor<F>;
 export function judgeQuestions(file: QuestionFile): Questions {
-	const questions: Questions = {};
+	const questions: Questions = idMap();
 	for (const id in file) questions[id] = toQuestion(id, file[id]);
 	return questions;
 }

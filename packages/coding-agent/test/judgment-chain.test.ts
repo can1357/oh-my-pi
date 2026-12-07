@@ -1022,6 +1022,58 @@ describe("ChainJudge", () => {
 			expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM states").get()?.n).toBe(1);
 		});
 
+		it("keeps a __proto__ question id as an own answer through a cache miss and a cache hit", async () => {
+			using tempDir = TempDir.createSync("@omp-judgment-proto-");
+			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
+			const { judge } = setup([JEV_PREVIEW]);
+			const sent: string[][] = [];
+			mockFetch((_url, body) => {
+				const ids = Object.keys(JSON.parse(body).questions as Record<string, NoulQuestion>);
+				sent.push(ids);
+				const answers = Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.4 }]));
+				return Response.json({ model: "jev-1.13.0", answers, usage: { input_tokens: 10 * ids.length } });
+			});
+			const chain = judge({ cache });
+			const state = { file: "a.ts", body: "x" };
+			const questions = JSON.parse(
+				'{"__proto__":{"type":"noul","instructions":"P?"},"normal":{"type":"noul","instructions":"N?"}}',
+			) as Record<string, NoulQuestion>;
+
+			const miss = await chain.judge({ state, questions });
+			const hit = await chain.judge({ state, questions });
+			cache.close();
+
+			expect(sent).toEqual([["__proto__", "normal"]]);
+			expect(Object.keys(miss.answers).sort()).toEqual(["__proto__", "normal"]);
+			expect(Object.keys(hit.answers).sort()).toEqual(["__proto__", "normal"]);
+		});
+
+		it("keeps a __proto__ question id as an own answer when the cache read throws", async () => {
+			using tempDir = TempDir.createSync("@omp-judgment-proto-read-");
+			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
+			const cache = JudgmentCache.open(dbPath);
+			// Dropping the table makes the prepared lookup read fail inside lookup()'s try block.
+			using db = new Database(dbPath);
+			db.run("DROP TABLE oracle");
+			const { judge } = setup([JEV_PREVIEW]);
+			const sent: string[][] = [];
+			mockFetch((_url, body) => {
+				const ids = Object.keys(JSON.parse(body).questions as Record<string, NoulQuestion>);
+				sent.push(ids);
+				const answers = Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.4 }]));
+				return Response.json({ model: "jev-1.13.0", answers, usage: { input_tokens: 10 * ids.length } });
+			});
+			const questions = JSON.parse(
+				'{"__proto__":{"type":"noul","instructions":"P?"},"normal":{"type":"noul","instructions":"N?"}}',
+			) as Record<string, NoulQuestion>;
+
+			const result = await judge({ cache }).judge({ state: { file: "a.ts", body: "x" }, questions });
+			cache.close();
+
+			expect(sent).toEqual([["__proto__", "normal"]]);
+			expect(Object.keys(result.answers).sort()).toEqual(["__proto__", "normal"]);
+		});
+
 		it("journals a native judgment by reference: state id, headline answers, and cached count", async () => {
 			using tempDir = TempDir.createSync("@omp-judgment-journal-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
