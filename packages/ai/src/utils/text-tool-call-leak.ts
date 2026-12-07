@@ -22,8 +22,10 @@ import { matchClose, type SpanSkip } from "../dialect/bracket-scan";
 import { parseCompleteToolName } from "../dialect/coercion";
 import type { AssistantMessage, OpenAIResponsesHistoryPayload, ProviderPayload, Tool } from "../types";
 
-// Code the model deliberately quoted (fences, inline spans) is not a tool call.
-const QUOTED_CODE_PATTERN = /(```|~~~)[\s\S]*?(?:\1|$)|`[^`\n]*`/g;
+// Code the model deliberately quoted is not a tool call: a fence of three or more
+// backticks or tildes, closed by the same run or left open to the end, or an
+// inline span opened and closed by backtick runs of the same length (one or two).
+const QUOTED_CODE_PATTERN = /(`{3,}|~{3,})[\s\S]*?(?:\1|$)|(?<!`)(``?)(?!`)[^\n]*?(?<!`)\2(?!`)/g;
 const TOOL_CALL_OPEN = "<tool_call>";
 const TOOL_CALL_CLOSE = "</tool_call>";
 const FUNCTION_OPEN = "<function=";
@@ -31,10 +33,13 @@ const FUNCTION_CLOSE = "</function>";
 // Where a call written as text can start: a `<tool_call>` wrapper, `<function=…>`
 // markup, or a JSON object that opens a line.
 const CALL_START = /<tool_call>|<function=|(?<=^[ \t]*)\{(?=\s*"name"\s*:)/gm;
-// `<function=NAME>`, bare or as the body of a `<tool_call>` wrapper.
-const FUNCTION_HEAD = /^\s*<function=([^\s<>]+)>/;
+// `<function=NAME>`, bare or as the body of a `<tool_call>` wrapper, followed by
+// call structure (a `<parameter=` tag or `</function>`), so a tag named in prose is not a call.
+const FUNCTION_HEAD = /^\s*<function=([^\s<>]+)>(?=\s*(?:<parameter=|<\/function>))/;
 // A bare JSON call names its tool first, then its arguments under any of the keys models use for them.
 const JSON_CALL_HEAD = /^\{\s*"name"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"(?:arguments|args|parameters)"\s*:/;
+// Closing brackets a malformed JSON call leaves after its object (mismatched nesting).
+const STRAY_JSON_CLOSERS = /(?:\s*[\]}])*/y;
 const NON_WHITESPACE = /\S/g;
 
 /** Spans of `text` the model deliberately quoted as code (fences, inline code), in text order. */
@@ -70,13 +75,19 @@ const parseFunctionCall: TextCallParser = (text, at) => {
 	return { name, end: close === -1 ? text.length : close + FUNCTION_CLOSE.length };
 };
 
-/** A bare JSON call object at `at`; one whose string or braces never close runs to the end of the text. */
+/**
+ * A bare JSON call object at `at`, with any stray closing brackets after it; one
+ * whose string or braces never close runs to the end of the text.
+ */
 const parseJsonCall: TextCallParser = (text, at) => {
 	const rest = text.slice(at);
 	const name = JSON_CALL_HEAD.test(rest) ? parseCompleteToolName(rest) : undefined;
 	if (name === undefined) return undefined;
 	const close = matchClose(text, at, "{", "}", skipJsonString);
-	return { name, end: close === -1 ? text.length : close + 1 };
+	if (close === -1) return { name, end: text.length };
+	STRAY_JSON_CLOSERS.lastIndex = close + 1;
+	STRAY_JSON_CLOSERS.exec(text);
+	return { name, end: STRAY_JSON_CLOSERS.lastIndex };
 };
 
 /** Index just past the JSON string opening at `i` (the text length when it never closes); -1 when none opens there. */
@@ -127,10 +138,19 @@ function findTrailingTextToolCall(
 	return undefined;
 }
 
+/** Text a Responses `message` content part contributes to the message's text block (see `finalizeMessageText`). */
+function partText(part: unknown): string {
+	if (!isRecord(part)) return "";
+	const text = part.type === "output_text" ? part.text : part.refusal;
+	return typeof text === "string" ? text : "";
+}
+
 /**
- * `payload` with the trailing call cut from its last `message` item's final
- * `output_text` as well: same-model replay sends these items verbatim, so a call
- * cut only from `content` would go back to the model as it was written.
+ * `payload` with the trailing call cut from its last `message` item as well:
+ * same-model replay sends these items verbatim, so a call cut only from
+ * `content` would go back to the model as it was written. The message's text
+ * block joins all of the item's parts, so the call is found in that joined text
+ * and every part from the cut on is shortened or dropped.
  * `undefined` when it is not a Responses payload or that text ends in no such call.
  */
 function cutPayloadTextToolCall(
@@ -140,14 +160,23 @@ function cutPayloadTextToolCall(
 	if (payload?.type !== "openaiResponsesHistory") return undefined;
 	const index = payload.items.findLastIndex(item => item.type === "message");
 	const item = payload.items[index];
-	const parts = item?.content;
+	const parts: unknown = item?.content;
 	if (!item || !Array.isArray(parts)) return undefined;
-	const part: unknown = parts.at(-1);
-	if (!isRecord(part) || typeof part.text !== "string") return undefined;
-	const call = findTrailingTextToolCall(part.text, isOffered);
+	const texts = parts.map(partText);
+	const joined = texts.join("");
+	const call = findTrailingTextToolCall(joined, isOffered);
 	if (call === undefined) return undefined;
-	const text = part.text.slice(0, call.start).trimEnd();
-	const content = text.length > 0 ? parts.with(-1, { ...part, text }) : parts.slice(0, -1);
+	const keep = joined.slice(0, call.start).trimEnd().length;
+	const content: unknown[] = [];
+	let offset = 0;
+	for (const [i, part] of parts.entries()) {
+		const text = texts[i]!;
+		if (offset + text.length <= keep) content.push(part);
+		else if (offset < keep && isRecord(part)) {
+			content.push({ ...part, [part.type === "output_text" ? "text" : "refusal"]: text.slice(0, keep - offset) });
+		} else break;
+		offset += text.length;
+	}
 	const items =
 		content.length > 0 ? payload.items.with(index, { ...item, content }) : payload.items.toSpliced(index, 1);
 	return { ...payload, items };

@@ -5,9 +5,11 @@
 ### Added
 
 - Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+- Added `removeTrailingTextToolCall` (`@oh-my-pi/pi-ai/utils/text-tool-call-leak`): it strips a tool call a `stop` turn wrote as text at the end of its reply (a `<tool_call>` block, `<function=…>` markup, or bare call JSON naming one of the given tools) from the message and from its OpenAI Responses replay payload, so the call is not replayed to the model ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
+- DeepSeek DSML leak removal no longer strips markup quoted in a double-backtick code span, or in a fence of four or more backticks that contains a three-backtick fence ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `antigravity-cli` tearing down its live conversation and replaying full history whenever provider image-budget clamping omits an older image `agy` already received ([#21940](https://github.com/can1357/oh-my-pi/pull/21940) by [@y0usaf](https://github.com/y0usaf))
 - Switching from Cursor (`cursor-agent`) back to a Claude target no longer replays Cursor's unsigned Claude thinking as an invalid `signature: ""` block or demoted assistant text ([#21933](https://github.com/can1357/oh-my-pi/issues/21933), [#21936](https://github.com/can1357/oh-my-pi/pull/21936) by [@ElNeMeR70](https://github.com/ElNeMeR70))
 - Idle `agy acp` subprocesses no longer accumulate in `providerSessionState` until multi-GB RAM exhaustion: an idle, turn-free Antigravity CLI host stops its ACP process after 10 minutes and reloads the on-disk conversation on the next turn; account rotation evicts the previous account's host for the same session, and abandoned tool boundaries are force-retired after 30 minutes ([#21757](https://github.com/can1357/oh-my-pi/issues/21757)) ([#21784](https://github.com/can1357/oh-my-pi/pull/21784) by [@koeria](https://github.com/koeria))

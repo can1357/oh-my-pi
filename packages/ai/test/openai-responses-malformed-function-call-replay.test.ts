@@ -105,3 +105,26 @@ it("replays a turn cut of its trailing text tool call without the call in its na
 	);
 	expect(input).toContainEqual(expect.objectContaining({ type: "reasoning", encrypted_content: "enc_1" }));
 });
+
+it("replays a turn cut of a trailing text tool call split across native message parts without the call", () => {
+	const parts = ["Planning.\n<tool_", 'call>{"name":"echo","arguments":{}}</tool_call>'];
+	const previous = withNativeHistory([
+		{
+			type: "message",
+			id: "msg_1",
+			role: "assistant",
+			content: parts.map(text => ({ type: "output_text", text })),
+		},
+	]);
+	previous.stopReason = "stop";
+	// The message's text block joins every part, so the call is whole only there.
+	previous.content = [{ type: "text", text: parts.join("") }];
+
+	expect(removeTrailingTextToolCall(previous, [{ name: "echo" }])).toBe("echo");
+	const input = replayInput(model, [previous]);
+
+	expect(JSON.stringify(input)).not.toContain("<tool_");
+	expect(input).toContainEqual(
+		expect.objectContaining({ type: "message", content: [{ type: "output_text", text: "Planning." }] }),
+	);
+});

@@ -2281,6 +2281,9 @@ async function streamAssistantResponse(
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
 	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
+	// What this request lets the model call (the in-band set when tool calling is owned;
+	// none under `toolChoice: "none"`): only those make a call written as text a failed call.
+	const callableTools = effectiveToolChoice === "none" ? undefined : (promptToolWireTools ?? llmContext.tools);
 	const effectiveReasoning = dynamicReasoning ?? config.reasoning;
 	const effectiveDisableReasoning = dynamicDisableReasoning ?? config.disableReasoning;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
@@ -2530,7 +2533,7 @@ async function streamAssistantResponse(
 						if (config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 						}
-						const leakNudge = textToolCallLeakNudge(finalMessage, dsmlLeak, context.tools);
+						const leakNudge = textToolCallLeakNudge(finalMessage, dsmlLeak, callableTools);
 						if (leakNudge) textToolCallLeaks.set(finalMessage, leakNudge);
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
@@ -2794,7 +2797,7 @@ async function streamAssistantResponse(
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
-				const leakNudge = textToolCallLeakNudge(trailing, dsmlLeak, context.tools);
+				const leakNudge = textToolCallLeakNudge(trailing, dsmlLeak, callableTools);
 				trailing = snapshotAssistantMessage(trailing);
 				if (leakNudge) textToolCallLeaks.set(trailing, leakNudge);
 				const finalToolCallsCanDispatch =
@@ -3069,15 +3072,16 @@ function removeDsmlLeak(message: AssistantMessage): boolean {
 /**
  * The failure nudge owed by a finalized turn that wrote its tool call as text
  * and made none: unhealed DSML that {@link removeDsmlLeak} already stripped, or
- * a call naming one of `tools` at the end of its text, stripped here. Runs after
- * `transformAssistantMessage`, so a host rewrite that turns such text into a
- * real call wins. Not gated per model: the call must name an offered tool and
- * end the turn's text outside quoted code, which no plain answer does.
+ * a call naming one of the request's callable `tools` at the end of its text,
+ * stripped here. Runs after `transformAssistantMessage`, so a host rewrite that
+ * turns such text into a real call wins. Not gated per model: the call must name
+ * a callable tool and end the turn's text outside quoted code, which no plain
+ * answer does.
  */
 function textToolCallLeakNudge(
 	message: AssistantMessage,
 	dsmlLeak: boolean,
-	tools: AgentContext["tools"],
+	tools: Context["tools"],
 ): string | undefined {
 	if (dsmlLeak) return dsmlToolCallLeakPrompt;
 	const tool = tools ? removeTrailingTextToolCall(message, tools) : undefined;
