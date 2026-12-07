@@ -6,11 +6,11 @@
 
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-- Added the opt-in `monitor` tool to create, poll and delete recurring web monitors on Parallel, Firecrawl or Exa
+- Added the opt-in `monitor` tool to create, poll and delete recurring web monitors on Parallel, Firecrawl or Exa ([#22071](https://github.com/can1357/oh-my-pi/pull/22071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Removed
 
-- Removed the never-registered Exa Websets MCP helpers and `MCPWrappedTool` from `exa/mcp-client`
+- Removed the never-registered Exa Websets MCP helpers and `MCPWrappedTool` from `exa/mcp-client` ([#22071](https://github.com/can1357/oh-my-pi/pull/22071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
