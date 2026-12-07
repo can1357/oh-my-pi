@@ -29,6 +29,7 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -48,6 +49,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
+import { agentOutputOwnerForPath } from "../task/runtime/output-owners";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -164,6 +166,8 @@ interface OutputTarget {
 	segments: string[];
 	dirs: string[];
 	registry?: AgentRegistryApi;
+	/** Root session of the caller, used to skip foreign artifact candidates. */
+	rootSessionId?: string;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -339,7 +343,29 @@ async function isBlankFile(file: string): Promise<boolean> {
 /** Whether `<id>`'s published output predates the run the agent has open now. */
 function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	const ref = registry.get(outputId);
-	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
+	if (!ref || ref.kind === "advisor") return false;
+	if (registry.isRunning(ref)) return true;
+	return (
+		getLiveExternalAgent(outputId, {
+			sessionKey: ref.sessionKey,
+			refGeneration: ref.generation,
+		})?.handle.isRunning === true
+	);
+}
+
+/** A live/progress fallback is readable only from the caller's root (unknown owner stays readable). */
+function refBelongsToRoot(ref: { sessionKey?: string } | undefined, rootSessionId: string | undefined): boolean {
+	if (!ref) return false;
+	if (rootSessionId === undefined) return true;
+	return ref.sessionKey === undefined || ref.sessionKey === rootSessionId;
+}
+
+/** A caller may read only an artifact whose directory belongs to its own root session. */
+export function ownsAgentOutputPath(filePath: string, rootSessionId: string | undefined): boolean {
+	const owner = agentOutputOwnerForPath(filePath);
+	if (owner === undefined) return true;
+	if (rootSessionId === undefined) return true;
+	return owner === rootSessionId;
 }
 
 /**
@@ -380,10 +406,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		if (isSuperseded(registry, outputId)) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+		const foundPath = (await this.#findOutput(dirs, outputId, context?.rootSessionId)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -443,20 +470,34 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start.
+		const callerSessionKey =
+			session.getRootSessionId?.() ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 		const recipient = registry.get(to);
+		const liveExternal = recipient
+			? getLiveExternalAgent(to, {
+					sessionKey: recipient.sessionKey,
+					refGeneration: recipient.generation,
+				})
+			: undefined;
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
+			recipient?.session || liveExternal || (recipient && recipient.status !== "running")
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
+			IrcBus.global().park({
+				from: senderId,
+				...(callerSessionKey ? { fromSessionKey: callerSessionKey } : {}),
+				to,
+				body: content,
+				...(progress ? { progress: true } : {}),
+			});
 			return {
 				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), callerSessionKey },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
@@ -489,6 +530,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
 			dirs: await this.#outputDirs(context),
 			registry,
+			rootSessionId: context?.rootSessionId,
 		});
 	}
 
@@ -572,20 +614,21 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
 		const { outputId, dirs, registry } = target;
 		const extraction = target.segments.length > 0;
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
+		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId, target.rootSessionId) : undefined;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
+			const fallbackRef = refBelongsToRoot(ref, target.rootSessionId) ? ref : undefined;
+			const progress = fallbackRef && fallbackRef.kind !== "advisor" ? fallbackRef : await target.remoteProgress?.();
+			if (progress) return this.#resolveProgress(url, progress, { extraction, main: fallbackRef?.kind === "main" });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
 				registry
 					?.list()
-					.filter(candidate => candidate.kind !== "advisor")
+					.filter(candidate => candidate.kind !== "advisor" && refBelongsToRoot(candidate, target.rootSessionId))
 					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
@@ -597,7 +640,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
 			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
+			const fallbackRef = refBelongsToRoot(ref, target.rootSessionId) ? ref : undefined;
+			const progress = fallbackRef && fallbackRef.kind !== "advisor" ? fallbackRef : await target.remoteProgress?.();
 			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
@@ -745,7 +789,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Returns the resolved path and its same-dir `.json` sidecar, plus the set
 	 * of available ids gathered from the scanned dirs for the not-found message.
 	 */
-	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
+	async #findOutput(dirs: string[], id: string, rootSessionId?: string): Promise<OutputScan> {
 		const byId = new Map<string, string>();
 		const jsonById = new Map<string, string>();
 		let anyDirExists = false;
@@ -761,12 +805,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			for (const f of files) {
 				if (f.endsWith(".json")) {
 					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
+					const jsonPath = path.join(dir, f);
+					if (ownsAgentOutputPath(jsonPath, rootSessionId) && !jsonById.has(jsonId)) {
+						jsonById.set(jsonId, jsonPath);
+					}
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
 				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+				const outputPath = path.join(dir, f);
+				if (!ownsAgentOutputPath(outputPath, rootSessionId)) continue;
+				if (!byId.has(id)) byId.set(id, outputPath);
 			}
 		}
 		const availableIds = new Set(byId.keys());

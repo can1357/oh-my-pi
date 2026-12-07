@@ -17,6 +17,7 @@ import {
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
@@ -95,9 +96,18 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	// Accepted runs that never terminalized: reported as actionable state
 	// instead of a generic stale-registration hint (#11079).
 	const staleAccepted = new Set(registry.staleAcceptedRuns().map(ref => ref.id));
+	const callerSessionKey = killScopeSessionKey(session);
 	const out: AgentActivitySnapshot[] = [];
 	for (const ref of registry.list()) {
-		if (ref.kind !== "sub" || ref.status !== "running") continue;
+		if (ref.kind !== "sub") continue;
+		if (callerSessionKey !== undefined && ref.sessionKey !== undefined && ref.sessionKey !== callerSessionKey)
+			continue;
+		const external = getLiveExternalAgent(ref.id, {
+			sessionKey: ref.sessionKey,
+			refGeneration: ref.generation,
+		});
+		const live = registry.isRunning(ref) || external?.handle.isRunning === true;
+		if (ref.status !== "running" && !live) continue;
 		if (ref.id === selfId || covered.has(ref.id)) continue;
 		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
 		out.push({
@@ -105,7 +115,7 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 			...(ref.parentId ? { parentId: ref.parentId } : {}),
 			...(ref.activity ? { activity: ref.activity } : {}),
 			ageMs: Math.max(0, now - ref.createdAt),
-			live: registry.isRunning(ref),
+			live,
 			...(acceptedAt !== undefined ? { acceptedAt } : {}),
 		});
 	}
@@ -646,7 +656,13 @@ export function agentRunOf(job: AsyncJob): string | undefined {
 }
 
 /** What killing an agent registration reaches: the registry it lives in and the lifecycle that releases it. */
-export type AgentKillScope = Pick<ToolSession, "agentRegistry" | "agentLifecycle">;
+export type AgentKillScope = Pick<ToolSession, "agentRegistry" | "agentLifecycle"> &
+	Partial<Pick<ToolSession, "getRootSessionId" | "getSessionId" | "getAgentSession">>;
+
+/** Session key of the caller, when this scope exposes one. */
+function killScopeSessionKey(scope: AgentKillScope): string | undefined {
+	return scope.getRootSessionId?.() ?? scope.getSessionId?.() ?? scope.getAgentSession?.()?.instanceKey;
+}
 
 /**
  * Stop agent `id` for good on its parent's behalf, as cancelling its task job
@@ -685,6 +701,7 @@ export async function cancelAgentRegistration(
 	ownerId: string | undefined,
 	id: string,
 	reason: InterruptReason,
+	callerSessionKey?: string,
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
 	const ref = registry?.get(id);
@@ -696,6 +713,34 @@ export async function cancelAgentRegistration(
 	}
 	if (ref.parentId !== ownerId) {
 		return { id, status: "not_found", message: `Agent ${id} was not spawned by you and cannot be cancelled.` };
+	}
+	const external = getLiveExternalAgent(id, {
+		sessionKey: ref.sessionKey,
+		refGeneration: ref.generation,
+	});
+	if (external) {
+		const callerKey = callerSessionKey ?? killScopeSessionKey(session);
+		if (ref.sessionKey === undefined || callerKey === undefined || ref.sessionKey !== callerKey) {
+			return {
+				id,
+				status: "not_found",
+				message: `Agent ${id} belongs to another session and cannot be killed from this one.`,
+			};
+		}
+		try {
+			await external.dispose(reason);
+		} catch (error) {
+			return {
+				id,
+				status: "already_completed",
+				message: `External agent ${id} could not be fully cancelled: ${error instanceof Error ? error.message : String(error)}.`,
+			};
+		}
+		return {
+			id,
+			status: "cancelled",
+			message: `Killed external agent ${id}.`,
+		};
 	}
 	const lifecycle = session.agentLifecycle?.();
 	try {

@@ -67,8 +67,10 @@ export function spawnDenial(
 	session: Pick<ToolSession, "settings" | "taskDepth" | "getSessionSpawns">,
 	agent: string,
 	blockedAgent = $env.PI_BLOCKED_AGENT,
+	/** Absolute caller depth when it differs from the session's own (remote dispatch). */
+	depthOverride?: number,
 ): string | undefined {
-	const depth = session.taskDepth ?? 0;
+	const depth = depthOverride ?? session.taskDepth ?? 0;
 	const maxDepth = cfgTaskMaxRecursionDepth.get(session.settings);
 	if (!canSpawnAtDepth(maxDepth, depth)) {
 		return `Cannot spawn another agent at task depth ${depth}; maximum depth is ${maxDepth}.`;

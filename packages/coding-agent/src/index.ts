@@ -65,6 +65,14 @@ export * from "./session/session-storage";
 export * from "./session/sql-session-storage";
 export * from "./task/executor";
 export type * from "./task/types";
+export type * from "./task/runtime/types";
+export {
+	EXTERNAL_TASK_RUNTIME_DEFAULTS,
+	NATIVE_TASK_RUNTIME_CAPABILITIES,
+	OMP_TASK_RUNTIME_ID,
+	TaskRuntimeError,
+} from "./task/runtime/types";
+export { TaskRuntimeRegistry } from "./task/runtime/registry";
 export type {
 	AgentSource,
 	StructuredSubagentSchemaMode,

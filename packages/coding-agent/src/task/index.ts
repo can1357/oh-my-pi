@@ -27,6 +27,8 @@ import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
+import { TaskRuntimeRegistry } from "./runtime/registry";
+import { resolveTaskRuntimeSelection } from "./runtime/selection";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
@@ -56,9 +58,11 @@ import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
+	type ExternalAgentIdReservation,
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
+	reserveExternalAgentId,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -145,6 +149,8 @@ export {
 interface TaskDescriptionOptions {
 	agents: AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
+	settings: Settings;
+	runtimeRegistry: TaskRuntimeRegistry;
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
 	disabledAgents: string[];
@@ -174,17 +180,33 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
-	const renderedAgents = filteredAgents.map(agent => ({
-		name: agent.name,
-		description: agent.description,
-		readOnly: isReadOnlyAgent(agent),
-		// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-		// `yield` is internal plumbing, never a capability the spawner routes on.
-		tools: agent.tools?.filter(tool => tool !== "yield"),
-		blocking: agent.blocking === true,
-		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
-		structured: !options.structured && agent.structured === true,
-	}));
+	const renderedAgents = filteredAgents.map(agent => {
+		let external = false;
+		let runtime = agent.runtime;
+		try {
+			const selection = resolveTaskRuntimeSelection(options.settings, agent, options.runtimeRegistry);
+			external = selection.external;
+			runtime = selection.external ? (selection.profile?.id ?? selection.runtimeId) : undefined;
+		} catch {
+			// A broken runtime selection is reported by preflight when spawned; do
+			// not crash the tool description or badge it as external.
+		}
+		return {
+			name: agent.name,
+			description: agent.description,
+			readOnly: isReadOnlyAgent(agent),
+			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
+			blocking: agent.blocking === true,
+			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
+			structured: !options.structured && agent.structured === true,
+			// Resolved exactly as dispatch would: an `omp` profile or override is
+			// native even when the frontmatter names a profile.
+			external,
+			runtime,
+		};
+	});
 	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
@@ -313,6 +335,7 @@ function validateSpawnParams(
 	batchEnabled: boolean,
 	stepsEnabled: boolean,
 	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
 ): string | undefined {
 	const tasks = params.tasks;
 	if (batchEnabled && tasks !== undefined) {
@@ -332,7 +355,7 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			const modelError = validateModel(item, label, settings, isExternalModelAgent);
 			if (modelError) return modelError;
 		}
 		const seen = new Map<string, string>();
@@ -357,12 +380,21 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		validateModel(params, "The call", settings, isExternalModelAgent)
 	);
 }
 
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
-	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
+function validateModel(
+	item: TaskItem | TaskParams,
+	label: string,
+	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
+): string | undefined {
+	return invalidModelSelectorReason(item.model, label, {
+		settings,
+		invocationKind: "task",
+		opaqueSelector: isExternalModelAgent?.(item.agent?.trim()) === true,
+	});
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
@@ -470,10 +502,12 @@ function planSpawns(
 	stepsEnabled: boolean,
 	defaultAgent: string,
 	settings: Settings,
+	isExternalModelAgent?: (agentName?: string) => boolean,
 ): SpawnPlan | string {
 	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, settings, isExternalModelAgent);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -488,6 +522,7 @@ interface SyncSpawnRef {
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
+	externalIdReservation?: ExternalAgentIdReservation;
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -830,6 +865,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				cfgTaskSteps.get(this.session.settings),
 				this.#defaultAgent(),
 				this.session.settings,
+				agent => this.#isExternalModelAgent(agent),
 			);
 			return typeof plan === "string" ? undefined : plan.spawns;
 		},
@@ -918,6 +954,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			settings: this.session.settings,
+			runtimeRegistry: this.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
 		});
 	}
 	private constructor(
@@ -978,6 +1016,24 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
 	}
 
+	/** Validation hint only: whether `agentName` selects an external runtime, whose model ids are opaque. */
+	#isExternalModelAgent(agentName?: string): boolean {
+		const name = agentName?.trim() || this.#defaultAgent();
+		const target =
+			this.#discoveredAgents.find(agent => agent.name === name) ??
+			this.session.getSessionAgents?.().find(agent => agent.name === name);
+		if (!target) return false;
+		try {
+			return resolveTaskRuntimeSelection(
+				this.session.settings,
+				target,
+				this.session.taskRuntimeRegistry ?? TaskRuntimeRegistry.global(),
+			).external;
+		} catch {
+			return false;
+		}
+	}
+
 	/** Session-retained id allocator; async ids are claimed before job registration. */
 	#outputManager(): AgentOutputManager {
 		let manager = this.session.agentOutputManager;
@@ -997,6 +1053,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		externalIdReservation?: ExternalAgentIdReservation;
+		speculative?: boolean;
 	}): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
@@ -1012,12 +1070,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId,
 					spawn.index,
 					spawn.detached,
+					spawn.externalIdReservation,
+					spawn.speculative === true,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
 				),
-			{ agentId, detached: spawn.detached },
+			{
+				agentId,
+				detached: spawn.detached,
+				...(spawn.externalIdReservation ? { externalIdReservation: spawn.externalIdReservation } : {}),
+			},
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
 		);
 	}
@@ -1056,7 +1120,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const preflight = await this.#resolveSpawnPreflight(spawn, signal);
+			// External runtimes are never launched speculatively in v1: a
+			// discarded external item would already have spent or changed state
+			// remotely, and the adaptor cannot undo that. `speculativeLaunch` is
+			// rejected at registration for the same reason.
+			if (preflight.external) return undefined;
+			blocking = preflight.effectiveAgent.blocking === true;
 		} catch {
 			return undefined;
 		}
@@ -1064,7 +1134,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, speculative: true });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1087,13 +1157,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams) {
+	#resolveSpawnPreflight(params: TaskParams, signal?: AbortSignal) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
 			assignment: spawnAssignment(params),
 			context: this.#isBatchEnabled() ? params.context?.trim() || undefined : undefined,
 			agent: params.agent,
+			signal,
 			...spawnModelFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
@@ -1154,6 +1225,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgTaskSteps.get(this.session.settings),
 			defaultAgent,
 			this.session.settings,
+			agent => this.#isExternalModelAgent(agent),
 		);
 		if (typeof plan === "string") {
 			return createTaskModeError(plan);
@@ -1180,7 +1252,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const preflights = await Promise.all(
 			normalizedSpawnParams.map(async spawn => {
 				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn) };
+					return { policy: await this.#resolveSpawnPreflight(spawn, signal) };
 				} catch (error) {
 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 				}
@@ -1282,6 +1354,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
+			externalIdReservation?: ExternalAgentIdReservation;
 			progress: AgentProgress;
 		}> = [];
 		for (const [index, item] of spawnItems.entries()) {
@@ -1289,8 +1362,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const policy = policies[index]!;
 			const agentSource = policy.agent.source;
 			const run = adopted.get(index);
-			const agentId =
+			const baseAgentId =
 				run?.identity.agentId ?? (await outputManager.allocate(item.name?.trim() || generateTaskName()));
+			// Re-resolve immediately before publishing an id: a queued item can
+			// cross a settings/override change between the call-level preflight and
+			// this slot. Reserve from the latest selection so dispatch cannot later
+			// suffix an already-published id.
+			let externalForId = policy.external;
+			try {
+				externalForId = (await this.#resolveSpawnPreflight(spawnParamsFor(params, item, defaultAgent), signal))
+					.external;
+			} catch {}
+			const externalIdReservation =
+				run?.identity.externalIdReservation ??
+				(externalForId ? reserveExternalAgentId(baseAgentId, id => manager?.getJob(id) !== undefined) : undefined);
+			const agentId = externalIdReservation?.id ?? baseAgentId;
 			const assignment = spawnAssignment(item);
 			spawns.push({
 				agentId,
@@ -1298,6 +1384,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index,
 				blocking: itemBlocking[index],
 				run,
+				externalIdReservation,
 				progress: {
 					index,
 					id: agentId,
@@ -1360,12 +1447,24 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
 		for (const spawn of asyncSpawns) {
+			// A cancellation that lands while a queued item is re-resolving its
+			// policy must not be converted into a detached job. Once the call is
+			// aborted before admission, release its reservation and let the
+			// call-level failure path settle the tool result.
+			if (signal?.aborted) {
+				spawn.run?.discard("task call aborted before background admission");
+				spawn.externalIdReservation?.release();
+				spawn.progress.status = "aborted";
+				failedSchedules.push(`${spawn.agentId}: Task execution was cancelled.`);
+				continue;
+			}
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,
 					toolCallId,
 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
+					externalIdReservation: spawn.externalIdReservation,
 					run: spawn.run,
 					progress: spawn.progress,
 					ircEnabled,
@@ -1382,6 +1481,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const message = error instanceof Error ? error.message : String(error);
 				// An adopted run already executes; without its job nothing would own it.
 				spawn.run?.discard(`background job registration failed: ${message}`);
+				spawn.externalIdReservation?.release();
 				failedSchedules.push(`${spawn.agentId}: ${message}`);
 				spawn.progress.status = "failed";
 			}
@@ -1486,6 +1586,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				item: spawn.item,
 				index: spawn.index,
 				preAllocatedId: spawn.agentId,
+				externalIdReservation: spawn.externalIdReservation,
 				run: spawn.run,
 			})),
 			onItemProgress: onUpdate
@@ -1577,6 +1678,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		toolCallId: string;
 		spawnParams: TaskParams;
 		agentId: string;
+		/** Caller-held external id reservation for the same `agentId`. */
+		externalIdReservation?: ExternalAgentIdReservation;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
 		progress: AgentProgress;
@@ -1584,7 +1687,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const {
+			manager,
+			toolCallId,
+			spawnParams,
+			agentId,
+			externalIdReservation,
+			run,
+			progress,
+			ircEnabled,
+			buildDetails,
+			onUpdate,
+		} = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1660,6 +1774,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: progress.index,
 					agentId,
 					detached: true,
+					externalIdReservation,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1815,6 +1930,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
+					externalIdReservation: spawn.externalIdReservation,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -1893,6 +2009,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
+						externalIdReservation: spawn.externalIdReservation,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -1915,7 +2032,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 		// A worker never invoked (call aborted first) never attached its adopted run.
 		spawns.forEach((spawn, position) => {
-			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started");
+			if (results[position]) return;
+			spawn.run?.discard("task call aborted before the spawn started");
+			// A worker that never ran left no SpawnRun behind to release the
+			// caller-held id reservation.
+			if (!spawn.run) spawn.externalIdReservation?.release();
 		});
 		return results.map((settled, position) => {
 			if (!settled) return undefined;
@@ -1943,6 +2064,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		preAllocatedId?: string,
 		spawnIndex = 0,
 		detached = false,
+		externalIdReservation?: ExternalAgentIdReservation,
+		speculative = false,
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
@@ -1975,14 +2098,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				// `name` is the spawn handle: keep it for id allocation when this
 				// path did not pre-reserve one. Do not treat it as a HUD description.
 				identity: { id: preAllocatedId, label: params.name },
+				externalIdReservation,
+				...(speculative ? { speculative: true } : {}),
 				index: spawnIndex,
 				parentToolCallId: toolCallId,
 				detached,
 				// Detached (async) spawns advertise `agent://<id>` handles in the
 				// eventual async-result delivery, which can land well after this
-				// call returns. Without this, a temporary (in-memory session)
-				// artifacts directory is deleted immediately on completion and the
-				// advertised URL 404s by the time delivery happens.
+				// call returns. External handles also outlive an inline result
+				// when they can accept a follow-up; `runStructuredSubagent` retains
+				// that directory and ties its cleanup to the live handle.
 				retainArtifacts: detached,
 				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,

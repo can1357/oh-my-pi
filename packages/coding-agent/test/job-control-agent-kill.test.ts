@@ -7,6 +7,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerLiveExternalAgent } from "@oh-my-pi/pi-coding-agent/task/runtime/live-handles";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isUserInterruptAbort } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -74,6 +75,57 @@ describe("proc://<id>/kill of a running subagent", () => {
 			await child.dispose();
 			await manager.dispose();
 			authStorage.close();
+		}
+	});
+
+	it("kills an idle live external handle through proc://<id>/kill", async () => {
+		const registry = new AgentRegistry();
+		const ref = registry.register({
+			id: "IdleRemote",
+			displayName: "IdleRemote",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-test",
+			status: "idle",
+			session: null,
+		});
+		if (!ref) throw new Error("IdleRemote must register");
+		let disposed = 0;
+		let release = () => {};
+		release = registerLiveExternalAgent({
+			agentId: "IdleRemote",
+			runtimeId: "fake",
+			sessionKey: "session-test",
+			refGeneration: ref.generation,
+			handle: {} as never,
+			deliver: async () => ({ outcome: "rejected" }),
+			dispose: async () => {
+				disposed += 1;
+				release();
+			},
+		});
+		const manager = new AsyncJobManager({});
+		const parent = {
+			cwd: process.cwd(),
+			hasUI: false,
+			getAgentId: () => "Main",
+			getRootSessionId: () => "session-test",
+			getSessionId: () => "session-test",
+			asyncJobManager: manager,
+			agentRegistry: registry,
+			settings: Settings.isolated({ "launch.enabled": false }),
+		} as unknown as ToolSession;
+		try {
+			const killed = await new ProcProtocolHandler().write(parseInternalUrl("proc://IdleRemote/kill"), "", {
+				session: parent,
+			});
+			expect(killed.details?.proc).toMatchObject({
+				cancelled: [{ id: "IdleRemote", status: "cancelled" }],
+			});
+			expect(disposed).toBe(1);
+		} finally {
+			release();
+			await manager.dispose();
 		}
 	});
 });

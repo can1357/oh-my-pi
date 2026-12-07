@@ -37,10 +37,15 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
+	deps: {
+		registry: AgentRegistryApi;
+		senderId: string;
+		sessionFileHint?: string | null;
+		callerSessionKey?: string;
+	},
 	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	const { registry, senderId, sessionFileHint } = deps;
+	const { registry, senderId, sessionFileHint, callerSessionKey } = deps;
 	const to = params.to.trim();
 	const message = params.message;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
@@ -70,6 +75,7 @@ export async function executeSend(
 				from: senderId,
 				to: target,
 				body: message,
+				...(callerSessionKey ? { callerSessionKey } : {}),
 				localOnly: !params.remote,
 				...(isBroadcast ? { broadcast: true } : {}),
 				...(params.progress ? { progress: true } : {}),
