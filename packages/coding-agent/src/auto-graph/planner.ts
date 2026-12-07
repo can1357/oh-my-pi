@@ -180,6 +180,7 @@ const MAX_REFERENCE_CHARS = 48;
 /** Kinds that keep a row order of their own (an x axis, factors in table order, parts of a whole). */
 const OWN_FRAME: Partial<Record<ChartKind, true>> = {
 	line: true,
+	calendar: true,
 	scatter: true,
 	change: true,
 	stacked: true,
@@ -591,6 +592,7 @@ type Shape = Pick<ChartPlan, "kind" | "series"> &
  * that leaves the others out says less than one of them all, so the general
  * kinds draw every result or nothing:
  * - one column (`bar`, `diverging`): the only result; a `diverging` one holds signed changes.
+ * - a daily calendar (`calendar`): the only result, a count whose rows each name one calendar day.
  * - one axis (`grouped`, `dots`, `heatmap`, `line`, `progress` for scores): the results where one
  *   axis holds them all ({@link Reading.shared}); a heatmap of metric rows shades each row on its own.
  * - `multiples`: every result in its own panel, and each row in its own across the results on one
@@ -646,6 +648,8 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 			return over(shared, metricRows >= 0.5 ? { shading: "row" } : undefined);
 		case "line":
 			return whole ? over(capped(shared, MAX_LINES, lead)) : [];
+		case "calendar":
+			return results.length === 1 ? over(results) : [];
 		case "stacked": {
 			const composition = table.composition;
 			if (composition && !composition.parts.includes(label?.index ?? -1))

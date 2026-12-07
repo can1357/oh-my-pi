@@ -31,6 +31,7 @@ export type Rivals = "rows" | "columns";
  * - `stacked`: same-unit parts of one whole per category (`Cached + Uncached input + Output = Total`), one segmented bar each;
  *   outcome counts (`ok | fail`) as each category's mix ({@link ChartPlan.normalize}).
  * - `line`: measures over an ordered axis (dates, runs, sizes).
+ * - `calendar`: one daily count across weeks, as a Monday-first grid shaded by activity.
  * - `heatmap`: a matrix of same-unit values.
  * - `multiples`: measures in different units, each scaled on its own; transposed when each row is its own metric.
  * - `share`: parts of a whole in one bar: percentages summing to 100, or counts splitting one total (items by status).
@@ -67,6 +68,7 @@ export type ChartKind =
 	| "paired"
 	| "grouped"
 	| "line"
+	| "calendar"
 	| "heatmap"
 	| "multiples"
 	| "share"
@@ -297,6 +299,12 @@ export interface ChartSpec {
 	 * state: its bars are gaps to that rival (`+22%` slower than `tsc-rs, 8`), never improvements or regressions.
 	 */
 	readonly rival?: boolean;
+	/** `calendar`: each category's UTC day since the Unix epoch, its highest count's index, and the sum. */
+	readonly calendar?: {
+		readonly days: readonly number[];
+		readonly peak: number | undefined;
+		readonly total: number;
+	};
 	/** How a heatmap shades its cells; `shared` when absent. */
 	readonly shading?: Shading;
 	/**
@@ -951,6 +959,7 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		if (before && after) return plan("paired", [before, after]);
 	}
 	if (rows.length === 2 && measures.length === 1) return undefined;
+	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
 		return plan("line", measures.filter(column => column.dim === lead).slice(0, MAX_LINES));
@@ -1518,6 +1527,7 @@ function holdsInfinity(value: unknown): boolean {
 /** {@link buildChart} before it drops specs holding Infinity. */
 function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undefined {
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
+	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
 	// the columns are the ordered steps (`Jul | Aug | Sep` beside metric rows), each row is a panel across them.
 	// Fewer than {@link MIN_LINE_ROWS} ordered rows draw a bend the table already states.
@@ -1872,6 +1882,101 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		},
 		plan.transpose ? undefined : rows,
 	);
+}
+
+// ── Daily calendars ──────────────────────────────────────────────────────────
+
+/** Milliseconds in a UTC calendar day, independent of the local clock. */
+export const CALENDAR_DAY_MS = 86_400_000;
+
+/** A full date with no time of day. A partial date or date range cannot name one calendar cell. */
+function calendarDay(cell: Cell): number | undefined {
+	if (cell.kind !== "date") return undefined;
+	let iso = cell.text;
+	if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+		const slash = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(iso);
+		if (slash) iso = `${slash[3]}-${slash[1]!.padStart(2, "0")}-${slash[2]!.padStart(2, "0")}`;
+		else {
+			const named =
+				/^([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/i.exec(iso) ?? /^(\d{1,2})\.?\s+([a-z]+)\.?\s+(\d{4})$/i.exec(iso);
+			if (!named) return undefined;
+			const [month, day] = /^\d/.test(named[1]!) ? [named[2], named[1]] : [named[1], named[2]];
+			const timestamp = Date.parse(`${month} 1, 2000 UTC`);
+			if (!Number.isFinite(timestamp)) return undefined;
+			iso = `${named[3]}-${new Date(timestamp).toISOString().slice(5, 7)}-${day!.padStart(2, "0")}`;
+		}
+	}
+	const time = Date.parse(iso);
+	// Date.parse can roll an impossible date (February 30) into the next month.
+	return Number.isFinite(time) && new Date(time).toISOString().startsWith(iso) ? time / CALENDAR_DAY_MS : undefined;
+}
+
+/** One row per absolute day over a span of at least four weeks, holding a single count or a missing value. */
+function calendarRows(
+	rows: readonly number[],
+	label: TableColumn | undefined,
+	measures: readonly TableColumn[],
+): Map<number, number> | undefined {
+	const column = measures[0];
+	if (rows.length < 21 || label?.role !== "temporal" || measures.length !== 1 || column?.dim !== "count")
+		return undefined;
+	const byDay = new Map<number, number>();
+	let first = Infinity;
+	let last = -Infinity;
+	let measured = 0;
+	for (const row of rows) {
+		const day = calendarDay(label.cells[row]!);
+		if (day === undefined || byDay.has(day)) return undefined;
+		const cell = column.cells[row]!;
+		if (isNumber(cell)) {
+			if (
+				cell.dim !== "count" ||
+				cell.value < 0 ||
+				cell.to !== undefined ||
+				cell.upper !== undefined ||
+				cell.error !== undefined ||
+				cell.values !== undefined
+			)
+				return undefined;
+			measured++;
+		}
+		byDay.set(day, row);
+		first = Math.min(first, day);
+		last = Math.max(last, day);
+	}
+	return last - first + 1 >= 28 && measured >= 2 ? byDay : undefined;
+}
+
+/** A date's placement is fixed by the calendar, not the table's row order or grouping. */
+function calendarChart(table: TableAnalysis, plan: ChartPlan, label: TableColumn | undefined): ChartSpec | undefined {
+	if (plan.transpose || !label || plan.series.length !== 1) return undefined;
+	const column = table.columns[plan.series[0]!];
+	if (!column || column === label) return undefined;
+	const byDay = calendarRows(table.rows, label, [column]);
+	if (!byDay) return undefined;
+	const days = [...byDay.keys()].sort((a, b) => a - b);
+	const rows = days.map(day => byDay.get(day)!);
+	const entry = columnSeries(column, rows, column.header);
+	let total = 0;
+	let highest = 0;
+	let peak: number | undefined;
+	entry.points.forEach((point, at) => {
+		if (!point) return;
+		total += point.value;
+		if (point.value > highest) {
+			highest = point.value;
+			peak = at;
+		}
+	});
+	return {
+		kind: "calendar",
+		axis: label.header,
+		categories: rows.map(row => label.cells[row]!.text),
+		series: [entry],
+		calendar: { days, peak, total },
+		caption: totalsCaption(table, label, [column], false),
+		title: plan.title,
+	};
 }
 
 // ── Distributions: quantile ladders and histograms ───────────────────────────
@@ -3198,6 +3303,24 @@ function chartFacts(spec: ChartSpec): Fact[] {
 				splitMove(spec, factors, polarities, at => `${before.points[at]!.text} → ${after.points[at]!.text}`);
 			if (consensus) facts.push(consensus);
 		} else facts.push(...peerFacts(spec, before, after));
+	} else if (spec.calendar) {
+		const entry = series[0]!;
+		const { peak, total } = spec.calendar;
+		const point = peak === undefined ? undefined : entry.points[peak];
+		const solePeak = point && !entry.points.some((other, at) => at !== peak && other?.value === point.value);
+		if (solePeak)
+			facts.push({
+				key: `calendar:peak:${entry.name}`,
+				text: `Busiest day for ${entry.name}: ${name(peak!)} (${point.text})`,
+				weight: 2,
+				striking: true,
+			});
+		facts.push({
+			key: `calendar:total:${entry.name}`,
+			text: `${entry.name}: ${total.toLocaleString("en-US", { maximumSignificantDigits: 15 })} total`,
+			weight: 1,
+			striking: !solePeak,
+		});
 	} else if (spec.kind === "line") {
 		for (const entry of series.slice(0, TAKEAWAY_SERIES)) {
 			const present = entry.points.flatMap((point, at) => (point ? [{ at, point }] : []));
@@ -4176,6 +4299,7 @@ function roundFactor(factor: number): string {
 export function worthCharting(spec: ChartSpec): boolean {
 	const { kind, categories, series } = spec;
 	if (kind === "stat") return statStory(series) !== undefined;
+	if (kind === "calendar") return true;
 	// Factors share no unit with the table's figures: three metrics are enough once one moves noticeably.
 	if (kind === "change")
 		return (

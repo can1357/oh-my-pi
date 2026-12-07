@@ -40,6 +40,7 @@
  * their row's name with a colored dot keyed under the chart.
  */
 import {
+	CALENDAR_DAY_MS,
 	type ChartAnnotation,
 	type ChartGroup,
 	type ChartPoint,
@@ -226,6 +227,8 @@ interface RampKey {
 	readonly color: string;
 	readonly low: string;
 	readonly high: string;
+	/** A separate swatch for observed zeroes below the first tinted level. */
+	readonly zero?: string;
 }
 
 /** Map a value to a coordinate, with tick values for the axis. */
@@ -438,6 +441,8 @@ function drawChart(spec: ChartSpec): Layer {
 	switch (spec.kind) {
 		case "line":
 			return drawLine(spec);
+		case "calendar":
+			return drawCalendar(spec);
 		case "heatmap":
 			return drawGrid(spec, "heat");
 		case "multiples":
@@ -2390,6 +2395,158 @@ function clockText(seconds: number): string {
 
 // ── Grids: heatmap and small multiples ──────────────────────────────────────
 
+/** The most weeks across a band before the day cells become too small to distinguish. */
+const CALENDAR_BAND_WEEKS = 52;
+
+/** English month labels for UTC dates. */
+const CALENDAR_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** A recorded zero should recede without looking like an empty outline. */
+const CALENDAR_ZERO_OPACITY = 0.6;
+
+/** Weeks run left to right, with missing days outlined and reported zeroes filled. */
+function drawCalendar(spec: ChartSpec): Layer {
+	const entry = spec.series[0]!;
+	const { days, peak } = spec.calendar!;
+	const first = days[0]!;
+	const last = days.at(-1)!;
+	const firstDate = new Date(first * CALENDAR_DAY_MS);
+	const lastDate = new Date(last * CALENDAR_DAY_MS);
+	// `getUTCDay()` starts at Sunday; the first column starts at its Monday.
+	const start = first - ((firstDate.getUTCDay() + 6) % 7);
+	const weeks = Math.floor((last - start) / 7) + 1;
+	const across = Math.min(weeks, CALENDAR_BAND_WEEKS);
+	const left = 46;
+	const step = Math.min(30, Math.floor((WIDTH - PAD - left) / across));
+	const gap = step >= 20 ? 4 : 3;
+	const size = step - gap;
+	const corner = Math.min(4, size / 3);
+	const weeklyFigures = step >= 25;
+	const high = peak === undefined ? 0 : entry.points[peak]!.value;
+	let low = high;
+	for (const point of entry.points) if (point && point.value > 0) low = Math.min(low, point.value);
+	if (low === high) low = 0;
+	const ramp =
+		high > 0
+			? {
+					color: "accent",
+					low: low > 0 ? formatValue(low, "count", "") : ">0",
+					high: formatValue(high, "count", ""),
+					zero: "border",
+				}
+			: undefined;
+	const keyX = left + across * step + 40;
+	const sideKey = ramp !== undefined && keyX + rampWidth(ramp) <= WIDTH - PAD;
+	const monthStyle = { size: TICK_SIZE, fill: "muted" };
+	const parts: string[] = [];
+	const multiYear = firstDate.getUTCFullYear() !== lastDate.getUTCFullYear();
+	let top = 18;
+	let bottom = 0;
+	let at = 0;
+	for (let band = 0; band < weeks;) {
+		for (const [weekday, label] of [
+			[0, "Mon"],
+			[2, "Wed"],
+			[4, "Fri"],
+		] as const)
+			parts.push(text(left - 8, top + weekday * step + size / 2, label, { ...monthStyle, anchor: "end" }));
+
+		let previousMonth = -1;
+		let lastLabel: { readonly x: number; readonly name: string } | undefined;
+		if (multiYear) {
+			const year = new Date(Math.max(start + band * 7, first) * CALENDAR_DAY_MS).getUTCFullYear();
+			parts.push(text(left - 8, top - 13, String(year), { ...monthStyle, anchor: "end" }));
+		}
+		const end = Math.min(band + across, weeks);
+		for (let week = band; week < end; week++) {
+			const monday = start + week * 7;
+			const x = left + (week - band) * step;
+			// A transition within the week labels that column, not the following Monday.
+			const date = new Date(Math.min(monday + 6, last) * CALENDAR_DAY_MS);
+			const month = date.getUTCMonth();
+			if (month !== previousMonth) {
+				const name = CALENDAR_MONTHS[month]!;
+				const labelX = Math.min(x, WIDTH - PAD - measure(name, TICK_SIZE));
+				// A partial first month yields to the next start when their weeks are too close.
+				if (lastLabel && lastLabel.x + measure(lastLabel.name, TICK_SIZE) + 4 <= labelX)
+					parts.push(text(lastLabel.x, top - 13, lastLabel.name, monthStyle));
+				lastLabel = { x: labelX, name };
+				previousMonth = month;
+			}
+			let sum = 0;
+			let measured = false;
+			let hasPeak = false;
+			for (let weekday = 0; weekday < 7; weekday++) {
+				const day = monday + weekday;
+				if (day < first || day > last) continue;
+				const y = top + weekday * step;
+				const written = day === days[at];
+				const point = written ? entry.points[at] : undefined;
+				const isPeak = written && at === peak;
+				const note = written ? entry.notes[at] : undefined;
+				if (written) at++;
+				let mark: string;
+				if (!point) mark = outline(x, y, size, size, "border", 1);
+				else {
+					measured = true;
+					sum += point.value;
+					if (point.value === 0) mark = rect(x, y, size, size, "border", CALENDAR_ZERO_OPACITY, corner);
+					else {
+						const level = Math.round(4 * ((point.value - low) / (high - low)));
+						mark = rect(x, y, size, size, "accent", rampOpacity(level), corner);
+					}
+					if (isPeak) {
+						hasPeak = true;
+						mark += outline(x, y, size, size, "fg");
+					}
+				}
+				const iso = new Date(day * CALENDAR_DAY_MS).toISOString().slice(0, 10);
+				parts.push(`<g><title>${iso}: ${escapeXml(point?.text ?? note ?? "no data")}</title>${mark}</g>`);
+			}
+			if (weeklyFigures && measured) {
+				const figure = fitText(formatValue(sum, "count", ""), step - 3, 10);
+				parts.push(
+					text(x + size / 2, top + 7 * step + 10, figure, {
+						size: 10,
+						fill: hasPeak ? "fg" : "muted",
+						weight: hasPeak ? 600 : undefined,
+						anchor: "middle",
+					}),
+				);
+			}
+		}
+		if (lastLabel) parts.push(text(lastLabel.x, top - 13, lastLabel.name, monthStyle));
+		if (weeklyFigures)
+			parts.push(text(left - 8, top + 7 * step + 10, "week", { size: 10, fill: "muted", anchor: "end" }));
+		band = end;
+		bottom = top + 7 * step + (weeklyFigures ? 18 : 0);
+		top = bottom + 21;
+
+		// A table with dates years apart must not expand into thousands of empty cells.
+		if (band < weeks) {
+			const skip = Math.floor((days[at]! - (start + band * 7)) / (across * 7)) * across;
+			if (skip > 0) {
+				parts.push(text(left, top - 6, `${skip} weeks without rows omitted`, monthStyle));
+				band += skip;
+				top += 22;
+			}
+		}
+	}
+	if (sideKey) {
+		const y = 18 + 6 * step;
+		parts.push(text(keyX, y - 21, fitText(`${entry.name} / day`, WIDTH - PAD - keyX, TICK_SIZE), monthStyle));
+		parts.push(drawRamp(ramp, keyX, y));
+	}
+	const through = lastDate.toISOString().slice(0, 10);
+	const notes = [...(!sideKey ? [`${entry.name} per day`] : []), `${weeks} weeks to ${through}`];
+	if (last - first + 1 > days.length || entry.points.some(point => !point)) notes.push("empty outlines = no data");
+	return {
+		height: bottom,
+		body: parts.join(""),
+		notes,
+		ramp: sideKey ? undefined : ramp,
+	};
+}
+
 /**
  * A matrix of rows by series. `heat`: tinted cells on one sequential ramp of
  * the lead color (each column on its own ramp, in its own color, when shaded
@@ -4106,17 +4263,29 @@ function drawLegend(items: readonly LegendItem[], left: number, right: number, y
 	return { height: y + 8, body: parts.join("") };
 }
 
-/** Width of a heat {@link RampKey}: low figure, five swatches, high figure. */
+/** Width of a heat {@link RampKey}: an optional zero swatch, then five swatches between their end figures. */
 function rampWidth(ramp: RampKey): number {
-	return measure(ramp.low, 10) + 6 + 5 * 13 + 4 + measure(ramp.high, 10);
+	return (ramp.zero ? 30 : 0) + measure(ramp.low, 10) + 6 + 5 * 13 + 4 + measure(ramp.high, 10);
+}
+
+/** Opacity of a swatch on a five-step heat ramp, from faint to opaque. */
+function rampOpacity(step: number): number {
+	return HEAT_FLOOR + ((1 - HEAT_FLOOR) * step) / 4;
 }
 
 /** A heat scale key from `x`, centred on `y`: the low figure, swatches from faint to opaque, the high figure. */
 function drawRamp(ramp: RampKey, x: number, y: number): string {
-	const parts = [text(x, y, ramp.low, { size: 10, fill: "muted" })];
+	const parts: string[] = [];
+	if (ramp.zero) {
+		parts.push(
+			rect(x, y - 5, 11, 10, ramp.zero, CALENDAR_ZERO_OPACITY, 2),
+			text(x + 14, y, "0", { size: 10, fill: "muted" }),
+		);
+		x += 30;
+	}
+	parts.push(text(x, y, ramp.low, { size: 10, fill: "muted" }));
 	let at = x + measure(ramp.low, 10) + 6;
-	for (let step = 0; step < 5; step++, at += 13)
-		parts.push(rect(at, y - 5, 11, 10, ramp.color, HEAT_FLOOR + ((1 - HEAT_FLOOR) * step) / 4, 2));
+	for (let step = 0; step < 5; step++, at += 13) parts.push(rect(at, y - 5, 11, 10, ramp.color, rampOpacity(step), 2));
 	parts.push(text(at + 4, y, ramp.high, { size: 10, fill: "muted" }));
 	return parts.join("");
 }
@@ -4832,9 +5001,10 @@ function rule(x1: number, y1: number, x2: number, y2: number): string {
 	return line(x1, y1, x2, y2, "border", 1, GRID_OPACITY);
 }
 
-/** A rectangle's outline with corners rounded by {@link RADIUS}: the best cell of a heatmap column. */
-function outline(x: number, y: number, width: number, height: number, stroke: string): string {
-	return `<rect x="${num(x)}" y="${num(y)}" width="${num(width)}" height="${num(height)}" rx="4" fill="none" stroke="${token(stroke)}" stroke-width="1.5"/>`;
+/** A rounded cell outline for an extremum or a missing calendar count. */
+function outline(x: number, y: number, width: number, height: number, stroke: string, strokeWidth = 1.5): string {
+	const radius = Math.min(4, width / 3, height / 3);
+	return `<rect x="${num(x)}" y="${num(y)}" width="${num(width)}" height="${num(height)}" rx="${num(radius)}" fill="none" stroke="${token(stroke)}" stroke-width="${strokeWidth}"/>`;
 }
 
 /**
