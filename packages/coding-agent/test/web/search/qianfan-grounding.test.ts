@@ -175,8 +175,9 @@ describe("Qianfan Baidu search grounding", () => {
 
 	it("surfaces an error object returned with HTTP 200", async () => {
 		const { error } = await run("qianfan", model, { code: 216003, message: "authentication error" });
-		expect(error).toMatchObject({ provider: "qianfan" });
-		expect((error as Error).message).toBe("Qianfan search error 216003: authentication error");
+		expect(error).toMatchObject({ provider: "qianfan", status: 502 });
+		expect((error as Error).message).toContain("216003");
+		expect((error as Error).message).toContain("authentication error");
 	});
 
 	it("bounds an HTTP error body before surfacing it", async () => {
