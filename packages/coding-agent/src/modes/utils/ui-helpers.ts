@@ -18,7 +18,6 @@ import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
-import { jobFileChanges } from "../../session/transcript/file-change-calls";
 import {
 	assistantMessageLinkTargets,
 	getAssistantMessageLinkTargets,
@@ -30,6 +29,7 @@ import { ServedModelTracker } from "../../session/transcript/served-model-marker
 import {
 	followsViewportOnly,
 	isSettledJobFrame,
+	jobResults,
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
@@ -459,8 +459,8 @@ export class UiHelpers {
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const entries = ctx.viewSession.sessionManager.getEntries();
 		const toolStarts = toolExecutionStartTimes(entries);
-		// What the jobs of backgrounded calls changed: their results predate the jobs' ends.
-		const jobChanges = jobFileChanges(entries);
+		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
+		const settledJobs = jobResults(entries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -754,12 +754,14 @@ export class UiHelpers {
 					continue;
 				}
 
+				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
 					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
-					const frame = activeToolExecutionUpdates.find(
-						event => event.toolCallId === message.toolCallId,
-					)?.partialResult;
+					// The job's latest frame in this process, else the last one the session recorded (a resume).
+					const frame =
+						activeToolExecutionUpdates.find(event => event.toolCallId === message.toolCallId)?.partialResult ??
+						recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
 					const isBackground =
@@ -805,7 +807,7 @@ export class UiHelpers {
 				ctx.presentFileChanges(
 					message.toolCallId,
 					message.toolName,
-					jobChanges.get(message.toolCallId) ?? message.details,
+					recorded?.details ?? message.details,
 					message.timestamp,
 				);
 			} else {

@@ -134,8 +134,12 @@ import {
 } from "../atoms";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
-import { JOB_FILE_CHANGES_CUSTOM_TYPE, type JobFileChangesData } from "./transcript/file-change-calls";
-import { asyncJobState, isSettledJobFrame } from "./transcript/tool-execution";
+import {
+	asyncJobState,
+	isSettledJobFrame,
+	JOB_RESULT_CUSTOM_TYPE,
+	type JobResultData,
+} from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
@@ -1279,7 +1283,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
 	/**
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
-	 * lists the files it changed, which {@link #recordJobFileChanges} persists.
+	 * is the call's final state, which {@link #recordJobResult} persists.
 	 */
 	#runningJobCalls = new Set<string>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
@@ -4781,14 +4785,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Persist the files a returned call's background job changed, from its settled frame. The call's own
-	 * result predates the job's end, so transcripts read the job's changes from this entry.
+	 * Persist a returned call's background job's settled frame. The call's own result predates the job's
+	 * end, so transcripts rebuilt from the session take the call's output and changed files from this entry.
 	 */
-	#recordJobFileChanges({ toolCallId, toolName, partialResult }: ToolExecutionUpdateEvent): void {
-		const changes: unknown = isRecord(partialResult.details) ? partialResult.details.changes : undefined;
-		if (!Array.isArray(changes) || changes.length === 0) return;
-		const data: JobFileChangesData = { toolCallId, toolName, changes };
-		this.sessionManager.appendCustomEntry(JOB_FILE_CHANGES_CUSTOM_TYPE, data);
+	#recordJobResult({ toolCallId, toolName, partialResult }: ToolExecutionUpdateEvent): void {
+		const data: JobResultData = { toolCallId, toolName, result: partialResult };
+		this.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, data);
 	}
 
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
@@ -4878,14 +4880,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
 			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
-				this.#recordJobFileChanges(event);
+				this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
 			if (asyncJobState(event.result.details) === "running") {
 				// A job that settled before its call returned already sent its last frame.
-				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobFileChanges(frame);
+				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobResult(frame);
 				else this.#runningJobCalls.add(event.toolCallId);
 			}
 		}

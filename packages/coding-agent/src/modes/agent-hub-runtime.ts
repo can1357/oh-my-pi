@@ -13,7 +13,7 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
-import { jobFileChangesOf } from "../session/transcript/file-change-calls";
+import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
 /** Filesystem and parser used by local and host-backed transcript viewers. */
@@ -25,7 +25,7 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 			if (entry.type === "message") {
 				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
 				entries.push(entry);
-			} else if (entry.type === "model_change" || (entry.type === "custom" && jobFileChangesOf(entry))) {
+			} else if (entry.type === "model_change" || (entry.type === "custom" && jobResultOf(entry))) {
 				entries.push(entry);
 			}
 		}
