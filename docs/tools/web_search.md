@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **Venice** — `packages/coding-agent/src/web/search/providers/venice.ts`
+   - **Venice**: `packages/coding-agent/src/web/search/providers/venice.ts`
       - Availability: credentials for the selected `venice` model.
       - Querying: POST `<model.baseUrl>/augment/search` with `query` (directives re-emitted, cut to 400 characters) and `limit` (`num_search_results ?? limit`, default `10`, max `20`); Venice's default Brave backend with zero data retention.
       - `results[]` (`title`, `url`, `content`, `date`) become sources. No synthesized answer.
