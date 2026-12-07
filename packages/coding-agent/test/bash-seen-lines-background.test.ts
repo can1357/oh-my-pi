@@ -3,12 +3,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { createSession, footers, SOURCE, textOutput } from "./helpers/bash-seen-lines";
+import { createSession, edit, expectLineUnseen, footers, SOURCE, textOutput } from "./helpers/bash-seen-lines";
 
 const EDITED = SOURCE.replace("line 35: value_35", "line 35: changed");
 
@@ -23,7 +21,7 @@ function sessionSettings(autoBackground: boolean): Record<string, unknown> {
 
 type BashContext = Parameters<BashTool["execute"]>[4];
 
-// D25: only a result handed straight back as the call's tool result credits its rows. A managed job's text reaches
+// Only a result handed straight back as the call's tool result credits its rows. A managed job's text reaches
 // the model later as a follow-up; crediting it inside the job would let an edit anchor rows the model has not seen.
 describe("bash seen lines with managed jobs", () => {
 	let cwd: string;
@@ -44,24 +42,6 @@ describe("bash seen lines with managed jobs", () => {
 		await removeWithRetries(cwd);
 	});
 
-	async function edit(input: string): Promise<string> {
-		return textOutput(await new EditTool(session, "hashline").execute("edit", { input }));
-	}
-
-	/** A tag for values.txt from a read that does not show line 35. */
-	async function tagWithoutLine35(): Promise<string> {
-		const read = textOutput(await new ReadTool(session).execute("read", { path: "values.txt:30-31" }));
-		const header = read.split("\n")[0];
-		expect(header).toMatch(/^\[values\.txt#[0-9A-F]{4}\]$/);
-		return header;
-	}
-
-	async function expectLine35Unseen(): Promise<void> {
-		const header = await tagWithoutLine35();
-		expect(await edit(`${header}\nPUT 35.=35:\n+line 35: changed\n`)).toContain("never displayed");
-		expect(await Bun.file(file).text()).toBe(SOURCE);
-	}
-
 	it("credits a command that finishes within the auto-background wait", async () => {
 		const result = await new BashTool(session).execute("bash", { command: "grep -n 'value_35$' values.txt" });
 		expect(result.details?.async).toBeUndefined();
@@ -71,7 +51,7 @@ describe("bash seen lines with managed jobs", () => {
 		expect(rest).toEqual([]);
 		expect(footer).toMatchObject({ path: "values.txt", lines: "35" });
 
-		await edit(`${footer.header}\nPUT 35.=35:\n+line 35: changed\n`);
+		await edit(session, `${footer.header}\nPUT 35.=35:\n+line 35: changed\n`);
 		expect(await Bun.file(file).text()).toBe(EDITED);
 	});
 
@@ -86,10 +66,10 @@ describe("bash seen lines with managed jobs", () => {
 		expect(result.details?.async).toBeUndefined();
 		expect(textOutput(result).trimEnd()).toBe("35:line 35: value_35");
 		expect(result.details?.editTags).toBeUndefined();
-		await expectLine35Unseen();
+		await expectLineUnseen(session, "values.txt", 35);
 	});
 
-	// D9/D12: a timed-out result shows rows but never credits them. Timeouts reach the model only on the direct path
+	// A timed-out result shows rows but never credits them. Timeouts reach the model only on the direct path
 	// (the auto-background wait ends a second before the timeout), so this session runs commands directly.
 	it("credits nothing in a timed-out direct run", async () => {
 		session = createSession(cwd, { asyncJobManager: manager, settings: sessionSettings(false) });
@@ -103,7 +83,7 @@ describe("bash seen lines with managed jobs", () => {
 		expect(output).toContain("35:line 35: value_35");
 		expect(footers(output)).toEqual([]);
 		expect(result.details?.editTags).toBeUndefined();
-		await expectLine35Unseen();
+		await expectLineUnseen(session, "values.txt", 35);
 	}, 10_000);
 
 	it("credits nothing in an explicit async job", async () => {
@@ -120,6 +100,6 @@ describe("bash seen lines with managed jobs", () => {
 		expect(text).toContain("35:line 35: value_35");
 		expect(text).not.toContain("[values.txt#");
 		expect(footers(text)).toEqual([]);
-		await expectLine35Unseen();
+		await expectLineUnseen(session, "values.txt", 35);
 	});
 });

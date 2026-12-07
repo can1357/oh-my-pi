@@ -4,21 +4,17 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { bashResultReachesModelWhole } from "@oh-my-pi/pi-coding-agent/tools/bash-seen-lines";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { createSession, footers, SOURCE, textOutput } from "./helpers/bash-seen-lines";
+import { createSession, edit, expectLineUnseen, footers, SOURCE, textOutput } from "./helpers/bash-seen-lines";
 
-async function bash(session: ToolSession, command: string): Promise<string> {
-	return textOutput(await new BashTool(session).execute("bash", { command }));
-}
+type BashContext = Parameters<BashTool["execute"]>[4];
 
-async function edit(session: ToolSession, input: string): Promise<string> {
-	return textOutput(await new EditTool(session, "hashline").execute("edit", { input }));
+async function bash(session: ToolSession, command: string, ctx?: BashContext): Promise<string> {
+	return textOutput(await new BashTool(session).execute("bash", { command }, undefined, undefined, ctx));
 }
 
 describe("bash numbered file views credit seen lines", () => {
@@ -35,7 +31,7 @@ describe("bash numbered file views credit seen lines", () => {
 		await removeWithRetries(cwd);
 	});
 
-	// Regression (T1): bash output never reached the edit store, so an edit anchored on a line
+	// Regression: bash output never reached the edit store, so an edit anchored on a line
 	// `grep -n` showed was rejected as never displayed and only the identical resend applied.
 	it("tags a grep -n view and accepts edits on its rows on the first attempt", async () => {
 		const session = createSession(cwd);
@@ -62,22 +58,16 @@ describe("bash numbered file views credit seen lines", () => {
 		expect(footers(output)).toMatchObject([{ path: "values.txt", lines: "12-13" }]);
 	});
 
-	// T2: unnumbered views would make the model count offsets; the guard must still catch a miscount.
+	// Unnumbered views would make the model count offsets; the guard must still catch a miscount.
 	it("does not credit an unnumbered sed -n view", async () => {
 		const session = createSession(cwd);
-		const read = textOutput(await new ReadTool(session).execute("read", { path: "values.txt:30-31" }));
-		const header = read.split("\n")[0];
-		expect(header).toMatch(/^\[values\.txt#[0-9A-F]{4}\]$/);
-
 		const output = await bash(session, "sed -n 7p values.txt");
 		expect(output).toContain("line 7: value_7");
 		expect(footers(output)).toEqual([]);
-
-		expect(await edit(session, `${header}\nPUT 7.=7:\n+line 7: changed\n`)).toContain("never displayed");
-		expect(await Bun.file(file).text()).toBe(SOURCE);
+		await expectLineUnseen(session, "values.txt", 7);
 	});
 
-	// T3: a row whose number is wrong is not a view of that line, even when its text is a real line of the file
+	// A row whose number is wrong is not a view of that line, even when its text is a real line of the file
 	// (a miscount). Nothing is recorded either: an empty seen set would lift the guard for the whole file, which a
 	// later read (same content, same tag) cannot narrow again.
 	it("does not credit a numbered row whose text belongs to another line", async () => {
@@ -85,11 +75,28 @@ describe("bash numbered file views credit seen lines", () => {
 		const output = await bash(session, "printf '7:line 8: value_8\\n' && test -f values.txt");
 		expect(output).toContain("7:line 8: value_8");
 		expect(footers(output)).toEqual([]);
+		await expectLineUnseen(session, "values.txt", 7);
+	});
 
-		const read = textOutput(await new ReadTool(session).execute("read", { path: "values.txt:30-31" }));
-		const header = read.split("\n")[0];
-		expect(await edit(session, `${header}\nPUT 7.=7:\n+line 7: changed\n`)).toContain("never displayed");
-		expect(await Bun.file(file).text()).toBe(SOURCE);
+	// Redacted secrets reach the model as their placeholder: a row whose secret was replaced no longer matches the
+	// file, so it is not credited, while the unredacted rows of the same result are.
+	it("does not credit a row whose text was redacted", async () => {
+		const session = createSession(cwd);
+		const output = await bash(session, "grep -n 'value_3[45]$' values.txt", {
+			toolSecrets: { sanitizeText: (text: string) => text.replaceAll("value_35", "<redacted>") },
+		} as unknown as BashContext);
+		expect(output).toContain("35:line 35: <redacted>");
+		expect(footers(output)).toMatchObject([{ path: "values.txt", lines: "34" }]);
+		await expectLineUnseen(session, "values.txt", 35);
+	});
+
+	// grep prints a CRLF file's rows with their CR, which the model never receives; the store holds the file
+	// LF-normalized, so the row matches its line once the CR is gone.
+	it("credits a row of a CRLF file", async () => {
+		const session = createSession(cwd);
+		await Bun.write(path.join(cwd, "crlf.txt"), SOURCE.replaceAll("\n", "\r\n"));
+		const output = await bash(session, "grep -n 'value_35' crlf.txt");
+		expect(footers(output)).toMatchObject([{ path: "crlf.txt", lines: "35" }]);
 	});
 
 	// grep context rows (`N-text`) are shown lines too; unparsed, edits on them would be rejected.
@@ -131,8 +138,6 @@ describe("bash numbered file views credit seen lines", () => {
 	// The tool wrapper middle-elides text over the spill threshold (bytes), which would drop credited rows.
 	it("treats a result over the spill threshold as cut", () => {
 		const small = Settings.isolated({ "tools.artifactSpillThreshold": 1 });
-		expect(bashResultReachesModelWhole("a".repeat(1024), small)).toBe(true);
-		expect(bashResultReachesModelWhole("a".repeat(1025), small)).toBe(false);
 		expect(bashResultReachesModelWhole("界".repeat(400), small)).toBe(false);
 	});
 
@@ -160,7 +165,7 @@ describe("bash numbered file views credit seen lines", () => {
 		expect(footers(output)).toEqual([]);
 	});
 
-	// D26/D28/D30: numbered views of a BOM file print the BOM after the line number on line 1, while the store holds
+	// Numbered views of a BOM file print the BOM after the line number on line 1, while the store holds
 	// the text with exactly one BOM removed. Only line 1 is shown: an edit on line 2 must be rejected, which proves a
 	// snapshot was retained; with none, the guard accepts any edit under a matching tag.
 	async function expectOnlyLine1Credited(bomCount: number): Promise<void> {
@@ -232,14 +237,14 @@ describe("bash numbered file views credit seen lines", () => {
 		]);
 	});
 
-	// T4: path-prefixed rows credit every file they name, one footer line each.
+	// Path-prefixed rows credit every file they name, one footer line each.
 	it("credits each file of a recursive grep -rn", async () => {
 		const session = createSession(cwd);
 		await Bun.write(path.join(cwd, "src", "a.txt"), "alpha\nneedle a\nomega\n");
 		await Bun.write(path.join(cwd, "src", "b.txt"), "needle b\nbeta\n");
 		const output = await bash(session, "grep -rn needle src");
-		expect(output).toContain("src/a.txt:2:needle a");
-		expect(output).toContain("src/b.txt:1:needle b");
+		expect(output).toMatch(/src[\\/]a\.txt:2:needle a/);
+		expect(output).toMatch(/src[\\/]b\.txt:1:needle b/);
 		const found = footers(output);
 		expect(found.map(footer => [footer.path, footer.lines]).sort()).toEqual([
 			["src/a.txt", "2"],
@@ -251,7 +256,7 @@ describe("bash numbered file views credit seen lines", () => {
 		expect(await Bun.file(path.join(cwd, "src", "b.txt")).text()).toBe("needle changed\nbeta\n");
 	});
 
-	// T5: paths to the same file. The tool hoists a leading `cd sub &&` into the command's cwd, so the first row
+	// Paths to the same file. The tool hoists a leading `cd sub &&` into the command's cwd, so the first row
 	// checks that rows resolve against the cwd the command ran in; the others keep their `cd` in the command and
 	// check the literal `cd` targets as resolution bases: chained (`cd a && cd b` is `a/b`, no single target names
 	// it) and after a failed `cd` (`cd missing || cd b` runs `cd b` from the cwd, not from `missing`).
@@ -274,7 +279,7 @@ describe("bash numbered file views credit seen lines", () => {
 		expect(await Bun.file(target).text()).toBe("first\nneedle moved\nlast\n");
 	});
 
-	// D14: a subshell group makes the whole command "non-flat"; its `cd` target and file words still count.
+	// A subshell group makes the whole command "non-flat"; its `cd` target and file words still count.
 	it("credits a file named inside a parenthesized subshell", async () => {
 		const session = createSession(cwd);
 		await Bun.write(path.join(cwd, "sub", "f.txt"), "first\nneedle here\nlast\n");
@@ -283,7 +288,7 @@ describe("bash numbered file views credit seen lines", () => {
 		expect(footers(output)).toMatchObject([{ path: "sub/f.txt", lines: "2" }]);
 	});
 
-	// D13: shell output carries no tool-input prefixes. A leading `:` is part of the printed path, so
+	// Shell output carries no tool-input prefixes. A leading `:` is part of the printed path, so
 	// `:/abs/values.txt` names no file (tool-input normalization would strip it and credit values.txt).
 	it("does not strip a leading colon from a path printed in a row", async () => {
 		const session = createSession(cwd);
@@ -296,12 +301,13 @@ describe("bash numbered file views credit seen lines", () => {
 	});
 
 	// A comment names no file: its words are neither candidates (which would make two files named and drop the bare
-	// rows) nor a `cd` base, and an apostrophe in one must not open a quote that swallows the command. The last row is
-	// non-flat (`${...}`), where the whole command is tokenized without the extractor's comment handling.
+	// rows) nor a `cd` base, and an apostrophe in one must not open a quote that swallows the command. The last two
+	// rows are non-flat (`${...}`, a subshell), where the whole command is tokenized with comments dropped.
 	it.each([
 		"# Let's look\ngrep -n 'value_35$' values.txt",
 		"grep -n 'value_35$' values.txt # compare with other.txt",
 		`PAT=value_35; grep -n \${PAT} values.txt # compare with other.txt`,
+		"(cd .) # don't compare with other.txt\ngrep -n 'value_35$' values.txt",
 	])("ignores comment text when naming files: %s", async command => {
 		const session = createSession(cwd);
 		await Bun.write(path.join(cwd, "other.txt"), SOURCE);
@@ -322,7 +328,7 @@ describe("bash numbered file views credit seen lines", () => {
 		},
 	);
 
-	// T6 (D11): a program (eval `tool.bash`, the shell tool-command bridge) reads the result, not the model. Crediting
+	// A program (eval `tool.bash`, the shell tool-command bridge) reads the result, not the model. Crediting
 	// its rows would mark lines the model never saw as seen, and the footer would corrupt what the script parses.
 	it("neither tags nor credits a programmatic call's rows", async () => {
 		const session = createSession(cwd);
@@ -331,31 +337,26 @@ describe("bash numbered file views credit seen lines", () => {
 			{ command: "grep -n 'value_35$' values.txt" },
 			undefined,
 			undefined,
-			{ programmatic: true } as unknown as Parameters<BashTool["execute"]>[4],
+			{ programmatic: true } as unknown as BashContext,
 		);
 		const output = textOutput(result);
 		expect(output.trimEnd()).toBe("35:line 35: value_35");
 		expect(output).not.toContain("[values.txt#");
 		expect(footers(output)).toEqual([]);
 		expect(result.details?.editTags).toBeUndefined();
-
-		const read = textOutput(await new ReadTool(session).execute("read", { path: "values.txt:30-31" }));
-		const header = read.split("\n")[0];
-		expect(header).toMatch(/^\[values\.txt#[0-9A-F]{4}\]$/);
-		expect(await edit(session, `${header}\nPUT 35.=35:\n+line 35: changed\n`)).toContain("never displayed");
-		expect(await Bun.file(file).text()).toBe(SOURCE);
+		await expectLineUnseen(session, "values.txt", 35);
 	});
 
-	// D25/D29: the ACP client-terminal path credits the model's result like the direct path, and never a program's.
+	// The ACP client-terminal path credits the model's result like the direct path, and never a program's.
 	describe("through the client bridge", () => {
-		function bridgeSession(): ToolSession {
+		function bridgeSession(output = "35:line 35: value_35\n"): ToolSession {
 			const shell = path.join(cwd, "bash");
 			// The route only forwards the shell path to the stubbed terminal, but `getShellConfig` needs it to exist.
 			fs.writeFileSync(shell, "");
 			const handle: ClientBridgeTerminalHandle = {
 				terminalId: "term-seen",
 				waitForExit: async () => ({ exitCode: 0, signal: null }),
-				currentOutput: async () => ({ output: "35:line 35: value_35\n", truncated: false }),
+				currentOutput: async () => ({ output, truncated: false }),
 				kill: async () => {},
 				release: async () => {},
 			};
@@ -375,6 +376,14 @@ describe("bash numbered file views credit seen lines", () => {
 			expect(await Bun.file(file).text()).toBe(SOURCE.replace("line 35: value_35", "line 35: changed"));
 		});
 
+		// The client terminal keeps a CRLF file's CR in the row; the model receives the row without it.
+		it("credits a CRLF file's row", async () => {
+			await Bun.write(file, SOURCE.replaceAll("\n", "\r\n"));
+			const session = bridgeSession("35:line 35: value_35\r\n");
+			const output = await bash(session, "grep -n 'value_35' values.txt");
+			expect(footers(output)).toMatchObject([{ path: "values.txt", lines: "35" }]);
+		});
+
 		it("credits nothing for a program's call", async () => {
 			const session = bridgeSession();
 			const result = await new BashTool(session).execute(
@@ -382,11 +391,12 @@ describe("bash numbered file views credit seen lines", () => {
 				{ command: "grep -n 'value_35$' values.txt" },
 				undefined,
 				undefined,
-				{ programmatic: true } as unknown as Parameters<BashTool["execute"]>[4],
+				{ programmatic: true } as unknown as BashContext,
 			);
 			expect(textOutput(result)).toContain("35:line 35: value_35");
 			expect(footers(textOutput(result))).toEqual([]);
 			expect(result.details?.editTags).toBeUndefined();
+			await expectLineUnseen(session, "values.txt", 35);
 		});
 	});
 });

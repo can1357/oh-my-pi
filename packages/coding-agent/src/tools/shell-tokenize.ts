@@ -9,12 +9,13 @@
  *
  * It is deliberately not a full POSIX parser — heredocs, command substitution,
  * and arithmetic expansion are out of scope; callers fall through when they
- * cannot find the structure they need.
+ * cannot find the structure they need. `comments` drops `#` comments (see
+ * {@link lexShellCommand}); off by default.
  */
-export function tokenizeShellSegments(command: string): string[][] {
+export function tokenizeShellSegments(command: string, options?: ShellLexOptions): string[][] {
 	const segments: string[][] = [];
 	let current: string[] = [];
-	for (const token of lexShellCommand(command)) {
+	for (const token of lexShellCommand(command, options)) {
 		if (token.kind === "word") {
 			// Empty quoted words (`''`) carry no argument text.
 			if (token.value.length > 0) current.push(token.value);
@@ -30,13 +31,21 @@ export function tokenizeShellSegments(command: string): string[][] {
 /** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
 export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
 
+export interface ShellLexOptions {
+	/**
+	 * An unquoted `#` starting a word opens a comment to the end of the line, kept in the separator text. Quotes
+	 * inside it (`# don't`) open nothing.
+	 */
+	comments?: boolean;
+}
+
 /**
  * Lex a command into words and separators with their source text, so callers can rewrite words
  * and reassemble the command. Word boundaries match {@link tokenizeShellSegments}: `value` is the
  * quote/escape-removed word, `raw` its verbatim spelling; separators are runs of spaces, tabs, and
  * the operator characters `\n ; & | ( )`.
  */
-export function lexShellCommand(command: string): ShellToken[] {
+export function lexShellCommand(command: string, options?: ShellLexOptions): ShellToken[] {
 	const tokens: ShellToken[] = [];
 	let value = "";
 	let wordStart = -1;
@@ -89,6 +98,12 @@ export function lexShellCommand(command: string): ShellToken[] {
 		) {
 			endWord(i);
 			if (separatorStart < 0) separatorStart = i;
+			continue;
+		}
+		if (ch === "#" && wordStart < 0 && options?.comments) {
+			if (separatorStart < 0) separatorStart = i;
+			const newline = command.indexOf("\n", i);
+			i = (newline < 0 ? command.length : newline) - 1;
 			continue;
 		}
 		startWord(i);

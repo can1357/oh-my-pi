@@ -34,7 +34,7 @@ import {
 	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
@@ -1586,28 +1586,29 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	/**
 	 * Credits the rows a completed result shows with their line numbers as displayed for the edit guard and appends
-	 * their tag footer; returns the result unchanged when nothing is credited.
+	 * their tag footer; returns the result unchanged when nothing is credited, when a program (`programmatic`) reads
+	 * it rather than the model, or when it timed out.
 	 *
-	 * Invariant: apply only to a result handed straight back as the call's own tool result, and only when the model
-	 * (not a program: `ctx.programmatic`) reads it. A managed job's text reaches the model later through async
-	 * delivery, so crediting it in the job would let an edit emitted meanwhile anchor rows the model has not
-	 * received; a footer without a record is no answer either, since the guard accepts any edit under a tag with no
-	 * retained snapshot. Timed-out results are never credited.
+	 * Invariant: apply only to a result handed straight back as the call's own tool result. A managed job's text
+	 * reaches the model later through async delivery, so crediting it in the job would let an edit emitted meanwhile
+	 * anchor rows the model has not received; a footer without a record is no answer either, since the guard accepts
+	 * any edit under a tag with no retained snapshot.
 	 */
 	async #creditSeenLines(
 		built: AgentToolResult<BashToolDetails>,
-		options: { command: string; cwd: string },
+		options: { command: string; cwd: string; programmatic: boolean },
 	): Promise<AgentToolResult<BashToolDetails>> {
-		if (built.details?.timedOut) return built;
+		if (options.programmatic || built.details?.timedOut || !resolveFileDisplayMode(this.session).hashLines) {
+			return built;
+		}
 		const first = built.content[0];
 		if (first?.type !== "text") return built;
 		const outputText = first.text;
 		// Rows the result shows with their line numbers count as displayed for the edit guard, but only when the
 		// result reaches the model uncut: a later spill would drop credited rows. The tag footer goes after the
-		// inline cap so the cap can never cut it.
-		const seenFiles = resolveFileDisplayMode(this.session).hashLines
-			? await findBashSeenLines(options.command, options.cwd, outputText)
-			: [];
+		// inline cap so the cap can never cut it. Rows are matched as the model receives them (`sanitizeText`).
+		if (!bashResultReachesModelWhole(outputText, this.session.settings)) return built;
+		const seenFiles = await findBashSeenLines(options.command, options.cwd, sanitizeText(outputText));
 		if (seenFiles.length === 0) return built;
 		// Only trailing newlines go: trailing spaces may belong to the last credited row.
 		const body = outputText.replace(/\n+$/, "");
@@ -2428,8 +2429,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
-				if (ctx?.programmatic === true) return waitResult.result;
-				return this.#creditSeenLines(waitResult.result, { command, cwd: commandCwd });
+				return this.#creditSeenLines(waitResult.result, {
+					command,
+					cwd: commandCwd,
+					programmatic: ctx?.programmatic === true,
+				});
 			}
 			if (waitResult.kind === "failed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
@@ -2767,8 +2771,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					toolCallId,
 					sanitizeOutput,
 				});
-				if (ctx?.programmatic === true) return bridgeBuilt;
-				return this.#creditSeenLines(bridgeBuilt, { command, cwd: commandCwd });
+				return this.#creditSeenLines(bridgeBuilt, {
+					command,
+					cwd: commandCwd,
+					programmatic: ctx?.programmatic === true,
+				});
 			} finally {
 				clearTimeout(timeoutTimer);
 				signal?.removeEventListener("abort", onAbortSignal);
@@ -2910,7 +2917,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			sanitizeOutput,
 			access,
 		});
-		if (ctx?.programmatic === true) return built;
-		return this.#creditSeenLines(built, { command, cwd: commandCwd });
+		return this.#creditSeenLines(built, { command, cwd: commandCwd, programmatic: ctx?.programmatic === true });
 	}
 }

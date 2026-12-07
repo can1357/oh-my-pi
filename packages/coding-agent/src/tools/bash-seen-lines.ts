@@ -24,7 +24,7 @@ import type { ToolSession } from ".";
 import { resolveArtifactSpillThreshold } from "./output-meta";
 import { formatPathRelativeToCwd, normalizeWindowsDriveAliasPath } from "./path-utils";
 import { decodeUtf8Text, formatReadHashlineHeader } from "./read-format";
-import { extractFlatShellCommandSegments, lexShellCommand, tokenizeShellSegments } from "./shell-tokenize";
+import { extractFlatShellCommandSegments, tokenizeShellSegments } from "./shell-tokenize";
 
 /** Distinct files credited per result. */
 const MAX_CREDITED_FILES = 16;
@@ -104,39 +104,6 @@ interface CommandContext {
 	words: string[];
 }
 
-/**
- * Words of each command in a command the flat extractor declined, split like {@link tokenizeShellSegments} but
- * dropping comments: an unquoted `#` starting a word (`raw` keeps the quotes, so `'#x'` and `\#x` do not match)
- * discards everything up to the next newline.
- */
-function tokenizeNonFlatSegments(command: string): string[][] {
-	const segments: string[][] = [];
-	let current: string[] = [];
-	let inComment = false;
-	const flush = () => {
-		if (current.length > 0) segments.push(current);
-		current = [];
-	};
-	for (const token of lexShellCommand(command)) {
-		if (inComment) {
-			if (token.kind === "separator" && token.raw.includes("\n")) inComment = false;
-			else continue;
-		}
-		if (token.kind === "word") {
-			if (token.raw.startsWith("#")) {
-				flush();
-				inComment = true;
-			} else if (token.value.length > 0) {
-				current.push(token.value);
-			}
-		} else if (/[\n;&|()]/.test(token.raw)) {
-			flush();
-		}
-	}
-	flush();
-	return segments;
-}
-
 function commandContext(command: string, cwd: string): CommandContext {
 	const bases = [cwd];
 	const words: string[] = [];
@@ -144,7 +111,9 @@ function commandContext(command: string, cwd: string): CommandContext {
 	// those the whole command is tokenized, and every candidate is still verified against disk content.
 	const flat = extractFlatShellCommandSegments(command);
 	const segments =
-		flat.length > 0 ? flat.flatMap(segment => tokenizeShellSegments(segment.text)) : tokenizeNonFlatSegments(command);
+		flat.length > 0
+			? flat.flatMap(segment => tokenizeShellSegments(segment.text))
+			: tokenizeShellSegments(command, { comments: true });
 	// `cd a && cd b` leaves the shell in `a/b`: each `cd` resolves against the directory the previous one reached.
 	// A `cd` after `||`, `cd -` or in a sibling subshell starts from `cwd` instead, so a `cwd`-relative target is
 	// kept as a candidate base too.
