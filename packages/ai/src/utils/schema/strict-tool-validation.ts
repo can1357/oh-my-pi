@@ -14,6 +14,8 @@
  * so OpenAI/Azure/Codex keep valid object-root unions.
  */
 
+import { matchesJsonSchemaType } from "./json-schema-validator";
+
 export interface FindStrictToolSchemaViolationOptions {
 	/** Reject leftover object-root unions; xAI (paid + OAuth) 400s the whole turn when they remain. */
 	rejectRootObjectUnion?: boolean;
@@ -30,28 +32,6 @@ const SCHEMA_TYPE_NAMES: Record<string, true> = {
 	array: true,
 	null: true,
 };
-
-function jsonValueMatchesType(value: unknown, type: string): boolean {
-	switch (type) {
-		case "string":
-			return typeof value === "string";
-		case "number":
-			return typeof value === "number" && Number.isFinite(value);
-		case "integer":
-			return typeof value === "number" && Number.isInteger(value);
-		case "boolean":
-			return typeof value === "boolean";
-		case "null":
-			return value === null;
-		case "object":
-			return typeof value === "object" && value !== null && !Array.isArray(value);
-		case "array":
-			return Array.isArray(value);
-		default:
-			// Unknown type keyword — don't flag (forward compatibility).
-			return true;
-	}
-}
 
 function declaredTypes(node: JsonRecord): string[] {
 	const t = node.type;
@@ -97,10 +77,10 @@ export function findStrictToolSchemaViolation(
 
 	const types = declaredTypes(node);
 	if (types.length > 0) {
-		if (Array.isArray(node.enum) && node.enum.some(v => !types.some(t => jsonValueMatchesType(v, t)))) {
+		if (Array.isArray(node.enum) && node.enum.some(v => !types.some(t => matchesJsonSchemaType(v, t, true)))) {
 			return `${path}/enum`;
 		}
-		if ("const" in node && !types.some(t => jsonValueMatchesType(node.const, t))) {
+		if ("const" in node && !types.some(t => matchesJsonSchemaType(node.const, t, true))) {
 			return `${path}/const`;
 		}
 	}

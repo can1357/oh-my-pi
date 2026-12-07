@@ -739,15 +739,45 @@ describe("adaptSchemaForStrict — unrepresentable open branches fall back to no
 			adaptSchemaForStrict(sanitizeSchemaForOpenAIResponses(schema, { repairArrayItems: true }), true).strict,
 		).toBe(true);
 	});
+});
 
+describe("findStrictToolSchemaViolation and strict-mode enum narrowing", () => {
 	it("rejects non-finite numbers in number-typed enum constraints", () => {
-		const schema = strictObject({
-			ratio: { type: "number", enum: [1, Number.NaN, Number.POSITIVE_INFINITY] },
-		});
+		const schema = {
+			type: "object",
+			properties: {
+				ratio: { type: "number", enum: [1, Number.NaN, Number.POSITIVE_INFINITY] },
+			},
+			required: ["ratio"],
+			additionalProperties: false,
+		};
 		expect(findStrictToolSchemaViolation(schema)).not.toBeNull();
-		const finiteSchema = strictObject({
-			ratio: { type: "number", enum: [1, 2.5] },
-		});
+		const finiteSchema = {
+			type: "object",
+			properties: {
+				ratio: { type: "number", enum: [1, 2.5] },
+			},
+			required: ["ratio"],
+			additionalProperties: false,
+		};
 		expect(findStrictToolSchemaViolation(finiteSchema)).toBeNull();
+	});
+
+	it("drops non-finite numbers when narrowing multi-type enums in sanitizeSchemaForStrictMode", () => {
+		const schema = {
+			type: "object",
+			properties: {
+				ratio: {
+					type: ["number", "string"],
+					enum: [1, Number.NaN, Number.POSITIVE_INFINITY, "auto"],
+				},
+			},
+			required: ["ratio"],
+			additionalProperties: false,
+		};
+		const sanitized = sanitizeSchemaForStrictMode(schema);
+		const ratio = props(sanitized).ratio as { anyOf?: Array<{ type?: string; enum?: unknown[] }> };
+		const numberVariant = ratio.anyOf?.find(v => v.type === "number");
+		expect(numberVariant?.enum).toEqual([1]);
 	});
 });
