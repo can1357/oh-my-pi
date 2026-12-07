@@ -15,7 +15,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
-import { callFieldNames, intentAsArgument, intentInPlaceOf, opensLikeIntent } from "../../tools/intent-carried-args";
+import { callFieldNames, intentAsArgument, intentInPlaceOf, mayBeIntent } from "../../tools/intent-carried-args";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
@@ -623,17 +623,18 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 	}
 
 	/**
-	 * A call without `query` whose intent field `i` is its only text searches for that text: some models write the
-	 * query there. An `i` that opens like an intent ("Searching valibot docs") stays the intent, and so does `i` in a
-	 * call that also sends text in a field web_search does not declare (`pattern`), which may hold the query: such a
+	 * A call without `query` whose intent field `i` is its only content searches for that text: some models write the
+	 * query there. An `i` that may be an intent in the configured wording ({@link mayBeIntent}: "Searching valibot
+	 * docs", or any `i` once `PI_INTENT_PROMPT`/`PI_INTENT_DESC` replace the wording) stays the intent. So does `i` in a
+	 * call that also sends a field web_search does not declare (`pattern`, `queries`), which may hold the query. Such a
 	 * call fails for its missing `query`.
 	 */
 	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
 		const query = intentInPlaceOf(args, "query");
-		if (query === undefined || opensLikeIntent(query)) return undefined;
+		if (query === undefined || mayBeIntent(query)) return undefined;
 		const fields = callFieldNames(this);
 		for (const key in args) {
-			if (typeof args[key] === "string" && !fields.has(key)) return undefined;
+			if (!fields.has(key)) return undefined;
 		}
 		return intentAsArgument(args, "query", query);
 	}

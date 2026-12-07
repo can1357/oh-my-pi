@@ -5,7 +5,7 @@
  */
 import type { AdaptedToolArguments } from "@oh-my-pi/pi-agent-core";
 import { type Tool, toolWireSchema } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
 /** The trimmed text of `i` in a call that left out `field`; undefined when the call sends `field` or `i` holds no text. */
@@ -30,11 +30,14 @@ export function intentAsArgument(args: Record<string, unknown>, field: string, v
 }
 
 /**
- * Whether `text` opens the way the system prompt asks intents to: a capitalized present participle ("Searching
- * valibot docs", "Checking retry timing: …"). A word that only ends like one ("Spring Boot") also matches, which
- * keeps the call's validation error rather than guessing.
+ * Whether `text` may be an intent in the wording this process asks for. The default guidance and Spotlight's both
+ * open an intent with a capitalized present participle ("Searching valibot docs", "Checking retry timing: …"); a
+ * word that only ends like one ("Spring Boot") also counts, which keeps the call's validation error rather than
+ * guessing. When `PI_INTENT_PROMPT` or `PI_INTENT_DESC` replaces that wording, an intent can take any shape, so any
+ * text may be one.
  */
-export function opensLikeIntent(text: string): boolean {
+export function mayBeIntent(text: string): boolean {
+	if ($env.PI_INTENT_PROMPT || $env.PI_INTENT_DESC) return true;
 	return /^[A-Z][a-z]+ing\b/.test(text);
 }
 

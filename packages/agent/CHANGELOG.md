@@ -6,6 +6,10 @@
 
 - Added `AgentTool.adaptArguments`, letting a tool accept calls in another harness's argument names or layout: it rewrites the arguments before validation, optionally naming the schema they validate against ([#22068](https://github.com/can1357/oh-my-pi/pull/22068), [#22069](https://github.com/can1357/oh-my-pi/pull/22069) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Changed
+
+- The agent loop now offers every intent `i` it stripped from a call that failed validation, one line or several, to the tool's `adaptArguments`. The call runs with it only when the adapter moves `i` into the arguments, so an adapter must leave `i` in place unless it is the missing argument ([#22090](https://github.com/can1357/oh-my-pi/pull/22090) by [@abilliontokens](https://github.com/abilliontokens))
+
 ### Fixed
 
 - Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))

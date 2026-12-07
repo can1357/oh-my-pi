@@ -8,6 +8,7 @@ import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { withEnv } from "./helpers/Ucodingagen4";
 import { resultText, toolSession } from "./helpers/Ucodingagen27";
 
 /**
@@ -25,6 +26,8 @@ beforeEach(() => {
 	tmp = TempDir.createSync("@omp-intent-args-");
 	fs.mkdirSync(path.join(tmp.path(), "src"));
 	fs.writeFileSync(path.join(tmp.path(), "src", "cfg.go"), "alpha\nbeta\ngamma\n");
+	// A file named like the field the call left out: a field name in `i` must stay the intent even so.
+	fs.writeFileSync(path.join(tmp.path(), "path"), "not a target\n");
 });
 afterEach(() => tmp.removeSync());
 
@@ -40,7 +43,7 @@ describe("read with its path written into `i`", () => {
 		["an intent sentence naming the file", "Read src/cfg.go lines 2-3"],
 		["a verb and the file", "read src/cfg.go"],
 		["a token naming no file", "src/missing.go"],
-		["the name of the missing field", "path"],
+		["the name of the missing field, though a file of that name exists", "path"],
 		["a folder", "src"],
 	])("leaves %s as the intent", (_label, intent) => {
 		const read = new ReadTool(toolSession(tmp.path()));
@@ -69,12 +72,17 @@ describe("grep with its pattern written into `i`", () => {
 });
 
 describe("web_search with its query written into `i`", () => {
-	it("searches for `i` when it is the call's only text", () => {
+	/** The intent wording the default system prompt asks for. */
+	const DEFAULT_WORDING = { PI_INTENT_PROMPT: undefined, PI_INTENT_DESC: undefined };
+
+	it("searches for `i` when it is the call's only content", async () => {
 		const search = new WebSearchTool(toolSession(tmp.path()));
 		const query = "Drizzle ORM window functions rowNumber over partitionBy orderBy API";
-		expect(withIntentArgument(search, { [INTENT_FIELD]: query, max_tokens: 5000 })).toEqual({
-			query,
-			max_tokens: 5000,
+		await withEnv(DEFAULT_WORDING, () => {
+			expect(withIntentArgument(search, { [INTENT_FIELD]: query, max_tokens: 5000 })).toEqual({
+				query,
+				max_tokens: 5000,
+			});
 		});
 	});
 
@@ -84,8 +92,26 @@ describe("web_search with its query written into `i`", () => {
 			"an intent beside text in an undeclared field",
 			{ [INTENT_FIELD]: "Search for valibot recursive feature", pattern: "valibot recursive schema" },
 		],
-	])("leaves %s as the intent", (_label, args) => {
+		[
+			"an intent beside an undeclared field that is not text",
+			{ [INTENT_FIELD]: "Look up drizzle docs", queries: ["drizzle rowNumber", "drizzle partitionBy"] },
+		],
+	])("leaves %s as the intent", async (_label, args) => {
 		const search = new WebSearchTool(toolSession(tmp.path()));
-		expect(withIntentArgument(search, args)).toBeUndefined();
+		await withEnv(DEFAULT_WORDING, () => {
+			expect(withIntentArgument(search, args)).toBeUndefined();
+		});
 	});
+
+	it.each(["PI_INTENT_PROMPT", "PI_INTENT_DESC"])(
+		"leaves `i` as the intent when %s replaces the intent wording",
+		async variable => {
+			const search = new WebSearchTool(toolSession(tmp.path()));
+			await withEnv({ ...DEFAULT_WORDING, [variable]: "Say what the call is for." }, () => {
+				expect(
+					withIntentArgument(search, { [INTENT_FIELD]: "Search for valibot recursive schemas" }),
+				).toBeUndefined();
+			});
+		},
+	);
 });

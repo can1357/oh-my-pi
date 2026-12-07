@@ -85,7 +85,7 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
-import { intentAsArgument, intentInPlaceOf, isSingleToken } from "./intent-carried-args";
+import { callFieldNames, intentAsArgument, intentInPlaceOf, isSingleToken } from "./intent-carried-args";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
@@ -1305,12 +1305,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 	/**
 	 * A call without `path` whose intent field `i` is one token naming an existing file, a selector allowed
-	 * (`cfg.go:2440-2560`), reads that file: some models write the path there. Any other `i`, an intent sentence
-	 * naming a file included, stays the intent, and the call fails for its missing `path`.
+	 * (`cfg.go:2440-2560`), reads that file: some models write the path there. Any other `i` stays the intent and the
+	 * call fails for its missing `path`: an intent sentence, even one naming a file, and the name of one of the call's
+	 * fields (`path`, `i`), even when a file of that name exists.
 	 */
 	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
 		const target = intentInPlaceOf(args, "path");
-		if (target === undefined || !isSingleToken(target) || !namesExistingFileSync(target, this.session.cwd)) {
+		if (
+			target === undefined ||
+			!isSingleToken(target) ||
+			callFieldNames(this).has(target) ||
+			!namesExistingFileSync(target, this.session.cwd)
+		) {
 			return undefined;
 		}
 		return intentAsArgument(args, "path", target);

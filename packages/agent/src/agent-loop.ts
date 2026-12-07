@@ -1180,8 +1180,10 @@ export function extractIntent(args: Record<string, unknown>): {
 /**
  * `args` with the harness intent the loop stripped put back as `i`, for a call that failed validation without it,
  * when the tool's {@link AgentTool.adaptArguments} takes that `i` into its arguments: models that mistake `i` for
- * an argument write the argument there. The adapter alone judges whether `i` is the argument or an intent.
- * Undefined for a tool whose adapter leaves `i` alone.
+ * an argument write the argument there. Every stripped `i` is offered, one line or several, so an adapter receives
+ * `i` only on a failed call and must leave it in place unless it is the missing argument. An adapter that drops `i`
+ * without using it changes nothing: validation then adapts the same arguments that just failed. Undefined for a
+ * tool whose adapter leaves `i` alone.
  */
 function argsWithPayloadIntent(
 	tool: AgentTool,

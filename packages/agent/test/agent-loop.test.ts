@@ -587,6 +587,10 @@ describe("agentLoop with AgentMessage", () => {
 	};
 	/** Rewrites the call but judges its `i` an intent, so `i` stays in the arguments. */
 	const keepsIntent: AgentTool["adaptArguments"] = args => ({ arguments: args });
+	/** Rebuilds the call from its declared fields, dropping `i` with every unknown key without using it. */
+	const keepsDeclaredFields: AgentTool["adaptArguments"] = args => ({
+		arguments: typeof args.input === "string" ? { input: args.input } : {},
+	});
 	it.each<[string, AgentTool["adaptArguments"], unknown[], string | undefined]>([
 		// The payload the call left out, written into `i`: the adapter takes it, so it runs as the argument and
 		// records no intent.
@@ -595,6 +599,8 @@ describe("agentLoop with AgentMessage", () => {
 		["src/cache.ts:10-20", takesIntentPayload, [{ input: "src/cache.ts:10-20" }], undefined],
 		// An `i` the adapter leaves in the arguments is an intent: the call still fails for its missing argument.
 		["add a cache line\n", keepsIntent, [], "add a cache line"],
+		// An adapter that drops `i` without using it does not run the call with the intent.
+		["Fixing the cache line", keepsDeclaredFields, [], "Fixing the cache line"],
 		// A tool whose adapter does not take `i` never runs with the intent as its argument.
 		["find the\ncache settings", undefined, [], "find the\ncache settings"],
 	])(
