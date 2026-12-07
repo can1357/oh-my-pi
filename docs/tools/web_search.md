@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **MiniMax** — `packages/coding-agent/src/web/search/providers/minimax.ts`
+   - **MiniMax**: `packages/coding-agent/src/web/search/providers/minimax.ts`
       - Availability: credentials for the selected `minimax-code` / `minimax-code-cn` model (Token Plan key).
       - Querying: POST `<model base origin>/v1/coding_plan/search` with `{ q }`, the API behind MiniMax's official Token Plan MCP `web_search` tool. Directives are re-emitted Google-style. A non-zero `base_resp.status_code` on HTTP 200 is an error (1004/2049 as 401, 1008 as 402, 1002 as 429).
       - `organic[]` becomes sources (`link`, `snippet`, `date`), `related_searches` become related questions; `num_search_results ?? limit` caps sources locally.
