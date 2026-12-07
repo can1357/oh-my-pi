@@ -868,6 +868,7 @@ describe("InteractiveMode goal mode integration", () => {
 		it("does not restore an ended interview or its confirmation on reconciliation", async () => {
 			await startInterview();
 			await endTurn([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x" } }]);
+			await session.setActiveToolsByName(["read"]);
 			await initMode();
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
 			expect(session.getEnabledToolNames()).not.toContain("goal");
