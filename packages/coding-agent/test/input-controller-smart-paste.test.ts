@@ -190,6 +190,54 @@ describe("InputController protected paste", () => {
 	});
 });
 
+describe("InputController protected paste cancel", () => {
+	// #22114: Esc on the name prompt registered a session-only secret, so a false positive
+	// stayed masked for the whole session with no way to remove it.
+	it("discards the paste without registering a secret when the name prompt is cancelled", async () => {
+		using dir = TempDir.createSync("@omp-input-secret-cancel-");
+		const notSecret = "ChangeCalibrationCycle==0";
+		const settings = Settings.isolated({ "secrets.enabled": "auto" });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected built-in model");
+		const authStorage = createInMemoryAuthStorage();
+		const secrets = new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path());
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
+			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+			secrets,
+		});
+		try {
+			const naming = gate();
+			const showHookInput = vi.fn(async (_prompt: string, _placeholder: string) => {
+				await naming.hold();
+				return undefined;
+			});
+			const t = createInputContext({ ctx: { settings, session, showHookInput } });
+			const controller = new InputController(t.ctx);
+			controller.setupKeyHandlers();
+			controller.setupEditorSubmitHandler();
+
+			t.paste(notSecret);
+			await naming.entered;
+			expect(showHookInput.mock.calls[0]?.[0]).toContain("Esc to discard");
+			const settled = nextCall(t.fn.showStatus);
+			naming.release();
+			await settled;
+
+			expect(session.obfuscator?.getNamedSecrets() ?? []).toEqual([]);
+			expect(t.editor.richText()).toEqual([]);
+			expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("discarded");
+			// Typed by hand afterwards, the text reaches the model as written.
+			expect(session.obfuscator?.obfuscate(notSecret) ?? notSecret).toBe(notSecret);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	});
+});
+
 describe("InputController.handleImagePaste after a sent draft", () => {
 	beforeEach(withImageSettings);
 

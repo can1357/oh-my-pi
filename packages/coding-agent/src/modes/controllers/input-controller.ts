@@ -58,6 +58,7 @@ import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/m
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { draftAddress } from "../../ui/composer/address";
 import { FOCUS_ACTION } from "../../ui/composer/composer";
+import { formatKeyHint } from "../../ui/keys/hints";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
@@ -457,7 +458,7 @@ export class InputController {
 			void this.#duringProtectedPaste(async () => {
 				const sessionId = this.ctx.session.sessionId;
 				const rich = await this.#namePastedSecrets(text, spans);
-				if (this.ctx.session.sessionId !== sessionId) return;
+				if (!rich || this.ctx.session.sessionId !== sessionId) return;
 				if (collapsesPaste(text)) {
 					const lineCount = text.split("\n").length;
 					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount);
@@ -497,7 +498,15 @@ export class InputController {
 		}
 	}
 
-	async #namePastedSecrets(text: string, spans: readonly DetectedSecretSpan[]): Promise<readonly RichTextPart[]> {
+	/**
+	 * Replace each detected span with a secret atom, asking for a name when the value is new.
+	 * Resolves `undefined` when the user cancels a name prompt: the paste is dropped whole and
+	 * the cancelled value is not registered, so a false positive can be pasted raw instead.
+	 */
+	async #namePastedSecrets(
+		text: string,
+		spans: readonly DetectedSecretSpan[],
+	): Promise<readonly RichTextPart[] | undefined> {
 		const session = this.ctx.session;
 		const sessionId = session.sessionId;
 		const store = await session.userSecretStore.catch(() => undefined);
@@ -523,10 +532,17 @@ export class InputController {
 				} else {
 					const progress = total > 1 ? ` (${named.size + 1}/${total})` : "";
 					const name = await this.ctx.showHookInput(
-						`Secret detected (${span.label}, ${span.value.length} chars)${progress}\nName to save for @s:<name>, or Esc / blank for session-only`,
+						`Secret detected (${span.label}, ${span.value.length} chars)${progress}\nName to save for @s:<name>, blank for session-only, or Esc to discard the paste`,
 						span.suggestedName ?? "e.g. stripe-api-key",
 					);
 					if (session.sessionId !== sessionId) return [];
+					if (name === undefined) {
+						const raw = this.ctx.keybindings.keysFor("app.clipboard.pasteTextRaw")[0];
+						this.ctx.showStatus(
+							`Paste discarded; nothing was protected.${raw ? ` ${formatKeyHint(raw)} pastes it as written.` : ""}`,
+						);
+						return undefined;
+					}
 					let id = name?.trim() ? normalizeSecretId(name) : undefined;
 					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
 						this.ctx.showWarning("Invalid or unsafe secret name — using a session-only secret");
@@ -3672,7 +3688,8 @@ export class InputController {
 		return copied?.text === text ? copied : undefined;
 	}
 
-	async #protectClipboardParts(rich: RichText): Promise<readonly RichTextPart[]> {
+	/** Protected parts of a clipboard document, or `undefined` when the user cancelled a secret name prompt. */
+	async #protectClipboardParts(rich: RichText): Promise<readonly RichTextPart[] | undefined> {
 		const parts: RichTextPart[] = [];
 		const session = this.ctx.session;
 		const enabled = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings));
@@ -3680,8 +3697,11 @@ export class InputController {
 			if (typeof part === "string" || part.type === "md") {
 				const text = typeof part === "string" ? part : part.data;
 				const spans = enabled ? detectPastedSecrets(text) : [];
-				if (spans.length > 0) parts.push(...(await this.#namePastedSecrets(text, spans)));
-				else parts.push(part);
+				if (spans.length > 0) {
+					const named = await this.#namePastedSecrets(text, spans);
+					if (!named) return undefined;
+					parts.push(...named);
+				} else parts.push(part);
 			} else if (part.type === "secret" && part.ephemeral) {
 				const active =
 					enabled && part.id
@@ -3698,7 +3718,9 @@ export class InputController {
 			} else if (part.type === "secret" && !part.id) {
 				if (part.ref && session.obfuscator?.describePlaceholder(`$$${part.ref}$$`)) parts.push(part);
 			} else if (part.type === "paste") {
-				parts.push({ ...part, content: await this.#protectClipboardParts(part.content) });
+				const content = await this.#protectClipboardParts(part.content);
+				if (!content) return undefined;
+				parts.push({ ...part, content });
 			} else {
 				parts.push(part);
 			}
@@ -3710,7 +3732,7 @@ export class InputController {
 		await this.#duringProtectedPaste(async () => {
 			const sessionId = this.ctx.session.sessionId;
 			const parts = await this.#protectClipboardParts(rich);
-			if (sessionId === this.ctx.session.sessionId) this.ctx.composer.insertRichText(parts, images ?? []);
+			if (parts && sessionId === this.ctx.session.sessionId) this.ctx.composer.insertRichText(parts, images ?? []);
 		});
 	}
 
@@ -3723,7 +3745,7 @@ export class InputController {
 			const text = (await this.clipboard.readText()).replace(/\r\n?/g, "\n");
 			const cached = this.#clipboardDocument(text);
 			const richText = await this.#protectClipboardParts(cached?.richText ?? text);
-			return { richText, images: cached?.images };
+			return richText && { richText, images: cached?.images };
 		});
 	}
 

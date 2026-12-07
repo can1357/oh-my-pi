@@ -19,6 +19,8 @@ secrets:
 
 Legacy boolean values still load: `true` maps to `on`, `false` to `off`.
 
+When a paste looks like a secret, a prompt asks for a name: a name saves it for `@s:<name>`, a blank name protects it for this session only, and Esc discards the paste without protecting anything. To insert a false positive as written, paste it with the raw-paste key (`app.clipboard.pasteTextRaw`, default Ctrl+Shift+V). `/secrets list` shows session-only secrets as `#N`; `/secrets rm #N` stops protecting one.
+
 ## How it works
 
 1. With `on`, secrets are collected on session startup from:

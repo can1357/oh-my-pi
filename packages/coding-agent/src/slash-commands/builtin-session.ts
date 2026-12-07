@@ -53,7 +53,7 @@ import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
-const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
+const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name|#N>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
@@ -319,6 +319,20 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 
 		if (action === "rm") {
+			// `#N` is the label `/secrets list` gives a session-only secret; it was never stored.
+			const ephemeralN = /^#(\d+)$/.exec(name!)?.[1];
+			if (ephemeralN !== undefined) {
+				const n = Number(ephemeralN);
+				const entry = ctx.session.obfuscator?.getNamedSecrets().find(secret => secret.ephemeral && secret.n === n);
+				if (!entry || !ctx.session.obfuscator?.removeNamedSecret(entry.id)) {
+					ctx.showWarning("Session-only secret not found.");
+					return;
+				}
+				ctx.showStatus(
+					`Removed session-only ${numberedChipLabel(currentTheme().symbols.symbol("chip.secret"), n)}`,
+				);
+				return;
+			}
 			const id = normalizeSecretId(name!);
 			if (!id || isUnsafeSecretName(name!, "")) {
 				ctx.showWarning("Invalid or unsafe secret name.");
