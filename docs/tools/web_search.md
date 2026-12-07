@@ -184,7 +184,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
    - **Qianfan**: `packages/coding-agent/src/web/search/providers/qianfan.ts`
       - Availability: credentials for the selected `qianfan` model.
-      - Querying: POST `<model.baseUrl>/ai_search/web_search` with the query as a user message, `search_source: "baidu_search_v2"`, and `resource_type_filter: [{ type: "web", top_k }]` (`num_search_results ?? limit`, default `10`, max `50`). `site:` hosts map to `search_filter.match.site`; `after:`/`before:` (or `recency`) map to `search_filter.range.page_time` (`gte` / `lt`).
+      - Querying: POST `<model.baseUrl>/ai_search/web_search` with the query as a user message, `search_source: "baidu_search_v2"`, and `resource_type_filter: [{ type: "web", top_k }]` (`num_search_results ?? limit`, default `10`, max `50`). `site:` hosts map to `search_filter.match.site`; `after:`/`before:` (or `recency`) map to a closed `search_filter.range.page_time` window (`gte` / `lt`), since Baidu ignores a range missing either bound: an open start becomes `1970-01-01` and an open end `lte` today (UTC+8).
       - Web `references[]` become sources; an error body (`code`, `message`) on HTTP 200 fails the candidate.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.

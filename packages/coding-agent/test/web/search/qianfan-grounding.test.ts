@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { Api } from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -12,6 +12,7 @@ const KEY = "selected-provider-key";
 const storages: Array<{ close(): void }> = [];
 
 afterEach(() => {
+	setSystemTime();
 	for (const storage of storages.splice(0)) storage.close();
 });
 
@@ -73,6 +74,8 @@ describe("Qianfan Baidu search grounding", () => {
 		api: "openai-completions" as const,
 		baseUrl: "https://qianfan.example/v2",
 	};
+	// 20:00 UTC is already the next day on Baidu's UTC+8 clock.
+	const NOW = new Date("2026-03-10T20:00:00Z");
 
 	it("maps sites and recency into search_filter and keeps only web references", async () => {
 		// Request and `references` shape from Baidu's search API reference.
@@ -90,6 +93,7 @@ describe("Qianfan Baidu search grounding", () => {
 				{ id: 2, type: "image", title: "img", url: "https://img.example/x.png" },
 			],
 		};
+		setSystemTime(NOW);
 		const { response, seen } = await run("qianfan", model, reply, {
 			query: "天气 site:www.weather.com.cn after:2025-01-01",
 			numSearchResults: 5,
@@ -100,7 +104,10 @@ describe("Qianfan Baidu search grounding", () => {
 			messages: [{ role: "user", content: "天气" }],
 			search_source: "baidu_search_v2",
 			resource_type_filter: [{ type: "web", top_k: 5 }],
-			search_filter: { match: { site: ["www.weather.com.cn"] }, range: { page_time: { gte: "2025-01-01" } } },
+			search_filter: {
+				match: { site: ["www.weather.com.cn"] },
+				range: { page_time: { gte: "2025-01-01", lte: "2026-03-11" } },
+			},
 		});
 		expect(response).toMatchObject({
 			provider: "qianfan",
@@ -114,6 +121,20 @@ describe("Qianfan Baidu search grounding", () => {
 				},
 			],
 		});
+	});
+
+	// Baidu ignores a `page_time` range unless both bounds are present.
+	it.each([
+		{ name: "recency", overrides: { recency: "day" as const }, range: { gte: "2026-03-09", lte: "2026-03-11" } },
+		{
+			name: "before:",
+			overrides: { query: "bun before:2024-01-01" },
+			range: { gte: "1970-01-01", lt: "2024-01-01" },
+		},
+	])("closes a one-sided $name window on both bounds", async ({ overrides, range }) => {
+		setSystemTime(NOW);
+		const { seen } = await run("qianfan", model, { references: [] }, overrides);
+		expect(seen.body?.search_filter).toEqual({ range: { page_time: range } });
 	});
 
 	it("surfaces an error object returned with HTTP 200", async () => {

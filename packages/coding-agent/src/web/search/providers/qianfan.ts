@@ -16,6 +16,8 @@ import {
 } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
+/** Baidu dates pages on China Standard Time (UTC+8). */
+const BAIDU_UTC_OFFSET_MS = 8 * 3_600_000;
 /** Web `top_k` maximum in the Baidu search API reference. */
 const MAX_NUM_RESULTS = 50;
 
@@ -26,6 +28,8 @@ const MAX_NUM_RESULTS = 50;
  * Sites go to `search_filter.match.site`; date bounds and recency to a
  * `search_filter.range.page_time` window, which covers `day` and absolute dates
  * that the coarse `search_recency_filter` (week/month/semiyear/year) cannot.
+ * Baidu ignores the window unless both bounds are present, so an open side
+ * spans to the epoch or through today on Baidu's clock.
  */
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -33,9 +37,13 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const searchFilter: Record<string, unknown> = {};
 	const sites = siteHosts(parsed.sites);
 	if (sites.length > 0) searchFilter.match = { site: sites };
-	const gte = parsed.after ?? (params.recency && !parsed.before ? recencyAfterDate(params.recency) : undefined);
-	if (gte || parsed.before) {
-		searchFilter.range = { page_time: { ...(gte ? { gte } : {}), ...(parsed.before ? { lt: parsed.before } : {}) } };
+	const before = parsed.before;
+	const after = parsed.after ?? (params.recency && !before ? recencyAfterDate(params.recency) : undefined);
+	if (after || before) {
+		const upper = before
+			? { lt: before }
+			: { lte: new Date(Date.now() + BAIDU_UTC_OFFSET_MS).toISOString().slice(0, 10) };
+		searchFilter.range = { page_time: { gte: after ?? "1970-01-01", ...upper } };
 	}
 	return {
 		messages: [{ role: "user", content: keywordQuery("qianfan", parsed, { phrases: true }) }],
