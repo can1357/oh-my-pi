@@ -60,7 +60,10 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	todo: { summary: "Track a todo list", defaultState: "on" },
 	ask: { summary: "Ask the user questions (interactive mode only)", defaultState: "on" },
 	web_search: { summary: "Search the web", defaultState: "on" },
-	lookup: { summary: "Find places, products, flights, hotels, images, and entities", defaultState: "off" },
+	lookup: {
+		summary: "Find places, products, flights, hotels, images, entities, jobs, events, news, and trends",
+		defaultState: "off",
+	},
 	lsp: { summary: "Language server queries (code intelligence)", defaultState: "on" },
 	ast_edit: { summary: "Rewrite code with AST patterns", defaultState: "on" },
 	debug: { summary: "Debug a running process over DAP", defaultState: "on" },

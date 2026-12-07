@@ -71,7 +71,7 @@ export class LookupTool implements AgentTool<typeof lookupSchema, LookupToolDeta
 	readonly parameters = lookupSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Find places, products, flights, hotels, images and entities";
+	readonly summary = "Find places, products, flights, hotels, images, entities, jobs, events, news and trends";
 
 	#session: ToolSession;
 
