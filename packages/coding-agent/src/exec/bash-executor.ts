@@ -395,9 +395,10 @@ function trackAbortedShell(
 /** Wait for an agent session's cancelled commands to finish native TERM→KILL escalation before exit. */
 export async function drainAbortedShells(agentSessionKey: string | undefined): Promise<void> {
 	if (!agentSessionKey) return;
-	const pending = [...(abortedShells.get(agentSessionKey) ?? [])];
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const pending: Promise<void>[] = [];
 	for (const [key, cleanups] of abortedShells) {
-		if (key.startsWith(`${agentSessionKey}:async:`)) pending.push(...cleanups);
+		if (isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix)) pending.push(...cleanups);
 	}
 	await Promise.all(pending);
 }

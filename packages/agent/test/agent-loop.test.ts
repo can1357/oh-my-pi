@@ -1997,6 +1997,33 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded?.message).toBe("later aside failed");
 		});
 
+		it("discards stop-boundary asides when the follow-up drain throws", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw new Error("follow-up preparation aborted");
+					},
+				}),
+			).rejects.toThrow("follow-up preparation aborted");
+			expect(delivered).toBe(true);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
 		it("evaluates aside thunks at injection and skips ones that return null", async () => {
 			let polls = 0;
 			const { events, mock } = await runLoop({
