@@ -44,7 +44,7 @@
 
 1. `LookupTool.execute()` resolves the session auth storage and `providers.lookup`, then calls `runLookup()`.
 2. With `provider` set (not `auto`), the backend must serve `kind` and report a credential; otherwise the call fails naming the backends that serve the kind or the credential to set.
-3. Otherwise the per-kind order in `LOOKUP_DEFAULT_ORDER` is used, with `providers.lookup` moved first when it serves the kind. Unconfigured backends are skipped; a failing backend falls through to the next and appears as a `Note:` line.
+3. Otherwise the per-kind order in `LOOKUP_DEFAULT_ORDER` is used, with `providers.lookup` moved first when it serves the kind. A backend that owns the query's syntax (`LookupBackend.ownsQuery`: SerpApi for `place_id:<id>` places and `site:amazon.<tld>` shopping) goes ahead of all others. Unconfigured backends are skipped; a failing backend falls through to the next and appears as a `Note:` line.
 4. The Parallel backend validates the fields its kind requires, POSTs to the matching endpoint with `x-api-key` through the shared credential retry (`withAuth`), and normalizes the payload.
 
 | Kind       | Parallel endpoint                    | Required fields                                |

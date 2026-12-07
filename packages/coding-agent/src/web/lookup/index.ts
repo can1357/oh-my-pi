@@ -106,10 +106,13 @@ export async function runLookup(
 		throw new LookupError(`No lookup backend serves kind "${kind}" yet; supported kinds: ${served.join(", ")}.`);
 	}
 	const preferred = options.preference;
-	const ids =
+	const preferredOrder =
 		preferred !== undefined && preferred !== "auto" && order.includes(preferred)
 			? [preferred, ...order.filter(id => id !== preferred)]
 			: order;
+	// Backends that own the query's syntax go first: the others would search its literal text and succeed.
+	const owners = preferredOrder.filter(id => LOOKUP_BACKENDS[id].ownsQuery?.(query) === true);
+	const ids = owners.length > 0 ? [...owners, ...preferredOrder.filter(id => !owners.includes(id))] : preferredOrder;
 
 	const backends = ids.map(id => LOOKUP_BACKENDS[id]);
 	const available: LookupBackend[] = [];

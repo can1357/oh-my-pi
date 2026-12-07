@@ -98,6 +98,11 @@ export interface LookupBackend {
 	/** Environment variable or login that makes the backend available, named in "not configured" errors. */
 	readonly credentialHint: string;
 	isAvailable(authStorage: AuthStorage): boolean | Promise<boolean>;
+	/**
+	 * Whether `query` uses syntax only this backend understands (SerpApi's `place_id:` or `site:amazon.<tld>`).
+	 * `auto` tries the backends that own a query first; the others would search its literal text.
+	 */
+	ownsQuery?(query: LookupQuery): boolean;
 	lookup(request: LookupRequest): Promise<LookupResponse>;
 }
 

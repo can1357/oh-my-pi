@@ -350,6 +350,22 @@ describe("lookup backend selection", () => {
 		await expect(failure).rejects.toBeInstanceOf(LookupError);
 		await expect(failure).rejects.toThrow("Parallel API error (400): query too long");
 	});
+
+	it.each([
+		[{ kind: "shopping", query: "usb-c hub site:amazon.de" }, "engine=amazon"],
+		[{ kind: "places", query: "place_id:ChIJabc" }, "engine=google_maps_reviews"],
+	] as const)("sends %o to SerpApi even when Parallel is configured and preferred", async (query, engine) => {
+		const authStorage = storage("parallel-key");
+		authStorage.keys.setRuntime("serpapi", "serpapi-key");
+		const fetch = vi.fn<FetchImpl>(async input =>
+			Response.json(String(input).startsWith("https://serpapi.com/") ? {} : { results: [] }),
+		);
+		const { response, failures } = await runLookup(query, { authStorage, fetch, preference: "parallel" });
+		expect(response.provider).toBe("serpapi");
+		expect(failures).toEqual([]);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(String(fetch.mock.calls[0]![0])).toContain(engine);
+	});
 });
 
 describe("formatLookupResponse", () => {

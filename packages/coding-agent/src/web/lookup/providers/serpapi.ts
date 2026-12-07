@@ -26,6 +26,7 @@ import {
 	LookupError,
 	type LookupItem,
 	type LookupKind,
+	type LookupQuery,
 	type LookupRequest,
 	type LookupResponse,
 } from "../types";
@@ -129,9 +130,12 @@ function placeItem(entry: Record<string, unknown>): LookupItem | undefined {
 	};
 }
 
+/** A places query naming one place by id, answered with that place's reviews. */
+const PLACE_REVIEWS = /^(place_id|data_id):\s*(\S+)$/i;
+
 function planPlaces(request: LookupRequest): SerpApiLookupPlan {
 	const query = requireQuery(request, "a place type or name, or place_id:<id> for its reviews");
-	const reviews = /^(place_id|data_id):\s*(\S+)$/i.exec(query);
+	const reviews = PLACE_REVIEWS.exec(query);
 	if (reviews) return planReviews(reviews[1]!.toLowerCase() as "place_id" | "data_id", reviews[2]!);
 	return {
 		engine: "google_maps",
@@ -573,6 +577,14 @@ export class SerpApiLookupBackend implements LookupBackend {
 
 	isAvailable(authStorage: AuthStorage): boolean {
 		return hasSerpApiKey(authStorage);
+	}
+
+	ownsQuery(query: LookupQuery): boolean {
+		const text = query.query?.trim();
+		if (!text) return false;
+		if (query.kind === "places") return PLACE_REVIEWS.test(text);
+		if (query.kind === "shopping") return AMAZON_SITE.test(text);
+		return false;
 	}
 
 	async lookup(request: LookupRequest): Promise<LookupResponse> {
