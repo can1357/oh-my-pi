@@ -198,11 +198,33 @@ describe("proactive memory linking", () => {
 		expect(related.all(second, first)).toHaveLength(1);
 	});
 
-	// #14998: linking a retain against a large on-disk bank autocommitted every
-	// edge, so the synchronous remember paid one WAL commit (fsync) per linked
-	// memory and froze the TUI for seconds. Each commit appends at least one WAL
-	// frame, so the frame count separates one commit from one-per-edge.
-	it("links a new memory against an on-disk bank in a single commit", () => {
+	it("bounds graph growth when overlapping episodes consolidate with proactive linking off", () => {
+		process.env.MNEMOPI_PROACTIVE_LINKING = "0";
+		using beam = beamForLinks(false);
+		const cap = 32;
+		const episodeCount = 64;
+		const ids: string[] = [];
+		for (let i = 0; i < episodeCount; i++) {
+			ids.push(beam.consolidateToEpisodic(`Alice uses Python. Deployment pipeline review ${i}`, [], "test"));
+		}
+
+		const counts = beam.db
+			.query<{ source: string; edge_type: string; count: number }, []>(
+				`SELECT edge.source, edge.edge_type, COUNT(*) AS count
+				 FROM graph_edges AS edge JOIN episodic_memory AS target ON target.id = edge.target
+				 GROUP BY edge.source, edge.edge_type`,
+			)
+			.all();
+		const fanOut = new Map(counts.map(row => [`${row.source}:${row.edge_type}`, row.count]));
+		for (const [i, id] of ids.entries()) {
+			for (const type of ["ctx", "references", "related_to"]) {
+				expect(fanOut.get(`${id}:${type}`) ?? 0).toBe(Math.min(i, cap));
+			}
+		}
+		expect(graphOf(beam).getStats().gists).toBe(episodeCount);
+	});
+
+	it("caps proactive links and rolls back an incomplete graph without losing the memory", () => {
 		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
 		const dir = TempDir.createSync("@mnemopi-proactive-commit-");
 		const beam = new BeamMemory({ sessionId: "proactive-commit", dbPath: dir.join("bank.db") });
@@ -215,17 +237,21 @@ describe("proactive memory linking", () => {
 				insert.run(`seed-${i}`, `Deployment pipeline database indexing review ${i}`, new Date().toISOString());
 			}
 			insert.finalize();
-			beam.db.exec("PRAGMA wal_autocheckpoint=0");
-			beam.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
 
 			const id = beam.remember("Deployment pipeline database indexing review notes", { importance: 0.8 });
 
 			const linked = beam.db
 				.query("SELECT COUNT(*) AS count FROM graph_edges WHERE source = ? AND edge_type = 'related_to'")
 				.get(id) as { count: number };
-			expect(linked.count).toBe(seeded);
-			const wal = beam.db.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number };
-			expect(wal.log).toBeLessThan(seeded);
+			expect(linked.count).toBe(32);
+			beam.db.exec(`
+				CREATE TEMP TRIGGER reject_related_edge BEFORE INSERT ON graph_edges WHEN NEW.edge_type = 'related_to'
+				BEGIN SELECT RAISE(ABORT, 'link write failed'); END
+			`);
+			const content = "Deployment pipeline database indexing review decisions";
+			const failedLink = beam.remember(content);
+			expect(beam.get(failedLink)).toMatchObject({ content });
+			expect(graphOf(beam).findRelatedMemories(failedLink, 1)).toEqual([]);
 		} finally {
 			beam.close();
 			dir.removeSync();

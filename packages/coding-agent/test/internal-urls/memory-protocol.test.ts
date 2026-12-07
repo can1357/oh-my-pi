@@ -457,7 +457,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		const body = "Detail sentence about rollout invariants. ".repeat(20);
 		const tail = "CRITICAL-TAIL: rollback requires restoring the previous DNS weight map first.";
 		const full = `${head}${body}${tail}`;
-		const id = state.rememberInScope(full, { importance: 0.9 });
+		const id = await state.rememberInScope(full, { importance: 0.9 });
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve(`memory://${id}`);
@@ -537,8 +537,8 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		try {
 			peerState = peerMnemopi(state, "peer-mnemopi", peerDbDir.path(), peerDbDir);
 
-			const ownId = state.rememberInScope("caller bank row");
-			const peerId = peerState.rememberInScope("peer bank row");
+			const ownId = await state.rememberInScope("caller bank row");
+			const peerId = await peerState.rememberInScope("peer bank row");
 			if (!ownId || !peerId) throw new Error("Expected both mnemopi fixtures to store a memory id");
 
 			const router = InternalUrlRouter.instance();
@@ -570,7 +570,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 			await Bun.write(path.join(memoryRoot, "memory_summary.md"), "shared cwd summary");
 
 			twinState = peerMnemopi(state, "twin-mnemopi", sharedCwd, twinDir);
-			const twinId = twinState.rememberInScope("twin bank row");
+			const twinId = await twinState.rememberInScope("twin bank row");
 			if (!twinId) throw new Error("Expected the twin mnemopi fixture to store a memory id");
 
 			// Two live sessions share this cwd, so it names no single caller.
@@ -627,7 +627,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 		const { state, dbDir } = mnemopiFixture();
 		const childSessionFile = hindsightChild(dbDir.path(), "hindsight-child");
 
-		const id = state.rememberInScope("mnemopi peer row");
+		const id = await state.rememberInScope("mnemopi peer row");
 		if (!id) throw new Error("Expected the mnemopi fixture to store a memory id");
 
 		await expect(
@@ -640,7 +640,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("fails closed when the named caller is no longer registered", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const id = state.rememberInScope("row of a live peer");
+		const id = await state.rememberInScope("row of a live peer");
 		if (!id) throw new Error("Expected the mnemopi fixture to store a memory id");
 		const context = {
 			cwd: dbDir.path(),

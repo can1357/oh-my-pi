@@ -106,6 +106,8 @@ interface MemoryLivenessRow {
 const EXTRACT_FACTS_MAX_CONTENT_LEN = 4096;
 const MAX_FACTS_PER_MEMORY = 5;
 const DEFAULT_LINK_THRESHOLD = 0.35;
+const MAX_CROSS_MEMORY_LINKS_PER_TYPE = 32;
+const MIN_ADJACENCY_SAMPLE = 256;
 const LIVE_MEMORY_SQL = "superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)";
 
 /** Clause connector that ends a fact object, so the next clause is never swallowed into it. */
@@ -230,6 +232,26 @@ function edgeFromRow(row: EdgeRow): GraphEdge {
 		weight: row.weight,
 		timestamp: row.timestamp ?? "",
 	};
+}
+
+interface LinkCandidate {
+	readonly target: string;
+	readonly weight: number;
+}
+
+/** Keep only the strongest candidates, breaking ties by target ID, not SQLite scan order. */
+function offerLink(candidates: LinkCandidate[], target: string, weight: number): void {
+	let low = 0;
+	let high = candidates.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		const current = candidates[mid]!;
+		if (weight > current.weight || (weight === current.weight && target < current.target)) high = mid;
+		else low = mid + 1;
+	}
+	if (low === MAX_CROSS_MEMORY_LINKS_PER_TYPE) return;
+	if (candidates.length === MAX_CROSS_MEMORY_LINKS_PER_TYPE) candidates.pop();
+	candidates.splice(low, 0, { target, weight });
 }
 
 function clampWeight(weight: number): number {
@@ -483,22 +505,45 @@ export class EpisodicGraph {
 		return results;
 	}
 	/**
-	 * Edges touching any of `nodeIds` in one query, strongest first, at most `limit` rows.
-	 * Batched frontier expansion for bounded traversals; see {@link findRelatedMemories}
-	 * for the per-node walk.
+	 * At most `limit` unique edges touching `nodeIds`, ranked by weight in one query.
+	 * Sample each endpoint index range before filtering or ranking: with only endpoint indexes,
+	 * ordering by weight (or filtering by type first) could read an entire legacy adjacency.
+	 * Oversized ranges therefore contribute their most recently inserted rows by ID.
 	 */
 	findEdgesTouching(nodeIds: readonly string[], edgeType: string, minWeight: number, limit: number): GraphEdge[] {
 		const max = Math.max(0, Math.trunc(limit));
 		if (nodeIds.length === 0 || max === 0) return [];
-		const placeholders = nodeIds.map(() => "?").join(", ");
 		const rows = this.db
 			.query(
-				`SELECT source, target, edge_type, weight, timestamp FROM graph_edges
-				 WHERE (source IN (${placeholders}) OR target IN (${placeholders})) AND edge_type = ? AND weight >= ?
-				 ORDER BY weight DESC, id
-				 LIMIT ?`,
+				`WITH frontier AS MATERIALIZED (SELECT DISTINCT value FROM json_each(?1)),
+				 candidates AS (
+				   SELECT candidate.value AS id FROM frontier CROSS JOIN json_each((
+				     SELECT json_group_array(id) FROM (
+				       SELECT id FROM graph_edges INDEXED BY idx_edges_source
+				       WHERE source = frontier.value ORDER BY id DESC LIMIT ?2
+				     )
+				   )) AS candidate
+				   UNION
+				   SELECT candidate.value AS id FROM frontier CROSS JOIN json_each((
+				     SELECT json_group_array(id) FROM (
+				       SELECT id FROM graph_edges INDEXED BY idx_edges_target
+				       WHERE target = frontier.value ORDER BY id DESC LIMIT ?2
+				     )
+				   )) AS candidate
+				 )
+				 SELECT edge.source, edge.target, edge.edge_type, edge.weight, edge.timestamp
+				 FROM candidates CROSS JOIN graph_edges AS edge ON edge.id = candidates.id
+				 WHERE edge.edge_type = ?3 AND edge.weight >= ?4
+				 ORDER BY edge.weight DESC, edge.id
+				 LIMIT ?5`,
 			)
-			.all(...nodeIds, ...nodeIds, edgeType, clampWeight(minWeight), max) as EdgeRow[];
+			.all(
+				JSON.stringify(nodeIds),
+				Math.max(MIN_ADJACENCY_SAMPLE, max),
+				edgeType,
+				clampWeight(minWeight),
+				max,
+			) as EdgeRow[];
 		return rows.map(edgeFromRow);
 	}
 	findFactsBySubject(subject: string): Fact[] {
@@ -548,53 +593,33 @@ export class EpisodicGraph {
 
 			if (linkExisting) {
 				const sourceTokens = contentTokenSet(content);
+				const sourceEntities = this.memoryEntities(memoryId);
+				const related: LinkCandidate[] = [];
+				const references: LinkCandidate[] = [];
+				const context: LinkCandidate[] = [];
 				for (const otherId of previousMemoryIds) {
 					const otherContent = this.memoryContent(otherId, timestamp);
 					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
-					let wroteCtxEdge = false;
-					if (lexicalScore >= minLinkScore) {
-						const edge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "related_to",
-							weight: lexicalScore,
-							timestamp,
-						};
+					if (lexicalScore >= minLinkScore) offerLink(related, otherId, lexicalScore);
+
+					const entityScore =
+						sourceEntities.size === 0
+							? 0
+							: Math.round(overlapScore(sourceEntities, this.memoryEntities(otherId)) * 1000) / 1000;
+					if (entityScore > 0) offerLink(references, otherId, entityScore);
+
+					const contextScore = lexicalScore >= minLinkScore ? lexicalScore : entityScore;
+					if (contextScore >= minLinkScore) offerLink(context, otherId, contextScore);
+				}
+				for (const [edgeType, links] of [
+					["related_to", related],
+					["references", references],
+					["ctx", context],
+				] as const) {
+					for (const { target, weight } of links) {
+						const edge = { source: memoryId, target, edgeType, weight, timestamp };
 						this.addEdge(edge);
 						edges.push(edge);
-						const ctxEdge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "ctx",
-							weight: lexicalScore,
-							timestamp,
-						};
-						this.addEdge(ctxEdge);
-						edges.push(ctxEdge);
-						wroteCtxEdge = true;
-					}
-					const entityScore = this.entityOverlapScore(memoryId, otherId);
-					if (entityScore > 0) {
-						const edge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "references",
-							weight: entityScore,
-							timestamp,
-						};
-						this.addEdge(edge);
-						edges.push(edge);
-					}
-					if (!wroteCtxEdge && entityScore >= minLinkScore) {
-						const ctxEdge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "ctx",
-							weight: entityScore,
-							timestamp,
-						};
-						this.addEdge(ctxEdge);
-						edges.push(ctxEdge);
 					}
 				}
 			}
@@ -727,15 +752,11 @@ export class EpisodicGraph {
 		return gist?.text ?? "";
 	}
 
-	private entityOverlapScore(sourceMemoryId: string, targetMemoryId: string): number {
-		const leftRows = this.db
-			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
-			.all(sourceMemoryId) as FactRow[];
-		const rightRows = this.db
-			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
-			.all(targetMemoryId) as FactRow[];
-		const left = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
-		const right = lowerSet(rightRows.flatMap(row => [row.subject, row.object]));
-		return Math.round(overlapScore(left, right) * 1000) / 1000;
+	private memoryEntities(memoryId: string): Set<string> {
+		const rows = this.db.query("SELECT subject, object FROM facts WHERE source_msg_id = ?").all(memoryId) as Pick<
+			FactRow,
+			"subject" | "object"
+		>[];
+		return lowerSet(rows.flatMap(row => [row.subject, row.object]));
 	}
 }

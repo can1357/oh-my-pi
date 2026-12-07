@@ -47,6 +47,7 @@ import {
 	requireMnemopiCore,
 	setMnemopiSessionState,
 } from "./state";
+import { MnemopiStoreWorker } from "./store-client";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiInjectionTokenLimit } from "./settings";
@@ -98,19 +99,21 @@ async function installMnemopiState(
 		sessionId: session.sessionId,
 		config,
 		session,
+		// SQLite's private in-memory databases cannot be shared with a second handle.
+		storeWorker: config.dbPath === ":memory:" ? undefined : new MnemopiStoreWorker(),
 		hasRecalledForFirstTurn: inherited?.hasRecalledForFirstTurn,
 	});
 	state.lastRecallSnippet = inherited?.lastRecallSnippet;
-	const previous = setMnemopiSessionState(session, state);
-	await previous?.dispose();
+	const previous = setMnemopiSessionState(session, undefined);
 	try {
+		await previous?.dispose();
+		// Promote eligible working memories before the first write can trim them (#10770).
+		await state.prepareBanks();
+		if (session.isDisposed) throw new Error("Session closed while opening Mnemopi banks");
 		state.attachSessionListeners();
-		// Promote age-eligible working memory to episodic before the session's
-		// first write can TTL-trim unconsolidated retain/learn rows (#10770).
-		state.promoteEligibleWorkingMemory();
+		setMnemopiSessionState(session, state);
 		return state;
 	} catch (error) {
-		setMnemopiSessionState(session, undefined);
 		await state.dispose({ consolidate: false });
 		throw error;
 	}
@@ -319,7 +322,7 @@ export const mnemopiBackend: MemoryBackend = {
 		if (!content) return { backend: "mnemopi", stored: 0, message: "Memory content is empty." };
 		let id: string;
 		try {
-			id = primary.rememberScoped(content, {
+			id = await primary.rememberScoped(content, {
 				source: input.source || "coding-agent-memory-command",
 				importance: normalizeImportance(input.importance),
 				metadata: {

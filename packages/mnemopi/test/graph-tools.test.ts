@@ -134,6 +134,30 @@ describe("EpisodicGraph links and traversal", () => {
 		const results = graph.findRelatedMemories("bug_123", 1, "caused");
 		expect(results).toEqual([{ memoryId: "fix_456", edgeType: "caused", weight: 0.9, depth: 1 }]);
 	});
+
+	it("ranks bounded incoming and outgoing legacy adjacencies, not the whole type", () => {
+		using db = openDatabase(":memory:");
+		const graph = new EpisodicGraph({ db });
+		graph.addEdge(edge("hub", "old-outgoing", "ctx", 1));
+		graph.addEdge(edge("old-incoming", "hub", "ctx", 1));
+		for (let i = 0; i < 300; i++) {
+			graph.addEdge(edge("hub", `out-${i}`, "ctx", 0.4));
+			graph.addEdge(edge(`in-${i}`, "hub", "ctx", 0.4));
+			graph.addEdge(edge(`unrelated-${i}`, "other", "ctx", 1));
+		}
+		const strongest = edge("hub", "neighbor", "ctx", 0.95);
+		const incoming = edge("other-neighbor", "hub", "ctx", 0.85);
+		const tied = edge("neighbor", "reachable", "ctx", 0.85);
+		graph.addEdge(strongest);
+		graph.addEdge(incoming);
+		graph.addEdge(tied);
+		graph.addEdge(edge("hub", "newest-wrong-type", "references", 1));
+		graph.addEdge(edge("newest-low-weight", "hub", "ctx", 0.1));
+
+		const frontier = ["hub", "neighbor", "hub"];
+		expect(graph.findEdgesTouching(frontier, "ctx", 0.8, 3)).toEqual([strongest, incoming, tied]);
+		expect(graph.findEdgesTouching(frontier, "ctx", 0.8, 2)).toEqual([strongest, incoming]);
+	});
 });
 
 describe("EpisodicGraph scoring and proactive links", () => {
@@ -157,6 +181,42 @@ describe("EpisodicGraph scoring and proactive links", () => {
 		expect(neighbors.map(item => item.memoryId)).toContain("gist_mem_2");
 		expect(graph.getStats().gists).toBe(2);
 		expect(graph.getStats().facts).toBe(first.facts.length + second.facts.length);
+	});
+
+	it("keeps the strongest cross-memory neighbors of each type, with stable ties", () => {
+		using db = openDatabase(":memory:");
+		const graph = new EpisodicGraph({ db });
+		const weakIds = Array.from({ length: 40 }, (_, i) => `weak-${String(i).padStart(2, "0")}`);
+		for (const id of weakIds.toReversed()) {
+			graph.ingestMemory("Deployment pipeline release notes explain indexing; Alice uses Rust.", id, {
+				linkExisting: false,
+			});
+		}
+		const content = "Deployment pipeline release notes explain indexing; Alice uses Python.";
+		graph.ingestMemory(content, "strong", { linkExisting: false });
+		graph.ingestMemory(
+			"Alice uses Python. sketching distant harbors watercolor ocean serene waves lighthouse.",
+			"strong-entity-only",
+			{ linkExisting: false },
+		);
+
+		const result = graph.ingestMemory(content, "source");
+		const targets = (edgeType: string) =>
+			result.edges
+				.filter(item => item.source === "source" && item.target !== result.gist.id && item.edgeType === edgeType)
+				.map(item => item.target);
+		expect(targets("related_to")).toEqual(["strong", ...weakIds.slice(0, 31)]);
+		expect(targets("references")).toEqual(["strong", "strong-entity-only", ...weakIds.slice(0, 30)]);
+		expect(targets("ctx")).toEqual(targets("references"));
+		expect(result.edges).toContainEqual(
+			expect.objectContaining({ source: "source", target: result.gist.id, edgeType: "ctx", weight: 1 }),
+		);
+		expect(result.edges).toContainEqual(
+			expect.objectContaining({ source: result.gist.id, target: result.facts[0]?.id, edgeType: "rel" }),
+		);
+		const count = graph.getStats().edges;
+		graph.ingestMemory(content, "source");
+		expect(graph.getStats().edges).toBe(count);
 	});
 
 	it("does not link memories that only share a time scope", () => {

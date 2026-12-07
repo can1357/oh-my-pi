@@ -140,7 +140,7 @@ describe("learn execute", () => {
 	});
 
 	function learnSession(
-		onRemember = (memory: string) => {
+		onRemember = async (memory: string) => {
 			remembered.push(memory);
 			return "mem-id";
 		},

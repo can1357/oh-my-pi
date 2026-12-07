@@ -215,6 +215,24 @@ describe("polyphonic graph voice bounds", () => {
 		}
 	});
 
+	it("keeps recent reachable neighbors when a legacy node exceeds the adjacency budget", () => {
+		const engine = new PolyphonicRecallEngine();
+		try {
+			const timestamp = new Date().toISOString();
+			engine.graph.storeGist(engine.graph.extractGist("Alice planned the launch", "seed"), "seed");
+			engine.graph.addEdge({ source: "seed", target: "old-strong", edgeType: "ctx", weight: 1, timestamp });
+			for (let i = 0; i < 600; i++) {
+				engine.graph.addEdge({ source: "seed", target: `weak-${i}`, edgeType: "ctx", weight: 0.1, timestamp });
+				engine.graph.addEdge({ source: "unrelated", target: `noise-${i}`, edgeType: "ctx", weight: 1, timestamp });
+			}
+			engine.graph.addEdge({ source: "recent-in", target: "seed", edgeType: "ctx", weight: 0.8, timestamp });
+			engine.graph.addEdge({ source: "seed", target: "recent-out", edgeType: "ctx", weight: 0.9, timestamp });
+			expect(engine.graphVoice("Alice").map(result => result.memoryId)).toEqual(["seed", "recent-out", "recent-in"]);
+		} finally {
+			engine.close();
+		}
+	});
+
 	it("seeds from gists whose participants the query names, in any script and past two words (issue #16723)", () => {
 		const engine = new PolyphonicRecallEngine();
 		try {

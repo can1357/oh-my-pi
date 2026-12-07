@@ -61,7 +61,7 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const anyGlobal = items.some(item => item.scope === "global");
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
-			return withLoopPhase("mnemopi.retain", () => {
+			return withLoopPhase("mnemopi.retain", async () => {
 				// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
 				const globalTarget = anyGlobal ? state.getGlobalRetainTarget() : undefined;
 				// A failed write stored nothing. Stop there and say why, and what the batch kept, so the caller retries
@@ -71,7 +71,7 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 					try {
 						const target = item.scope === "global" ? globalTarget : undefined;
 						const fact = { tool: "retain", importance: 0.75, context: item.context } as const;
-						storedIds.push(rememberToolFact(state, item.content, fact, target));
+						storedIds.push(await rememberToolFact(state, item.content, fact, target));
 					} catch (error) {
 						const reason = error instanceof Error ? error.message : String(error);
 						const kept =

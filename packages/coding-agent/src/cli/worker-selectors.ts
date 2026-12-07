@@ -9,6 +9,8 @@
 export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
 /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
 export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
+/** Mnemopi store selector shared by the CLI dispatcher and worker launcher. */
+export const MNEMOPI_STORE_WORKER_ARG = "__omp_worker_mnemopi_store";
 /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 export const PARENT_WATCHDOG_WORKER_ARG = "__omp_worker_parent_watchdog";
 /** Subagent host worker selector shared by the CLI dispatcher and `SubagentWorker`. */

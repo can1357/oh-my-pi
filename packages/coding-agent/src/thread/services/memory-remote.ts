@@ -96,7 +96,7 @@ export class RemoteMnemopiSessionState
 		collectScopedRecallResults: "call",
 		recallResultsScoped: ["call", "collectScopedRecallResults"],
 		formatScopedRecallContext: "callSync",
-		rememberScoped: "callSync",
+		rememberScoped: "call",
 		getScopedStats: "callSync",
 		consolidate: "call",
 	})

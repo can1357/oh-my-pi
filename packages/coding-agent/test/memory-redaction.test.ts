@@ -80,7 +80,7 @@ describe("memory secret redaction", () => {
 			session: {} as never,
 		});
 		try {
-			const id = state.rememberScoped(
+			const id = await state.rememberScoped(
 				`global token is ${NPM_TOKEN}`,
 				{ source: `agent-${NPM_TOKEN}`, metadata: { context: `auth uses ${NPM_TOKEN}` } },
 				state.getGlobalRetainTarget(),

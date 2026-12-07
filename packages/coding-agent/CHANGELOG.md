@@ -10,6 +10,7 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed Mnemopi recall and retention freezing the composer while the memory bank is busy ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
 
 ## [19.4.7] - 2026-12-06
 

@@ -1412,8 +1412,8 @@ function factLine(result: RecallResult): string {
 	return `${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
 }
 
-export function formatContext(beam: BeamMemoryState, results: readonly RecallResult[], format = "bullet"): string {
-	void beam;
+/** Formats recall results for injection without consulting the store. */
+export function formatContext(results: readonly RecallResult[], format = "bullet"): string {
 	const sandwich = sandwichOrder(results);
 	if (format === "json") {
 		return JSON.stringify(

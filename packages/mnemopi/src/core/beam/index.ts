@@ -57,7 +57,7 @@ import type {
 	SleepResult,
 } from "./types";
 
-export { clipRecallContent } from "./recall";
+export { clipRecallContent, formatContext } from "./recall";
 export { initBeam } from "./schema";
 export type * from "./types";
 
@@ -292,7 +292,7 @@ export class BeamMemory implements BeamMemoryState {
 	}
 
 	formatContext(results: readonly RecallResult[], format = "bullet"): string {
-		return formatContext(this, results, format);
+		return formatContext(results, format);
 	}
 
 	factRecall(query: string, topK = 30): RecallResult[] {

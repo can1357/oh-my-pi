@@ -219,10 +219,10 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		const remember = (text: string) => state!.rememberScoped(text, { source: "test", scope: "bank", extract: false });
 		const wiki = "espresso launch checklist lives in the ops wiki";
 		const preference = "The user prefers espresso while preparing the launch checklist";
-		const updateId = remember(wiki);
-		const invalidateId = remember("espresso checklist has an obsolete rotation");
-		const forgetId = remember("espresso checklist has a temporary note");
-		state.rememberScoped(
+		const updateId = await remember(wiki);
+		const invalidateId = await remember("espresso checklist has an obsolete rotation");
+		const forgetId = await remember("espresso checklist has a temporary note");
+		await state.rememberScoped(
 			preference,
 			{ source: "test", scope: "global", extract: false },
 			state.getGlobalRetainTarget(),

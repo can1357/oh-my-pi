@@ -740,16 +740,29 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(memory.get(retainId)).not.toBeNull();
 	});
 
-	it("does not re-store retained turns during consolidation or after resume", async () => {
+	it("does not re-store turns when a second end event arrives during retention or after resume", async () => {
 		const entries = userTurns(6);
 		let visibleTurns = 2;
 		const config = makeMnemopiConfig({ retainEveryNTurns: 2 });
 		const options = { cwd: ALPHA, entries: () => entries.slice(0, visibleTurns) };
 		const state = registerMnemopiState(config, options);
 
-		await state.maybeRetainOnAgentEnd([] as never);
+		const writingFirst = Promise.withResolvers<void>();
+		const allowFirst = Promise.withResolvers<void>();
+		vi.spyOn(state, "rememberInScope").mockImplementation(async (memory, options) => {
+			if (options?.metadata?.retained_through_user_turn === 2) {
+				writingFirst.resolve();
+				await allowFirst.promise;
+			}
+			return MnemopiSessionState.prototype.rememberInScope.call(state, memory, options);
+		});
+		const initial = state.maybeRetainOnAgentEnd([] as never);
+		await writingFirst.promise;
 		visibleTurns = 4;
-		await state.maybeRetainOnAgentEnd([] as never);
+		const next = state.maybeRetainOnAgentEnd([] as never);
+		await Promise.resolve();
+		allowFirst.resolve();
+		await Promise.all([initial, next]);
 		await state.forceRetainCurrentSession();
 		await state.dispose({ consolidate: false });
 		visibleTurns = 6;
@@ -789,7 +802,7 @@ describe("Mnemopi backend lifecycle", () => {
 		let phaseDuringRemember: string | undefined;
 		const rememberSpy = vi.spyOn(state, "rememberInScope").mockImplementation(() => {
 			phaseDuringRemember = currentLoopPhase();
-			return "memory-id";
+			return Promise.resolve("memory-id");
 		});
 
 		await state.retainMessages(
@@ -801,7 +814,6 @@ describe("Mnemopi backend lifecycle", () => {
 			"source-1",
 		);
 
-		// remember()'s SQLite writes and graph linking block the UI loop on large banks.
 		expect(phaseDuringRemember).toBe("mnemopi.retain");
 		expect(currentLoopPhase()).toBeUndefined();
 		expect(rememberSpy).toHaveBeenCalledTimes(1);
@@ -822,7 +834,7 @@ describe("Mnemopi backend lifecycle", () => {
 	it("flushes extractions and closes every owned bank on shutdown, retaining without extraction (#2320)", async () => {
 		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA });
 		// Seed each owned bank so the consolidation path has rows to walk.
-		state.rememberInScope("project-alpha note", NOTE);
+		await state.rememberInScope("project-alpha note", NOTE);
 		state.globalMemory?.remember("default-bank note", NOTE);
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
 		const perBank = ownedBanks(state).map(memory => ({
@@ -943,7 +955,7 @@ describe("Mnemopi backend lifecycle", () => {
 	it("clear() wipes scoped banks without consolidating; clear and enqueue rehydrate state with listeners (#2327)", async () => {
 		const listeners = new Set<AgentSessionEventListener>();
 		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA, listeners });
-		state.rememberInScope("project clear marker", NOTE);
+		await state.rememberInScope("project clear marker", NOTE);
 		state.globalMemory?.remember("global clear marker", NOTE);
 		const skipped = [
 			vi.spyOn(state, "forceRetainCurrentSession"),
@@ -966,7 +978,7 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(listeners.size).toBe(1);
 		const remaining = await rehydrated.recallResultsScoped("clear marker");
 		expect(remaining.some(hit => String(hit.content).includes("clear marker"))).toBe(false);
-		expect(rehydrated.rememberScoped("after-clear", NOTE)).toEqual(expect.any(String));
+		expect(await rehydrated.rememberScoped("after-clear", NOTE)).toEqual(expect.any(String));
 
 		// enqueue likewise rehydrates a missing state and attaches its listeners.
 		setMnemopiSessionState(state.session, undefined);

@@ -128,11 +128,9 @@ const NEAR_DUPLICATE_JACCARD = 0.8;
  */
 const VECTOR_VOICE_MIN_COSINE = 0.65;
 /**
- * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
- * entity links to every other), so an unbounded walk grows with the cube of the bank.
- * The voice reports at most `MAX_DIRECT` entity matches, expands the `MAX_SEEDS`
- * strongest of them and at most `MAX_FRONTIER` nodes per later hop, reads at most
- * `MAX_EDGE_ROWS` edges per hop, and reports at most `MAX_RESULTS` memories in total.
+ * The graph voice reports at most `MAX_DIRECT` entity matches, expands the `MAX_SEEDS`
+ * strongest of them and at most `MAX_FRONTIER` nodes per later hop, receives at most
+ * `MAX_EDGE_ROWS` ranked edges per hop, and reports at most `MAX_RESULTS` memories in total.
  */
 export const GRAPH_VOICE_MAX_DEPTH = 2;
 export const GRAPH_VOICE_MAX_DIRECT = 32;
@@ -403,9 +401,8 @@ export class PolyphonicRecallEngine {
 	/**
 	 * Memories whose gist or KG facts name a query entity (seeds), plus memories reached
 	 * from the strongest seeds over `ctx` edges. The walk is one multi-source BFS: each
-	 * node expands at most once, every hop is one batched edge query, and seeds, frontier,
-	 * edge rows and results are all capped, so dense proactively linked banks cost the
-	 * same bounded work as sparse ones.
+	 * node expands at most once, and each hop ranks edges from bounded indexed adjacencies
+	 * in one batched query, even when a legacy bank has densely linked memories.
 	 */
 	graphVoice(query: string): VoiceRecallResult[] {
 		if (envDisabled("MNEMOPI_VOICE_GRAPH")) return [];

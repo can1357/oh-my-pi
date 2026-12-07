@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bounded new Mnemopi graph links and recall scans on dense memory banks, including banks already containing millions of edges ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
