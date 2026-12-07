@@ -10,12 +10,30 @@ afterAll(() => authStorage.close());
 
 const backend = new SerpApiLookupBackend();
 
-/** Run one lookup against a fetch that answers with `body`; returns the response and the requested URL. */
-async function lookup(query: LookupQuery, body: unknown, status = 200) {
+/**
+ * What SerpApi returns for `json_restrictor`: only the top-level keys it names, and for `key.{a,b}` only
+ * those fields of an object.
+ */
+function restrict(body: Record<string, unknown>, restrictor: string): Record<string, unknown> {
+	const kept: Record<string, unknown> = {};
+	for (const entry of restrictor.split(/,(?![^{]*\})/)) {
+		const [, key, fields] = /^(\w+)(?:\.\{([^}]*)\})?/.exec(entry.trim()) ?? [];
+		if (!key || !(key in body)) continue;
+		const value = body[key];
+		kept[key] =
+			fields && value && typeof value === "object" && !Array.isArray(value)
+				? Object.fromEntries(Object.entries(value).filter(([field]) => fields.split(",").includes(field)))
+				: value;
+	}
+	return kept;
+}
+
+/** Run one lookup against a fetch that answers with `body`, restricted as SerpApi would; returns the response and the requested URL. */
+async function lookup(query: LookupQuery, body: Record<string, unknown>, status = 200) {
 	let url: URL | undefined;
 	const fetch: FetchImpl = async input => {
 		url = new URL(String(input));
-		return Response.json(body, { status });
+		return Response.json(restrict(body, url.searchParams.get("json_restrictor") ?? ""), { status });
 	};
 	const response = await backend.lookup({ ...query, authStorage, fetch });
 	return { response, url: url! };
@@ -92,6 +110,27 @@ describe("SerpApi lookup engine routing", () => {
 		[{ kind: "jobs" }, "needs `query`"],
 	] as const)("rejects %o before any request", (query, message) => {
 		expect(() => planSerpApiLookup({ ...query, authStorage })).toThrow(message);
+	});
+});
+
+describe("SerpApi lookup request id", () => {
+	it.each([
+		{ kind: "places", query: "ramen", location: "Berlin" },
+		{ kind: "places", query: "place_id:ChIJabc" },
+		{ kind: "shopping", query: "usb-c hub" },
+		{ kind: "shopping", query: "usb-c hub site:amazon.de" },
+		{ kind: "flights", origin: "FRA", destination: "JFK", depart: "2027-02-10" },
+		{ kind: "hotels", location: "Lisbon", checkin: "2027-03-01", checkout: "2027-03-03" },
+		{ kind: "images", query: "brutalist library" },
+		{ kind: "jobs", query: "rust engineer" },
+		{ kind: "events", query: "jazz" },
+		{ kind: "news", query: "ECB rates" },
+		{ kind: "trends", query: "bun,deno" },
+	] as const)("keeps the SerpApi search id through the json_restrictor for %o", async query => {
+		const { response } = await lookup(query, {
+			search_metadata: { id: "6750f0c2", status: "Success", raw_html_file: "https://serpapi.com/x.html" },
+		});
+		expect(response.requestId).toBe("6750f0c2");
 	});
 });
 

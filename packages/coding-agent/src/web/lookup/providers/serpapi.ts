@@ -46,6 +46,8 @@ export interface SerpApiLookupPlan {
 const PLACE_FIELDS =
 	"{title,place_id,data_id,gps_coordinates,rating,reviews,address,phone,website,price,type,hours,open_state}";
 const FLIGHT_FIELDS = "{flights,layovers,total_duration,price,type}";
+/** Closes every `json_restrictor`: the search id for `requestId`, and SerpApi's error message. */
+const RESTRICTOR_TAIL = "search_metadata.{id},error";
 
 const text = (value: unknown, max = MAX_TEXT): string | undefined => {
 	const normalized = normalizeSearchText(value);
@@ -134,7 +136,7 @@ function planPlaces(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_maps",
 		query: { type: "search", q: [query, request.location?.trim()].filter(Boolean).join(" ") },
-		jsonRestrictor: `local_results[].${PLACE_FIELDS},place_results.${PLACE_FIELDS},error`,
+		jsonRestrictor: `local_results[].${PLACE_FIELDS},place_results.${PLACE_FIELDS},${RESTRICTOR_TAIL}`,
 		normalize: data => {
 			const single = asRecord(data.place_results);
 			return [...serpApiRecords(data.local_results), ...(single ? [single] : [])]
@@ -148,8 +150,7 @@ function planReviews(idKind: "place_id" | "data_id", id: string): SerpApiLookupP
 	return {
 		engine: "google_maps_reviews",
 		query: { [idKind]: id },
-		jsonRestrictor:
-			"place_info.{title,address},reviews[].{link,rating,date,iso_date,snippet,extracted_snippet,user},error",
+		jsonRestrictor: `place_info.{title,address},reviews[].{link,rating,date,iso_date,snippet,extracted_snippet,user},${RESTRICTOR_TAIL}`,
 		normalize: data => {
 			const place = asRecord(data.place_info);
 			const placeName = text(place?.title);
@@ -187,7 +188,7 @@ function planShopping(request: LookupRequest): SerpApiLookupPlan {
 		return {
 			engine: "amazon",
 			query: { k: keywords, amazon_domain: domain },
-			jsonRestrictor: "organic_results[].{title,link,price,extracted_price,rating,reviews,asin,delivery},error",
+			jsonRestrictor: `organic_results[].{title,link,price,extracted_price,rating,reviews,asin,delivery},${RESTRICTOR_TAIL}`,
 			normalize: data =>
 				serpApiRecords(data.organic_results).flatMap(entry => {
 					const title = text(entry.title);
@@ -219,8 +220,7 @@ function planShopping(request: LookupRequest): SerpApiLookupPlan {
 			gl: location && COUNTRY_CODE.test(location) ? location.slice(0, 2).toLowerCase() : undefined,
 			location: location && !COUNTRY_CODE.test(location) ? location : undefined,
 		},
-		jsonRestrictor:
-			"shopping_results[].{title,product_link,link,price,extracted_price,rating,reviews,source,delivery},error",
+		jsonRestrictor: `shopping_results[].{title,product_link,link,price,extracted_price,rating,reviews,source,delivery},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.shopping_results).flatMap(entry => {
 				const title = text(entry.title);
@@ -326,7 +326,7 @@ function planFlights(request: LookupRequest): SerpApiLookupPlan {
 			adults: request.guests,
 			currency: "USD",
 		},
-		jsonRestrictor: `best_flights[].${FLIGHT_FIELDS},other_flights[].${FLIGHT_FIELDS},search_metadata.{google_flights_url},error`,
+		jsonRestrictor: `best_flights[].${FLIGHT_FIELDS},other_flights[].${FLIGHT_FIELDS},search_metadata.{id,google_flights_url},error`,
 		normalize: data => {
 			const url =
 				normalizeHttpUrl(asRecord(data.search_metadata)?.google_flights_url) ??
@@ -348,8 +348,7 @@ function planHotels(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_hotels",
 		query: { q: query, check_in_date: checkin, check_out_date: checkout, adults: request.guests, currency: "USD" },
-		jsonRestrictor:
-			"properties[].{name,link,rate_per_night,total_rate,overall_rating,reviews,gps_coordinates,hotel_class,type},error",
+		jsonRestrictor: `properties[].{name,link,rate_per_night,total_rate,overall_rating,reviews,gps_coordinates,hotel_class,type},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.properties).flatMap(entry => {
 				const title = text(entry.name);
@@ -394,7 +393,7 @@ function planImages(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_images",
 		query: { q: query, gl: location && COUNTRY_CODE.test(location) ? location.slice(0, 2).toLowerCase() : undefined },
-		jsonRestrictor: "images_results[].{title,link,original,source},error",
+		jsonRestrictor: `images_results[].{title,link,original,source},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.images_results).flatMap(entry => {
 				const url = normalizeHttpUrl(entry.original) ?? normalizeHttpUrl(entry.link);
@@ -417,8 +416,7 @@ function planJobs(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_jobs",
 		query: { q: query, location: request.location?.trim() || undefined },
-		jsonRestrictor:
-			"jobs_results[].{title,company_name,location,via,share_link,apply_options,detected_extensions},error",
+		jsonRestrictor: `jobs_results[].{title,company_name,location,via,share_link,apply_options,detected_extensions},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.jobs_results).flatMap(entry => {
 				const title = text(entry.title);
@@ -450,7 +448,7 @@ function planEvents(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_events",
 		query: { q: location ? `${query} in ${location}` : query },
-		jsonRestrictor: "events_results[].{title,date,address,link,ticket_info,venue,description},error",
+		jsonRestrictor: `events_results[].{title,date,address,link,ticket_info,venue,description},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.events_results).flatMap(entry => {
 				const title = text(entry.title);
@@ -505,7 +503,7 @@ function planNews(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_news",
 		query: { q: query, gl: location && COUNTRY_CODE.test(location) ? location.slice(0, 2).toLowerCase() : undefined },
-		jsonRestrictor: "news_results[].{title,link,source,date,iso_date,snippet,stories},error",
+		jsonRestrictor: `news_results[].{title,link,source,date,iso_date,snippet,stories},${RESTRICTOR_TAIL}`,
 		normalize: data =>
 			serpApiRecords(data.news_results)
 				.flatMap(entry => [entry, ...serpApiRecords(entry.stories)])
@@ -526,7 +524,7 @@ function planTrends(request: LookupRequest): SerpApiLookupPlan {
 	return {
 		engine: "google_trends",
 		query: { q: query, geo, data_type: "TIMESERIES" },
-		jsonRestrictor: "interest_over_time.timeline_data[].{date,timestamp,values},error",
+		jsonRestrictor: `interest_over_time.timeline_data[].{date,timestamp,values},${RESTRICTOR_TAIL}`,
 		warnings,
 		normalize: data => {
 			const timeline = serpApiRecords(asRecord(data.interest_over_time)?.timeline_data);
