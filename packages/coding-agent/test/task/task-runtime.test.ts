@@ -854,6 +854,32 @@ describe("external runtime policy", () => {
 		expect(spawned).toBe(false);
 	});
 
+	it("cancels a stalled external preflight when its runtime is unloaded", async () => {
+		const started = Promise.withResolvers<void>();
+		let spawned = false;
+		const runtime = fakeRuntime({
+			onSpawn: () => {
+				spawned = true;
+			},
+		});
+		runtime.preflight = () => {
+			started.resolve();
+			return new Promise(() => {});
+		};
+		const registry = TaskRuntimeRegistry.global();
+		registry.register(runtime, "ext");
+		const pending = runStructuredSubagent({
+			session: session(),
+			invocationKind: "task",
+			assignment: "stalled preflight",
+			agent: "remote",
+		});
+		await started.promise;
+		expect(registry.unregister("fake", "ext")).toBe(true);
+		await expect(pending).rejects.toThrow(/preflight was cancelled/);
+		expect(spawned).toBe(false);
+	});
+
 	it("refuses an external runtime at the speculative launch boundary", async () => {
 		let spawned = false;
 		TaskRuntimeRegistry.global().register(

@@ -24,6 +24,7 @@ import {
 	serviceUnitLogPath,
 	stopService,
 } from "../launch/services";
+import { getLiveExternalAgent } from "../task/runtime/live-handles";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import type { ProcReadDetails } from "../tools/details/proc-render";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
@@ -320,6 +321,8 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				"Write requires proc://<service> for stdin, proc://<id>/kill, or proc://<service>/mode; stdin and modes are services-only.",
 			);
 		const ownerId = session.getAgentId?.() ?? undefined;
+		const callerSessionKey =
+			session.getRootSessionId?.() ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 		// Stamped before the daemon lookup below: a job that settles while that
 		// await runs finished during this call, and the kill snapshot must say so
 		// rather than calling the result genuinely late (#16052 review).
@@ -330,6 +333,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		const exactJob = jobs.find(item => item.id === id);
 		const agentJob = exactJob ? undefined : runningJobOfAgent(jobs, id);
 		const agent = runningAgentsOutsideJobs(session).find(item => item.id === id);
+		const liveExternal = getLiveExternalAgent(id, { sessionKey: callerSessionKey });
 		let service: UnitSnapshot | undefined;
 		if (cfgLaunchEnabled.get(session.settings)) {
 			try {
@@ -338,7 +342,8 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				// Killing an in-process job or agent needs no daemon. Skipping the
 				// lookup only loses the job/service collision check, which cannot be
 				// answered while the daemon is down anyway.
-				if (context?.signal?.aborted || action !== "kill" || !(exactJob || agentJob || agent)) throw error;
+				if (context?.signal?.aborted || action !== "kill" || !(exactJob || agentJob || agent || liveExternal))
+					throw error;
 				logger.warn("Daemon lookup failed; cancelling in-process target", {
 					id,
 					error: error instanceof Error ? error.message : String(error),
@@ -347,9 +352,9 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		}
 		// A service named like an agent wins over that agent's suffixed turn job.
 		const job = exactJob ?? (service ? undefined : agentJob);
-		if ((job || agent) && service)
+		if ((job || agent || liveExternal) && service)
 			throw new Error(`proc://${id} is ambiguous: both job ${id} and service ${id} exist.`);
-		if ((job || agent) && !service && action !== "kill")
+		if ((job || agent || liveExternal) && !service && action !== "kill")
 			throw new Error(
 				`${id} is an in-process ${job ? "job" : "agent"}; stdin and persist/session/detached modes are services-only. Start long-lived work as a named service when it needs stdin or lifetime controls. To cancel, ${killCall(id)}.`,
 			);
@@ -387,8 +392,8 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			});
 			return { content: result.content, details: { proc: result.details } };
 		}
-		if (agent) {
-			const outcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL);
+		if (agent || liveExternal) {
+			const outcome = await cancelAgentRegistration(session, ownerId, id, AGENT_KILL_LABEL, callerSessionKey);
 			return {
 				content: [{ type: "text", text: outcome.message }],
 				details: { proc: { op: "cancel", jobs: [], cancelled: [{ id, status: outcome.status }] } },

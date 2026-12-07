@@ -754,7 +754,11 @@ export async function resolveEffectiveSubagentPolicy(
 			maxRuntimeMs: request.maxRuntimeMs ?? 0,
 		});
 		if (preflight) {
-			const signal = request.signal;
+			const signal = selection.runtimeSignal
+				? request.signal
+					? AbortSignal.any([request.signal, selection.runtimeSignal])
+					: selection.runtimeSignal
+				: request.signal;
 			let onAbort: (() => void) | undefined;
 			const aborted = new Promise<never>((_, reject) => {
 				onAbort = () =>
