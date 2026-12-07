@@ -232,6 +232,9 @@
 ### Fixed
 
 - In RPC mode, a session change refused while a goal continuation turn runs (for example a new session in vibe mode) keeps that turn counted as a continuation, so a turn without progress still stops the goal loop instead of starting another ([#21760](https://github.com/can1357/oh-my-pi/pull/21760) by [@sjawhar](https://github.com/sjawhar))
+### Fixed
+
+- Fixed an RPC prompt that an `abort` drops before dispatch reporting the result of a later run; its `prompt_result` now reads `aborted`, or `error` with code `cost_cap` when the cost gate refused it ([#21681](https://github.com/can1357/oh-my-pi/pull/21681) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.3] - 2026-12-04
 
