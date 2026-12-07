@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { ledgerEntries, planTurn, toolResultDelivery } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
@@ -115,5 +115,52 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+});
+
+describe("antigravity-cli toolResultDelivery", () => {
+	it("keeps small text inline over MCP and sends nothing ahead of it", () => {
+		expect(toolResultDelivery(toolResultMessage("agy_1", "x".repeat(8 * 1024)))).toEqual({
+			mcp: { content: [{ type: "text", text: "x".repeat(8 * 1024) }], isError: false },
+			prompt: [],
+		});
+	});
+
+	it("moves text over agy's MCP inline limit, measured in UTF-8 bytes, into a tool_result prompt block", () => {
+		// 3,000 CJK chars = 9,000 UTF-8 bytes: under the limit in UTF-16 units, over it in bytes.
+		const text = "表".repeat(3000);
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text }, image], isError: true }),
+		);
+
+		expect(delivery.mcp).toEqual({
+			content: [
+				{
+					type: "text",
+					text: '[Full output delivered in the matching <tool_result id="agy_1" name="read" error="true"> prompt block]',
+				},
+			],
+			isError: true,
+		});
+		expect(delivery.prompt).toEqual([
+			{ type: "text", text: '<tool_result id="agy_1" name="read" error="true">' },
+			{ type: "text", text },
+			image,
+			{ type: "text", text: "</tool_result>" },
+		]);
+	});
+
+	it("keeps small text inline but moves images into the prompt block", () => {
+		const image = img("c21hbGw=");
+		const delivery = toolResultDelivery(
+			toolResultMessage("agy_1", "", { content: [{ type: "text", text: "Read image" }, image] }),
+		);
+
+		expect(delivery.mcp.content).toEqual([
+			{ type: "text", text: "Read image" },
+			{ type: "text", text: '[Images delivered in the matching <tool_result id="agy_1" name="read"> prompt block]' },
+		]);
+		expect(delivery.prompt.slice(1)).toEqual([image, { type: "text", text: "</tool_result>" }]);
 	});
 });
