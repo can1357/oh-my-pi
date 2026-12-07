@@ -1,18 +1,28 @@
 /**
- * `omp browser-relay` implementation: install and sync the omp Chrome extension, and run its native host (which
- * serves the browser relay while Chrome runs). Standalone CLI command — console output here is intentional
- * user-facing output.
+ * `omp browser-relay` implementation: install and sync the omp Chrome extension, restart Chrome without the debugging
+ * infobar, and run its native host (which serves the browser relay while Chrome runs). Standalone CLI command —
+ * console output here is intentional user-facing output.
  */
 
 import { installRelayInChrome, resolveChromeInstallTarget } from "../tools/browser/relay/chrome";
-import { findUnpackedInstalls, readUnpackedInstall } from "../tools/browser/relay/chromium-profiles";
+import {
+	browserRunsWith,
+	defaultChromiumBrowser,
+	findUnpackedInstalls,
+	readUnpackedInstall,
+	startBrowser,
+	stopBrowser,
+} from "../tools/browser/relay/chromium-profiles";
 import { defaultRelayExtensionDir, extensionIdForPath } from "../tools/browser/relay/extension-files";
 import { installRelayExtension, registeredRelayExtensionIds, syncRelayInstalls } from "../tools/browser/relay/installs";
 import { runNativeHost } from "../tools/browser/relay/native-host";
 import { registerRelayNativeHost } from "../tools/browser/relay/native-host-manifest";
 
 /** Subcommands supported by `omp browser-relay`. */
-export const BROWSER_RELAY_ACTIONS = ["install", "sync", "native-host"] as const;
+export const BROWSER_RELAY_ACTIONS = ["install", "sync", "chill", "native-host"] as const;
+
+/** Chrome switch that hides the "started debugging this browser" infobar from `chrome.debugger` extensions. */
+const SILENT_DEBUGGER_SWITCH = "--silent-debugger-extension-api";
 
 /** Selected browser-relay subcommand. */
 export type BrowserRelayAction = (typeof BROWSER_RELAY_ACTIONS)[number];
@@ -35,6 +45,8 @@ export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Pro
 			return runInstall(args);
 		case "sync":
 			return runSync();
+		case "chill":
+			return runChill();
 		case "native-host":
 			return runNativeHost();
 	}
@@ -56,6 +68,40 @@ async function runSync(): Promise<void> {
 		}
 	}
 	if (failed) process.exitCode = 1;
+}
+
+/**
+ * Restarts Chrome with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. Quits gracefully and gives up rather than
+ * kill a browser held open by a "Leave site?" dialog.
+ */
+async function runChill(): Promise<void> {
+	const browser = await defaultChromiumBrowser();
+	if (!browser) {
+		console.error("No supported Chromium browser was found.");
+		process.exitCode = 1;
+		return;
+	}
+	let restarted: boolean;
+	try {
+		restarted = await stopBrowser(browser, { timeoutMs: 20_000, force: false });
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exitCode = 1;
+		return;
+	}
+	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
+	const deadline = Date.now() + 10_000;
+	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {
+		if (Date.now() >= deadline) {
+			console.error(
+				`${browser.name} launched, but ${SILENT_DEBUGGER_SWITCH} was not detected; check chrome://version.`,
+			);
+			process.exitCode = 1;
+			return;
+		}
+		await Bun.sleep(250);
+	}
+	console.log(`${restarted ? "Restarted" : "Started"} ${browser.name} with ${SILENT_DEBUGGER_SWITCH}.`);
 }
 
 async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {

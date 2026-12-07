@@ -383,19 +383,29 @@ describe("snapcompact archive read by another model", () => {
 		await turn(reader, deepseek, { contains: [imagedReply(reader.archive)], absent: [OMITTED], frames: "none" });
 	});
 
-	it("sends DeepSeek V4.1 Flash the archive's text in place of its frames, and the user's image as an image", async () => {
-		const reader = await setup(gpt);
+	it.each([
+		// Already in the shape DeepSeek would read: text still wins over keeping the frames.
+		["GPT", gpt, true],
+		// Drawn at Claude's 1932px, not the shape DeepSeek would read: text still wins over a re-render.
+		["Claude Opus 5.5", claude, false],
+	] as const)(
+		"sends DeepSeek V4.1 Flash the archive's text in place of its frames after %s, and the user's image as an image",
+		async (_, archiveModel, sameShape) => {
+			const edge = snapcompact.resolveShape(deepseekFlash).frameSize;
+			expect(snapcompact.resolveShape(archiveModel).frameSize === edge).toBe(sameShape);
+			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
 
-		await reader.session.setModel(deepseekFlash);
-		await reader.session.prompt("What is in this image?", { images: [IMAGE] });
-		const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
-		const { text, images } = requestContent(sent);
-		// The image the user attached, in the user's own turn; no archive frames beside it.
-		expect(images).toHaveLength(1);
-		expect(requestContent(sent.slice(-1)).images).toEqual(images);
-		expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
-		expectOriginalIntact(reader);
-	});
+			await reader.session.setModel(deepseekFlash);
+			await reader.session.prompt("What is in this image?", { images: [IMAGE] });
+			const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
+			const { text, images } = requestContent(sent);
+			// The image the user attached, in the user's own turn; no archive frames beside it.
+			expect(images).toHaveLength(1);
+			expect(requestContent(sent.slice(-1)).images).toEqual(images);
+			expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
+			expectOriginalIntact(reader);
+		},
+	);
 
 	// Written before `Archive.text` (or by an extension): its middle exists only as frames, or not at all.
 	const framesOnly = (archive: snapcompact.Archive) => delete archive.text;

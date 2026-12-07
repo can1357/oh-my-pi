@@ -44,6 +44,8 @@ import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { cancelAgentRegistration } from "../async/job-control";
+import { AGENT_KILL_LABEL } from "../session/messages";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
@@ -1016,7 +1018,28 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					onWakeJob,
 				),
 			{ agentId, detached: spawn.detached },
+			agentId ? () => this.#retireDiscarded(agentId) : undefined,
 		);
+	}
+
+	/**
+	 * Kill the agent of a discarded speculative run (#22001). No job or call
+	 * result ever carries its outcome, so left alone it would idle, park, and
+	 * read as one of this session's children that never reported back.
+	 */
+	async #retireDiscarded(agentId: string): Promise<void> {
+		try {
+			const ownerId = this.session.getAgentId?.() ?? undefined;
+			const outcome = await cancelAgentRegistration(this.session, ownerId, agentId, AGENT_KILL_LABEL);
+			if (outcome.status === "already_completed") {
+				logger.warn("task: discarded speculative agent was not fully retired", {
+					agentId,
+					message: outcome.message,
+				});
+			}
+		} catch (error) {
+			logger.warn("task: failed to retire discarded speculative agent", { agentId, error: String(error) });
+		}
 	}
 
 	/**

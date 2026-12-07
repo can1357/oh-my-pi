@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type ChromiumBrowser,
-	installedChromiumBrowsers,
+	defaultChromiumBrowser,
 	lastUsedProfile,
 	startBrowser,
 	stopBrowser,
@@ -89,8 +89,7 @@ async function buildRecord(dir: string): Promise<{ id: string; record: Record<st
 
 /** Select Google Chrome (or the first installed browser) and resolve its requested or last-used profile. */
 export async function resolveChromeInstallTarget(profile?: string): Promise<ChromeInstallTarget | undefined> {
-	const browsers = await installedChromiumBrowsers();
-	const browser = browsers.find(browser => browser.name === "Google Chrome") ?? browsers[0];
+	const browser = await defaultChromiumBrowser();
 	if (!browser) return undefined;
 	return { browser, profileDir: path.join(browser.dir, profile ?? (await lastUsedProfile(browser.dir))) };
 }

@@ -221,7 +221,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-prompt-cache-key": wire("supportsPromptCacheKey", ["openai"]),
 	"supports-reasoning-effort": wire("supportsReasoningEffort", OAI),
 	"supports-reasoning-params": wire("supportsReasoningParams", OAI),
-	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses"]),
+	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses", "bedrock"]),
 	"store-responses": wire("storeResponses", ["openai-responses"]),
 	"tool-name-prefix": wire("toolNamePrefix", ["openai-responses"], "scalar", ["_"]),
 	"reasoning-summary-default": wire("reasoningSummaryDefault", ["openai-responses"], "scalar", [
@@ -682,6 +682,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		set: "catalog",
 		shape: "scalar",
 		values: ["free", "included", "variable", "unknown"],
+	},
+	/**
+	 * Cursor turns of this model rebuild their reasoning from the stored thinking blocks, so `hideThinkingSummary`
+	 * must keep that thinking. Read by the Cursor provider for both decisions.
+	 */
+	"replays-cursor-thinking-from-content": {
+		key: "replaysCursorThinkingFromContent",
+		set: "catalog",
+		shape: "scalar",
 	},
 	"requires-cursor-tool-schema-projection": {
 		key: "requiresCursorToolSchemaProjection",

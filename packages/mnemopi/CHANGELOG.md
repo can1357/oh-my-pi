@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal freezes of up to a minute when recalling or saving memories. The memory graph now limits links per memory and gradually trims excess links from existing memories during normal use ([#22061](https://github.com/can1357/oh-my-pi/issues/22061)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
