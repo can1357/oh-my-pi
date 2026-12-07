@@ -138,3 +138,34 @@ test("omp usage combines broker reports with locally registered extension usage"
 	expect(output.accountsWithoutUsage).toEqual([]);
 	expect(brokerProbe).not.toHaveBeenCalled();
 });
+
+test("omp usage prefers extension usage over the broker's retry-after report for that provider", async () => {
+	class BlockedBrokerStore extends SqliteAuthCredentialStore {
+		async fetchUsageReports(): Promise<UsageReport[]> {
+			return [
+				{
+					provider: "ext-usage",
+					fetchedAt: Date.now(),
+					limits: [
+						{
+							id: "retry-after",
+							label: "Usage limit",
+							scope: { provider: "ext-usage" },
+							window: { id: "retry-after", label: "Retry-after", resetsAt: Date.now() + 60_000 },
+							amount: { usedFraction: 1, unit: "unknown" },
+							status: "exhausted",
+						},
+					],
+				},
+			];
+		}
+	}
+	authStorage.close();
+	authStorage = new AuthStorage(new BlockedBrokerStore(new Database(":memory:")));
+	await authStorage.credentials.reload();
+	await authStorage.credentials.set("ext-usage", { type: "api_key", key: "sk-test" });
+	useUsageEnv(authStorage);
+
+	const output = await usageJson({ extensions: [extPath], noExtensions: true });
+	expect(limitIds(output)).toEqual([["ext-usage", ["credits"]]]);
+});
