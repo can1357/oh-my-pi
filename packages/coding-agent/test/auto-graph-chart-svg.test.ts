@@ -346,6 +346,116 @@ describe("treemap", () => {
 	});
 });
 
+describe("tradeoff chart", () => {
+	it("places every route and its measurements clear of nearby points and other labels", () => {
+		const table = analyzeTable(
+			["Path", "RTT", "Throughput"],
+			[
+				["xeon · v3 direct", "2.3 ms", "848.8 Mbit/s"],
+				["xeon · raw udp", "1.2 ms", "840.6 Mbit/s"],
+				["can · v3 direct", "63.9 ms", "32.5 Mbit/s"],
+				["can · v3 run 2", "60.4 ms", "31.2 Mbit/s"],
+				["can · forced relay", "73.1 ms", "102.5 Mbit/s"],
+				["can · raw udp", "timed out", "blocked by firewall"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		expect(svg).toContain(">RTT (log)</text>");
+		expect(svg).toContain(">Throughput (Mbit/s, log)</text>");
+		for (const tick of ["1ms", "10ms", "100ms", "10", "100", "1k"]) expect(svg).toContain(`>${tick}</text>`);
+		expect(svg).toMatch(/<text [^>]+fill="var\(--muted\)"[^>]*>better<\/text>/);
+
+		const [, offset, plot] = [...svg.matchAll(/<g transform="translate\(0 ([\d.]+)\)">(.+?)<\/g>/g)].at(-1)!;
+		const marks = [...plot!.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)" fill="var\(--(c\d)\)"/g)].map(
+			([, x, y, radius, color]) => ({ x: Number(x), y: Number(y), radius: Number(radius), color }),
+		);
+		expect(marks).toHaveLength(5);
+		expect(new Set(marks.map(mark => mark.color)).size).toBe(2);
+		const leaders = [...plot!.matchAll(/<line x1="([\d.]+)" y1="([\d.]+)"[^>]+stroke="var\(--muted\)"/g)];
+		expect(leaders.some(([, x, y]) => marks.some(mark => mark.x === Number(x) && mark.y === Number(y)))).toBe(true);
+
+		// DejaVu Sans advances at the chart's 11px label size.
+		const widths = new Map([
+			["xeon · v3 direct", 86.9],
+			["xeon · raw udp", 83],
+			["can · v3 direct", 79.6],
+			["can · v3 run 2", 78],
+			["can · forced relay", 96.6],
+			["2.3 ms · 848.8 Mbit/s", 120.1],
+			["1.2 ms · 840.6 Mbit/s", 120.1],
+			["63.9 ms · 32.5 Mbit/s", 120.1],
+			["60.4 ms · 31.2 Mbit/s", 120.1],
+			["73.1 ms · 102.5 Mbit/s", 127.1],
+		]);
+		const boxes = [...plot!.matchAll(/<text x="([\d.]+)" y="([\d.]+)"[^>]*>([^<]+)<\/text>/g)].flatMap(
+			([, x, y, content]) => {
+				const width = widths.get(content!);
+				return width === undefined
+					? []
+					: [{ left: Number(x), top: Number(y) - 9, right: Number(x) + width, bottom: Number(y) + 3 }];
+			},
+		);
+		expect(boxes).toHaveLength(widths.size);
+		const [, width, height] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!;
+		const plotTop = Number(offset);
+		for (const [at, box] of boxes.entries()) {
+			expect(box.left).toBeGreaterThanOrEqual(0);
+			expect(box.right).toBeLessThanOrEqual(Number(width));
+			expect(plotTop + box.top).toBeGreaterThanOrEqual(0);
+			expect(plotTop + box.bottom).toBeLessThanOrEqual(Number(height));
+			for (const other of boxes.slice(at + 1)) {
+				expect(
+					box.left < other.right && other.left < box.right && box.top < other.bottom && other.top < box.bottom,
+				).toBe(false);
+			}
+			for (const mark of marks) {
+				const x = Math.max(box.left, Math.min(box.right, mark.x));
+				const y = Math.max(box.top, Math.min(box.bottom, mark.y));
+				expect(Math.hypot(x - mark.x, y - mark.y)).toBeGreaterThanOrEqual(mark.radius);
+			}
+		}
+
+		const note =
+			/<text x="[\d.]+" y="([\d.]+)"[^>]+fill="var\(--error\)"[^>]*>can · raw udp: timed out · blocked by firewall<\/text>/.exec(
+				svg,
+			);
+		const xTitle = /<text x="[\d.]+" y="([\d.]+)"[^>]*>RTT \(log\)<\/text>/.exec(svg);
+		expect(Number(note?.[1])).toBeGreaterThan(Number(xTitle?.[1]));
+	});
+
+	it("plots the cost on x even when it follows the outcome, and keeps zero on a linear y axis", () => {
+		const table = analyzeTable(
+			["Model", "Pass rate", "Cost"],
+			[
+				["Nano", "0%", "$0.04"],
+				["Balanced", "15%", "$0.40"],
+				["Thorough", "99%", "$1.71"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		expect(svg).toContain(">Cost (log)</text>");
+		expect(svg).toContain(">Pass rate</text>");
+		expect(svg).toContain(">0%</text>");
+		expect(svg).not.toContain(">better</text>");
+	});
+
+	it("still compares measures in the same dimension on a shared axis", () => {
+		const table = analyzeTable(
+			["Engine", "Latency", "Build time"],
+			[
+				["JIT", "44 ms", "71 ms"],
+				["AOT", "18 ms", "115 ms"],
+				["Wasm", "23 ms", "81 ms"],
+			],
+		);
+		expect(planChart(table)?.kind).toBe("grouped");
+	});
+});
+
 describe("chart label column", () => {
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).

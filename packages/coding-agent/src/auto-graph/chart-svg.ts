@@ -4016,89 +4016,208 @@ function spreadLabels(labels: EndLabel[], top: number, bottom: number): string {
 function drawScatter(spec: ChartSpec): Layer {
 	const entry = spec.series[0]!;
 	const xs = spec.x!;
-	const ys = entry.points.map(point => point?.value ?? Number.NaN);
-	const finite = (values: readonly number[]) => values.filter(Number.isFinite);
-	const yAxis = valueScale(finite(ys), 0, 1, { zero: false });
-	const yFormat = tickFormat(yAxis, entry);
-	const left = PAD + Math.max(...yAxis.ticks.map(tick => measure(yFormat(tick), TICK_SIZE))) + 8;
-	const right = WIDTH - PAD - 24;
-	const top = 18;
-	const bottom = top + 200;
-	// Ends inset from the plot's edges, so a dot on an outer tick stays clear of the axis labels.
-	const xScale = valueScale(finite(xs.values), left + 8, right - 8, { zero: false });
-	const yScale = valueScale(finite(ys), bottom - 6, top + 6, { zero: false });
-	// Axis titles in the text color: they name what the plot means, unlike the muted tick figures.
-	const parts: string[] = [text(left, 6, entry.name, { size: TICK_SIZE, fill: "fg" })];
-	for (const tick of yScale.ticks) {
-		parts.push(rule(left, yScale.at(tick), right, yScale.at(tick)));
-		parts.push(
-			text(left - 8, yScale.at(tick), yFormat(tick), {
-				size: TICK_SIZE,
-				fill: "muted",
-				anchor: "end",
-			}),
-		);
-	}
-	const xFormat = tickFormat(xScale, xs);
-	for (const tick of xScale.ticks) {
-		parts.push(
-			text(xScale.at(tick), bottom + 14, xFormat(tick), {
-				size: TICK_SIZE,
-				fill: "muted",
-				anchor: "middle",
-			}),
-		);
-	}
-	parts.push(text(right, bottom + 30, xs.name, { size: TICK_SIZE, fill: "fg", anchor: "end" }));
-	const marks = entry.points.flatMap((point, at) => {
-		const xv = xs.values[at]!;
-		return point && Number.isFinite(xv) ? [{ at, point, x: xScale.at(xv), y: yScale.at(point.value) }] : [];
+	const pairs = entry.points.flatMap((point, at) => {
+		const value = xs.values[at]!;
+		return point && Number.isFinite(value) ? [{ at, point, value }] : [];
 	});
-	const emphasized = marks.some(mark => mark.point.emphasis);
-	// A highlighted item (the row the table is about) is ringed in the accent and named in full strength.
+	const scale = (values: readonly number[]): Scale => {
+		const min = Math.min(...values);
+		const max = Math.max(...values);
+		// A positional axis can go log sooner than a bar axis: roughly a decade and a half.
+		if (!(min > 0 && max / min >= 10 ** 1.4)) return valueScale(values, 0, 1, { zero: false });
+		const first = Math.floor(Math.log10(min));
+		const last = Math.ceil(Math.log10(max));
+		const stride = Math.max(1, Math.ceil((last - first) / 6));
+		const ticks = stepTicks(first, last, stride)
+			.map(power => 10 ** power)
+			.filter(tick => tick > 0 && Number.isFinite(tick));
+		return { at: value => (Math.log10(value) - first) / (last - first), ticks, log: true };
+	};
+	const xScale = scale(pairs.map(pair => pair.value));
+	const yScale = scale(pairs.map(pair => pair.point.value));
+	const xFormat = tickFormat(xScale, xs);
+	const yFormat = tickFormat(yScale, entry);
+	const left = PAD + Math.max(...yScale.ticks.map(tick => measure(yFormat(tick), TICK_SIZE))) + 8;
+	const right = WIDTH - PAD;
+	const top = 22;
+	const bottom = top + Math.max(264, 6 * pairs.length);
+	const xInset = Math.max(30, ...xScale.ticks.map(tick => measure(xFormat(tick), TICK_SIZE) / 2));
+	const xAt = (value: number) => left + xInset + xScale.at(value) * (right - left - 2 * xInset);
+	const yAt = (value: number) => bottom - 25 - yScale.at(value) * (bottom - top - 50);
+	const parts: string[] = [];
+	const labels: string[] = [];
+	const leaders: string[] = [];
+	const dots: string[] = [];
 	const focus = new Set(highlighted(spec));
-	for (const mark of marks) {
-		const strong = !emphasized || mark.point.emphasis || focus.has(mark.at);
-		if (focus.has(mark.at)) parts.push(ring(mark.x, mark.y, 8.5, "accent"));
-		parts.push(dot(mark.x, mark.y, mark.point.emphasis ? 5.5 : 4, SERIES[0], strong ? 0.9 : RECEDE));
+	const marks = pairs.map(pair => ({ ...pair, x: xAt(pair.value), y: yAt(pair.point.value) }));
+	const emphasized = marks.some(mark => mark.point.emphasis);
+	const legend: LegendItem[] = [];
+	const colors = spec.groups?.flatMap(group => {
+		const known = legend.find(item => item.name === group.name);
+		const color = group.name ? (known?.color ?? SERIES[legend.length % SERIES.length]!) : "muted";
+		if (group.name && !known) legend.push({ name: group.name, color });
+		return group.members.map(() => color);
+	});
+	const taken: Box[] = [];
+	for (const {
+		at,
+		x,
+		y,
+		point: { emphasis: bold },
+	} of marks) {
+		const featured = focus.has(at);
+		if (featured) dots.push(ring(x, y, 8.5, "accent"));
+		dots.push(dot(x, y, bold ? 5.5 : 4, colors?.[at] ?? SERIES[0], !emphasized || featured || bold ? 0.9 : RECEDE));
+		const radius = featured ? 10 : bold ? 7 : 6;
+		taken.push({ x0: x - radius, x1: x + radius, y0: y - radius, y1: y + radius });
 	}
-	// Each name takes the first spot around its dot clear of every dot and name placed so far; crowded ones go unnamed.
-	const taken: Box[] = marks.map(mark => ({ x0: mark.x - 5, y0: mark.y - 5, x1: mark.x + 5, y1: mark.y + 5 }));
-	const lead = (mark: (typeof marks)[number]) => Number(focus.has(mark.at)) * 2 + Number(mark.point.emphasis);
-	const order = marks.toSorted((a, b) => lead(b) - lead(a));
-	const names = clipNames(spec.categories, 26);
-	for (const mark of order.length <= 40 ? order : []) {
-		const label = names[mark.at]!;
-		const strong = mark.point.emphasis || focus.has(mark.at);
-		const width = measure(label, TICK_SIZE) * (strong ? SEMIBOLD_WIDTH : 1);
-		// A name clears its dot, and the accent ring around a highlighted one.
-		const gap = focus.has(mark.at) ? 13 : 8;
-		const spots: [number, number, "start" | "end" | "middle"][] = [
-			[mark.x + gap, mark.y, "start"],
-			[mark.x - gap, mark.y, "end"],
-			[mark.x, mark.y - gap - 5, "middle"],
-			[mark.x, mark.y + gap + 5, "middle"],
-		];
-		for (const [x, y, anchor] of spots) {
-			const x0 = anchor === "start" ? x : anchor === "end" ? x - width : x - width / 2;
-			const box = { x0: x0 - 1, y0: y - 6, x1: x0 + width + 1, y1: y + 6 };
-			if (box.x0 < PAD || box.x1 > WIDTH - PAD || box.y0 < 0 || box.y1 > bottom + 4) continue;
-			if (taken.some(other => box.x0 < other.x1 && other.x0 < box.x1 && box.y0 < other.y1 && other.y0 < box.y1))
-				continue;
+	if (xs.polarity && entry.polarity) {
+		const dx = xs.polarity === "lower" ? 1 : -1;
+		const dy = entry.polarity === "higher" ? 1 : -1;
+		const x = dx > 0 ? left + 10 : right - 10;
+		const y = dy > 0 ? top + 5 : bottom - 5;
+		parts.push(
+			line(x + dx * 14, y + dy * 11, x, y, "muted", 1, 0.65),
+			line(x, y, x + dx * 6, y, "muted", 1, 0.65),
+			line(x, y, x, y + dy * 6, "muted", 1, 0.65),
+			text(x + dx * 18, y + dy * 9, "better", {
+				size: TICK_SIZE,
+				fill: "muted",
+				anchor: dx > 0 ? "start" : "end",
+				italic: true,
+			}),
+		);
+		taken.push({
+			x0: dx > 0 ? x - 2 : x - 52,
+			x1: dx > 0 ? x + 52 : x + 2,
+			y0: dy > 0 ? y - 2 : y - 17,
+			y1: dy > 0 ? y + 17 : y + 2,
+		});
+	}
+
+	const fits = (box: Box) =>
+		box.x0 >= left &&
+		box.x1 <= right &&
+		box.y0 >= top &&
+		!taken.some(other => box.x0 < other.x1 && other.x0 < box.x1 && box.y0 < other.y1 && other.y0 < box.y1);
+	const names = clipNames(spec.categories, 36);
+	let plotBottom = bottom;
+	const priority = (mark: (typeof marks)[number]) => Number(focus.has(mark.at)) * 2 + Number(mark.point.emphasis);
+	for (const { at, x, y, value, point } of marks.toSorted((a, b) => priority(b) - priority(a))) {
+		const featured = focus.has(at);
+		const strong = point.emphasis || featured;
+		const nameSize = TICK_SIZE * (strong ? SEMIBOLD_WIDTH : 1);
+		const name = fitText(names[at]!, 226, nameSize);
+		const nameWidth = measure(name, nameSize) + 4;
+		const figures = `${xs.texts[at] || formatValue(value, xs.dim, xs.unit)} · ${point.text}`;
+		const figureWidth = measure(figures, TICK_SIZE) + 4;
+		const withFigures = Math.max(nameWidth, figureWidth);
+		const place = (box: Box, detail: boolean) => {
 			taken.push(box);
-			// Names read in the text color unless bolded points single some out; then the rest recede with their dots.
-			parts.push(
-				text(x, y, label, {
+			const endX = Math.max(box.x0, Math.min(box.x1, x));
+			const endY = Math.max(box.y0, Math.min(box.y1, y));
+			if (Math.hypot(endX - x, endY - y) > 10) leaders.push(line(x, y, endX, endY, "muted", 0.8, 0.75));
+			labels.push(
+				text(box.x0 + 2, box.y0 + 7, name, {
 					size: TICK_SIZE,
-					fill: focus.has(mark.at) ? "accent" : strong || !emphasized ? "fg" : "muted",
-					anchor,
+					fill: featured ? "accent" : strong || !emphasized ? "fg" : "muted",
 					weight: strong ? 600 : undefined,
 				}),
 			);
-			break;
+			if (detail) labels.push(text(box.x0 + 2, box.y0 + 20, figures, { size: TICK_SIZE, fill: "muted" }));
+		};
+		// Try the eight sides around the dot, from nearest to farthest, preferring room for both figures.
+		const dx = x < (left + right) / 2 ? 1 : -1;
+		const dy = y < (top + bottom) / 2 ? 1 : -1;
+		const sides: [number, number][] = [
+			[dx, 0],
+			[dx, dy],
+			[-dx, 0],
+			[-dx, dy],
+			[0, dy],
+			[dx, -dy],
+			[-dx, -dy],
+			[0, -dy],
+		];
+		let placed = false;
+		near: for (const detail of [true, false]) {
+			if (detail && withFigures > 230) continue;
+			const width = detail ? withFigures : nameWidth;
+			const height = detail ? 27 : 14;
+			for (const gap of [8, 16, 28, 44, 64]) {
+				for (const [sideX, sideY] of sides) {
+					const x0 = sideX > 0 ? x + gap : sideX < 0 ? x - gap - width : x - width / 2;
+					const y0 = sideY > 0 ? y + gap : sideY < 0 ? y - gap - height : y - 7;
+					const box = { x0, x1: x0 + width, y0, y1: y0 + height };
+					if (box.y1 > bottom || !fits(box)) continue;
+					place(box, detail);
+					placed = true;
+					break near;
+				}
+			}
 		}
+		if (placed) continue;
+		// In a dense cluster, find the nearest free name slot instead of hiding one of the alternatives.
+		// If the plot is packed, give the labels another row without changing the axes' scales.
+		let closest: Box | undefined;
+		let distance = Number.POSITIVE_INFINITY;
+		for (let y0 = top; y0 + 14 <= plotBottom; y0 += 14) {
+			for (let x0 = left; x0 + nameWidth <= right; x0 += 14) {
+				const cost = Math.abs(x0 + nameWidth / 2 - x) + Math.abs(y0 + 7 - y);
+				if (cost >= distance) continue;
+				const box = { x0, x1: x0 + nameWidth, y0, y1: y0 + 14 };
+				if (fits(box)) {
+					closest = box;
+					distance = cost;
+				}
+			}
+		}
+		if (!closest) {
+			const x0 = Math.max(left, Math.min(right - nameWidth, x - nameWidth / 2));
+			closest = { x0, x1: x0 + nameWidth, y0: plotBottom, y1: plotBottom + 14 };
+			plotBottom += 14;
+		}
+		place(closest, false);
 	}
-	return { height: bottom + 36, body: parts.join("") };
+
+	const axisTitle = (axis: Pick<ChartSeries, "name" | "dim" | "unit">, log: boolean) => {
+		const details = [axis.dim === "rate" && axis.unit, log && "log"].filter(Boolean);
+		return fitText(details.length ? `${axis.name} (${details.join(", ")})` : axis.name, right - left, TICK_SIZE);
+	};
+	parts.push(text(PAD, 7, axisTitle(entry, yScale.log), { size: TICK_SIZE, fill: "muted" }));
+	for (const tick of yScale.ticks) {
+		const y = yAt(tick);
+		parts.push(
+			rule(left, y, right, y),
+			text(left - 8, y, yFormat(tick), { size: TICK_SIZE, fill: "muted", anchor: "end" }),
+		);
+	}
+	for (const tick of xScale.ticks) {
+		const x = xAt(tick);
+		parts.push(
+			rule(x, top, x, plotBottom),
+			text(x, plotBottom + 12, xFormat(tick), { size: TICK_SIZE, fill: "muted", anchor: "middle" }),
+		);
+	}
+	parts.push(
+		text(right, plotBottom + 28, axisTitle(xs, xScale.log), { size: TICK_SIZE, fill: "muted", anchor: "end" }),
+	);
+	let height = plotBottom + 36;
+	for (const [at, name] of spec.categories.entries()) {
+		if (Number.isFinite(xs.values[at]) && entry.points[at]) continue;
+		const xNote = xs.notes?.[at];
+		const yNote = entry.notes[at];
+		const note = xNote && yNote && xNote !== yNote ? `${xNote} · ${yNote}` : (xNote ?? yNote);
+		if (!note) continue;
+		height += 15;
+		labels.push(
+			text(PAD, height - 7, fitText(`${name}: ${note}`, WIDTH - 2 * PAD, TICK_SIZE), {
+				size: TICK_SIZE,
+				fill: "error",
+			}),
+		);
+	}
+	return { height, body: parts.join("") + leaders.join("") + dots.join("") + labels.join(""), legend };
 }
 
 // ── Shared pieces ────────────────────────────────────────────────────────────
