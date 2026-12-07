@@ -819,9 +819,16 @@ describe("RPC form dialog", () => {
 		expect(JSON.stringify((await result)?.data)).toBe(json);
 	});
 
-	it("fails a form too large for one frame without sending a truncated copy", async () => {
+	it.each([
+		["already too large raw", `<img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}">`],
+		// 750 KB raw, 1.5 MB once every U+2028 is written as `\u2028`.
+		["too large only once its line separators are escaped", `<p>${"\u2028".repeat(250_000)}</p>`],
+	])("fails a form %s without sending a truncated copy", async (_case, body) => {
 		const dialog = dialogHarness();
-		const html = `<form><img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}"><input type="text" name="owner" required></form>`;
+		dialog.output.mockImplementation(() => {
+			throw new Error("form frame sent");
+		});
+		const html = `<form>${body}<input type="text" name="owner" required></form>`;
 		await expect(requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, html)).rejects.toThrow(
 			"too large",
 		);
