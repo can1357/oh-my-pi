@@ -235,9 +235,9 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output: `answer`, `sources`, `requestId`, `authMode: "api_key"`.
    - **SerpApi**: `packages/coding-agent/src/web/search/providers/serpapi.ts`
       - Availability: `SERPAPI_API_KEY` or a configured/stored `serpapi` credential through AuthStorage (`/login serpapi`). Not in the default `web` chain; select `web/serpapi` in the `web` role, a fallback chain, or per request. Every request spends one search of the account's monthly plan.
-      - Querying: GET `https://serpapi.com/search.json` with `api_key`. Plain queries use the `google_light` engine. A `recency` filter or more than 10 requested results switch to the full `google` engine, which receives `num` and `tbs=qdr:d|w|m|y`. Google-style operators are formatted into `q`. Every request sends a `json_restrictor` that keeps only organic, news, top-story, answer-box, knowledge-graph, related-question, and error fields.
-      - `num_search_results ?? limit` is clamped to `1..20`, default `10`.
-      - Output: `sources` (organic, then news and top stories, deduplicated by URL), `answer` (answer box, else the knowledge-graph title and description), `relatedQuestions`, `authMode: "api_key"`. SerpApi's "no results" reply is an empty result; an exhausted monthly plan fails with a quota error.
+      - Querying: GET `https://serpapi.com/search.json` with `api_key`. Plain queries use the `google_light` engine; a `recency` filter switches to the full `google` engine with `tbs=qdr:d|w|m|y`. Google-style operators are formatted into `q`. Every request sends a `json_restrictor` that keeps only organic, news, top-story, answer-box, knowledge-graph, related-question, and error fields. Error messages have the key removed.
+      - One page per search: Google no longer honors `num`, and every further page is another billed search. `num_search_results ?? limit` is clamped to `1..10`, default `10`.
+      - Output: `sources` (organic, then news and top stories, flat or grouped by section, deduplicated by URL), `answer` (answer box, else the knowledge-graph title and description), `relatedQuestions`, `authMode: "api_key"`. SerpApi's "no results" reply normalizes to no sources, which the pipeline treats as a failed candidate: the chain moves on, and a request pinned to `web/serpapi` reports an error. An exhausted monthly plan fails with a quota error.
    - **Firecrawl** — `packages/coding-agent/src/web/search/providers/firecrawl.ts`
       - Availability: always available; uses keyless mode when no credential or self-hosted endpoint is configured. A configured credential that fails to resolve against the hosted API errors instead of downgrading to keyless mode.
       - Querying: POST `https://api.firecrawl.dev/v2/search` with `sources: [{ type: "web" }]`. The endpoint is built by the shared resolver in `packages/coding-agent/src/web/firecrawl.ts`, which applies the `FIRECRAWL_BASE_URL` (alias `FIRECRAWL_API_URL`) self-hosting override. Google-style operators are formatted into the query; `recency` and parsed absolute dates map to `tbs`.
@@ -336,7 +336,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Startpage / Google / Ecosia / Mojeek result count: default `10`, max `20` (their `providers/*.ts` modules).
 - Public Web result count: default `15`, max `30`; fan-out soft deadline `5s`, hard cap `30s` (`packages/coding-agent/src/web/search/providers/public.ts`).
 - Tavily result count: default `5`, max `20` (`packages/coding-agent/src/web/search/providers/tavily.ts`).
-- SerpApi result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/serpapi.ts`).
+- SerpApi result count: default `10`, max `10`, one page per search (`packages/coding-agent/src/web/search/providers/serpapi.ts`).
 - Firecrawl result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/firecrawl.ts`).
 - Kimi result count: default `10`, max `20`; request timeout field fixed to `30` seconds (`packages/coding-agent/src/web/search/providers/kimi.ts`).
 - Parallel result count: default `10`, max `40`; excerpt budget `100_000` chars across all results (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
