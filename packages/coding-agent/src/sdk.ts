@@ -1771,6 +1771,7 @@ const captureToolKeysSorted: [UnsortedCaptureToolKey] extends [never] ? true : U
 void captureToolKeysSorted;
 
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
+const captureRefusal = (): AgentToolResult => ({ content: [{ type: "text", text: CAPTURE_REFUSED }], isError: true });
 /** Model turns that may still run the capture's read tools; later turns see them refused. */
 const CAPTURE_READ_TURNS = 3;
 
@@ -1786,7 +1787,7 @@ function refusedCaptureTool(tool: AgentTool): AgentTool {
 		label: tool.label,
 		description: tool.description,
 		parameters: tool.parameters,
-		execute: async () => ({ content: [{ type: "text", text: CAPTURE_REFUSED }], isError: true }),
+		execute: async () => captureRefusal(),
 	};
 	for (const key of CAPTURE_ADVERTISED_KEYS) if (tool[key] !== undefined) Object.assign(refused, { [key]: tool[key] });
 	return refused;
@@ -1822,12 +1823,14 @@ export function promptFreeCaptureTool(
 		parameters: tool.parameters,
 		approval: tool.approval,
 		execute: async (toolCallId, params, signal, onUpdate, context) => {
-			if (!context || !allowed()) return { content: [{ type: "text", text: CAPTURE_REFUSED }], isError: true };
-			// No UI either, so no form opens (an `mcp://` read can ask for one).
+			if (!context || !allowed()) return captureRefusal();
+			// No UI either, so no form opens (an `mcp://` read can ask for one). No Spotlight shaper: it would claim
+			// the hidden call's id and journal its result in the primary's experiment.
 			const headless: AgentToolContext = {
 				...context,
 				ui: undefined,
 				hasUI: false,
+				spotlightShape: undefined,
 				headless: true,
 				firedStreamRules,
 			};
@@ -6842,8 +6845,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const tool = BUILTIN_TOOLS[name](captureSession);
 				// The read built-ins build synchronously; an unavailable one is left out.
 				if (!tool || tool instanceof Promise) return [];
+				const allowed = () => captureReadNames().includes(name);
+				// Checked again at the file access: a hook or judge the session's wrapper awaits can turn it off first.
+				const execute = tool.execute.bind(tool);
+				tool.execute = async (...args) => (allowed() ? execute(...args) : captureRefusal());
 				const wrapped = new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner);
-				return [promptFreeCaptureTool(wrapped, () => captureReadNames().includes(name), firedStreamRules)];
+				return [promptFreeCaptureTool(wrapped, allowed, firedStreamRules)];
 			});
 		};
 		// Closed when the run ends, like the advisor's: dropped, the store would keep its native snapshots until

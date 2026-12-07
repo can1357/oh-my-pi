@@ -35,6 +35,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CalledToolShaper } from "@oh-my-pi/pi-coding-agent/spotlight/index";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
@@ -771,6 +773,30 @@ describe("isolated auto-learn capture", () => {
 
 		expect(elicitHandler({ ui, hasUI: true })).toBeDefined();
 		expect(canElicit).toBe(false);
+	});
+
+	it("keeps a capture search out of the primary session's Spotlight shaping", async () => {
+		const shaped: string[] = [];
+		const spotlightShape: CalledToolShaper = async call => {
+			shaped.push(call.toolCallId);
+			return call.result;
+		};
+		const grep = wrapToolWithMetaNotice<AgentTool>({
+			...readTool,
+			name: "grep",
+			approval: "read",
+			execute: async () => ({ content: text("match") }),
+		});
+		const gated = promptFreeCaptureTool(grep, () => true);
+		const toolCall = { toolCalls: [{ id: "call", name: "grep" }], index: 0 };
+
+		const result = await gated.execute("call", {}, undefined, undefined, {
+			spotlightShape,
+			toolCall,
+		} as unknown as AgentToolContext);
+
+		expect(result.content).toEqual(text("match"));
+		expect(shaped).toEqual([]);
 	});
 
 	it("stops a capture whose model keeps repeating the same learn call", async () => {

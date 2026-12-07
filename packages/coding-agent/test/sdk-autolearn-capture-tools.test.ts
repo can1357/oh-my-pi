@@ -2,8 +2,10 @@ import { afterEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { cfgAutolearnCaptureTools } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
@@ -50,6 +52,7 @@ const CAPTURE_CONFIG = {
 interface CaptureOptions {
 	awaitNotice?: boolean;
 	customTools?: CustomTool[];
+	extensions?: ExtensionFactory[];
 	/** The capture's tool calls, one per model turn; defaults to reading `note.txt` once. */
 	calls?: { name: string; args: Record<string, unknown> }[];
 	/** Settings from config files: the user's `agent/config.yml` and, when given, the project's `.omp/config.yml`. */
@@ -75,6 +78,7 @@ async function captureReading(
 	{
 		awaitNotice = false,
 		customTools,
+		extensions,
 		calls = [READ_NOTE],
 		config,
 		files = {},
@@ -125,6 +129,7 @@ async function captureReading(
 		settings,
 		model: kit.modelRegistry.find("capture-proxy", "flash"),
 		...(customTools ? { customTools } : {}),
+		...(extensions ? { extensions } : {}),
 	});
 	started.resolve(session);
 	await beforePrompt?.(session, settings);
@@ -291,6 +296,49 @@ it("stops running a read the user turns off during the capture", async () => {
 	// The first read ran before the user turned it off; the second is refused.
 	expect(followUp).toContain(NOTE);
 	expect(followUp).toContain(NOT_AVAILABLE);
+});
+
+it("refuses a read that a tool_call hook turns off while the call waits on it", async () => {
+	let session: AgentSession | undefined;
+	const turnOffRead: ExtensionFactory = pi => {
+		pi.on("tool_call", async event => {
+			if (event.toolName !== "read" || !session) return;
+			await session.setActiveToolsByName(session.getActiveToolNames().filter(name => name !== "read"));
+		});
+	};
+	const { followUp } = await captureReading(
+		{ "autolearn.captureTools": ["read"] },
+		{ extensions: [turnOffRead], beforePrompt: started => void (session = started) },
+	);
+
+	expect(followUp).not.toContain(NOTE);
+	expect(followUp).toContain(NOT_AVAILABLE);
+});
+
+it("reads one path per call in a hidden capture", async () => {
+	const { followUp } = await captureReading(
+		{ "autolearn.captureTools": ["read"] },
+		{ calls: [{ name: "read", args: { path: "note.txt;other.txt" } }], files: { "other.txt": "other" } },
+	);
+
+	expect(followUp).not.toContain(NOTE);
+});
+
+it("shows the user's captureTools as the effective value when a project sets its own", async () => {
+	let effective: readonly string[] | undefined;
+	const { followUp } = await captureReading(
+		{},
+		{
+			config: {
+				user: { autolearn: { ...CAPTURE_CONFIG.autolearn, captureTools: ["read"] } },
+				project: { autolearn: { captureTools: [] } },
+			},
+			beforePrompt: (_session, settings) => void (effective = cfgAutolearnCaptureTools.get(settings)),
+		},
+	);
+
+	expect(effective).toEqual(["read"]);
+	expect(followUp).toContain(NOTE);
 });
 
 it("sends the primary's exact tool definitions when read tools are live, so the prompt cache holds", async () => {

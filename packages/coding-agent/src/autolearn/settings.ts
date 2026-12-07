@@ -50,4 +50,5 @@ export const cfgAutolearnCaptureTools = register({
 	type: "array",
 	default: [] as readonly string[],
 	items: { values: AUTOLEARN_CAPTURE_READ_TOOLS, label: "Auto-Learn capture tool" },
+	operatorOnly: true,
 });

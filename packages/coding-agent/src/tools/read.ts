@@ -1398,6 +1398,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		signal: AbortSignal | undefined,
 		toolContext: AgentToolContext | undefined,
 	): Promise<AgentToolResult<ReadToolDetails>> {
+		// A hidden capture reads one path per call.
+		if (toolContext?.headless)
+			throw new ToolError("A path list is not read during an auto-learn capture; read one path per call.");
 		const notice = `Note: interpreted as ${parts.length} paths: ${parts.join(", ")}`;
 		const notes = [notice];
 		const list: ReadList = { notice, entries: [] };

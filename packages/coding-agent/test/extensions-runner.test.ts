@@ -2520,14 +2520,15 @@ describe("ExtensionRunner", () => {
 			expect(judge).not.toHaveBeenCalled();
 		});
 
-		it("gives the hooks of an auto-learn capture call no UI, and runs its interceptor and preflight once it may run", async () => {
+		it("gives the hooks of an auto-learn capture call no UI or live view, and runs its interceptor and preflight once it may run", async () => {
 			const { runner } = await setup({
 				"ask.ts": ext(`
-pi.on("tool_call", async (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" : "headless"); await ctx.ui.select("Run it?", ["yes"]); });
+pi.on("tool_call", async (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" : "headless", ctx.startLive ? "live" : "no live"); await ctx.ui.select("Run it?", ["yes"]); });
 pi.on("tool_result", (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" : "headless"); });`),
 			});
 			const select = vi.fn(async () => "yes");
-			init(runner, { ui: uiWith(runner, { select }) });
+			const startLive = vi.fn();
+			init(runner, { ui: uiWith(runner, { select }), context: { startLive } });
 			const before = vi.fn(() => undefined);
 			const judge = vi.fn(() => undefined);
 			runner.setToolCallPreflight({ before, judge });
@@ -2543,7 +2544,7 @@ pi.on("tool_result", (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" :
 			);
 
 			expect(select).not.toHaveBeenCalled();
-			expect(rec).toEqual(["headless", "headless"]);
+			expect(rec).toEqual(["headless", "no live", "headless"]);
 			expect(executed).toEqual([{ command: "echo hi" }]);
 			expect(before).toHaveBeenCalledTimes(1);
 			expect(judge).toHaveBeenCalledTimes(1);
