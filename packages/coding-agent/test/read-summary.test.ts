@@ -49,6 +49,29 @@ describe("read summary", () => {
 		};
 	}
 
+	it.each([
+		["9-9", [8, 9, 10, 11]],
+		["2-3,10-11", [2, 3, undefined, 10, 11]],
+	] as const)(
+		"returns plain-display range %s as contiguous verbatim lines, without block-context rows",
+		async (selector, shown) => {
+			const lines = [
+				"export function outer(): number {",
+				...Array.from({ length: 8 }, (_, i) => `\tconst v${i} = ${i};`),
+				"\treturn v0 + v7;",
+				"}",
+			];
+			await Bun.write(temp.join("block.ts"), `${lines.join("\n")}\n`);
+			const plain = await read(`block.ts:${selector}`, { "edit.mode": "replace", readLineNumbers: false });
+			expect(plain.text.split("\n\n[")[0]).toBe(
+				shown.map(line => (line === undefined ? "…" : lines[line - 1])).join("\n"),
+			);
+			// Numbered rows of the same read still show the off-window opener of the block the window cuts.
+			const numbered = await read(`block.ts:${selector}`, { "edit.mode": "replace", readLineNumbers: true });
+			expect(numbered.text).toContain(`1|${lines[0]}`);
+		},
+	);
+
 	it("compacts brace pairs into numbered summaries and gives resolved recovery ranges after suffix matching (#1046)", async () => {
 		const target = "project/src/fixture.ts";
 		await Bun.write(temp.join(target), ts);
