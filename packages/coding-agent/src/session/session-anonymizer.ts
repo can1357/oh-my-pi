@@ -223,6 +223,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"perCallThinkingLevel",
 		"configured",
 		"serviceTier",
+		"cacheRetention",
 		"purpose",
 		"stopReason",
 		"source",
