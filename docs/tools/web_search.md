@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **Qianfan** — `packages/coding-agent/src/web/search/providers/qianfan.ts`
+   - **Qianfan**: `packages/coding-agent/src/web/search/providers/qianfan.ts`
       - Availability: credentials for the selected `qianfan` model.
       - Querying: POST `<model.baseUrl>/ai_search/web_search` with the query as a user message, `search_source: "baidu_search_v2"`, and `resource_type_filter: [{ type: "web", top_k }]` (`num_search_results ?? limit`, default `10`, max `50`). `site:` hosts map to `search_filter.match.site`; `after:`/`before:` (or `recency`) map to `search_filter.range.page_time` (`gte` / `lt`).
       - Web `references[]` become sources; an error body (`code`, `message`) on HTTP 200 fails the candidate.
