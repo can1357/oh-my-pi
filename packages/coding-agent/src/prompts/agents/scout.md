@@ -2,7 +2,6 @@
 name: scout
 description: Fast scout for exploratory codebase research, rapid code analysis, and broad pattern searches; returns compressed context for handoff.
 tools: read, find, grep, glob, ast_grep, web_search
-mcp: none
 model: "@smol"
 thinking-level: medium
 read-summarize: false

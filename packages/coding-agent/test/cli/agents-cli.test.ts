@@ -14,7 +14,7 @@ function frontmatterFields({ systemPrompt: _p, source: _s, filePath: _f, ...fiel
 }
 
 // An unpacked copy overrides the bundled agent, so any field it drops silently changes the agent;
-// e.g. a lost `mcp: none` hands scout every MCP server again.
+// e.g. a lost `mcp: none` hands the agent every MCP server again, or a lost `readSummarize: false` re-enables summaries.
 it("unpacks bundled agents to files that parse back to the same definition", async () => {
 	using dir = TempDir.createSync("@pi-agents-unpack-");
 	vi.spyOn(process.stdout, "write").mockReturnValue(true);
@@ -22,7 +22,7 @@ it("unpacks bundled agents to files that parse back to the same definition", asy
 	await runAgentsCommand({ action: "unpack", flags: { dir: dir.path(), json: true } });
 
 	const bundled = loadBundledAgents();
-	expect(bundled.find(agent => agent.name === "scout")?.mcp).toEqual([]);
+	expect(bundled.find(agent => agent.name === "scout")?.readSummarize).toBe(false);
 	for (const agent of bundled) {
 		const filePath = path.join(dir.path(), `${agent.name}.md`);
 		const unpacked = parseAgent(filePath, await Bun.file(filePath).text(), "user");
