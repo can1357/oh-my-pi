@@ -709,6 +709,110 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect(await fresh.keys.get(PROVIDER, "after-login")).toBe("relogin-access");
 	});
 
+	test("explicit pin to an org-policy-blocked account refuses blocked-sibling fallback and preserves the pin", async () => {
+		const provider = "anthropic";
+		const now = Date.now();
+		const dayMs = 24 * 60 * 60_000;
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		await seed(["pinned", "spent", "healthy"], provider, account => ({
+			access: `${account}-access`,
+			expires: now + 8 * dayMs,
+			email: `${account}@example.test`,
+			orgId: `${account}-org`,
+		}));
+		const pinnedRow = oauthRow("pinned-access", provider);
+		const spentRow = oauthRow("spent-access", provider);
+		const healthyRow = oauthRow("healthy-access", provider);
+		const orgUntil = now + 7 * dayMs;
+		const spentUntil = now + 2 * 60 * 60_000;
+		auth.blocks.upsert({
+			credentialId: pinnedRow.id,
+			providerKey: `${provider}:oauth`,
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: orgUntil,
+		});
+		auth.blocks.upsert({
+			credentialId: spentRow.id,
+			providerKey: `${provider}:oauth`,
+			blockScope: "",
+			blockedUntilMs: spentUntil,
+		});
+
+		// While an unblocked sibling exists, strict selection can still route around the blocked pin.
+		expect(auth.sessions.pin(provider, "pinned-org-policy", pinnedRow.id)).toBe(true);
+		expect(await auth.keys.get(provider, "pinned-org-policy")).toBe("healthy-access");
+
+		// Once every sibling is also blocked, an explicit pin to an org-policy-blocked account
+		// must fail with the org-policy reason instead of routing to the spent sibling and overwriting the pin.
+		auth.blocks.upsert({
+			credentialId: healthyRow.id,
+			providerKey: `${provider}:oauth`,
+			blockScope: "",
+			blockedUntilMs: spentUntil + 60_000,
+		});
+		expect(auth.sessions.pin(provider, "pinned-org-policy", pinnedRow.id)).toBe(true);
+		await expect(auth.keys.get(provider, "pinned-org-policy")).rejects.toThrow(
+			new RegExp(
+				`Pinned OAuth account email:pinned@example\\.test\\|org:pinned-org for ${provider} is rejected by org policy until ${new Date(orgUntil).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*email:spent@example\\.test\\|org:spent-org usage-limited.*Re-run /login`,
+			),
+		);
+		expect(auth.sessions.sticky?.(provider, "pinned-org-policy")).toMatchObject({
+			credentialId: pinnedRow.id,
+			explicit: true,
+		});
+	});
+
+	test("unrestricted usage-limit and org-policy exhaustion report org-policy-blocked siblings", async () => {
+		const provider = "anthropic";
+		const now = Date.now();
+		const dayMs = 24 * 60 * 60_000;
+		vi.spyOn(Date, "now").mockReturnValue(now);
+		await seed(["denied", "spent"], provider, account => ({
+			access: `${account}-access`,
+			expires: now + 8 * dayMs,
+			email: `${account}@example.test`,
+			orgId: `${account}-org`,
+		}));
+		const deniedRow = oauthRow("denied-access", provider);
+		const spentRow = oauthRow("spent-access", provider);
+		const orgUntil = now + 7 * dayMs;
+		auth.blocks.upsert({
+			credentialId: deniedRow.id,
+			providerKey: `${provider}:oauth`,
+			blockScope: "oauth-org-policy",
+			blockedUntilMs: orgUntil,
+		});
+
+		const sessionId = "unrestricted-mixed-pool";
+		const key = await auth.keys.get(provider, sessionId);
+		expect(key).toBe("spent-access");
+
+		// When the remaining sibling hits a 429, markReached explains the org-policy-excluded sibling.
+		const mark = await auth.limits.markReached(provider, sessionId, {
+			credentialId: spentRow.id,
+			retryAfterMs: 30 * 60_000,
+			providerTimed: true,
+		});
+		expect(mark.switched).toBe(false);
+		expect(mark.poolUnavailableReason).toContain("All stored OAuth accounts for anthropic are unusable");
+		expect(mark.poolUnavailableReason).toContain(
+			`email:denied@example.test|org:denied-org rejected by org policy until ${new Date(orgUntil).toISOString()}`,
+		);
+		expect(mark.poolUnavailableReason).toContain("Re-run /login");
+
+		// rotate() after an org-policy denial on an unrestricted pool surfaces the same explanation.
+		const rotated = await auth.limits.rotate(provider, sessionId, {
+			apiKey: "denied-access",
+			error: ORG_DENIAL_BODY,
+			waitForSibling: false,
+		});
+		expect(rotated.switched).toBe(false);
+		expect(rotated.poolUnavailableReason).toContain("All stored OAuth accounts for anthropic are unusable");
+		expect(rotated.poolUnavailableReason).toContain(
+			"email:denied@example.test|org:denied-org rejected by org policy",
+		);
+	});
+
 	test("a generic Anthropic permission error does not quarantine the login", async () => {
 		await seed(["token"], "anthropic", () => ({ orgId: "org" }));
 		const key = await auth.keys.get("anthropic", "generic-permission");
