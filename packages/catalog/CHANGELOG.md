@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the SubQ provider (`/login subq` or `SUBQ_API_KEY`) with SubQ Savant 1.4 chat (OpenAI-compatible Completions, 4M context, mandatory low/high/max reasoning, fixed temperature) and SubQ Snap 1.3 decisions (TypeSafe System One at `/v1/systemone`). Docs: https://docs.subq.ai/
+
 ### Fixed
 
 - Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))
