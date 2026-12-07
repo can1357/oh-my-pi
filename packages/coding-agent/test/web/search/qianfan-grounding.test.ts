@@ -1,0 +1,144 @@
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import type { Api } from "@oh-my-pi/pi-ai";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+
+const KEY = "selected-provider-key";
+const storages: Array<{ close(): void }> = [];
+
+afterEach(() => {
+	setSystemTime();
+	for (const storage of storages.splice(0)) storage.close();
+});
+
+interface Seen {
+	url?: string;
+	headers?: Headers;
+	body?: Record<string, unknown>;
+}
+
+/** Search through `grounding` on a selected `provider` model whose fetch answers `reply`. */
+async function run(
+	grounding: WebSearchGrounding,
+	model: { provider: string; id: string; api: Api; baseUrl: string },
+	reply: unknown | (() => Response),
+	overrides: Partial<SearchParams> = {},
+) {
+	const authStorage = createInMemoryAuthStorage();
+	storages.push(authStorage);
+	authStorage.keys.setRuntime(model.provider, KEY);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+	const seen: Seen = {};
+	const fetch: FetchImpl = async (input, init) => {
+		seen.url = String(input);
+		seen.headers = new Headers(init?.headers);
+		seen.body = JSON.parse(String(init?.body));
+		return typeof reply === "function" ? (reply as () => Response)() : Response.json(reply);
+	};
+	const provider = await getGroundedSearchProvider(grounding);
+	const selected = buildModel({
+		...model,
+		name: model.id,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 16_384,
+	});
+	const result = provider.search({
+		query: "bun runtime release",
+		systemPrompt: "Use web search.",
+		authStorage,
+		modelRegistry,
+		model: selected,
+		fetch,
+		...overrides,
+	});
+	// Settle here so a rejection is never left unobserved between ticks.
+	const outcome = await result.then(
+		response => ({ response, error: undefined }),
+		(error: unknown) => ({ response: undefined, error }),
+	);
+	return { ...outcome, seen, available: provider.isAvailable(authStorage, selected) };
+}
+
+describe("Qianfan Baidu search grounding", () => {
+	const model = {
+		provider: "qianfan",
+		id: "deepseek-v3.2",
+		api: "openai-completions" as const,
+		baseUrl: "https://qianfan.example/v2",
+	};
+	// 20:00 UTC is already the next day on Baidu's UTC+8 clock.
+	const NOW = new Date("2026-03-10T20:00:00Z");
+
+	it("maps sites and recency into search_filter and keeps only web references", async () => {
+		// Request and `references` shape from Baidu's search API reference.
+		const reply = {
+			request_id: "req-1",
+			references: [
+				{
+					id: 1,
+					type: "web",
+					title: "天气",
+					url: "https://www.weather.com.cn/a.shtml",
+					content: "预报",
+					date: "2025-04-27 18:02:00",
+				},
+				{ id: 2, type: "image", title: "img", url: "https://img.example/x.png" },
+			],
+		};
+		setSystemTime(NOW);
+		const { response, seen } = await run("qianfan", model, reply, {
+			query: "天气 site:www.weather.com.cn after:2025-01-01",
+			numSearchResults: 5,
+		});
+
+		expect(seen.url).toBe("https://qianfan.example/v2/ai_search/web_search");
+		expect(seen.body).toEqual({
+			messages: [{ role: "user", content: "天气" }],
+			search_source: "baidu_search_v2",
+			resource_type_filter: [{ type: "web", top_k: 5 }],
+			search_filter: {
+				match: { site: ["www.weather.com.cn"] },
+				range: { page_time: { gte: "2025-01-01", lte: "2026-03-11" } },
+			},
+		});
+		expect(response).toMatchObject({
+			provider: "qianfan",
+			requestId: "req-1",
+			sources: [
+				{
+					title: "天气",
+					url: "https://www.weather.com.cn/a.shtml",
+					snippet: "预报",
+					publishedDate: "2025-04-27 18:02:00",
+				},
+			],
+		});
+	});
+
+	// Baidu ignores a `page_time` range unless both bounds are present.
+	it.each([
+		{ name: "recency", overrides: { recency: "day" as const }, range: { gte: "2026-03-09", lte: "2026-03-11" } },
+		{
+			name: "before:",
+			overrides: { query: "bun before:2024-01-01" },
+			range: { gte: "1970-01-01", lt: "2024-01-01" },
+		},
+	])("closes a one-sided $name window on both bounds", async ({ overrides, range }) => {
+		setSystemTime(NOW);
+		const { seen } = await run("qianfan", model, { references: [] }, overrides);
+		expect(seen.body?.search_filter).toEqual({ range: { page_time: range } });
+	});
+
+	it("surfaces an error object returned with HTTP 200", async () => {
+		const { error } = await run("qianfan", model, { code: 216003, message: "authentication error" });
+		expect(error).toMatchObject({ provider: "qianfan" });
+	});
+});
