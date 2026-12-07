@@ -31,13 +31,14 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(settings?: Settings) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
 	const steeringChips = () =>
 		agent.peekSteeringQueue().map(message => (message.role === "user" ? String(message.content) : ""));
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
+		...(settings ? { settings } : {}),
 		session: {
 			agent,
 			setUsageFallbackConfirmer: vi.fn(),
@@ -595,8 +596,8 @@ describe("ExtensionUiController tool approval", () => {
 	});
 
 	/** A harness steering on submit with one approval shown and its arming delay elapsed. */
-	function approving(extra: object = {}) {
-		const h = makeHarness();
+	function approving(extra: object = {}, settings?: Settings) {
+		const h = makeHarness(settings);
 		h.steerOnSubmit();
 		const pending = h.controller.showCollabAwareApproval({ ...prompt, ...extra });
 		now = 2_000;
@@ -611,6 +612,59 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await pending).toBe("session");
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
+	});
+
+	it.each([
+		["terminal", "default"],
+		["drawn", "strict"],
+	] as const)("keeps the %s caret on the draft with %s approval keys", async (caret, keys) => {
+		const { h, pending } = approving({}, Settings.isolated({ "tools.approvalKeys": keys }));
+		try {
+			h.composer.setCaret(caret);
+			h.term.type("ab");
+			const row = h.term.screen().findIndex(line => line.includes("ab"));
+			const start = h.term.screen()[row]!.indexOf("ab");
+			expect(h.term.cursor()).toEqual({ row, col: start + 2 });
+			expect(h.term.screen()[row]!.includes("ab▏")).toBe(caret === "drawn");
+			h.press("left");
+			expect(h.term.cursor()).toEqual({ row, col: start + 1 });
+			expect(h.term.rows()[row]!.includes("\x1b[7mb\x1b[27m")).toBe(caret === "drawn");
+			h.term.type("x");
+			h.press("enter");
+			if (keys === "strict") {
+				expect(h.steering()).toEqual([]);
+				expect(h.composer.text()).toBe("axb");
+				expect(h.term.cursor()).toEqual({ row, col: start + 2 });
+				h.press("ctrl+q");
+				expect(await pending).toBe("once");
+			} else {
+				expect(await pending).toBe("deny");
+				expect(h.steering()).toEqual(["axb"]);
+			}
+		} finally {
+			h.term.dispose();
+		}
+	});
+
+	it("hides the approval draft caret when focus leaves, and restores it when an overlay closes", async () => {
+		const { h, pending } = approving();
+		try {
+			h.term.type("draft");
+			const cursor = h.term.cursor();
+			expect(cursor).not.toBeNull();
+			const overlay = h.ctx.shell.overlays.show(() => new UiNode("text", { text: "Nested view" }));
+			h.term.render();
+			expect(h.term.cursor()).toBeNull();
+			overlay.close();
+			h.term.render();
+			expect(h.term.cursor()).toEqual(cursor);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			h.term.focus(null);
+			expect(h.term.cursor()).toBeNull();
+		} finally {
+			h.term.dispose();
+		}
 	});
 
 	it("steers with bracketed paste on Enter instead of approving the armed default", async () => {
