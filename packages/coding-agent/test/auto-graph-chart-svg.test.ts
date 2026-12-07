@@ -273,6 +273,80 @@ describe("scorecard", () => {
 	});
 });
 
+describe("horizontal chart layout", () => {
+	it.each([
+		{
+			kind: "diverging",
+			table: analyzeTable(
+				["Request", "Change (%)"],
+				[
+					["Fill the distal ridge notch and restore occlusal contacts", "+42.1 / +38.2 / +42.3 / +19.5%"],
+					["Align the buccal contour with the adjoining tooth", "**+64.6 / +25.8 / +32.5 / +41.4%**"],
+					["Broaden the lateral contact without changing the ridge", "−0.8 / −7.3 / −2.6 / −18.0%"],
+					["Extend the margins", "+3.0 / +3.3 / −2.5 / +1.9%"],
+				],
+			),
+		},
+		{
+			kind: "change",
+			table: analyzeTable(
+				["Scenario", "cango without the engine", "cango with the engine"],
+				[
+					["New worktree, as committed", "22.1 s", "21.5 s"],
+					["New worktree, three CARGO_MANIFEST_DIR uses replaced (in the copies only)", "2.4 s", "**1.75 s**"],
+					["No-op rebuild", "0.17–0.25 s", "0.21–0.33 s"],
+				],
+			),
+		},
+	])("keeps the $kind plot wide enough for readable ticks beside long names", ({ kind, table }) => {
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe(kind);
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const ticks = [
+			...svg.matchAll(/<text x="([\d.]+)"[^>]*font-size="11" text-anchor="middle"[^>]*>([-+−]?\d+%)<\/text>/g),
+		].map(([, x, label]) => {
+			// DejaVu Sans at 11px: digits ~7.0px, percent ~10.5px, plus/minus up to 9.3px.
+			const width = 7.04 * label!.replace(/\D/g, "").length + 10.56 + (/^[-+−]/.test(label!) ? 9.24 : 0);
+			return { x: Number(x), width, label };
+		});
+		expect(ticks.length).toBeGreaterThanOrEqual(3);
+		expect(ticks.some(tick => tick.label === "0%")).toBe(true);
+		expect(ticks.at(-1)!.x - ticks[0]!.x).toBeGreaterThanOrEqual(200);
+		for (const [at, tick] of ticks.entries()) {
+			const left = tick.x - tick.width / 2;
+			const right = tick.x + tick.width / 2;
+			expect(left).toBeGreaterThan(0);
+			expect(right).toBeLessThan(720);
+			if (at > 0) expect(left).toBeGreaterThan(ticks[at - 1]!.x + ticks[at - 1]!.width / 2 + 3);
+		}
+	});
+
+	it("keeps both series' written triplets inside the viewport", () => {
+		const table = analyzeTable(
+			["Cluster", "1 socket, reads/s", "4 sockets, reads/s"],
+			[
+				["8 processes", "421k / 419k / 419k", "392k / 397k / 393k"],
+				["1 process", "174k / 172k / 170k", "165k / 159k / 165k"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("paired");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const figures = [
+			...svg.matchAll(
+				/<text x="([\d.]+)"[^>]*>(<tspan [^>]+>[^<]+<\/tspan> · <tspan [^>]+>[^<]+<\/tspan>)<\/text>/g,
+			),
+		];
+		expect(figures).toHaveLength(2);
+		for (const [, at, runs] of figures) {
+			const content = runs!.replace(/<[^>]*>/g, "");
+			expect(content).toMatch(/^\d+k \/ \d+k \/ \d+k · \d+k \/ \d+k \/ \d+k$/);
+			// DejaVu Sans: each `...k` ~27.4px, ` / ` ~10.7px and ` · ` ~10.6px.
+			expect(Number(at) + 6 * 27.4 + 4 * 10.7 + 10.6).toBeLessThan(720);
+		}
+	});
+});
+
 describe("treemap", () => {
 	const disk = [
 		["target/", "18.2 GB"],
@@ -328,6 +402,33 @@ describe("treemap", () => {
 			}
 		}
 		if (total) expect(svg).toContain("Total: 57 GB");
+	});
+
+	it("keeps distinguishing path leaves on narrow tiles", () => {
+		const table = analyzeTable(
+			["Location", "Size"],
+			[
+				["~/.omp/agent/sessions", "64 GB"],
+				["OrbStack data", "44 GB"],
+				["~/.cey/db/blob", "31 GB"],
+				["~/.cache/dandy/vcpkg", "20 GB"],
+				["~/.omp/agent/cache", "18 GB"],
+				["~/.omp/agent/idbs", "14 GB"],
+				["~/Library/Caches/bazel", "9 GB"],
+				["~/Library/Developer/CoreSimulator", "9 GB"],
+				["~/.cache/dandy/build-sim", "7 GB"],
+				["Total", "216 GB"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("treemap");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const names = [...svg.matchAll(/<text x="([\d.]+)"[^>]*text-anchor="middle" font-weight="600">([^<]+)<\/text>/g)];
+		const bazel = names.find(([, , label]) => label === "bazel");
+		const simulator = names.find(([, , label]) => label!.startsWith("CoreSim"));
+		expect(bazel).toBeDefined();
+		expect(simulator).toBeDefined();
+		expect(bazel![1]).not.toBe(simulator![1]);
 	});
 
 	it("keeps a small share bar but gives many written shares a treemap", () => {

@@ -188,8 +188,12 @@ const BEST_WIDTH = 34;
 const FIGURE_SHARE = 0.48;
 /** Least share of an even small-multiples column its bars keep before `best` tags go, then factors ({@link barColumns}). */
 const MIN_BAR_SHARE = 0.4;
-/** Least plot width to leave when fitting labels or small-multiples columns. */
+/** Least plot width to leave in each column of a small-multiples chart. */
 const MIN_BAR_ROOM = 16;
+/** Room for several readable ticks on a full-width horizontal value axis. */
+const MIN_VALUE_PLOT = 200;
+/** The space on both sides of a signed plot is shared by the category names and the two figure columns. */
+const SIGNED_FIGURE_WIDTH = WIDTH / 4;
 /** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
 const FIGURE_GAP = 18;
 /** Share of a dense grouped chart's cells at zero from which their figures drop: the stub at the baseline says it. */
@@ -532,9 +536,10 @@ function drawBars(spec: ChartSpec): Layer {
 				),
 			);
 	// Single bars beside a reference row print their change from it (`49.5k · −52%`).
-	const referenced = kind === "bar" && spec.reference ? spec.reference : [];
+	const referenced = kind === "bar" && !!spec.reference?.length;
+	const factors = referenced ? referenceFactors(spec, series[0]!) : [];
 	const versus = (at: number) => {
-		const factor = referenced.length ? referenceFactors(spec, series[0]!)[at] : undefined;
+		const factor = factors[at];
 		return factor === undefined ? "" : factorText({ ...series[0]!.points[at]!, value: factor });
 	};
 	// A transition prints each row's move after its figures (`8 → 2  −6`), one style for every row.
@@ -550,56 +555,87 @@ function drawBars(spec: ChartSpec): Layer {
 					return `${ratio >= 10 ? Math.round(ratio).toLocaleString("en-US") : Number(ratio.toFixed(1))}×`;
 				})
 			: undefined;
-	const valueText = (at: number) =>
-		paired
-			? [pointText(series[0]!, at), pointText(series[1]!, at)]
-					.filter(Boolean)
-					.join(spec.transition ? " → " : " · ") +
-				(moves?.[at] ? `${MOVE_GAP}${moves[at]}` : "") +
-				(ratios?.[at] ? `${MOVE_GAP}${ratios[at]}` : "")
-			: single
-				? [pointText(series[0]!, at), versus(at)].filter(Boolean).join(" · ")
-				: "";
+	const pairs = paired
+		? categories.map((_, at) => {
+				const [a, b] = [series[0]!.points[at], series[1]!.points[at]];
+				const strong = a?.emphasis || b?.emphasis ? 600 : undefined;
+				const tone = spec.transition && a && b ? pairTone(series[0]!, series[1]!, a, b) : undefined;
+				return {
+					tone,
+					from: {
+						content: pointText(series[0]!, at),
+						fill: spec.transition ? "muted" : SERIES[0],
+						weight: spec.transition ? undefined : strong,
+					},
+					to: { content: pointText(series[1]!, at), fill: spec.transition ? "fg" : SERIES[1], weight: strong },
+					extra: {
+						content: moves?.[at] ?? ratios?.[at] ?? "",
+						fill: tone ?? (spec.transition ? "muted" : "fg"),
+						weight: tone || (!spec.transition && strong) ? 600 : undefined,
+					},
+				};
+			})
+		: [];
+	const figures = single
+		? categories.map((_, at) => [pointText(series[0]!, at), versus(at)].filter(Boolean).join(" · "))
+		: [];
+	const figureSize = (at: number) =>
+		TICK_SIZE * (series[0]!.points[at]?.emphasis || series[0]!.best === at ? SEMIBOLD_WIDTH : 1);
 	const widest = (labels: readonly string[], size: number) =>
 		Math.max(0, ...labels.map(label => measure(label, size)));
 	const callouts = calloutTexts(spec);
 	const calloutWidth = callouts.size ? widest([...callouts.values()], TICK_SIZE) * SEMIBOLD_WIDTH + 24 : 0;
 	// A diverging bar's figure sits past its end, away from zero: negative figures need room left of the plot.
 	const signed = (negative: boolean) =>
-		widest(
-			categories.map((_, at) => {
+		Math.max(
+			0,
+			...figures.map((label, at) => {
 				const point = series[0]!.points[at];
-				return point && point.value < 0 === negative ? valueText(at) : "";
+				return point && point.value < 0 === negative ? measure(label, figureSize(at)) : 0;
 			}),
-			TICK_SIZE,
 		);
-	const leftRoom = diverging && values.some(value => value < 0) ? signed(true) + 8 : 0;
 	// A best tag follows its figure: room for it where a series (or the row leaders) holds one.
 	const tagged =
 		series.some(entry => entry.best !== undefined) || spec.leaders?.some(lead => lead !== undefined) ? BEST_WIDTH : 0;
+	const strong = strongCategories(spec);
+	// A figure rail can grow to keep paired values whole, but neither it nor the row names can take the plot.
+	const figureBudget = WIDTH - 2 * PAD - LABEL_GAP - MIN_VALUE_PLOT - calloutWidth - tagged;
+	const pairLimit = paired
+		? Math.min(
+				figureBudget,
+				Math.max(MIN_PAIR_LIMIT, (WIDTH - 2 * PAD - labelColumnWidth(spec) - LABEL_GAP) * FIGURE_SHARE),
+			)
+		: 0;
+	const divider = spec.transition ? " → " : " · ";
+	const pairWidth = (pair: (typeof pairs)[number]) =>
+		figureRunWidth(pair.from) +
+		(pair.from.content && pair.to.content ? measure(divider, TICK_SIZE) : 0) +
+		figureRunWidth(pair.to) +
+		(pair.extra.content ? figureRunWidth(pair.extra) + measure(MOVE_GAP, TICK_SIZE) : 0);
+	const signedLimit = Math.min(SIGNED_FIGURE_WIDTH, figureBudget / 2);
+	const leftRoom = diverging && values.some(value => value < 0) ? Math.min(signedLimit, signed(true) + 8) : 0;
 	const valueWidth =
 		(diverging
-			? signed(false) + 8
-			: grouped
-				? widest(
-						series.flatMap(entry => entry.points.map(point => clip(point?.text ?? "", 12))),
-						10,
-					) + 6
-				: Math.min(
-						// A transition's move closes its figures (`243–424 ms → 3154–3648 ms  13× more`); long ones
-						// take up to {@link FIGURE_SHARE} of the room right of the labels before the start figure clips.
-						moves
-							? Math.max(MAX_MOVE_COLUMN, (WIDTH - 2 * PAD - labelColumnWidth(spec) - LABEL_GAP) * FIGURE_SHARE)
-							: 180,
-						widest(
-							categories.map((_, at) => valueText(at)),
-							TICK_SIZE,
-						) + 8,
-					)) + (paired ? 0 : tagged);
-	const strong = strongCategories(spec);
+			? Math.min(signedLimit, signed(false) + 10)
+			: paired
+				? Math.min(pairLimit, Math.ceil(Math.max(0, ...pairs.map(pairWidth))) + 9)
+				: grouped
+					? widest(
+							series.flatMap(entry => entry.points.map(point => clip(point?.text ?? "", 12))),
+							10,
+						) + 6
+					: Math.min(180, Math.max(0, ...figures.map((label, at) => measure(label, figureSize(at)))) + 10)) +
+		tagged;
 	const right = WIDTH - PAD - valueWidth - calloutWidth;
-	const labels = categoryLayout(spec, strong, right - PAD - LABEL_GAP - leftRoom - MIN_BAR_ROOM);
+	const labels = valueCategoryLayout(spec, strong, right, leftRoom);
 	const left = PAD + labels.width + LABEL_GAP + leftRoom;
+	const signedFigures = !diverging
+		? undefined
+		: figures.map((label, at) => {
+				const room = (series[0]!.points[at]?.value ?? 0) < 0 ? leftRoom - 6 : valueWidth - tagged - 10;
+				const size = figureSize(at);
+				return measure(label, size) <= room ? [label] : wrapLabel(label, room, size, fitCategoryText);
+			});
 	// Signed changes beside one far larger (`−$158k` beside ±$7k): the axis ends past the rest, the outlier's
 	// bar runs to that end through a break and keeps its figure.
 	const tier = diverging ? outlierTier(values.map(Math.abs), Number.POSITIVE_INFINITY) : undefined;
@@ -615,7 +651,7 @@ function drawBars(spec: ChartSpec): Layer {
 	});
 	const scale: Scale = tier ? { ...axis, at: value => axis.at(clamp(value)) } : axis;
 	const { row, bar: barHeight, step } = barMetrics(categories.length, grouped ? series.length : 1);
-	const rowHeight = labelRow(spec, row);
+	const rowHeight = labelRow(spec, signedFigures?.some(lines => lines.length > 1) ? Math.max(row, 26) : row);
 
 	const parts: string[] = [];
 	const references = referenceMarks(spec);
@@ -630,7 +666,7 @@ function drawBars(spec: ChartSpec): Layer {
 	parts.push(referenceLines(references, scale, left, right, gridTop, gridBottom));
 
 	const zero = scale.log ? left : scale.at(0);
-	const reference = referenced.length ? referenceRules(spec, series[0]!, tops, rowHeight, scale.at) : undefined;
+	const reference = referenced ? referenceRules(spec, series[0]!, tops, rowHeight, scale.at) : undefined;
 	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
 	const estimates = series.map(estimatedPoints);
 	// In a dense grouped chart where zeros are common ({@link ZERO_QUIET}), a zero is its stub alone: twenty `0`
@@ -658,8 +694,8 @@ function drawBars(spec: ChartSpec): Layer {
 			// A range (`5.7–9.6 ms`) draws as a capsule over its span; the connector joins the spans' middles.
 			const center = (point: ChartPoint) => (scale.at(point.value) + scale.at(point.upper ?? point.value)) / 2;
 			// A transition its measure's polarity calls better or worse takes that color at its end.
-			const tone = spec.transition && a && b ? pairTone(series[0]!, series[1]!, a, b) : undefined;
-			const end = tone ?? (toned ? "muted" : SERIES[0]);
+			const pair = pairs[at]!;
+			const end = pair.tone ?? (toned ? "muted" : SERIES[0]);
 			if (a && b) {
 				const [from, to] = [center(a), center(b)];
 				// A transition's connector is solid in its end's color, so its length reads as the move.
@@ -687,42 +723,12 @@ function drawBars(spec: ChartSpec): Layer {
 				);
 			if (b) parts.push(mark(scale, b, middle, radius, spec.transition ? end : SERIES[1], 1));
 			if (a && spec.transition && still) parts.push(ring(center(a), middle, radius + 2.5, "muted"));
-			const strongPair = a?.emphasis || b?.emphasis;
-			const from = pointText(series[0]!, at);
-			const to = pointText(series[1]!, at);
-			if (spec.transition && from && to) {
-				// The end figure and the move always show; a start too long for what they leave gives way first.
-				const move = moves?.[at];
-				const kept = measure(`${to}${move ? `${MOVE_GAP}${move}` : ""}`, TICK_SIZE) * SEMIBOLD_WIDTH;
-				const room = valueWidth - 8 - kept - measure(" → ", TICK_SIZE);
-				const fits = measure(valueText(at), TICK_SIZE) + 8 <= valueWidth;
-				const head = `${fits ? from : fitText(from, room, TICK_SIZE)} → `;
-				const tail = right + 8 + measure(head, TICK_SIZE);
-				parts.push(text(right + 8, middle, head, { size: TICK_SIZE, fill: "muted" }));
-				parts.push(text(tail, middle, to, { size: TICK_SIZE, fill: "fg", weight: strongPair ? 600 : undefined }));
-				if (move)
-					parts.push(
-						text(tail + measure(`${to}${MOVE_GAP}`, TICK_SIZE), middle, move, {
-							size: TICK_SIZE,
-							fill: tone ?? "muted",
-							weight: tone ? 600 : undefined,
-						}),
-					);
-			} else {
-				// Each figure in its dot's color ties it to its series without a trip to the legend.
-				// A transition missing its end prints its start muted, as its ring is drawn.
-				const runs: TextRun[] = from ? [{ content: from, fill: spec.transition ? "muted" : SERIES[0] }] : [];
-				if (to) runs.push(...(from ? [{ content: " · " }] : []), { content: to, fill: SERIES[1] });
-				// An en space: runs share one text element, where plain spaces collapse.
-				if (ratios?.[at]) runs.push({ content: `\u2002${ratios[at]}`, fill: "fg" });
-				parts.push(
-					text(right + 8, middle, runs, {
-						size: TICK_SIZE,
-						fill: "muted",
-						weight: strongPair ? 600 : undefined,
-					}),
-				);
-			}
+			parts.push(
+				text(right + 8, middle, fitPairFigures(pair.from, pair.to, pair.extra, divider, valueWidth - 8), {
+					size: TICK_SIZE,
+					fill: "muted",
+				}),
+			);
 			return;
 		}
 		series.forEach((entry, index) => {
@@ -803,21 +809,33 @@ function drawBars(spec: ChartSpec): Layer {
 				point.upper === undefined ? 0 : scale.at(point.upper),
 				point.error ? scale.at(point.value + point.error) : 0,
 			);
-			const label = valueText(at);
+			const label = figures[at]!;
 			const best = series[0]!.best === at;
 			const style = {
 				size: TICK_SIZE,
 				fill: point.emphasis || best ? "fg" : "muted",
 				weight: point.emphasis || best ? 600 : undefined,
 			} as const;
-			if (diverging && point.value < 0)
-				parts.push(text(scale.at(point.value) - 6, middle, label, { ...style, anchor: "end" }));
-			else {
-				// Clear the dot a log axis draws instead of a bar, and the group's reference rule.
-				const x = tracks ? right + 8 : Math.max(end, zero, reference?.at[at] ?? zero) + (scale.log ? 10 : 6);
-				parts.push(text(x, middle, label, style));
-				if (best) parts.push(bestTag(x + measure(label, TICK_SIZE) * SEMIBOLD_WIDTH + 6, middle, TICK_SIZE));
+			const negative = diverging && point.value < 0;
+			// Clear the dot a log axis draws instead of a bar, and the group's reference rule.
+			const x = negative
+				? scale.at(point.value) - 6
+				: tracks
+					? right + 8
+					: Math.max(end, zero, reference?.at[at] ?? zero) + (scale.log ? 10 : 6);
+			const lines = signedFigures?.[at] ?? [fitCategoryText(label, right + valueWidth - tagged - x, figureSize(at))];
+			for (const [index, line] of lines.entries()) {
+				parts.push(
+					text(x, middle + (index - (lines.length - 1) / 2) * 12, line, {
+						...style,
+						anchor: negative ? "end" : undefined,
+					}),
+				);
 			}
+			if (best && !negative)
+				parts.push(
+					bestTag(x + Math.max(...lines.map(line => measure(line, figureSize(at)))) + 6, middle, TICK_SIZE),
+				);
 		}
 	});
 	if (diverging && !scale.log) parts.push(line(zero, gridTop - 4, zero, gridBottom + 4, "fg", 1.25, 0.6));
@@ -826,12 +844,12 @@ function drawBars(spec: ChartSpec): Layer {
 		const middle = tops[at]! + rowHeight / 2;
 		const point = series[0]!.points[at];
 		const reach = paired
-			? right + 8 + measure(valueText(at), TICK_SIZE)
+			? right + Math.min(valueWidth, pairWidth(pairs[at]!) + 8)
 			: point && single && !tracks
 				? Math.max(scale.at(point.value), zero, reference?.at[at] ?? zero) +
 					(scale.log ? 10 : 6) +
-					measure(valueText(at), TICK_SIZE)
-				: right + 8 + (single ? measure(valueText(at), TICK_SIZE) : 0);
+					measure(figures[at]!, figureSize(at))
+				: right + 8 + (single ? measure(figures[at]!, figureSize(at)) : 0);
 		parts.push(callout(reach + 6, middle, WIDTH - PAD - calloutWidth + 18, note));
 	}
 	// A toned end is keyed by the colors its dots take (better, worse, unmoved), not one the chart never draws.
@@ -998,14 +1016,14 @@ function drawDots(spec: ChartSpec): Layer {
 		for (const item of present.toSorted((a, b) => rank(a) - rank(b))) {
 			const label = figureOf(item.point);
 			const x = (scale.at(item.point.value) + scale.at(item.point.upper ?? item.point.value)) / 2;
-			const half = measure(label, 10) / 2 + 2;
+			const strong = rank(item) === 0;
+			const half = measure(label, 10 * (strong ? SEMIBOLD_WIDTH : 1)) / 2 + 2;
 			const from = Math.max(left - 6, Math.min(x - half, WIDTH - PAD - 2 * half));
 			const level = [-1, 1].find(level =>
 				taken.every(box => box.level !== level || box.to <= from || box.from >= from + 2 * half),
 			);
 			if (level === undefined) continue;
 			taken.push({ from, to: from + 2 * half, level });
-			const strong = rank(item) === 0;
 			const tone = spec.baseline
 				? moveTone(item.entry.polarity ?? spec.categoryPolarity?.[at], item.point.value)
 				: undefined;
@@ -1096,9 +1114,11 @@ function drawRange(spec: ChartSpec): Layer {
 	// A lone series beside reference rows (`Current: 2000px PNG`) reads as factors of them, as single bars do.
 	const referenced = (spec.reference?.length ?? 0) > 0 && bands.some(members => members.length === 1);
 	const factorWidth = bands.some(paired) || referenced ? 84 : 0;
-	const left = PAD + labelColumnWidth(spec) + 10;
-	const right = WIDTH - PAD - figureWidth - 8 - factorWidth;
+	const figureEdge = WIDTH - PAD - factorWidth;
+	const right = figureEdge - Math.min(WIDTH / 2, figureWidth) - 8;
 	const strong = strongCategories(spec);
+	const labels = valueCategoryLayout(spec, strong, right);
+	const left = PAD + labels.width + LABEL_GAP;
 	// A bolded estimate (`**≈ $6,700**`) singles its row out as a bolded interval would.
 	const bold = (index: number, at: number) =>
 		Boolean(series[index]!.points[at]?.emphasis || (index === 0 && estimate?.points[at]?.emphasis));
@@ -1137,7 +1157,7 @@ function drawRange(spec: ChartSpec): Layer {
 		const bottom = tops.at(-1)!;
 		for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 		parts.push(drawValueAxis(scale, entries[0]!, y, bottom));
-		parts.push(categoryLabels(spec, tops, rowHeight, strong));
+		parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 		parts.push(referenceLines(marks, scale, left, right, y, bottom));
 		// A pair's factor, first to second by midpoints (peers read it as a ratio, a transition as a move);
 		// a lone series' factor of its group's reference row.
@@ -1194,15 +1214,23 @@ function drawRange(spec: ChartSpec): Layer {
 				}
 				const end = Math.max(to, from + bar / 2) + 6;
 				const own = pointText(entry, at);
-				const head = central ? `${central.text} · ` : "";
 				const size = members.length > 1 && step < 12 ? 10 : TICK_SIZE;
+				const head = central
+					? fitCategoryText(`${central.text} · `, (figureEdge - end) / 2, size * SEMIBOLD_WIDTH)
+					: "";
+				const ownX = end + measure(head, size) * SEMIBOLD_WIDTH;
 				if (head) parts.push(text(end, centre, head, { size, fill: "fg", weight: 600 }));
 				parts.push(
-					text(end + (head ? measure(head, size) * SEMIBOLD_WIDTH : 0), centre, own, {
-						size,
-						fill: point.emphasis ? "fg" : "muted",
-						weight: point.emphasis ? 600 : undefined,
-					}),
+					text(
+						ownX,
+						centre,
+						fitCategoryText(own, figureEdge - ownX, size * (point.emphasis ? SEMIBOLD_WIDTH : 1)),
+						{
+							size,
+							fill: point.emphasis ? "fg" : "muted",
+							weight: point.emphasis ? 600 : undefined,
+						},
+					),
 				);
 			});
 			const factor = factors[at];
@@ -1239,7 +1267,7 @@ function drawRange(spec: ChartSpec): Layer {
 			? []
 			: series.map((entry, index) => ({ name: entry.name, color: color(index) }));
 	if (estimate) legend.unshift({ name: estimate.name, color: "fg" });
-	return { height: y - (titled ? 12 : 0), body: parts.join(""), legend, notes };
+	return { height: y - (titled ? 12 : 0), body: parts.join(""), legend, notes, labelWidth: labels.width };
 }
 
 /** The reference annotations of `spec` (a stated budget, price or 1×). */
@@ -1308,8 +1336,10 @@ function drawLadder(spec: ChartSpec): Layer {
 		0,
 		...ladders.flatMap(ladder => categories.map((_, at) => measure(figures(ladder.series, at), 10))),
 	);
-	const left = PAD + labelColumnWidth(spec) + 10;
 	const right = WIDTH - PAD - figureWidth - 12;
+	const strong = strongCategories(spec);
+	const labels = valueCategoryLayout(spec, strong, right);
+	const left = PAD + labels.width + LABEL_GAP;
 	const scale = spanScale(values, left, right, [], series[0]!.dim, tickUnit(series[0]!, values));
 	const stacked = ladders.length > 1;
 	const metrics = barMetrics(categories.length, ladders.length);
@@ -1336,8 +1366,7 @@ function drawLadder(spec: ChartSpec): Layer {
 	const top = 14;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
-	const strong = strongCategories(spec);
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 	// Before and after (`Baseline` | `Final`): the start recedes in muted, the lead color passes to the end.
 	const colorOf = (slot: number) =>
 		spec.transition ? (slot === 0 ? "muted" : SERIES[(slot - 1) % SERIES.length]!) : SERIES[slot % SERIES.length]!;
@@ -1664,12 +1693,45 @@ function stackBands(spec: ChartSpec, ends: readonly number[]): StackBand[] {
 
 // ── Moves: how far and which way a value went ────────────────────────────────
 
-/** Space between a transition's figures and its move (`8 → 2  −6`). */
-const MOVE_GAP = "  ";
+/** A non-collapsing space between a paired row's figures and its move or ratio. */
+const MOVE_GAP = "\u2002";
 /** Opacity of a transition's connector under its end dot. */
 const MOVE_OPACITY = 0.55;
-/** Widest figures column of a transition (`from → to  move`). */
-const MAX_MOVE_COLUMN = 250;
+/** Least limit on a paired figure column, even when the row names take their maximum share. */
+const MIN_PAIR_LIMIT = 250;
+/** Width of a paired figure, including the text run's own emphasis. */
+function figureRunWidth(run: TextRun): number {
+	return measure(run.content, TICK_SIZE * (run.weight ? SEMIBOLD_WIDTH : 1));
+}
+
+/** Fit paired figures together with their move: the end gets first claim on room in a transition. */
+function fitPairFigures(from: TextRun, to: TextRun, extra: TextRun, divider: string, width: number): TextRun[] {
+	const between = from.content && to.content ? divider : "";
+	const tail = extra.content ? MOVE_GAP : "";
+	const fit = (run: TextRun, width: number) => ({
+		...run,
+		content: fitCategoryText(run.content, width, TICK_SIZE * (run.weight ? SEMIBOLD_WIDTH : 1)),
+	});
+	if (figureRunWidth(extra) > width - measure(between + tail, TICK_SIZE))
+		extra = fit(extra, width - measure(between + tail, TICK_SIZE));
+	const room = width - measure(between + tail, TICK_SIZE) - figureRunWidth(extra);
+	const first = figureRunWidth(from);
+	const last = figureRunWidth(to);
+	if (first + last > room) {
+		const share = divider === " → " ? Math.min(first, TICK_SIZE * 3) : room / 2;
+		const firstRoom = Math.max(room - last, Math.min(first, share));
+		from = fit(from, firstRoom);
+		to = fit(to, room - figureRunWidth(from));
+	}
+	return [
+		from,
+		{ content: from.content && to.content ? between : "" },
+		to,
+		{ content: extra.content ? tail : "" },
+		extra,
+	];
+}
+
 /** Factor from which a chart writes its moves as factors (`155× less`) rather than percents. */
 const FACTOR_MOVE = 10;
 /** Whole counts below this move by differences (`8 → 2` is −6) rather than percents. */
@@ -1835,8 +1897,10 @@ function drawBullet(spec: ChartSpec): Layer {
 	};
 	const shareWidth = Math.max(0, ...categories.map((_, at) => measure(shareText(at), TICK_SIZE) * SEMIBOLD_WIDTH));
 	const figureWidth = Math.min(220, Math.max(0, ...categories.map((_, at) => measure(figure(at), TICK_SIZE))));
-	const left = PAD + labelColumnWidth(spec) + 10;
 	const right = WIDTH - PAD - figureWidth - 10 - (shareWidth ? shareWidth + 8 : 0);
+	const strong = strongCategories(spec);
+	const labels = valueCategoryLayout(spec, strong, right);
+	const left = PAD + labels.width + LABEL_GAP;
 	const ends = categories.flatMap((_, at) => {
 		const point = entry.points[at];
 		if (!point || !targets[at]) return [];
@@ -1856,9 +1920,8 @@ function drawBullet(spec: ChartSpec): Layer {
 	const estimates = estimatedPoints(entry);
 	const top = 16;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
-	const strong = strongCategories(spec);
 	parts.push(drawValueAxis(scale, shared ? entry : { ...entry, dim: "percent", unit: "" }, top, bottom));
-	parts.push(categoryLabels(spec, tops, rowHeight, strong));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 	const rule = shared ? `${first.text} ${word}` : word;
 	parts.push(referenceLines([{ kind: "reference", value: goal, label: rule }], scale, left, right, top, bottom));
 	const emphasized = entry.points.some(point => point?.emphasis);
@@ -1997,9 +2060,9 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	// The total's row sets semibold.
 	const strong = strongCategories(spec);
 	strong.add(categories.length);
-	const labels = categoryLayout(view, strong);
-	const left = PAD + labels.width + LABEL_GAP;
 	const right = WIDTH - PAD - valueWidth;
+	const labels = valueCategoryLayout(view, strong, right);
+	const left = PAD + labels.width + LABEL_GAP;
 	const scale = valueScale(
 		[0, ...starts, ...ends, total.point.value, ...references.map(mark => mark.value)],
 		left,
@@ -3203,8 +3266,6 @@ function drawPanels(spec: ChartSpec): Layer {
 
 /** Factor within which every move of a `change` reads as a percent on a linear axis (−67% … +200%). */
 const PERCENT_REACH = 3;
-/** Least room between two factor tick labels (`3× less`, `1×`). */
-const FACTOR_TICK_GAP = 56;
 /** Least reach of a percent axis (in percent) toward each side its moves take, so a few percent never fill it. */
 const MIN_PERCENT_REACH = 10;
 
@@ -3240,16 +3301,20 @@ function drawChange(spec: ChartSpec): Layer {
 		const point = series[0]!.points[at];
 		return single && point ? factorMove(point.value, style) : "";
 	});
-	const factorWidth = Math.max(0, ...factors.map(label => measure(label, TICK_SIZE)));
+	const factorWidth = Math.max(
+		0,
+		...factors.map((label, at) => measure(label, TICK_SIZE * (series[0]!.points[at]?.emphasis ? SEMIBOLD_WIDTH : 1))),
+	);
 	const figures = categories.map((_, at) => (single ? (series[0]!.points[at]?.text ?? "") : ""));
 	const figureWidth = Math.max(0, ...figures.map(label => measure(label, TICK_SIZE)));
-	const labelWidth = labelColumnWidth(spec);
-	// Long figures (`0.138 / 0.537 → 0.057 / 0.154`) take up to {@link FIGURE_SHARE} of the room right of the labels.
+	const strong = strongCategories(spec);
+	// Long figures can use up to 280 units even beside wide row labels, which yield space to the plot first.
 	const valueWidth = single
-		? Math.min(Math.max(280, (WIDTH - 2 * PAD - labelWidth - 10) * FIGURE_SHARE), factorWidth + 10 + figureWidth) + 8
+		? Math.min(280, factorWidth + 10 + figureWidth) + 8
 		: Math.max(0, ...points.map(point => measure(factorMove(point.value, style), 10))) + 8;
-	const left = PAD + labelWidth + 10;
 	const right = WIDTH - PAD - valueWidth;
+	const labels = valueCategoryLayout(spec, strong, right);
+	const left = PAD + labels.width + LABEL_GAP;
 	const metrics = barMetrics(categories.length, series.length);
 	const rowHeight = labelRow(spec, metrics.row);
 	const barHeight = metrics.bar;
@@ -3274,19 +3339,18 @@ function drawChange(spec: ChartSpec): Layer {
 	} else {
 		const at = (log: number) => left + ((log - low) / (high - low)) * (right - left);
 		x = factor => at(factor > 0 ? Math.log10(factor) : low);
-		const decade = (right - left) / (high - low);
-		const logs = [0];
-		for (const end of [low, high]) if (Math.abs(end) * decade >= FACTOR_TICK_GAP) logs.push(end);
-		for (let power = Math.ceil(low); power <= Math.floor(high); power++) {
-			if (logs.every(tick => Math.abs(power - tick) * decade >= FACTOR_TICK_GAP)) logs.push(power);
-		}
+		const logs = new Set([0, low, high]);
+		for (let power = Math.ceil(low); power <= Math.floor(high); power++) logs.add(power);
 		for (const log of logs)
 			ticks.set(10 ** log, log === 0 ? "1×" : `${compactFactor(10 ** Math.abs(log))}× ${log < 0 ? "less" : "more"}`);
 	}
-	for (const [tick, label] of ticks) {
-		parts.push(rule(x(tick), top, x(tick), gridBottom));
-		parts.push(text(x(tick), gridBottom + 12, label, { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
-	}
+	parts.push(
+		drawHorizontalAxis(
+			Array.from(ticks, ([tick, label]) => ({ x: x(tick), label, baseline: tick === 1 })),
+			top,
+			gridBottom,
+		),
+	);
 	// Neutral bars share one color; beside toned ones they step back.
 	const toned = categories.some((_, row) =>
 		series.some(entry => {
@@ -3297,7 +3361,7 @@ function drawChange(spec: ChartSpec): Layer {
 
 	const emphasized = points.some(point => point.emphasis);
 	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 	categories.forEach((_, row) => {
 		const rowTop = tops[row]!;
 		const middle = rowTop + rowHeight / 2;
@@ -3324,14 +3388,19 @@ function drawChange(spec: ChartSpec): Layer {
 		});
 		if (single) {
 			const point = series[0]!.points[row];
-			const strong = point?.emphasis ? 600 : undefined;
+			const weight = point?.emphasis ? 600 : undefined;
 			const tone = point ? moveTone(spec.categoryPolarity?.[row] ?? series[0]!.polarity, point.value) : undefined;
-			parts.push(text(right + 8, middle, factors[row]!, { size: TICK_SIZE, fill: tone ?? "fg", weight: strong }));
+			parts.push(text(right + 8, middle, factors[row]!, { size: TICK_SIZE, fill: tone ?? "fg", weight }));
 			parts.push(
-				text(right + 18 + factorWidth, middle, fitText(figures[row]!, valueWidth - 17 - factorWidth, TICK_SIZE), {
-					size: TICK_SIZE,
-					fill: "muted",
-				}),
+				text(
+					right + 18 + factorWidth,
+					middle,
+					fitCategoryText(figures[row]!, valueWidth - 18 - factorWidth, TICK_SIZE),
+					{
+						size: TICK_SIZE,
+						fill: "muted",
+					},
+				),
 			);
 		}
 	});
@@ -3804,6 +3873,7 @@ function drawTreemap(spec: ChartSpec): Layer {
 
 	const marks: string[] = [];
 	const labels: string[] = [];
+	const shown = new Set(tiles.map(tile => tile.name));
 	let x = PAD;
 	let y = 0;
 	let hue = 0;
@@ -3835,7 +3905,7 @@ function drawTreemap(spec: ChartSpec): Layer {
 			const color = isRemainder(tile.name) ? "border" : SERIES[hue++ % SERIES.length]!;
 			marks.push(rect(tx, ty, w, h, color, 1, 4));
 			const share = percentText((tile.point.value / total) * 100);
-			labels.push(treemapLabel(tile, share, entry.dim === "percent", tx, ty, w, h, color));
+			labels.push(treemapLabel(tile, share, entry.dim === "percent", tx, ty, w, h, color, shown));
 			offset += length;
 		}
 		if (across) y += breadth;
@@ -3857,6 +3927,7 @@ function treemapLabel(
 	width: number,
 	height: number,
 	color: string,
+	shown: Set<string>,
 ): string {
 	const { name, point } = tile;
 	const write = color === "border" ? text : ink;
@@ -3869,14 +3940,40 @@ function treemapLabel(
 	const room = width - 6;
 	if (height < 18 || room <= 0) return "";
 	const size = TICK_SIZE * SEMIBOLD_WIDTH;
-	const short = fitText(name, room, size);
+	const short = treemapName(name, room, size, shown);
 	const value = [figure, point.text, share].find(candidate => measure(candidate, TICK_SIZE) <= room);
 	const two = height >= 36 && value;
 	const style: TextStyle = { fill: "fg", size: TICK_SIZE, anchor: "middle" };
 	const cx = x + width / 2;
-	const label =
-		measure(short, size) <= room ? write(cx, y + (two ? 15 : height / 2), short, { ...style, weight: 600 }) : "";
+	const label = write(cx, y + (two ? 15 : height / 2), short, { ...style, weight: 600 });
 	return two ? label + write(cx, y + 29, value, style) : label;
+}
+
+/** Paths identify a tile by its last segment; elide the middle if the leaf alone cannot distinguish it. */
+function treemapName(name: string, room: number, size: number, shown: Set<string>): string {
+	if (measure(name, size) <= room) return name;
+	// A slash separated by spaces (e.g. `Xcode / simulators`) is prose, not a path.
+	if (!/^(?:~\/|\/|\.{1,2}\/|[A-Za-z]:[\\/])|^[^\s/\\]+(?:[/\\][^\s/\\]+)+[/\\]?$/.test(name))
+		return fitCategoryText(name, room, size);
+
+	const parts = name.split(/[\\/]/).filter(Boolean);
+	const leaf = parts.at(-1) ?? name;
+	const take = (candidate: string): boolean => {
+		if (!candidate || candidate === "…" || shown.has(candidate) || measure(candidate, size) > room) return false;
+		shown.add(candidate);
+		return true;
+	};
+	const short = fitCategoryText(leaf, room, size);
+	if (take(short)) return short;
+	for (let at = parts.length - 2; at >= 0; at--) {
+		const tail = parts.slice(at).join("/");
+		if (take(tail)) return tail;
+		for (let chars = Math.min(tail.length - 1, Math.ceil(room / (size * 0.28))); chars >= 3; chars--) {
+			const both = clipMiddle(tail, chars);
+			if (take(both)) return both;
+		}
+	}
+	return "";
 }
 
 // ── Line over an ordered axis ────────────────────────────────────────────────
@@ -4639,22 +4736,51 @@ function stepTicks(first: number, last: number, step: number): number[] {
 
 /** Gridlines and tick labels under a horizontal value axis; zero, where bars start, draws as a firmer baseline. */
 function drawValueAxis(scale: Scale, series: ChartSeries, top: number, bottom: number): string {
-	const parts: string[] = [];
 	const format = tickFormat(scale, series);
-	for (const tick of scale.ticks) {
-		const x = scale.at(tick);
-		parts.push(tick === 0 && !scale.log ? line(x, top, x, bottom, "border", 1) : rule(x, top, x, bottom));
+	const cut = scale.cut ? (scale.cut.start + scale.cut.end) / 2 : undefined;
+	const ticks = scale.ticks.map(tick => ({
+		x: scale.at(tick),
 		// The break mark stands where the first segment's last label would.
-		if (tick === scale.cut?.below) continue;
-		parts.push(
-			text(x, bottom + 12, format(tick), {
-				size: TICK_SIZE,
-				fill: "muted",
-				anchor: "middle",
-			}),
-		);
+		label: tick === scale.cut?.below ? "" : format(tick),
+		baseline: tick === 0 && !scale.log,
+	}));
+	return drawHorizontalAxis(ticks, top, bottom, cut);
+}
+
+/** A horizontal tick and the label centred over its rule. */
+interface HorizontalTick {
+	readonly x: number;
+	readonly label: string;
+	readonly baseline: boolean;
+}
+
+/** Keep the baseline and both ends where possible, then as many intermediate ticks as their widths allow. */
+function drawHorizontalAxis(ticks: HorizontalTick[], top: number, bottom: number, cut?: number): string {
+	ticks.sort((a, b) => a.x - b.x);
+	const taken = cut === undefined ? [] : [{ left: cut - 6, right: cut + 6 }];
+	const labelled = new Set<HorizontalTick>();
+	const place = (tick: HorizontalTick | undefined) => {
+		if (!tick?.label || labelled.has(tick)) return;
+		const half = measure(tick.label, TICK_SIZE) / 2;
+		const left = tick.x - half;
+		const right = tick.x + half;
+		if (left < 1 || right > WIDTH - 1 || taken.some(box => left < box.right + 6 && right > box.left - 6)) return;
+		taken.push({ left, right });
+		labelled.add(tick);
+	};
+	place(ticks.find(tick => tick.baseline));
+	place(ticks[0]);
+	place(ticks.at(-1));
+	for (const tick of ticks) place(tick);
+
+	const parts: string[] = [];
+	for (const tick of ticks) {
+		if (tick.baseline) parts.push(line(tick.x, top, tick.x, bottom, "border", 1));
+		else if (!tick.label || labelled.has(tick)) parts.push(rule(tick.x, top, tick.x, bottom));
+		if (labelled.has(tick))
+			parts.push(text(tick.x, bottom + 12, tick.label, { size: TICK_SIZE, fill: "muted", anchor: "middle" }));
 	}
-	if (scale.cut) parts.push(breakMark((scale.cut.start + scale.cut.end) / 2, bottom + 12, 5, "muted"));
+	if (cut !== undefined) parts.push(breakMark(cut, bottom + 12, 5, "muted"));
 	return parts.join("");
 }
 
@@ -5086,8 +5212,19 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 	return { width, lines, heads, badges, memberOffset };
 }
 
+/** Fit the category column into the space left by the figures and the minimum full-width value plot. */
+function valueCategoryLayout(
+	spec: ChartSpec,
+	strong: ReadonlySet<number>,
+	right: number,
+	leftRoom = 0,
+): CategoryLayout {
+	return categoryLayout(spec, strong, right - PAD - LABEL_GAP - leftRoom - MIN_VALUE_PLOT);
+}
+
 /** Fit a label, omitting it if its column cannot even fit an ellipsis. */
 function fitCategoryText(name: string, width: number, size: number): string {
+	if (width <= 0) return "";
 	const fitted = fitText(name, width, size);
 	return measure(fitted, size) <= width ? fitted : width >= size ? "…" : "";
 }
