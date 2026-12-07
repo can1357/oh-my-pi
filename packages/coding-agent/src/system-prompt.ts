@@ -676,6 +676,14 @@ export interface BuildSystemPromptResult {
 	toolCommandCatalogNames?: readonly string[];
 	/** Rendered `toolInventory` text when block 0 carries it; undefined when omitted. */
 	inlinedToolInventory?: string;
+	/**
+	 * Publishes state the prompt was built from, once the prompt is committed.
+	 *
+	 * The memory block is recorded in the session transcript only here: a prompt
+	 * that was built but never committed must not leave a memory snapshot behind
+	 * that a resumed session would restore.
+	 */
+	commit?: () => void;
 }
 
 type SourceIdentity = Pick<SystemPromptSource, "id" | "kind" | "label" | "path">;
