@@ -1564,7 +1564,7 @@ function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; ch
 // Validation issue → coercion bridge
 
 interface FlatIssue {
-	keyword: "type" | "unrecognized" | "other";
+	keyword: "type" | "unrecognized" | "required" | "other";
 	instancePath: string;
 	expectedTypes: string[];
 	unionBranch: boolean;
@@ -1724,7 +1724,7 @@ function flattenJsonSchemaIssues(
 			};
 		}
 		return {
-			keyword: issue.keyword === "type" ? "type" : "other",
+			keyword: issue.keyword === "type" || issue.keyword === "required" ? issue.keyword : "other",
 			instancePath: pathToPointer(issue.path),
 			expectedTypes: issue.expectedTypes ?? [],
 			unionBranch,
@@ -2142,11 +2142,48 @@ export function validateToolArguments(
 			}
 		: truncateArgsForError(originalArgs);
 
+	// A missing or unknown root argument usually means the model used another name for it: list every parameter so
+	// one retry can fix them all.
+	const argumentNameIssue = result.flatIssues.some(
+		issue =>
+			(issue.keyword === "required" || issue.keyword === "unrecognized") &&
+			decodeJsonPointer(issue.instancePath).length === 1,
+	);
+	const parameters = argumentNameIssue ? formatToolParameters(json) : undefined;
+	const expected = parameters === undefined ? "" : `\n\nExpected parameters: ${parameters}`;
 	const errorMessage = `Validation failed for tool "${
 		toolCall.name
-	}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
+	}":\n${errors}${expected}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
 
 	throw new AIError.ValidationError(errorMessage);
+}
+
+/** Root keywords whose subschemas can require a property the root `required` list leaves out. */
+const REQUIREMENT_COMPOSING_KEYWORDS = [
+	"allOf",
+	"anyOf",
+	"oneOf",
+	"not",
+	"if",
+	"dependentRequired",
+	"dependentSchemas",
+	"dependencies",
+	"$ref",
+] as const;
+
+/**
+ * The parameters a root object schema declares, in schema order; undefined when the root declares none (e.g. a
+ * union). Names in the root `required` list are marked required. The rest are marked optional only when no composed
+ * keyword can require them, so the hint never contradicts a "required" error; otherwise they carry no label.
+ */
+function formatToolParameters(schema: Record<string, unknown>): string | undefined {
+	const { properties, required } = schema;
+	if (!isRecord(properties)) return undefined;
+	const names = Object.keys(properties);
+	if (names.length === 0) return undefined;
+	const requiredNames: unknown[] = Array.isArray(required) ? required : [];
+	const optional = REQUIREMENT_COMPOSING_KEYWORDS.some(keyword => schema[keyword] !== undefined) ? "" : " (optional)";
+	return names.map(name => (requiredNames.includes(name) ? `${name} (required)` : `${name}${optional}`)).join(", ");
 }
 
 /**
