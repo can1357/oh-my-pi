@@ -14196,7 +14196,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
-			if (this.sessionManager.getEntry(entryId)?.type !== "message") {
+			const target = this.sessionManager.getEntry(entryId);
+			if (!target || !isTranscriptEntry(target)) {
 				throw new Error(`Invalid entry ID for forking: ${entryId}`);
 			}
 			const leafId = this.#resolveForkLeaf(entryId);
