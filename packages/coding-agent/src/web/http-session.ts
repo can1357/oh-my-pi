@@ -21,7 +21,8 @@ const BODY_HEADERS = [
 	"content-type",
 	"transfer-encoding",
 ];
-const ORIGIN_HEADERS = ["authorization", "cookie", "host", "proxy-authorization", "referer"];
+/** Credentials and identity headers a redirect to another origin must not carry. */
+const ORIGIN_HEADERS = ["authorization", "cookie", "host", "proxy-authorization", "referer", "steel-api-key"];
 
 interface HttpRequest {
 	url: string;

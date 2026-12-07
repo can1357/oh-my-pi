@@ -132,6 +132,23 @@ it("does not forward a POST body to another origin on a 307", async () => {
 	expect(received).toBe(false);
 });
 
+it("does not send a reader API key to another origin on a 303", async () => {
+	let leaked: string | null = "unset";
+	using outside = serve(request => {
+		leaked = request.headers.get("steel-api-key");
+		return new Response("elsewhere");
+	});
+	using server = serve(() => redirect(outside.url.href, 303));
+	const result = await new HttpSession().request({
+		url: server.url.href,
+		method: "POST",
+		headers: [{ name: "steel-api-key", value: "secret" }],
+		body: "{}",
+	});
+	expect(result.status).toBe(200);
+	expect(leaked).toBeNull();
+});
+
 it("does not dispatch an HTTPS-to-HTTP redirect", async () => {
 	let dispatched = 0;
 	using server = serve(() => {

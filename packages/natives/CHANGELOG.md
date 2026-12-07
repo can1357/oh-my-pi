@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The web reader accepts a `steel` remote backend (Steel `POST /v1/scrape`), the only remote reader that also gets a page the site refused ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed width, slicing and wrapping counting the two-byte escapes `ESC 7`, `ESC 8`, `ESC =` and `ESC >` as visible text

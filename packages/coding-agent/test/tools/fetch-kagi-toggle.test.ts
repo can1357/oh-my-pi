@@ -191,6 +191,31 @@ describe("read tool URL handling", () => {
 		}
 	});
 
+	it.each(["auto", "steel"])("reads YouTube through Parallel extract under providers.fetch %s", async provider => {
+		const originalApiKey = process.env.PARALLEL_API_KEY;
+		process.env.PARALLEL_API_KEY = "test-parallel-key";
+		try {
+			const session = createSession({ "providers.fetch": provider });
+			const video = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+			session.fetch = mockFetch(input => {
+				if (String(input) !== "https://api.parallel.ai/v1/extract") return notFound();
+				return Response.json({
+					extract_id: "extract-youtube-1",
+					results: [{ url: video, title: "Video", excerpts: ["Parallel video summary. ".repeat(8)] }],
+					errors: [],
+				});
+			});
+
+			const result = await new ReadTool(session).execute("fetch-youtube-parallel", { path: video });
+
+			expect(result.details?.method).toBe("parallel");
+			expect(result.details?.notes).toContain("Used Parallel extract for YouTube");
+			expect(resultText(result)).toContain("Parallel video summary");
+		} finally {
+			restoreKey("PARALLEL_API_KEY", originalApiKey);
+		}
+	});
+
 	it.each([200, 503])("uses Firecrawl over local HTML after initial status %i", async initialStatus => {
 		const originalApiKey = process.env.FIRECRAWL_API_KEY;
 		process.env.FIRECRAWL_API_KEY = "test-firecrawl-key";

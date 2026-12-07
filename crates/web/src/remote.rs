@@ -1,5 +1,5 @@
-//! Remote reader backends (Jina Reader, Firecrawl, Parallel): services that
-//! fetch a URL from their own servers.
+//! Remote reader backends (Jina Reader, Firecrawl, Parallel, Steel): services
+//! that fetch a URL from their own servers.
 //!
 //! A wall refusing this host may let them in. This module builds their requests
 //! and parses their replies; the reader decides when to use them.
@@ -16,6 +16,7 @@ use crate::{
 const JINA_DEFAULT_BASE: &str = "https://r.jina.ai";
 const FIRECRAWL_DEFAULT_BASE: &str = "https://api.firecrawl.dev/v2";
 const PARALLEL_DEFAULT_BASE: &str = "https://api.parallel.ai";
+const STEEL_DEFAULT_BASE: &str = "https://api.steel.dev";
 /// Jina answers this much at most; a larger reply is cut and rejected.
 const JINA_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// API replies carrying a whole page as JSON.
@@ -34,15 +35,19 @@ pub enum Kind {
 	Firecrawl,
 	/// Parallel `/v1/extract`; needs a key.
 	Parallel,
+	/// Steel `/v1/scrape`, a hosted real browser; needs a key, or the base URL
+	/// of a self-hosted Steel Browser.
+	Steel,
 }
 
 impl Kind {
-	/// Parse a backend name (`jina`, `firecrawl`, `parallel`).
+	/// Parse a backend name (`jina`, `firecrawl`, `parallel`, `steel`).
 	pub fn parse(name: &str) -> Option<Self> {
 		match name {
 			"jina" => Some(Self::Jina),
 			"firecrawl" => Some(Self::Firecrawl),
 			"parallel" => Some(Self::Parallel),
+			"steel" => Some(Self::Steel),
 			_ => None,
 		}
 	}
@@ -53,7 +58,15 @@ impl Kind {
 			Self::Jina => "jina",
 			Self::Firecrawl => "firecrawl",
 			Self::Parallel => "parallel",
+			Self::Steel => "steel",
 		}
+	}
+
+	/// Whether the reader may hand it a page the site refused (403, 429, 503
+	/// or 999, or a wall on an error status). Only a browser service the user
+	/// set up gets refused URLs; the text readers stay on 2xx challenges.
+	pub const fn reads_refusals(self) -> bool {
+		matches!(self, Self::Steel)
 	}
 }
 
@@ -62,7 +75,8 @@ impl Kind {
 pub struct Backend {
 	/// Which service.
 	pub kind:     Kind,
-	/// API key; Firecrawl and Parallel are skipped without one.
+	/// API key; Firecrawl and Parallel are skipped without one, Steel without
+	/// one or a base URL.
 	pub api_key:  Option<String>,
 	/// Self-hosted or proxy base URL replacing the service default.
 	pub base_url: Option<String>,
@@ -178,6 +192,25 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 			Retry::Transient,
 		)),
 		Kind::Parallel => parallel_request(backend, target, "Extract the main content"),
+		Kind::Steel if plain_target(target) => {
+			let key = key(backend);
+			let configured = backend
+				.base_url
+				.as_deref()
+				.is_some_and(|s| !s.trim().is_empty());
+			if key.is_none() && !configured {
+				return None;
+			}
+			let headers = key.map_or_default(|key| vec![("steel-api-key".to_owned(), key.to_owned())]);
+			Some(json_request(
+				format!("{}/v1/scrape", base(backend, STEEL_DEFAULT_BASE)),
+				headers,
+				&json!({ "url": target.as_str(), "format": ["markdown"] }),
+				// Steel marks 429 and 5xx retryable; one quick retry before giving
+				// up.
+				Retry::Transient,
+			))
+		},
 		_ => None,
 	}
 }
@@ -221,6 +254,7 @@ pub fn parse(kind: Kind, response: &Response) -> Option<String> {
 		Kind::Jina => jina(&text)?,
 		Kind::Firecrawl => firecrawl(&serde_json::from_str(&text).ok()?)?,
 		Kind::Parallel => parallel(&serde_json::from_str(&text).ok()?)?,
+		Kind::Steel => steel(&serde_json::from_str(&text).ok()?)?,
 	};
 	let content = content.trim();
 	if !strategy::longer_than(content, MIN_CONTENT_CHARS) || wall::is_block_page(content) {
@@ -290,6 +324,20 @@ fn parallel(payload: &Value) -> Option<String> {
 		.map(str::to_owned)
 }
 
+/// Steel's `content.markdown`, unless the page answered with an error status.
+fn steel(payload: &Value) -> Option<String> {
+	let status = payload
+		.pointer("/metadata/statusCode")
+		.and_then(Value::as_u64);
+	if status.is_some_and(|status| status >= 400) {
+		return None;
+	}
+	payload
+		.pointer("/content/markdown")
+		.and_then(Value::as_str)
+		.map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -339,6 +387,31 @@ mod tests {
 	}
 
 	#[test]
+	fn steel_requests_need_a_key_or_a_self_hosted_base() {
+		let target = Url::parse("https://x.test/post").unwrap();
+		assert!(request(&backend(Kind::Steel, None, None), &target).is_none());
+		let hosted = request(&backend(Kind::Steel, Some("k"), None), &target).unwrap();
+		assert_eq!(
+			(hosted.method.as_str(), hosted.url.as_str()),
+			("POST", "https://api.steel.dev/v1/scrape")
+		);
+		assert_eq!(header(&hosted.headers, "steel-api-key"), Some("k"));
+		let body: Value = serde_json::from_slice(hosted.body.as_deref().unwrap()).unwrap();
+		assert_eq!(body, json!({ "url": "https://x.test/post", "format": ["markdown"] }));
+		let local =
+			request(&backend(Kind::Steel, None, Some("http://steel.local:3000/")), &target).unwrap();
+		assert_eq!(local.url, "http://steel.local:3000/v1/scrape");
+		assert!(header(&local.headers, "steel-api-key").is_none());
+		assert!(
+			request(
+				&backend(Kind::Steel, Some("k"), None),
+				&Url::parse("https://u:p@x.test/").unwrap()
+			)
+			.is_none()
+		);
+	}
+
+	#[test]
 	fn replies() {
 		let page = format!("Title: Post\n\nMarkdown Content:\n# Post\n\n{PROSE}");
 		assert!(
@@ -365,5 +438,13 @@ mod tests {
 
 		let extract = json!({ "results": [{ "url": "https://x.test/post", "excerpts": ["", PROSE], "full_content": "x" }] });
 		assert_eq!(parse(Kind::Parallel, &reply(&extract.to_string())).as_deref(), Some(PROSE));
+
+		let steel = json!({ "content": { "markdown": PROSE }, "metadata": { "statusCode": 200 }, "links": [] });
+		assert_eq!(parse(Kind::Steel, &reply(&steel.to_string())).as_deref(), Some(PROSE));
+		let refused = json!({ "content": { "markdown": PROSE }, "metadata": { "statusCode": 403 } });
+		assert_eq!(parse(Kind::Steel, &reply(&refused.to_string())), None);
+		let html_only =
+			json!({ "content": { "html": "<p>x</p>" }, "metadata": { "statusCode": 200 } });
+		assert_eq!(parse(Kind::Steel, &reply(&html_only.to_string())), None);
 	}
 }
