@@ -1,10 +1,18 @@
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 
 // The child is started from the physical binary, but /restart must still follow
 // a launcher path that has since been repointed to a new build.
 const SUPERVISED_ARG = "__omp_supervised";
 let launcherArgv0: string | undefined;
+
+/**
+ * Variables Bun sets so the child opens the supervisor's IPC pipe. Only this
+ * process owns that channel: a program the bash tool starts would read them,
+ * open the inherited pipe, and report `process.connected`.
+ */
+const IPC_CHANNEL_ENV = ["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"] as const;
 
 interface Launch {
 	cmd: string[];
@@ -16,7 +24,10 @@ interface Restart extends Launch {
 	type: "restart";
 }
 
-/** Attach the CLI to its supervisor and remove the private argv suffix before parsing. */
+/**
+ * Attach the CLI to its supervisor, remove the private argv suffix before
+ * parsing, and drop the IPC channel variables so no child inherits them.
+ */
 export function attachRestartSupervisor(): boolean {
 	const index = process.argv.length - 2;
 	if (!process.connected || index < 2 || process.argv[index] !== SUPERVISED_ARG) return false;
@@ -28,6 +39,7 @@ export function attachRestartSupervisor(): boolean {
 		void postmortem.quit(1);
 	});
 	process.channel?.unref();
+	unsetEnv(IPC_CHANNEL_ENV);
 	return true;
 }
 

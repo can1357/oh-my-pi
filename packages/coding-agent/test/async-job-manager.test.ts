@@ -384,6 +384,35 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
 	});
 
+	test("names who holds the running slots when the job limit refuses a job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 12, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "main-a", hold, { ownerId: "Main" });
+		manager.register("task", "main-b", hold, { ownerId: "Main" });
+		for (let i = 0; i < 9; i++) manager.register("bash", `job${i}`, hold, { ownerId: `Agent${i}` });
+		manager.register("bash", "ownerless", hold);
+
+		expect(() => manager.register("bash", "over", async () => "over", { ownerId: "Main" })).toThrow(
+			`Background job limit reached (12). Running: "Main" 2, ${Array.from({ length: 7 }, (_, i) => `"Agent${i}" 1`).join(", ")}, 2 more; 1 without an owner. Wait for running jobs to finish or cancel one.`,
+		);
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
+	test("counts only the ownerless jobs when no running job has an owner", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "a", hold);
+		manager.register("bash", "b", hold);
+		expect(() => manager.register("bash", "c", async () => "c")).toThrow("Running: 2 without an owner. Wait");
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
 	test("evicts completed jobs after retention period", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");

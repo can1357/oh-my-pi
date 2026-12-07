@@ -2237,7 +2237,7 @@ pub struct Invocation {
 	/// diagnostics (`sg` runs `ast-grep` and still says `sg`).
 	pub name:           String,
 	/// The arguments, `argv[0]` included.
-	pub argv:           Vec<String>,
+	pub argv:           Vec<OsString>,
 	/// The exported environment.
 	pub env:            HashMap<String, String>,
 	/// The shell's working directory, which relative paths resolve against.
@@ -2271,9 +2271,10 @@ impl Invocation {
 	/// An invocation of `argv` (named by `argv[0]`) in `cwd` on `fs`, with no
 	/// environment, closed stdio, no cancellation, and no command runner.
 	#[must_use]
-	pub fn new(argv: Vec<String>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+	pub fn new(argv: Vec<OsString>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+		let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
 		Self {
-			name: argv.first().cloned().unwrap_or_default(),
+			name,
 			argv,
 			env: HashMap::new(),
 			cwd,
@@ -2329,7 +2330,7 @@ impl Invocation {
 /// closed one.
 pub(crate) struct Opened {
 	pub name:           String,
-	pub argv:           Vec<String>,
+	pub argv:           Vec<OsString>,
 	pub env:            HashMap<String, String>,
 	pub cwd:            PathBuf,
 	pub stdio:          [Option<OpenFile>; 3],
@@ -2420,7 +2421,7 @@ struct Prepared<P> {
 /// failure).
 fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepared<P>, i32> {
 	let mut invocation = invocation.open(spec.name);
-	let argv: Vec<OsString> = std::mem::take(&mut invocation.argv).into_iter().map(OsString::from).collect();
+	let argv = std::mem::take(&mut invocation.argv);
 	let [_, stdout, stderr] = &invocation.stdio;
 
 	let argv = match (spec.rewrite_argv)(argv) {
@@ -2796,6 +2797,25 @@ pub(crate) const INTERRUPTED_EXIT_CODE: i32 = 130;
 /// Exit status of a process builtin given arguments it cannot parse.
 pub(crate) const INVALID_USAGE_EXIT_CODE: i32 = 2;
 
+/// Parses an operand as text, replacing non-UTF-8 bytes with U+FFFD, for
+/// process builtins whose selectors are text (`ps`, `pgrep`, `lsof`): clap's
+/// `String` parser would refuse such an operand as a usage error instead.
+#[derive(Clone, Copy)]
+pub(crate) struct LossyString;
+
+impl clap::builder::TypedValueParser for LossyString {
+	type Value = String;
+
+	fn parse_ref(
+		&self,
+		_cmd: &clap::Command,
+		_arg: Option<&clap::Arg>,
+		value: &std::ffi::OsStr,
+	) -> Result<String, clap::Error> {
+		Ok(value.to_string_lossy().into_owned())
+	}
+}
+
 /// A process builtin (`ps`, `top`, `sleep`, `pgrep`, `pkill`, `pidwait`, `lsof`): an
 /// async body that needs nothing of the shell beyond a [`ProcContext`].
 pub(crate) trait Process: clap::Parser + Send + Sync + 'static {
@@ -2805,7 +2825,7 @@ pub(crate) trait Process: clap::Parser + Send + Sync + 'static {
 
 	/// Rewrites raw `argv` (command name included) before clap parses it;
 	/// the identity unless overridden (`top` normalizes its flags).
-	fn rewrite_argv(argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(argv: Vec<OsString>) -> Vec<OsString> {
 		argv
 	}
 
@@ -3004,7 +3024,7 @@ pub(crate) async fn run_process<P: Process>(invocation: Invocation) -> i32 {
 }
 
 /// [`run_process`] against an existing context.
-pub(crate) async fn run_process_in<P: Process>(argv: Vec<String>, context: &ProcContext) -> i32 {
+pub(crate) async fn run_process_in<P: Process>(argv: Vec<OsString>, context: &ProcContext) -> i32 {
 	let command = match P::try_parse_from(argv) {
 		Ok(command) => command,
 		Err(error) => {
@@ -3490,7 +3510,7 @@ mod testing {
 			error.try_clone().expect("stderr"),
 		);
 		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(OsString::from).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
@@ -3525,7 +3545,7 @@ mod testing {
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
 		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(OsString::from).collect(),
 			std::env::current_dir().expect("current dir"),
 			omp_vfs::Fs::native(),
 		);
@@ -3544,6 +3564,94 @@ mod testing {
 			text
 		};
 		(code, read(output), read(error))
+	}
+
+	/// Spawns `sleep <seconds>` and returns it once its exec has finished.
+	/// `spawn` returns while the child's exec is still under way: for a
+	/// moment `/proc/<pid>/comm` and `/proc/<pid>/cmdline` show this test
+	/// process, then the cmdline is empty, until the kernel sets the child's,
+	/// so a name or `-f` pattern selector misses it. The kernel sets the name
+	/// before the command line, so waiting for `sleep <seconds>` there covers
+	/// both. Fails the test, the child killed and reaped, when it shows no such
+	/// command line within 10 s.
+	#[cfg(unix)]
+	pub(crate) fn sleeper(seconds: &str) -> std::process::Child {
+		#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+		let mut child = std::process::Command::new("sleep").arg(seconds).spawn().expect("spawn sleep");
+		#[cfg(target_os = "linux")]
+		{
+			let pid = child.id();
+			let path = format!("/proc/{pid}/cmdline");
+			let expected = format!("sleep\0{seconds}\0");
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+			loop {
+				let read = std::fs::read(&path);
+				if read.as_ref().is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes()) {
+					break;
+				}
+				if std::time::Instant::now() >= deadline {
+					let shown = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+					let killed = child.kill();
+					let reaped = child.wait();
+					panic!(
+						"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
+					);
+				}
+				std::thread::sleep(std::time::Duration::from_millis(1));
+			}
+		}
+		child
+	}
+
+	/// This thread's file system user ID switched to `nobody`'s (65534) while
+	/// the guard lives, or `None`, with the reason on stderr, where the thread
+	/// cannot switch it: in a process that is not root, or where the switch
+	/// does not take (a root without `CAP_SETUID`, or a user namespace that
+	/// does not map 65534). `setfsuid` changes the calling thread only, and
+	/// leaving 0 also clears `CAP_FOWNER`, `CAP_DAC_OVERRIDE` and the other
+	/// file capabilities from the thread's effective set, so the thread meets
+	/// the checks a user who owns nothing meets. Dropping the guard, during a
+	/// failed assertion's unwinding too, gives the thread its previous ID and
+	/// those capabilities back. It is not `Send`: only the thread that took it
+	/// may put it back.
+	///
+	/// Linux only: `setfsuid` is Linux's.
+	#[cfg(target_os = "linux")]
+	pub(crate) struct AsNobody {
+		previous: libc::uid_t,
+		_thread:  std::marker::PhantomData<*const ()>,
+	}
+
+	#[cfg(target_os = "linux")]
+	impl AsNobody {
+		pub(crate) fn new() -> Option<Self> {
+			// SAFETY: `geteuid` only reads this process's effective user ID.
+			if unsafe { libc::geteuid() } != 0 {
+				eprintln!("skipped: not root, so this thread cannot take another file system user ID");
+				return None;
+			}
+			// SAFETY: `setfsuid` changes this thread's file system user ID only.
+			let previous = unsafe { libc::setfsuid(65_534) } as libc::uid_t;
+			// `setfsuid` reports no failure, but a second call returns the ID
+			// in force, which shows whether the first one took.
+			// SAFETY: as above.
+			let current = unsafe { libc::setfsuid(65_534) };
+			if current != 65_534 {
+				// SAFETY: as above.
+				unsafe { libc::setfsuid(previous) };
+				eprintln!("skipped: setfsuid(65534) did not take, so this thread keeps file system user ID {current}");
+				return None;
+			}
+			Some(Self { previous, _thread: std::marker::PhantomData })
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for AsNobody {
+		fn drop(&mut self) {
+			// SAFETY: as in `new`, on the thread that took the guard.
+			unsafe { libc::setfsuid(self.previous) };
+		}
 	}
 
 	/// The [`CommandRunner`](super::CommandRunner) of [`run_extra`]: runs a
@@ -3652,12 +3760,16 @@ mod testing {
 				Ok::<_, io::Error>((runner, stdin))
 			})();
 			// Outside the engine, a command line runs as `sh -c <source>`.
-			let mut argv: Vec<String> = match command.source() {
-				Some(source) => vec!["sh".into(), "-c".into(), source.to_string_lossy().into_owned()],
-				None => command.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect(),
+			let mut argv: Vec<OsString> = match command.source() {
+				Some(source) => vec![
+					OsString::from("sh"),
+					OsString::from("-c"),
+					source.to_os_string(),
+				],
+				None => command.args().to_vec(),
 			};
-			let name = argv.first().cloned().unwrap_or_default();
-			let argv0 = command.presented_argv0().map(|argv0| argv0.to_string_lossy().into_owned());
+			let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
+			let argv0 = command.presented_argv0().map(|argv0| argv0.to_os_string());
 			let signals = command.take_signals();
 			Box::pin(async move {
 				let (runner, stdin) = prepared?;
@@ -3783,12 +3895,13 @@ mod testing {
 
 	/// Runs the shell builtins a test command line may name; `None` for any
 	/// other name.
-	fn builtin(runner: &TestRunner, argv: &[String]) -> io::Result<Option<u8>> {
+	fn builtin(runner: &TestRunner, argv: &[OsString]) -> io::Result<Option<u8>> {
 		let mut stdout = &runner.stdout;
 		let mut stderr = &runner.stderr;
-		Ok(Some(match argv.first().map(String::as_str) {
+		let joined = || argv[1..].iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>().join(" ");
+		Ok(Some(match argv.first().map(|arg| arg.to_string_lossy()).as_deref() {
 			Some("echo") => {
-				writeln!(stdout, "{}", argv[1..].join(" "))?;
+				writeln!(stdout, "{}", joined())?;
 				0
 			},
 			Some("true") => 0,
@@ -3802,7 +3915,7 @@ mod testing {
 				if dir.is_dir() {
 					0
 				} else {
-					writeln!(stderr, "cd: {}: No such file or directory", argv[1..].join(" "))?;
+					writeln!(stderr, "cd: {}: No such file or directory", joined())?;
 					1
 				}
 			},
@@ -4364,6 +4477,12 @@ mod testing {
 pub(crate) use testing::{
 	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
 };
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
+pub(crate) use testing::AsNobody;
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
+pub(crate) use testing::sleeper;
 
