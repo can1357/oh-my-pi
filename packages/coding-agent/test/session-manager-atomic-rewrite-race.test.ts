@@ -459,6 +459,35 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await manager.close();
 	});
 
+	it("recreates a session file deleted under its open append writer instead of appending to the orphan", async () => {
+		using tempDir = TempDir.createSync("@omp-session-deleted-under-writer-");
+		const { file } = await createSession(tempDir.path());
+		const storage = new FileSessionStorage();
+		const ours = await openFile(file, tempDir.path(), storage);
+		const { notices, errors } = watch(ours);
+		// Opens the hot-path append writer on the file's descriptor.
+		const held = "our turn before the delete";
+		ours.appendMessage(userTurn(held));
+
+		// Something outside omp deletes the live transcript; the writer's descriptor now names an unlinked inode.
+		// One attempt meets the stale size and one republishes the whole transcript; later turns append again.
+		const rewrites = await countFullRewrites(storage, ours, async () => {
+			await fs.unlink(file);
+			ours.appendMessage(userTurn(ourTurnsAfter[0]));
+			// Durable before any later write or close: the last turn before an exit is not left behind.
+			expect(await fs.readFile(file, "utf8")).toContain(ourTurnsAfter[0]);
+		});
+		expect(rewrites).toBe(2);
+		expect(ours.getSessionFile()).toBe(file);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+		await ours.close();
+
+		const reopened = await openFile(file, tempDir.path());
+		expect(userTurnsOf(reopened.getBranch())).toEqual([before, held, ourTurnsAfter[0], ...ourTurnsAfter]);
+		await reopened.close();
+	});
+
 	/** Reports session `ownedElsewhere` as held by another live process. */
 	class OwnedElsewhereStorage extends FileSessionStorage {
 		constructor(readonly ownedElsewhere: string) {

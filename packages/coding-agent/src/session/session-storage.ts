@@ -122,6 +122,22 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
+ * The session path names no file while a writer still holds it open: something
+ * outside the session deleted the journal. An append would land in the unlinked
+ * inode and vanish once the descriptor closes, so the caller republishes the
+ * whole journal instead.
+ */
+export class SessionFileMissingError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file was deleted while open: ${path}`);
+		this.name = "SessionFileMissingError";
+		this.path = path;
+	}
+}
+
+/**
  * The file publish lock is held by another live writer, so freshness cannot
  * be established. Fail-closed: the staged rewrite is discarded without
  * publishing.
@@ -391,13 +407,17 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed.
+	 * interleave, so re-open the live path when its identity changed. A path
+	 * that names no file was deleted under the descriptor: throws
+	 * {@link SessionFileMissingError} rather than append where no reader sees it.
 	 *
 	 * Returns the size of the descriptor the next write appends to (the append
 	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
-		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
+		const namesHeld = this.#pathNamesHeld();
+		if (namesHeld === undefined) throw new SessionFileMissingError(this.#fpath);
+		if (namesHeld) return fs.fstatSync(this.#fd).size;
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -416,11 +436,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * session path names. A vanished path did not keep the line either: the
+	 * retry reports it through `#reopenIfReplaced`.
 	 */
 	#holdsLivePath(): boolean {
-		return this.#pathNamesHeld() !== false;
+		return this.#pathNamesHeld() === true;
 	}
 
 	#recordError(err: unknown): Error {
@@ -492,6 +512,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				this.#writeNow(line, fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
+			// Not a storage failure: the caller republishes the whole journal, so the writer stays usable.
+			if (err instanceof SessionFileMissingError) throw err;
 			throw this.#recordError(err);
 		}
 	}
