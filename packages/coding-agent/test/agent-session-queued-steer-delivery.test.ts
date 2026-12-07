@@ -175,6 +175,26 @@ describe("AgentSession queued steer delivery", () => {
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
+	it("reports queue acceptance when a custom steer returns false and still reaches the model", async () => {
+		const { session, mock } = createSession(["initial answer", "corrected answer"]);
+		let queued = false;
+		const started = await runWithYield(session, () =>
+			session.sendCustomMessage(
+				{ customType: "voice-correction", content: "Use oak logs, not cedar.", display: true },
+				{
+					triggerTurn: true,
+					onQueued: () => {
+						queued = true;
+					},
+				},
+			),
+		);
+		expect(started).toBe(false);
+		expect(queued).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 1)).toContain("Use oak logs, not cedar.");
+	});
+
 	it("drains a steer stranded in the agent queue when the session settles", async () => {
 		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
 		// Inject from the wire agent_end subscriber: it fires synchronously while

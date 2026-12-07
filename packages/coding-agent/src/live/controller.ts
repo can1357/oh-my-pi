@@ -12,6 +12,8 @@ import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
 import { type CapturedCodexTurn, CodexTurnHistory } from "./codex-turn-history";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
+import delegationNotStartedTemplate from "./prompts/delegation-not-started.md" with { type: "text" };
+import delegationUnrecoverableTemplate from "./prompts/delegation-unrecoverable.md" with { type: "text" };
 import {
 	buildDelegationContextAppend,
 	buildSessionClose,
@@ -36,6 +38,11 @@ interface PendingCodexDelegation {
 	capture?: CapturedCodexTurn;
 	timer?: NodeJS.Timeout;
 	request?: string;
+}
+
+interface CodexAdmission {
+	queued: boolean;
+	admitted: boolean;
 }
 
 function releaseCapture(pending: PendingCodexDelegation): void {
@@ -142,8 +149,12 @@ export class LiveSessionController {
 	#emittedInputLevel = -1;
 	#emittedOutputLevel = -1;
 	#activeDelegationId: string | undefined;
-	#codex?: { turns: CodexTurnHistory; seen: Set<string>; pending: PendingCodexDelegation[] };
-	#awaitingCodexAdmission = false;
+	#codex?: {
+		turns: CodexTurnHistory;
+		seen: Set<string>;
+		pending: PendingCodexDelegation[];
+		admissions: Map<string, CodexAdmission>;
+	};
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -207,7 +218,9 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
 			this.#assertProviderAllowed();
-			if (!this.#endpoint) this.#codex = { turns: new CodexTurnHistory(), seen: new Set(), pending: [] };
+			if (!this.#endpoint) {
+				this.#codex = { turns: new CodexTurnHistory(), seen: new Set(), pending: [], admissions: new Map() };
+			}
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
@@ -443,6 +456,13 @@ export class LiveSessionController {
 			const { id, userBidiTurnId } = event.item;
 			if (this.#codex.seen.has(id)) return;
 			this.#codex.seen.add(id);
+			if (userBidiTurnId === undefined) {
+				// Delegation content can be a suffix, and an earlier user turn is not a reliable match.
+				this.#queueSend(
+					buildDelegationContextAppend(id, prompt.render(delegationUnrecoverableTemplate), "speakable"),
+				);
+				return;
+			}
 			const capture = this.#codex.turns.capture(userBidiTurnId);
 			const pending: PendingCodexDelegation = { id, userBidiTurnId, capture };
 			this.#codex.pending.push(pending);
@@ -474,21 +494,17 @@ export class LiveSessionController {
 
 	#dispatchNextCodexRequest(): void {
 		const queue = this.#codex?.pending;
-		if (!queue || this.#activeDelegationId) return;
+		if (!queue) return;
 		while (queue.length) {
 			const head = queue[0];
 			if (head.capture) return; // Wait for the first handoff, even if a later turn is already final.
 			queue.shift();
 			if (head.request) {
 				this.#dispatchDelegation(head, head.request);
-				return;
+				continue;
 			}
 			this.#queueSend(
-				buildDelegationContextAppend(
-					head.id,
-					"I couldn't recover that spoken request. Please repeat it.",
-					"speakable",
-				),
+				buildDelegationContextAppend(head.id, prompt.render(delegationUnrecoverableTemplate), "speakable"),
 			);
 		}
 	}
@@ -498,8 +514,9 @@ export class LiveSessionController {
 		this.#trace("delegation", { id: item.id, userBidiTurnId: item.userBidiTurnId, request });
 		if (!request) return;
 		this.#session.activeVoiceCall = this.#callId;
-		this.#activeDelegationId = item.id;
-		this.#awaitingCodexAdmission = !!this.#codex;
+		const admission: CodexAdmission | undefined = this.#codex ? { queued: false, admitted: false } : undefined;
+		if (admission) this.#codex?.admissions.set(item.id, admission);
+		else this.#activeDelegationId = item.id;
 		this.#refreshAudioPhase();
 		// No end-of-call message follows: the model sees the call's end before the next typed prompt,
 		// derived from the transcript at LLM conversion (`convertToLlm`), so it survives a crash or switch.
@@ -512,8 +529,23 @@ export class LiveSessionController {
 					attribution: "agent",
 					...(this.#codex && { details: { delegationId: item.id } }),
 				},
-				{ triggerTurn: true },
+				{
+					triggerTurn: true,
+					onQueued: admission
+						? () => {
+								admission.queued = true;
+							}
+						: undefined,
+				},
 			)
+			.then(started => {
+				if (this.#stopped || !admission || started || admission.queued || admission.admitted) return;
+				this.#codex?.admissions.delete(item.id);
+				this.#queueSend(
+					buildDelegationContextAppend(item.id, prompt.render(delegationNotStartedTemplate), "speakable"),
+				);
+				this.#refreshAudioPhase();
+			})
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}
 
@@ -527,16 +559,22 @@ export class LiveSessionController {
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
 		if (event.type === "model_changed") this.#assertProviderAllowed();
-		// A preceding run can still finish while this request waits for session admission.
-		if (this.#awaitingCodexAdmission) {
-			if (
-				event.type === "message_start" &&
-				event.message.role === "custom" &&
-				event.message.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
-				isRecord(event.message.details) &&
-				event.message.details.delegationId === this.#activeDelegationId
-			) {
-				this.#awaitingCodexAdmission = false;
+		if (
+			this.#codex &&
+			event.type === "message_start" &&
+			event.message.role === "custom" &&
+			event.message.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
+			isRecord(event.message.details) &&
+			typeof event.message.details.delegationId === "string"
+		) {
+			const id = event.message.details.delegationId;
+			const admission = this.#codex.admissions.get(id);
+			if (admission) {
+				admission.admitted = true;
+				this.#codex.admissions.delete(id);
+				// Progress/results follow the most recent request actually consumed by the worker.
+				this.#activeDelegationId = id;
+				this.#refreshAudioPhase();
 			}
 			return;
 		}
@@ -692,7 +730,7 @@ export class LiveSessionController {
 		if (this.#stopped) return;
 		if (this.#muted) {
 			this.#emitPhase("muted");
-		} else if (this.#activeDelegationId) {
+		} else if (this.#activeDelegationId || this.#codex?.admissions.size) {
 			this.#emitPhase("working");
 		} else if (this.#outputActivity.active) {
 			this.#emitPhase("speaking");

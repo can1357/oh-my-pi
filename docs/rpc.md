@@ -1631,7 +1631,10 @@ OpenAI Realtime WebRTC API relative to the base:
 Custom servers supply the complete working-agent request in `delegation.created.item.content`
 as `input_text` parts. omp forwards those parts without adding call history or waiting for
 `turn.done`. Only the built-in Codex connection constructs the request from the referenced
-user turn and preceding conversation.
+user turn and all undelegated preceding conversation. It waits for that turn's final transcript
+(preserving a nonblank draft if the final is blank), not for existing work to finish: new
+requests steer the active session. Without a referenced user turn ID, Codex requests are
+left unexecuted and the caller is asked to repeat them; delegation text can be only a suffix.
 
 `live.apiKey`, when set, is sent as `Authorization: Bearer <key>` on both
 requests and only to this endpoint; Codex credentials and attestation are never

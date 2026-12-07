@@ -12360,6 +12360,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			/** Called when a steer/follow-up is queued; the returned false alone does not imply refusal. */
+			onQueued?: () => void;
 		},
 	): Promise<boolean> {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
@@ -12388,6 +12390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
+			onQueued?: () => void;
 		},
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
@@ -12414,6 +12417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					onQueued?: () => void;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -12506,6 +12510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				this.agent.steer(normalizedAppMessage);
 			}
+			options?.onQueued?.();
 			this.#scheduleIdleQueueDrain();
 			return false;
 		}

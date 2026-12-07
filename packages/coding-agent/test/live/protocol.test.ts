@@ -78,17 +78,24 @@ describe("Codex turn history", () => {
 		first.release();
 	});
 
-	test("an ID-less capture never borrows subsequent speech or the assistant's turn", () => {
+	test.each(["", " \t\n"])("a blank final transcript %j preserves a usable draft", transcript => {
 		const history = new CodexTurnHistory();
-		const empty = history.capture();
-		history.observe({ type: "turn.done", turn: { role: "user", transcript: "  Use both. " } });
-		history.observe({ type: "turn.done", turn: { role: "assistant", transcript: "Understood" } });
-		const current = history.capture();
-		expect(empty.request()).toBeUndefined();
-		expect(current.request()).toBe("  Use both. ");
-		expect(current.final).toBe(true);
-		empty.release();
-		current.release();
+		history.observe({ type: "turn.created", turn: { id: "request", role: "user", transcript: "" } });
+		history.observe({ type: "turn.delta", turnId: "request", delta: "Keep the health system." });
+		const captured = history.capture("request");
+		history.observe({ type: "turn.done", turn: { id: "request", role: "user", transcript } });
+		expect(captured.final).toBe(true);
+		expect(captured.request()).toBe("Keep the health system.");
+		captured.release();
+	});
+
+	test("a genuinely empty user turn does not borrow an earlier request", () => {
+		const history = new CodexTurnHistory();
+		history.observe({ type: "turn.done", turn: { id: "old", role: "user", transcript: "An unrelated task." } });
+		history.observe({ type: "turn.done", turn: { id: "empty", role: "user", transcript: "" } });
+		const captured = history.capture("empty");
+		expect(captured.request()).toBeUndefined();
+		captured.release();
 	});
 });
 

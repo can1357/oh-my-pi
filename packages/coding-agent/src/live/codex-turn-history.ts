@@ -54,17 +54,16 @@ export class CodexTurnHistory {
 				const turn = this.#turn(event.turn.id);
 				if (!turn) break;
 				turn.role = event.turn.role;
-				turn.text = event.turn.transcript;
+				if (event.turn.transcript.trim()) turn.text = event.turn.transcript;
 				turn.final = true;
 				break;
 			}
 		}
 	}
 
-	capture(turnId?: string): CapturedCodexTurn {
+	capture(turnId: string): CapturedCodexTurn {
 		// Reserving an unseen ID here fences off any unrelated speech that arrives during the wait.
-		const candidate =
-			turnId === undefined ? this.#undelegated.findLast(turn => turn.role === "user") : this.#turn(turnId);
+		const candidate = this.#turn(turnId);
 		const end = candidate ? this.#undelegated.indexOf(candidate) : -1;
 		// Claim the prefix now, not when dispatched: overlapping handoffs own disjoint dialogue.
 		const captured = end < 0 ? [] : this.#undelegated.splice(0, end + 1);

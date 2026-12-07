@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import {
@@ -37,7 +37,7 @@ function typed(text: string, extra?: Partial<UserMessage>): AgentMessage {
 	return { role: "user", content: text, attribution: "user", timestamp: ++clock, ...extra };
 }
 
-function answer(text: string): AgentMessage {
+function answer(text: string): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text }],
@@ -95,6 +95,8 @@ function fakeSession(endpoint: "codex" | "custom") {
 	const transcripts = new Map<string, AgentMessage[]>();
 	let current = "a";
 	let disposed = false;
+	let queueNext = false;
+	let refuseNext = false;
 	const pending: (() => void)[] = [];
 	const inFlight: Promise<boolean>[] = [];
 	const transcript = (id: string): AgentMessage[] => {
@@ -124,12 +126,17 @@ function fakeSession(endpoint: "codex" | "custom") {
 				attribution: "user" | "agent";
 				details?: unknown;
 			},
-			options?: { triggerTurn?: boolean },
+			options?: { triggerTurn?: boolean; onQueued?: () => void },
 		) => {
 			const target = current;
+			const queued = queueNext;
+			const refused = refuseNext;
+			queueNext = false;
+			refuseNext = false;
 			const delivered = (async () => {
 				if (message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
 					if (options?.triggerTurn) requests.push(message.content);
+					if (refused) return false;
 					const { promise, resolve } = Promise.withResolvers<void>();
 					pending.push(resolve);
 					await promise;
@@ -142,12 +149,22 @@ function fakeSession(endpoint: "codex" | "custom") {
 				return false;
 			})();
 			inFlight.push(delivered);
+			if (queued) {
+				options?.onQueued?.();
+				return Promise.resolve(false);
+			}
 			return delivered;
 		},
 	} as unknown as LiveSessionControllerOptions["session"];
 	return {
 		session,
 		requests,
+		queueNext: () => {
+			queueNext = true;
+		},
+		refuseNext: () => {
+			refuseNext = true;
+		},
 		emit: (event: AgentSessionEvent) => listener?.(event),
 		transcript,
 		switchTo: (id: string) => {
@@ -155,6 +172,10 @@ function fakeSession(endpoint: "codex" | "custom") {
 		},
 		dispose: () => {
 			disposed = true;
+		},
+		admitNext: async () => {
+			pending.shift()?.();
+			await setImmediate();
 		},
 		admitAll: async () => {
 			for (const resolve of pending.splice(0)) resolve();
@@ -342,7 +363,7 @@ describe("delegation from the live wire to the working agent", () => {
 			peer.done("next", "user", current);
 			peer.delegate("next-work", "next");
 			if (completion === "after delegation") {
-				expect(peer.requests).toEqual([first]);
+				expect(peer.requests).toHaveLength(2);
 				peer.emit({ type: "agent_end", messages: [answer("XYZ is done.")] });
 			}
 			expect(peer.requests).toHaveLength(2);
@@ -359,7 +380,7 @@ describe("delegation from the live wire to the working agent", () => {
 		},
 	);
 
-	test("multiple voice discussions during active work queue disjoint handoffs in conversation order", async () => {
+	test("multiple voice discussions during active work steer disjoint handoffs in conversation order", async () => {
 		const peer = await startVoicePeer();
 		const first = "List the cedar logs.";
 		peer.create("first", "user");
@@ -380,20 +401,21 @@ describe("delegation from the live wire to the working agent", () => {
 		] as const;
 		for (const [index, dialogue] of discussions.entries()) {
 			peer.create(`ack-${index}`, "assistant");
-			peer.done(`ack-${index}`, "assistant", "I'll queue that.");
+			peer.done(`ack-${index}`, "assistant", "I'll handle that.");
 			for (const [turn, [role, text]] of dialogue.entries()) {
 				peer.create(`discussion-${index}-${turn}`, role);
 				peer.done(`discussion-${index}-${turn}`, role, text);
 			}
+			peer.queueNext();
 			peer.delegate(`work-${index}`, `discussion-${index}-2`);
 		}
-		expect(peer.requests).toEqual([first]);
+		await setImmediate();
+		expect(peer.requests).toHaveLength(3);
+		expect(peer.replies).toEqual([]);
 		for (const [index, dialogue] of discussions.entries()) {
-			peer.emit({ type: "agent_end", messages: [answer("Previous request finished.")] });
-			expect(peer.requests).toHaveLength(index + 2);
 			const request = peer.requests[index + 1]!;
 			expect(request).not.toContain(first);
-			expect(request).not.toContain("I'll queue that.");
+			expect(request).not.toContain("I'll handle that.");
 			let previous = -1;
 			for (const [, text] of dialogue) {
 				expect(request.split(text)).toHaveLength(2);
@@ -404,8 +426,13 @@ describe("delegation from the live wire to the working agent", () => {
 				if (other === index) continue;
 				for (const [, text] of otherDialogue) expect(request).not.toContain(text);
 			}
-			await peer.admitAll();
 		}
+		await peer.admitAll();
+		peer.emit({ type: "agent_end", messages: [answer("The grouped logs and empty-log report are ready.")] });
+		await setImmediate();
+		expect(
+			peer.replies.map(reply => [reply.delegation_item_id, reply.content.map(part => part.text).join("")]),
+		).toEqual([["work-1", expect.stringContaining("The grouped logs and empty-log report are ready.")]]);
 		await peer.controller.stop();
 	});
 
@@ -459,17 +486,56 @@ describe("delegation from the live wire to the working agent", () => {
 		await peer.controller.stop();
 	});
 
-	test("an unkeyed Codex handoff uses the latest user turn, even with empty delegation content", async () => {
+	test.each(["missing", "supplied"] as const)(
+		"an unkeyed Codex handoff with %s content never guesses from unrelated dialogue",
+		async content => {
+			const peer = await startVoicePeer();
+			peer.create("old", "user");
+			peer.done("old", "user", "An unrelated earlier task.");
+			peer.create("old-reply", "assistant");
+			peer.done("old-reply", "assistant", "Let's discuss that first.");
+			peer.delegate("unkeyed", undefined, ...(content === "supplied" ? ["A possibly incomplete suffix."] : []));
+			await setImmediate();
+			expect(peer.requests).toEqual([]);
+			expect(peer.replies).toHaveLength(1);
+			expect(peer.replies[0]!.delegation_item_id).toBe("unkeyed");
+			expect(peer.replies[0]!.content.map(part => part.text).join("")).toMatch(/repeat|again/i);
+			// Refusing an uncorrelated handoff must not consume the dialogue needed by a later keyed one.
+			peer.create("current", "user");
+			peer.done("current", "user", "Now use the plan we discussed.");
+			peer.delegate("keyed", "current");
+			expect(peer.requests).toEqual([expect.stringContaining("An unrelated earlier task.")]);
+			expect(peer.requests[0]).toContain("Let's discuss that first.");
+			expect(peer.requests[0]).toContain("Now use the plan we discussed.");
+			expect(peer.requests[0]).not.toContain("A possibly incomplete suffix.");
+			await peer.controller.stop();
+		},
+	);
+
+	test("a refused request reports non-execution and does not stall the next delegation", async () => {
 		const peer = await startVoicePeer();
-		const request = "Find the oldest cedar log.";
-		const later = "I will check on that.";
-		peer.create("current", "user");
-		peer.done("current", "user", request);
-		peer.create("spoken", "assistant");
-		peer.done("spoken", "assistant", later);
-		peer.delegate("unkeyed", undefined);
-		expect(peer.requests).toEqual([expect.stringContaining(request)]);
-		expect(peer.requests[0]).not.toContain(later);
+		peer.create("refused", "user");
+		peer.done("refused", "user", "Inspect the cedar logs.");
+		peer.refuseNext();
+		peer.delegate("refused-work", "refused");
+		await setImmediate();
+		expect(peer.controller.phase).toBe("listening");
+		expect(peer.replies).toHaveLength(1);
+		expect(peer.replies[0]!.delegation_item_id).toBe("refused-work");
+		expect(peer.replies[0]!.content.map(part => part.text).join("")).toMatch(/did not start/i);
+		peer.create("retry", "user");
+		peer.done("retry", "user", "Inspect the oak logs instead.");
+		peer.delegate("retry-work", "retry");
+		expect(peer.requests).toEqual(["Inspect the cedar logs.", "Inspect the oak logs instead."]);
+		await peer.admitAll();
+		peer.emit({ type: "agent_end", messages: [answer("The oak logs have no warnings.")] });
+		await setImmediate();
+		expect(
+			peer.replies.map(reply => [reply.delegation_item_id, reply.content.map(part => part.text).join("")]),
+		).toEqual([
+			["refused-work", expect.stringMatching(/did not start/i)],
+			["retry-work", expect.stringContaining("The oak logs have no warnings.")],
+		]);
 		await peer.controller.stop();
 	});
 
@@ -523,12 +589,18 @@ describe("delegation from the live wire to the working agent", () => {
 		peer.delegate("second-work", "oak", "oak suffix");
 		expect(peer.requests).toEqual([]);
 		peer.done("cedar", "user", firstRequest);
-		expect(peer.requests).toEqual([expect.stringContaining(firstRequest)]);
-		await peer.admitAll();
+		expect(peer.requests).toEqual([firstRequest, secondRequest]);
+		// Dispatch is immediate, but each reply must follow the request actually consumed by the model.
+		peer.emit({ type: "agent_end", messages: [answer("An earlier unrelated run ended.")] });
+		await peer.admitNext();
+		peer.emit({
+			type: "message_end",
+			message: { ...answer("Reading the cedar logs."), stopReason: "toolUse" },
+		});
 		peer.emit({ type: "agent_pause", messages: [answer(firstAnswer)], yielded: true, awaiting: true });
 		// The first run ends after the next delegation is dispatched, but before it enters the model.
 		peer.emit({ type: "agent_end", messages: [answer(firstAnswer)] });
-		await peer.admitAll();
+		await peer.admitNext();
 		peer.emit({ type: "agent_end", messages: [answer(secondAnswer)] });
 		peer.delegate("first-work", "cedar", "replayed after completion");
 		// All context sends are serialized promises; let them reach the transport before stopping it.
@@ -539,6 +611,7 @@ describe("delegation from the live wire to the working agent", () => {
 			reply.content.map(part => part.text).join(""),
 		]);
 		expect(spoken).toEqual([
+			["first-work", expect.stringContaining("Reading the cedar logs.")],
 			["first-work", expect.stringContaining(firstAnswer)],
 			["second-work", expect.stringContaining(secondAnswer)],
 		]);

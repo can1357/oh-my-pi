@@ -1077,23 +1077,48 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([HAIKU]);
 	});
 
-	it("does not dispatch a prompt after its usage preflight is cancelled", async () => {
-		const probeStarted = Promise.withResolvers<void>();
-		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation((_provider, options) => {
-			probeStarted.resolve();
-			const aborted = Promise.withResolvers<ModelUsageHealth>();
-			options.signal?.addEventListener("abort", () => aborted.reject(options.signal?.reason), { once: true });
-			return aborted.promise;
-		});
-		const { session, requested } = h.fallback({ settings: USAGE_AWARE });
-
-		const prompt = session.prompt("Do not send this after cancellation");
-		await probeStarted.promise;
-		await session.abort();
-		await prompt;
-
-		expect(requested).toEqual([]);
-	});
+	it.each(["prompt", "custom message"] as const)(
+		"does not dispatch a %s after its usage preflight is cancelled",
+		async deliver => {
+			const probeStarted = Promise.withResolvers<void>();
+			const health = vi.spyOn(h.registry.authStorage.health, "model").mockImplementation((_provider, options) => {
+				probeStarted.resolve();
+				const aborted = Promise.withResolvers<ModelUsageHealth>();
+				options.signal?.addEventListener("abort", () => aborted.reject(options.signal?.reason), { once: true });
+				return aborted.promise;
+			});
+			const { session, requested } = h.fallback({ settings: USAGE_AWARE });
+			let queued = false;
+			const dispatched =
+				deliver === "prompt"
+					? session.prompt("Do not send this after cancellation")
+					: session.sendCustomMessage(
+							{ customType: "voice-request", content: "Do not send this after cancellation", display: true },
+							{
+								triggerTurn: true,
+								onQueued: () => {
+									queued = true;
+								},
+							},
+						);
+			await probeStarted.promise;
+			await session.abort();
+			const started = await dispatched;
+			expect(requested).toEqual([]);
+			if (deliver === "custom message") {
+				expect(started).toBe(false);
+				expect(queued).toBe(false);
+				health.mockResolvedValue({ state: "healthy", accounts: [] });
+				expect(
+					await session.sendCustomMessage(
+						{ customType: "voice-request", content: "Try a new request after cancellation", display: true },
+						{ triggerTurn: true },
+					),
+				).toBe(true);
+				expect(requested).toEqual([SONNET]);
+			}
+		},
+	);
 
 	it.each([
 		{ cancel: "the prompt is aborted", deliver: "prompt" },
