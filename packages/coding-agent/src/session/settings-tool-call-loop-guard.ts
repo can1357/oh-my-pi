@@ -1,12 +1,32 @@
 import type { AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import type { Settings } from "../config/settings";
+import { type BashToolDetails, formatWallTimeNotice } from "../tools/details/bash";
+import { stripTrailingNotice } from "../tools/output-meta-format";
 import { toolCommandCallName } from "../tools/tool-commands";
 import {
 	cfgModelToolCallLoopGuardEnabled,
 	cfgModelToolCallLoopGuardExemptTools,
 	cfgModelToolCallLoopGuardThreshold,
 } from "./settings";
+
+/**
+ * A bash result without the `[took 12.34s]` notice bash adds to runs of a
+ * second or more, so two runs that differ only in duration return the same result.
+ */
+function withoutWallTimeNotice(result: ToolResultMessage): ToolResultMessage {
+	if (result.toolName !== "bash") return result;
+	const details = result.details as BashToolDetails | undefined;
+	if (details?.wallTimeMs === undefined || details.wallTimeNoticeEmitted === false) return result;
+	const notice = formatWallTimeNotice(details.wallTimeMs);
+	return {
+		...result,
+		content: result.content.map(part =>
+			part.type === "text" ? { ...part, text: stripTrailingNotice(part.text, notice) } : part,
+		),
+	};
+}
 
 /**
  * A {@link ToolCallLoopGuard} configured by the `model.toolCallLoopGuard.*` settings and rebuilt
@@ -35,7 +55,7 @@ export class SettingsToolCallLoopGuard {
 		return (
 			this.#active(settings)?.recordTurn({
 				message: context.message,
-				toolResults: context.toolResults,
+				toolResults: context.toolResults.map(withoutWallTimeNotice),
 				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
 				unresolvedToolCallIds: context.unresolvedToolCallIds,
 			}) ?? null

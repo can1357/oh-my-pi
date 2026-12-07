@@ -4,6 +4,11 @@ import type { AssistantMessage, ToolCall, ToolResultMessage } from "../types";
 const LEGACY_INTENT_FIELD = "__intent";
 const RESULT_SUMMARY_LIMIT = 200;
 const ARGUMENT_SUMMARY_LIMIT = 400;
+/**
+ * Longest rotation of turns the cycle check recognizes. Loops seen in practice
+ * rotate through two to four turns: `ABAB`, `ABCABC`, `ABAC`, `ABCD`.
+ */
+const MAX_CYCLE_PERIOD = 4;
 const PATH_ARGUMENT_KEY =
 	/(?:^|[_-])(?:paths?|files?|filepaths?|filenames?|dirs?|directories?|cwd|urls?|uris?)(?:[_-]|$)/i;
 /** Argument keys whose changing value advances through a result set instead of repeating it. */
@@ -30,20 +35,35 @@ export interface ToolCallLoopTurn {
 	readonly unresolvedToolCallIds?: readonly string[];
 }
 
+/** One call a loop detection reports: what was called and what it returned. */
+export interface ToolCallLoopCall {
+	readonly toolName: string;
+	readonly argumentsSummary: string;
+	readonly resultSummary: string;
+}
+
 /**
- * Details needed to steer the model away from a tool-call loop.
+ * Details needed to steer the model away from a tool-call loop. The reported
+ * call (`toolName` and the summaries) is the latest turn's.
  *
  * `repeated_tool_call`: the same calls repeated across consecutive turns.
  * `unresolved_tool_call`: consecutive turns called only tools that do not
- * exist, whatever their names or arguments; the reported call is the latest.
+ * exist, whatever their names or arguments.
+ * `tool_call_cycle`: consecutive turns rotated through the same two to four
+ * turns of calls, each returning what it returned one rotation earlier;
+ * `cycle` holds one rotation, oldest first.
+ *
+ * `count` is the number of consecutive turns in the repetition. `stalled`
+ * marks a repetition whose results repeat as well, so it observes nothing new;
+ * a repeated poll whose output keeps changing is not stalled.
  */
-export interface RepeatedToolCallDetection {
-	readonly kind: "repeated_tool_call" | "unresolved_tool_call";
-	readonly toolName: string;
+export type RepeatedToolCallDetection = ToolCallLoopCall & {
 	readonly count: number;
-	readonly resultSummary: string;
-	readonly argumentsSummary: string;
-}
+	readonly stalled: boolean;
+} & (
+		| { readonly kind: "repeated_tool_call" | "unresolved_tool_call" }
+		| { readonly kind: "tool_call_cycle"; readonly cycle: readonly ToolCallLoopCall[] }
+	);
 
 function canonicalizeToolCallValue(value: unknown): unknown {
 	if (Array.isArray(value)) {
@@ -123,9 +143,47 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 	return summarizeText(textParts.join("\n"), RESULT_SUMMARY_LIMIT);
 }
 
+function summarizeCall(call: ToolCall, toolResults: readonly ToolResultMessage[]): ToolCallLoopCall {
+	return {
+		toolName: call.name,
+		argumentsSummary: summarizeText(
+			JSON.stringify(canonicalizeToolCallValue(call.arguments)),
+			ARGUMENT_SUMMARY_LIMIT,
+		),
+		resultSummary: summarizeToolResult(toolResults, call.id),
+	};
+}
+
+/** A counted turn as the cycle check remembers it. */
+interface TurnOutcome {
+	/** Hash of the turn's calls and their results; `undefined` matches no other turn. */
+	readonly key: number | bigint | undefined;
+	/** The call a detection reports for this turn. */
+	readonly call: ToolCall;
+	readonly toolResults: readonly ToolResultMessage[];
+}
+
 /**
- * Detects tool-call loops across model turns: consecutive identical calls, and
- * consecutive turns whose every call failed to resolve to a tool.
+ * Hashes a turn's calls together with what each returned, so two turns match
+ * only when the same calls produced the same results. Like the call
+ * fingerprint, it ignores the order of parallel calls.
+ */
+function outcomeKey(
+	toolCalls: readonly ToolCall[],
+	callKeys: readonly string[],
+	toolResults: readonly ToolResultMessage[],
+): number | bigint {
+	const entries = toolCalls.map((call, index) => {
+		const result = toolResults.find(candidate => candidate.toolCallId === call.id);
+		return JSON.stringify([callKeys[index], result?.isError ?? null, result?.content ?? null]);
+	});
+	return Bun.hash(entries.sort().join("\n"));
+}
+
+/**
+ * Detects tool-call loops across model turns: consecutive identical calls,
+ * consecutive turns whose every call failed to resolve to a tool, and short
+ * cycles of turns that keep returning the same results.
  */
 export class ToolCallLoopGuard {
 	#threshold: number;
@@ -136,6 +194,10 @@ export class ToolCallLoopGuard {
 	#lastNormalizedHash: string | undefined;
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
+	/** The latest counted turns, oldest first; at most {@link MAX_CYCLE_PERIOD}. */
+	#outcomes: TurnOutcome[] = [];
+	/** Index `p - 1`: consecutive turns whose outcome matched the turn `p` turns before them. */
+	#periodRuns: number[] = Array.from({ length: MAX_CYCLE_PERIOD }, () => 0);
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
@@ -156,15 +218,21 @@ export class ToolCallLoopGuard {
 		return this.#isExempt(call) && toolResults.find(result => result.toolCallId === call.id)?.noop !== true;
 	}
 
+	#resetRepeats(): void {
+		this.#lastHash = undefined;
+		this.#count = 0;
+		this.#lastNormalizedHash = undefined;
+		this.#lastAssistantText = undefined;
+		this.#unresolvedCount = 0;
+		this.#outcomes.length = 0;
+		this.#periodRuns.fill(0);
+	}
+
 	/** Records one completed turn and reports repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
 		if (toolCalls.length === 0) {
-			this.#lastHash = undefined;
-			this.#count = 0;
-			this.#lastNormalizedHash = undefined;
-			this.#lastAssistantText = undefined;
-			this.#unresolvedCount = 0;
+			this.#resetRepeats();
 			return null;
 		}
 		const unresolvedIds = turn.unresolvedToolCallIds;
@@ -182,22 +250,14 @@ export class ToolCallLoopGuard {
 			const idle =
 				!turn.injectedContext &&
 				toolCalls.every(tc => turn.toolResults.find(result => result.toolCallId === tc.id)?.useless === true);
-			if (!idle) {
-				this.#lastHash = undefined;
-				this.#count = 0;
-				this.#lastNormalizedHash = undefined;
-				this.#lastAssistantText = undefined;
-				this.#unresolvedCount = 0;
-			}
+			if (!idle) this.#resetRepeats();
 			return null;
 		} else {
 			this.#unresolvedCount = 0;
 		}
 
-		const canonicalCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
-			.sort();
-		const turnHash = JSON.stringify(canonicalCalls);
+		const callKeys = toolCalls.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]));
+		const turnHash = JSON.stringify(callKeys.toSorted());
 		const normalizedCalls = toolCalls
 			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
 			.sort();
@@ -223,31 +283,65 @@ export class ToolCallLoopGuard {
 		this.#lastNormalizedHash = assistantText.length > 0 ? normalizedHash : undefined;
 		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
 
+		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
+		const stalledPeriod = this.#recordOutcome(turn, toolCalls, callKeys, reportCall);
+		const stalled = stalledPeriod !== undefined;
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
-			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
+			const latest = toolCalls[toolCalls.length - 1]!;
+			return {
+				kind: "unresolved_tool_call",
+				...summarizeCall(latest, turn.toolResults),
+				count: this.#unresolvedCount,
+				stalled,
+			};
 		}
-		if (this.#count < this.#threshold) return null;
-		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		if (this.#count >= this.#threshold) {
+			return {
+				kind: "repeated_tool_call",
+				...summarizeCall(reportCall, turn.toolResults),
+				count: this.#count,
+				stalled,
+			};
+		}
+		// A turn matching the previous one has identical calls, so a stalled
+		// period of 1 always reaches the repeat above: this is a rotation through
+		// two or more distinct turns.
+		if (stalledPeriod === undefined) return null;
+		return {
+			kind: "tool_call_cycle",
+			...summarizeCall(reportCall, turn.toolResults),
+			count: this.#periodRuns[stalledPeriod - 1]! + stalledPeriod,
+			stalled,
+			cycle: this.#outcomes.slice(-stalledPeriod).map(outcome => summarizeCall(outcome.call, outcome.toolResults)),
+		};
 	}
 
-	#detection(
-		kind: RepeatedToolCallDetection["kind"],
-		reportCall: ToolCall,
-		count: number,
+	/**
+	 * Appends the turn to the cycle history and returns the shortest period `p`
+	 * whose rotation has now repeated `threshold` times: the latest
+	 * `threshold * p` turns made the same `p` turns of calls and got the same
+	 * results each time.
+	 */
+	#recordOutcome(
 		turn: ToolCallLoopTurn,
-	): RepeatedToolCallDetection {
-		return {
-			kind,
-			toolName: reportCall.name,
-			count,
-			resultSummary: summarizeToolResult(turn.toolResults, reportCall.id),
-			argumentsSummary: summarizeText(
-				JSON.stringify(canonicalizeToolCallValue(reportCall.arguments)),
-				ARGUMENT_SUMMARY_LIMIT,
-			),
-		};
+		toolCalls: readonly ToolCall[],
+		callKeys: readonly string[],
+		reportCall: ToolCall,
+	): number | undefined {
+		// Context delivered beside the results is new input, so that turn repeats nothing.
+		const key = turn.injectedContext ? undefined : outcomeKey(toolCalls, callKeys, turn.toolResults);
+		let stalledPeriod: number | undefined;
+		for (let period = 1; period <= MAX_CYCLE_PERIOD; period++) {
+			const earlier = this.#outcomes[this.#outcomes.length - period];
+			const run = key !== undefined && earlier?.key === key ? this.#periodRuns[period - 1]! + 1 : 0;
+			this.#periodRuns[period - 1] = run;
+			// The matching turns plus the first rotation they repeat span `run + period` turns.
+			if (stalledPeriod === undefined && run >= Math.max(1, (this.#threshold - 1) * period)) stalledPeriod = period;
+		}
+		this.#outcomes.push({ key, call: reportCall, toolResults: turn.toolResults });
+		if (this.#outcomes.length > MAX_CYCLE_PERIOD) this.#outcomes.shift();
+		return stalledPeriod;
 	}
 }

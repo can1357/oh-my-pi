@@ -19,6 +19,7 @@ import {
 } from "./tool-call-loop-redirect";
 
 import { cfgEditStreamingAbort } from "../edit/settings";
+import { cfgModelToolCallLoopGuardStopAfter } from "./settings";
 
 /** Abort reason (and aborted-message `errorMessage`) for a failed streamed edit preview. */
 const STREAMING_EDIT_ABORT_REASON = "Streaming edit preview failed";
@@ -183,19 +184,73 @@ export class StreamingEditGuard {
 	}
 }
 
-/** Detects cross-turn tool loops. */
+/**
+ * The reason a stalled tool-call loop stopped its run: the aborted turn's
+ * error, shown in the transcript and printed by print mode.
+ */
+function toolCallLoopStopReason(detection: RepeatedToolCallDetection, ignoredRedirects: number): string {
+	const loop =
+		detection.kind === "tool_call_cycle"
+			? `a ${detection.cycle.length}-turn cycle of ${detection.cycle.map(call => `\`${call.toolName}\``).join(", ")} calls`
+			: detection.kind === "unresolved_tool_call"
+				? `calls to tools that do not exist (latest \`${detection.toolName}\`)`
+				: `\`${detection.toolName}\` calls`;
+	return `Stopped a tool-call loop: ${loop} repeated for ${detection.count} turns, returning the same results through ${ignoredRedirects} ignored loop redirects.`;
+}
+
+/** Detects cross-turn tool loops; stops the run when a stalled loop keeps ignoring its redirect. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
-	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	// Switching the guard off also forgets the redirects a stalled loop ignored.
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard(() => {
+		this.#stalledRedirects = 0;
+	});
+	/** Redirects issued to the current stalled loop; each stalled turn after one ignored it. */
+	#stalledRedirects = 0;
+	/** Prompt those redirects belong to: a new prompt is new input, so the count restarts. */
+	#stalledSequence = -1;
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
-	/** Records a completed turn and injects a redirect when calls repeat. */
+	/**
+	 * Records a completed turn and injects a redirect when calls repeat. A
+	 * stalled loop (its results repeat too) that already ignored
+	 * `model.toolCallLoopGuard.stopAfter` redirects stops the run instead.
+	 */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
-		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
+		const sequence = this.#host.promptSequence();
+		if (!detection?.stalled || sequence !== this.#stalledSequence) {
+			this.#stalledRedirects = 0;
+			this.#stalledSequence = sequence;
+		}
+		if (!detection) return;
+		if (detection.stalled) {
+			const stopAfter = Math.trunc(cfgModelToolCallLoopGuardStopAfter.get(this.#host.settings));
+			if (stopAfter > 0 && this.#stalledRedirects >= stopAfter && context?.willContinue) {
+				this.#stopStalledLoop(detection);
+				return;
+			}
+			this.#stalledRedirects++;
+		}
+		this.#injectToolCallLoopRedirect(messages, detection);
+	}
+
+	/** Aborts the run with the loop as its error, so print mode exits instead of looping until its time limit. */
+	#stopStalledLoop(detection: RepeatedToolCallDetection): void {
+		const reason = toolCallLoopStopReason(detection, this.#stalledRedirects);
+		logger.warn("stalled tool-call loop ignored its redirects; stopping the run", {
+			kind: detection.kind,
+			toolName: detection.toolName,
+			count: detection.count,
+			ignoredRedirects: this.#stalledRedirects,
+		});
+		this.#stalledRedirects = 0;
+		// The next prompt starts counting from scratch.
+		this.#toolCallLoopGuard.reset();
+		this.#host.agent.abort(new Error(reason));
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {

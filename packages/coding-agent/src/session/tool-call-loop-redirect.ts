@@ -1,5 +1,6 @@
-import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { RepeatedToolCallDetection, ToolCallLoopCall } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { prompt } from "@oh-my-pi/pi-utils";
+import toolCallCycleRedirectTemplate from "../prompts/system/tool-call-cycle-redirect.md" with { type: "text" };
 import toolCallLoopRedirectTemplate from "../prompts/system/tool-call-loop-redirect.md" with { type: "text" };
 import unresolvedToolCallLoopRedirectTemplate from "../prompts/system/unresolved-tool-call-loop-redirect.md" with { type: "text" };
 
@@ -12,6 +13,10 @@ export interface ToolCallLoopRedirectDetails {
 	count: number;
 	argumentsSummary: string;
 	resultSummary: string;
+	/** The repeated calls returned the same results too; the redirect counts toward stopping the run. */
+	stalled: boolean;
+	/** `tool_call_cycle` only: one rotation of calls, oldest first. */
+	cycle?: readonly ToolCallLoopCall[];
 }
 
 /**
@@ -22,6 +27,17 @@ export interface ToolCallLoopRedirectDetails {
  * the default converter that keeps only LLM-native roles).
  */
 export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection): string {
+	if (detection.kind === "tool_call_cycle") {
+		return prompt.render(toolCallCycleRedirectTemplate, {
+			count: detection.count,
+			period: detection.cycle.length,
+			steps: detection.cycle.map(call => ({
+				tool_name: call.toolName,
+				arguments_summary: call.argumentsSummary,
+				result_summary: call.resultSummary || "(no text result)",
+			})),
+		});
+	}
 	const template =
 		detection.kind === "unresolved_tool_call" ? unresolvedToolCallLoopRedirectTemplate : toolCallLoopRedirectTemplate;
 	return prompt.render(template, {
@@ -39,5 +55,7 @@ export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection
 		count: detection.count,
 		argumentsSummary: detection.argumentsSummary,
 		resultSummary: detection.resultSummary,
+		stalled: detection.stalled,
+		...(detection.kind === "tool_call_cycle" && { cycle: detection.cycle }),
 	};
 }

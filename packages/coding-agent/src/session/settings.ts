@@ -441,6 +441,19 @@ export const cfgModelToolCallLoopGuardExemptTools = register({
 	},
 });
 
+export const cfgModelToolCallLoopGuardStopAfter = register({
+	id: "model.toolCallLoopGuard.stopAfter",
+	type: "number",
+	default: 10,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Tool-Call Loop Stop After",
+		description:
+			"Loop redirects the model may ignore while its repeated tool calls keep returning the same results before the run is stopped (0 never stops)",
+	},
+});
+
 export const cfgInlineToolDescriptors = register({
 	id: "inlineToolDescriptors",
 	type: "enum",

@@ -57,6 +57,7 @@ describe("ToolCallLoopGuard", () => {
 			count: 5,
 			resultSummary: "1263 passed, 4 skipped",
 			argumentsSummary: '{"command":"pytest -q","timeout":120}',
+			stalled: true,
 		});
 	});
 
@@ -214,6 +215,7 @@ describe("ToolCallLoopGuard multi-call turns", () => {
 			count: 2,
 			resultSummary: "command output",
 			argumentsSummary: '{"command":"echo a"}',
+			stalled: false,
 		});
 	});
 
@@ -240,11 +242,40 @@ describe("ToolCallLoopGuard multi-call turns", () => {
 		expect(guard.recordTurn(turn(batchA()))).toBeNull();
 		expect(guard.recordTurn(turn(batchA().reverse()))).toMatchObject({ count: 2 });
 	});
+});
 
-	test("does not count alternating distinct batches", () => {
+describe("ToolCallLoopGuard rotations and stalls", () => {
+	const grep = (pattern: string) => bash(`grep -n ${pattern} src/code_map.rs`, `${pattern}: no match`);
+
+	test.each([
+		{ label: "three-turn rotation", rotation: ["A", "B", "C"] },
+		{ label: "four-turn rotation that revisits a call (ABAC)", rotation: ["A", "B", "A", "C"] },
+	])("flags a $label once every turn of it repeated threshold times", ({ rotation }) => {
+		const guard = guardOf(3);
+		const detections = Array.from({ length: rotation.length * 3 }, (_, i) =>
+			guard.recordTurn(turn([grep(rotation[i % rotation.length]!)])),
+		);
+		expect(detections.slice(0, -1).every(detection => detection === null)).toBe(true);
+		expect(detections.at(-1)).toMatchObject({
+			kind: "tool_call_cycle",
+			count: rotation.length * 3,
+			stalled: true,
+			cycle: rotation.map(pattern => ({ argumentsSummary: `{"command":"grep -n ${pattern} src/code_map.rs"}` })),
+		});
+	});
+
+	test("marks a repeated call stalled only once its results stop changing", () => {
+		const guard = guardOf(3);
+		const log = ["line 1", "line 2", "line 3", "line 4", "line 4", "line 4", "line 4"];
+		const stalled = log.map(tail => guard.recordTurn(turn([bash("tail -n 1 build.log", tail)]))?.stalled ?? null);
+		expect(stalled).toEqual([null, null, false, false, false, true, true]);
+	});
+
+	test("does not count a turn that delivered injected context toward a stall", () => {
 		const guard = guardOf(2);
-		const turns = [batchA(), [bash("echo b")], batchA(), [bash("echo b")]];
-		expect(turns.map(calls => guard.recordTurn(turn(calls)))).toEqual([null, null, null, null]);
+		const grepTurn = () => turn([bash("grep -n createRemoved src/index.ts", "(no output)")]);
+		const turns = [grepTurn(), { ...grepTurn(), injectedContext: true }, grepTurn(), grepTurn()];
+		expect(turns.map(t => guard.recordTurn(t)?.stalled ?? null)).toEqual([null, false, false, true]);
 	});
 });
 
@@ -266,6 +297,7 @@ describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {
 			count: 3,
 			resultSummary: "Tool ed not found",
 			argumentsSummary: '{"path":"c.txt"}',
+			stalled: false,
 		});
 		// Still stuck: keeps reporting past the threshold, like the identical-call bound.
 		expect(guard.recordTurn(missTurn("ba"))).toMatchObject({ kind: "unresolved_tool_call", count: 4 });
