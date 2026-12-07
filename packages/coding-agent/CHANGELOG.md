@@ -41,6 +41,7 @@
 - Auto-charts reserve Sankey diagrams for flows between recurring states, use scatter plots for genuine tradeoffs, and skip single-series charts with fewer than three values.
 - Auto-charts no longer plot identifiers, settings, or the first figure of a bundled specification as measurements. Timing values with speedup annotations and bars with upper bounds now plot correctly, and prices in different currencies no longer share an axis.
 - Auto-charts keep row numbers, model versions, HTTP status codes, and benchmark settings off measurement axes.
+- ACP clients now receive `_omp/retry/start` and `_omp/retry/end` extension notifications while a failed model request backs off and retries, so a retrying turn is no longer indistinguishable from a hung one ([#22153](https://github.com/can1357/oh-my-pi/pull/22153) by [@ZiwayZhao](https://github.com/ZiwayZhao))
 
 ## [19.4.8] - 2026-12-07
 

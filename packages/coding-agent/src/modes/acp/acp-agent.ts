@@ -2067,7 +2067,6 @@ export class AcpAgent implements Agent {
 				},
 			};
 		} else if (event.type === "auto_retry_start") {
-			// Without this a client sees nothing while a failed request backs off and retries.
 			notification = {
 				method: "_omp/retry/start",
 				params: {
