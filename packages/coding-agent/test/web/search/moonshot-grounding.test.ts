@@ -122,7 +122,9 @@ describe("Moonshot Web Search Pro grounding", () => {
 	});
 
 	it("is unavailable and sends nothing without the selected provider's key", async () => {
-		const { error, seen, available } = await run("moonshot", model, { search_results: [] }, {}, null);
+		// No env mapping for this provider id, so an exported MOONSHOT_API_KEY cannot stand in for the selected key.
+		const unkeyed = { ...model, provider: "moonshot-unkeyed" };
+		const { error, seen, available } = await run("moonshot", unkeyed, { search_results: [] }, {}, null);
 		expect(available).toBe(false);
 		expect(error).toBeDefined();
 		expect(seen.url).toBeUndefined();
