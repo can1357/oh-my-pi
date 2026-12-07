@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Model fallback now runs when quota retries are exhausted, even if another account is due to become available soon.
 - Web reads now accept compressed responses on the first request instead of fetching binary-looking pages twice.
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
