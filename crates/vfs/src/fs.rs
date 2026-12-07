@@ -585,6 +585,20 @@ fn helper_exited() -> io::Error {
 	io::Error::other("FIFO open thread exited")
 }
 
+#[cfg(unix)]
+pub(crate) const ACCESS_FLAGS: libc::c_int = {
+	#[cfg(target_os = "android")]
+	{
+		// Bionic on API 28 rejects nonzero flags; Termux runs with matching real
+		// and effective IDs.
+		0
+	}
+	#[cfg(not(target_os = "android"))]
+	{
+		libc::AT_EACCESS
+	}
+};
+
 /// Whether this process may open `path` with `mode` (`R_OK`, `W_OK`), by its
 /// effective IDs.
 #[cfg(unix)]
@@ -594,7 +608,7 @@ fn may_access(path: &Path, mode: libc::c_int) -> bool {
 		return false;
 	};
 	// SAFETY: `path` is a NUL-terminated string alive for the call.
-	unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+	unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, ACCESS_FLAGS) == 0 }
 }
 
 /// Reads a whole host file. Under a cancellable scope the read goes through

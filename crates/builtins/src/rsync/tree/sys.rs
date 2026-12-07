@@ -267,6 +267,7 @@ pub(crate) fn mknodat(
 	}))
 }
 
+#[cfg(not(target_os = "android"))]
 /// `mkfifoat(dir, name, mode)`.
 pub(crate) fn mkfifoat(dir: Option<BorrowedFd<'_>>, name: &CStr, mode: u32) -> io::Result<()> {
 	check(retry(|| {

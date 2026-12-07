@@ -40,6 +40,9 @@
 ### Breaking Changes
 
 - `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+### Added
+
+- Added an experimental Android ARM64 native-addon cross-target for standalone Termux builds.
 
 ### Fixed
 

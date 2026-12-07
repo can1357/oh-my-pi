@@ -31,12 +31,14 @@ pub mod block;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod bundled_libc;
 pub mod chromium;
+#[cfg(not(target_os = "android"))]
 pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
 #[cfg(target_os = "linux")]
 mod dbus_rt;
+#[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;

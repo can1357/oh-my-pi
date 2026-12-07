@@ -118,6 +118,30 @@ bun run build
 bun run check
 ```
 
+### Android ARM64
+
+The experimental `android-arm64` cross-target builds the native addon for
+Android 9 (API 28). From the workspace root, with Bazel and Android NDK 25b or
+newer, build the addon:
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk bun scripts/bazel-natives.ts android-arm64
+```
+
+The addon is installed at
+`packages/natives/native/pi_natives.android-arm64.node`. Host-only load probes
+skip Android artifacts when the builder is not Android.
+
+Standalone coding-agent builds embed the matching addon in the executable;
+see the [coding-agent developer guide](../coding-agent/DEVELOPMENT.md#optional-android-arm64-standalone-build)
+for build and manual transfer instructions.
+
+Android does not provide desktop sessions. The package root and
+`@oh-my-pi/pi-natives/desktop` can be imported, but calling
+`createDesktopSession()` throws
+`Unsupported: desktop sessions are not supported on this platform.` Android
+screen capture and input are unavailable.
+
 ## Architecture
 
 `@oh-my-pi/pi-natives` publishes a small core package plus generated

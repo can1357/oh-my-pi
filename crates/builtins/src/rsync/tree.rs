@@ -842,6 +842,9 @@ impl Tree {
 					drop(sys::openat(dir, &at.name, flags, perm)?);
 				},
 				NodeKind::Fifo => {
+					#[cfg(target_os = "android")]
+					sys::mknodat(dir, &at.name, libc::S_IFIFO as u32 | perm, 0)?;
+					#[cfg(not(target_os = "android"))]
 					if sys::mknodat(dir, &at.name, libc::S_IFIFO as u32 | perm, 0).is_err() {
 						sys::mkfifoat(dir, &at.name, perm)?;
 					}

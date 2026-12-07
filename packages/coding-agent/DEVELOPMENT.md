@@ -22,6 +22,47 @@ Run from `packages/coding-agent/` (or add `--cwd=packages/coding-agent`):
 | Autofix: lint + format prompts | `bun run fix`         |
 | Build the `dist/omp` binary    | `bun run build`       |
 
+## Optional Android ARM64 standalone build
+
+From a Linux host at the repo root, run:
+
+```sh
+ANDROID_NDK_HOME=/path/to/android-ndk bun --cwd=packages/coding-agent run build:android
+```
+
+Requires Android NDK 25b or newer and released Bun 1.4.5. The build cross-compiles
+the native addon for Android ARM64 (API 28) with Bazel and embeds it in Bun's
+`bun-linux-arm64-android` standalone executable. The output is
+`packages/coding-agent/dist/omp-android-arm64`; it includes Bun and needs no
+separate runtime or addon.
+
+If the Android addon was built separately, stage it as
+`packages/natives/native/pi_natives.android-arm64.node` and pass
+`--use-staged-addon` to `build:android` to package it without rerunning Bazel.
+
+Transfer the executable manually. For example, on the host:
+
+```sh
+adb push packages/coding-agent/dist/omp-android-arm64 /sdcard/Download/omp-android-arm64
+```
+
+In Termux, grant shared-storage access with `termux-setup-storage` if needed,
+then copy the executable into Termux's private storage:
+
+```sh
+mkdir -p "$PREFIX/bin"
+cp "$HOME/storage/downloads/omp-android-arm64" "$PREFIX/bin/omp"
+chmod 755 "$PREFIX/bin/omp"
+omp --version
+```
+
+`$PREFIX/bin` is on Termux's `PATH`. With Termux:API installed, text clipboard
+access uses `termux-clipboard-get` and `termux-clipboard-set`; image clipboard
+and desktop automation are unsupported on Android.
+
+Cross-compilation does not verify Android/Termux or seccomp compatibility;
+validate on a native, non-root Termux device.
+
 Type checks use Bun's built-in checker (`bun check --no-script`); the explicit
 flag bypasses each package's `check` script. Stable TypeScript is retained only
 for publishing declarations and JavaScript, which `bun check` does not emit.

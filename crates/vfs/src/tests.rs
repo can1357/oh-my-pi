@@ -648,7 +648,9 @@ fn fifo_this_process_cannot_write_still_opens_on_connect_and_observes_the_token(
 	set_mode(&fifo, 0o400);
 	let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
 	// SAFETY: `c_path` is a NUL-terminated string alive for the call.
-	if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0
+	if unsafe {
+		libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, crate::fs::ACCESS_FLAGS)
+	} == 0
 	{
 		eprintln!(
 			"skipped: this process may write a mode 0400 FIFO (root), so the case cannot arise"
@@ -808,9 +810,9 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 		std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(mode)).unwrap();
 		let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
 		// SAFETY: `c_path` is a NUL-terminated string alive for the call.
-		let readable =
-			unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::R_OK, libc::AT_EACCESS) }
-				== 0;
+		let readable = unsafe {
+			libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::R_OK, crate::fs::ACCESS_FLAGS)
+		} == 0;
 		if mode == 0o200 && readable {
 			eprintln!("skipped mode 0200: this process may read it (root), so the case cannot arise");
 			continue;
