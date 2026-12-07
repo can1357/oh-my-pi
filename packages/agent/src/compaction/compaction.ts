@@ -2183,29 +2183,34 @@ export async function compact(
 			}: RemoteCompactionV2Input,
 			rewriteOutputs: boolean,
 		): Promise<void> => {
-			const instructions = codexBody
-				? typeof codexBody.instructions === "string"
-					? codexBody.instructions
-					: ""
-				: systemPrompt.join("\n\n");
 			// Responses serialization is needed only for this native compaction request.
-			const tools = codexBody
-				? Array.isArray(codexBody.tools)
-					? codexBody.tools
-					: undefined
-				: requestTools
+			const tools =
+				!codexBody && requestTools
 					? (await import("@oh-my-pi/pi-ai/providers/openai-responses")).convertTools(
 							requestTools,
 							model.compat.supportsStrictMode,
 							model,
 						)
 					: undefined;
+			const requestOptions = {
+				sessionId: summaryOptions.sessionId,
+				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				retainedMessageBudget: settings.v2RetainedMessageBudget,
+				retainedUserItems,
+			};
+			const request = codexBody
+				? buildCompactionV2RequestFromBody(model, codexBody, requestOptions)
+				: buildCompactionV2Request(model, remoteHistory, systemPrompt, {
+						...requestOptions,
+						tools,
+						...buildCompactionV2PolicyOptions(model, summaryOptions.thinkingLevel),
+					});
 			const trimmed = trimRemoteCompactionInputToContextWindow(
-				remoteHistory,
+				request.input,
 				new Tokenizer(model),
 				model.contextWindow,
-				instructions,
-				tools,
+				typeof request.body.instructions === "string" ? request.body.instructions : undefined,
+				Array.isArray(request.body.tools) ? request.body.tools : undefined,
 				{ rewriteOutputs },
 			);
 			if (trimmed.rewrittenOutputs > 0) {
@@ -2219,20 +2224,10 @@ export async function compact(
 				});
 			}
 			assertRemoteCompactionInputFits(trimmed, model);
-			const requestOptions = {
-				sessionId: summaryOptions.sessionId,
-				promptCacheKey: summaryOptions.remotePromptCacheKey,
-				retainedMessageBudget: settings.v2RetainedMessageBudget,
-				retainedUserItems,
-			};
-			const request = codexBody
-				? buildCompactionV2RequestFromBody(model, { ...codexBody, input: trimmed.input }, requestOptions)
-				: buildCompactionV2Request(model, trimmed.input, instructions, {
-						...requestOptions,
-						systemPrompt,
-						tools,
-						...buildCompactionV2PolicyOptions(model, summaryOptions.thinkingLevel),
-					});
+			if (trimmed.input !== request.input) {
+				request.input = trimmed.input;
+				request.body.input = trimmed.input;
+			}
 			const startedAt = Date.now();
 			const remote = await withAuth(
 				apiKey,

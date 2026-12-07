@@ -1751,7 +1751,7 @@ export function buildParams(
 	// Prepend instructions after building history: a full native replay snapshot
 	// replaces the input accumulated by buildResponsesInput.
 	let systemInstructions: string | undefined;
-	if (usesInlineDeveloperInstructions(model, policy.messages.systemRole)) {
+	if (usesInlineDeveloperInstructions(model.compat.uncachedInstructions, policy.messages.systemRole)) {
 		messages.unshift(...buildResponsesDeveloperInstructions(context.systemPrompt));
 	} else {
 		systemInstructions = normalizeSystemPrompts(context.systemPrompt).join("\n\n") || undefined;
