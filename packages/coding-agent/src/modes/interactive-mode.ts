@@ -6471,14 +6471,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options?.clearResume) clearProgramResume();
 		else disposeProgramResume();
 		popTerminalTitle();
-		const ownsUi = this.#ownsStartedUi;
 		this.stop();
-		if (ownsUi) {
-			try {
-				await this.shell.stop();
-			} catch (error) {
-				logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
-			}
+		// Also waits out a hand-back an earlier stop() left in flight.
+		try {
+			await this.shell.stop();
+		} catch (error) {
+			logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
 		}
 	}
 
