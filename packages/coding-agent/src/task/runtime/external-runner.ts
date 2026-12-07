@@ -23,7 +23,7 @@ import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
 import { cfgTaskAgentIdleTtlMs } from "../settings";
 import { IrcBus } from "../../irc/bus";
 import { registerLiveExternalAgent } from "./live-handles";
-import { rememberAgentOutputOwner } from "./output-owners";
+import { rememberAgentArtifactsOwner } from "./output-owners";
 import { TaskRuntimeRegistry } from "./registry";
 import {
 	type TaskRuntimeAgentControl,
@@ -587,7 +587,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
-	rememberAgentOutputOwner(id, ref?.sessionKey ?? sessionKey);
+	rememberAgentArtifactsOwner(artifactsDir, ref?.sessionKey ?? sessionKey);
 
 	let turn: TaskRuntimeTurnResult | undefined;
 	let failure: string | undefined;

@@ -2,21 +2,33 @@
  * Owner provenance for published agent outputs, retained after the live
  * registry ref is gone. A retired external handle still leaves its `<id>.md`
  * artifact on disk; the registry cannot answer who may read it, so the
- * spawning root session is remembered here for `agent://` access checks.
+ * spawning root session is remembered per artifact directory.
  */
-const owners = new Map<string, string>();
+import * as path from "node:path";
 
-/** Remember the root session that owns `agentId`'s published output. */
-export function rememberAgentOutputOwner(agentId: string, sessionKey: string | undefined): void {
-	if (sessionKey) owners.set(agentId, sessionKey);
+const directoryOwners = new Map<string, string>();
+
+/** Remember the root session that owns outputs under `artifactsDir`. */
+export function rememberAgentArtifactsOwner(artifactsDir: string, sessionKey: string | undefined): void {
+	if (sessionKey) directoryOwners.set(path.resolve(artifactsDir), sessionKey);
 }
 
-/** Root session that owns `agentId`'s published output, if known. */
-export function agentOutputOwner(agentId: string): string | undefined {
-	return owners.get(agentId);
+/** Root session that owns `filePath`, using the longest matching artifact directory. */
+export function agentOutputOwnerForPath(filePath: string): string | undefined {
+	const target = path.resolve(filePath);
+	let bestDir = "";
+	let owner: string | undefined;
+	for (const [dir, candidate] of directoryOwners) {
+		if (target !== dir && !target.startsWith(`${dir}${path.sep}`)) continue;
+		if (dir.length > bestDir.length) {
+			bestDir = dir;
+			owner = candidate;
+		}
+	}
+	return owner;
 }
 
 /** Test-only: drop retained output provenance. */
 export function resetAgentOutputOwnersForTests(): void {
-	owners.clear();
+	directoryOwners.clear();
 }

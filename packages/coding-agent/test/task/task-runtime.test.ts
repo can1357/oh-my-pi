@@ -3,10 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { cancelAgentRegistration, stopAgentRun } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import {
+	cancelAgentRegistration,
+	runningAgentsOutsideJobs,
+	stopAgentRun,
+} from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentProtocolHandler, ownsAgentOutput } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
-import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
+import { AgentProtocolHandler, ownsAgentOutputPath } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { AGENT_KILL_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -24,7 +27,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/runtime/live-handles";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
-import { resetAgentOutputOwnersForTests } from "@oh-my-pi/pi-coding-agent/task/runtime/output-owners";
+import {
+	rememberAgentArtifactsOwner,
+	resetAgentOutputOwnersForTests,
+} from "@oh-my-pi/pi-coding-agent/task/runtime/output-owners";
 import { resolveTaskRuntimeSelection } from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
 import * as selectionModule from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
 import {
@@ -3544,42 +3550,15 @@ describe("task description runtime badge", () => {
 });
 
 describe("agent output ownership", () => {
-	it("retains the spawning root after a live external handle retires", () => {
-		const ref = AgentRegistry.global().register({
-			id: "RetiredOutput",
-			displayName: "RetiredOutput",
-			kind: "sub",
-			parentId: "Main",
-			sessionKey: "session-a",
-			status: "idle",
-			session: null,
-		});
-		if (!ref) throw new Error("RetiredOutput must register");
-		const release = registerLiveExternalAgent({
-			agentId: "RetiredOutput",
-			runtimeId: "fake",
-			sessionKey: "session-a",
-			refGeneration: ref.generation,
-			handle: {} as never,
-			deliver: async () => ({ outcome: "injected" }),
-			dispose: async () => {},
-		});
-		try {
-			AgentRegistry.global().unregister("RetiredOutput", ref);
-			expect(AgentRegistry.global().get("RetiredOutput")).toBeUndefined();
-			expect(
-				ownsAgentOutput(AgentRegistry.global(), "RetiredOutput", {
-					rootSessionId: "session-b",
-				} as ResolveContext),
-			).toBe(false);
-			expect(
-				ownsAgentOutput(AgentRegistry.global(), "RetiredOutput", {
-					rootSessionId: "session-a",
-				} as ResolveContext),
-			).toBe(true);
-		} finally {
-			release();
-		}
+	it("binds ownership to the artifact directory, not a reused id", () => {
+		const dirA = path.join(os.tmpdir(), "omp-owner-a");
+		const dirB = path.join(os.tmpdir(), "omp-owner-b");
+		rememberAgentArtifactsOwner(dirA, "session-a");
+		rememberAgentArtifactsOwner(dirB, "session-b");
+		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-b")).toBe(false);
+		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-a")).toBe(true);
+		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-b")).toBe(true);
+		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-a")).toBe(false);
 	});
 
 	it("releases retained external artifacts when the live handle retires", async () => {
@@ -3608,5 +3587,57 @@ describe("agent output ownership", () => {
 		});
 		release();
 		await cleaned.promise;
+	});
+
+	it("filters the proc roster by root and sees live external handles", () => {
+		const registry = new AgentRegistry();
+		const refA = registry.register({
+			id: "StatusA",
+			displayName: "StatusA",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-a",
+			status: "idle",
+			session: null,
+		});
+		const refB = registry.register({
+			id: "StatusB",
+			displayName: "StatusB",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-b",
+			status: "idle",
+			session: null,
+		});
+		if (!refA || !refB) throw new Error("status refs must register");
+		const releaseA = registerLiveExternalAgent({
+			agentId: "StatusA",
+			runtimeId: "fake",
+			sessionKey: "session-a",
+			refGeneration: refA.generation,
+			handle: { isRunning: true } as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {},
+		});
+		const releaseB = registerLiveExternalAgent({
+			agentId: "StatusB",
+			runtimeId: "fake",
+			sessionKey: "session-b",
+			refGeneration: refB.generation,
+			handle: { isRunning: true } as never,
+			deliver: async () => ({ outcome: "injected" }),
+			dispose: async () => {},
+		});
+		try {
+			const sessionA = Object.assign(session({}, []), {
+				agentRegistry: registry,
+				getRootSessionId: () => "session-a",
+				getSessionId: () => "session-a",
+			});
+			expect(runningAgentsOutsideJobs(sessionA)).toEqual([expect.objectContaining({ id: "StatusA", live: true })]);
+		} finally {
+			releaseA();
+			releaseB();
+		}
 	});
 });

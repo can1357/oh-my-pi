@@ -49,7 +49,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
-import { agentOutputOwner } from "../task/runtime/output-owners";
+import { agentOutputOwnerForPath } from "../task/runtime/output-owners";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -166,6 +166,8 @@ interface OutputTarget {
 	segments: string[];
 	dirs: string[];
 	registry?: AgentRegistryApi;
+	/** Root session of the caller, used to skip foreign artifact candidates. */
+	rootSessionId?: string;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -341,20 +343,22 @@ async function isBlankFile(file: string): Promise<boolean> {
 /** Whether `<id>`'s published output predates the run the agent has open now. */
 function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	const ref = registry.get(outputId);
-	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
+	if (!ref || ref.kind === "advisor") return false;
+	if (registry.isRunning(ref)) return true;
+	return (
+		getLiveExternalAgent(outputId, {
+			sessionKey: ref.sessionKey,
+			refGeneration: ref.generation,
+		})?.handle.isRunning === true
+	);
 }
 
-/** A caller may read only an output whose agent belongs to its own root session. */
-export function ownsAgentOutput(
-	registry: AgentRegistryApi,
-	agentId: string,
-	context: ResolveContext | undefined,
-): boolean {
-	const ref = registry.get(agentId);
-	const sessionKey = ref?.sessionKey ?? agentOutputOwner(agentId);
-	if (sessionKey === undefined) return true;
-	if (context?.rootSessionId === undefined) return true;
-	return sessionKey === context.rootSessionId;
+/** A caller may read only an artifact whose directory belongs to its own root session. */
+export function ownsAgentOutputPath(filePath: string, rootSessionId: string | undefined): boolean {
+	const owner = agentOutputOwnerForPath(filePath);
+	if (owner === undefined) return true;
+	if (rootSessionId === undefined) return true;
+	return owner === rootSessionId;
 }
 
 /**
@@ -396,11 +400,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		if (!ownsAgentOutput(registry, outputId, context)) return null;
 		if (isSuperseded(registry, outputId)) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+		const foundPath = (await this.#findOutput(dirs, outputId, context?.rootSessionId)).foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -515,15 +518,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
-		const localId = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
-		if (!ownsAgentOutput(registry, localId, context)) {
-			throw new Error(`Agent "${localId}" belongs to another session and its output is not readable here.`);
-		}
 		return this.#resolveOutput(url, {
 			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
 			dirs: await this.#outputDirs(context),
 			registry,
+			rootSessionId: context?.rootSessionId,
 		});
 	}
 
@@ -607,7 +607,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
 		const { outputId, dirs, registry } = target;
 		const extraction = target.segments.length > 0;
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
+		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId, target.rootSessionId) : undefined;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
@@ -780,7 +780,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Returns the resolved path and its same-dir `.json` sidecar, plus the set
 	 * of available ids gathered from the scanned dirs for the not-found message.
 	 */
-	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
+	async #findOutput(dirs: string[], id: string, rootSessionId?: string): Promise<OutputScan> {
 		const byId = new Map<string, string>();
 		const jsonById = new Map<string, string>();
 		let anyDirExists = false;
@@ -796,12 +796,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			for (const f of files) {
 				if (f.endsWith(".json")) {
 					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
+					const jsonPath = path.join(dir, f);
+					if (ownsAgentOutputPath(jsonPath, rootSessionId) && !jsonById.has(jsonId)) {
+						jsonById.set(jsonId, jsonPath);
+					}
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
 				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+				const outputPath = path.join(dir, f);
+				if (!ownsAgentOutputPath(outputPath, rootSessionId)) continue;
+				if (!byId.has(id)) byId.set(id, outputPath);
 			}
 		}
 		const availableIds = new Set(byId.keys());

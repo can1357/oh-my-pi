@@ -6,7 +6,6 @@
  * `write agent://<id>` and `write proc://<id>/kill` while its handle lives.
  */
 import type { TaskRuntimeAgentDeliveryResult, TaskRuntimeHandle } from "./types";
-import { rememberAgentOutputOwner } from "./output-owners";
 
 export interface LiveExternalAgent {
 	readonly agentId: string;
@@ -54,9 +53,6 @@ export function setLiveExternalAgentArtifactCleanup(agentId: string, cleanup: ()
 /** Register `entry` for the life of its handle; returns an idempotent release. */
 export function registerLiveExternalAgent(entry: LiveExternalAgent): () => void {
 	live.set(entry.agentId, entry);
-	// The artifact outlives the handle; retain its root-session provenance so
-	// `agent://` can keep denying foreign readers after retirement.
-	rememberAgentOutputOwner(entry.agentId, entry.sessionKey);
 	let released = false;
 	return () => {
 		if (released) return;
