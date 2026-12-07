@@ -6,6 +6,10 @@
 
 - `/login fireworks-nexus` signs in to a Fireworks Nexus plan, and `omp usage` shows its 5-hour and monthly limits ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
 
+### Fixed
+
+- Fixed `AnthropicInbandScanner` leaking the buffered tail of a truncated `<invoke>` block on `flush()`, and consolidated JSON Schema `"number"` type checks to reject non-finite values (`NaN`/`Infinity`) ([#22102](https://github.com/can1357/oh-my-pi/pull/22102) by [@diegocabello](https://github.com/diegocabello))
+
 ## [19.8.9] - 2026-12-22
 
 ### Added
