@@ -985,18 +985,30 @@ test("a no-turn extension send outside a prompt scope does not leak a rejection"
 describe("RpcPromptResults with input left queued", () => {
 	const userMessage = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: 0 });
 
+	/** Steer/follow-up queue whose size the fake session reports as its `queuedMessageCount`. */
+	class QueuedMessages extends Set<AgentMessage> {
+		constructor(readonly session: { queuedMessageCount: number }) {
+			super();
+		}
+
+		override add(message: AgentMessage): this {
+			super.add(message);
+			this.session.queuedMessageCount = this.size;
+			return this;
+		}
+
+		override delete(message: AgentMessage): boolean {
+			const removed = super.delete(message);
+			this.session.queuedMessageCount = this.size;
+			return removed;
+		}
+	}
+
 	/** Prompt results over a fake steer/follow-up queue, with a real settle watcher behind `settledWithoutRun`. */
 	function createQueueHarness() {
 		const frames: object[] = [];
-		const queue = new Set<AgentMessage>();
-		const session = {
-			isRunActive: false,
-			isStreaming: false,
-			hasAdmittedSubmission: false,
-			get queuedMessageCount() {
-				return queue.size;
-			},
-		};
+		const session = fakeSettleSession();
+		const queue = new QueuedMessages(session);
 		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
 		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
 			isQueued: (message: AgentMessage) => queue.has(message),
