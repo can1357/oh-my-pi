@@ -34,6 +34,7 @@ export type Rivals = "rows" | "columns";
  * - `calendar`: one daily count across weeks, as a Monday-first grid shaded by activity.
  * - `heatmap`: a matrix of same-unit values.
  * - `multiples`: measures in different units, each scaled on its own; transposed when each row is its own metric.
+ * - `scorecard`: named rivals by mixed-unit measures, with each cell's figure above a bar scaled within its column.
  * - `share`: parts of a whole in one bar: percentages summing to 100, or counts splitting one total (items by status).
  * - `diverging`: signed changes around zero.
  * - `scatter`: two continuous measures per item.
@@ -71,6 +72,7 @@ export type ChartKind =
 	| "calendar"
 	| "heatmap"
 	| "multiples"
+	| "scorecard"
 	| "share"
 	| "diverging"
 	| "scatter"
@@ -475,6 +477,9 @@ const SERIES_COLORS = 6;
 /** Most panels a small-multiples grid stays legible with. */
 export const MAX_PANELS = 6;
 
+/** Most rows a mixed-unit comparison keeps in a compact scorecard by default. */
+const MAX_SCORECARD_ROWS = 12;
+
 /** Most lines one line chart keeps apart. */
 export const MAX_LINES = 6;
 
@@ -734,7 +739,9 @@ export function guessMeaning(
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	// A comparison of two conditions reads money and sizes the way a change does: as what it cuts.
 	const change =
-		plan.kind === "change" || plan.kind === "stat" || table.columns.some(column => BEFORE.test(column.header));
+		plan.kind === "change" ||
+		plan.kind === "stat" ||
+		(plan.kind !== "scorecard" && table.columns.some(column => BEFORE.test(column.header)));
 	const polarity: Record<number, Polarity> = {};
 	for (const column of table.columns) {
 		// A signed delta's sign convention (saved vs. spent) is not in its unit.
@@ -753,9 +760,9 @@ export function guessMeaning(
 	return {
 		polarity,
 		rowPolarity,
-		rivals: label !== undefined && RIVALS.test(label.header) ? "rows" : undefined,
+		rivals: plan.kind === "scorecard" || (label !== undefined && RIVALS.test(label.header)) ? "rows" : undefined,
 		focus: guessFocus(table, label),
-		status: guessStatus(table, plan),
+		status: plan.kind === "scorecard" ? undefined : guessStatus(table, plan),
 	};
 }
 
@@ -991,6 +998,8 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	if (!label && measures.length === 2 && rows.length >= 6) return plan("scatter", measures);
 	// Columns of one unit lying {@link QUANTITY_SPREAD}× apart count different things (`Tests` beside `Tokens`);
 	// timings and sizes spanning decades are one measurement, which dots placed on a log axis above.
+	if (dims.size >= 2 && rows.length <= MAX_SCORECARD_ROWS && measures.length <= MAX_PANELS)
+		return plan("scorecard", measures);
 	if (dims.size >= 2 || (!DOT_DIMS.has(measures[0]!.dim ?? "count") && guessShading(measures, rows) === "series"))
 		return plan("multiples", measures.slice(0, MAX_PANELS));
 	if (measures.length === 2)
@@ -1664,7 +1673,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	} else {
 		categories = naming.names;
 		series = columns.map(column => ({
-			...columnSeries(column, rows, column.header),
+			...columnSeries(column, rows, column.header, plan.kind === "scorecard"),
 			// Plotted at their start, `a → b` cells rank where each began, not how it ended.
 			polarity: column.arrowShare >= 0.6 ? undefined : plan.polarity?.[column.index],
 		}));
@@ -1841,8 +1850,9 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		// The compared columns are the categories: two suffice, and a delta column competes with none.
 		const rivals = columns.map(column => !DELTA.test(column.header) && column.signedShare < 0.5);
 		series = series.map(entry => ({ ...entry, best: bestPoint(entry, rivals, 2) }));
-	} else if (contest && plan.rivals === "rows") series = series.map(entry => ({ ...entry, best: bestPoint(entry) }));
-	else if (contest && plan.rivals === "columns") leaders = columnLeaders(categories, series);
+	} else if (contest && plan.rivals === "rows") {
+		series = series.map(entry => ({ ...entry, best: bestPoint(entry, undefined, kind === "scorecard" ? 2 : 3) }));
+	} else if (contest && plan.rivals === "columns") leaders = columnLeaders(categories, series);
 	// Intervals and dots read against what the table states as the bar to clear (`vs $200`, `20k budget`, 1×).
 	const stated = kind === "range" || kind === "dots" ? statedReferences(table, series, base?.name) : undefined;
 	// A ratio against that stated value (`Leverage vs $200`) restates the rule beside the intervals.
@@ -1867,7 +1877,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 			reference:
 				kind === "stat"
 					? [statBaseline(categories)]
-					: plan.transpose
+					: plan.transpose || kind === "scorecard"
 						? undefined
 						: referenceRows(table, plan.reference, group, rows),
 			whole,
@@ -3885,6 +3895,9 @@ function rankFacts(facts: Fact[]): Takeaway[] {
 function rivalry(spec: ChartSpec): Fact[] {
 	const { categories, series } = spec;
 	const facts: Fact[] = [];
+	const scorecard = spec.kind === "scorecard";
+	const ranked = scorecard ? series.filter(entry => entry.polarity).length : series.length;
+	const metric = scorecard ? "ranked measures" : "measures";
 	const bests = new Map<number, ChartSeries[]>();
 	for (const entry of series) {
 		if (entry.best === undefined) continue;
@@ -3892,16 +3905,17 @@ function rivalry(spec: ChartSpec): Fact[] {
 	}
 	for (const [at, won] of bests) {
 		if (won.length < 2) continue;
-		// Past three measures a list of their names outgrows a title line: their count says it.
+		// The scorecard lists its measures right below the title, so a count can stand in for their names.
 		const measures =
-			won.length <= 3
+			won.length <= (scorecard ? 2 : 3)
 				? list(won.map(entry => entry.name))
-				: won.length === series.length
-					? `all ${won.length} measures`
-					: `${won.length} of ${series.length} measures`;
+				: won.length === ranked
+					? `all ${won.length} ${metric}`
+					: `${won.length} of ${ranked} ${metric}`;
 		// One measure before and after (`Original`, `Round 1`, `Now`): the row best throughout restates how
 		// the rows rank, not a contest won; how they moved is the story.
 		const conditions =
+			!scorecard &&
 			won.every(entry => entry.dim === won[0]!.dim && entry.unit === won[0]!.unit) &&
 			isTransition(won[0]!.name, won.at(-1)!.name);
 		facts.push({
@@ -4347,14 +4361,14 @@ export function worthCharting(spec: ChartSpec): boolean {
 		);
 	}
 	// Small multiples compare within each panel, so four metrics count like four categories;
-	// a waterfall's total is a bar of its own.
+	// a waterfall's total is a bar of its own. Scorecards fit even a few rows when those are the rivals.
 	const bars =
 		kind === "multiples"
 			? Math.max(categories.length, series.length)
 			: kind === "waterfall"
 				? categories.length + 1
 				: categories.length;
-	if (bars < 4) return false;
+	if (bars < (kind === "scorecard" ? 2 : 4)) return false;
 	// One value in every category but one (`5/5` in eight of nine rows): a sentence says it, bars only repeat it.
 	// A share is the exception: one part holding nearly all of the whole is its point.
 	const uniform =
@@ -4386,8 +4400,8 @@ export function worthCharting(spec: ChartSpec): boolean {
  * up to four (more become a heatmap), and a scatter needs its x measure.
  */
 function fitKind(kind: ChartKind, series: readonly ChartSeries[], hasX: boolean): ChartKind {
-	// Panels and stat tiles scale each series on its own: any mix of units.
-	if (kind === "multiples" || kind === "stat") return kind;
+	// Panels, scorecards and stat tiles scale each series on its own: any mix of units.
+	if (kind === "multiples" || kind === "scorecard" || kind === "stat") return kind;
 	if (kind === "scatter" && hasX) return kind;
 	// Intervals band by unit, each band on its own axis ({@link buildChart} checks they are mostly intervals).
 	if (kind === "range") return kind;
@@ -5197,7 +5211,7 @@ function columnValues(column: TableColumn, rows: readonly number[]): number[] {
 }
 
 /** A column as a series: its cells of the column's dimension, other cells as gaps (status words kept as notes). */
-function columnSeries(column: TableColumn, rows: readonly number[], name: string): ChartSeries {
+function columnSeries(column: TableColumn, rows: readonly number[], name: string, written = false): ChartSeries {
 	const points: (ChartPoint | null)[] = [];
 	const notes: (string | undefined)[] = [];
 	for (const row of rows) {
@@ -5207,9 +5221,13 @@ function columnSeries(column: TableColumn, rows: readonly number[], name: string
 		const moved = fits && cell.to !== undefined && column.arrowShare < 0.6;
 		points.push(
 			moved
-				? { value: cell.to!, text: `${cell.figure} → ${cell.toFigure}`, emphasis: cell.emphasis }
+				? {
+						value: cell.to!,
+						text: written ? cell.text : `${cell.figure} → ${cell.toFigure}`,
+						emphasis: cell.emphasis,
+					}
 				: fits
-					? point(cell)
+					? point(cell, written)
 					: null,
 		);
 		notes.push(!fits && cell.kind !== "missing" && !isNumber(cell) ? cell.text : undefined);
@@ -5235,8 +5253,14 @@ function rowSeries(name: string, columns: readonly TableColumn[], row: number): 
 }
 
 /** A numeric cell as a plotted point labelled with its written figure. */
-function point(cell: NumberCell): ChartPoint {
-	return { value: cell.value, text: cell.figure, emphasis: cell.emphasis, upper: cell.upper, error: cell.error };
+function point(cell: NumberCell, written = false): ChartPoint {
+	return {
+		value: cell.value,
+		text: written ? cell.text : cell.figure,
+		emphasis: cell.emphasis,
+		upper: cell.upper,
+		error: cell.error,
+	};
 }
 
 /** `Total: 2,964 · 2,310` for each summary row, over the plotted columns. */

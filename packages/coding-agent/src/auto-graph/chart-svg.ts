@@ -450,6 +450,8 @@ function drawChart(spec: ChartSpec): Layer {
 			return spec.series.length > PANELS_ACROSS && spec.categories.length <= SERIES.length
 				? drawPanels(spec)
 				: drawGrid(spec, "bars");
+		case "scorecard":
+			return drawScorecard(spec);
 		case "change":
 			return drawChange(spec);
 		case "share":
@@ -2719,6 +2721,114 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 	return { height: bottom + 4, body: parts.join(""), notes, ramp };
 }
 
+/** A table of rivals, with written figures above bars that compare within each measure. */
+function drawScorecard(spec: ChartSpec): Layer {
+	const { series } = spec;
+	const cellGap = 16;
+	const span = WIDTH - 2 * PAD - LABEL_GAP;
+	const headers = series.map(({ name, polarity }) => ({
+		name,
+		arrow: polarity === "lower" ? " ↓" : polarity === "higher" ? " ↑" : "",
+	}));
+	const figures = series.map(entry =>
+		Math.max(
+			32,
+			...entry.points.map((point, row) =>
+				point
+					? measure(point.text, LABEL_SIZE * (entry.best === row || point.emphasis ? SEMIBOLD_WIDTH : 1))
+					: measure(entry.notes[row] ?? "—", TICK_SIZE),
+			),
+		),
+	);
+	const rooms = figures.map(width => width + cellGap);
+	const floors = headers.map(({ name, arrow }) => headingWidth(name, TICK_SIZE) + measure(arrow, TICK_SIZE) + cellGap);
+	const strong = strongCategories(spec);
+	// Leave room for names under a crowded set of columns, and prioritize whole figures over whole headings.
+	const preferred = rooms.reduce((sum, width, at) => sum + Math.max(width, floors[at]!), 0);
+	const labelLimit = Math.max(WIDTH / 5, Math.min(WIDE_LABEL_WIDTH, span - preferred));
+	const layout = categoryLayout(spec, strong, labelLimit);
+	const room = span - layout.width;
+	let widths = spread(rooms, room, 0, floors) ?? spread(rooms, room, 0);
+	if (!widths) {
+		const limit = cap(figures, room - series.length * cellGap);
+		widths = figures.map(width => Math.min(width, limit) + cellGap);
+	}
+
+	let x = PAD + layout.width + LABEL_GAP;
+	const columns = headers.map(({ name, arrow }, index) => {
+		const width = widths[index]! - cellGap;
+		const lines = wrapHeader(name, width - measure(arrow, TICK_SIZE), TICK_SIZE);
+		lines[lines.length - 1] += arrow;
+		const col = { x: x + cellGap / 2, width, lines };
+		x += widths[index]!;
+		return col;
+	});
+	const headerLines = Math.max(...columns.map(column => column.lines.length));
+	const top = 18 + (headerLines - 1) * 13;
+	const rowHeight = 36;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
+	parts.push(rule(PAD, top, WIDTH - PAD, top));
+	for (const y of tops.slice(0, -1)) parts.push(rule(PAD, y + rowHeight, WIDTH - PAD, y + rowHeight));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, layout));
+
+	const logarithmic: string[] = [];
+	for (const [index, entry] of series.entries()) {
+		const { x, width, lines } = columns[index]!;
+		for (const [at, content] of lines.entries()) {
+			const y = 6 + (headerLines - lines.length + at) * 13;
+			parts.push(text(x, y, content, { size: TICK_SIZE, fill: "muted" }));
+		}
+		const values = entry.points.flatMap(point => (point ? [point.value] : []));
+		const scale = scorecardScale(values);
+		if (scale.log) logarithmic.push(entry.name);
+		const base = scale.log ? 0 : width * scale.at(0);
+		for (const [row, point] of entry.points.entries()) {
+			const y = tops[row]! + 13;
+			if (!point) {
+				const note = entry.notes[row];
+				parts.push(
+					note
+						? noteText(x, y, fitText(note, width, TICK_SIZE))
+						: text(x, y, "—", { size: TICK_SIZE, fill: "muted" }),
+				);
+				continue;
+			}
+			const best = entry.best === row;
+			const bold = best || point.emphasis;
+			const value = fitText(point.text, width, LABEL_SIZE * (bold ? SEMIBOLD_WIDTH : 1));
+			const end = width * scale.at(point.value);
+			const start = Math.min(base, end, width - MIN_BAR);
+			parts.push(
+				rect(x, y + 11, width, 3, "border", GRID_OPACITY, 1.5),
+				rect(x + start, y + 11, Math.max(MIN_BAR, Math.abs(end - base)), 3, "accent", best ? 1 : 0.6, 1.5),
+				text(x, y, value, { fill: "fg", weight: bold ? 600 : undefined }),
+			);
+			if (best) parts.push(dot(x - 6, y, 2.8, "success"));
+		}
+	}
+	const notes = ["bars scaled per column"];
+	if (logarithmic.length) notes.push(`log: ${logarithmic.join(", ")}`);
+	return { height: bottom, body: parts.join(""), notes };
+}
+
+/** A column's bars read from zero, or on a log scale when positive values span at least 1.5 decades. */
+function scorecardScale(values: readonly number[]): { at(value: number): number; log: boolean } {
+	const min = Math.min(0, ...values);
+	const max = Math.max(0, ...values);
+	if (min === 0 && max > 0) {
+		const low = Math.log10(Math.min(...values.filter(value => value > 0)));
+		const span = Math.log10(max) - low;
+		if (span >= 1.5) {
+			// A short bar still shows the smallest positive value, distinct from zero.
+			return { at: value => (value > 0 ? 0.1 + (0.9 * (Math.log10(value) - low)) / span : 0), log: true };
+		}
+	}
+	const bound = Math.max(-min, max) || 1;
+	const low = min / bound;
+	const span = max / bound - low || 1;
+	return { at: value => (value / bound - low) / span, log: false };
+}
+
 /** A small-multiples column as {@link barColumns} lays it out. */
 interface BarColumn {
 	/** Left edge. */
@@ -4317,7 +4427,7 @@ function labelLines(names: readonly string[], wrap: boolean): string[][] {
  * Category names ({@link labelLines}) and column headings
  * ({@link wrapHeader}) wrap through it.
  */
-function wrapLabel(name: string, width: number, size: number): string[] {
+function wrapLabel(name: string, width: number, size: number, fit = fitText): string[] {
 	let best: { lines: string[]; cost: number } | undefined;
 	let aside: { lines: string[]; cost: number } | undefined;
 	for (let at = 1; at < name.length; at++) {
@@ -4335,9 +4445,9 @@ function wrapLabel(name: string, width: number, size: number): string[] {
 		const cost = Math.max(firstWidth, secondWidth) + (space ? 0 : 8);
 		if (second.startsWith("(") && secondWidth <= width && (!aside || cost < aside.cost))
 			aside = { lines: [first, second], cost };
-		if (!best || cost < best.cost) best = { lines: [first, fitText(second, width, size)], cost };
+		if (!best || cost < best.cost) best = { lines: [first, fit(second, width, size)], cost };
 	}
-	return (aside ?? best)?.lines ?? [fitText(name, width, size)];
+	return (aside ?? best)?.lines ?? [fit(name, width, size)];
 }
 
 /** Each category's label lines ({@link labelLines}): its own name, or its member name beside a group. */
@@ -4397,7 +4507,7 @@ function categoryLabels(
 	const parts: string[] = [matrix];
 	let at = 0;
 	groups.forEach((group, index) => {
-		parts.push(text(PAD, middle(at), heads[index]!, { fill: "fg", weight: 600 }));
+		parts.push(labelText(PAD, middle(at), heads[index]!, { fill: "fg", weight: 600 }));
 		for (const end = at + group.members.length; at < end; at++)
 			parts.push(
 				badge(memberX, at) +
@@ -4530,7 +4640,7 @@ function rowTops(spec: ChartSpec, top: number, rowHeight: number): number[] {
 interface CategoryLayout {
 	readonly width: number;
 	readonly lines: readonly (readonly string[])[];
-	readonly heads: readonly string[];
+	readonly heads: readonly (readonly string[])[];
 	readonly badges: number;
 	readonly memberOffset: number;
 }
@@ -4551,30 +4661,44 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 		for (const line of name) widest = Math.max(widest, measure(line, size));
 	}
 
-	let heads = groups
-		? clipNames(
-				groups.map(group => group.name),
-				groupChars(groups),
-			)
-		: [];
-	const headSize = LABEL_SIZE * SEMIBOLD_WIDTH;
-	let headWidth = Math.max(0, ...heads.map(name => measure(name, headSize)));
+	const scorecard = spec.kind === "scorecard";
+	const headNames = groups?.map(group => group.name) ?? [];
+	const clipped = groups && !scorecard ? clipNames(headNames, groupChars(groups)) : headNames;
+	let heads = clipped.map(name => [name]);
+	let headWidth = Math.max(0, ...clipped.map(name => measure(name, LABEL_SIZE * SEMIBOLD_WIDTH)));
 	if (headWidth + gap + widest > budget) {
 		// Split the available width when both sides are wide; let headings use space short members leave.
 		const headRoom = Math.max((budget - gap) / 2, budget - gap - widest);
 		if (headWidth > headRoom) {
-			heads = heads.map(name => fitCategoryText(name, headRoom, headSize));
-			headWidth = Math.max(0, ...heads.map(name => measure(name, headSize)));
+			heads = clipped.map(name =>
+				scorecard
+					? scorecardLabel(name, headRoom, true)
+					: [fitCategoryText(name, headRoom, LABEL_SIZE * SEMIBOLD_WIDTH)],
+			);
+			headWidth = Math.max(
+				0,
+				...heads.flatMap(lines =>
+					lines.map(line => measure(line, (lines.length > 1 ? WRAP_SIZE : LABEL_SIZE) * SEMIBOLD_WIDTH)),
+				),
+			);
 		}
 		const memberRoom = budget - gap - headWidth;
 		if (widest > memberRoom) {
 			widest = 0;
+			const names = scorecard ? (groups ? groups.flatMap(group => group.members) : spec.categories) : undefined;
 			for (const [at, name] of lines.entries()) {
-				const size = sizeAt(at);
-				for (let line = 0; line < name.length; line++) {
-					const fitted = fitCategoryText(name[line]!, memberRoom, size);
-					name[line] = fitted;
-					widest = Math.max(widest, measure(fitted, size));
+				if (names) {
+					const fitted = scorecardLabel(names[at]!, memberRoom, strong.has(at));
+					lines[at] = fitted;
+					const size = sizeAt(at);
+					for (const line of fitted) widest = Math.max(widest, measure(line, size));
+				} else {
+					const size = sizeAt(at);
+					for (let line = 0; line < name.length; line++) {
+						const fitted = fitCategoryText(name[line]!, memberRoom, size);
+						name[line] = fitted;
+						widest = Math.max(widest, measure(fitted, size));
+					}
 				}
 			}
 		}
@@ -4588,6 +4712,27 @@ function categoryLayout(spec: ChartSpec, strong: ReadonlySet<number>, maxWidth =
 function fitCategoryText(name: string, width: number, size: number): string {
 	const fitted = fitText(name, width, size);
 	return measure(fitted, size) <= width ? fitted : width >= size ? "…" : "";
+}
+
+/** A crowded scorecard keeps distinguishing endings when repeated row names cannot fit whole. */
+function scorecardLabel(name: string, width: number, bold: boolean): string[] {
+	const weight = bold ? SEMIBOLD_WIDTH : 1;
+	if (measure(name, LABEL_SIZE * weight) <= width) return [name];
+	const fit = (content: string, room: number, size: number): string => {
+		if (measure(content, size) <= room) return content;
+		const tail = /\s(\S+)$/.exec(content)?.[1];
+		for (let chars = content.length - 1; chars >= 7; chars--) {
+			const both = clipMiddle(content, chars);
+			if ((!tail || both.endsWith(tail)) && measure(both, size) <= room) return both;
+		}
+		if (tail) {
+			if (measure(`… ${tail}`, size) <= room) return `… ${tail}`;
+			if (measure(tail, size) <= room) return tail;
+		}
+		return fitCategoryText(content, room, size);
+	};
+	const lines = wrapLabel(name, width, WRAP_SIZE * weight, fit);
+	return lines.length > 1 ? lines : [fit(name, width, LABEL_SIZE * weight)];
 }
 
 /** Width of the fitted category column, including badges and the status matrix. */

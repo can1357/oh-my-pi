@@ -21,6 +21,30 @@ const ROWS = [
 	["insufficient → insufficient", "357", "50", "59"],
 ];
 
+const NETWORK_HEADER = ["Target & path", "Payload", "Cold connect p50", "Echo p50", "RTT", "Throughput"];
+const NETWORK_ROWS = [
+	["xeon.internal · v3 punched direct (by ID, LAN)", "128 MiB", "413 ms", "0.86 ms", "2.3 ms", "848.8 Mbit/s"],
+	["xeon.internal · raw udp:192.168.1.69:18376", "128 MiB", "4.7 ms", "0.51 ms", "1.2 ms", "840.6 Mbit/s"],
+	[
+		"can.internal · v3 punched direct (by ID, closed UDP 18376)",
+		"32 MiB × 3",
+		"456.6 ms",
+		"61.3 ms",
+		"63.9 ms",
+		"32.5 Mbit/s",
+	],
+	["can.internal · v3 punched direct (run 2)", "32 MiB", "455.7 ms", "59.2 ms", "60.4 ms", "31.2 Mbit/s"],
+	[
+		"can.internal · forced relay (--direct none, my.omp.sh)",
+		"32 MiB × 3",
+		"494.7 ms",
+		"72.4 ms",
+		"73.1 ms",
+		"102.5 Mbit/s",
+	],
+	["can.internal · raw udp:65.109.116.51:18376", "—", "timed out", "—", "—", "blocked by firewall"],
+];
+
 /** Category label text nodes (foreground, start-anchored) with their position and weight. */
 function labels(svg: string): { x: number; y: number; content: string; bold: boolean }[] {
 	return [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
@@ -138,30 +162,10 @@ describe("calendar chart", () => {
 describe("chart header key", () => {
 	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
 		const table = analyzeTable(
-			["Target & path", "Cold connect p50", "Echo p50", "RTT", "Throughput"],
-			[
-				["xeon.internal · v3 punched direct (by ID, LAN)", "413 ms", "0.86 ms", "2.3 ms", "848.8 Mbit/s"],
-				["xeon.internal · raw udp:192.168.1.69:18376", "4.7 ms", "0.51 ms", "1.2 ms", "840.6 Mbit/s"],
-				[
-					"can.internal · v3 punched direct (by ID, closed UDP 18376)",
-					"456.6 ms",
-					"61.3 ms",
-					"63.9 ms",
-					"32.5 Mbit/s",
-				],
-				["can.internal · v3 punched direct (run 2)", "455.7 ms", "59.2 ms", "60.4 ms", "31.2 Mbit/s"],
-				[
-					"can.internal · forced relay (--direct none, my.omp.sh)",
-					"494.7 ms",
-					"72.4 ms",
-					"73.1 ms",
-					"102.5 Mbit/s",
-				],
-				["can.internal · raw udp:65.109.116.51:18376", "timed out", "—", "—", "blocked by firewall"],
-			],
+			NETWORK_HEADER.filter((_, column) => column !== 1),
+			NETWORK_ROWS.map(cells => cells.filter((_, column) => column !== 1)),
 		);
-		const spec = buildChart(table, planChart(table)!)!;
-		expect(spec.title).toBeUndefined();
+		const spec = buildChart(table, { ...planChart(table)!, kind: "multiples", title: undefined })!;
 		const svg = renderChartSvg(spec);
 		const dots = [...svg.matchAll(/<circle cx="(-?[\d.]+)" cy="([\d.]+)" r="4"/g)].map(([, x]) => Number(x));
 		expect(dots).toHaveLength(6);
@@ -171,6 +175,94 @@ describe("chart header key", () => {
 			.filter(content => content.includes(".internal"));
 		expect(names).toHaveLength(6);
 		expect(new Set(names).size).toBe(6);
+	});
+});
+
+describe("scorecard", () => {
+	it("keeps all measures and names their winners, without treating packet size as a goal", () => {
+		const table = analyzeTable(NETWORK_HEADER, NETWORK_ROWS);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scorecard");
+		const spec = buildChart(table, plan)!;
+		expect(spec.series.map(entry => entry.name)).toEqual(NETWORK_HEADER.slice(1));
+		expect(spec.series.map(entry => entry.best)).toEqual([undefined, 1, 1, 1, 0]);
+
+		const svg = renderChartSvg(spec);
+		const figures = labels(svg);
+		const dots = [...svg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" [^>]*fill="var\(--success\)"/g)];
+		const marked = dots.map(([, x, y]) =>
+			figures.find(
+				label => label.x > Number(x) && label.x - Number(x) < 10 && label.y >= Number(y) && label.y - Number(y) < 8,
+			),
+		);
+		expect(marked.map(label => label?.content)).toEqual(["4.7 ms", "0.51 ms", "1.2 ms", "848.8 Mbit/s"]);
+		expect(marked.every(label => label?.bold)).toBe(true);
+		expect(svg).toMatch(/fill="var\(--muted\)"[^>]*>[^<]*p50 ↓<\/text>/);
+		expect(svg).toMatch(/fill="var\(--muted\)"[^>]*>Throughput ↑<\/text>/);
+		const failures = [...svg.matchAll(/<text [^>]*fill="var\(--error\)"[^>]*>([^<]*)<\/text>/g)].map(
+			([, content]) => content,
+		);
+		expect(failures).toEqual(["timed out", "blocked by firewall"]);
+		expect(figures.filter(label => label.content === "32 MiB × 3")).toHaveLength(2);
+		expect([...svg.matchAll(/fill="var\(--muted\)"[^>]*>—<\/text>/g)]).toHaveLength(3);
+	});
+
+	it("fits grouped name endings and all bars within the viewport, scaling each measure independently", () => {
+		const table = analyzeTable(NETWORK_HEADER, NETWORK_ROWS);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const viewport = Number(/<svg[^>]* width="([\d.]+)"/.exec(svg)![1]);
+		const tracks = new Map<number, number>();
+		for (const [, x, width] of svg.matchAll(
+			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="3"[^>]*fill="var\(--border\)"/g,
+		))
+			tracks.set(Number(x), Number(width));
+		expect(tracks.size).toBe(5);
+		const columns = [...tracks];
+		for (const [at, [x, width]] of columns.entries()) {
+			expect(x).toBeGreaterThan(0);
+			expect(x + width).toBeLessThan(columns[at + 1]?.[0] ?? viewport);
+		}
+		const names = labels(svg)
+			.filter(label => label.x < columns[0]![0])
+			.map(label => label.content);
+		expect(names.some(name => name.includes("18376)"))).toBe(true);
+		expect(names.some(name => name.includes("run 2)"))).toBe(true);
+		const fractions = new Map<number, number[]>();
+		for (const [, x, width] of svg.matchAll(
+			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="3"[^>]*fill="var\(--accent\)"/g,
+		)) {
+			const at = Number(x);
+			const values = fractions.get(at) ?? [];
+			values.push(Number(width) / tracks.get(at)!);
+			fractions.set(at, values);
+		}
+		const cold = fractions.get(columns[1]![0])!;
+		const throughput = fractions.get(columns[4]![0])!;
+		expect(cold[1]).toBeGreaterThan(0.08); // 4.7 / 494.7 would be under 1% on a linear scale.
+		expect(throughput[3]).toBeCloseTo(31.2 / 848.8, 3);
+	});
+
+	it("uses small multiples for long comparisons and keeps the transposed metric-row chart", () => {
+		const long = analyzeTable(
+			["Implementation", "Latency", "Peak RAM", "Throughput"],
+			Array.from({ length: 13 }, (_, row) => [
+				`Backend ${row}`,
+				`${row + 1} ms`,
+				`${row + 10} MiB`,
+				`${row + 50} Mbit/s`,
+			]),
+		);
+		expect(planChart(long)?.kind).toBe("multiples");
+		const transposed = analyzeTable(
+			["Metric", "Build A", "Build B", "Build C"],
+			[
+				["Startup", "16 ms", "20 ms", "18 ms"],
+				["Disk space", "35 MiB", "42 MiB", "70 MiB"],
+				["Memory", "440 MiB", "294 MiB", "415 MiB"],
+				["Throughput", "220 Mbit/s", "222 Mbit/s", "260 Mbit/s"],
+			],
+		);
+		expect(planChart(transposed)).toMatchObject({ kind: "multiples", transpose: true });
 	});
 });
 
