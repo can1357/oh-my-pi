@@ -1,0 +1,3499 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`settings-change / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19314,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "24791662d4818fdf2f13b2f64c9f87c325c36db8b8263443636936ecf0998d4f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19453,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "2b6c64fa34e8cfb8d52510509d625501eb2116095fc9451762dc27a1f33f772f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19596,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "90562ff2604a7dc36d2bf20ab481c261a02bbdf09917c5657acaf03466ec3e56",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`settings-change / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18096,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "459cfc6733812433a60f8bc3da4c08521b32d58b0a174f3f0e18f4ca4873e105",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18265,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "2815556b3d496864d20e8c6d967d532ba23ed1b773e17633c6a3d31d3d4393da",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18438,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "6614d417ef4171e8b9724c34fea19506e89398913209197f4b03b8e612ca6d15",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`forced-rebuild replaceSkills / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18708,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "3f414ca46291731b9540a8325092fd526809357ff09ccd37cb1dd4345ac74f19",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18841,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "25a3fe259cf67521504de6185d242f584ffd81fc70d78545a3ddd23554f6bf41",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`forced-rebuild replaceSkills / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17490,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "4fcb74b3628d2eba4845fa7719f03e888d8a9687f2d401964c5149f24f17144a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17653,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "2da012eddddc82c793640f6b23a0037eb8707c7bd0986729abbd6403565d1fab",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`forced-rebuild /add-dir / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18795,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a47d84d3e89d9b2b26bb36e92aa92d9ca8a465512dcd45d1df5284e025cd67e5",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18928,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "d3a855f21ef16bc9f56f28bb0dc9145b1b1d6304ecb80088e0769fcfaee0108c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`forced-rebuild /add-dir / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17577,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "a2841b7a8c830f3678a9a5179e27e246c38a5afd71dc789f46ef25647ee91ffd",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17740,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "b8ce2f45511f2e4365fe662c5f3d378de611dab7f6cdc26317edaf5cfb61852f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (a) / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "fd7442f4270c9317acbe956592e3d9bebd63a610e18fc4088fbfd0b4e073a5cd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18543,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "8496f5f33c0283ca3b5b4adbe904326abba31f1342f3696995e0e23be9c3c029",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (a) / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17140,
+    "input": [
+      "user",
+    ],
+    "sha256": "6df0c82c216cfd26e4494e4aee79d8450d8b51709e199cb25432f37dd0176eed",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17303,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "2fb96b2e00e73a300232823abdcaf4aee825b842cf9206d215c91aa71f287855",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (b) / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "fd7442f4270c9317acbe956592e3d9bebd63a610e18fc4088fbfd0b4e073a5cd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18547,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "67d63bf76967bfa31d80b1f814498b54be1ec343a3172173dd7bc9ae713e82fd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (b) / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17140,
+    "input": [
+      "user",
+    ],
+    "sha256": "6df0c82c216cfd26e4494e4aee79d8450d8b51709e199cb25432f37dd0176eed",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17307,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "10f4d205893ea4e05832c28c208fa3a988e4030740e5c5d298bbc3806e581574",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (b2) / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "fd7442f4270c9317acbe956592e3d9bebd63a610e18fc4088fbfd0b4e073a5cd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18813,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "c70a690563a6afc10c6b760b6909399d16b895668e3a743f4135f98f768df4bb",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19058,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "54d6f3ed1950ce2ba0a0cb1d4ac9334bff50e8695ec0e3634aad5ba3893e5fa0",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (b2) / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17140,
+    "input": [
+      "user",
+    ],
+    "sha256": "6df0c82c216cfd26e4494e4aee79d8450d8b51709e199cb25432f37dd0176eed",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17595,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "451a1b80e00573ca0d70dd7351ddd93e9d13cadaa190a59f4f2ed07dd0332d36",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17870,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "60ae511ca0a178cf5fcec40e7181b25625d1cee207c6cb4290ba7c14b0cf5040",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (c) / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "fd7442f4270c9317acbe956592e3d9bebd63a610e18fc4088fbfd0b4e073a5cd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18468,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "be2958bf8f70c3dd93f7206fa2ccc4460d7079546a213c70cc5c16bb6f92aa57",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (c) / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17140,
+    "input": [
+      "user",
+    ],
+    "sha256": "6df0c82c216cfd26e4494e4aee79d8450d8b51709e199cb25432f37dd0176eed",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17250,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "7849904ea49858604ad9b64c13e6843293c2417c6db9e872fb78f4b113e18fbe",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (d) / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "fd7442f4270c9317acbe956592e3d9bebd63a610e18fc4088fbfd0b4e073a5cd",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18541,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "cadcca33763e64162a5d7394f45e79782e850f40ccdb8e2f9056e85e6a0bd96c",
+    "systemBlocks": 3,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`extension-prompt (d) / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17140,
+    "input": [
+      "user",
+    ],
+    "sha256": "6df0c82c216cfd26e4494e4aee79d8450d8b51709e199cb25432f37dd0176eed",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17301,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "78b131acbecfe71d95cfd52ec2cf2162fb023c165f4435b6da29e84a036eacfa",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`tool-added / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18838,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "a0ba64801b99dd77e73e9398a3394a207153553ff4d06b730c6289359fe2ef9e",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 18971,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "716926d226f9c0cd1ceb61ca5247bc1586c547f3b312deb2ca60e9963fa9088d",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`tool-added / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17518,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "b3670ca68d5d174a49b8b2869d0cdf7cf99b11e05b807c3ce26c9e39522b51c2",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17681,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0d40e72c2763b88269c7a130636350805cbe778222d5d0e3207adb30f0a27ecb",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`tool-added-with-pattern / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18878,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "4b54145d1e5e2b6249e55a1e67b7dd342e124bf46366f2baedb241fc993b31c0",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19011,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "1a0e2f1aaffe4fbf462b53513aafac56c3ff8fcafe67f0067c66d0790c14b02d",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`tool-added-with-pattern / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17518,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "b3670ca68d5d174a49b8b2869d0cdf7cf99b11e05b807c3ce26c9e39522b51c2",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17681,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0d40e72c2763b88269c7a130636350805cbe778222d5d0e3207adb30f0a27ecb",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`tool-removed / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18517,
+    "messages": [
+      "user",
+    ],
+    "sha256": "92055e13c0c971130bc2d4cfc1ab1417862fb5d6786701bf47e5b8b755726f8a",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19095,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+    ],
+    "sha256": "7932f06a5e0d9dcf6d703359a71898eba862c383b3ae9080ad2e5a4972de4fea",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19386,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "15287db510033ead39aac71fdc6564b62b8114e6d81affd706552eea674af6c9",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`tool-removed / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17347,
+    "input": [
+      "user",
+    ],
+    "sha256": "b20cfc44a3dbeb354ab302f7c3a99fca5bb29b6a3d1e026826d92690300649d2",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17259,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "a4d749e5123700be69845b4ccd9da6bf54fcc8f124abe2271b2367ae50380f77",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17474,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "1b41e5f627c636eb12c7831065fdfc50c3a2829503e202125a9ec7c93b7fb39a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`tool-added-by-settings / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 20847,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "74af0b81271b0518c4053d3edf3d465b7ba78ac33be8f2ef9e191da240758e55",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "todo",
+    ],
+  },
+  {
+    "bytes": 20986,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "9c8ac4716d2a2287e718af4d5e04075ca3d8f185ddb2df0ce5619a034f85b54f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "todo",
+    ],
+  },
+]
+`;
+
+exports[`tool-added-by-settings / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 19653,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "3ccf9e5d59ce6a094d98836592d673a63a98cda717f60fb5c3a240dc3772c478",
+    "tools": [
+      "read",
+      "bash",
+      "todo",
+    ],
+  },
+  {
+    "bytes": 19822,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "8c606cb02166e2b9f14e5b40e3743ae0d1d016d750e4097f2ab1972d9c2a5aae",
+    "tools": [
+      "read",
+      "bash",
+      "todo",
+    ],
+  },
+]
+`;
+
+exports[`declaration-changed / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18289,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5d15852d45c7b6deb6bfe3822d03c6dad412a172610511ec6465e8c910a5e642",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18548,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "0a1924468a36b4d3c30ef1e53219eb8ee099dbd6707171e8afe04b846204ec36",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18687,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "c7e14fd2a89084a6e86327ce880aa5ffecd9fa66f37c2c135a0e92846608b21f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`declaration-changed / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17089,
+    "input": [
+      "user",
+    ],
+    "sha256": "f2eddf88eef533c5c642cee2b8938a72b1868ca92b8eb4d6d18151a56bbe758f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17330,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0351621682c814ccf09f0164807378e56291b63478dc06d59b781f3c44515619",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17499,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "3d99fa8fdb8a8a1c828cf30048fabfad85d6ed517676de51311ba7ee2c56187e",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`per-turn-prune / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18315,
+    "messages": [
+      "user",
+    ],
+    "sha256": "af8f857f4faa13afd5927b75ef6cad79000d12691d9b9954ff5f47ab546b2cbd",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18840,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "e03c484a7ad8550f29ce228a7af3a25bbd25d3c4b72b3545832af85db637c561",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19317,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "8279a4a3d0691ae5bcefd23f5d7b9190d3fa1d12b182c5ad96b798093cb5608c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19469,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "1708f7e711cabeaac5ed6c1a503e51db2aba722811db955d3509d27e9416517f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`per-turn-prune / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17115,
+    "input": [
+      "user",
+    ],
+    "sha256": "8b589d851987acbeb08dc4aa34ae75bd17d5981335f302918b6dd3abdcdd7fc8",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17515,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "307b802a7f6188cd495779217eccb4205e52a1dacd8c1989a74880a5413cae1b",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17915,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "27b291b914de2213d9d3f531a1aaa0d600ff3d624e5438fb7f9460fbb46bbfd9",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17924,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "80c6520e96e37db97e3e307f11b654f9b374e33f3bd7b79b7c860ac2ed27a784",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`idle-flush / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18295,
+    "messages": [
+      "user",
+    ],
+    "sha256": "28d9d55be38147589928a28ccbf4a472933266b9f875093ec59e68ade1d08f2b",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18820,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "b61642d3e366d69a4c11457af0c847c63a3eceea629cbde2a49fe3318f40da2c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 75064,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "fad4c44dcc5ad6ba28020ad5d75ac0bb6839a2f74f66f23458564fa8d2c3d8ff",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 75541,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "26a3a7d992c393f893343b15cdb69a10d5b9f3a252f10590e21fffcedafb8401",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 75706,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "23f7427ae1ae96bbdd4b18ca40ace7e1d16107f6628638e9d4c5a49222783a4e",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 75689,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "0104106d3ea81359cff193e54421ea899032b893262d7e138494a58acd18a81d",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`idle-flush / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17095,
+    "input": [
+      "user",
+    ],
+    "sha256": "441a82af96b267272556e3e2ebe97da43eded0a56a734fa28a6a83b27264c05a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17495,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "60710d8c0e6ca17ded6431982b15aedefa4d41960330b859ad4488c8a3bcf53e",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 73769,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "966a5a8407d89f1fd838c584e1b3be6123435a577407bc701b19b2fb45898d90",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 74169,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "9e3c7c4493e5a5ff155a632a17981d1dd43d9c19fe96761e1affa60b8d49abe4",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 74364,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "755ec1391d23ed7160684c5154829bf04ac30e49397a354ccb6faa86375d5361",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 74377,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+      "function_call",
+      "function_call_output",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "5bae9357730b72c4195c9f800634b3b994167e69699b8863523367ea896197d5",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`per-turn-prune zero-token suffix / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 19019,
+    "messages": [
+      "user",
+    ],
+    "sha256": "9a97116e58328d71549d64306c7af74cb50e244f4e2223cc6ae67f076ec1c48a",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19366,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "b349149d17b169d1cea1d1844da196961140093018d6af7c867d0276b81eebfc",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19454,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+    ],
+    "sha256": "ed543f3e65e7b7dc24f96235180c4bdbb3a48c66dcd379a328f9f65ddc4d92c2",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`per-turn-prune zero-token suffix / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17985,
+    "input": [
+      "user",
+    ],
+    "sha256": "51b411929394962116dac27ee2594bc4797923865c9f50c617aee1aafbc53494",
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+    ],
+  },
+  {
+    "bytes": 18211,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+    ],
+    "sha256": "464c584d684c9383c07994a14dce2fd88f0077fc97a66a4214f3e7f842c20d4b",
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+    ],
+  },
+  {
+    "bytes": 18305,
+    "input": [
+      "user",
+      "function_call",
+      "function_call_output",
+      "user",
+    ],
+    "sha256": "ed6a3d6d911a8eafefb60fa06ad4fb7b87a8491a1bb9425d488eaac364f190d1",
+    "tools": [
+      "read",
+      "bash",
+      "grep",
+    ],
+  },
+]
+`;
+
+exports[`effort-change / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18304,
+    "messages": [
+      "user",
+    ],
+    "sha256": "b82206b86d76ac9903029c6205b79fca45c6f122ec8c2c8a5327eed28ca3d259",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18510,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "ee54b5031ff53b7428703aff2e8dd4303408fbfb4ad02e45561545e5399b7f76",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18691,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "e24cf4b66382af3bb0a80d7d29c630e38892473ccf8ba1d7a2a06220518bc406",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`effort-change / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17104,
+    "input": [
+      "user",
+    ],
+    "sha256": "3117e35b1972b74e49e43aea9aabf2eb8d657dffcfb8da1f82f19e358dffb39f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17337,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+    ],
+    "sha256": "85cd28cdfcac3595c3a21c68315c98fa3a297fa1b91f8a14067b1b30dcb4b121",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17500,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "2a76e5f23d3ace7f8051b2adebd6f58cd132e5e326c59386317e481b98964ac6",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`thinking-off / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18304,
+    "messages": [
+      "user",
+    ],
+    "sha256": "b82206b86d76ac9903029c6205b79fca45c6f122ec8c2c8a5327eed28ca3d259",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18487,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "279694d6f547b6cccd925e6cf47b2fb1cb81ff80a249df4eb148665247297e51",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18668,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a781892f343451a50765e7fa694c46fefdd77c610ad22e3e23bbe34d85ad7b55",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`thinking-off / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17104,
+    "input": [
+      "user",
+    ],
+    "sha256": "3117e35b1972b74e49e43aea9aabf2eb8d657dffcfb8da1f82f19e358dffb39f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17320,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+    ],
+    "sha256": "ad463a32732a0e70e6604bde56a09b4bfdba04861761395e155f64e6337840c9",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17483,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "a5144e1143eb1292efe3e6fbbc409e43d5866915e55a836e34dfd682d6a9a93c",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`strict-fallback / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18310,
+    "messages": [
+      "user",
+    ],
+    "sha256": "25fef44bb85a0f19319f9f4c946378c0ebd35fdb502fc2342c9ebc0369bc2d56",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18903,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "08759ed071f829d9042213bc31e2a3d14da0c9d8a183383a88c554f8547b7052",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19059,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a879b50e285eba6ce21dbf7f63887ea36c350e4a6e57e532cb3c56512ef8e191",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19205,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a795d85fbb2ba74c8ed40a64d0373e1b78caf99f42cc2b1bb9a0a9e49d51b5ee",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`strict-fallback / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17110,
+    "input": [
+      "user",
+    ],
+    "sha256": "c931cd74ea62d0d21c2c47b17e6560271e4a27473ef1eeb20e294f9f83199f60",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17543,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0ac30fddd058198a0e864227e516b925bc5a44af6353ba4fafb6107018ea62e0",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17729,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "9f3a888c3e9015668582ed2565ca875d1c3b70c7862db2b00a14ecaa3f73d97a",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17394,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "692d27cb47638fc147f37703da3865bca986fd3f2d8554a38d3df18c8de22a1b",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17570,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "f4a6ea150ac7d5f870079fb45809f2b95e5578349b667c0ecec6d3c84cced57a",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`strict-fallback restart / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18310,
+    "messages": [
+      "user",
+    ],
+    "sha256": "25fef44bb85a0f19319f9f4c946378c0ebd35fdb502fc2342c9ebc0369bc2d56",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18903,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "08759ed071f829d9042213bc31e2a3d14da0c9d8a183383a88c554f8547b7052",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19059,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a879b50e285eba6ce21dbf7f63887ea36c350e4a6e57e532cb3c56512ef8e191",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19205,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a795d85fbb2ba74c8ed40a64d0373e1b78caf99f42cc2b1bb9a0a9e49d51b5ee",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19349,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "a333525103922f60a6edbf33c61b3e25d125e355b2e2fa3925e98917b82af3cb",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`strict-fallback restart / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17110,
+    "input": [
+      "user",
+    ],
+    "sha256": "c931cd74ea62d0d21c2c47b17e6560271e4a27473ef1eeb20e294f9f83199f60",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17543,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0ac30fddd058198a0e864227e516b925bc5a44af6353ba4fafb6107018ea62e0",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17729,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "9f3a888c3e9015668582ed2565ca875d1c3b70c7862db2b00a14ecaa3f73d97a",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17394,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "692d27cb47638fc147f37703da3865bca986fd3f2d8554a38d3df18c8de22a1b",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17570,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "f4a6ea150ac7d5f870079fb45809f2b95e5578349b667c0ecec6d3c84cced57a",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 18079,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "776fcca4bbb1185c44658516aaf012e85042cbe678f778cd3a24544288123e3d",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol gateway 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "50bddb225507f96a7536fc31fe21ff5e0e9028fae7d9a25ba4f2f578142249ea",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19474,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "176defa897de07b734138511c882a4de473b3afbf196d25d3fccea07a00c8054",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`model-switch Opus and GPT-6.2 / gpt-6.2-sol api.openai.com 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "50bddb225507f96a7536fc31fe21ff5e0e9028fae7d9a25ba4f2f578142249ea",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19474,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "176defa897de07b734138511c882a4de473b3afbf196d25d3fccea07a00c8054",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`model-switch Opus and GPT-6.2 / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18482,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "f7a893966c96e3fcd806e28de7d1a5c5345970cbb677387380d2d9d4d1976308",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19619,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "6a2aa27ceda1c39f5f3f0d3373ff0839ca11e5480eefed0afbd03ab921a44ed1",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`model-switch Opus and GPT-6.2 / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "50bddb225507f96a7536fc31fe21ff5e0e9028fae7d9a25ba4f2f578142249ea",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 17302,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "b470cbfbe93b7883ac2cc2ce41002a9805e1a27ec4aaf02057613a735ae7ad05",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 19474,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "176defa897de07b734138511c882a4de473b3afbf196d25d3fccea07a00c8054",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18537,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "3459db54c5c58e8ac4f6772b1c1938e144651636ae457ee41f96ab3fe847fab5",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
+[
+  {
+    "bytes": 18147,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "667358bb4920c36f07e8345d995de668b6d1b3dfad5e7c05b2cc062c7577910b",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
+[
+  {
+    "bytes": 18274,
+    "input": [
+      "developer",
+      "developer",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "7a2237b49edfe7c6bd9ba7a96f8acbfcaace02cf2796e5eb3c3eddfd96311b8d",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`model-switch retry.fallbackChains / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "50bddb225507f96a7536fc31fe21ff5e0e9028fae7d9a25ba4f2f578142249ea",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19327,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "41f125ccc5d5ead2858cdb163410e6bfd65ee877005e185f8d19cfae4a0ac80d",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18154,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "9c1f737e98441f09b7e135ebc85d9b153d0c1382c6fa5a5f4a87f0e89be2d10a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 19474,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "61b0ef2f9ce07e35a9a77b6d14460374a84ecacdf1d9cf9c391165f82e590326",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`model-switch retry.fallbackChains / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17096,
+    "input": [
+      "user",
+    ],
+    "sha256": "501cd258ba352147dbc3f64133f4b6d98a489016708c15074fdd4048d763ba46",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18109,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "4cef08ed11cdeeccc9123e339e93d2da9c4b69075da6ebcd1ff0418690b5060a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18324,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "d363264e1d7a5af71086421b8537631d4c111e03626fee41b033ea74aafcecbf",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`compaction / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18307,
+    "messages": [
+      "user",
+    ],
+    "sha256": "e60e883b2a3002c32a48f9adba64ebc6abe08589561305f76c5ed5a25ddd834b",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18522,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "77280d4515bb24213d6ad11deb5a34ade76a80f18986e4238030017193eef5ae",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 2374,
+    "messages": [
+      "user",
+    ],
+    "sha256": "e103205861a60daa777a58b6318faed4c5e56d4b582a20c9dbbb6825e81d5347",
+    "systemBlocks": 1,
+    "tools": [],
+  },
+  {
+    "bytes": 1699,
+    "messages": [
+      "user",
+    ],
+    "sha256": "5db709c36a9997c0f3f4dadf1605ede8efcf54dcb90635786f7e7fbd1e415650",
+    "systemBlocks": 1,
+    "tools": [],
+  },
+  {
+    "bytes": 1419,
+    "messages": [
+      "user",
+    ],
+    "sha256": "dcf1e3a31b64abc5767b1a7375f0b8bbff3c3ec0b10be2c8ebe538b9f9bf22e7",
+    "systemBlocks": 1,
+    "tools": [],
+  },
+  {
+    "bytes": 20117,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "user",
+      "system",
+    ],
+    "sha256": "68920b6c6dcba3dd38677a9ddf24c69cbb10a7444745e9f05cf9a0faa09f3c49",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`compaction / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17107,
+    "input": [
+      "user",
+    ],
+    "sha256": "5c63359ddd30c33572150c52cd7c4415905c7178045a015d481f69d371f58953",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17349,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+    ],
+    "sha256": "2f466c07eff7c0c2f8fda9a1fa3cc8355c7e44a1bfc56ad20f52a000ac4e6092",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 12560,
+    "input": [
+      "message/user",
+      "message/assistant",
+      "message/user",
+      "message/assistant",
+    ],
+    "sha256": "f83b292ead5540b184a2df5280d7c41beae6cc40722887f796ab5c3662a98d84",
+    "tools": [],
+  },
+  {
+    "bytes": 18085,
+    "input": [
+      "compaction",
+      "user",
+    ],
+    "sha256": "1737e2bcd1802578af36c225d8c6115445a52602f05bb4e86a472d3e947dcce9",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-lapse / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "4ebc9ad2ff0bf4b93ffa986890e80731b04c56626af0baf3f592e847fafb023c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18494,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "4e680efd85c7518ce7f5a6d63ead2b68d73832909ba08639af6132582e5f0431",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`restart-lapse / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17096,
+    "input": [
+      "user",
+    ],
+    "sha256": "f9fbf4d766d0b4da5f4fb17c4c0ea09581abc9e04ea3f36493daa8292e6c3a1a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17276,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "6e7db1f49eb8eb289db43d8a4682807a39dc3c78c557274bbd12fe084c363a2b",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`restart-appended-text / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18362,
+    "messages": [
+      "user",
+    ],
+    "sha256": "03575555a499b82e0004866a17be606712a73804a2d6de7b294e2614031d24d3",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18548,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "5b855974e0bb5e39cf3299995c54dd9056a640b54f7c3d21edc78bb4753d6710",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`restart-appended-text / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17162,
+    "input": [
+      "user",
+    ],
+    "sha256": "8782d8c13887338bbb59d2f9bde87a8e39f53104fc8fcb394852be4d512b8fe3",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17330,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "ea9012764c69ec290d89b495729cc5cbd5fa155c9b9dd39a87bbeb468c148236",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`restart-setting / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "4ebc9ad2ff0bf4b93ffa986890e80731b04c56626af0baf3f592e847fafb023c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19312,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "6b58e07463c599286cdb0833bb39c6e541305000c745a5df291ea2a802712aca",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`restart-setting / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17096,
+    "input": [
+      "user",
+    ],
+    "sha256": "f9fbf4d766d0b4da5f4fb17c4c0ea09581abc9e04ea3f36493daa8292e6c3a1a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18094,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "44f4362bf206f5343b92faf7d98606b4161be5b275a879a2d3cd81caf70b1d3d",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`restart-held-due / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18296,
+    "messages": [
+      "user",
+    ],
+    "sha256": "4ebc9ad2ff0bf4b93ffa986890e80731b04c56626af0baf3f592e847fafb023c",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19312,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "6b58e07463c599286cdb0833bb39c6e541305000c745a5df291ea2a802712aca",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`restart-held-due / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17096,
+    "input": [
+      "user",
+    ],
+    "sha256": "f9fbf4d766d0b4da5f4fb17c4c0ea09581abc9e04ea3f36493daa8292e6c3a1a",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 18094,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "44f4362bf206f5343b92faf7d98606b4161be5b275a879a2d3cd81caf70b1d3d",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`restart-tool-added / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18301,
+    "messages": [
+      "user",
+    ],
+    "sha256": "ed0de290457563ae9e085cb9605c0dfedb85730c1842d23c94f0b78a39d0e1b7",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18850,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+    ],
+    "sha256": "28c9ca00ab7f23363967e669b0b33b9452210608a4ddec9da4b200b910822fdd",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 19009,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "3e84f1f2005e5e1eef0eee3e3660c3a096c85995cba385b5fb2f6fcfae095225",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-tool-added / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17101,
+    "input": [
+      "user",
+    ],
+    "sha256": "c90d9c70d24be6e6391651f99bfa8cd352c928ea6ae3a301ac5879e6c2177164",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17530,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "41508911a89f3950fea29c920ae29560c22b724f4808b6c272466f93e15c5497",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17719,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0b588dc96742380319341ec64a4791a2d82a584163ab9a39ee0a75a9dd1a2ee1",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-tool-removed / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18529,
+    "messages": [
+      "user",
+    ],
+    "sha256": "796bd6eee3aa266d4166549415a515325f31e0b0072a4c9ee75e181bbf4a8fe6",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19457,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+    ],
+    "sha256": "87b488e3ff3700bf55b263c5a07e009906cbaac135d78d40a9f718c180204888",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+      "inspect_record",
+    ],
+  },
+  {
+    "bytes": 19324,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "f70383484fdd8b8b2b8b3382cd65b20991d5c93813b0ad96f806bc2045e17a07",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+      "inspect_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-tool-removed / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17359,
+    "input": [
+      "user",
+    ],
+    "sha256": "c812f4eb9435c0d141866f3cbf2f398b5500f0b4bb9109a88649b8f8042d71be",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17533,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "f3e5d4173828159df448348fdc6d07273be858d38214dad4cb1e24af8aa206b9",
+    "tools": [
+      "read",
+      "bash",
+      "inspect_record",
+    ],
+  },
+  {
+    "bytes": 17722,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "0ca7f0d3fc5dd9db94e19f5dbf10eedea2804866b05b2faf91e34c1f9eefd844",
+    "tools": [
+      "read",
+      "bash",
+      "inspect_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-declaration-changed / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18529,
+    "messages": [
+      "user",
+    ],
+    "sha256": "796bd6eee3aa266d4166549415a515325f31e0b0072a4c9ee75e181bbf4a8fe6",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 19352,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+    ],
+    "sha256": "e40aa6790e3b9ba643d9a1f77337e14b80d18e309581efccd691b43991af3464",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+      "inspect_record",
+    ],
+  },
+  {
+    "bytes": 19527,
+    "messages": [
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "fb3e02362b68221ef2959237a41c1aa6c172295ac2286cf259be2904d3854f77",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+      "goal",
+      "inspect_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-declaration-changed / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17359,
+    "input": [
+      "user",
+    ],
+    "sha256": "c812f4eb9435c0d141866f3cbf2f398b5500f0b4bb9109a88649b8f8042d71be",
+    "tools": [
+      "read",
+      "bash",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17802,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "3a80c1059737d520487d07f9f652058638f98db6c137657569f819e0ee1cbbe5",
+    "tools": [
+      "read",
+      "bash",
+      "inspect_record",
+      "lookup_record",
+    ],
+  },
+  {
+    "bytes": 17991,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "e981b0744461872de7abab4360d031b17d6cbb29346e3359b8bd81a864a0df7d",
+    "tools": [
+      "read",
+      "bash",
+      "inspect_record",
+      "lookup_record",
+    ],
+  },
+]
+`;
+
+exports[`restart-no-record / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 15559,
+    "messages": [
+      "user",
+    ],
+    "sha256": "12063d2d92699fbb8b8ea3a43a432bb0213991bf1441b4344668c7779ede8d6e",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "report_issue",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 17757,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "system",
+    ],
+    "sha256": "3a8f7203206db06cc3093884d1888b7c7e6f0cb35c0c937d24504dbd6db48d8f",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "report_issue",
+      "goal",
+      "edit",
+    ],
+  },
+  {
+    "bytes": 17953,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "system",
+      "assistant",
+      "user",
+    ],
+    "sha256": "0287c9b9b3042b5dbe5046e9944869fe577101cdebc28269d1a72a3a361f13d0",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "report_issue",
+      "goal",
+      "edit",
+    ],
+  },
+  {
+    "bytes": 18115,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "system",
+      "assistant",
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "9b8a95292b0b427caac0234ad87651e1025082b8fd1ea24e57fea8af2b310581",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "report_issue",
+      "goal",
+      "edit",
+    ],
+  },
+]
+`;
+
+exports[`restart-no-record / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 14087,
+    "input": [
+      "user",
+    ],
+    "sha256": "d860bac153c5625facfb14a68ba8d85eefec4920c672a3ff1e4dfd563dd25fc1",
+    "tools": [
+      "read",
+      "report_issue",
+    ],
+  },
+  {
+    "bytes": 16414,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "c4372ba741914faaf705effb59fe270d4d62377f892533a024d4accd8dc1d303",
+    "tools": [
+      "read",
+      "edit",
+      "report_issue",
+    ],
+  },
+  {
+    "bytes": 16592,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "4f76613ba1baa24f10cab17eeb9fd6455a24d54381d56f223a686ed52d830d44",
+    "tools": [
+      "read",
+      "edit",
+      "report_issue",
+    ],
+  },
+  {
+    "bytes": 16767,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "f02090340205a636e079dac72b16ffe7c1ed8255688b15c3225b893d41e5c0f0",
+    "tools": [
+      "read",
+      "edit",
+      "report_issue",
+    ],
+  },
+]
+`;
+
+exports[`effort-restart / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18302,
+    "messages": [
+      "user",
+    ],
+    "sha256": "d7e3ed71039759147b7d73d671eb0f56c60ea93a50ab6cd8f4ed06733a79370b",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18508,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "6b6251bc5fa4245fa35e81997cb5a7b35a26df9d560825e3953e214638befdd9",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18692,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "35ad38974a76e3eb0d0618baa54896ffdbd45d9f1a0c3ab00aa855c44fe6ff91",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`effort-restart / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17102,
+    "input": [
+      "user",
+    ],
+    "sha256": "ccbce4f5ee6e2beb640d3910294c5d619a6068fcc75833a18a9ff55525e60ae9",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17335,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+    ],
+    "sha256": "56f7d61e95f65201690af4cc03759ec0fa4ec6f5c3e5daa5559b3cef7d2177a7",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17439,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "c90abbc363429be466eaa6397fbf297fc586cf26919b92e1e46c4a566e913ef2",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
+
+exports[`thinking-off restart / claude-opus-5-5 1`] = `
+[
+  {
+    "bytes": 18302,
+    "messages": [
+      "user",
+    ],
+    "sha256": "d7e3ed71039759147b7d73d671eb0f56c60ea93a50ab6cd8f4ed06733a79370b",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18485,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+    ],
+    "sha256": "484924cf78b75b1defc394e1ad81f74e625c3f1667b1da30bfddd14a916028b3",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+  {
+    "bytes": 18669,
+    "messages": [
+      "user",
+      "assistant",
+      "system",
+      "user",
+      "assistant",
+      "user",
+    ],
+    "sha256": "0e1b2b68421b6bdca1ef846daceb681c1093f98e4b320c6cd29234975e7e4f29",
+    "systemBlocks": 2,
+    "tools": [
+      "read",
+      "bash",
+      "goal",
+    ],
+  },
+]
+`;
+
+exports[`thinking-off restart / gpt-6.1-sol 1`] = `
+[
+  {
+    "bytes": 17102,
+    "input": [
+      "user",
+    ],
+    "sha256": "ccbce4f5ee6e2beb640d3910294c5d619a6068fcc75833a18a9ff55525e60ae9",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17318,
+    "input": [
+      "user",
+      "message/assistant",
+      "configuration_update",
+      "user",
+    ],
+    "sha256": "61e06ced5084ca9ceba5ac323784d973a48e07952330596e1e3539bf4de66ef1",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+  {
+    "bytes": 17422,
+    "input": [
+      "user",
+      "message/assistant",
+      "user",
+      "message/assistant",
+      "user",
+    ],
+    "sha256": "1f03f498a81175e352fab94eafe4f5b72f0608276ec0e2a47fc3d6e55ad9406f",
+    "tools": [
+      "read",
+      "bash",
+    ],
+  },
+]
+`;
