@@ -149,6 +149,7 @@ import {
 import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
+	type DemotedReasoningOptions,
 	isSameModelTurn,
 	transformMessages,
 } from "./transform-messages";
@@ -2571,6 +2572,7 @@ function buildParams(
 		: [];
 	const messages = convertMessages(model, context, compat, emittedTools, {
 		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
 	});
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
@@ -2802,7 +2804,7 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
-	options?: { omitDemotedReasoning?: boolean },
+	options?: DemotedReasoningOptions,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2822,7 +2824,7 @@ export function convertMessages(
 			duplicateToolCallIdSuffixPrefix,
 			targetCompat: compat,
 			declaredToolNames,
-			omitDemotedReasoning: options?.omitDemotedReasoning,
+			...options,
 		},
 	);
 

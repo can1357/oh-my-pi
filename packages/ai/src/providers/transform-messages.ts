@@ -1031,14 +1031,24 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 	});
 }
 
-export interface TransformMessagesOptions<TApi extends Api = Api> {
+/** How a request replays other models' reasoning demoted to text; provider encoders forward these from their stream options. */
+export interface DemotedReasoningOptions {
+	/** Drop demoted foreign reasoning instead of replaying or relocating it. */
+	omitDemotedReasoning?: boolean;
+	/**
+	 * On `classifierCotExtraction` targets, move the structured items of demoted
+	 * foreign reasoning into the turn's tool result instead of dropping it.
+	 * `omitDemotedReasoning` wins.
+	 */
+	relocateDemotedReasoning?: boolean;
+}
+
+export interface TransformMessagesOptions<TApi extends Api = Api> extends DemotedReasoningOptions {
 	maxNormalizedToolCallIdLength?: number;
 	duplicateToolCallIdSuffixPrefix?: string;
 	targetCompat?: Model<TApi>["compat"];
 	targetCredentialId?: number;
 	declaredToolNames?: ReadonlySet<string>;
-	/** Drop demoted foreign reasoning instead of replaying or relocating it. */
-	omitDemotedReasoning?: boolean;
 }
 
 export function transformMessages<TApi extends Api>(
@@ -1054,6 +1064,7 @@ export function transformMessages<TApi extends Api>(
 		targetCredentialId,
 		declaredToolNames,
 		omitDemotedReasoning = false,
+		relocateDemotedReasoning = false,
 	} = options ?? {};
 	// Redact sensitive credential-like patterns from all outbound messages when
 	// the host opted in via `configureCredentialRedaction` — prevents security
@@ -1098,12 +1109,12 @@ export function transformMessages<TApi extends Api>(
 		}
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
-	const relocatesForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
-	// Targets with a CoT-extraction classifier relocate foreign reasoning out of
-	// assistant prose into bounded structured tool_result context (or drop it on
-	// retry); reasoning another model wrote inline as `<think>` text must be
-	// marked the same way.
-	const splitsInbandThinking = relocatesForeignReasoning || preferredDialect(model.id) === "anthropic";
+	const stripsForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	// Targets with a CoT-extraction classifier take foreign reasoning out of
+	// assistant prose: dropped, or with `relocateDemotedReasoning` moved into
+	// bounded structured tool_result context; reasoning another model wrote
+	// inline as `<think>` text must be marked the same way.
+	const splitsInbandThinking = stripsForeignReasoning || preferredDialect(model.id) === "anthropic";
 	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
 	// Origin-scope sets, accumulated by the normalization map itself (below) so
 	// the scope needs no second transcript walk. Only read via `.has`, so
@@ -1346,9 +1357,9 @@ export function transformMessages<TApi extends Api>(
 						// Cross-provider/cross-deployment Anthropic-wire reasoning whose
 						// signature was stripped cannot replay natively on a signing
 						// `classifierCotExtraction` target; route it through the same
-						// demotion/relocation path as cross-API foreign reasoning.
+						// strip/relocate path as cross-API foreign reasoning.
 						if (
-							relocatesForeignReasoning &&
+							stripsForeignReasoning &&
 							!sameAnthropicDeployment &&
 							!replaysUnsignedAnthropicThinking &&
 							(!sanitized.thinkingSignature || sanitized.thinkingSignature.trim() === "")
@@ -1808,28 +1819,29 @@ export function transformMessages<TApi extends Api>(
 	flushPendingToolCalls(Date.now());
 	flushPendingAbortedToolCalls();
 
-	const relocated = relocatesForeignReasoning
-		? relocateDemotedThinkingToToolResults(result, { omit: omitDemotedReasoning })
+	const stripped = stripsForeignReasoning
+		? stripDemotedThinking(result, { relocate: relocateDemotedReasoning && !omitDemotedReasoning })
 		: result;
 	const splitsToolCalls =
 		targetCompat !== undefined && "splitToolCalls" in targetCompat && targetCompat.splitToolCalls;
-	const replay = splitsToolCalls ? splitAssistantToolCalls(relocated) : relocated;
+	const replay = splitsToolCalls ? splitAssistantToolCalls(stripped) : stripped;
 	const foldsUserText =
 		targetCompat !== undefined && "foldUserAfterToolResult" in targetCompat && targetCompat.foldUserAfterToolResult;
 	return foldsUserText ? foldUserMessagesIntoToolResults(replay) : replay;
 }
 
 /**
- * Move foreign demoted thinking out of assistant turns and into bounded
- * structured `Session context:` blocks on each turn's `toolResult` for targets
- * whose classifier refuses quoted reasoning (`classifierCotExtraction`).
+ * Take foreign demoted thinking out of assistant turns for targets whose
+ * classifier refuses quoted reasoning (`classifierCotExtraction`).
  *
- * Prose-only thoughts and turns without a `toolResult` (final answers whose
- * visible text already stands on its own) drop their demoted blocks; retained
- * structured blocks stay marked with `kDemotedThinking` so encoders can count
- * them and strip them on a refusal retry.
+ * Dropped unless `relocate` is set; then the structured items of each turn
+ * move into a bounded `Session context:` block on its `toolResult`. Prose-only
+ * thoughts and turns without a `toolResult` (final answers whose visible text
+ * already stands on its own) still drop their demoted blocks; relocated blocks
+ * stay marked with `kDemotedThinking` so encoders can count them and strip them
+ * on a refusal retry.
  */
-function relocateDemotedThinkingToToolResults(messages: Message[], options: { omit: boolean }): Message[] {
+function stripDemotedThinking(messages: Message[], options: { relocate: boolean }): Message[] {
 	let hasDemoted = false;
 	for (const msg of messages) {
 		if (msg.role !== "assistant") continue;
@@ -1885,7 +1897,7 @@ function relocateDemotedThinkingToToolResults(messages: Message[], options: { om
 		if (targetOutIndex === -1) targetOutIndex = outStart;
 		i = resultEnd - 1;
 
-		if (options.omit) continue;
+		if (!options.relocate) continue;
 		const extracted = demotedTexts.map(extractStructuredDemotedThinking).filter(Boolean).join("\n\n");
 		if (extracted) attachments.push({ outIndex: targetOutIndex, extracted });
 	}

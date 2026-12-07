@@ -1745,6 +1745,7 @@ export function buildParams(
 		toolNaming,
 		dropEncryptedReasoning,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
 	});
 
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);

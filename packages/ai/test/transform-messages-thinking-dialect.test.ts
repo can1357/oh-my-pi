@@ -75,7 +75,7 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		expect(transformedContent(turn, claude(id))).toEqual([REPLY]);
 	});
 
-	it("relocates structured technical items into the turn's non-error toolResult for Claude targets", () => {
+	it("relocates structured technical items into the turn's non-error toolResult for Claude targets on opt-in", () => {
 		const structured = [
 			"**Reconciling ABI**",
 			"WHOA! Let's inspect `hook/include/ovnfs_shm_abi.h` carefully!",
@@ -115,7 +115,9 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 			{ role: "user", content: "keep going", timestamp: 0 },
 		];
 
-		const out = transformMessages(messages, claude("claude-opus-5-5"));
+		const out = transformMessages(messages, claude("claude-opus-5-5"), undefined, {
+			relocateDemotedReasoning: true,
+		});
 		const asst = out.find((m): m is AssistantMessage => m.role === "assistant")!;
 		expect(asst.content.filter(b => b.type === "text")).toEqual([]);
 
@@ -130,11 +132,14 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		expect(okTexts[1]).not.toContain("Let's check");
 		expect(okTexts[1]).not.toContain("should we drop");
 
-		const omitted = transformMessages(messages, claude("claude-opus-5-5"), undefined, {
-			omitDemotedReasoning: true,
-		});
-		const omittedOk = omitted.filter((m): m is ToolResultMessage => m.role === "toolResult")[1];
-		expect(omittedOk?.content).toEqual([{ type: "text", text: "pub enum ImageKind {}" }]);
+		// Left out by default, and by the refusal retry even when relocation is on.
+		for (const options of [undefined, { relocateDemotedReasoning: true, omitDemotedReasoning: true }]) {
+			const omitted = transformMessages(messages, claude("claude-opus-5-5"), undefined, options);
+			const omittedAsst = omitted.find((m): m is AssistantMessage => m.role === "assistant")!;
+			expect(omittedAsst.content.filter(b => b.type === "text")).toEqual([]);
+			const omittedOk = omitted.filter((m): m is ToolResultMessage => m.role === "toolResult")[1];
+			expect(omittedOk?.content).toEqual([{ type: "text", text: "pub enum ImageKind {}" }]);
+		}
 	});
 
 	it("budgets relocated structured tool_result context newest-first and closes split code fences", () => {

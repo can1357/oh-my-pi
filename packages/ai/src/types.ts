@@ -583,6 +583,13 @@ export interface StreamOptions {
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
+	 * On models whose classifier refuses quoted reasoning (Claude), move the
+	 * structured items of other models' reasoning (code blocks, technical notes)
+	 * into the following tool result instead of leaving that reasoning out.
+	 * {@link omitDemotedReasoning} wins.
+	 */
+	relocateDemotedReasoning?: boolean;
+	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
 	 * signed summary arrives as an {@link AnthropicCompactionPayload}.
