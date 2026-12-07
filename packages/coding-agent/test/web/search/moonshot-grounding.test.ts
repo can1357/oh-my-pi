@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api } from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -9,10 +9,13 @@ import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const KEY = "selected-provider-key";
+/** A Moonshot key on a sibling provider the selected model must not borrow. */
+const OTHER_KEY = "sibling-provider-key";
 const storages: Array<{ close(): void }> = [];
 
 afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
+	vi.restoreAllMocks();
 });
 
 interface Seen {
@@ -21,16 +24,18 @@ interface Seen {
 	body?: Record<string, unknown>;
 }
 
-/** Search through `grounding` on a selected `provider` model whose fetch answers `reply`. */
+/** Search through `grounding` on a selected `provider` model (keyed with `key`) whose fetch answers `reply`. */
 async function run(
 	grounding: WebSearchGrounding,
 	model: { provider: string; id: string; api: Api; baseUrl: string },
 	reply: unknown | (() => Response),
 	overrides: Partial<SearchParams> = {},
+	key: string | null = KEY,
 ) {
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
-	authStorage.keys.setRuntime(model.provider, KEY);
+	if (key) authStorage.keys.setRuntime(model.provider, key);
+	authStorage.keys.setRuntime("kimi-code", OTHER_KEY);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
 	const seen: Seen = {};
 	const fetch: FetchImpl = async (input, init) => {
@@ -88,13 +93,15 @@ describe("Moonshot Web Search Pro grounding", () => {
 				},
 			],
 		};
-		const { response, seen } = await run("moonshot", model, reply, {
+		const { response, seen, available } = await run("moonshot", model, reply, {
 			query: "nobel physics site:nobelprize.org after:2025-10-01 before:2025-12-01",
 			numSearchResults: 30,
 			timeoutMs: 120_000,
 		});
 
+		expect(available).toBe(true);
 		expect(seen.url).toBe("https://api.moonshot.example/v1/tools/search_pro");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.body).toEqual({
 			text_query: "nobel physics",
 			limit: 20,
@@ -110,5 +117,56 @@ describe("Moonshot Web Search Pro grounding", () => {
 				publishedDate: "2025-10-07",
 			},
 		]);
+	});
+
+	it("is unavailable and sends nothing without the selected provider's key", async () => {
+		const { error, seen, available } = await run("moonshot", model, { search_results: [] }, {}, null);
+		expect(available).toBe(false);
+		expect(error).toBeDefined();
+		expect(seen.url).toBeUndefined();
+	});
+
+	it("turns recency into an open-ended time_window start", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-15T12:00:00Z"));
+		const { seen } = await run("moonshot", model, { search_results: [] }, { recency: "week" });
+		expect(seen.body?.time_window).toEqual({ start: "2026-11-08" });
+	});
+
+	it("drops recency when the query sets before:", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-15T12:00:00Z"));
+		const { seen } = await run(
+			"moonshot",
+			model,
+			{ search_results: [] },
+			{ query: "bun before:2026-01-01", recency: "week" },
+		);
+		expect(seen.body?.time_window).toEqual({ end: "2026-01-01" });
+	});
+
+	it("leaves the server timeout headroom inside the client budget", async () => {
+		const { seen } = await run("moonshot", model, { search_results: [] }, { timeoutMs: 30_000 });
+		expect(seen.body?.timeout_seconds).toBe(28);
+	});
+
+	it("falls back to the result snippet when no chunk has text", async () => {
+		const reply = {
+			search_results: [
+				{ title: "Bun", url: "https://bun.sh/", snippet: "fast runtime", chunks: [{ text: " " }, {}] },
+			],
+		};
+		const { response } = await run("moonshot", model, reply);
+		expect(response?.sources).toEqual([{ title: "Bun", url: "https://bun.sh/", snippet: "fast runtime" }]);
+	});
+
+	it("rejects a response without a search_results array as a 502", async () => {
+		const { error } = await run("moonshot", model, { results: [] });
+		expect(error).toMatchObject({ provider: "moonshot", status: 502 });
+	});
+
+	it("reports an HTTP error by status without echoing the server body", async () => {
+		const leak = `upstream echoed Authorization: Bearer ${KEY}`;
+		const { error } = await run("moonshot", model, () => new Response(leak, { status: 500 }));
+		expect(error).toMatchObject({ provider: "moonshot", status: 500 });
+		expect((error as Error).message).toBe("Moonshot search error (HTTP 500)");
 	});
 });

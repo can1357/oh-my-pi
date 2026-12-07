@@ -11,6 +11,7 @@ import {
 	keywordQuery,
 	normalizeHttpUrl,
 	normalizeSearchText,
+	readLimitedText,
 	siteHosts,
 	withHardTimeout,
 } from "./utils";
@@ -20,6 +21,10 @@ const MAX_NUM_RESULTS = 20;
 /** Web Search Pro accepts at most five `sites` (OR-ed). */
 const MAX_SITES = 5;
 const MAX_TIMEOUT_SECONDS = 60;
+/** Seconds the server-side `timeout_seconds` leaves before the client hard timeout, so partial results arrive. */
+const TIMEOUT_HEADROOM_SECONDS = 2;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_ERROR_BYTES = 8 * 1024;
 
 /**
  * Kimi Open Platform Web Search Pro (`POST /v1/tools/search_pro`), billed per
@@ -31,7 +36,7 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const timeoutSeconds = Math.min(
 		MAX_TIMEOUT_SECONDS,
-		Math.max(1, Math.floor((params.timeoutMs ?? MAX_TIMEOUT_SECONDS * 1_000) / 1_000)),
+		Math.max(1, Math.floor((params.timeoutMs ?? MAX_TIMEOUT_SECONDS * 1_000) / 1_000) - TIMEOUT_HEADROOM_SECONDS),
 	);
 	const body: Record<string, unknown> = {
 		text_query: keywordQuery("moonshot", parsed, { phrases: true }),
@@ -95,20 +100,18 @@ export async function searchMoonshot(params: SearchParams): Promise<SearchRespon
 				},
 			);
 			if (!response.ok) {
-				const errorText = await response.text();
+				// The body only feeds classification: it is free-form server text that never reaches the tool result.
+				const errorText = await readLimitedText(response, "moonshot", MAX_ERROR_BYTES, true);
 				throw (
 					classifyProviderHttpError("moonshot", response.status, errorText) ??
-					new SearchProviderError(
-						"moonshot",
-						`Moonshot search error (${response.status}): ${errorText}`,
-						response.status,
-					)
+					new SearchProviderError("moonshot", `Moonshot search error (HTTP ${response.status})`, response.status)
 				);
 			}
 			let payload: unknown;
 			try {
-				payload = await response.json();
-			} catch {
+				payload = JSON.parse(await readLimitedText(response, "moonshot", MAX_RESPONSE_BYTES));
+			} catch (error) {
+				if (error instanceof SearchProviderError) throw error;
 				throw new SearchProviderError("moonshot", "Moonshot search returned invalid JSON", 502);
 			}
 			return parseMoonshotSearch(payload);
