@@ -4,9 +4,14 @@
 
 ### Fixed
 
-- Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))
 - Fixed a turn ending, and a print run exiting, when the model wrote its tool call as plain text (a `<tool_call>` block, `<function=…>` markup, or bare `{"name": …, "arguments": …}` JSON naming one of its tools): the text is removed and the model is told the call failed and asked again, at most twice in a row ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed a turn ending when the model wrote a call to one of its tools at the end of its reasoning and replied with nothing else (for example a Qwen `<tool_call>` block opened before its reasoning closed): the model is told the call was not run and asked again, within the same limit of two retries in a row, and its reasoning is kept as written ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.4.7] - 2026-12-06
 
