@@ -39,7 +39,8 @@ const CHROME_RELEASE_MS: u64 = 28 * 86_400_000;
 /// one.
 ///
 /// The last is Chrome's stable release at `now_ms`: edges such as Akamai
-/// refuse a Chrome major a few releases old over HTTP/1.1.
+/// refuse a Chrome major a few releases old over HTTP/1.1. Mirrors
+/// `latestMajor` in `packages/utils/src/headers.ts`.
 pub fn agent_ladder(now_ms: u64) -> [String; 3] {
 	let chrome = 131 + now_ms.saturating_sub(CHROME_131_MS) / CHROME_RELEASE_MS;
 	[
