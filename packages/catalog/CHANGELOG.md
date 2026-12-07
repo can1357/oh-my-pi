@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed tool-call follow-ups with SubQ Savant 1.4 Free on OpenCode Go ([#22008](https://github.com/can1357/oh-my-pi/issues/22008)).
+- Fixed tool-call follow-ups with SubQ Savant 1.4 Free on OpenCode Go ([#22008](https://github.com/can1357/oh-my-pi/issues/22008), [#22118](https://github.com/can1357/oh-my-pi/pull/22118) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.4.8] - 2026-12-07
 
