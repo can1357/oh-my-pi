@@ -7,7 +7,7 @@
  * engine, the one that honors `tbs` and `num`. Every request sends a
  * `json_restrictor` so SerpApi returns only the fields omp reads.
  */
-import { type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
@@ -24,9 +24,8 @@ import {
 
 const SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
 const DEFAULT_NUM_RESULTS = 10;
-const MAX_NUM_RESULTS = 20;
-/** `google_light` returns one page of ten results and ignores `num`/`tbs`. */
-const LIGHT_ENGINE_MAX_RESULTS = 10;
+/** Google returns one page of ten results; SerpApi bills each further page as another search. */
+const MAX_NUM_RESULTS = 10;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
 
@@ -41,7 +40,7 @@ const RECENCY_TBS: Record<NonNullable<SearchParams["recency"]>, string> = {
 const GOOGLE_JSON_RESTRICTOR = [
 	"organic_results[].{title,link,snippet,date}",
 	"news_results[].{title,link,snippet,date}",
-	"top_stories[].{title,link,date,source}",
+	"top_stories",
 	"answer_box",
 	"knowledge_graph.{title,type,description,website}",
 	"related_questions[].{question}",
@@ -63,7 +62,7 @@ interface SerpApiRequest {
 
 /** Whether `authStorage` or the environment holds a SerpApi key. */
 function hasSerpApiKey(authStorage: AuthStorage): boolean {
-	return authStorage.keys.source("serpapi") !== undefined || !!getEnvApiKey("serpapi");
+	return authStorage.keys.source("serpapi") !== undefined;
 }
 
 /** Run `call` with the session's SerpApi key; fails with setup instructions when none is configured. */
@@ -106,18 +105,27 @@ function buildSerpApiUrl(apiKey: string, request: Pick<SerpApiRequest, "engine" 
  * back as-is so callers normalize it to an empty list.
  *
  * # Errors
- * {@link SearchProviderError} on a non-2xx status (quota and authorization
- * failures named as such), an error field in a 200 reply, or invalid JSON.
- * Messages never include the request URL, which carries the key.
+ * {@link SearchProviderError} on a transport failure, a non-2xx status (quota
+ * and authorization failures named as such), an error field in a 200 reply, or
+ * invalid JSON. Every message has the key removed: the request URL carries it,
+ * and upstream or intermediary errors may echo that URL.
  */
 async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
-	const response = await (request.fetch ?? fetch)(buildSerpApiUrl(apiKey, request), {
-		headers: { Accept: "application/json" },
-		signal: withHardTimeout(request.signal, request.timeoutMs),
-	});
+	const redact = (text: string) =>
+		text.replaceAll(apiKey, "<redacted>").replace(/api_key=[^&\s"'<>]+/gi, "api_key=<redacted>");
+	let response: Response;
+	try {
+		response = await (request.fetch ?? fetch)(buildSerpApiUrl(apiKey, request), {
+			headers: { Accept: "application/json" },
+			signal: withHardTimeout(request.signal, request.timeoutMs),
+		});
+	} catch (error) {
+		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+		throw new SearchProviderError("serpapi", `SerpApi request failed: ${redact(String(error))}`);
+	}
 	if (!response.ok) {
 		const body = await readLimitedText(response, "serpapi", MAX_ERROR_BYTES, true);
-		const message = errorMessage(body);
+		const message = redact(errorMessage(body));
 		if (/run out of searches/i.test(message)) {
 			throw new SearchProviderError(
 				"serpapi",
@@ -134,7 +142,7 @@ async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<
 	if (!data) throw new SearchProviderError("serpapi", "SerpApi returned invalid JSON", 502);
 	const error = normalizeSearchText(data.error);
 	if (error && !NO_RESULTS_PATTERN.test(error)) {
-		throw new SearchProviderError("serpapi", `SerpApi error: ${error}`, 400);
+		throw new SearchProviderError("serpapi", `SerpApi error: ${redact(error)}`, 400);
 	}
 	return data;
 }
@@ -160,12 +168,12 @@ export function buildSerpApiSearchRequest(params: SearchParams): {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	const q = parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query;
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
-	if (!params.recency && numResults <= LIGHT_ENGINE_MAX_RESULTS) {
+	if (!params.recency) {
 		return { engine: "google_light", query: { q }, jsonRestrictor: GOOGLE_JSON_RESTRICTOR, numResults };
 	}
 	return {
 		engine: "google",
-		query: { q, num: numResults, tbs: params.recency ? RECENCY_TBS[params.recency] : undefined },
+		query: { q, tbs: RECENCY_TBS[params.recency] },
 		jsonRestrictor: GOOGLE_JSON_RESTRICTOR,
 		numResults,
 	};
@@ -188,7 +196,10 @@ export function normalizeSerpApiSearch(data: Record<string, unknown>, numResults
 	const entries = [
 		...serpApiRecords(data.organic_results),
 		...serpApiRecords(data.news_results),
-		...serpApiRecords(data.top_stories),
+		// The full Google engine groups multi-row Top Stories into an object keyed by section title.
+		...(Array.isArray(data.top_stories)
+			? serpApiRecords(data.top_stories)
+			: Object.values(asRecord(data.top_stories) ?? {}).flatMap(serpApiRecords)),
 	];
 	for (const entry of entries) {
 		if (sources.length >= numResults) break;
