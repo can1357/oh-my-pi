@@ -2205,9 +2205,8 @@ export class SelectorController {
 					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
 						return false;
 					}
-					const storage = new FileSessionStorage();
 					try {
-						await storage.deleteSessionWithArtifacts(session.path);
+						await this.#deleteSessionWithArtifacts(session.path);
 						return true;
 					} catch (error) {
 						throw new Error(
@@ -2313,6 +2312,19 @@ export class SelectorController {
 			titleSource?: "auto" | "user" | undefined;
 		};
 		setSessionTerminalTitle(sessionManager.getSessionName?.(), sessionManager.getCwd());
+	}
+
+	/**
+	 * Delete the session file `sessionPath`, its rows in history.db and
+	 * stats.db, and its artifacts dir. The current session manager's recap journal
+	 * ({@link SessionManager.getRecapJournalPath}), set for a session rooted in
+	 * an agent dir of its own, is where this root's sessions keep their
+	 * recaps, so their rows are purged there too.
+	 */
+	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+		await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath, {
+			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
+		});
 	}
 
 	async #detachActiveSessionBeforeDeletion(sessionPath: string): Promise<boolean> {
@@ -2482,7 +2494,7 @@ export class SelectorController {
 		}
 
 		// Delete the session file and artifacts directory
-		await storage.deleteSessionWithArtifacts(sessionFile);
+		await this.#deleteSessionWithArtifacts(sessionFile);
 
 		// Show session selector
 		this.ctx.showStatus("Session deleted");
