@@ -22,8 +22,7 @@ import type { EffectiveSubagentPolicy, StructuredSubagentRequest } from "../stru
 import { MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES } from "../types";
 import { cfgTaskAgentIdleTtlMs } from "../settings";
 import { IrcBus } from "../../irc/bus";
-import { registerLiveExternalAgent } from "./live-handles";
-import { rememberAgentArtifactsOwner } from "./output-owners";
+import { registerLiveExternalAgent, registerPendingExternalAdmission } from "./live-handles";
 import { TaskRuntimeRegistry } from "./registry";
 import {
 	type TaskRuntimeAgentControl,
@@ -52,6 +51,8 @@ export interface ExternalRuntimeRunOptions {
 	readonly policy: EffectiveSubagentPolicy;
 	readonly id: string;
 	readonly artifactsDir: string;
+	/** Root captured with the artifact lease by the caller. */
+	readonly rootSessionKey?: string;
 	readonly maxRuntimeMs: number;
 	readonly agentControl: TaskRuntimeAgentControl;
 	/**
@@ -291,6 +292,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 
 	const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const sessionKey =
+		options.rootSessionKey ??
 		spawnRootSessionId(request.session) ??
 		request.session.getSessionId?.() ??
 		request.session.getAgentSession?.()?.instanceKey;
@@ -306,9 +308,13 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	/** Bumped by every runtime status edge so a delivery receipt cannot overwrite a newer one. */
 	let statusVersion = 0;
 	let releaseLive: (() => void) | undefined;
+	let releasePendingAdmission: (() => void) | undefined;
 	let disposed = false;
 	let handle: TaskRuntimeHandle | undefined;
 	let ref: AgentRef | undefined;
+	releasePendingAdmission = registerPendingExternalAdmission(id, parentSessionKey ?? sessionKey, () =>
+		stopRuntime("Owner session changed"),
+	);
 	let deliveryBarrierReleased = false;
 	let releaseDeliveryBarrier = (): void => {};
 	const pendingDeliveries: Array<{
@@ -400,6 +406,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		disposed = true;
 		pendingDeliveries.length = 0;
 		if (!controller.signal.aborted) controller.abort();
+		releasePendingAdmission?.();
+		releasePendingAdmission = undefined;
 		clearIdleTimer();
 		request.signal?.removeEventListener("abort", onParentAbort);
 		policy.runtimeSignal.removeEventListener("abort", onRuntimeRevoked);
@@ -577,6 +585,25 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	};
 
 	try {
+		const currentRoot =
+			spawnRootSessionId(request.session) ??
+			request.session.getSessionId?.() ??
+			request.session.getAgentSession?.()?.instanceKey;
+		if (controller.signal.aborted) {
+			throw new TaskRuntimeError("cancelled", abortReason ?? "Cancelled before start");
+		}
+		if (sessionKey !== undefined && currentRoot !== undefined && currentRoot !== sessionKey) {
+			throw new TaskRuntimeError("cancelled", "The owning session changed before the external agent started.");
+		}
+	} catch (error) {
+		request.signal?.removeEventListener("abort", onParentAbort);
+		policy.runtimeSignal.removeEventListener("abort", onRuntimeRevoked);
+		if (timer) clearTimeout(timer);
+		releasePendingAdmission?.();
+		releasePendingAdmission = undefined;
+		throw error;
+	}
+	try {
 		ref = AgentRegistry.global().register({
 			id,
 			displayName: oneLineLabel(request.identity?.label ?? id, 60),
@@ -584,6 +611,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			parentId: parentAgentId,
 			parentSessionKey,
 			sessionKey,
+			external: true,
 			session: null,
 			status: "running",
 			activity: oneLineLabel(assignment, 120),
@@ -595,7 +623,6 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
-	rememberAgentArtifactsOwner(artifactsDir, ref?.sessionKey ?? sessionKey, parentSessionKey ?? sessionKey);
 
 	let turn: TaskRuntimeTurnResult | undefined;
 	let failure: string | undefined;
@@ -631,6 +658,10 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 							error: error instanceof Error ? error.message : String(error),
 						}),
 					);
+				throw new TaskRuntimeError("cancelled", abortReason ?? "Cancelled before start");
+			}
+			if (controller.signal.aborted) {
+				void retireHandle(raced.spawned, abortReason ?? "Cancelled before start");
 				throw new TaskRuntimeError("cancelled", abortReason ?? "Cancelled before start");
 			}
 			handle = raced.spawned;
@@ -737,6 +768,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			},
 			dispose: reason => disposeExternal(reason),
 		});
+		releasePendingAdmission?.();
+		releasePendingAdmission = undefined;
 		options.onAdmitted?.();
 		const turnPromise = handle.runTurn({ prompt, turn: "initial", signal: controller.signal });
 		const turnAbort = abortRace(controller.signal, cancelGraceMs);

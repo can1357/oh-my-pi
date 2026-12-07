@@ -9,7 +9,12 @@ import {
 	stopAgentRun,
 } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentProtocolHandler, ownsAgentOutputPath } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
+import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import {
+	registerArtifactsDir,
+	resetRegisteredArtifactDirsForTests,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AGENT_KILL_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -28,9 +33,8 @@ import {
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
 import {
-	forgetAgentArtifactsOwnerForSession,
-	rememberAgentArtifactsOwner,
-	resetAgentOutputOwnersForTests,
+	readAgentArtifactsOwner,
+	writeAgentArtifactsOwner,
 } from "@oh-my-pi/pi-coding-agent/task/runtime/output-owners";
 import { resolveTaskRuntimeSelection } from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
 import * as selectionModule from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
@@ -176,7 +180,7 @@ function request(overrides: Partial<StructuredSubagentRequest> = {}): Structured
 afterEach(() => {
 	vi.restoreAllMocks();
 	resetLiveExternalAgentsForTests();
-	resetAgentOutputOwnersForTests();
+	resetRegisteredArtifactDirsForTests();
 	TaskRuntimeRegistry.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
 	IrcBus.resetGlobalForTests();
@@ -3555,18 +3559,35 @@ describe("task description runtime badge", () => {
 });
 
 describe("agent output ownership", () => {
-	it("binds ownership to the artifact directory, not a reused id", () => {
-		const dirA = path.join(os.tmpdir(), "omp-owner-a");
-		const dirB = path.join(os.tmpdir(), "omp-owner-b");
-		rememberAgentArtifactsOwner(dirA, "session-a");
-		rememberAgentArtifactsOwner(dirB, "session-b");
-		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-b")).toBe(false);
-		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-a")).toBe(true);
-		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-b")).toBe(true);
-		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-a")).toBe(false);
-		rememberAgentArtifactsOwner(dirA, "session-a", "owner-a");
-		forgetAgentArtifactsOwnerForSession("owner-a");
-		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-b")).toBe(true);
+	it("reads owner markers beside artifacts and filters a foreign root", async () => {
+		const dirA = await fs.mkdtemp(path.join(os.tmpdir(), "omp-owner-a-"));
+		const dirB = await fs.mkdtemp(path.join(os.tmpdir(), "omp-owner-b-"));
+		const releaseA = registerArtifactsDir(dirA);
+		const releaseB = registerArtifactsDir(dirB);
+		try {
+			await writeAgentArtifactsOwner(dirA, "session-a");
+			await writeAgentArtifactsOwner(dirB, "session-b");
+			expect(await readAgentArtifactsOwner(dirA)).toEqual({ rootSessionKey: "session-a" });
+			await fs.writeFile(path.join(dirA, "ReviewReused.md"), "A result");
+			const handler = new AgentProtocolHandler();
+			const url = parseInternalUrl("agent://ReviewReused");
+			const own = await handler.resolve(url, { agentRegistry: new AgentRegistry(), rootSessionId: "session-a" });
+			expect(own.content).toContain("A result");
+			await expect(
+				handler.resolve(url, { agentRegistry: new AgentRegistry(), rootSessionId: "session-b" }),
+			).rejects.toThrow();
+			await fs.writeFile(path.join(dirB, "ReviewReused.md"), "B result");
+			const scoped = await handler.resolve(url, {
+				agentRegistry: new AgentRegistry(),
+				rootSessionId: "session-b",
+			});
+			expect(scoped.content).toContain("B result");
+		} finally {
+			releaseA();
+			releaseB();
+			await fs.rm(dirA, { recursive: true, force: true });
+			await fs.rm(dirB, { recursive: true, force: true });
+		}
 	});
 
 	it("releases retained external artifacts when the live handle retires", async () => {
@@ -3685,6 +3706,7 @@ describe("agent output ownership", () => {
 			kind: "sub",
 			parentId: "Main",
 			sessionKey: "session-a",
+			external: true,
 			status: "idle",
 			session: null,
 		});
@@ -3694,6 +3716,7 @@ describe("agent output ownership", () => {
 			kind: "sub",
 			parentId: "Main",
 			sessionKey: "session-b",
+			external: true,
 			status: "idle",
 			session: null,
 		});
@@ -3722,6 +3745,16 @@ describe("agent output ownership", () => {
 			kind: "sub",
 			parentId: "Main",
 			sessionKey: "session-b",
+			status: "running",
+			session: null,
+		});
+		registry.register({
+			id: "PendingForeign",
+			displayName: "PendingForeign",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-b",
+			external: true,
 			status: "running",
 			session: null,
 		});

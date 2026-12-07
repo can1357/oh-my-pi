@@ -88,6 +88,8 @@ export interface AgentRef {
 	parentSessionKey?: string;
 	/** Stable identity of the top-level session tree this agent belongs to. */
 	sessionKey?: string;
+	/** Registered external task runtime; native agents leave this unset. */
+	external?: boolean;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -139,6 +141,8 @@ export interface RegisterInput {
 	parentSessionKey?: string;
 	/** Stable identity of the top-level session tree this agent belongs to. */
 	sessionKey?: string;
+	/** Registered external task runtime; native agents leave this unset. */
+	external?: boolean;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	status?: AgentStatus;
@@ -260,6 +264,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
 			sessionKey: input.sessionKey,
+			external: input.external,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -322,6 +327,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			parentId: current.parentId,
 			parentSessionKey: current.parentSessionKey,
 			sessionKey: current.sessionKey,
+			external: current.external,
 			session: null,
 			sessionFile: current.sessionFile,
 			status: "parked",

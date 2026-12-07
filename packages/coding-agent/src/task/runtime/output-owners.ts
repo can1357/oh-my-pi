@@ -1,46 +1,54 @@
 /**
- * Owner provenance for published agent outputs, retained after the live
- * registry ref is gone. A retired external handle still leaves its `<id>.md`
- * artifact on disk; the registry cannot answer who may read it, so the
- * spawning root session is remembered per artifact directory.
+ * Owner provenance for published agent outputs. A retired external handle
+ * still leaves its `<id>.md` artifact on disk; the registry cannot answer who
+ * may read it. The spawning root session is stored beside the artifact so the
+ * provenance survives ref retirement and is visible to worker readers too.
  */
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-interface DirectoryOwner {
-	readonly rootSessionKey: string;
-	readonly ownerSessionKey?: string;
+export const AGENT_ARTIFACTS_OWNER_FILE = ".omp-output-owner";
+const OWNER_FILE = AGENT_ARTIFACTS_OWNER_FILE;
+
+export interface AgentArtifactsOwner {
+	readonly rootSessionKey?: string;
+	/** The marker exists but cannot be trusted; readers must fail closed. */
+	readonly invalid?: boolean;
 }
 
-const directoryOwners = new Map<string, DirectoryOwner>();
-
-/** Remember the root session that owns outputs under `artifactsDir`. */
-export function rememberAgentArtifactsOwner(
+/** Remember the root session that owns outputs under `artifactsDir`, atomically. */
+export async function writeAgentArtifactsOwner(
 	artifactsDir: string,
 	rootSessionKey: string | undefined,
-	ownerSessionKey?: string,
-): void {
+): Promise<void> {
 	if (!rootSessionKey) return;
-	directoryOwners.set(path.resolve(artifactsDir), { rootSessionKey, ownerSessionKey });
-}
-
-/** Root session that owns the directory containing `filePath`, if known. */
-export function agentOutputOwnerForPath(filePath: string): string | undefined {
-	return directoryOwners.get(path.dirname(path.resolve(filePath)))?.rootSessionKey;
-}
-
-/** Drop provenance for one artifact directory. */
-export function forgetAgentArtifactsOwner(artifactsDir: string): void {
-	directoryOwners.delete(path.resolve(artifactsDir));
-}
-
-/** Drop provenance for every external output owned by one AgentSession. */
-export function forgetAgentArtifactsOwnerForSession(ownerSessionKey: string): void {
-	for (const [dir, owner] of directoryOwners) {
-		if (owner.ownerSessionKey === ownerSessionKey) directoryOwners.delete(dir);
+	await fs.mkdir(artifactsDir, { recursive: true });
+	const target = path.join(artifactsDir, OWNER_FILE);
+	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		await fs.writeFile(temporary, `${rootSessionKey}\n`, "utf8");
+		await fs.rename(temporary, target);
+	} catch (error) {
+		await fs.rm(temporary, { force: true }).catch(() => {});
+		throw error;
 	}
 }
 
-/** Test-only: drop retained output provenance. */
-export function resetAgentOutputOwnersForTests(): void {
-	directoryOwners.clear();
+/** Root session recorded beside `artifactsDir`'s outputs. */
+export async function readAgentArtifactsOwner(artifactsDir: string): Promise<AgentArtifactsOwner> {
+	const target = path.join(artifactsDir, OWNER_FILE);
+	try {
+		const marker = await fs.lstat(target);
+		if (!marker.isFile()) return { invalid: true };
+	} catch (error) {
+		if (typeof error === "object" && error !== null && Reflect.get(error, "code") === "ENOENT") return {};
+		return { invalid: true };
+	}
+	try {
+		const value = (await fs.readFile(target, "utf8")).trim();
+		return value ? { rootSessionKey: value } : { invalid: true };
+	} catch {
+		return { invalid: true };
+	}
 }

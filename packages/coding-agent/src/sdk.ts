@@ -6025,6 +6025,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolSession.state?.editStore?.close();
 			toolSession.state = new ToolConversationState();
 		});
+		// External handles are retired only after the switch commits; a host
+		// callback that throws rolls the transcript back and must keep them.
+		session.registerSessionCommitCallback(() => {
+			void disposeLiveExternalAgentsForSession(session.instanceKey, "Owner session changed");
+		});
 		// Dispose closes the tool session's edit store, or a parked subagent's
 		// keeps its native snapshots until a collection its small JS wrapper never
 		// triggers. Through the getter, so a store no call created yet is created

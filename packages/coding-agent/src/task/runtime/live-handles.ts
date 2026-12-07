@@ -6,7 +6,6 @@
  * `write agent://<id>` and `write proc://<id>/kill` while its handle lives.
  */
 import type { TaskRuntimeAgentDeliveryResult, TaskRuntimeHandle } from "./types";
-import { forgetAgentArtifactsOwnerForSession } from "./output-owners";
 
 export interface LiveExternalAgent {
 	readonly agentId: string;
@@ -29,7 +28,21 @@ export interface LiveExternalAgent {
 }
 
 const live = new Map<string, LiveExternalAgent>();
+const pendingAdmissions = new Map<string, { readonly ownerSessionKey?: string; readonly abort: () => void }>();
 const artifactCleanups = new WeakMap<LiveExternalAgent, () => Promise<void>>();
+
+/** Fence a runtime start that has no live handle yet against session retirement. */
+export function registerPendingExternalAdmission(
+	agentId: string,
+	ownerSessionKey: string | undefined,
+	abort: () => void,
+): () => void {
+	const entry = { ownerSessionKey, abort };
+	pendingAdmissions.set(agentId, entry);
+	return () => {
+		if (pendingAdmissions.get(agentId) === entry) pendingAdmissions.delete(agentId);
+	};
+}
 
 function runArtifactCleanup(entry: LiveExternalAgent): void {
 	const cleanup = artifactCleanups.get(entry);
@@ -85,7 +98,11 @@ export async function disposeLiveExternalAgentsForSession(
 	reason = "Owner session closed",
 ): Promise<void> {
 	if (!ownerSessionKey) return;
-	forgetAgentArtifactsOwnerForSession(ownerSessionKey);
+	for (const [agentId, entry] of pendingAdmissions) {
+		if (entry.ownerSessionKey !== ownerSessionKey) continue;
+		pendingAdmissions.delete(agentId);
+		entry.abort();
+	}
 	const targets = [...live.values()].filter(entry => entry.ownerSessionKey === ownerSessionKey);
 	await Promise.allSettled(targets.map(entry => entry.dispose(reason)));
 	for (const entry of targets) {
@@ -97,4 +114,5 @@ export async function disposeLiveExternalAgentsForSession(
 /** Test-only: drop every registered handle without running its dispose. */
 export function resetLiveExternalAgentsForTests(): void {
 	live.clear();
+	pendingAdmissions.clear();
 }

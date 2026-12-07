@@ -1288,6 +1288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
 	#sessionChangeCallbacks = new Set<() => void>();
+	#sessionCommitCallbacks = new Set<() => void>();
 	#observedSessionId: string | undefined;
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -7414,6 +7415,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return () => this.#sessionChangeCallbacks.delete(callback);
 	}
 
+	/** Register work that runs only after a session switch has fully committed. */
+	registerSessionCommitCallback(callback: () => void): () => void {
+		this.#sessionCommitCallbacks.add(callback);
+		return () => this.#sessionCommitCallbacks.delete(callback);
+	}
+
 	subscribeCommandMetadataChanged(listener: CommandMetadataChangedListener): () => void {
 		this.#commandMetadataChangedListeners.push(listener);
 		return () => {
@@ -7543,6 +7550,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				callback();
 			} catch (error) {
 				logger.warn("Session change callback failed", { error: String(error) });
+			}
+		}
+	}
+
+	#notifySessionCommitCallbacks(): void {
+		for (const callback of Array.from(this.#sessionCommitCallbacks)) {
+			try {
+				callback();
+			} catch (error) {
+				logger.warn("Session commit callback failed", { error: String(error) });
 			}
 		}
 	}
@@ -7968,6 +7985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
 		this.#sessionChangeCallbacks.clear();
+		this.#sessionCommitCallbacks.clear();
 		this.#secrets.dispose();
 
 		// Event handlers can reopen the append writer while they persist their
@@ -16165,6 +16183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
+			this.#notifySessionCommitCallbacks();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

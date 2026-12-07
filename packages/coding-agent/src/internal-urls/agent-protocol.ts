@@ -49,7 +49,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
-import { agentOutputOwnerForPath } from "../task/runtime/output-owners";
+import { readAgentArtifactsOwner } from "../task/runtime/output-owners";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -341,10 +341,14 @@ async function isBlankFile(file: string): Promise<boolean> {
 }
 
 /** Whether `<id>`'s published output predates the run the agent has open now. */
-function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
+function isSuperseded(registry: AgentRegistryApi, outputId: string, rootSessionId?: string): boolean {
 	const ref = registry.get(outputId);
 	if (!ref || ref.kind === "advisor") return false;
+	if (ref.external && rootSessionId !== undefined && ref.sessionKey !== undefined && ref.sessionKey !== rootSessionId)
+		return false;
 	if (registry.isRunning(ref)) return true;
+	if (!ref.external) return false;
+	if (ref.status === "running") return true;
 	return (
 		getLiveExternalAgent(outputId, {
 			sessionKey: ref.sessionKey,
@@ -355,33 +359,15 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 
 /** A live external fallback is readable only from the caller's root; native refs stay unchanged. */
 function refBelongsToRoot(
-	ref: { id: string; sessionKey?: string; generation: number } | undefined,
+	ref: { id: string; sessionKey?: string; generation: number; external?: boolean } | undefined,
 	rootSessionId: string | undefined,
 ): boolean {
 	if (!ref) return false;
+	if (!ref.external) return true;
 	if (rootSessionId === undefined) return true;
-	const external = getLiveExternalAgent(ref.id, {
-		sessionKey: ref.sessionKey,
-		refGeneration: ref.generation,
-	});
-	if (!external) return true;
 	return ref.sessionKey === undefined || ref.sessionKey === rootSessionId;
 }
 
-/** A caller may read only an artifact whose directory belongs to its own root session. */
-export function ownsAgentOutputPath(filePath: string, rootSessionId: string | undefined): boolean {
-	const owner = agentOutputOwnerForPath(filePath);
-	if (owner === undefined) return true;
-	if (rootSessionId === undefined) return true;
-	return owner === rootSessionId;
-}
-
-/**
- * Handler for agent:// URLs.
- *
- * Resolves output IDs like "reviewer_0" to their artifact files,
- * with optional JSON extraction.
- */
 export class AgentProtocolHandler implements ProtocolHandler {
 	readonly scheme = "agent";
 	readonly spec: SchemeSpec = {
@@ -415,7 +401,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
-		if (isSuperseded(registry, outputId)) return null;
+		if (isSuperseded(registry, outputId, context?.rootSessionId)) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId, context?.rootSessionId)).foundPath;
@@ -659,7 +645,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// A published file belongs to a finished run. If the agent is streaming
 		// again (follow-up or IRC wake), the file is the previous run's result;
 		// unmarked, a reader takes it as the current state.
-		if (!extraction && (registry ? isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
+		if (
+			!extraction &&
+			(registry ? isSuperseded(registry, outputId, target.rootSessionId) : target.remoteStatus === "running")
+		) {
 			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
 			content = `${prompt.render(agentSupersededTemplate, {
 				id: outputId,
@@ -810,20 +799,23 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				throw err;
 			}
 			anyDirExists = true;
+			const owner = await readAgentArtifactsOwner(dir);
+			if (owner.invalid) continue;
+			if (
+				owner.rootSessionKey !== undefined &&
+				rootSessionId !== undefined &&
+				owner.rootSessionKey !== rootSessionId
+			)
+				continue;
 			for (const f of files) {
 				if (f.endsWith(".json")) {
 					const jsonId = f.slice(0, -5);
-					const jsonPath = path.join(dir, f);
-					if (ownsAgentOutputPath(jsonPath, rootSessionId) && !jsonById.has(jsonId)) {
-						jsonById.set(jsonId, jsonPath);
-					}
+					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
 				const id = f.slice(0, -3);
-				const outputPath = path.join(dir, f);
-				if (!ownsAgentOutputPath(outputPath, rootSessionId)) continue;
-				if (!byId.has(id)) byId.set(id, outputPath);
+				if (!byId.has(id)) byId.set(id, path.join(dir, f));
 			}
 		}
 		const availableIds = new Set(byId.keys());

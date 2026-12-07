@@ -30,7 +30,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { setLiveExternalAgentArtifactCleanup } from "./runtime/live-handles";
-import { forgetAgentArtifactsOwner } from "./runtime/output-owners";
+import { writeAgentArtifactsOwner } from "./runtime/output-owners";
 import { MCPManager } from "../mcp/manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
@@ -874,6 +874,8 @@ export function reserveExternalAgentId(base: string, isTaken?: (id: string) => b
 interface ArtifactLease {
 	sessionFile: string | null;
 	artifactsDir: string;
+	/** Root captured with the directory; never re-read after an await. */
+	rootSessionKey: string | undefined;
 	temporary: boolean;
 	unregister: (() => void) | undefined;
 }
@@ -882,18 +884,26 @@ async function leaseArtifacts(
 	session: ToolSession,
 	invocationKind: StructuredSubagentRequest["invocationKind"],
 ): Promise<ArtifactLease> {
+	const rootSessionKey =
+		spawnRootSessionId(session) ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
 	const sessionFile = session.getSessionFile();
 	if (sessionFile) {
 		const artifactsDir = sessionFile.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
-		return { sessionFile, artifactsDir, temporary: false, unregister: undefined };
+		return { sessionFile, artifactsDir, rootSessionKey, temporary: false, unregister: undefined };
 	}
 	const artifactsDir = path.join(
 		os.tmpdir(),
 		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
 	);
 	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+	return {
+		sessionFile: null,
+		artifactsDir,
+		rootSessionKey,
+		temporary: true,
+		unregister: registerArtifactsDir(artifactsDir),
+	};
 }
 
 /**
@@ -1225,6 +1235,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
 			: undefined;
 	try {
+		if (policy.external) {
+			await writeAgentArtifactsOwner(lease.artifactsDir, lease.rootSessionKey);
+		}
 		id = await reserveStructuredSubagentId(request.session, {
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
@@ -1308,10 +1321,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					selfId: id,
 					parentAgentId: baseOptions.parentAgentId ?? MAIN_AGENT_ID,
 					selfDepth: externalDepth,
-					sessionKey:
-						spawnRootSessionId(request.session) ??
-						request.session.getSessionId?.() ??
-						request.session.getAgentSession?.()?.instanceKey,
+					sessionKey: lease.rootSessionKey,
 					runtimeId: policy.runtimeId,
 					signal: lifetime.signal,
 					spawnNativeAgent: async spawn => {
@@ -1418,6 +1428,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					policy,
 					id,
 					artifactsDir: lease.artifactsDir,
+					rootSessionKey: lease.rootSessionKey,
 					agentControl,
 					lifetime,
 					onAdmitted: () => {
@@ -1534,7 +1545,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
 		const cleanupArtifacts = async (): Promise<void> => {
-			forgetAgentArtifactsOwner(lease.artifactsDir);
 			await fs.rm(lease.artifactsDir, { recursive: true, force: true });
 			lease.unregister?.();
 		};

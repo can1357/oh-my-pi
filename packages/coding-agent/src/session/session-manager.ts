@@ -30,7 +30,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
+import {
+	AGENT_ARTIFACTS_OWNER_FILE,
+	readAgentArtifactsOwner,
+	writeAgentArtifactsOwner,
+} from "../task/runtime/output-owners";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -221,6 +226,24 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * (a session that already moved and kept working) wins over the source's copy.
  * Failures are logged, never thrown.
  */
+async function rebindNestedArtifactOwners(directory: string, destinationId: string): Promise<void> {
+	let entries;
+	try {
+		entries = await fs.promises.readdir(directory, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		const child = path.join(directory, entry.name);
+		try {
+			await fs.promises.access(path.join(child, AGENT_ARTIFACTS_OWNER_FILE));
+			await writeAgentArtifactsOwner(child, destinationId);
+		} catch {}
+		await rebindNestedArtifactOwners(child, destinationId);
+	}
+}
+
 export async function copySessionArtifacts(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -243,6 +266,21 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				force: false,
 				errorOnExist: false,
 			});
+			// The copied directory may carry the source's owner marker. A fork owns
+			// its copied outputs, so rebind every copied artifact directory to the
+			// destination session before the new session can read them.
+			const sourceOwner = await readAgentArtifactsOwner(sourceArtifactsDir);
+			const destinationId =
+				(await readSessionHeaderPrefix(destinationSessionFile).catch(() => undefined))?.header.id ??
+				(path.basename(destinationSessionFile, ".jsonl").split("_").slice(1).join("_") || undefined);
+			if (destinationId) {
+				// Preserve an unmarked native directory's existing fallback behavior;
+				// only rebind ownership that actually traveled with the copy.
+				if (sourceOwner.rootSessionKey !== undefined || sourceOwner.invalid) {
+					await writeAgentArtifactsOwner(destinationArtifactsDir, destinationId);
+				}
+				await rebindNestedArtifactOwners(destinationArtifactsDir, destinationId);
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) {

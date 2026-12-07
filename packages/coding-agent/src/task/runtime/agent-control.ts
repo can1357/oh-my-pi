@@ -12,6 +12,7 @@ import { cancelAgentRegistration } from "../../async/job-control";
 import type { ToolSession } from "../../tools";
 import { AgentRegistry } from "../../registry/agent-registry";
 import { getLiveExternalAgent } from "./live-handles";
+import { spawnRootSessionId } from "../root-session";
 import { IrcBus } from "../../irc/bus";
 import {
 	type TaskRuntimeAgentCancelRequest,
@@ -110,6 +111,14 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			throw new TaskRuntimeError(
 				"cancelled",
 				`External agent "${selfId}" is no longer live; agent-control operations are closed.`,
+			);
+		}
+		const currentRoot =
+			spawnRootSessionId(session) ?? session.getSessionId?.() ?? session.getAgentSession?.()?.instanceKey;
+		if (sessionKey !== undefined && currentRoot !== undefined && currentRoot !== sessionKey) {
+			throw new TaskRuntimeError(
+				"cancelled",
+				`External agent "${selfId}" belongs to a previous session and cannot control the current one.`,
 			);
 		}
 	};
@@ -221,9 +230,6 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			return { id: spawned.id, agent: spawned.agent, status: "spawned" as const };
 		},
 		async send(request: TaskRuntimeAgentSendRequest) {
-			if (signal.aborted) {
-				return { outcome: "rejected", error: `External agent "${selfId}" is no longer live.` };
-			}
 			const target = request.agentId?.trim();
 			const body = request.message?.trim();
 			const mode = request.mode;
@@ -236,6 +242,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 				};
 			}
 			try {
+				assertLive();
 				assertInScope(target);
 				if (target === selfId) return { outcome: "rejected", error: "Cannot message yourself." };
 				const receipt = await IrcBus.global().send({
