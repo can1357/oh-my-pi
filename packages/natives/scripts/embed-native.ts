@@ -68,8 +68,8 @@ export async function embeddedAddonFiles({
 	if (!containsVersionStamp(bytes, version) && !containsLegacyVersionSentinel(bytes, version)) {
 		throw new Error(
 			`Native addon ${addonPath} does not carry the @oh-my-pi/pi-natives@${version} version stamp ` +
-				`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
-				`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
+			`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
+			`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
 		);
 	}
 
