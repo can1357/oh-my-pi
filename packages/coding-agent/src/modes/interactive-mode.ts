@@ -7420,6 +7420,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#selectorController.showDebugSelector();
 	}
 
+	async runDebugTool(id: string): Promise<void> {
+		await this.#selectorController.runDebugTool(id);
+	}
+
 	showAgentHub(options?: AgentHubOpenOptions): void {
 		// On a tray host the key goes into the tray (or nothing); with its agents off it opens the hub.
 		if (options?.trayFirst && this.#trayShown()) {

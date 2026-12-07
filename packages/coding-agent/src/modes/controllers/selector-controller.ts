@@ -179,6 +179,7 @@ import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settin
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
 import { StatusBarPreview } from "../../ui/status/composer-facts";
 import type { StatusLineSettings } from "../view-model/status-line/types";
+import { isDebugTool } from "../../debug/menu";
 import {
 	bottomSheetView,
 	firstOfKind,
@@ -2838,6 +2839,17 @@ export class SelectorController {
 			// A card's `list` in Tern, the sheet's `picker` on terminal rows.
 			root => firstOfKind(root, "list", "picker"),
 		);
+	}
+
+	/** Run debug tool `id` without the menu (`/debug <tool>`); closing its viewer returns to the session. */
+	async runDebugTool(id: string): Promise<void> {
+		if (!isDebugTool(id)) {
+			this.ctx.showWarning(`Unknown debug tool "${id}"; /debug lists them`);
+			return;
+		}
+		// Loaded on use, like the menu above: the tools pull in profiling and report bundling.
+		const { DebugTools } = await import("../../debug");
+		await new DebugTools(this.ctx).run(id);
 	}
 
 	/** Open the `/effort` picker for the viewed session (the focused subagent's, else main). */

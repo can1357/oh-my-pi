@@ -292,6 +292,7 @@ export class RequestTrace {
  */
 export class RequestMonitor {
 	#live: RequestTrace | undefined;
+	#last: RequestTrace | undefined;
 	readonly #listeners = new Set<(trace: RequestTrace) => void>();
 
 	/** The request in flight, until its reply's `message_end`. */
@@ -299,11 +300,17 @@ export class RequestMonitor {
 		return this.#live;
 	}
 
+	/** The latest request, in flight or ended (`/debug request` shows it). */
+	get last(): RequestTrace | undefined {
+		return this.#last;
+	}
+
 	/** Start tracing a request the main loop is sending to `model`; ends a trace still open. */
 	begin(model: Model): RequestTrace {
 		this.#live?.end();
 		const trace = new RequestTrace(model);
 		this.#live = trace;
+		this.#last = trace;
 		for (const listener of this.#listeners) {
 			try {
 				listener(trace);
@@ -347,6 +354,7 @@ export class RequestMonitor {
 	/** Release the live request and drop every listener (session teardown). */
 	dispose(): void {
 		this.release();
+		this.#last = undefined;
 		this.#listeners.clear();
 	}
 }
