@@ -1,6 +1,7 @@
 const HTML_DOCUMENT_PATTERN = /^\s*(?:<!doctype\s+html\b|<html\b)/i;
 const HTML_TITLE_PATTERN = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
-const HTML_NOISE_BLOCK_PATTERN = /<(script|style|noscript|svg)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+// An unterminated block (body truncated by the capture cap) runs to end of input.
+const HTML_NOISE_BLOCK_PATTERN = /<(script|style|noscript|svg)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 const HTML_TAG_PATTERN = /<[^>]*>/g;
 const MAX_HTML_SUMMARY_CHARS = 200;
 
