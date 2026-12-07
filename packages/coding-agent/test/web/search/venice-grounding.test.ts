@@ -110,6 +110,12 @@ describe("Venice web search grounding", () => {
 		expect(error).toMatchObject({ provider: "venice", status: 502 });
 	});
 
+	it("strips date bounds from the query text sent to the Brave backend", async () => {
+		const reply = { results: [{ title: "Bun", url: "https://bun.sh/" }] };
+		const { seen } = await run(model, reply, { query: "bun release notes after:2026-11-01 before:2026-12-01" });
+		expect(seen.body).toMatchObject({ query: "bun release notes" });
+	});
+
 	it("sends an integer limit for a fractional result count", async () => {
 		const { seen } = await run(model, { results: [] }, { numSearchResults: 2.5 });
 		expect(seen.body).toMatchObject({ limit: 2 });

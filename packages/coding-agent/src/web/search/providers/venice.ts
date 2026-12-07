@@ -1,11 +1,12 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord } from "@oh-my-pi/pi-utils";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
+import { formatQuery, parseSearchQuery } from "../query";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../types";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
+import { BRAVE_QUERY_SYNTAX } from "./brave";
 import { classifyProviderHttpError, normalizeHttpUrl, normalizeSearchText, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
@@ -45,7 +46,9 @@ export function parseVeniceSearch(payload: unknown): SearchResponse {
  */
 export async function searchVenice(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	const query = parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query;
+	// The default backend is Brave; `/augment/search` has no freshness field, so date
+	// bounds are left to the orchestrator's `publishedDate` constraint pass.
+	const query = parsed.hasDirectives ? formatQuery(parsed, BRAVE_QUERY_SYNTAX) : params.query;
 	// Truncating would cut the directives `formatQuery` appends and run a billed, unscoped search.
 	if ([...query].length > MAX_QUERY_LENGTH) {
 		throw new SearchProviderError(
