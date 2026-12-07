@@ -38,7 +38,7 @@ function jsonValueMatchesType(value: unknown, type: string): boolean {
 		case "string":
 			return typeof value === "string";
 		case "number":
-			return typeof value === "number";
+			return typeof value === "number" && Number.isFinite(value);
 		case "integer":
 			return typeof value === "number" && Number.isInteger(value);
 		case "boolean":
