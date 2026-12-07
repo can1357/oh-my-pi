@@ -310,6 +310,7 @@ import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
 import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
+import { describeToolCallLoop } from "./session/tool-call-loop-redirect";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
@@ -1747,7 +1748,13 @@ const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
 /** Why the capture runner stopped a capture before the model finished on its own. */
 export type AutoLearnCaptureStop =
 	| { reason: "turn-limit"; turns: number }
-	| { reason: "repeated-tool-call"; toolName: string; count: number };
+	| {
+			reason: "repeated-tool-call";
+			toolName: string;
+			count: number;
+			/** Set when the repetition was a cycle of turns: the tool each turn of one rotation called, oldest first. */
+			cycle?: readonly string[];
+	  };
 
 /** `tool` as the capture turn advertises it: the same request shape, and a call that runs nothing. */
 function refusedCaptureTool(tool: AgentTool): AgentTool {
@@ -1938,11 +1945,12 @@ export function createAutoLearnCaptureRunner(
 				toolName: detection.toolName,
 				count: detection.count,
 			});
-			captureAgent.abort(new Error(`Auto-learn capture repeated ${detection.toolName}`));
+			captureAgent.abort(new Error(`Auto-learn capture repeated ${describeToolCallLoop(detection)}`));
 			options.onCaptureStopped?.({
 				reason: "repeated-tool-call",
 				toolName: detection.toolName,
 				count: detection.count,
+				...(detection.cycle && { cycle: detection.cycle.map(call => call.toolName) }),
 			});
 		});
 		const captureMessage: CustomMessage = {
@@ -6681,7 +6689,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const message =
 					stop.reason === "turn-limit"
 						? `Auto-learn capture stopped after ${stop.turns} model requests (autolearn.maxTurns).`
-						: `Auto-learn capture stopped: it repeated ${stop.toolName} ${stop.count} times.`;
+						: stop.cycle
+							? `Auto-learn capture stopped: it cycled through ${stop.cycle.join(", ")} for ${stop.count} turns.`
+							: `Auto-learn capture stopped: it repeated ${stop.toolName} ${stop.count} times.`;
 				session.emitNotice("info", message, "auto-learn");
 			},
 			// Auto-learn mints run on the detached capture agent, so their tool cards never reach the

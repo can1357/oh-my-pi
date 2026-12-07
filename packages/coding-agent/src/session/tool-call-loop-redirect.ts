@@ -13,7 +13,7 @@ export interface ToolCallLoopRedirectDetails {
 	count: number;
 	argumentsSummary: string;
 	resultSummary: string;
-	/** The repeated calls returned the same results too; the redirect counts toward stopping the run. */
+	/** The repeated calls returned the same results too; the redirect counts toward `model.toolCallLoopGuard.stopAfter`. */
 	stalled: boolean;
 	/** `tool_call_cycle` only: one rotation of calls, oldest first. */
 	cycle?: readonly ToolCallLoopCall[];
@@ -27,11 +27,12 @@ export interface ToolCallLoopRedirectDetails {
  * the default converter that keeps only LLM-native roles).
  */
 export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection): string {
-	if (detection.kind === "tool_call_cycle") {
+	const { cycle } = detection;
+	if (cycle) {
 		return prompt.render(toolCallCycleRedirectTemplate, {
 			count: detection.count,
-			period: detection.cycle.length,
-			steps: detection.cycle.map(call => ({
+			period: cycle.length,
+			steps: cycle.map(call => ({
 				tool_name: call.toolName,
 				arguments_summary: call.argumentsSummary,
 				result_summary: call.resultSummary || "(no text result)",
@@ -48,6 +49,22 @@ export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection)
 	});
 }
 
+/**
+ * Names the loop a detection reports, for the errors and notices that end a
+ * looping run: "`bash` calls", "calls to tools that do not exist (latest
+ * `wri`)" or "a 2-turn cycle of `sed`, `grep` calls".
+ */
+export function describeToolCallLoop(detection: RepeatedToolCallDetection): string {
+	const { cycle } = detection;
+	if (cycle) {
+		const tools = [...new Set(cycle.map(call => `\`${call.toolName}\``))].join(", ");
+		return `a ${cycle.length}-turn cycle of ${tools} calls`;
+	}
+	return detection.kind === "unresolved_tool_call"
+		? `calls to tools that do not exist (latest \`${detection.toolName}\`)`
+		: `\`${detection.toolName}\` calls`;
+}
+
 export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection): ToolCallLoopRedirectDetails {
 	return {
 		kind: detection.kind,
@@ -55,7 +72,7 @@ export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection
 		count: detection.count,
 		argumentsSummary: detection.argumentsSummary,
 		resultSummary: detection.resultSummary,
-		stalled: detection.stalled,
-		...(detection.kind === "tool_call_cycle" && { cycle: detection.cycle }),
+		stalled: detection.stalled ?? false,
+		...(detection.cycle && { cycle: detection.cycle }),
 	};
 }

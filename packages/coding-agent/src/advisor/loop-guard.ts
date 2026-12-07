@@ -3,7 +3,7 @@ import type { UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { SettingsToolCallLoopGuard } from "../session/settings-tool-call-loop-guard";
-import { renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
+import { describeToolCallLoop, renderToolCallLoopRedirect } from "../session/tool-call-loop-redirect";
 
 /** Capabilities the advisor loop guard borrows from its agent. */
 export interface AdvisorLoopGuardHost {
@@ -55,7 +55,7 @@ export class AdvisorLoopGuard {
 				toolName: detection.toolName,
 				count: detection.count,
 			});
-			this.#host.abort(new Error(`Advisor repeated ${detection.toolName} after a loop redirect`));
+			this.#host.abort(new Error(`Advisor repeated ${describeToolCallLoop(detection)} after a loop redirect`));
 			this.reset();
 			return;
 		}

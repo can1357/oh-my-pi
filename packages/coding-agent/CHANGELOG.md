@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed agents repeating the same few tool calls until their time limit: the loop guard now also catches calls that rotate through two to four turns, and when the calls keep returning the same results the run stops after 10 ignored redirects (`model.toolCallLoopGuard.stopAfter`; `0` never stops) ([#22110](https://github.com/can1357/oh-my-pi/pull/22110) by [@abilliontokens](https://github.com/abilliontokens))
+- Fixed the tool-call loop guard missing loops that rotate through two to four calls returning the same results; they now get a redirect that lists the cycle. The new `model.toolCallLoopGuard.stopAfter` setting (default `0`, off) ends the run once a loop whose results keep repeating has ignored that many redirects ([#22110](https://github.com/can1357/oh-my-pi/pull/22110) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
 

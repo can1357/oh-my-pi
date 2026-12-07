@@ -13,6 +13,7 @@ import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
+	describeToolCallLoop,
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
 	toolCallLoopRedirectDetails,
@@ -185,20 +186,9 @@ export class StreamingEditGuard {
 }
 
 /**
- * The reason a stalled tool-call loop stopped its run: the aborted turn's
- * error, shown in the transcript and printed by print mode.
+ * Detects cross-turn tool loops. With `model.toolCallLoopGuard.stopAfter` set,
+ * it also stops the run when a stalled loop keeps ignoring its redirect.
  */
-function toolCallLoopStopReason(detection: RepeatedToolCallDetection, ignoredRedirects: number): string {
-	const loop =
-		detection.kind === "tool_call_cycle"
-			? `a ${detection.cycle.length}-turn cycle of ${detection.cycle.map(call => `\`${call.toolName}\``).join(", ")} calls`
-			: detection.kind === "unresolved_tool_call"
-				? `calls to tools that do not exist (latest \`${detection.toolName}\`)`
-				: `\`${detection.toolName}\` calls`;
-	return `Stopped a tool-call loop: ${loop} repeated for ${detection.count} turns, returning the same results through ${ignoredRedirects} ignored loop redirects.`;
-}
-
-/** Detects cross-turn tool loops; stops the run when a stalled loop keeps ignoring its redirect. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
 	// Switching the guard off also forgets the redirects a stalled loop ignored.
@@ -217,7 +207,8 @@ export class LoopGuards {
 	/**
 	 * Records a completed turn and injects a redirect when calls repeat. A
 	 * stalled loop (its results repeat too) that already ignored
-	 * `model.toolCallLoopGuard.stopAfter` redirects stops the run instead.
+	 * `model.toolCallLoopGuard.stopAfter` redirects stops the run instead;
+	 * `0`, the default, never stops.
 	 */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
@@ -240,7 +231,8 @@ export class LoopGuards {
 
 	/** Aborts the run with the loop as its error, so print mode exits instead of looping until its time limit. */
 	#stopStalledLoop(detection: RepeatedToolCallDetection): void {
-		const reason = toolCallLoopStopReason(detection, this.#stalledRedirects);
+		// The aborted turn's error, shown in the transcript and printed by print mode.
+		const reason = `Stopped a tool-call loop: ${describeToolCallLoop(detection)} repeated for ${detection.count} turns, returning the same results through ${this.#stalledRedirects} ignored loop redirects.`;
 		logger.warn("stalled tool-call loop ignored its redirects; stopping the run", {
 			kind: detection.kind,
 			toolName: detection.toolName,

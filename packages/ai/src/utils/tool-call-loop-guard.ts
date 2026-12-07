@@ -50,20 +50,23 @@ export interface ToolCallLoopCall {
  * `unresolved_tool_call`: consecutive turns called only tools that do not
  * exist, whatever their names or arguments.
  * `tool_call_cycle`: consecutive turns rotated through the same two to four
- * turns of calls, each returning what it returned one rotation earlier;
- * `cycle` holds one rotation, oldest first.
+ * turns of calls, each returning what it returned one rotation earlier.
  *
- * `count` is the number of consecutive turns in the repetition. `stalled`
- * marks a repetition whose results repeat as well, so it observes nothing new;
- * a repeated poll whose output keeps changing is not stalled.
+ * `count` is the number of consecutive turns in the repetition.
  */
-export type RepeatedToolCallDetection = ToolCallLoopCall & {
+export interface RepeatedToolCallDetection extends ToolCallLoopCall {
+	readonly kind: "repeated_tool_call" | "unresolved_tool_call" | "tool_call_cycle";
 	readonly count: number;
-	readonly stalled: boolean;
-} & (
-		| { readonly kind: "repeated_tool_call" | "unresolved_tool_call" }
-		| { readonly kind: "tool_call_cycle"; readonly cycle: readonly ToolCallLoopCall[] }
-	);
+	/**
+	 * The repetition's results repeat as well, so it observes nothing new; a
+	 * repeated poll whose output keeps changing is not stalled.
+	 * {@link ToolCallLoopGuard} always sets it; it is optional so detections
+	 * built elsewhere keep their shape.
+	 */
+	readonly stalled?: boolean;
+	/** `tool_call_cycle`: one rotation of calls, oldest first. */
+	readonly cycle?: readonly ToolCallLoopCall[];
+}
 
 function canonicalizeToolCallValue(value: unknown): unknown {
 	if (Array.isArray(value)) {

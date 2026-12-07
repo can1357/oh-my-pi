@@ -444,13 +444,13 @@ export const cfgModelToolCallLoopGuardExemptTools = register({
 export const cfgModelToolCallLoopGuardStopAfter = register({
 	id: "model.toolCallLoopGuard.stopAfter",
 	type: "number",
-	default: 10,
+	default: 0,
 	ui: {
 		tab: "model",
 		group: "Thinking",
 		label: "Tool-Call Loop Stop After",
 		description:
-			"Loop redirects the model may ignore while its repeated tool calls keep returning the same results before the run is stopped (0 never stops)",
+			"Stop the run once a stalled tool-call loop (repeated calls that keep returning the same results) has ignored this many loop redirects; 0 never stops. A poll of outside state that keeps returning the same output, such as waiting on CI, counts as stalled too",
 	},
 });
 

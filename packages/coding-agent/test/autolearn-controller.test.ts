@@ -716,6 +716,27 @@ describe("isolated auto-learn capture", () => {
 		expect(stops).toEqual([{ reason: "repeated-tool-call", toolName: "learn", count: 3 }]);
 	});
 
+	it("reports a capture stopped on a cycle of calls as that cycle", async () => {
+		const calls = [
+			{ type: "toolCall", name: "learn", arguments: { memory: "Capture complete; stop." } },
+			{ type: "toolCall", name: "read", arguments: { path: "notes.md" } },
+		] as const;
+		let turn = 0;
+		const mock = createMockModel({ handler: () => ({ content: [".", calls[turn++ % calls.length]!] }) });
+		const learnTool = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }) });
+		const notesTool = tool("read", "Read files", { parameters: type({ path: "string" }) });
+		const stops: AutoLearnCaptureStop[] = [];
+		const runCapture = captureRunner(mock.stream, source(mock, [learnTool, notesTool]), [learnTool, notesTool], {
+			settings: Settings.isolated({ "model.toolCallLoopGuard.threshold": 2 }),
+			onCaptureStopped: stop => stops.push(stop),
+		});
+
+		await runCapture("Automated capture prompt");
+
+		expect(mock.calls).toHaveLength(4);
+		expect(stops).toEqual([{ reason: "repeated-tool-call", toolName: "read", count: 4, cycle: ["learn", "read"] }]);
+	});
+
 	it.each([
 		{ label: "the default ten", settings: {}, requests: 10 },
 		{ label: "autolearn.maxTurns", settings: { "autolearn.maxTurns": 4 }, requests: 4 },

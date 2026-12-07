@@ -1,4 +1,5 @@
-import { type OutputMeta } from "../output-meta-format";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { type OutputMeta, stripTrailingNotice } from "../output-meta-format";
 import type { RenderResultOptions } from "./renderer";
 import { type ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SpotlightDetails } from "./spotlight";
@@ -89,6 +90,32 @@ export const WALL_TIME_NOTICE_MIN_MS = 1000;
 /** Formats the model-facing command duration notice. */
 export function formatWallTimeNotice(wallTimeMs: number): string {
 	return `[took ${formatWallTimeSeconds(wallTimeMs)}s]`;
+}
+
+/**
+ * `result` without the {@link formatWallTimeNotice} notice that ends a bash run of a second or more, so
+ * runs that differ only in duration compare equal where results are compared (the tool-call loop guard).
+ * Results of other tools, and runs without the notice, come back unchanged.
+ */
+export function withoutWallTimeNotice(result: ToolResultMessage): ToolResultMessage {
+	const { details } = result;
+	if (
+		result.toolName !== "bash" ||
+		typeof details !== "object" ||
+		details === null ||
+		!("wallTimeMs" in details) ||
+		typeof details.wallTimeMs !== "number" ||
+		("wallTimeNoticeEmitted" in details && details.wallTimeNoticeEmitted === false)
+	) {
+		return result;
+	}
+	const notice = formatWallTimeNotice(details.wallTimeMs);
+	return {
+		...result,
+		content: result.content.map(part =>
+			part.type === "text" ? { ...part, text: stripTrailingNotice(part.text, notice) } : part,
+		),
+	};
 }
 
 /**

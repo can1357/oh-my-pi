@@ -166,6 +166,36 @@ describe("AgentSession tool-call loop guard", () => {
 	});
 
 	it.each([
+		{ scenario: "a repeated `gh pr checks` poll", commands: ["sleep 60 && gh pr checks 123"] },
+		{
+			scenario: "a `gh pr checks` / `gh run list` rotation",
+			commands: ["sleep 60 && gh pr checks 123", "gh run list --branch fix -L 1"],
+		},
+	])("never stops a CI poll whose output stays the same at default settings: $scenario", async ({ commands }) => {
+		const pending: Record<string, string> = {
+			"sleep 60 && gh pr checks 123": "ci/test\tpending\t0\thttps://github.com/o/r/actions/runs/1",
+			"gh run list --branch fix -L 1": "in_progress\tCI\tfix\tpush\t1\t1m",
+		};
+		let runs = 0;
+		const { mock, session, redirects } = await run(
+			// Every poll prints the same pending checks; only its `[took …s]` notice differs.
+			shellTool(
+				command => pending[command]!,
+				() => 60_000 + 37 * ++runs,
+			),
+			cycleCalls(commands, 20),
+		);
+
+		// The repeated results mark the poll stalled, but `stopAfter` defaults to 0, so it only gets redirects.
+		expect(mock.calls).toHaveLength(21);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(redirects.length).toBeGreaterThan(0);
+		for (const redirect of redirects) {
+			expect(redirect.details).toMatchObject({ stalled: true });
+		}
+	});
+
+	it.each([
 		{
 			scenario: "exempt tool command",
 			command: "mcp__peers_wait --json {}",

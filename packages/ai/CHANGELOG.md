@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ToolCallLoopGuard` reports a rotation through two to four turns whose calls and results repeat as a new `tool_call_cycle` kind of `RepeatedToolCallDetection`, with the rotation in `cycle`, and marks detections whose results repeat as `stalled`; both fields are optional ([#22110](https://github.com/can1357/oh-my-pi/pull/22110) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.8] - 2026-12-07
 
 ### Added

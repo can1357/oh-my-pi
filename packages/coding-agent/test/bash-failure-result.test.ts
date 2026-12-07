@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { withoutWallTimeNotice } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
 import { formatRawOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -91,6 +93,43 @@ describe("BashTool execution results", () => {
 			const rendered = toolText({ name: "bash", args, result, expanded });
 			expect(rendered.match(/\[took \d+\.\d{2}s\]/gu)).toEqual([timingOutput]);
 		}
+	});
+
+	it.each([
+		{ label: "a successful run", command: "printf 'ci/test pending\\n'" },
+		{ label: "a failing run", command: "printf 'ci/test pending\\n'; exit 8" },
+	])("compares $label that differs only in duration as the same result", async ({ command }) => {
+		let now = 0;
+		let runMs = 0;
+		spyOn(performance, "now").mockImplementation(() => now);
+		const realRun = Shell.prototype.run;
+		spyOn(Shell.prototype, "run").mockImplementation(async function (this: Shell, options, onChunk) {
+			const result = await realRun.call(this, options, onChunk);
+			now += runMs;
+			return result;
+		});
+		using temp = TempDir.createSync("@bash-wall-time-");
+		const session = makeSession();
+		session.cwd = temp.path();
+		const tool = new BashTool(session);
+		const run = async (ms: number): Promise<ToolResultMessage> => {
+			runMs = ms;
+			const result = await tool.execute(`call-${ms}`, { command });
+			return {
+				role: "toolResult",
+				toolCallId: `call-${ms}`,
+				toolName: "bash",
+				content: result.content,
+				details: result.details,
+				isError: result.isError === true,
+				timestamp: 0,
+			};
+		};
+		const quick = await run(1_500);
+		const slow = await run(61_250);
+
+		expect(output(quick)).not.toBe(output(slow));
+		expect(withoutWallTimeNotice(quick).content).toEqual(withoutWallTimeNotice(slow).content);
 	});
 
 	it.each([
