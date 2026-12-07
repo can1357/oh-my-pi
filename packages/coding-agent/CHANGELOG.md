@@ -14,6 +14,7 @@
 - `omp gc --archive` no longer moves a session while a running process owns it or any session nested in its artifacts ([#22121](https://github.com/can1357/oh-my-pi/issues/22121)).
 - ACP sessions now use the configured `plan` role model and thinking effort in plan mode, then restore their previous selection on exit ([#22112](https://github.com/can1357/oh-my-pi/issues/22112)).
 - Fixed terminal state (raw mode, input listeners, and playback cleanup) occasionally remaining active after exiting ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Fixed soft, handoff and provider-native compaction requests being missing from the session's token and cost accounting when they were retried, rejected, discarded, or when a provider-native compaction kept no messages at all, when a transcript turn separated a compaction's own request from the compaction it produced, when an advisor's own overflow compaction billed a request, and a speculative compaction being thrown away when the branch ended on a usage record, and fixed a provider-native compaction's recorded usage dropping the cache-write and provider-side orchestration buckets the provider billed ([#16468](https://github.com/can1357/oh-my-pi/pull/16468) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.8] - 2026-12-07
 
