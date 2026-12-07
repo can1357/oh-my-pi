@@ -303,6 +303,7 @@ export class RateLimits implements LimitsApi {
 			sessionId,
 			this.#deps.affinity,
 			requestScopes,
+			{ includeUnrestricted: true },
 		);
 		return poolUnavailableReason ? { switched: false, poolUnavailableReason } : { switched: false };
 	}
@@ -463,10 +464,21 @@ export class RateLimits implements LimitsApi {
 			providerTimed,
 			{ baseUrl: options?.baseUrl, signal: options?.signal },
 		);
+		const poolUnavailableReason =
+			!rotation.switched && credentialType === "oauth"
+				? this.#deps.blocks.describeOrgPolicyPoolExhaustion(
+						provider,
+						sessionId,
+						this.#deps.affinity,
+						routing.siblingBlockScopes,
+						{ includeUnrestricted: true },
+					)
+				: undefined;
 		return {
 			...rotation,
 			requestedBlockedUntilMs,
 			...(reportResetAtMs === undefined ? {} : { reportResetAtMs }),
+			...(poolUnavailableReason === undefined ? {} : { poolUnavailableReason }),
 		};
 	}
 	async markServiceTierUnavailable(provider: string, options: MarkServiceTierUnavailableOptions): Promise<boolean> {
@@ -705,9 +717,13 @@ async function awaitSiblingUnblock(
 	waitForSibling = true,
 ): Promise<CredentialRotation> {
 	if (mark.switched) return { switched: true };
-	if (!waitForSibling || mark.retryAtMs === undefined) return { switched: false };
+	const exhausted = (): CredentialRotation =>
+		mark.poolUnavailableReason === undefined
+			? { switched: false }
+			: { switched: false, poolUnavailableReason: mark.poolUnavailableReason };
+	if (!waitForSibling || mark.retryAtMs === undefined) return exhausted();
 	const waitMs = mark.retryAtMs - Date.now() + SIBLING_UNBLOCK_SLACK_MS;
-	if (waitMs > SIBLING_UNBLOCK_WAIT_MAX_MS) return { switched: false };
+	if (waitMs > SIBLING_UNBLOCK_WAIT_MAX_MS) return exhausted();
 	if (waitMs > 0) await scheduler.wait(waitMs, { signal });
 	return { switched: true, afterSiblingWait: true };
 }

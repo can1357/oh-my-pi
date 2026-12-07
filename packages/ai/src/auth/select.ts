@@ -1145,6 +1145,7 @@ export class CredentialSelector {
 			: candidates;
 
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
+		let checkExplicitPinOrgPolicy = explicitPin !== undefined;
 		for (const pass of passes) {
 			if (pass.allowBlocked && checkPoolExhaustion) {
 				checkPoolExhaustion = false;
@@ -1155,6 +1156,30 @@ export class CredentialSelector {
 					blockScopes,
 				);
 				if (reason) throw new AIError.MissingApiKeyError(provider, reason);
+			}
+			if (pass.allowBlocked && checkExplicitPinOrgPolicy) {
+				checkExplicitPinOrgPolicy = false;
+				if (explicitPin && !preflightFailures.has(explicitPin)) {
+					const explicitPinId = this.#deps.pool.entries(provider)[explicitPin.selection.index]?.id;
+					if (
+						explicitPinId !== undefined &&
+						this.#deps.blocks.isScopeBlocked(
+							provider,
+							providerKey,
+							explicitPin.selection.index,
+							OAUTH_ORG_POLICY_BLOCK_SCOPE,
+						)
+					) {
+						const reason = this.#deps.blocks.describeExplicitPinOrgPolicyExclusion(
+							provider,
+							explicitPinId,
+							sessionId,
+							this.#deps.affinity,
+							blockScopes,
+						);
+						if (reason) throw new AIError.MissingApiKeyError(provider, reason);
+					}
+				}
 			}
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;

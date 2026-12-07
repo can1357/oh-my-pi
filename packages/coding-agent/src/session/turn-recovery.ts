@@ -425,6 +425,7 @@ type UsageLimitOutcome = {
 	priorBlockedUntilMs: number | undefined;
 	priorBlockedUntilTimed: boolean | undefined;
 	reportResetAtMs: number | undefined;
+	poolUnavailableReason?: string;
 };
 
 /** Request-time provider for the main Agent; not serialized into session history. */
@@ -1001,6 +1002,9 @@ export class TurnRecovery {
 						priorBlockedUntilMs: outcome.priorBlockedUntilMs,
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
+						...(outcome.poolUnavailableReason === undefined
+							? {}
+							: { poolUnavailableReason: outcome.poolUnavailableReason }),
 					};
 					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
 					return recordedOutcome;
@@ -3158,6 +3162,7 @@ export class TurnRecovery {
 				if (usageLimitWaitMs > delayMs) {
 					delayMs = usageLimitWaitMs;
 				}
+				poolUnavailableReason ??= recordedUsageLimitOutcome.poolUnavailableReason;
 			}
 		}
 
@@ -3170,6 +3175,7 @@ export class TurnRecovery {
 			usageLimitWaitMs = undefined;
 			siblingAvailabilityWaitMs = undefined;
 			switchedCredential = false;
+			poolUnavailableReason = undefined;
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		}
 		const allowModelFallback = options?.allowModelFallback !== false && !this.#host.modelFallbackDisabled?.();
@@ -3500,6 +3506,7 @@ export class TurnRecovery {
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
+			if (poolUnavailableReason) message.errorMessage = terminalError;
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
 			await this.#closeRetrySaga(
@@ -3509,8 +3516,8 @@ export class TurnRecovery {
 					// A billing cap has no wait to report — the account is out of
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
-						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
+						? terminalError
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${terminalError}`,
 				},
 				{ terminalTurn: message },
 			);

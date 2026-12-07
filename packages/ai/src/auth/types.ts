@@ -463,6 +463,8 @@ export interface UsageLimitMarkResult {
 	priorBlockedUntilMs?: number;
 	priorBlockedUntilTimed?: boolean;
 	reportResetAtMs?: number;
+	/** Explanation when every allowed/stored OAuth account is blocked and at least one is rejected by org policy. */
+	poolUnavailableReason?: string;
 }
 
 /** Combined model availability state across stored accounts. */
@@ -876,7 +878,7 @@ export type RotateCredentialOptions = {
 export interface CredentialRotation {
 	switched: boolean;
 	afterSiblingWait?: boolean;
-	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
+	/** Explanation when every allowed/stored OAuth account is blocked and at least one is rejected by org policy. */
 	poolUnavailableReason?: string;
 }
 
