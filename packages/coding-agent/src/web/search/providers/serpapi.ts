@@ -3,8 +3,8 @@
  *
  * Calls SerpApi's REST endpoint (`https://serpapi.com/search.json`) with the
  * user's `SERPAPI_API_KEY`. Plain queries use the `google_light` engine; a
- * recency filter or more than ten requested results switch to the full `google`
- * engine, the one that honors `tbs` and `num`. Every request sends a
+ * recency filter switches to the full `google` engine, which honors `tbs`.
+ * Each request returns one page of at most ten results. Every request sends a
  * `json_restrictor` so SerpApi returns only the fields omp reads.
  */
 import { type AuthStorage, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
