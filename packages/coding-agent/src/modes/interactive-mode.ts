@@ -413,6 +413,8 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
+import { presentRawSseViewer } from "../ui/apps/raw-sse";
+import { resolveRawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { combine, type SettingValueOf } from "../config/registry";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import {
@@ -2149,7 +2151,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				return;
 			case "copy-answer":
 			case "copy-error":
+			case "copy-request":
 				if (copyText) void this.#copyToClipboardWithStatus(copyText);
+				return;
+			case "restart-request":
+				this.#inputController.restartRequest();
+				return;
+			case "open-raw-stream":
+				void this.#openRawStream();
 				return;
 			case "edit-turn":
 			case "retry-turn":
@@ -6766,6 +6775,13 @@ export class InteractiveMode implements InteractiveModeContext {
 					onCopy: (text: string) => void this.#copyToClipboardWithStatus(text),
 				}),
 			{ mouse: "off", onClose: () => this.#onSheetClosed("info") },
+		);
+	}
+
+	/** Show the viewed session's raw provider stream (a connection line's Open raw stream). */
+	async #openRawStream(): Promise<void> {
+		await presentRawSseViewer(this.shell, resolveRawSseDebugBuffer(this.viewSession), message =>
+			this.showStatus(message, { dim: true }),
 		);
 	}
 

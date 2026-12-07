@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `onProviderRetry` to `StreamOptions`, reporting each provider-internal retry (attempt, HTTP status, reason, backoff) before it waits, and `stallSignal`, which fails an in-flight request as a retriable stall when aborted
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed

@@ -38,6 +38,7 @@ import type { DialogVim } from "../ui/composer/vim-editor";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
+import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
@@ -279,6 +280,8 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/** The provider request the reply streams from, while the connection line follows it. */
+	readonly request: Signal<RequestTrace | undefined>;
 }
 
 /** A shown `!`/`$` run's presentation. */

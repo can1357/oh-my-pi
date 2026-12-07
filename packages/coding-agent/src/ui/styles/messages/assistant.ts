@@ -16,6 +16,8 @@
  *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
+ * - The live connection line (`omp.assistant.request`): its `term` rows,
+ *   head then details, each span in its theme color, after a blank row.
  * - Markers draw as dividers; the rewound tag and usage line are native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
@@ -40,6 +42,7 @@ import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
 import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
+import type { RequestTerm } from "../../transcript/messages/request-line";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
@@ -302,6 +305,14 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 					.spans?.map(span => span.t)
 					.join("") ?? "";
 			rows.push("", ...paddedText(theme.fg("error", text), cx.width));
+		} else if (role === "omp.assistant.request") {
+			pulse();
+			const requestRows = termOf<RequestTerm>(child).rows ?? [];
+			if (requestRows.length === 0) continue;
+			if (rows.length > 0) rows.push("");
+			for (const row of requestRows) {
+				rows.push(...paddedText(row.map(span => theme.fg(span.s ?? "muted", span.t)).join(""), cx.width));
+			}
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));

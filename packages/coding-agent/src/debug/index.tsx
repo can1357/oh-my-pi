@@ -25,7 +25,7 @@ import type { SessionManager } from "../session/session-manager";
 import { type FullscreenShell, presentFullscreen } from "../ui/apps/fullscreen";
 import { LogViewer, LogViewerModel } from "../ui/apps/log-viewer";
 import { ProtocolProbe } from "../ui/apps/protocol-probe";
-import { RawSseMain, RawSseViewer, RawSseViewerModel } from "../ui/apps/raw-sse";
+import { presentRawSseViewer } from "../ui/apps/raw-sse";
 import type { Composer } from "../ui/composer";
 import type { StatusHudModel } from "../ui/dock/status";
 import { actionKey } from "../ui/keys/hints";
@@ -349,31 +349,9 @@ export class DebugTools {
 	}
 
 	async #viewRawSse(): Promise<void> {
-		const shell = this.#host.shell;
-		await presentFullscreen(shell, screen => {
-			const done = Promise.withResolvers<void>();
-			const model = new RawSseViewerModel({
-				buffer: resolveRawSseDebugBuffer(this.#host.session),
-				terminalRows: screen.rows,
-				copyToClipboard,
-				onExit: () => done.resolve(),
-				onStatus: message => this.#host.showStatus(message, { dim: true }),
-			});
-			// Natively the stream is a page of its own (the counters over the wire text) with the bar docked
-			// under it; the terminal draws the whole viewer in the bar.
-			return {
-				view: () =>
-					shell.native() ? (
-						[<RawSseMain model={model} />, <RawSseViewer model={model} />]
-					) : (
-						<RawSseViewer model={model} />
-					),
-				page: { role: "omp.debug", dock: 1 },
-				focus: root => root.children().at(-1) ?? root,
-				done: done.promise,
-				dispose: () => model.dispose(),
-			};
-		});
+		await presentRawSseViewer(this.#host.shell, resolveRawSseDebugBuffer(this.#host.session), message =>
+			this.#host.showStatus(message, { dim: true }),
+		);
 		await this.#host.showDebugSelector();
 	}
 
