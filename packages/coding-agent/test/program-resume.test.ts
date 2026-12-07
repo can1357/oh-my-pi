@@ -118,10 +118,10 @@ describe("OSC 7577 program resume reporting", () => {
 		const second = latest(2);
 		expect(decodeArgv(second.argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			"/tmp/sessions/abc.jsonl",
+			"--model",
+			"opus",
 		]);
 
 		// Moving cwd re-reports with the updated cwd.
@@ -195,10 +195,10 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(1);
 		expect(decodeArgv(parseOsc7577(writes[0], SPEC_TOKEN).argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
 			"--cwd",
 			path.resolve("/tmp/orig/subdir"),
 		]);
@@ -208,10 +208,10 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(2);
 		expect(decodeArgv(parseOsc7577(writes[1], SPEC_TOKEN).argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
 			"--cwd",
 			path.resolve("/tmp/relocated"),
 		]);

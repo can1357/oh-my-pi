@@ -583,6 +583,13 @@ export interface StreamOptions {
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
+	 * On models whose classifier refuses quoted reasoning (Claude), move the
+	 * structured items of other models' reasoning (code blocks, technical notes)
+	 * into the following tool result instead of leaving that reasoning out.
+	 * {@link omitDemotedReasoning} wins.
+	 */
+	relocateDemotedReasoning?: boolean;
+	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
 	 * signed summary arrives as an {@link AnthropicCompactionPayload}.
@@ -705,6 +712,13 @@ export interface StreamOptions {
 	 * parent's cache affinity (session headers).
 	 */
 	parentSessionId?: string;
+	/**
+	 * Plan OpenAI `configuration_update` effort against a copy of this
+	 * session's controls: the request replays the conversation's recorded
+	 * updates, so it shares the turn's cached prefix, and its own effort never
+	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
+	 */
+	forkEffortControls?: boolean;
 	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message
@@ -844,6 +858,14 @@ export interface StreamOptions {
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
 	/**
+	 * Keep an Anthropic subscription session's 1-hour prompt cache warm with
+	 * `cache_touch` renewals while the session is active (beta
+	 * `cache-keepalive-2026-09-03`; first-party OAuth agent-loop requests with a
+	 * `sessionId`). While a record is live the cache lapses about five minutes
+	 * after the last touch rather than an hour after the last request.
+	 */
+	anthropicCacheKeepalive?: boolean;
+	/**
 	 * Prompt-cache pre-warm (Anthropic Messages only). The provider builds the
 	 * request exactly as it would otherwise (same `onPayload` hooks, auth, and
 	 * headers, so the cache key is identical), then sends it non-streaming
@@ -909,6 +931,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/**
+	 * Show the progress updates a model writes between tool calls instead of
+	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
+	 * "updates"`); reasoning comes back empty. Elsewhere summaries are unchanged.
+	 * {@link hideThinkingSummary} wins.
+	 */
+	thinkingProgressUpdates?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */

@@ -220,6 +220,7 @@ export class RemoteAsyncJobManager
 		acknowledgeDeliveries: "callSync",
 		consumeJobResults: "callSync",
 		isJobResultConsumed: "callSync",
+		transferJobs: "callSync",
 		evictCompletedJobs: "callSync",
 		getEvictedJob: "callSync",
 		getEvictedJobs: "callSync",

@@ -110,7 +110,7 @@ const streamAzureOpenAIResponsesOnce = (
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
-			let params = buildParams(requestModel, context, options, deploymentName);
+			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
@@ -328,7 +328,8 @@ function buildAzureResponsesRequest(
 	};
 }
 
-function buildParams(
+/** Build a normal Azure Responses turn body; remote compaction reuses it to share the turn's cached prefix. */
+export function buildAzureResponsesParams(
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options: AzureOpenAIResponsesOptions | undefined,

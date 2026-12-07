@@ -564,6 +564,7 @@ function detectOpenAICompat(
 		requiresToolResultName: isMistral,
 		requiresAssistantAfterToolResult: isMistral,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresThinkingAsText: isMistral,
 		requiresMistralToolIds: isMistral,
@@ -822,6 +823,7 @@ function resolveOpenAIResponsesPolicy(
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresAssistantContentForToolCalls: facts.is("kimi"),
 		openRouterRouting: undefined,
@@ -954,6 +956,7 @@ function resolveAnthropicPolicy(
 		supportsTurnScopedSystem: false,
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
+		supportsThinkingDisplayUpdates: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),
@@ -981,6 +984,11 @@ function resolveAnthropicPolicy(
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");
 	applyCompatOverrides(compat, spec.compat);
+	// A signing endpoint declared in models.yml refuses unsigned thinking like a detected one, unless the same
+	// block sets the replay explicitly.
+	if (spec.compat?.signingEndpoint && spec.compat.replayUnsignedThinking === undefined) {
+		compat.replayUnsignedThinking = false;
+	}
 	return compat;
 }
 
@@ -993,6 +1001,7 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 		promptCacheMode: "none",
 		supportsServerCompaction: false,
 		supportsLongPromptCacheRetention: false,
+		supportsReasoningSummary: false,
 		promptCacheMinimumTokens: 0,
 		promptCacheMaximumCheckpoints: 0,
 		supportsForcedToolChoice: true,
