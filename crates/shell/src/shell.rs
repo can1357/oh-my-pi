@@ -173,6 +173,7 @@ async fn requested_cwd(core: &ShellSessionCore, cwd: Option<&str>) -> Result<Opt
 #[derive(Clone)]
 struct ShellConfig {
 	session_env:   Option<HashMap<String, String>>,
+	clear_env:     bool,
 	snapshot_path: Option<String>,
 	minimizer:     Option<minimizer::MinimizerConfig>,
 	filesystem:    Fs,
@@ -186,6 +187,9 @@ struct ShellConfig {
 #[derive(Debug, Clone, Default)]
 pub struct ShellOptions {
 	pub session_env:   Option<HashMap<String, String>>,
+	/// Start the session with an empty environment instead of inheriting the
+	/// host process environment; only `session_env` is applied.
+	pub clear_env:     Option<bool>,
 	pub snapshot_path: Option<String>,
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
@@ -273,6 +277,9 @@ pub struct ShellExecuteOptions {
 	pub cwd:           Option<String>,
 	pub env:           Option<HashMap<String, String>>,
 	pub session_env:   Option<HashMap<String, String>>,
+	/// Start the session with an empty environment instead of inheriting the
+	/// host process environment; only `session_env` is applied.
+	pub clear_env:     Option<bool>,
 	pub timeout_ms:    Option<u32>,
 	pub snapshot_path: Option<String>,
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
@@ -319,6 +326,7 @@ impl Shell {
 		let config = match options {
 			None => ShellConfig {
 				session_env:   None,
+				clear_env:     false,
 				snapshot_path: None,
 				minimizer:     None,
 				filesystem:    Fs::native(),
@@ -332,6 +340,7 @@ impl Shell {
 					.map(minimizer::MinimizerConfig::from_options);
 				ShellConfig {
 					session_env: opt.session_env,
+					clear_env: opt.clear_env.unwrap_or(false),
 					snapshot_path: opt.snapshot_path,
 					minimizer,
 					filesystem: opt.filesystem,
@@ -356,6 +365,7 @@ impl Shell {
 	pub fn for_process(options: ShellOptions) -> Self {
 		let mut shell = Self::with_config(ShellConfig {
 			session_env:   options.session_env,
+			clear_env:     options.clear_env.unwrap_or(false),
 			snapshot_path: options.snapshot_path,
 			minimizer:     None,
 			filesystem:    options.filesystem,
@@ -521,6 +531,7 @@ pub async fn execute_shell(
 		.map(minimizer::MinimizerConfig::from_options);
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		clear_env:     options.clear_env.unwrap_or(false),
 		snapshot_path: options.snapshot_path,
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
@@ -565,6 +576,7 @@ pub async fn execute_shell_streams(
 ) -> Result<ShellExecuteResult> {
 	let config = ShellConfig {
 		session_env:   options.session_env,
+		clear_env:     options.clear_env.unwrap_or(false),
 		snapshot_path: options.snapshot_path,
 		minimizer:     None,
 		filesystem:    options.filesystem,
@@ -1000,9 +1012,17 @@ fn copy_env_into(
 /// Apply the caller's session env over the inherited one, with the same skips
 /// and temp-path expansion.
 fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<String, String>) {
+	let mut merged_path: Option<String> = None;
 	for (key, value) in session_env {
 		let normalized_key = normalize_inherited_env_key(key);
 		if should_skip_env_var(normalized_key) || is_git_repo_location_var(normalized_key) {
+			continue;
+		}
+		if normalized_key == "PATH" {
+			merged_path = Some(match merged_path {
+				Some(existing) => merge_path_values(&existing, value),
+				None => value.clone(),
+			});
 			continue;
 		}
 		// The agent forwards its whole host env here, so temp paths need the
@@ -1010,17 +1030,25 @@ fn apply_session_env(vars: &mut HashMap<String, String>, session_env: &HashMap<S
 		let value = inherited_env_value(normalized_key, value);
 		vars.insert(normalized_key.to_owned(), value.into_owned());
 	}
+	if let Some(path_value) = merged_path {
+		vars.insert("PATH".to_owned(), path_value);
+	}
 }
 
-/// The shell's starting environment: the host's, then the session env.
+/// The shell's starting environment: the host's (unless `clear_env` is set),
+/// then the session env.
 fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
 	let mut vars = HashMap::new();
-	copy_env_into(&mut vars, std::env::vars_os());
+	if !config.clear_env {
+		copy_env_into(&mut vars, std::env::vars_os());
+	}
 	if let Some(env) = config.session_env.as_ref() {
 		apply_session_env(&mut vars, env);
 	}
 	#[cfg(windows)]
-	crate::windows::configure_windows_path(&mut vars);
+	if !config.clear_env || vars.contains_key("PATH") {
+		crate::windows::configure_windows_path(&mut vars);
+	}
 	vars
 }
 

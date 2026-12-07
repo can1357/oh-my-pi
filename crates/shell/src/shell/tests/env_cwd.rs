@@ -103,6 +103,7 @@ async fn session_env_short_temp_matches_pwd_after_cd() {
 		.collect();
 	let config = ShellConfig {
 		session_env:   Some(env),
+		clear_env:     false,
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -310,6 +311,7 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	env.insert("OMP_GIT_ENV_PROBE".to_string(), "kept".to_string());
 	let config = ShellConfig {
 		session_env:   Some(env),
+		clear_env:     false,
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -459,4 +461,114 @@ async fn lookups_find_exe_files_and_git_root_paths() {
 		execute_captured("[ -x /usr/bin/env ] && /usr/bin/env echo via-env".into()).await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
 	assert_eq!(output.trim_end(), "via-env");
+}
+
+/// `clear_env` skips host environment inheritance across `session_vars`,
+/// persistent `Shell::new` sessions, `Shell::fork` (before and after session
+/// initialization), and one-shot `execute_shell`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_env_skips_host_env_and_applies_session_env_only() {
+	const SENTINEL_KEY: &str = "OMP_CLEAR_ENV_HOST_SENTINEL";
+	if std::env::var_os(SENTINEL_KEY).is_none() {
+		run_isolated_kill_test(
+			"shell::tests::env_cwd::clear_env_skips_host_env_and_applies_session_env_only",
+			SENTINEL_KEY,
+			false,
+		)
+		.await;
+		return;
+	}
+
+	let _guard = shell_test_lock().lock().await;
+	let mut session_env = HashMap::new();
+	session_env.insert("OMP_CLEAR_ENV_KEEP".to_owned(), "kept".to_owned());
+	if let Ok(path) = std::env::var("PATH") {
+		session_env.insert("PATH".to_owned(), path);
+	}
+
+	let inherited_vars = session_vars(&ShellConfig {
+		session_env:   Some(session_env.clone()),
+		clear_env:     false,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	});
+	assert_eq!(
+		inherited_vars.get(SENTINEL_KEY).map(String::as_str),
+		Some("1"),
+		"sentinel must be inherited when clear_env is false"
+	);
+
+	let cleared_vars = session_vars(&ShellConfig {
+		session_env:   Some(session_env.clone()),
+		clear_env:     true,
+		snapshot_path: None,
+		minimizer:     None,
+		filesystem:    Fs::native(),
+		seed:          None,
+		extras:        None,
+	});
+	assert!(
+		!cleared_vars.contains_key(SENTINEL_KEY),
+		"clear_env leaked host sentinel {SENTINEL_KEY}"
+	);
+	assert_eq!(cleared_vars.get("OMP_CLEAR_ENV_KEEP").map(String::as_str), Some("kept"));
+
+	let probe =
+		format!("printf '%s|%s' \"${{{SENTINEL_KEY}-UNSET}}\" \"${{OMP_CLEAR_ENV_KEEP-UNSET}}\"");
+	let run_on = async |shell: &Shell, command: &str| {
+		let (tx, rx) = flume::unbounded();
+		let result = shell
+			.run(
+				ShellRunOptions { command: command.into(), ..Default::default() },
+				Some(tx),
+				CancelToken::default(),
+			)
+			.await
+			.expect("run");
+		assert_eq!(result.exit_code, Some(0), "{command}");
+		rx.drain().collect::<String>()
+	};
+
+	let shell = Shell::new(Some(ShellOptions {
+		session_env: Some(session_env.clone()),
+		clear_env: Some(true),
+		..Default::default()
+	}));
+	// A fork taken before the parent initializes must also honor clear_env.
+	let pre_fork = shell.fork();
+	assert_eq!(run_on(&pre_fork, &probe).await, "UNSET|kept");
+
+	// Persistent shell honors clear_env and retains exported variables across
+	// runs.
+	assert_eq!(run_on(&shell, &format!("{probe}; export OMP_PERSISTED=alive")).await, "UNSET|kept");
+	assert_eq!(run_on(&shell, "printf '%s' \"${OMP_PERSISTED-UNSET}\"").await, "alive");
+
+	// A fork taken after initialization keeps both clear_env and persisted
+	// exports.
+	let post_fork = shell.fork();
+	assert_eq!(
+		run_on(&post_fork, &format!("{probe}; printf '|%s' \"${{OMP_PERSISTED-UNSET}}\"")).await,
+		"UNSET|kept|alive"
+	);
+
+	// One-shot execute_shell honors clear_env too.
+	let (tx, rx) = flume::unbounded();
+	let result = execute_shell(
+		ShellExecuteOptions {
+			command: probe,
+			session_env: Some(session_env),
+			clear_env: Some(true),
+			..Default::default()
+		},
+		Some(tx),
+		CancelToken::default(),
+	)
+	.await
+	.expect("execute_shell");
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(rx.drain().collect::<String>(), "UNSET|kept");
 }

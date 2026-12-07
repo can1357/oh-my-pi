@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getSafeProjectCwd, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { type BashEnvPolicy, getEnvExclusionPatterns, hashEnvRecord, isActiveBashEnvPolicy } from "../exec/env-policy";
 import { quotePosixArgument } from "./shell-quote";
 import fnEnvHelper from "./shell-snapshot-fn-env.sh" with { type: "text" };
 
@@ -16,11 +17,14 @@ interface SnapshotFailure {
 	/** rc file `mtime:size` when the attempt failed; a change re-arms creation. */
 	rcStamp: string;
 	/** Hash of the environment the rc ran with; a different environment re-arms creation. */
-	envStamp: number | bigint;
+	envStamp: string;
 	retryAt: number;
 }
 
-/** Snapshot path per shell; re-checked for existence on every hit. */
+/**
+ * Snapshot path per shell, or per `(shell, startup env, export filter)` under an
+ * active `bash.envPolicy`; re-checked for existence on every hit.
+ */
 const cachedSnapshots = new Map<string, string>();
 const inflightSnapshots = new Map<string, Promise<string | null>>();
 const failedSnapshots = new Map<string, SnapshotFailure>();
@@ -33,6 +37,42 @@ function sanitizeSnapshotEnv(env: Record<string, string | undefined>): Record<st
 	delete sanitized.BASH_ENV;
 	delete sanitized.ENV;
 	return sanitized;
+}
+
+/**
+ * POSIX `case` pattern matching what `env-policy.ts` globs match: `*` and `?` stay
+ * wildcards, ASCII letters match either case, and every other character is quoted
+ * literal (so `[`, `|` or `)` in a configured glob cannot change the script).
+ */
+function toCasePattern(glob: string): string {
+	let pattern = "";
+	let literal = "";
+	for (const char of glob.toLowerCase()) {
+		const letter = char >= "a" && char <= "z";
+		if (!letter && char !== "*" && char !== "?") {
+			literal += char;
+			continue;
+		}
+		if (literal) {
+			pattern += quotePosixArgument(literal);
+			literal = "";
+		}
+		pattern += letter ? `[${char}${char.toUpperCase()}]` : char;
+	}
+	if (literal || !pattern) pattern += quotePosixArgument(literal);
+	return pattern;
+}
+
+/**
+ * Definition of `__omp_env_excluded NAME` (status 0: never re-export NAME) applying
+ * the policy's addition filter (`filterEnvAdditions`) to rc values the snapshot
+ * re-exports, or "" when the policy drops nothing. It also keys the snapshot cache,
+ * so policies that filter differently never share a snapshot.
+ */
+function snapshotEnvFilter(envPolicy: BashEnvPolicy | undefined): string {
+	const exclude = getEnvExclusionPatterns(envPolicy);
+	if (exclude.length === 0) return "";
+	return `__omp_env_excluded() {\n\tcase "$1" in ${exclude.map(toCasePattern).join("|")}) return 0 ;; esac\n\treturn 1\n}`;
 }
 
 /**
@@ -54,7 +94,7 @@ function getShellConfigFile(shell: string, env: Record<string, string | undefine
  * This script sources the user's rc file and extracts functions, aliases, and options.
  * Matches Claude Code's snapshot generation logic.
  */
-function generateSnapshotScript(shell: string, snapshotPath: string, rcFile: string): string {
+function generateSnapshotScript(shell: string, snapshotPath: string, rcFile: string, envFilter: string): string {
 	const hasRcFile = fs.existsSync(rcFile);
 	const isZsh = shell.includes("zsh");
 	// Core tools whose user functions/aliases are dropped so the agent always runs
@@ -140,8 +180,9 @@ printf '%s\\n' "$__omp_funcs" >> "$SNAPSHOT_FILE"
 # block works for both bash and zsh.
 echo "# Captured function environment" >> "$SNAPSHOT_FILE"
 ${fnEnvHelper}
+${envFilter}
 printf '%s\\n' "$__omp_funcs" | __omp_emit_referenced_exports >> "$SNAPSHOT_FILE"
-unset -f __omp_sq_quote __omp_emit_export_for __omp_emit_referenced_exports 2>/dev/null
+unset -f __omp_sq_quote __omp_env_excluded __omp_emit_export_for __omp_emit_referenced_exports 2>/dev/null
 unset __omp_funcs __omp_qbuf __omp_qout __omp_sq __omp_xv __omp_name 2>/dev/null
 
 ${optionsScript}
@@ -175,6 +216,13 @@ function rcFileStamp(rcFile: string): string {
 	}
 }
 
+export interface SnapshotOptions {
+	/** Startup budget; callers exercising failure handling shorten it instead of waiting out the production one. */
+	timeoutMs?: number;
+	/** Active `bash.envPolicy` of the command the snapshot serves. */
+	envPolicy?: BashEnvPolicy;
+}
+
 /**
  * Create a shell snapshot, caching the result.
  * Returns the path to the snapshot file, or null if creation failed.
@@ -184,20 +232,23 @@ function rcFileStamp(rcFile: string): string {
  * environment changes), so a slow or broken rc costs one spawn instead of one
  * per bash call.
  *
- * `timeoutMs` is configurable so callers exercising failure handling do not
- * have to wait out the production startup budget.
+ * Without an active `bash.envPolicy` every caller shares one snapshot per shell.
+ * An active policy filters the startup env and the rc values the snapshot
+ * re-exports, so that env and the policy's export filter join the cache key.
  */
 export async function getOrCreateSnapshot(
 	shell: string,
 	env: Record<string, string | undefined>,
-	timeoutMs = SNAPSHOT_TIMEOUT_MS,
+	options: SnapshotOptions = {},
 ): Promise<string | null> {
 	// Skip on Windows (no .bashrc in standard location)
 	if (process.platform === "win32") {
 		return null;
 	}
 
-	const cacheKey = shell;
+	const envFilter = snapshotEnvFilter(options.envPolicy);
+	const envHash = isActiveBashEnvPolicy(options.envPolicy) ? hashEnvRecord(env) : undefined;
+	const cacheKey = envHash === undefined ? shell : `${shell}\0${envHash}\0${envFilter}`;
 	const cached = cachedSnapshots.get(cacheKey);
 	if (cached) {
 		// A cleaned-up snapshot must be recreated, never handed to the shell.
@@ -214,7 +265,7 @@ export async function getOrCreateSnapshot(
 		if (
 			performance.now() < failure.retryAt &&
 			rcFileStamp(rcFile) === failure.rcStamp &&
-			Bun.hash(JSON.stringify(env)) === failure.envStamp
+			failure.envStamp === (envHash ?? hashEnvRecord(env))
 		) {
 			return null;
 		}
@@ -222,7 +273,9 @@ export async function getOrCreateSnapshot(
 	}
 
 	// Snapshot creation is best-effort: an unexpected throw counts as a failure.
-	const attempt = createSnapshot(shell, env, rcFile, timeoutMs).catch(() => null);
+	const attempt = createSnapshot(shell, env, rcFile, options.timeoutMs ?? SNAPSHOT_TIMEOUT_MS, envFilter).catch(
+		() => null,
+	);
 	const creation = attempt.then(snapshotPath => {
 		inflightSnapshots.delete(cacheKey);
 		if (snapshotPath) {
@@ -230,7 +283,7 @@ export async function getOrCreateSnapshot(
 		} else {
 			failedSnapshots.set(cacheKey, {
 				rcStamp: rcFileStamp(rcFile),
-				envStamp: Bun.hash(JSON.stringify(env)),
+				envStamp: envHash ?? hashEnvRecord(env),
 				retryAt: performance.now() + SNAPSHOT_FAILURE_RETRY_MS,
 			});
 		}
@@ -245,6 +298,7 @@ async function createSnapshot(
 	env: Record<string, string | undefined>,
 	rcFile: string,
 	timeoutMs: number,
+	envFilter: string,
 ): Promise<string | null> {
 	// Snapshot dir is per-uid. `os.tmpdir()` is shared between accounts on Linux and
 	// this dir is 0700 because the script may inline env-var values referenced by
@@ -284,7 +338,7 @@ async function createSnapshot(
 	}
 
 	// Generate and execute snapshot script
-	const script = generateSnapshotScript(shell, snapshotPath, rcFile);
+	const script = generateSnapshotScript(shell, snapshotPath, rcFile, envFilter);
 
 	let succeeded = false;
 	try {

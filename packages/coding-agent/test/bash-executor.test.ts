@@ -14,7 +14,8 @@ import {
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
-import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import type { BashEnvPolicy } from "@oh-my-pi/pi-coding-agent/exec/env-policy";
+import { cfgBashDirenvLoadTimeoutMs, cfgBashEnvPolicy, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import {
 	defaultShellVizPreferences,
@@ -376,6 +377,80 @@ describe("executeBash", () => {
 		await applyDirenvPreflight("true", tempDir, { direnvSetting: "auto", timeoutMs: 30_000, callerTimeoutMs });
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(spy.mock.calls[0][1]?.timeoutMs).toBe(expected);
+	});
+
+	describe("bash.envPolicy", () => {
+		const itBash = it.skipIf(!unix || !fs.existsSync("/bin/bash"));
+		const hostSecrets = {
+			GH_TOKEN: "ghp_host",
+			NPM_TOKEN: "npm_host",
+			AWS_SECRET_ACCESS_KEY: "aws_host",
+			OPENAI_API_KEY: "sk_host",
+			KEEP_ME: "kept",
+		};
+
+		/** Runs `command` in a fresh persistent session and returns its trimmed output. */
+		async function output(command: string, options: Partial<BashExecutorOptions> = {}): Promise<string> {
+			const sessionKey = crypto.randomUUID();
+			try {
+				const result = await run(command, { sessionKey, ...options });
+				expect(result.exitCode).toBe(0);
+				return result.output.trim();
+			} finally {
+				releaseShellSessions(sessionKey);
+			}
+		}
+
+		itBash("passes host secrets through by default and scrubs them once a field is configured", async () => {
+			pinShell("/bin/bash", { HOME: tempDir, SHELL: "/bin/bash", ...hostSecrets }, ["-c"]);
+			const probe = `printf "%s|%s|%s|%s|%s" "\${GH_TOKEN:-UNSET}" "\${NPM_TOKEN:-UNSET}" "\${AWS_SECRET_ACCESS_KEY:-UNSET}" "\${OPENAI_API_KEY:-UNSET}" "\${KEEP_ME:-UNSET}"`;
+
+			expect(await output(probe)).toBe("ghp_host|npm_host|aws_host|sk_host|kept");
+			cfgBashEnvPolicy.override(Settings.instance, { ignoreDefaultExcludes: true });
+			expect(await output(probe)).toBe("ghp_host|npm_host|aws_host|sk_host|kept");
+
+			const configured: BashEnvPolicy[] = [{ inherit: "all" }, { ignoreDefaultExcludes: false }];
+			for (const policy of configured) {
+				cfgBashEnvPolicy.override(Settings.instance, policy);
+				expect(await output(probe)).toBe("UNSET|UNSET|UNSET|UNSET|kept");
+			}
+		});
+
+		itBash("drops .envrc exports matching active policy excludes consistently with host filtering", async () => {
+			pinShell("/bin/bash", { HOME: tempDir, SHELL: "/bin/bash" }, ["-c"]);
+			vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({
+				set: { OPENAI_API_KEY: "sk_envrc", PROJECT_FLAG: "envrc" },
+				unset: [],
+			});
+			const probe = `printf "%s|%s" "\${OPENAI_API_KEY:-UNSET}" "\${PROJECT_FLAG:-UNSET}"`;
+
+			expect(await output(probe)).toBe("sk_envrc|envrc");
+			cfgBashEnvPolicy.override(Settings.instance, { inherit: "all" });
+			expect(await output(probe)).toBe("UNSET|envrc");
+			// Exclude still wins over include; ignoreDefaultExcludes lifts default secret excludes.
+			cfgBashEnvPolicy.override(Settings.instance, { inherit: "all", include: ["OPENAI_API_KEY", "PATH", "HOME"] });
+			expect(await output(probe)).toBe("UNSET|envrc");
+			cfgBashEnvPolicy.override(Settings.instance, {
+				inherit: "all",
+				ignoreDefaultExcludes: true,
+				exclude: ["OTHER_*"],
+			});
+			expect(await output(probe)).toBe("sk_envrc|envrc");
+		});
+
+		itBash("lets operator set win over .envrc exports, caller env, and non-interactive defaults", async () => {
+			pinShell("/bin/bash", { HOME: tempDir, SHELL: "/bin/bash" }, ["-c"]);
+			vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ set: { PROJECT_MODE: "from-envrc" }, unset: [] });
+			const probe = 'printf "%s|%s" "$PROJECT_MODE" "$PAGER"';
+
+			expect(await output(probe)).toBe("from-envrc|cat");
+			cfgBashEnvPolicy.override(Settings.instance, {
+				inherit: "all",
+				set: { PROJECT_MODE: "from-operator", PAGER: "less" },
+			});
+			expect(await output(probe)).toBe("from-operator|less");
+			expect(await output(probe, { env: { PROJECT_MODE: "from-caller" } })).toBe("from-operator|less");
+		});
 	});
 
 	it.skipIf(!unix || !fs.existsSync("/bin/bash"))("honors symlinked cwd requests in persistent shells", async () => {

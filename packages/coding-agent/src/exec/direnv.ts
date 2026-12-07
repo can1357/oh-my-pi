@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type * as Zlib from "node:zlib";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { hashEnvRecord } from "./env-policy";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
 let zlibCache: typeof Zlib | undefined;
@@ -154,13 +155,19 @@ async function watchesUnchanged(watches: DirenvWatch[], signal: AbortSignal): Pr
 	return true;
 }
 
-function cleanEnv(): Record<string, string> {
+function cleanEnv(source: Readonly<Record<string, string | undefined>> = Bun.env): Record<string, string> {
 	const env: Record<string, string> = Object.create(null);
-	for (const name in Bun.env) {
-		const value = Bun.env[name];
+	for (const name in source) {
+		if (!Object.hasOwn(source, name)) continue;
+		const value = source[name];
 		if (value !== undefined && !STATE_VARS.includes(name)) env[name] = value;
 	}
 	return env;
+}
+
+function isDirenvDisabled(env: Readonly<Record<string, string | undefined>>): boolean {
+	const value = env.DIRENV_DISABLE;
+	return value === "1" || value?.toLowerCase() === "true";
 }
 
 function sameEnv(previous: Record<string, string>, current: Record<string, string>): boolean {
@@ -233,7 +240,12 @@ async function allowedFile(
 /** Load a project environment with omp-shell's native direnv builtin. */
 export async function loadDirenvEnv(
 	cwd: string,
-	opts?: { timeoutMs?: number; signal?: AbortSignal },
+	opts?: {
+		timeoutMs?: number;
+		signal?: AbortSignal;
+		baseEnv?: Readonly<Record<string, string | undefined>>;
+		clearEnv?: boolean;
+	},
 ): Promise<DirenvExportDiff | null> {
 	let signal = opts?.signal;
 	try {
@@ -250,7 +262,28 @@ export async function loadDirenvEnv(
 			return null;
 		}
 		const candidateDir = path.dirname(candidate);
-		const base = cleanEnv();
+		// Respect operator DIRENV_DISABLE from the unfiltered host environment as
+		// well as any policy-filtered baseEnv so `inherit: "core"` or `exclude`
+		// never bypasses the host opt-out.
+		if (isDirenvDisabled(Bun.env)) return null;
+		const base = cleanEnv(opts?.baseEnv);
+		if (isDirenvDisabled(base)) return null;
+		if (opts?.baseEnv !== undefined) {
+			// Direnv's allow/deny trust store lives under the host's trust roots
+			// (HOME, XDG_*, DIRENV_CONFIG). When the filtered policy excludes or
+			// overrides any trust root, skip auto-loading instead of checking an
+			// untrusted allow-store or re-injecting the host's real directories
+			// into `.envrc` execution.
+			for (const name of TRUST_ROOT_VARS) {
+				if (base[name] !== Bun.env[name]) {
+					logger.debug("direnv: bash.envPolicy changes a trust root, skipping .envrc auto-load", {
+						variable: name,
+						cwd,
+					});
+					return null;
+				}
+			}
+		}
 		// XDG bases should be absolute. A relative base would allow a repository
 		// to supply files where the embedded builtin expects the user's trust store.
 		if (!base.HOME && (!base.XDG_DATA_HOME || !base.XDG_CACHE_HOME || !(base.XDG_CONFIG_HOME || base.DIRENV_CONFIG)))
@@ -258,7 +291,8 @@ export async function loadDirenvEnv(
 		for (const name of TRUST_ROOT_VARS) {
 			if (base[name] && !path.isAbsolute(base[name])) return null;
 		}
-		const cached = exportCache.get(candidate);
+		const cacheKey = `${candidate}\0${hashEnvRecord(base)}`;
+		const cached = exportCache.get(cacheKey);
 		if (
 			cached &&
 			sameEnv(cached.base, base) &&
@@ -266,10 +300,13 @@ export async function loadDirenvEnv(
 			(await watchesUnchanged(cached.watches, signal))
 		)
 			return cached.diff;
-		exportCache.delete(candidate);
+		exportCache.delete(cacheKey);
 		const config = await configWatches(base);
 		signal.throwIfAborted();
-		const shell = new Shell({ sessionEnv: { ...base, [UTILITY_GATE]: "0" } });
+		const shell = new Shell({
+			sessionEnv: { ...base, [UTILITY_GATE]: "0" },
+			clearEnv: opts?.clearEnv ?? opts?.baseEnv !== undefined,
+		});
 		// Only the builtin knows whether load_dotenv is enabled. A nearer .env
 		// must not mask a parent's .envrc or change its startup directory.
 		const envrc =
@@ -293,7 +330,7 @@ export async function loadDirenvEnv(
 			const watches = await snapshotNativeWatches(diff.set.DIRENV_WATCHES, envrc, loadStartedNs, signal);
 			if (watches && (await watchesUnchanged([rc, ...config], signal))) {
 				if (exportCache.size >= CACHE_MAX) exportCache.clear();
-				exportCache.set(candidate, { base, envrc, diff, watches: [rc, ...config, ...watches] });
+				exportCache.set(cacheKey, { base, envrc, diff, watches: [rc, ...config, ...watches] });
 			}
 		}
 		return signal.aborted ? null : diff;

@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { combine, register, type SettingValueOf } from "../config/registry";
+import { type BashEnvPolicy, validateBashEnvPolicy } from "./env-policy";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
 export interface BashInterceptorRule {
@@ -26,6 +27,8 @@ export interface BashApprovalPatternRule {
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
 
 const EMPTY_STRING_ARRAY: string[] = [];
+
+const EMPTY_BASH_ENV_POLICY: Readonly<BashEnvPolicy> = {};
 
 // Perl keeps reading switches after consuming an argument to -e/-E, -I, or -m/-M.
 // Treat quoted and escaped text as part of that argument, not as more switches.
@@ -211,6 +214,21 @@ export const cfgBashAllowedEnvVars = register({
 		label: "Bash Allowed Environment Variables",
 		description:
 			"Exact environment variable names allowed as leading KEY=VALUE prefixes when matching bash.patterns allow rules (no wildcards). Any value is accepted, so list only benign build/test variables; execution-altering variables (PATH, LD_PRELOAD, BASH_ENV, *_RUNNER, *_WRAPPER) allow arbitrary command execution.",
+	},
+});
+
+export const cfgBashEnvPolicy = register({
+	id: "bash.envPolicy",
+	type: "record",
+	default: EMPTY_BASH_ENV_POLICY,
+	validate: validateBashEnvPolicy,
+	normalize: validateBashEnvPolicy,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Environment Policy",
+		description:
+			"Opt-in scrubbing of the environment agent bash commands see (off by default). Setting inherit (all/core/none), exclude, include, set or ignoreDefaultExcludes: false turns it on, which also drops *KEY*, *SECRET* and *TOKEN* variables unless ignoreDefaultExcludes is true; set values win over everything else",
 	},
 });
 
