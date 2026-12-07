@@ -58,13 +58,13 @@ function fakeVendor(routes: Record<string, Reply | ((call: Call) => Reply)>): Fa
 	return { calls, fetch, routes: () => calls.map(call => `${call.method} ${call.path}`) };
 }
 
-function memoryProfiles(): CloudProfileStore & { ids: Map<string, string> } {
-	const ids = new Map<string, string>();
+function memoryProfiles(): CloudProfileStore & { ids: Map<string, string[]> } {
+	const ids = new Map<string, string[]>();
 	return {
 		ids,
-		get: async key => ids.get(key),
-		set: async (key, id) => {
-			ids.set(key, id);
+		get: async key => ids.get(key) ?? [],
+		add: async (key, id) => {
+			ids.set(key, [id, ...(ids.get(key) ?? []).filter(known => known !== id)]);
 		},
 	};
 }
@@ -127,7 +127,7 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls[0].headers["steel-api-key"]).toBe(API_KEY);
 		expect(vendor.calls[0].body).toEqual({ persistProfile: true });
 		expect(vendor.calls[3].body).toEqual({ persistProfile: true, profileId: "prof-1" });
-		expect(profiles.ids.get("steel:work")).toBe("prof-1");
+		expect(profiles.ids.get("steel:work")).toEqual(["prof-1"]);
 	});
 
 	it("Browserbase: makes a persisted context once, shows the debugger live view and requests release", async () => {
@@ -214,7 +214,7 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls[1].body).toEqual({ profileId: "p-work" });
 		expect(vendor.calls[2].body).toEqual({ action: "stop" });
 		expect(vendor.calls[1].headers["x-browser-use-api-key"]).toBe(API_KEY);
-		expect(profiles.ids.get("browser-use:work")).toBe("p-work");
+		expect(profiles.ids.get("browser-use:work")).toEqual(["p-work"]);
 	});
 
 	it("releases a session whose response lacks its CDP URL, and keeps the key out of vendor errors", async () => {
@@ -237,7 +237,7 @@ describe("cloud browser vendors", () => {
 		expect(message).not.toContain(API_KEY);
 	});
 
-	it("replaces a recorded profile the vendor no longer has instead of failing every open on it", async () => {
+	it("starts a new profile when the vendor has none omp recorded instead of failing every open on it", async () => {
 		const vendor = fakeVendor({
 			"GET /v1/contexts/ctx-gone": { status: 404, body: { message: "Context not found" } },
 			"POST /v1/contexts": { status: 201, body: { id: "ctx-new" } },
@@ -246,22 +246,105 @@ describe("cloud browser vendors", () => {
 			"POST /v1/sessions/bb2": { body: {} },
 		});
 		const profiles = memoryProfiles();
-		profiles.ids.set("browserbase:work", "ctx-gone");
+		profiles.ids.set("browserbase:work", ["ctx-gone"]);
 		const session = await open("browserbase", vendor, { profile: "work", profiles });
 		await session.release();
-		expect(profiles.ids.get("browserbase:work")).toBe("ctx-new");
+		expect(profiles.ids.get("browserbase:work")?.[0]).toBe("ctx-new");
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
 			browserSettings: { context: { id: "ctx-new", persist: true } },
 		});
 	});
 
+	it("Browserbase: keeps each account's context when the API key rotates or switches accounts and back", async () => {
+		// A context id exists only on the account that created it, and context names are unique per account.
+		const accountOf: Record<string, string> = { "key-a": "a", "key-a-rotated": "a", "key-b": "b" };
+		const account = (call: Call) => accountOf[call.headers["x-bb-api-key"]];
+		const contexts = new Map<string, string>();
+		const vendor = fakeVendor({
+			"POST /v1/contexts": call => {
+				const id = `ctx-${account(call)}`;
+				if (contexts.has(id)) return { status: 409, body: { message: "Context name already exists" } };
+				contexts.set(id, account(call));
+				return { status: 201, body: { id } };
+			},
+			...Object.fromEntries(
+				["ctx-a", "ctx-b"].map(id => [
+					`GET /v1/contexts/${id}`,
+					(call: Call): Reply =>
+						contexts.get(id) === account(call)
+							? { body: { id } }
+							: { status: 404, body: { message: "Context not found" } },
+				]),
+			),
+			"POST /v1/sessions": { status: 201, body: { id: "bb3", connectUrl: "wss://connect.browserbase.com/bb3" } },
+			"GET /v1/sessions/bb3/debug": { body: {} },
+			"POST /v1/sessions/bb3": { body: {} },
+		});
+		await using dir = await TempDir.create("@omp-browser-cloud-");
+		const profiles = fileProfileStore(path.join(dir.path(), "browser-cloud-profiles.json"));
+		for (const key of ["key-a", "key-b", "key-a", "key-a-rotated"]) {
+			const session = await open("browserbase", vendor, {
+				profile: "work",
+				profiles,
+				env: { BROWSERBASE_API_KEY: key },
+			});
+			await session.release();
+		}
+		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
+		expect(sessions.map(call => [account(call), call.body])).toEqual([
+			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
+			["b", { browserSettings: { context: { id: "ctx-b", persist: true } } }],
+			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
+			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
+		]);
+		expect(contexts.size).toBe(2);
+	});
+
+	it("Steel: loads each account's own profile when the API key switches accounts and back", async () => {
+		// A Steel profile id exists only on the account that created it.
+		const profileOwners = new Map<string, string>();
+		const account = (call: Call) => call.headers["steel-api-key"];
+		const vendor = fakeVendor({
+			"POST /v1/sessions": call => {
+				const sent = call.body;
+				let profileId = isRecord(sent) && typeof sent.profileId === "string" ? sent.profileId : undefined;
+				if (!profileId) {
+					profileId = `prof-${account(call)}-${profileOwners.size + 1}`;
+					profileOwners.set(profileId, account(call));
+				}
+				return { body: { id: "st", websocketUrl: "wss://connect.steel.dev?sessionId=st", profileId } };
+			},
+			"POST /v1/sessions/st/release": { body: {} },
+			...Object.fromEntries(
+				["prof-key-a-1", "prof-key-b-2"].map(id => [
+					`GET /v1/profiles/${id}`,
+					(call: Call): Reply =>
+						profileOwners.get(id) === account(call)
+							? { body: { id, status: "READY" } }
+							: { status: 404, body: { message: "Profile not found" } },
+				]),
+			),
+		});
+		await using dir = await TempDir.create("@omp-browser-cloud-");
+		const profiles = fileProfileStore(path.join(dir.path(), "browser-cloud-profiles.json"));
+		for (const key of ["key-a", "key-b", "key-a"]) {
+			const session = await open("steel", vendor, { profile: "work", profiles, env: { STEEL_API_KEY: key } });
+			await session.release();
+		}
+		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
+		expect(sessions.map(call => [account(call), call.body])).toEqual([
+			["key-a", { persistProfile: true }],
+			["key-b", { persistProfile: true }],
+			["key-a", { persistProfile: true, profileId: "prof-key-a-1" }],
+		]);
+	});
+
 	it("keeps every profile id recorded at the same time", async () => {
 		await using dir = await TempDir.create("@omp-browser-cloud-");
 		const file = path.join(dir.path(), "browser-cloud-profiles.json");
-		const names = Array.from({ length: 4 }, (_, i) => `profile-${i}`);
-		await Promise.all(names.map(name => fileProfileStore(file).set(name, `id-${name}`)));
-		const store = fileProfileStore(file);
-		expect(await Promise.all(names.map(name => store.get(name)))).toEqual(names.map(name => `id-${name}`));
+		const ids = Array.from({ length: 4 }, (_, i) => `id-${i}`);
+		await Promise.all(ids.map(id => fileProfileStore(file).add("steel:work", id)));
+		expect([...(await fileProfileStore(file).get("steel:work"))].sort()).toEqual(ids);
 	});
 
 	it("names the variable to set when no key is found", async () => {

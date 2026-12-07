@@ -11,10 +11,14 @@ export type CloudBrowserProviderId = (typeof CLOUD_BROWSER_PROVIDERS)[number];
 
 export type CloudFetch = (url: string, init: RequestInit) => Promise<Response>;
 
-/** Vendor profile or context ids omp created, by `<provider>:<browser.cloud.profile>`. */
+/**
+ * Vendor profile or context ids omp created, by `<provider>:<browser.cloud.profile>`, most recently used first. An id
+ * exists only for the vendor account that created it, so a profile used with several accounts has one id for each.
+ */
 export interface CloudProfileStore {
-	get(key: string): Promise<string | undefined>;
-	set(key: string, id: string): Promise<void>;
+	get(key: string): Promise<readonly string[]>;
+	/** Records `id` for `key` as the most recently used, keeping the others. */
+	add(key: string, id: string): Promise<void>;
 }
 
 /** What a vendor needs to create one session. */
@@ -153,9 +157,11 @@ export function profileKey(provider: CloudBrowserProviderId, profile: string): s
 }
 
 /**
- * The vendor profile or context id omp recorded for `key`, if the vendor still has it. One deleted in the vendor's
- * dashboard, or expired (Steel drops a profile unused for 30 days), reads as none, so the caller creates a new one
- * and records it instead of failing every later open on the dead id.
+ * The first id omp recorded for `key` that the current API key reaches. Ids another account created answer 404, as
+ * do ones deleted in the vendor's dashboard or expired (Steel drops a profile unused for 30 days); none reachable
+ * reads as none, so the caller creates a new one and records it beside them instead of failing every later open. A
+ * 404 cannot tell another account's id from a dead one, so none is dropped: switching back to an earlier account's
+ * key, or rotating it, finds that account's id again.
  */
 export async function liveStoredId(
 	request: CloudSessionRequest,
@@ -164,26 +170,35 @@ export async function liveStoredId(
 	route: (id: string) => string,
 	headers: Record<string, string>,
 ): Promise<string | undefined> {
-	const id = await request.profiles.get(key);
-	if (!id) return undefined;
-	try {
-		await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers });
+	const ids = await request.profiles.get(key);
+	for (const [index, id] of ids.entries()) {
+		const live = await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers }).then(
+			() => true,
+			(err: unknown) => {
+				if (err instanceof CloudApiError && err.status === 404) return false;
+				throw err;
+			},
+		);
+		if (!live) continue;
+		// The account in use usually stays, so its id is checked first next time.
+		if (index > 0) await request.profiles.add(key, id);
 		return id;
-	} catch (err) {
-		if (!(err instanceof CloudApiError && err.status === 404)) throw err;
-		logger.debug(`The ${label} profile omp recorded is gone; creating a new one`, { key, id });
-		return undefined;
 	}
+	if (ids.length)
+		logger.debug(`No ${label} profile omp recorded is on this account; creating a new one`, { key, ids });
+	return undefined;
 }
 
 /** The default store: `browser-cloud-profiles.json` in omp's agent directory. */
 export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-profiles.json")): CloudProfileStore {
-	const read = async (): Promise<Record<string, string>> => {
+	const read = async (): Promise<Record<string, string[]>> => {
 		try {
 			const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
 			if (!isRecord(parsed)) return {};
 			return Object.fromEntries(
-				Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+				Object.entries(parsed).flatMap(([key, ids]): [string, string[]][] =>
+					Array.isArray(ids) ? [[key, ids.filter((id): id is string => typeof id === "string")]] : [],
+				),
 			);
 		} catch (err) {
 			if (isEnoent(err)) return {};
@@ -192,14 +207,14 @@ export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-
 	};
 	return {
 		async get(key) {
-			return (await read())[key];
+			return (await read())[key] ?? [];
 		},
-		async set(key, id) {
+		async add(key, id) {
 			await fs.mkdir(path.dirname(file), { recursive: true });
 			// Other omp processes record ids in the same file: an unlocked read-modify-write drops theirs.
 			await withFileLock(file, async () => {
 				const ids = await read();
-				ids[key] = id;
+				ids[key] = [id, ...(ids[key] ?? []).filter(known => known !== id)];
 				const temp = `${file}.${process.pid}.tmp`;
 				await fs.writeFile(temp, `${JSON.stringify(ids, null, "\t")}\n`, { mode: 0o600 });
 				await fs.rename(temp, file);

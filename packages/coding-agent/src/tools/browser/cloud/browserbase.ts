@@ -40,7 +40,7 @@ async function contextId(
 		throw err;
 	}
 	const id = requireString(created, "id", "Browserbase", "context");
-	await request.profiles.set(key, id);
+	await request.profiles.add(key, id);
 	return id;
 }
 

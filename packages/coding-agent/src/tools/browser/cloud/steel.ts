@@ -43,7 +43,7 @@ export const steelProvider: CloudBrowserProvider = {
 		return await releaseOnFailure("Steel", release, async () => {
 			const cdpUrl = requireString(session, "websocketUrl", "Steel");
 			const createdProfile = optionalString(session, "profileId");
-			if (key && !profileId && createdProfile) await request.profiles.set(key, createdProfile);
+			if (key && !profileId && createdProfile) await request.profiles.add(key, createdProfile);
 			return { id, cdpUrl, liveViewUrl: optionalString(session, "debugUrl"), release };
 		});
 	},

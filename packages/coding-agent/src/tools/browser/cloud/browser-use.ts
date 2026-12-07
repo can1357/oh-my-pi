@@ -31,7 +31,7 @@ async function profileId(request: CloudSessionRequest, profile: string, headers:
 			"Browser Use",
 			"profile",
 		);
-	await request.profiles.set(key, id);
+	await request.profiles.add(key, id);
 	return id;
 }
 
