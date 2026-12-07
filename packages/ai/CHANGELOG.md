@@ -4,7 +4,7 @@
 
 ### Added
 
-- Mistral requests to `api.mistral.ai` now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) so calls bill against the account's Vibe & Studio monthly allowance instead of the smaller API allowance (set `PI_MISTRAL_API_BILLING=1` to opt out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget`.
+- Mistral requests to `api.mistral.ai` now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) so calls bill against the account's Vibe & Studio monthly allowance instead of the smaller API allowance (set `PI_MISTRAL_API_BILLING=1` to opt out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget` ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Fixed
 

@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
-- Mistral now sends the `x-affinity` session header alongside `prompt_cache_key`, preserves native parallel tool-call IDs and post-tool user turns on modern and Vibe-hosted models without legacy 9-character truncation or synthetic assistant bridges, and aligns thinking levels and `reasoning_effort: "none"` disable behavior across `mistral-large-latest`, Medium 3.5, Small, Magistral, DeepSeek V4.1 Flash, and unversioned GLM 5 aliases.
+- Mistral now sends the `x-affinity` session header alongside `prompt_cache_key`, preserves native parallel tool-call IDs and post-tool user turns on modern and Vibe-hosted models without legacy 9-character truncation or synthetic assistant bridges, and aligns thinking levels and `reasoning_effort: "none"` disable behavior across `mistral-large-latest`, Medium 3.5, Small, Magistral, DeepSeek V4.1 Flash, and unversioned GLM 5 aliases ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.4.8] - 2026-12-07
 
