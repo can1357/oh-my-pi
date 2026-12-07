@@ -14,21 +14,22 @@ export const BUILTIN_SYSTEM_PROMPT_TEMPLATES: Readonly<Record<string, string>> =
 
 const BUILTIN_TEMPLATE_NAMES: readonly string[] = Object.freeze(Object.keys(BUILTIN_SYSTEM_PROMPT_TEMPLATES));
 
-/** Names accepted after `builtin:`. */
-export function listBuiltinSystemPromptTemplates(): readonly string[] {
-	return BUILTIN_TEMPLATE_NAMES;
+/** The trimmed name after `builtin:`, or undefined when `specifier` is not a builtin selector. */
+function extractBuiltinSystemPromptTemplateName(specifier: string): string | undefined {
+	const normalized = specifier.trim();
+	if (!normalized.toLowerCase().startsWith(BUILTIN_SYSTEM_PROMPT_TEMPLATE_PREFIX)) return undefined;
+	return normalized.slice(BUILTIN_SYSTEM_PROMPT_TEMPLATE_PREFIX.length).trim();
 }
 
 /** True iff `specifier` names a bundled template (known or not) rather than a path or template text. */
 export function isBuiltinSystemPromptTemplateSpecifier(specifier: string): boolean {
-	return specifier.startsWith(BUILTIN_SYSTEM_PROMPT_TEMPLATE_PREFIX);
+	return extractBuiltinSystemPromptTemplateName(specifier) !== undefined;
 }
 
 /** The template `builtin:<name>` selects (name matched case-insensitively), or undefined. */
 export function resolveBuiltinSystemPromptTemplate(specifier: string): { name: string; content: string } | undefined {
-	if (!isBuiltinSystemPromptTemplateSpecifier(specifier)) return undefined;
-	const name = specifier.slice(BUILTIN_SYSTEM_PROMPT_TEMPLATE_PREFIX.length).trim().toLowerCase();
-	if (!Object.hasOwn(BUILTIN_SYSTEM_PROMPT_TEMPLATES, name)) return undefined;
+	const name = extractBuiltinSystemPromptTemplateName(specifier)?.toLowerCase();
+	if (name === undefined || !Object.hasOwn(BUILTIN_SYSTEM_PROMPT_TEMPLATES, name)) return undefined;
 	return { name, content: BUILTIN_SYSTEM_PROMPT_TEMPLATES[name] };
 }
 

@@ -9,6 +9,7 @@ Primary implementation:
 - `packages/coding-agent/src/system-prompt.ts` (`discoverSystemPromptOverride`, `buildSystemPrompt`, `BuildSystemPromptOptions`)
 - `packages/coding-agent/src/prompts/system/system-prompt.md` (default instruction template)
 - `packages/coding-agent/src/prompts/system/custom-system-prompt.md` (plain `SYSTEM.md` template)
+- `packages/coding-agent/src/prompts/system/system-prompt-minimal.md` (`builtin:minimal` / `builtin:freehand` instruction template)
 - `packages/coding-agent/src/prompts/system/project-prompt.md` (generated `<project-context>` footer)
 
 ## Block layout and prompt caching
@@ -221,7 +222,23 @@ systemPromptTemplates:
   "qwen": ~/.omp/agent/prompts/qwen.md
 ```
 
-Bundled presets can also be selected with `builtin:<name>`, here or through `--system-prompt-template` (no file on disk required). `builtin:minimal` (alias `builtin:freehand`) replaces only block 0 with a lean instruction block: a short descriptive runtime preamble plus the generated skills, rules, internal-URL list, tool inventory, and tool-command docs, without the default template's tool policy, delegation, or workflow rules. Everything outside block 0 stays active: the normal `<project-context>` footer still carries workstation data, context files, the final completion and verification requirements, and the append text, and eval-prelude guidance and optional safety blocks still apply. A template file's contents are always template text, even when they start with `builtin:`.
+Bundled presets can also be selected with `builtin:<name>`, here or through `--system-prompt-template` (no file on disk required). The `builtin:` prefix is recognized case-insensitively after trimming surrounding whitespace; an unknown name fails during settings validation or CLI startup instead of being treated as a file path. A template file's contents are always template text, even when they start with `builtin:`.
+
+`builtin:minimal` (alias `builtin:freehand`) replaces only block 0 with a lean instruction block for frontier models. It preserves the live, session-dependent parts of the prompt:
+
+- dynamic tool inventory/tool-list data, dynamically mounted tool commands, and their command docs;
+- skills and always-apply/domain rules;
+- the internal-URL catalog and reference fallback;
+- tool I/O guidance for intent tracking, secret placeholders, and the `think` scratchpad;
+- context self-management guidance when `prune_context`, `checkpoint`, or `rewind` is active.
+
+It intentionally omits the rest of the default instruction template:
+
+- procedural workflow instructions, including the default tool policy, delegation, and workflow rules;
+- the `personality` block, so the `personality` setting and `PERSONALITY.md` have no effect while this preset is selected;
+- TUI visual, LaTeX/color, and reaction guidance gated by `renderMermaid`, `renderSvg`, `renderEmbeds`, `autoGraph`, `interactiveChrome`, and `reactions`. Those settings still apply to the default template; the minimal template simply does not render those blocks.
+
+Everything outside block 0 stays active: the normal `<project-context>` footer still carries workstation data, context files, the final completion and verification requirements, and the append text, and eval-prelude guidance and optional safety blocks still apply.
 
 ```yaml
 systemPromptTemplates:

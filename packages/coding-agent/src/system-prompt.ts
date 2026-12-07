@@ -33,7 +33,6 @@ import type { SchemeHost } from "./internal-urls/types";
 import {
 	formatBuiltinSystemPromptTemplateChoices,
 	isBuiltinSystemPromptTemplateSpecifier,
-	requireBuiltinSystemPromptTemplate,
 	resolveBuiltinSystemPromptTemplate,
 } from "./prompts/system/builtin-templates";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
@@ -546,11 +545,6 @@ export interface BuildSystemPromptOptions {
 	/** Raw template rendered with the default prompt's live context; text starting with `builtin:` stays template text. */
 	systemPromptTemplate?: string;
 	/**
-	 * `builtin:<name>` selector (e.g. `builtin:minimal`) of a bundled template rendered like `systemPromptTemplate`.
-	 * Mutually exclusive with `systemPromptTemplate` and literal custom prompts; an unknown name throws.
-	 */
-	systemPromptPreset?: string;
-	/**
 	 * Compiled `systemPromptTemplates` setting, matched against `model`. The selected file (or
 	 * `builtin:<name>` bundled template) replaces only the bundled default and is read only then:
 	 * explicit and discovered (`SYSTEM.md`/`SYSTEM_TEMPLATE.md`) prompts win. A missing, empty, or
@@ -806,21 +800,12 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
-	const { systemPromptPreset } = options;
-	if (systemPromptPreset !== undefined && options.systemPromptTemplate !== undefined) {
-		throw new Error("systemPromptPreset cannot be combined with systemPromptTemplate");
-	}
-	// The selector arrives apart from raw template text, so template text reading `builtin:…` is never a selector.
-	const preset = systemPromptPreset === undefined ? undefined : requireBuiltinSystemPromptTemplate(systemPromptPreset);
-	let resolvedSystemPromptTemplate = preset ? preset.content : options.systemPromptTemplate;
-	let templateFile = preset ? systemPromptPreset : undefined;
-	const hasExplicitTemplate = resolvedSystemPromptTemplate !== undefined;
+	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
+	let templateFile: string | undefined;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
-	if (hasExplicitTemplate && hasExplicitCustomPrompt) {
-		throw new Error(
-			`${preset ? "systemPromptPreset" : "systemPromptTemplate"} cannot be combined with a literal custom system prompt`,
-		);
+	if (resolvedSystemPromptTemplate !== undefined && hasExplicitCustomPrompt) {
+		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
 	if (resolvedSystemPromptTemplate === undefined && !hasExplicitCustomPrompt) {
 		const override = await discoverSystemPromptOverride(resolvedCwd);
@@ -831,7 +816,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			resolvedCustomPromptInput = override.content;
 		}
 	}
-	const hasDiscoveredTemplate = resolvedSystemPromptTemplate !== undefined && !hasExplicitTemplate;
+	const hasDiscoveredTemplate =
+		resolvedSystemPromptTemplate !== undefined && options.systemPromptTemplate === undefined;
 	if (resolvedSystemPromptTemplate !== undefined && !resolvedSystemPromptTemplate.trim()) {
 		if (hasDiscoveredTemplate) {
 			logger.warn("Ignoring empty discovered system prompt template; using the bundled prompt");
@@ -1227,7 +1213,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		});
 	} catch (error) {
 		if (resolvedSystemPromptTemplate === undefined) throw error;
-		if (hasExplicitTemplate) {
+		if (options.systemPromptTemplate !== undefined) {
 			throw new Error(`Invalid system prompt template: ${String(error)}`, { cause: error });
 		}
 		logger.warn("Ignoring invalid system prompt template file; using the bundled prompt", {

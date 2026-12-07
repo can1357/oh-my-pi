@@ -12,10 +12,7 @@ import { validateSystemPromptTemplates } from "@oh-my-pi/pi-coding-agent/session
 import { type BuildSystemPromptOptions, buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { compileModelPatterns } from "@oh-my-pi/pi-coding-agent/utils/model-patterns";
 import { __resetDirsFromEnvForTests, logger, TempDir } from "@oh-my-pi/pi-utils";
-import {
-	listBuiltinSystemPromptTemplates,
-	resolveBuiltinSystemPromptTemplate,
-} from "../src/prompts/system/builtin-templates";
+import { resolveBuiltinSystemPromptTemplate } from "../src/prompts/system/builtin-templates";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 /** Runs `fn` with HOME and the agent dir isolated so no user SYSTEM.md / SYSTEM_TEMPLATE.md is discovered. */
@@ -74,10 +71,11 @@ async function render(options: BuildSystemPromptOptions) {
 }
 
 describe("builtin system prompt templates", () => {
-	it("resolves builtin:minimal and its builtin:freehand alias case-insensitively", () => {
-		expect(listBuiltinSystemPromptTemplates()).toEqual(["minimal", "freehand"]);
+	it("resolves names case-insensitively and ignores surrounding whitespace", () => {
 		const minimal = resolveBuiltinSystemPromptTemplate("builtin:minimal");
 		expect(minimal?.name).toBe("minimal");
+		expect(resolveBuiltinSystemPromptTemplate("Builtin:minimal")?.content).toBe(minimal?.content);
+		expect(resolveBuiltinSystemPromptTemplate(" builtin:minimal")?.content).toBe(minimal?.content);
 		expect(resolveBuiltinSystemPromptTemplate("builtin:FreeHand")?.content).toBe(minimal?.content);
 		expect(resolveBuiltinSystemPromptTemplate("builtin:unknown")).toBeUndefined();
 		expect(resolveBuiltinSystemPromptTemplate("minimal")).toBeUndefined();
@@ -86,13 +84,13 @@ describe("builtin system prompt templates", () => {
 
 describe("validateSystemPromptTemplates builtin specifiers", () => {
 	it("accepts known builtin names alongside template paths", () => {
-		const templates = { claude: "builtin:minimal", gpt: "builtin:freehand", qwen: "/abs/template.md" };
+		const templates = { claude: "Builtin:minimal", gpt: " builtin:freehand ", qwen: "/abs/template.md" };
 		expect(validateSystemPromptTemplates(templates)).toEqual(templates);
 	});
 
-	it("rejects an unknown builtin name, listing the valid choices", () => {
-		expect(() => validateSystemPromptTemplates({ claude: "builtin:unknown" })).toThrow(
-			"unknown builtin templates (valid: builtin:minimal, builtin:freehand): claude (builtin:unknown)",
+	it.each(["builtin:unknown", "Builtin:bogus"])("rejects unknown builtin name %s, listing the valid choices", name => {
+		expect(() => validateSystemPromptTemplates({ claude: name })).toThrow(
+			`unknown builtin templates (valid: builtin:minimal, builtin:freehand): claude (${name})`,
 		);
 	});
 
@@ -131,6 +129,19 @@ describe("buildSystemPrompt with builtin:minimal", () => {
 		});
 	});
 
+	it.each(["Builtin:minimal", " builtin:minimal"])(
+		"resolves %s through modelSystemPromptTemplates",
+		async selector => {
+			await withIsolatedHome(async cwd => {
+				const minimal = await render({
+					...inputs(cwd),
+					modelSystemPromptTemplates: compile({ claude: selector }),
+				});
+				expect(minimal.systemPrompt[0]).toContain("You are a coding agent running inside omp.");
+			});
+		},
+	);
+
 	it("leaves non-matching models on the bundled prompt", async () => {
 		await withIsolatedHome(async cwd => {
 			const bundled = await render(inputs(cwd));
@@ -145,11 +156,12 @@ describe("buildSystemPrompt with builtin:minimal", () => {
 	it("describes context self-management only when its tools are active", async () => {
 		await withIsolatedHome(async cwd => {
 			const base = inputs(cwd);
-			const plain = await render({ ...base, systemPromptPreset: "builtin:minimal" });
+			const modelSystemPromptTemplates = compile({ claude: "builtin:minimal" });
+			const plain = await render({ ...base, modelSystemPromptTemplates });
 			expect(plain.text).not.toContain("Your context window is finite");
 			const managed = await render({
 				...base,
-				systemPromptPreset: "builtin:minimal",
+				modelSystemPromptTemplates,
 				toolNames: [...(base.toolNames ?? []), "prune_context", "checkpoint", "rewind"],
 			});
 			expect(managed.text).toContain("`prune_context` removes stale tool results");
@@ -157,45 +169,46 @@ describe("buildSystemPrompt with builtin:minimal", () => {
 		});
 	});
 
-	it("selects a bundled template through systemPromptPreset, never through raw template text", async () => {
+	it("keeps model template builtins distinct from raw template text", async () => {
 		await withIsolatedHome(async cwd => {
-			const viaPreset = await render({ ...inputs(cwd), systemPromptPreset: "builtin:freehand" });
-			const viaModel = await render({
+			const viaFreehand = await render({
+				...inputs(cwd),
+				modelSystemPromptTemplates: compile({ claude: "builtin:freehand" }),
+			});
+			const viaMinimal = await render({
 				...inputs(cwd),
 				modelSystemPromptTemplates: compile({ claude: "builtin:minimal" }),
 			});
-			expect(viaPreset.text).toBe(viaModel.text);
+			expect(viaFreehand.text).toBe(viaMinimal.text);
 			const raw = await render({ ...inputs(cwd), systemPromptTemplate: "builtin: {{model}}" });
 			expect(raw.systemPrompt[0]).toBe(`builtin: ${MODEL}`);
-			await expect(render({ ...inputs(cwd), systemPromptPreset: "builtin:unknown" })).rejects.toThrow(
-				"valid: builtin:minimal, builtin:freehand",
-			);
-			await expect(
-				render({ ...inputs(cwd), systemPromptPreset: "builtin:minimal", systemPromptTemplate: "x" }),
-			).rejects.toThrow("systemPromptPreset cannot be combined with systemPromptTemplate");
 		});
 	});
 
-	it("warns and keeps the bundled prompt for an unknown builtin model template", async () => {
-		await withIsolatedHome(async cwd => {
-			const warn = spyOn(logger, "warn");
-			try {
-				const bundled = await render(inputs(cwd));
-				const unknown = await render({
-					...inputs(cwd),
-					modelSystemPromptTemplates: compile({ claude: "builtin:unknown" }),
-				});
-				expect(unknown.text).toBe(bundled.text);
-				expect(
-					warn.mock.calls.filter(
-						([message]) => message === "Unknown systemPromptTemplates builtin template; using the bundled prompt",
-					),
-				).toHaveLength(1);
-			} finally {
-				warn.mockRestore();
-			}
-		});
-	});
+	it.each(["builtin:unknown", "Builtin:bogus"])(
+		"warns and keeps the bundled prompt for unknown builtin model template %s",
+		async selector => {
+			await withIsolatedHome(async cwd => {
+				const warn = spyOn(logger, "warn");
+				try {
+					const bundled = await render(inputs(cwd));
+					const unknown = await render({
+						...inputs(cwd),
+						modelSystemPromptTemplates: compile({ claude: selector }),
+					});
+					expect(unknown.text).toBe(bundled.text);
+					expect(
+						warn.mock.calls.filter(
+							([message]) =>
+								message === "Unknown systemPromptTemplates builtin template; using the bundled prompt",
+						),
+					).toHaveLength(1);
+				} finally {
+					warn.mockRestore();
+				}
+			});
+		},
+	);
 });
 
 describe("--system-prompt-template", () => {
@@ -226,13 +239,24 @@ describe("--system-prompt-template", () => {
 		});
 	});
 
-	it("resolves builtin:<name> to the bundled preset and rejects unknown names before startup", async () => {
-		await withIsolatedHome(async cwd => {
-			const { systemPromptTemplate } = await sessionOptions(cwd, "builtin:freehand");
-			expect(systemPromptTemplate).toBe(resolveBuiltinSystemPromptTemplate("builtin:minimal")?.content);
-			await expect(sessionOptions(cwd, "builtin:unknown")).rejects.toThrow(
-				"valid: builtin:minimal, builtin:freehand",
-			);
-		});
-	});
+	it.each(["builtin:freehand", "Builtin:freehand", " builtin:freehand"])(
+		"resolves %s to the bundled preset before startup",
+		async template => {
+			await withIsolatedHome(async cwd => {
+				const { systemPromptTemplate } = await sessionOptions(cwd, template);
+				expect(systemPromptTemplate).toBe(resolveBuiltinSystemPromptTemplate("builtin:minimal")?.content);
+			});
+		},
+	);
+
+	it.each(["builtin:unknown", "Builtin:bogus"])(
+		"rejects unknown builtin template %s before startup",
+		async template => {
+			await withIsolatedHome(async cwd => {
+				await expect(sessionOptions(cwd, template)).rejects.toThrow(
+					`Unknown system prompt template ${JSON.stringify(template)}; valid: builtin:minimal, builtin:freehand`,
+				);
+			});
+		},
+	);
 });
