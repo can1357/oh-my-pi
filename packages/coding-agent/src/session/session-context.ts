@@ -146,6 +146,15 @@ export interface SessionContext {
 	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
 	 */
 	nextCacheMissExplained?: boolean;
+	/**
+	 * Ids of the path entries this build kept: emitted, or walked and deliberately
+	 * skipped. Everything else on the path was left out of the context, so a caller
+	 * that pages cold history knows which entry objects must stay plain data for
+	 * the agent loop, the provider converters and the TUI. Undefined when the
+	 * build resolved no branch at all, or built a display transcript, which keeps
+	 * the whole branch.
+	 */
+	liveEntryIds?: ReadonlySet<string>;
 }
 
 /** Lists session model strings to try when restoring, in fallback order. */
@@ -587,7 +596,13 @@ export function buildSessionContext(
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
 
+	// Every entry this build keeps for a reader of the returned context: emitted,
+	// or walked and deliberately left out of `messages`. A caller that pages cold
+	// history uses this to keep exactly these objects plain data. A display
+	// transcript keeps everything and has no use for the list, so it gets none.
+	const liveEntryIds = options?.transcript ? undefined : new Set<string>();
 	const appendMessage = (entry: SessionEntry) => {
+		liveEntryIds?.add(entry.id);
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
@@ -623,6 +638,7 @@ export function buildSessionContext(
 		// the same compaction point and supersedes its source entry below.
 		for (let index = 0; index < path.length; index++) {
 			const entry = path[index];
+			liveEntryIds?.add(entry.id);
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
 				const replacement = path[index + 1];
@@ -686,6 +702,9 @@ export function buildSessionContext(
 
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		// Its summary stands in for this entry in the context, so it stays live
+		// with the kept tail rather than paging out with the history behind it.
+		liveEntryIds?.add(compaction.id);
 
 		// A natively replayed summary must not invalidate the retained tail's
 		// bound thinking: the commit timestamp as historyRewriteAt would be newer
@@ -833,6 +852,7 @@ export function buildSessionContext(
 					if (i < displayStartIdx) {
 						// Hidden assistants still consume pending resets and update the
 						// previous-model state exactly as they do in the visible walk.
+						liveEntryIds?.add(entry.id);
 						handleEntryResetTracking(entry);
 						if (entry.type === "message") trackMessageCacheState(entry.message);
 						continue;
@@ -995,6 +1015,7 @@ export function buildSessionContext(
 		messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
+		liveEntryIds,
 		thinkingLevel,
 		configuredThinkingLevel,
 		serviceTier,

@@ -9,7 +9,9 @@ import {
 	getAgentDbPath,
 	getAgentDir,
 	getConfigRootDir,
+	getBlobsDir,
 	getPythonGatewayDir,
+	getSessionPayloadsDir,
 	getSessionsDir,
 	getStatsDbPath,
 	normalizeProfileName,
@@ -89,6 +91,9 @@ describe("profile directories", () => {
 		expect(getAgentDir()).toBe(agent);
 		expect(getAgentDbPath()).toBe(path.join(agent, "agent.db"));
 		expect(getSessionsDir()).toBe(path.join(agent, "sessions"));
+		expect(getSessionPayloadsDir()).toBe(path.join(agent, "session-payloads"));
+		// The scratch directory sits beside the blob store's data dir, as it always has.
+		expect(getSessionPayloadsDir()).toBe(path.join(getBlobsDir(), "..", "session-payloads"));
 		expect(getStatsDbPath()).toBe(path.join(root, "stats.db"));
 	});
 
@@ -112,6 +117,8 @@ describe("profile directories", () => {
 
 		expect(getAgentDbPath()).toBe(path.join(data, "agent.db"));
 		expect(getSessionsDir()).toBe(path.join(data, "sessions"));
+		expect(getSessionPayloadsDir()).toBe(path.join(data, "session-payloads"));
+		expect(getSessionPayloadsDir()).toBe(path.join(getBlobsDir(), "..", "session-payloads"));
 		expect(getPythonGatewayDir()).toBe(path.join(state, "python-gateway"));
 	});
 
