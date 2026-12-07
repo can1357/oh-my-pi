@@ -188,8 +188,3 @@ export function displayCwd(
 export function clampStart(text: string, max: number): string {
 	return text.length <= max ? text : `…${text.slice(-Math.max(0, max - 1))}`;
 }
-
-/** `text` kept to `max` characters from its start, ended by `…` when cut. */
-export function clampEnd(text: string, max: number): string {
-	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
-}
