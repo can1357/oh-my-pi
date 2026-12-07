@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 - Fixed tool calls that use another harness's argument names (`file_path`, `cmd`, `old_text`) failing validation, and `todo` calls that send `list`, `items` or all of their arguments as a JSON string ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
