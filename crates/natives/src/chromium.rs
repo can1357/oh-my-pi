@@ -363,12 +363,15 @@ mod imp {
 			.into_iter()
 			.filter(|p| p.state != ProcState::Zombie)
 			.filter(|p| fs::metadata(format!("/proc/{}", p.pid)).is_ok_and(|meta| meta.uid() == uid))
-						.filter_map(|p| {
+			.filter_map(|p| {
 				let command = sys::cmdline(p.pid)?;
 				if !is_browser(executable, binary_name, p.pid, &command) {
 					return None;
 				}
-				Some(ChromiumProcess { pid: u32::try_from(p.pid).ok()?, command: command.join(" ") })
+				Some(ChromiumProcess {
+					pid:     u32::try_from(p.pid).ok()?,
+					command: command.join(" "),
+				})
 			})
 			.collect()
 	}
