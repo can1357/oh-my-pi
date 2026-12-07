@@ -1,3 +1,5 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type AuthStorage, type OAuthAccess, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { getProxyForUrl, wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -207,6 +209,10 @@ export class LiveTransport {
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
 	#sendTail: Promise<void> = Promise.resolve();
+	/** Raw server frames, derived from `OMP_LIVE_TRACE`; `undefined` when tracing is off. */
+	readonly #rawTracePath: string | undefined;
+	#rawTraceReady: Promise<void> | undefined;
+	#rawTraceChain: Promise<void> = Promise.resolve();
 	#muted = false;
 	#unexpectedFailureReported = false;
 	readonly #abortListener: () => void;
@@ -214,6 +220,14 @@ export class LiveTransport {
 	constructor(options: LiveTransportOptions) {
 		this.#options = options;
 		this.#label = options.endpoint ? "Live endpoint" : "Codex live";
+		const tracePath = process.env.OMP_LIVE_TRACE?.trim();
+		this.#rawTracePath = tracePath ? `${tracePath.replace(/\.jsonl$/i, "")}.raw.jsonl` : undefined;
+		if (this.#rawTracePath) {
+			this.#rawTraceReady = fs.mkdir(path.dirname(this.#rawTracePath), { recursive: true }).then(
+				() => {},
+				() => {},
+			);
+		}
 		this.#abortListener = () => {
 			void this.close();
 		};
@@ -498,8 +512,45 @@ export class LiveTransport {
 		await promise;
 	}
 
+	/**
+	 * Appends one unparsed server frame to `<OMP_LIVE_TRACE>.raw.jsonl` so fields the parser
+	 * discards (item/turn ids, delegation content metadata) stay inspectable. Audio payloads are
+	 * summarized, and tracing never affects the call.
+	 */
+	#traceRawFrame(source: "sideband" | "datachannel", payload: string): void {
+		const tracePath = this.#rawTracePath;
+		if (!tracePath) return;
+		let frame: unknown = payload;
+		try {
+			const parsed: unknown = JSON.parse(payload);
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				!Array.isArray(parsed) &&
+				"type" in parsed &&
+				parsed.type === "output_audio.delta" &&
+				"audio" in parsed &&
+				typeof parsed.audio === "string"
+			) {
+				frame = { ...parsed, audio: `<redacted ${parsed.audio.length} base64 chars>` };
+			} else {
+				frame = parsed;
+			}
+		} catch {
+			if (payload.length > 2_048) frame = `${payload.slice(0, 2_048)}…`;
+		}
+		const record = `${JSON.stringify({ ts: new Date().toISOString(), source, frame })}\n`;
+		this.#rawTraceChain = this.#rawTraceChain
+			.then(async () => {
+				await this.#rawTraceReady;
+				await fs.appendFile(tracePath, record, "utf8");
+			})
+			.catch(() => {});
+	}
+
 	#handleSidebandEvent(payload: string): void {
 		if (this.#state === "closing" || this.#state === "closed") return;
+		this.#traceRawFrame("sideband", payload);
 		const event = parseLiveServerEvent(payload);
 		if (!event) return;
 		try {
@@ -509,6 +560,7 @@ export class LiveTransport {
 
 	#handleServerEvent(payload: string): void {
 		if (this.#state === "closing" || this.#state === "closed") return;
+		this.#traceRawFrame("datachannel", payload);
 		const event = parseLiveServerEvent(payload);
 		if (!event || (this.#sideband?.readyState === WebSocket.OPEN && event.type !== "error")) return;
 		try {
@@ -582,6 +634,7 @@ export class LiveTransport {
 				await peer.close();
 			} catch {}
 		}
+		await this.#rawTraceChain;
 		this.#state = "closed";
 	}
 }

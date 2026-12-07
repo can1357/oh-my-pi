@@ -1,4 +1,6 @@
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
@@ -115,6 +117,8 @@ export class LiveSessionController {
 	readonly #voice: string;
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
+	/** Optional JSONL diagnostics sink used when `OMP_LIVE_TRACE` names a file. */
+	readonly #tracePath: string | undefined;
 
 	#transport: LiveTransport | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
@@ -124,6 +128,7 @@ export class LiveSessionController {
 	#recorder: AudioCapture | undefined;
 	#unsubscribeSession: (() => void) | undefined;
 	#sendChain: Promise<void> = Promise.resolve();
+	#traceChain: Promise<void> = Promise.resolve();
 	#stopPromise: Promise<void> | undefined;
 	#started = false;
 	#stopped = false;
@@ -159,6 +164,7 @@ export class LiveSessionController {
 		this.#voice = options.voice?.trim() || DEFAULT_LIVE_VOICE;
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
+		this.#tracePath = process.env.OMP_LIVE_TRACE?.trim() || undefined;
 	}
 
 	/** Current realtime call phase. */
@@ -188,6 +194,7 @@ export class LiveSessionController {
 		}
 		if (this.#started) return;
 		this.#started = true;
+		this.#trace("live.start", { ompSessionId: this.#session.sessionId, voice: this.#voice });
 		this.#emitPhase("connecting", true);
 		this.#emitTranscript(undefined);
 		if (this.#stopped) {
@@ -286,6 +293,7 @@ export class LiveSessionController {
 			for (const pending of this.#codex.pending) releaseCapture(pending);
 			this.#codex = undefined;
 		}
+		this.#trace("live.stop", { ompSessionId: this.#session.sessionId });
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (
 			this.#phase === "connecting" ||
@@ -330,6 +338,7 @@ export class LiveSessionController {
 			}
 		}
 
+		await this.#traceChain;
 		if (cleanupError) this.#emitPhaseSafely("error");
 		this.#emitTerminal(cleanupError);
 	}
@@ -343,7 +352,54 @@ export class LiveSessionController {
 		}
 	}
 
+	/** Appends one JSONL diagnostic record when `OMP_LIVE_TRACE` names a file; never affects the call. */
+	#trace(kind: string, data: object): void {
+		const tracePath = this.#tracePath;
+		if (!tracePath) return;
+		const record = `${JSON.stringify({ ts: new Date().toISOString(), kind, ...data })}\n`;
+		this.#traceChain = this.#traceChain
+			.then(async () => {
+				await fs.mkdir(path.dirname(tracePath), { recursive: true });
+				await fs.appendFile(tracePath, record, "utf8");
+			})
+			.catch(() => {
+				// Diagnostics must never break a live call.
+			});
+	}
+
+	#traceLiveEvent(event: LiveServerEvent): void {
+		switch (event.type) {
+			case "input_transcript.added":
+			case "output_transcript.added":
+				this.#trace("live.event", { event: event.type, text: event.item.text });
+				break;
+			case "turn.done":
+				this.#trace("live.event", {
+					event: event.type,
+					role: event.turn.role,
+					transcript: event.turn.transcript,
+				});
+				break;
+			case "delegation.created":
+				this.#trace("live.event", {
+					event: event.type,
+					id: event.item.id,
+					userBidiTurnId: event.item.userBidiTurnId,
+					content: event.item.content,
+				});
+				break;
+			case "session.started":
+			case "session.updated":
+				this.#trace("live.event", { event: event.type, sessionId: event.session.id });
+				break;
+			default:
+				this.#trace("live.event", { event: event.type });
+				break;
+		}
+	}
+
 	#handleLiveEvent(event: LiveServerEvent): void {
+		this.#traceLiveEvent(event);
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
@@ -439,6 +495,7 @@ export class LiveSessionController {
 
 	#dispatchDelegation(item: Pick<PendingCodexDelegation, "id" | "userBidiTurnId">, request: string): void {
 		request = request.trim();
+		this.#trace("delegation", { id: item.id, userBidiTurnId: item.userBidiTurnId, request });
 		if (!request) return;
 		this.#session.activeVoiceCall = this.#callId;
 		this.#activeDelegationId = item.id;
@@ -606,6 +663,7 @@ export class LiveSessionController {
 			this.#assistantTranscript = normalized;
 			this.#assistantTranscriptFinal = final;
 		}
+		this.#trace("transcript.state", { role, turn, final, text: normalized });
 		if (
 			this.#lastTranscript?.role === role &&
 			this.#lastTranscript.turn === turn &&
