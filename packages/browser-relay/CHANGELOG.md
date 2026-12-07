@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed opening or driving a tab failing with "Another debugger is already attached" while another omp session (a side panel chat or scheduled run) drives the same Chrome; the sessions now share the tab
+
 ## [19.4.8] - 2026-12-07
 
 ### Changed
