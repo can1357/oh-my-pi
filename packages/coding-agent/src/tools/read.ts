@@ -1323,13 +1323,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 	/**
 	 * A range sent the way other harnesses' read tools take it ({@link rangeArgumentSelector}) becomes the line
-	 * selector on `path`, so the call reads those lines instead of the whole file. A selector `path` already
-	 * carries wins; either way the range arguments are dropped.
+	 * selector on `path`, so the call reads those lines instead of the whole file; after a bare `:raw` it joins
+	 * it (`path:raw:A-B`). A line selector `path` already carries wins, as do `:conflicts` and `:img`, which take
+	 * no line range; either way the range arguments are dropped.
 	 */
 	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
 		const readPath = args.path;
 		if (typeof readPath !== "string" || !RANGE_ARGUMENTS.some(key => Object.hasOwn(args, key))) return undefined;
-		const selector = splitPathAndSel(readPath).sel === undefined ? rangeArgumentSelector(args) : undefined;
+		const { sel } = splitPathAndSel(readPath);
+		const selector = sel === undefined || sel.toLowerCase() === "raw" ? rangeArgumentSelector(args) : undefined;
 		const adapted: Record<string, unknown> = {
 			...args,
 			path: selector === undefined ? readPath : `${readPath}:${selector}`,

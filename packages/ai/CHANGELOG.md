@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `parameters` option to `validateToolArguments` that validates a call against a schema other than the tool's advertised `parameters` ([#22068](https://github.com/can1357/oh-my-pi/pull/22068), [#22069](https://github.com/can1357/oh-my-pi/pull/22069) by [@abilliontokens](https://github.com/abilliontokens))
+
 ## [19.4.7] - 2026-12-06
 
 ### Fixed

@@ -33,7 +33,7 @@
 | ------ | -------- | -------- | -------------------------------------------------------------------------------------------------------- |
 | `path` | `string` | Yes      | Filesystem path, internal URL, or web URL. May end with a trailing selector such as `:50-100` or `:raw`. |
 
-A call that names its range the way other harnesses' read tools do — `offset`/`limit` (`limit` lines from line `offset`; numbers or numeric strings), `start_line`/`end_line`, `view_range: [a, b]` (`b` of `-1` reads to the end) or `range: "a-b"` — has it rewritten to the `path:A-B` selector before validation (`ReadTool.adaptArguments`). An offset alone reads to the end and a limit alone from line 1; a selector already on `path` wins, and the range arguments are dropped either way.
+A call that names its range the way other harnesses' read tools do — `offset`/`limit` (`limit` lines from line `offset`; numbers or numeric strings), `start_line`/`end_line`, `view_range: [a, b]` (`b` of `-1` reads to the end) or `range: "a-b"` — has it rewritten to the `path:A-B` selector before validation (`ReadTool.adaptArguments`). An offset alone reads to the end and a limit alone from line 1. After a bare `:raw` the range joins it (`path:raw:A-B`); a line selector already on `path` wins, as do `:conflicts` and `:img`, which take no line range. The range arguments are dropped either way.
 
 ### Selector grammar
 

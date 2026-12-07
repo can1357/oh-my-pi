@@ -30,6 +30,8 @@ describe("read calls that name a range the way other harnesses do", () => {
 		["view_range", { view_range: [20, 24] }, [20, 24], [10, 35]],
 		["a view_range ending at -1", { view_range: [30, -1] }, [30, 40], [20]],
 		["range", { range: "20-24" }, [20, 24], [10, 35]],
+		// The range once fell away after a bare `:raw`, and the whole raw file came back.
+		["offset and limit after a bare :raw", { path: "n.txt:raw", offset: 20, limit: 5 }, [20, 24], [10, 35]],
 	])("reads the lines named by %s", async (_label, args, shown, hidden) => {
 		const text = await read(args);
 		for (const n of shown) expect(text).toContain(row(n));
