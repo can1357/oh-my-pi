@@ -3792,6 +3792,48 @@ mod tests {
 		assert!(err.starts_with("grep: ") && err.lines().count() == 1 && !err.contains("(?:"), "{err}");
 	}
 
+	/// A back-reference names a group closed before it in its own
+	/// alternative. GNU grep 3.11 refuses one that names a group closed in
+	/// another alternative with "Invalid back reference" and status 2, in a
+	/// BRE and in an ERE, measured in C and in C.UTF-8. Failure mode: the BRE
+	/// `\(a\)\|\(b\)\1` counted no line on `bb`, with status 1, and the ERE
+	/// `(a)|(b)\1` exited 2 with the engine's own message.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_of_another_alternative_is_refused() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		let mut cases = vec![
+			("C", &["-c", r"\(a\)\|\(b\)\1"][..], "bb\n"),
+			("C.UTF-8", &["-c", r"\(a\)\|\(b\)\1"], "bb\n"),
+			("C.UTF-8", &["-c", r"\(a\)\|b\1"], "bb\n"),
+			("C.UTF-8", &["-c", r"\(\(a\)\|\(b\)\2\)"], "bb\n"),
+		];
+		for locale in ["C", "C.UTF-8"] {
+			cases.extend([
+				(locale, &["-E", "-c", r"(a)|(b)\1"][..], "bb\n"),
+				(locale, &["-E", "-c", r"(a)|b\1"], "bb\n"),
+				(locale, &["-E", "-c", r"((a)|(b)\2)"], "bb\n"),
+			]);
+		}
+		for (locale, args, stdin) in cases {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			let (code, out, err) = run_in_locale(args, stdin.as_bytes(), locale).await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				(2, &b""[..], "grep: Invalid back reference\n"),
+				"LC_ALL={locale} grep {args:?}"
+			);
+		}
+	}
+
 	/// Failure: `seq 20 | grep -A0 -e 5 -e 15` printed no `--` between the two
 	/// groups, which GNU grep prints for an explicit zero context.
 	#[tokio::test(flavor = "multi_thread")]
