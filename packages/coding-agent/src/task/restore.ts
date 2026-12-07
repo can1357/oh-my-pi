@@ -199,17 +199,19 @@ function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, numb
 	return cutoffs;
 }
 
-/** `entries` on the path from the root to `leafId`: the branch a session is on, not its rewound-away ones. */
+/**
+ * `entries` on the path from the root to `leafId`: the branch a session is on, not its
+ * rewound-away ones. A cyclic `parentId` chain in a corrupt journal stops at its first repeat.
+ */
 function activeBranch(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] {
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const seen = new Set<string>();
 	const branch: SessionEntry[] = [];
-	for (
-		let entry = leafId === null ? undefined : byId.get(leafId);
-		entry;
-		entry = entry.parentId === null ? undefined : byId.get(entry.parentId)
-	) {
+	let entry = leafId === null ? undefined : byId.get(leafId);
+	while (entry && !seen.has(entry.id)) {
+		seen.add(entry.id);
 		branch.push(entry);
-		if (branch.length > byId.size) break;
+		entry = entry.parentId === null ? undefined : byId.get(entry.parentId);
 	}
 	return branch.reverse();
 }
