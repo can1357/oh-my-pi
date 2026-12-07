@@ -170,6 +170,7 @@
 		"ts-morph": "catalog:",
 		"typescript": "catalog:"
 	},
+	"trustedDependencies": [],
 	"lint-staged": {
 		"packages/*/src/**/*.{ts,tsx}": [
 			"oxlint --fix",

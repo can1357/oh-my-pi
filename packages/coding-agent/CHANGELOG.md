@@ -5,6 +5,7 @@
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
+- Dependency lifecycle scripts are now blocked by default at install time, so a newly added dependency that needs its postinstall is caught in review instead of breaking at runtime ([#15333](https://github.com/can1357/oh-my-pi/pull/15333) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
