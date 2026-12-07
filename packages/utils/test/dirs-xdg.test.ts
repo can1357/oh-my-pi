@@ -10,7 +10,6 @@ import {
 	getPredictStateDir,
 	getSkillDescriptionsDbPath,
 	getTaskAgentsCachePath,
-	getTouchHookCacheDir,
 	setAgentDir,
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -106,15 +105,13 @@ describe("XDG-aware runtime paths", () => {
 		expect(await Bun.file(path.join(app, "foreign-config-reviewed")).text()).toBe("already reviewed\n");
 	});
 
-	it.skipIf(!xdgPlatform)("routes the task-agent and touch hook caches to XDG cache", async () => {
+	it.skipIf(!xdgPlatform)("routes the task-agent cache to XDG cache", async () => {
 		setAgentDir(defaultAgentDir);
 		expect(getTaskAgentsCachePath()).toBe(path.join(defaultAgentDir, "cache", "task-agents.bin"));
-		expect(getTouchHookCacheDir()).toBe(path.join(defaultAgentDir, "cache", "touch-hook"));
 
 		const app = await setupXdg("XDG_CACHE_HOME", "cache");
 		setAgentDir(defaultAgentDir);
 		expect(getTaskAgentsCachePath(defaultAgentDir)).toBe(path.join(app, "cache", "task-agents.bin"));
-		expect(getTouchHookCacheDir()).toBe(path.join(app, "cache", "touch-hook"));
 	});
 
 	it.skipIf(!xdgPlatform)("shares the daemon runtime dir across profiles and custom agent dirs", async () => {

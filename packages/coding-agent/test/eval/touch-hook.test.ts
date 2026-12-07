@@ -312,7 +312,7 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"writes the touch hook preload into the XDG cache",
 	async () => {
-		using temp = TempDir.createSync("/tmp/omp-touch-hook-xdg-");
+		using temp = TempDir.createSync("@omp-touch-hook-xdg-");
 		const xdg = temp.join("xdg-cache");
 		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
 		const child = Bun.spawn(
@@ -332,10 +332,17 @@ console.log(await touchHookDir());`,
 				cwd: import.meta.dir,
 				env: { ...process.env, BUN_OPTIONS: "", OMP_HOOK_TEST_ROOT: temp.path(), XDG_CACHE_HOME: xdg },
 				stdout: "pipe",
+				stderr: "pipe",
 			},
 		);
-		expect(await child.exited).toBe(0);
-		const dir = (await new Response(child.stdout).text()).trim();
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		// stderr rides along so a failed import or resolver throw shows its cause.
+		expect({ code, stderr }).toMatchObject({ code: 0 });
+		const dir = stdout.trim();
 		expect(path.dirname(dir)).toBe(path.join(xdg, "omp", "cache", "touch-hook"));
 		expect(await Bun.file(path.join(dir, "_omp_preload.cjs")).exists()).toBe(true);
 	},
