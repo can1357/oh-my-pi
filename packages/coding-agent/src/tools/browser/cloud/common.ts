@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { errorMessage, getAgentDir, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { ToolError } from "../../tool-errors";
 
 /** Cloud browser vendors `browser.provider` can name. */
@@ -194,12 +195,15 @@ export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-
 			return (await read())[key];
 		},
 		async set(key, id) {
-			const ids = await read();
-			ids[key] = id;
 			await fs.mkdir(path.dirname(file), { recursive: true });
-			const temp = `${file}.${process.pid}.tmp`;
-			await fs.writeFile(temp, `${JSON.stringify(ids, null, "\t")}\n`, { mode: 0o600 });
-			await fs.rename(temp, file);
+			// Other omp processes record ids in the same file: an unlocked read-modify-write drops theirs.
+			await withFileLock(file, async () => {
+				const ids = await read();
+				ids[key] = id;
+				const temp = `${file}.${process.pid}.tmp`;
+				await fs.writeFile(temp, `${JSON.stringify(ids, null, "\t")}\n`, { mode: 0o600 });
+				await fs.rename(temp, file);
+			});
 		},
 	};
 }

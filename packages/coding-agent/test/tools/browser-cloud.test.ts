@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -7,7 +8,7 @@ import {
 	openCloudBrowserSession,
 	releaseCloudBrowserSessions,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
-import type { CloudProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
+import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -15,7 +16,7 @@ import {
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { chromiumAvailable } from "./chromium-probe";
 
 const API_KEY = "sk-cloud-secret-value";
@@ -252,6 +253,15 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
 			browserSettings: { context: { id: "ctx-new", persist: true } },
 		});
+	});
+
+	it("keeps every profile id recorded at the same time", async () => {
+		await using dir = await TempDir.create("@omp-browser-cloud-");
+		const file = path.join(dir.path(), "browser-cloud-profiles.json");
+		const names = Array.from({ length: 4 }, (_, i) => `profile-${i}`);
+		await Promise.all(names.map(name => fileProfileStore(file).set(name, `id-${name}`)));
+		const store = fileProfileStore(file);
+		expect(await Promise.all(names.map(name => store.get(name)))).toEqual(names.map(name => `id-${name}`));
 	});
 
 	it("names the variable to set when no key is found", async () => {
