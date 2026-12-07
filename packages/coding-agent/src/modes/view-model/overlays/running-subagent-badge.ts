@@ -14,7 +14,11 @@ export function getRunningSubagentBadgeRegistry<T extends AgentHubRegistry>(
 export function getRunningSubagentBadgeAgentIds(registry: AgentHubRegistry): string[] {
 	return registry
 		.list()
-		.filter(ref => ref.kind === "sub" && ref.status === "running")
+		.filter(ref => {
+			if (ref.kind !== "sub") return false;
+			if (ref.session == null) return ref.status === "running";
+			return registry.isRunning ? registry.isRunning(ref) : ref.status === "running";
+		})
 		.map(ref => ref.id);
 }
 

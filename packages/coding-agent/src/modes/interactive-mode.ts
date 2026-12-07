@@ -1766,11 +1766,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				input: () => {
 					// A collab guest's registry mirrors the host's session: every agent in it is the session's.
 					const root = this.collabGuest ? undefined : this.sessionManager.getSessionFile();
+					const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 					return collectTrayInput({
 						observers: this.#observerRegistry,
-						refs: getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global())
-							.list()
-							.filter(ref => isSessionTreeRef(ref, root)),
+						refs: registry.list().filter(ref => isSessionTreeRef(ref, root)),
+						isRunning: ref => (registry.isRunning ? registry.isRunning(ref) : ref.status === "running"),
 						manager: this.session.asyncJobManager,
 						snapshot: () => this.session.getAsyncJobSnapshot({ recentLimit: Number.POSITIVE_INFINITY }),
 						irc: IrcBus.existing(),

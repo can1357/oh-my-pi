@@ -78,4 +78,5 @@ export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordL
 	list(): readonly TRecord[];
 	get(id: string): TRecord | undefined;
 	onChange(listener: () => void): () => void;
+	isRunning?(ref: TRecord): boolean;
 }

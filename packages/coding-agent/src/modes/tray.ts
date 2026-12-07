@@ -110,6 +110,8 @@ export interface TrayInput {
 	 * any work, which the tray must not read as running.
 	 */
 	reviving(id: string): boolean;
+	/** Whether `ref` is corroborated as running (defaults to `ref.status === "running"` when omitted). */
+	isRunning?(ref: AgentRecordLike): boolean;
 	readonly now: number;
 }
 
@@ -127,6 +129,7 @@ export interface TraySources {
 	readonly canFocus: boolean;
 	/** Agents being opened for viewing (see {@link TrayInput.reviving}). */
 	readonly reviving: ReadonlySet<string>;
+	readonly isRunning?: (ref: AgentRecordLike) => boolean;
 }
 
 /** The tray's input from the live registries and the main session's jobs. */
@@ -157,6 +160,7 @@ export function collectTrayInput(sources: TraySources): TrayInput {
 		// read-only transcripts that focusing never opens.
 		canOpen: ref => sources.canFocus && ref.kind === "sub" && (ref.session !== null || ref.sessionFile !== null),
 		reviving: id => sources.reviving.has(id),
+		...(sources.isRunning ? { isRunning: sources.isRunning } : {}),
 		now: Date.now(),
 	};
 }
@@ -260,7 +264,9 @@ interface TapeLog {
 
 /** Whether the registry says `ref` is a subagent at work (not merely being revived to be viewed). */
 function registryRunning(input: TrayInput, ref: AgentRecordLike | undefined): boolean {
-	return ref?.kind === "sub" && ref.status === "running" && !input.reviving(ref.id);
+	if (!ref || ref.kind !== "sub" || input.reviving(ref.id)) return false;
+	if (ref.session == null) return ref.status === "running";
+	return input.isRunning ? input.isRunning(ref) : ref.status === "running";
 }
 
 /** The card state an agent's observer session and registry ref add up to; undefined when it gets no card of that kind. */
@@ -993,7 +999,11 @@ function doneEntry(
 function finishedRefs(input: TrayInput, memory: TrayMemory, carded: ReadonlySet<string>): AgentRecordLike[] {
 	return input.refs
 		.filter(
-			ref => ref.id !== MAIN_AGENT_ID && ref.kind !== "main" && !registryRunning(input, ref) && !carded.has(ref.id),
+			ref =>
+				ref.id !== MAIN_AGENT_ID &&
+				ref.kind !== "main" &&
+				!registryRunning(input, ref) &&
+				!carded.has(ref.id),
 		)
 		.map(ref => ({ ref, place: memory.place(ref.id, ref.createdAt) }))
 		.sort((a, b) => byPlace(a.place, b.place))

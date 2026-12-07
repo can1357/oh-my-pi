@@ -235,7 +235,7 @@ export class CollabGuestLink {
 	#lifecycleEmitter = new GuestLifecycleEmitter();
 	state: CollabSessionState | null = null;
 	/** Local mirror of the host's agent ecosystem (refs carry `session: null`). */
-	readonly agentRegistry = new AgentRegistry();
+	readonly agentRegistry = new AgentRegistry({ mirrored: true });
 	/** Per-agent `hasSessionFile` from the last snapshot; gates remote transcript fetches. */
 	#agentHasTranscript = new Map<string, boolean>();
 	#pendingTranscripts = new Map<number, (r: AgentHubRemoteTranscript | null) => void>();

@@ -15,7 +15,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
-import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { type AgentMetricsSummary, type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
@@ -198,7 +198,7 @@ export interface AgentRegistryApi {
 	/** Every alive non-advisor agent except `id`. */
 	listVisibleTo(id: string): AgentRef[];
 	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
-	isRunning(ref: AgentRef): boolean;
+	isRunning(ref: AgentRecordLike): boolean;
 	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
 	/** Subscribe to registry events; returns the unsubscribe function. */
@@ -236,6 +236,11 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly #launches = new Map<string, string>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
+	readonly #mirrored: boolean;
+
+	constructor(options?: { mirrored?: boolean }) {
+		this.#mirrored = options?.mirrored === true;
+	}
 
 	#matchesExpected(ref: AgentRef, expected?: AgentRefExpectation): boolean {
 		return expected === undefined || ref === expected || ref.session === expected;
@@ -528,13 +533,21 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * Whether a ref's claimed running state is corroborated by its attached live session:
 	 * its run is open, streaming or paused until a job, child or peer message resumes it.
 	 */
-	isRunning(ref: AgentRef): boolean {
+	isRunning(ref: AgentRecordLike): boolean {
 		if (ref.status !== "running") return false;
-		return ref.session?.runStartedAt !== undefined;
+		if (this.#mirrored) return true;
+		if (!("session" in ref) || ref.session == null) return false;
+		return !("runStartedAt" in ref.session) || ref.session.runStartedAt !== undefined;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
+		const ref = this.get(id);
+		if (session.runStartedAt !== undefined) {
+			this.setStatus(id, "running", session);
+		} else if (ref?.session != null || ref?.status === "idle") {
+			this.setStatus(id, "idle", session);
+		}
 		const unsubscribe = session.subscribeRunState(status => {
 			this.setStatus(id, status, session);
 		});
