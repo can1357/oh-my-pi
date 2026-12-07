@@ -339,11 +339,9 @@ export function createTerminalDriver(
 			clearTimeout(timer);
 		}
 	};
-	const reemitPostStopRestore = (idempotentOnly: boolean): void => {
-		if (!idempotentOnly && pendingNativeClose) {
-			sink.write(pendingNativeClose);
-			pendingNativeClose = "";
-		}
+	const reemitPostStopRestore = (idempotentOnly: boolean, nativeClose: string): void => {
+		pendingNativeClose = "";
+		if (!idempotentOnly && nativeClose) sink.write(nativeClose);
 		writer.reemitRestore(idempotentOnly ? "idempotent" : "full");
 		const inputRestore = terminal.restoreSequence?.(idempotentOnly ? { idempotentOnly: true } : undefined) ?? "";
 		if (inputRestore) sink.write(inputRestore);
@@ -405,11 +403,14 @@ export function createTerminalDriver(
 								await waitBounded(1000, flushPromise);
 							}
 							if (!flushed && !restoredNow) {
+								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
+								const nativeClose = pendingNativeClose;
 								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
 								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight");
+									reemitPostStopRestore(outcome === "in-flight", nativeClose);
 								}
-								if (outcome !== undefined && outcome !== "flushed" && stream?.dropQueued) {
+								// A kept tail still drains asynchronously; give it the same bounded wait.
+								if (outcome !== undefined && stream?.dropQueued) {
 									await waitBounded(250, sink.flush());
 								}
 							}
@@ -518,15 +519,14 @@ export function createTerminalDriver(
 			} finally {
 				running = false;
 				try {
+					const nativeClose = pendingNativeClose;
 					if (handingBack) {
 						if (stream?.syncWrites?.("flush") === "in-flight") {
-							reemitPostStopRestore(true);
+							reemitPostStopRestore(true, nativeClose);
 						}
 					} else if (stream?.syncWrites?.("drop") === "dropped") {
-						if (pendingNativeClose) {
-							sink.write(pendingNativeClose);
-							pendingNativeClose = "";
-						}
+						pendingNativeClose = "";
+						if (nativeClose) sink.write(nativeClose);
 						writer.reemitRestore("leave-alt");
 					}
 					stopWriter(true);
@@ -545,6 +545,9 @@ export function createTerminalDriver(
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
 			if (!running) return;
+			writer.writeRaw(data);
+			// A surface close the queue has not drained yet is replayed if teardown drops the queue; register
+			// after the write so an idle queue does not report it drained before it was queued.
 			if (stream && data.startsWith(TSP_CLOSE_PREFIX)) {
 				pendingNativeClose += data;
 				const tracked = pendingNativeClose;
@@ -552,7 +555,6 @@ export function createTerminalDriver(
 					if (pendingNativeClose === tracked) pendingNativeClose = "";
 				});
 			}
-			writer.writeRaw(data);
 			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
 			if (stream) sampleStall(stream.pending());
 		},
