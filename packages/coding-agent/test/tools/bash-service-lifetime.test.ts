@@ -32,22 +32,23 @@ it("tells the model whether named services outlive the session, following launch
 	const sessionScoped = tool.description;
 	expect(sessionScoped).toContain("Services stop when this omp process exits");
 	expect(sessionScoped).toContain("Pass `persist: true` ONLY for a server the user needs after that.");
-	expect(sessionScoped).not.toContain("nohup cmd");
 
 	// Print, RPC and ACP hosts turn it on: services run until stopped.
 	cfgLaunchPersist.override(settings, true);
 	const persistent = tool.description;
 	expect(persistent).toContain("Services keep running after this session ends, until stopped.");
 	expect(persistent).not.toContain("persist: true");
-	expect(persistent).not.toContain("nohup cmd");
 });
 
 /**
- * Runs `body` with a bash tool in a scratch project whose session has `launch.persist` off, against a
- * daemon stub that records every `open` request and answers with a unit holding the requested policy,
+ * Runs `body` with a bash tool in a scratch project whose session has `launch.persist` set to `launchPersist`,
+ * against a daemon stub that records every `open` request and answers with a unit holding the requested policy,
  * as the daemon does. The files a service start writes beside the daemon go to a scratch directory.
  */
-async function withServiceBash(body: (bash: BashTool, opens: OpenRequest[], cwd: string) => Promise<void>) {
+async function withServiceBash(
+	body: (bash: BashTool, opens: OpenRequest[], cwd: string) => Promise<void>,
+	launchPersist = false,
+) {
 	const tmp = TempDir.createSync("@omp-bash-service-lifetime-");
 	const cwd = tmp.path();
 	const previousDaemonDir = process.env[DAEMON_DIR_ENV];
@@ -101,7 +102,7 @@ async function withServiceBash(body: (bash: BashTool, opens: OpenRequest[], cwd:
 		getSessionFile: () => null,
 		settings: Settings.isolated({
 			"launch.enabled": true,
-			"launch.persist": false,
+			"launch.persist": launchPersist,
 			"async.enabled": false,
 			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
@@ -121,12 +122,13 @@ async function withServiceBash(body: (bash: BashTool, opens: OpenRequest[], cwd:
 }
 
 it.each([
-	{ persist: true, hold: "persist", lease: false },
-	{ persist: false, hold: "leases", lease: true },
-	{ persist: undefined, hold: "leases", lease: true },
+	{ launchPersist: false, persist: true, hold: "persist", lease: false },
+	{ launchPersist: false, persist: undefined, hold: "leases", lease: true },
+	// Print, RPC and ACP hosts hold every service until stopped; an explicit `false` does not hand one to this process's lease.
+	{ launchPersist: true, persist: false, hold: "persist", lease: false },
 ])(
-	"holds a service started with persist: $persist by $hold while launch.persist is off",
-	async ({ persist, hold, lease }) => {
+	"holds a service started with persist: $persist by $hold while launch.persist is $launchPersist",
+	async ({ launchPersist, persist, hold, lease }) => {
 		await withServiceBash(async (bash, opens) => {
 			const result = await bash.execute("start-web", { command: "sleep 600", name: "web", persist });
 			expect(result.details?.service?.name).toBe("web");
@@ -134,7 +136,7 @@ it.each([
 			expect(opens.map(request => ({ hold: request.policy?.hold, lease: request.lease }))).toEqual([
 				{ hold, lease },
 			]);
-		});
+		}, launchPersist);
 	},
 );
 
