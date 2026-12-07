@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { errorMessage, getAgentDir, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, getAgentDir, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
 
 /** Cloud browser vendors `browser.provider` can name. */
@@ -161,7 +161,7 @@ export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-
 				Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
 			);
 		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+			if (isEnoent(err)) return {};
 			throw new ToolError(`Cannot read the cloud browser profile ids in ${file}: ${errorMessage(err)}`);
 		}
 	};
