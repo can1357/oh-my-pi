@@ -1,0 +1,11 @@
+auth "subq" {
+	name "SubQ"
+	env "SUBQ_API_KEY"
+	login "api-key" {
+		auth-url "https://console.subq.ai/api-keys"
+		instructions "Create an API key in the SubQ console (API Keys) and paste it here. See https://docs.subq.ai/"
+		prompt "Paste your SubQ API key" placeholder="..."
+		// GET /v1/models rejects a wrong key with 401 without spending tokens.
+		validate "models-endpoint" label="SubQ" url="https://api.subq.ai/v1/models"
+	}
+}

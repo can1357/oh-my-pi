@@ -5671,6 +5671,30 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/** SubQ: authoritative /v1/models roster for Savant chat ids; Snap judge rows stay seed-only. */
+export function subqModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("subq")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "subq",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("subq", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		// Decisions models are not listed as chat completions SKUs; keep only chat/text rows.
+		filterModel: (_entry, model) => {
+			const id = model.id.toLowerCase();
+			if (id.includes("snap")) return false;
+			return !id.includes("embedding") && !id.includes("tts") && !id.includes("whisper");
+		},
+		mapModel: mapWithBundledReference,
+	});
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
