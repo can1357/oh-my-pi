@@ -14,16 +14,19 @@ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { searchReasoningEffort, withHardTimeout } from "./utils";
+import { searchReasoningEffort, siteHosts, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 100;
+/** OpenAI caps each `web_search.filters` domain list at 100 entries. */
+const MAX_DOMAIN_FILTERS = 100;
 
-function getSearchQuery(params: SearchParams): { query: string; sites: string[] } {
+function getSearchQuery(params: SearchParams): { query: string; sites: string[]; excludedSites: string[] } {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	return {
 		query: parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query,
 		sites: parsed.sites,
+		excludedSites: parsed.excludedSites,
 	};
 }
 
@@ -33,17 +36,19 @@ function acceptsNamedToolChoice(model: Model<Api>): boolean {
 }
 
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
-	const { query, sites } = getSearchQuery(params);
+	const { query, sites, excludedSites } = getSearchQuery(params);
 	const tool: Record<string, unknown> = { type: "web_search" };
 	// Sent only when off, since live access is OpenAI's default. One-shot
 	// callers that run before settings load keep that default.
 	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
 		tool.external_web_access = false;
 	}
-	if (sites.length > 0) {
-		const allowedDomains = [...new Set(sites.map(site => site.split("/", 1)[0]).filter(Boolean))];
-		if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
-	}
+	// Up to 100 `allowed_domains` or up to 100 `blocked_domains`; an allow list
+	// already excludes everything else, so exclusions apply only without one.
+	const allowedDomains = siteHosts(sites).slice(0, MAX_DOMAIN_FILTERS);
+	const blockedDomains = allowedDomains.length === 0 ? siteHosts(excludedSites).slice(0, MAX_DOMAIN_FILTERS) : [];
+	if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
+	else if (blockedDomains.length > 0) tool.filters = { blocked_domains: blockedDomains };
 
 	const body: Record<string, unknown> = {
 		model: params.model.requestModelId ?? params.model.id,

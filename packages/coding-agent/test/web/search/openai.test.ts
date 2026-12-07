@@ -140,6 +140,16 @@ describe("OpenAI API-billed Responses web search", () => {
 		expect(seen.body?.tools).toEqual([tool]);
 	});
 
+	it("maps -site: exclusions to blocked_domains when no site: allow list is present", async () => {
+		const { params, seen } = setup({
+			output: [searchCall({ type: "search", query: "bun" }), answer("Found it.")],
+		});
+		await searchOpenAIResponses({ ...params, query: "bun release -site:reddit.com -site:quora.com/answers" });
+		expect(seen.body?.tools).toEqual([
+			{ type: "web_search", filters: { blocked_domains: ["reddit.com", "quora.com"] } },
+		]);
+	});
+
 	it("labels a LiteLLM search with the conversation session header", async () => {
 		const { params, seen } = setup(
 			{ output: [searchCall({ type: "search", query: "Bun latest release" }), answer("Found it.")] },
