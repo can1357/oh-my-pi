@@ -1,0 +1,1 @@
+Tools in the `pi-agent` dynamic namespace ({{TOOLS}}) can be invoked directly via `CallDynamicTool` (`namespace: "pi-agent"`, `toolName`, `arguments`) using their declared signatures without calling `GetDynamicTools` first.

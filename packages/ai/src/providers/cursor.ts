@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { renderToolInventory } from "../dialect";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
@@ -86,6 +87,7 @@ import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
+import cursorDynamicToolsRuleHeader from "./cursor-dynamic-tools-rule.md" with { type: "text" };
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
 import {
@@ -172,6 +174,50 @@ const CURSOR_ALLOWED_TOOLS_HEADER = "x-cursor-agent-allowed-tools";
  * itself.
  */
 const CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS = "mcp_tool_call,get_mcp_tools_tool_call";
+
+/** Direct-mode mapping from OMP tool names to Cursor `ToolCall` oneof field names (`x-cursor-agent-allowed-tools`). */
+const CURSOR_DIRECT_TOOL_MAPPING: Readonly<Record<string, readonly string[]>> = {
+	bash: ["shell_tool_call"],
+	read: ["read_tool_call", "ls_tool_call"],
+	ls: ["ls_tool_call"],
+	grep: ["grep_tool_call"],
+	edit: ["edit_tool_call", "delete_tool_call"],
+	write: ["edit_tool_call", "delete_tool_call"],
+	delete: ["delete_tool_call"],
+	todo: ["update_todos_tool_call", "read_todos_tool_call"],
+	web_fetch: ["fetch_tool_call", "web_fetch_tool_call"],
+};
+
+/**
+ * Value for `x-cursor-agent-allowed-tools`, or `undefined` when the caller supplied no tool list in direct mode.
+ * Restricts Cursor's server-owned native tools to those the session actually granted and OMP bridges (preventing
+ * read-only agents from seeing `Shell`/`StrReplace`/`Write`, stripping unhandled Cursor IDE tools, and stripping all
+ * tools when `tools` is empty).
+ */
+export function buildCursorAllowedToolsHeader(
+	tools: readonly Tool[] | undefined,
+	mcpTools: readonly proto.McpToolDefinition[],
+	externalToolExecutor: boolean,
+	execHandlers?: Pick<CursorExecHandlers, "listMcpResources" | "readMcpResource">,
+): string | undefined {
+	if (externalToolExecutor) return CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS;
+	if (tools === undefined) return undefined;
+	if (tools.length === 0) return "";
+	const allowed = new Set<string>();
+	for (const tool of tools) {
+		const mapped = CURSOR_DIRECT_TOOL_MAPPING[tool.name];
+		if (mapped) {
+			for (const name of mapped) allowed.add(name);
+		}
+	}
+	if (mcpTools.length > 0) {
+		allowed.add("mcp_tool_call");
+		allowed.add("get_mcp_tools_tool_call");
+	}
+	if (execHandlers?.listMcpResources) allowed.add("list_mcp_resources_tool_call");
+	if (execHandlers?.readMcpResource) allowed.add("read_mcp_resource_tool_call");
+	return [...allowed].join(",");
+}
 
 /**
  * How long a run that handed an external executor its calls stays parked, stream open and exec frames unanswered, for
@@ -998,7 +1044,22 @@ function streamCursorWithWireMode(
 				model.requiresCursorToolSchemaProjection === true,
 				options?.externalToolExecutor === true,
 			);
-			const requestContextRules = buildCursorRequestContextRules(context.systemPrompt);
+			const dynamicToolsRule = buildCursorDynamicToolsRule(
+				context.tools,
+				context.systemPrompt,
+				model.requiresCursorToolSchemaProjection === true,
+				options?.externalToolExecutor === true,
+			);
+			const requestContextRules = buildCursorRequestContextRules(
+				context.systemPrompt,
+				dynamicToolsRule ? [dynamicToolsRule] : undefined,
+			);
+			const allowedToolsHeader = buildCursorAllowedToolsHeader(
+				context.tools,
+				requestContextTools,
+				options?.externalToolExecutor === true,
+				options?.execHandlers,
+			);
 
 			const baseUrl = model.baseUrl || CURSOR_API_URL;
 			const requestPath = transportMode === "http2" ? CURSOR_RUN_PATH : CURSOR_RUN_SSE_PATH;
@@ -1015,9 +1076,7 @@ function streamCursorWithWireMode(
 				"connect-protocol-version": "1",
 				"x-request-id": requestId,
 				...(retryContext ? { "x-original-request-id": originalRequestId } : undefined),
-				...(options?.externalToolExecutor
-					? { [CURSOR_ALLOWED_TOOLS_HEADER]: CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS }
-					: undefined),
+				...(allowedToolsHeader !== undefined ? { [CURSOR_ALLOWED_TOOLS_HEADER]: allowedToolsHeader } : undefined),
 			};
 			const requestHeaders =
 				transportMode === "http2"
@@ -1318,6 +1377,14 @@ function streamCursorWithWireMode(
 
 					const wireModelId = options?.wireModelId;
 					const conversationKey = options?.conversationId ?? options?.sessionId;
+					// Fingerprint the prompt, tools, and history prefix before the handed-off turn so compaction,
+					// branching, or prompt rebuilds cannot silently resume a stale uncompacted server run.
+					const parkedPrefixHash = hashCursorRelayPrefix(
+						context.systemPrompt,
+						context.messages,
+						context.messages.length,
+						context.tools,
+					);
 					const resumed = Promise.withResolvers<CursorRelayResumption | undefined>();
 					let unparked = false;
 					const unpark = (resumption: CursorRelayResumption | undefined): void => {
@@ -1327,7 +1394,15 @@ function streamCursorWithWireMode(
 					const parked: CursorParkedRun = {
 						close: () => unpark(undefined),
 						resume: (nextModel, nextContext, nextOptions) => {
-							const results = collectRelayedResults(nextContext.messages, relay.held);
+							const collected = collectRelayedResults(nextContext.messages, relay.held);
+							const prefixMatches =
+								collected !== undefined &&
+								hashCursorRelayPrefix(
+									nextContext.systemPrompt,
+									nextContext.messages,
+									collected.assistantIndex,
+									nextContext.tools,
+								) === parkedPrefixHash;
 							const mismatch =
 								unparked || h2Settled || nextOptions?.signal?.aborted
 									? "ended"
@@ -1336,15 +1411,22 @@ function streamCursorWithWireMode(
 										  nextOptions.wireModelId !== wireModelId ||
 										  (nextOptions.conversationId ?? nextOptions.sessionId) !== conversationKey
 										? "route"
-										: results === undefined
+										: collected === undefined
 											? "results"
-											: undefined;
-							if (mismatch !== undefined || !nextOptions || !results) {
+											: !prefixMatches
+												? "history"
+												: undefined;
+							if (mismatch !== undefined || !nextOptions || !collected) {
 								log("relay", "mismatch", { mismatch, last: nextContext.messages.at(-1)?.role });
 								return undefined;
 							}
 							const nextStream = new AssistantMessageEventStream();
-							unpark({ context: nextContext, options: nextOptions, stream: nextStream, results });
+							unpark({
+								context: nextContext,
+								options: nextOptions,
+								stream: nextStream,
+								results: collected.results,
+							});
 							return nextStream;
 						},
 					};
@@ -1688,13 +1770,49 @@ function streamCursorWithWireMode(
 }
 
 /**
- * The results a request brings for a parked run's held calls, by call id, or `undefined` when the request does not
- * continue the run: its history must end on an assistant message followed by exactly one result for each held call.
+ * Fingerprint of the system prompt, tool names, and message prefix `[0, endIndex)` that a parked Cursor run was
+ * built on. A compaction (`snapcompact`), edit, branch, or prompt rebuild changes this hash even when the trailing
+ * assistant turn and its tool results remain at the tail.
+ */
+function hashCursorRelayPrefix(
+	systemPrompt: readonly string[] | undefined,
+	messages: readonly Message[],
+	endIndex: number,
+	tools: readonly Tool[] | undefined,
+): number | bigint {
+	let hash: number | bigint = endIndex;
+	for (const prompt of normalizeSystemPrompts(systemPrompt)) hash = Bun.hash(prompt, hash);
+	hash = Bun.hash("tools", hash);
+	for (const tool of tools ?? []) hash = Bun.hash(tool.name, hash);
+	for (let i = 0; i < endIndex; i++) {
+		const msg = messages[i];
+		hash = Bun.hash(msg.role, hash);
+		if (msg.role === "user" || msg.role === "developer") {
+			hash = hashCursorParts(msg.content, hash);
+		} else if (msg.role === "assistant") {
+			for (const block of msg.content) {
+				hash = Bun.hash(block.type, hash);
+				if (block.type === "text") hash = Bun.hash(block.text, hash);
+				else if (block.type === "thinking") hash = Bun.hash(block.thinking, hash);
+				else if (block.type === "toolCall") {
+					hash = Bun.hash(JSON.stringify(block.arguments), Bun.hash(block.name, Bun.hash(block.id, hash)));
+				}
+			}
+		} else if (msg.role === "toolResult") {
+			hash = hashCursorToolResult(msg, Bun.hash(msg.toolName, Bun.hash(msg.toolCallId, hash)));
+		}
+	}
+	return hash;
+}
+
+/**
+ * The results a request brings for a parked run's held calls, by call id, plus the index of the assistant message
+ * they answer — or `undefined` when the request does not continue the run.
  */
 function collectRelayedResults(
 	messages: readonly Message[],
 	held: ReadonlyMap<string, CursorHeldCall>,
-): Map<string, ToolResultMessage> | undefined {
+): { results: Map<string, ToolResultMessage>; assistantIndex: number } | undefined {
 	const results = new Map<string, ToolResultMessage>();
 	let index = messages.length - 1;
 	for (; index >= 0; index--) {
@@ -1704,7 +1822,7 @@ function collectRelayedResults(
 		results.set(message.toolCallId, message);
 	}
 	if (results.size !== held.size || messages[index]?.role !== "assistant") return undefined;
-	return results;
+	return { results, assistantIndex: index };
 }
 
 /**
@@ -4460,12 +4578,49 @@ function resolveCursorRecordReplays(
 	return replays;
 }
 
+const CURSOR_DYNAMIC_TOOLS_TOKEN = "{{TOOLS}}";
+
+/**
+ * Rule documenting `pi-agent` dynamic tools, which Cursor hides behind `GetDynamicTools`/`CallDynamicTool` in both
+ * direct and external-executor modes. Avoids duplicating the `namespace functions` catalog when `systemPrompt`
+ * already carries it.
+ */
+function buildCursorDynamicToolsRule(
+	tools: readonly Tool[] | undefined,
+	systemPrompt: readonly string[] | undefined,
+	requiresCursorToolSchemaProjection = false,
+	externalToolExecutor = false,
+): string | undefined {
+	const advertised = selectAdvertisedMcpTools(tools, externalToolExecutor);
+	if (advertised.length === 0) return undefined;
+	const toolNames = advertised.map(tool => `\`${tool.name}\``).join(", ");
+	const header = cursorDynamicToolsRuleHeader.trim().replace(CURSOR_DYNAMIC_TOOLS_TOKEN, () => toolNames);
+	const alreadyHasInventory = normalizeSystemPrompts(systemPrompt).some(prompt =>
+		prompt.includes("namespace functions {"),
+	);
+	if (alreadyHasInventory) return header;
+	const projectedTools = requiresCursorToolSchemaProjection
+		? advertised.map(tool => ({
+				...tool,
+				parameters: sanitizeSchemaForCursor(toolWireSchema(tool)) as Tool["parameters"],
+			}))
+		: advertised;
+	const inventory = renderToolInventory(projectedTools);
+	return inventory ? `${header}\n\n${inventory}` : header;
+}
+
 /**
  * Cursor AgentService reconstructs the model prompt from `requestContext.rules`, not from the client-supplied
  * `rootPromptMessagesJson` system blobs.
  */
-export function buildCursorRequestContextRules(systemPrompt: readonly string[] | undefined): proto.CursorRule[] {
-	return normalizeSystemPrompts(systemPrompt).map((content, index) =>
+export function buildCursorRequestContextRules(
+	systemPrompt: readonly string[] | undefined,
+	extraRules?: readonly string[],
+): proto.CursorRule[] {
+	const entries = [...normalizeSystemPrompts(systemPrompt), ...(extraRules ?? [])].filter(
+		content => content.trim().length > 0,
+	);
+	return entries.map((content, index) =>
 		create(proto.CursorRuleSchema, {
 			fullPath: `/omp/system-prompt/${index}.mdc`,
 			content,
@@ -4497,11 +4652,7 @@ function isJsonValue(value: unknown): value is JsonValue {
 	return true;
 }
 
-export function buildMcpToolDefinitions(
-	tools: Tool[] | undefined,
-	requiresCursorToolSchemaProjection = false,
-	externalToolExecutor = false,
-): proto.McpToolDefinition[] {
+function selectAdvertisedMcpTools(tools: readonly Tool[] | undefined, externalToolExecutor = false): Tool[] {
 	if (!tools || tools.length === 0) {
 		return [];
 	}
@@ -4509,7 +4660,7 @@ export function buildMcpToolDefinitions(
 	// An external executor's run drives no tool natively (`CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS`), so every tool goes
 	// out as MCP.
 	const advertisedTools = externalToolExecutor
-		? tools
+		? [...tools]
 		: tools.filter(tool => !CURSOR_NATIVE_TOOL_NAMES.has(tool.name));
 	if (advertisedTools.length === 0) {
 		return [];
@@ -4517,7 +4668,18 @@ export function buildMcpToolDefinitions(
 
 	// Staged previews (e.g. from `ast_edit`) are finalized only by `resolve` or `reject`.
 	const bashTool = tools.find(tool => tool.name === "bash");
-	const forwarded = bashTool && !advertisedTools.includes(bashTool) ? [...advertisedTools, bashTool] : advertisedTools;
+	return bashTool && !advertisedTools.includes(bashTool) ? [...advertisedTools, bashTool] : advertisedTools;
+}
+
+export function buildMcpToolDefinitions(
+	tools: Tool[] | undefined,
+	requiresCursorToolSchemaProjection = false,
+	externalToolExecutor = false,
+): proto.McpToolDefinition[] {
+	const forwarded = selectAdvertisedMcpTools(tools, externalToolExecutor);
+	if (forwarded.length === 0) {
+		return [];
+	}
 
 	return forwarded.map(tool => {
 		const wireSchema = toolWireSchema(tool);
@@ -4609,8 +4771,9 @@ interface CursorReplayTarget {
 	targetModelId: string | undefined;
 	/** The model's `replaysCursorThinkingFromContent` catalog flag. */
 	replaysThinkingFromContent: boolean;
+	/** Whether tools are invoked through Cursor's `CallDynamicTool` (`pi-agent` namespace). */
+	externalToolExecutor?: boolean;
 }
-
 interface CursorAssistantStep {
 	content: CursorRootPromptAssistantContentPart[];
 	/** Raw (un-normalized) ids of the calls this round issued, in order. */
@@ -4647,12 +4810,28 @@ function buildCursorAssistantSteps(msg: AssistantMessage, target: CursorReplayTa
 			}
 		} else if (item.type === "toolCall") {
 			// Foreign `"{callId}|{itemId}"` ids violate Cursor's id charset; the result side normalizes them identically.
-			step.content.push({
-				type: "tool-call",
-				toolCallId: normalizeToolCallId(item.id),
-				toolName: item.name,
-				args: normalizeCursorMcpArguments(item.arguments),
-			});
+			// In `externalToolExecutor` mode Cursor only exposes `CallDynamicTool`/`GetDynamicTools`, so replaying bare
+			// OMP tool names causes models to invoke unavailable bare tools on rebuilt turns.
+			const normalizedArgs = normalizeCursorMcpArguments(item.arguments);
+			step.content.push(
+				target.externalToolExecutor
+					? {
+							type: "tool-call",
+							toolCallId: normalizeToolCallId(item.id),
+							toolName: "CallDynamicTool",
+							args: {
+								namespace: "pi-agent",
+								toolName: item.name,
+								arguments: normalizedArgs,
+							},
+						}
+					: {
+							type: "tool-call",
+							toolCallId: normalizeToolCallId(item.id),
+							toolName: item.name,
+							args: normalizedArgs,
+						},
+			);
 			step.callIds.push(item.id);
 		}
 	}
@@ -4781,7 +4960,7 @@ function buildRootPromptMessagesJson(history: CursorHistory, systemPromptIds: Ui
 		const toolCallId = normalizeToolCallId(result.toolCallId);
 		const content = {
 			type: "tool-result",
-			toolName: result.toolName,
+			toolName: history.externalToolExecutor ? "CallDynamicTool" : result.toolName,
 			toolCallId,
 			result: toolResultToText(result),
 			...(result.isError ? { isError: true } : {}),
@@ -4972,6 +5151,7 @@ export function buildCursorHistoryForTest(
 	messages: Message[],
 	activeUserMessageIndex = findLastUserMessageIndex(messages),
 	target?: Pick<Model<"cursor-agent">, "id" | "replaysCursorThinkingFromContent">,
+	externalToolExecutor = false,
 ): {
 	rootPromptMessagesJson: unknown[];
 	turnUserMessagesJson: JsonValue[];
@@ -4986,6 +5166,7 @@ export function buildCursorHistoryForTest(
 		blobStore,
 		targetModelId: target?.id,
 		replaysThinkingFromContent: target?.replaysCursorThinkingFromContent === true,
+		externalToolExecutor,
 		replays: new Map(),
 		tools: collectCursorToolHistory(messages, historyEnd),
 	};
@@ -5157,8 +5338,15 @@ async function buildGrpcRequestForWireMode(
 	});
 	const builtRoute = cursorWireRoute(requestedModel, modelDetails);
 	const buildState = (wireRoute: string) =>
-		buildCursorConversationState(model, context, state, systemPromptIds, historyEndIndex, wireRoute);
-
+		buildCursorConversationState(
+			model,
+			context,
+			state,
+			systemPromptIds,
+			historyEndIndex,
+			wireRoute,
+			options?.externalToolExecutor === true,
+		);
 	// A checkpoint resume sends the checkpoint verbatim: its turns hold the partial turn `context.messages` cannot rebuild.
 	const built =
 		state.resume && state.conversationState
@@ -5242,6 +5430,7 @@ function buildCursorConversationState(
 	systemPromptIds: Uint8Array[],
 	historyEndIndex: number,
 	wireRoute: string,
+	externalToolExecutor = false,
 ): { conversationState: proto.ConversationStateStructure; replayed: boolean } {
 	const { messages } = context;
 	const historyEnd = historyEndIndex >= 0 ? historyEndIndex : messages.length;
@@ -5262,6 +5451,7 @@ function buildCursorConversationState(
 		blobStore: state.blobStore,
 		targetModelId: model.id,
 		replaysThinkingFromContent: model.replaysCursorThinkingFromContent === true,
+		externalToolExecutor,
 		replays,
 		tools,
 	};
@@ -5269,9 +5459,18 @@ function buildCursorConversationState(
 	const rootPromptMessagesJson = buildRootPromptMessagesJson(history, systemPromptIds);
 	// The server builds its `<rules>` entry from `requestContext.rules` only for a history-less root; with history the
 	// client carries it right after the system entries, as the native CLI does (#17059).
-	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
-	if (rootPromptMessagesJson.length > systemPromptIds.length && systemPrompts.length > 0) {
-		const rulesEntry = { role: "user", content: `<rules>\n${systemPrompts.join("\n\n")}\n</rules>` };
+	const dynamicToolsRule = buildCursorDynamicToolsRule(
+		context.tools,
+		context.systemPrompt,
+		model.requiresCursorToolSchemaProjection === true,
+		externalToolExecutor,
+	);
+	const rulePrompts = [
+		...normalizeSystemPrompts(context.systemPrompt),
+		...(dynamicToolsRule ? [dynamicToolsRule] : []),
+	];
+	if (rootPromptMessagesJson.length > systemPromptIds.length && rulePrompts.length > 0) {
+		const rulesEntry = { role: "user", content: `<rules>\n${rulePrompts.join("\n\n")}\n</rules>` };
 		rootPromptMessagesJson.splice(systemPromptIds.length, 0, storeCursorJson(state.blobStore, rulesEntry));
 	}
 	// Cached non-history fields survive only while the system prompt is unchanged.
@@ -5284,11 +5483,19 @@ function buildCursorConversationState(
 			? state.conversationState
 			: create(proto.ConversationStateStructureSchema, { rootPromptMessagesJson: systemPromptIds });
 	// History always comes from `context.messages`: compaction, edits and branches rewrite it, the checkpoint does not.
+	// Clear history-derived fields (`tokenDetails`, `pendingToolCalls`, `summary*`) so stale pre-compaction token
+	// counts or summaries cannot poison the rebuilt turn or trigger redundant compactions.
 	return {
 		conversationState: create(proto.ConversationStateStructureSchema, {
 			...baseState,
 			rootPromptMessagesJson,
 			turns,
+			pendingToolCalls: [],
+			tokenDetails: undefined,
+			summary: undefined,
+			summaryArchive: undefined,
+			summaryArchives: [],
+			selfSummaryCount: 0,
 		}),
 		replayed: replays.size > 0,
 	};
