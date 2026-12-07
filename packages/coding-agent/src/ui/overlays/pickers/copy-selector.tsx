@@ -24,6 +24,7 @@ import { cancelKbd } from "../../keys/hints";
 import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
+import type { JobFileChangesData } from "../../../session/transcript/file-change-calls";
 import { isReplyWrite, toolResultReplies } from "../../../session/transcript/reply-write";
 import {
 	isUserRequestEntry,
@@ -46,6 +47,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** What backgrounded calls' jobs changed, by call id (`jobFileChanges`): their results predate it. */
+	readonly jobChanges?: ReadonlyMap<string, JobFileChangesData>;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -469,7 +472,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		return blocks;
 	};
 	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews();
+	const views = new TurnViews(props.jobChanges);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 

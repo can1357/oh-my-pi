@@ -27,12 +27,21 @@ import type {
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
-import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import {
+	fileChangeCalls,
+	type JobFileChangesData,
+	jobFileChangesOf,
+} from "../../../session/transcript/file-change-calls";
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
+
+/** An entry the viewer replays: a message, or what a backgrounded call's job changed ({@link jobFileChangesOf}). */
+type ViewerEntry =
+	| SessionMessageEntryLike
+	| { readonly type: "jobFileChanges"; readonly at: number; readonly data: JobFileChangesData };
 
 /** The registry entry the viewer reads. */
 export interface ViewerAgentRef {
@@ -500,28 +509,48 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-	/** Message entries, noting the model (the first reply's, a model change's). */
-	#messages(entries: readonly AgentTranscriptEntry[]): SessionMessageEntryLike[] {
-		const messages: SessionMessageEntryLike[] = [];
+	/** Message entries and job file-change records, noting the model (the first reply's, a model change's). */
+	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
+		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
 			} else if (entry.type === "model_change") this.model = entry.model;
+			else {
+				const data = jobFileChangesOf(entry);
+				if (data) messages.push({ type: "jobFileChanges", at: Date.parse(entry.timestamp), data });
+			}
 		}
 		return messages;
 	}
 
-	#rebuild(entries: readonly SessionMessageEntryLike[]): void {
+	/** The cards of the files call `toolCallId` changed, listed in `details.changes`, onto `added`. */
+	#addFileChanges(added: ViewerBlock[], toolCallId: string, toolName: string, details: unknown, at: number): void {
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const card = fileChangeToolCall(change, at, this.deps.obfuscator);
+			card.setExpanded(untrack(this.expanded));
+			this.#tools.set(change.id, card);
+			added.push({ kind: "tool", id: change.id, call: card });
+		}
+	}
+
+	#rebuild(entries: readonly ViewerEntry[]): void {
 		this.#retireCalls();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
 		this.#append(entries);
 	}
 
-	#append(entries: readonly SessionMessageEntryLike[]): void {
+	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
 		for (const entry of entries) {
+			if (entry.type === "jobFileChanges") {
+				// Drawn when the job settled, for a call this transcript holds.
+				const { toolCallId, toolName } = entry.data;
+				if (this.#tools.has(toolCallId)) this.#addFileChanges(added, toolCallId, toolName, entry.data, entry.at);
+				continue;
+			}
 			const message = entry.message;
 			switch (message.role) {
 				case "user":
@@ -596,12 +625,7 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
-					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
-						const card = fileChangeToolCall(change, message.timestamp, this.deps.obfuscator);
-						card.setExpanded(untrack(this.expanded));
-						this.#tools.set(change.id, card);
-						added.push({ kind: "tool", id: change.id, call: card });
-					}
+					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
 				case "compactionSummary":

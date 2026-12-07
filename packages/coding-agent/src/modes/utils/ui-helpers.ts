@@ -18,6 +18,7 @@ import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
+import { jobFileChanges } from "../../session/transcript/file-change-calls";
 import {
 	assistantMessageLinkTargets,
 	getAssistantMessageLinkTargets,
@@ -456,7 +457,10 @@ export class UiHelpers {
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
+		const entries = ctx.viewSession.sessionManager.getEntries();
+		const toolStarts = toolExecutionStartTimes(entries);
+		// What the jobs of backgrounded calls changed: their results predate the jobs' ends.
+		const jobChanges = jobFileChanges(entries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -798,7 +802,12 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
-				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
+				ctx.presentFileChanges(
+					message.toolCallId,
+					message.toolName,
+					jobChanges.get(message.toolCallId) ?? message.details,
+					message.timestamp,
+				);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.

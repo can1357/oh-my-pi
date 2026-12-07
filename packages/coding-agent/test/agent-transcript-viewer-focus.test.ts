@@ -4,6 +4,8 @@
  *   the agent takes messages, and a read-only advisor's viewer still answers Esc and the hub key.
  * - It parses a subagent's `edit` calls in the mode the subagent's edit tool read them in (the
  *   parent's settings resolved for each reply's model), so cards name their target files, not `…`.
+ * - It draws the files a backgrounded call's job changed, which the session recorded when the job
+ *   settled after the call's result, as cards where the record lands.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,6 +19,7 @@ import { fullscreenMenuView, transcriptFocus } from "../src/modes/controllers/se
 import "../src/ui/tools";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
+import { JOB_FILE_CHANGES_CUSTOM_TYPE } from "../src/session/transcript/file-change-calls";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { mountLayer } from "./helpers/layer-terminal";
 
@@ -130,5 +133,66 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	expect(heads).toEqual([
 		expect.stringContaining("src/hashline-target.ts"),
 		expect.stringContaining("src/sloppy-target.ts"),
+	]);
+});
+
+it("draws the files a backgrounded call's job changed where the session recorded them", async () => {
+	const at = new Date().toISOString();
+	const message = (id: string, body: object) => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: at,
+		message: body,
+	});
+	const sessionFile = tempDir.join("job-changes.jsonl");
+	const entries = [
+		{ type: "session", version: 3, id: AGENT_ID, timestamp: at },
+		message("call", {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "bash-call", name: "bash", arguments: { command: "./generate" } }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			stopReason: "toolUse",
+			usage: ZERO_USAGE,
+			timestamp: Date.now(),
+		}),
+		message("result", {
+			role: "toolResult",
+			toolCallId: "bash-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "Backgrounded as job bash-1." }],
+			details: { async: { state: "running", jobId: "bash-1", type: "bash" } },
+			isError: false,
+			timestamp: Date.now(),
+		}),
+		{
+			type: "custom",
+			id: "changes",
+			parentId: null,
+			timestamp: at,
+			customType: JOB_FILE_CHANGES_CUSTOM_TYPE,
+			data: {
+				toolCallId: "bash-call",
+				toolName: "bash",
+				changes: [
+					{
+						tool: "write",
+						mode: "execute",
+						exitCode: 0,
+						args: { path: "/repo/generated-notes.txt", content: "hello\n" },
+						inner: { resolvedPath: "/repo/generated-notes.txt" },
+					},
+				],
+			},
+		},
+	];
+	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const { model } = viewerModel("sub", 40, sessionFile);
+	expect(model.blocks().map(block => `${block.kind}:${block.id}`)).toEqual([
+		"assistant:call",
+		"tool:bash-call",
+		"tool:bash-call:change:0",
 	]);
 });
