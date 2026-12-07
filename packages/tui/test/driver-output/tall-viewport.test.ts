@@ -116,13 +116,16 @@ function newestRows(written: readonly string[], rows: number): string[] {
 	return [...tail, ...Array<string>(rows - tail.length).fill("")];
 }
 
-/** A description of the difference after one frame, or undefined when the screen is right. */
+/** A description of how the screen differs from `expected`, or undefined when it matches. */
+function screenDifference(vt: Vt, expected: readonly string[], label: string): string | undefined {
+	if (JSON.stringify(vt.screen()) === JSON.stringify(expected)) return undefined;
+	return `${label}\nscreen:\n${vt.screen().join("\n")}\nexpected:\n${expected.join("\n")}`;
+}
+
 function mismatchAfter(vt: Vt, sequence: FrameSequence, seed: number, step: number): string | undefined {
 	const { plan, written } = sequence.frame(step);
 	vt.present(plan);
-	const expected = newestRows(written, SCREEN_ROWS);
-	if (JSON.stringify(vt.screen()) === JSON.stringify(expected)) return undefined;
-	return `seed ${seed} step ${step}\nscreen:\n${vt.screen().join("\n")}\nexpected:\n${expected.join("\n")}`;
+	return screenDifference(vt, newestRows(written, SCREEN_ROWS), `seed ${seed} step ${step}`);
 }
 
 function firstMismatch(seed: number, synchronizedOutput: boolean): string | undefined {
@@ -132,6 +135,48 @@ function firstMismatch(seed: number, synchronizedOutput: boolean): string | unde
 	return reports.find(report => report !== undefined);
 }
 
+/** One scripted frame: the viewport to show, and the rows it hands over to history. */
+interface ScriptedFrame {
+	readonly viewport: string[];
+	readonly retired: string[];
+}
+
+const numberedRows = (first: number, last: number): string[] =>
+	Array.from({ length: last - first + 1 }, (_, index) => `row ${first + index}`);
+
+const withFooter = (rows: readonly string[], status: number): string[] => [...rows, BOX_BOTTOM, "", `status ${status}`];
+
+const editedRows = numberedRows(1, 10).map(row => (row === "row 6" ? "edited 6" : row));
+
+/** From exactly full (12 rows), to one row over (13), to an edit while clipped, to rows retired into history. */
+const CLIPPING_SCRIPT: readonly ScriptedFrame[] = [
+	{ viewport: withFooter(numberedRows(1, 9), 1), retired: [] },
+	{ viewport: withFooter(numberedRows(1, 10), 2), retired: [] },
+	{ viewport: withFooter(editedRows, 3), retired: [] },
+	{ viewport: withFooter(editedRows.slice(3), 4), retired: ["row 1", "row 2", "row 3"] },
+];
+
+/** A description of how the cursor, parked on the last viewport row, differs from where it must be on screen. */
+function cursorDifference(vt: Vt, written: readonly string[], label: string): string | undefined {
+	const expectedRow = Math.min(written.length, SCREEN_ROWS) - 1;
+	if (vt.term.cursor.y === expectedRow) return undefined;
+	return `${label}\ncursor row ${vt.term.cursor.y}, expected ${expectedRow}`;
+}
+
+function mismatchAfterScripted(vt: Vt, log: HistoryLog, frame: ScriptedFrame, index: number): string | undefined {
+	const cursor = { row: frame.viewport.length - 1, col: 0 };
+	vt.present({ viewport: frame.viewport, history: log.commit(frame.retired), cursor });
+	const written = log.writtenWith(frame.viewport);
+	const label = `scripted frame ${index}`;
+	return screenDifference(vt, newestRows(written, SCREEN_ROWS), label) ?? cursorDifference(vt, written, label);
+}
+
+function scriptedMismatches(synchronizedOutput: boolean): (string | undefined)[] {
+	const vt = new Vt({ columns: SCREEN_COLUMNS, rows: SCREEN_ROWS, sync: synchronizedOutput });
+	const log = new HistoryLog();
+	return CLIPPING_SCRIPT.map((frame, index) => mismatchAfterScripted(vt, log, frame, index));
+}
+
 describe("inline viewport taller than the screen", () => {
 	it.each([true, false])(
 		"leaves exactly the newest rows on screen while streaming (synchronized output %s)",
@@ -139,6 +184,19 @@ describe("inline viewport taller than the screen", () => {
 			const seeds = Array.from({ length: SEED_COUNT }, (_, index) => index + 1);
 			const mismatches = seeds.map(seed => firstMismatch(seed, synchronizedOutput)).filter(report => report);
 			expect(mismatches).toEqual([]);
+		},
+	);
+
+	it("scripts a viewport that is exactly full, then one row over the screen", () => {
+		expect(CLIPPING_SCRIPT[0]!.viewport).toHaveLength(SCREEN_ROWS);
+		expect(CLIPPING_SCRIPT[1]!.viewport).toHaveLength(SCREEN_ROWS + 1);
+		expect(CLIPPING_SCRIPT[2]!.viewport).toHaveLength(SCREEN_ROWS + 1);
+	});
+
+	it.each([true, false])(
+		"shows the exact rows after growing past the screen height, editing while clipped and retiring rows (synchronized output %s)",
+		synchronizedOutput => {
+			expect(scriptedMismatches(synchronizedOutput)).toEqual(CLIPPING_SCRIPT.map(() => undefined));
 		},
 	);
 });
