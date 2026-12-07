@@ -1,0 +1,1 @@
+The network is offline: an earlier web_search in this session could not reach any search backend (DNS lookup or network route failed). Do not call web_search for the next {{ minutes | plural("minute", "minutes") }}; after that it tries the backends again. Continue without web results until then.
