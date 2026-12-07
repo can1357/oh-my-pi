@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the keyless `web/gdelt` news search engine model outside the `web` role defaults
+- Added the keyless `web/gdelt` news search engine model outside the `web` role defaults ([#22077](https://github.com/can1357/oh-my-pi/pull/22077) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

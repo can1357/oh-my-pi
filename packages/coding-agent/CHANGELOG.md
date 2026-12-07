@@ -7,7 +7,7 @@
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)
-- Added the keyless `web/gdelt` search engine for worldwide news through the GDELT DOC 2.0 API (`omp q --model web/gdelt`, or name it in `modelRoles.web`)
+- Added the keyless `web/gdelt` search engine for worldwide news through the GDELT DOC 2.0 API (`omp q --model web/gdelt`, or name it in `modelRoles.web`) ([#22077](https://github.com/can1357/oh-my-pi/pull/22077) by [@Xytronix](https://github.com/Xytronix))
 - Apple Universal Clipboard content pastes its plain text into the composer instead of the staged RTFD path ([#21382](https://github.com/can1357/oh-my-pi/pull/21382) by [@SenCha930511](https://github.com/SenCha930511)).
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
 - Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
