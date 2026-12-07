@@ -10,6 +10,9 @@ provider "vllm" {
 	}
 	default-model "gpt-oss-20b"
 	env "VLLM_API_KEY"
+	// A local engine streams nothing while it loads the model or prefills the
+	// prompt, which can take minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 		// Engine dialect: vLLM ignores top-level `enable_thinking`; thinking and

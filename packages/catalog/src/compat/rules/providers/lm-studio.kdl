@@ -10,4 +10,7 @@ provider "lm-studio" {
 
 	// Replaces the string-only named-tool-choice provider table.
 	supports-named-tool-choice #false
+	// A local engine streams nothing while it loads the model or prefills the
+	// prompt, which can take minutes: no first-event deadline.
+	stream-first-event-timeout-ms 0
 }

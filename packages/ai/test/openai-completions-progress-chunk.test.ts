@@ -68,9 +68,21 @@ describe("resolveOpenAICompat stream idle timeout", () => {
 	});
 
 	it("widens local and loopback idle watchdogs and disables first-event deadlines for local servers", () => {
-		const local = { id: "qwen3-local", provider: "llama.cpp", baseUrl: "http://localhost:8080/v1" };
-		for (const model of [fromGpt4oMini(local), responsesModel(local)]) {
-			expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
+		for (const provider of ["llama.cpp", "lm-studio", "vllm", "ollama"]) {
+			const local = { id: "qwen3-local", provider, baseUrl: "http://localhost:8080/v1" };
+			for (const model of [fromGpt4oMini(local), responsesModel(local)]) {
+				expect(model.compat.streamIdleTimeoutMs).toBe(300_000);
+				expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
+			}
+		}
+		// A custom-named engine deployment (models.yml `type:`) keeps the engine's unbounded first event.
+		const typed = {
+			id: "qwen3-local",
+			provider: "gpu-box",
+			providerType: "vllm",
+			baseUrl: "http://10.0.0.5:8000/v1",
+		};
+		for (const model of [fromGpt4oMini(typed), responsesModel(typed)]) {
 			expect(model.compat.streamFirstEventTimeoutMs).toBe(0);
 		}
 	});

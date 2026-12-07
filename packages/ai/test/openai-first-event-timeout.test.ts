@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, onTestFinished, vi } from "bun:test";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -481,7 +481,7 @@ describe("loopback OpenAI-compatible endpoints", () => {
 		async stall => {
 			let posts = 0;
 			const attempts = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-			using server = Bun.serve({
+			const server = Bun.serve({
 				port: 0,
 				hostname: "127.0.0.1",
 				fetch(request) {
@@ -514,30 +514,34 @@ describe("loopback OpenAI-compatible endpoints", () => {
 				maxTokens: 8192,
 			});
 			const caller = new AbortController();
-			let responses = 0;
 			vi.useFakeTimers();
-			try {
-				const resultPromise = streamOpenAICompletions(model, baseContext(), {
-					...key,
-					signal: caller.signal,
-					providerRetryWait: async () => {},
-					onResponse: () => attempts[responses++]?.resolve(),
-				}).result();
-				for (const attempt of attempts) {
-					await attempt.promise;
-					await drainMicrotasksUntil(() => vi.getTimerCount() > 0, "first-event watchdog was not armed");
-					vi.advanceTimersToNextTimer();
-				}
-				expect(await resultPromise).toMatchObject({
-					stopReason: "error",
-					errorMessage: firstTimeout("OpenAI completions"),
-				});
-				expect(posts).toBe(2);
-			} finally {
-				// A failing run must not leave its request retrying into the next test.
+			// Runs even when the runner times the test out: a stuck run must not leave its request
+			// retrying into the next test, fake timers installed, or the server listening.
+			onTestFinished(() => {
 				caller.abort();
 				vi.useRealTimers();
+				server.stop(true);
+			});
+			let responses = 0;
+			const resultPromise = streamOpenAICompletions(model, baseContext(), {
+				...key,
+				signal: caller.signal,
+				providerRetryWait: async () => {},
+				onResponse: () => attempts[responses++]?.resolve(),
+			}).result();
+			// If the stream ends before the next attempt starts (the timeout was not replayed),
+			// stop waiting and let the assertions below report it.
+			const finished = resultPromise.then(() => "finished" as const);
+			for (const attempt of attempts) {
+				if ((await Promise.race([attempt.promise.then(() => "started" as const), finished])) === "finished") break;
+				await drainMicrotasksUntil(() => vi.getTimerCount() > 0, "first-event watchdog was not armed");
+				vi.advanceTimersToNextTimer();
 			}
+			expect(await resultPromise).toMatchObject({
+				stopReason: "error",
+				errorMessage: firstTimeout("OpenAI completions"),
+			});
+			expect(posts).toBe(2);
 		},
 	);
 });
