@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **Groq** — `packages/coding-agent/src/web/search/providers/groq.ts`
+   - **Groq**: `packages/coding-agent/src/web/search/providers/groq.ts`
       - Availability: credentials for the selected model provider. Groq's GPT-OSS models (`gpt-oss` class) declare this grounding; `browser_search` is not offered on other Groq models.
       - Querying: POST `<model.baseUrl>/chat/completions` with `tools: [{ type: "browser_search" }]`, `tool_choice: "required"`, and `reasoning_effort` from the candidate's thinking level (default `low`, as Groq recommends for browser search). `max_tokens` maps to `max_completion_tokens`; `temperature` passes through.
       - Sources come from `message.executed_tools[].search_results.results` and `browser_results` (pages the model opened), first occurrence of each URL; `num_search_results ?? limit` caps them locally.
