@@ -64,6 +64,7 @@ import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
+import { quotePosixArgumentIfNeeded } from "../utils/shell-quote";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -283,6 +284,8 @@ export interface MCPToolCommandGuidanceMapping extends MountedMCPToolRoute {
 
 export interface MCPCollapsedServerGuidance {
 	readonly serverName: string;
+	/** Shell-quoted `<server>` argument for `o2ctl mcp help`/`o2ctl mcp tools`. */
+	readonly shellArg: string;
 	readonly toolCount: number;
 	readonly sampleTools: readonly string[];
 }
@@ -353,9 +356,25 @@ export function inlinedMcpServerInstructions(
 	const inlined = new Map<string, string>();
 	if (!instructions) return inlined;
 	for (const [server, text] of instructions) {
-		if (!collapsedServerNames.has(server)) inlined.set(server, text);
+		if (text.length > 0 && !collapsedServerNames.has(server)) inlined.set(server, text);
 	}
 	return inlined;
+}
+
+/**
+ * Server instructions that collapsed server-level guidance leaves behind `o2ctl mcp help <server>`,
+ * keyed by server name so mid-session changes or withdrawals can emit a refetch or removal notice.
+ */
+function collapsedMcpServerInstructions(
+	instructions: ReadonlyMap<string, string> | undefined,
+	collapsedServerNames: ReadonlySet<string>,
+): Map<string, string> {
+	const collapsed = new Map<string, string>();
+	if (!instructions) return collapsed;
+	for (const [server, text] of instructions) {
+		if (text.length > 0 && collapsedServerNames.has(server)) collapsed.set(server, text);
+	}
+	return collapsed;
 }
 
 function formatMCPToolCommandGuidanceLabel(label: string): string {
@@ -406,13 +425,14 @@ export function projectMountedMCPToolCommandGuidance(
 		serverRoutes.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 		coveredRoutes.push(...serverRoutes);
 		const sampleTools = serverRoutes.slice(0, MAX_MCP_COLLAPSED_SAMPLE_TOOLS).map(route => route.name);
-		let dataLength = serverName.length;
+		const shellArg = quotePosixArgumentIfNeeded(serverName);
+		let dataLength = shellArg.length;
 		for (const sample of sampleTools) dataLength += sample.length;
 		if (remainingRows === 0 || dataLength > remainingDataLength) {
 			omittedServerCount++;
 			continue;
 		}
-		collapsedServers.push({ serverName, toolCount: serverRoutes.length, sampleTools });
+		collapsedServers.push({ serverName, shellArg, toolCount: serverRoutes.length, sampleTools });
 		remainingRows--;
 		remainingDataLength -= dataLength;
 	}
@@ -504,8 +524,8 @@ interface EvalPreludeNoticeDetails {
 /** Server instructions one hidden {@link MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE} message announced, pointed to, or withdrew. */
 interface McpInstructionsNoticeDetails {
 	announced: Array<{ server: string; instructions: string }>;
-	/** Servers whose instructions the notice left to `o2ctl mcp help <server>`, their tools collapsed by server. */
-	pointed: string[];
+	/** Collapsed servers whose instructions the notice left to `o2ctl mcp help <server>`, with the revision pointed to. */
+	pointed: Array<{ server: string; instructions: string }>;
 	removed: string[];
 }
 
@@ -556,8 +576,8 @@ interface PromptSurface {
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
 	mcpRoutes: string;
-	/** Servers whose instructions the system prompt leaves to `o2ctl mcp help <server>`: their routes collapse. */
-	mcpHelpServers: ReadonlySet<string>;
+	/** Collapsed servers' instructions left behind `o2ctl mcp help <server>` at the last prompt build, by server. */
+	mcpHelpInstructions: ReadonlyMap<string, string>;
 	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
 	securityEnabled: boolean;
 }
@@ -1102,6 +1122,7 @@ export class SessionTools {
 	/** Derives the candidate surface from live state without publishing it. */
 	#derivePromptSurface(): PromptSurface {
 		const projection = this.#mountedMCPGuidance();
+		const liveInstructions = this.#getMcpServerInstructions?.();
 		return {
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
@@ -1116,10 +1137,7 @@ export class SessionTools {
 			),
 			// A copy (the committed snapshot must not follow a source that mutates its map) of the
 			// instructions the prompt inlines: collapsed servers' stay behind `o2ctl mcp help`.
-			mcpInstructions: inlinedMcpServerInstructions(
-				this.#getMcpServerInstructions?.(),
-				projection.collapsedServerNames,
-			),
+			mcpInstructions: inlinedMcpServerInstructions(liveInstructions, projection.collapsedServerNames),
 			// The bounded mounted-MCP projection the route guidance renders.
 			mcpRoutes:
 				JSON.stringify({
@@ -1130,7 +1148,7 @@ export class SessionTools {
 					omittedServerCount: projection.omittedServerCount,
 					hasOmittedMappings: projection.hasOmittedMappings,
 				}) ?? "{}",
-			mcpHelpServers: projection.collapsedServerNames,
+			mcpHelpInstructions: collapsedMcpServerInstructions(liveInstructions, projection.collapsedServerNames),
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 		};
 	}
@@ -2027,7 +2045,9 @@ export class SessionTools {
 					conversationStarted &&
 					(candidate.mcpRoutes !== this.#promptSurface.mcpRoutes ||
 						mcpInstructionsSignature(candidate.mcpInstructions) !==
-							mcpInstructionsSignature(this.#promptSurface.mcpInstructions));
+							mcpInstructionsSignature(this.#promptSurface.mcpInstructions) ||
+						mcpInstructionsSignature(candidate.mcpHelpInstructions) !==
+							mcpInstructionsSignature(this.#promptSurface.mcpHelpInstructions));
 				const baselineSignature =
 					refreshMode === "on-change"
 						? (this.#lastAppliedToolSignature ?? this.#initialToolSignature)
@@ -2538,7 +2558,7 @@ export class SessionTools {
 	 */
 	takeMcpInstructionsNotice(): CustomMessage<McpInstructionsNoticeDetails> | undefined {
 		const known = new Map(this.#promptSurface.mcpInstructions);
-		const knownPointed = new Set(this.#promptSurface.mcpHelpServers);
+		const knownPointed = new Map(this.#promptSurface.mcpHelpInstructions);
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2546,39 +2566,90 @@ export class SessionTools {
 			for (const entry of details.announced) {
 				if (isRecord(entry) && typeof entry.server === "string" && typeof entry.instructions === "string") {
 					known.set(entry.server, entry.instructions);
+					knownPointed.delete(entry.server);
 				}
 			}
 			if (Array.isArray(details.pointed)) {
-				for (const server of details.pointed) {
-					if (typeof server !== "string") continue;
-					known.delete(server);
-					knownPointed.add(server);
+				for (const entry of details.pointed) {
+					if (isRecord(entry) && typeof entry.server === "string" && typeof entry.instructions === "string") {
+						known.delete(entry.server);
+						knownPointed.set(entry.server, entry.instructions);
+					}
 				}
 			}
-			for (const server of details.removed) if (typeof server === "string") known.delete(server);
+			for (const server of details.removed) {
+				if (typeof server !== "string") continue;
+				known.delete(server);
+				knownPointed.delete(server);
+			}
 		}
-		const live = this.#getMcpServerInstructions?.() ?? new Map<string, string>();
+		const rawLive = this.#getMcpServerInstructions?.();
+		const live = new Map<string, string>();
+		if (rawLive) {
+			for (const [server, text] of rawLive) {
+				if (text.length > 0) live.set(server, text);
+			}
+		}
 		const collapsed = this.#mountedMCPGuidance().collapsedServerNames;
 		const announced: McpInstructionsNoticeDetails["announced"] = [];
-		const pointed: Array<{ server: string; superseded: boolean }> = [];
+		const pointed: Array<{
+			server: string;
+			shellArg: string;
+			instructions: string;
+			superseded: boolean;
+			refetch: boolean;
+		}> = [];
 		for (const [server, instructions] of live) {
 			const inline = known.get(server);
 			if (!collapsed.has(server)) {
 				if (inline !== instructions) announced.push({ server, instructions });
 			} else if (inline !== undefined) {
 				// Instructions the model holds inline stay current until they change.
-				if (inline !== instructions) pointed.push({ server, superseded: true });
+				if (inline !== instructions) {
+					pointed.push({
+						server,
+						shellArg: quotePosixArgumentIfNeeded(server),
+						instructions,
+						superseded: true,
+						refetch: false,
+					});
+				}
 			} else if (!knownPointed.has(server)) {
-				pointed.push({ server, superseded: false });
+				pointed.push({
+					server,
+					shellArg: quotePosixArgumentIfNeeded(server),
+					instructions,
+					superseded: false,
+					refetch: false,
+				});
+			} else if (knownPointed.get(server) !== instructions) {
+				pointed.push({
+					server,
+					shellArg: quotePosixArgumentIfNeeded(server),
+					instructions,
+					superseded: false,
+					refetch: true,
+				});
 			}
 		}
-		const removed = [...known.keys()].filter(server => !live.has(server));
+		const removedSet = new Set<string>();
+		for (const server of known.keys()) {
+			if (!live.has(server)) removedSet.add(server);
+		}
+		for (const server of knownPointed.keys()) {
+			if (!live.has(server)) removedSet.add(server);
+		}
+		const removed = [...removedSet];
 		if (announced.length === 0 && pointed.length === 0 && removed.length === 0) return undefined;
 		return {
 			role: "custom",
 			customType: MCP_INSTRUCTIONS_NOTICE_MESSAGE_TYPE,
 			content: prompt.render(mcpInstructionsNoticePrompt, { announced, pointed, removed }),
-			details: { announced, pointed: pointed.map(entry => entry.server), removed },
+			details: {
+				announced,
+				pointed: pointed.map(({ server, instructions }) => ({ server, instructions })),
+				removed,
+			},
 			attribution: "agent",
 			display: false,
 			timestamp: Date.now(),
@@ -3265,7 +3336,7 @@ export class SessionTools {
 			perCallModelAdvertisement: this.#promptSurface.perCallModelAdvertisement,
 			// The roster's tool commands render the committed routes, not the live ones.
 			mcpRoutes: this.#promptSurface.mcpRoutes,
-			mcpHelpServers: this.#promptSurface.mcpHelpServers,
+			mcpHelpInstructions: this.#promptSurface.mcpHelpInstructions,
 		};
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
 			rebuildSystemPrompt(roster.toolNames, roster.tools, roster.toolCommands),

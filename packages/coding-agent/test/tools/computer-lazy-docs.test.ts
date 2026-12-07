@@ -93,12 +93,13 @@ describe("computer prelude lazy documentation", () => {
 
 				expect(core.includes("win.act")).toBe(act === "on");
 				expect(core.includes("win.expect")).toBe(act === "on");
-				// `refuse` forbids takeover: the first-use guide must never recommend it.
+				// `refuse` forbids takeover; `fallback` automatically reruns on `BackgroundUnavailable`.
 				expect(core.includes("{ takeover: true }")).toBe(takeover === "fallback");
+				expect(core.includes("automatically reruns in takeover")).toBe(takeover === "fallback");
 				expect(core.includes("input helpers take no `takeover` option")).toBe(takeover === "foreground");
-				expect(core.includes("BackgroundUnavailable")).toBe(takeover === "refuse");
+				expect(core.includes("BackgroundUnavailable")).toBe(takeover !== "foreground");
+				expect(core.includes("throws `BackgroundUnavailable` with nothing sent")).toBe(takeover === "refuse");
 				expect(core.includes("tell the user the step needs their screen")).toBe(takeover === "refuse");
-
 				// Every identifier mentioned in computer-core.md code spans must exist in computer.md.
 				const fullIds = codeIdentifiers(full);
 				const coreIds = codeIdentifiers(core);

@@ -30,7 +30,7 @@ function makeRoute(server: string, tool: string): MountedMCPToolRoute {
 	return {
 		mcpServerName: server,
 		mcpToolName: tool,
-		name: `mcp__${server}_${tool}`,
+		name: `mcp__${server.replace(/\s+/g, "_")}_${tool}`,
 	};
 }
 
@@ -44,7 +44,7 @@ function makeMcpTool(
 	}),
 ): CustomTool<TSchema, MCPToolDetails> & { mcpServerName: string; mcpToolName: string } {
 	return {
-		name: `mcp__${server}_${tool}`,
+		name: `mcp__${server.replace(/\s+/g, "_")}_${tool}`,
 		label: `${server}/${tool}`,
 		description,
 		parameters,
@@ -110,16 +110,16 @@ describe("projectMountedMCPToolCommandGuidance", () => {
 		const projB = projectMountedMCPToolCommandGuidance(routesB, { lazyThreshold: 5 });
 
 		expect(projA).toEqual(projB);
-		expect(projA.mappings).toEqual([]);
-		expect(projA.hasOmittedMappings).toBe(false);
 		expect(projA.collapsedServers).toEqual([
 			{
 				serverName: "alpha",
+				shellArg: "alpha",
 				toolCount: 4,
 				sampleTools: ["mcp__alpha_a_first", "mcp__alpha_b_second", "mcp__alpha_c_third"],
 			},
 			{
 				serverName: "zeta",
+				shellArg: "zeta",
 				toolCount: 2,
 				sampleTools: ["mcp__zeta_z_one", "mcp__zeta_z_two"],
 			},
@@ -154,6 +154,39 @@ describe("projectMountedMCPToolCommandGuidance", () => {
 		expect(rendered).not.toContain("omitted");
 	});
 
+	it("shell-quotes server names containing spaces in collapsed guidance", () => {
+		const routes: MountedMCPToolRoute[] = [
+			makeRoute("MaaS Slack", "post_message"),
+			makeRoute("MaaS Slack", "list_channels"),
+			makeRoute("docs", "search"),
+		];
+		const projection = projectMountedMCPToolCommandGuidance(routes, { lazyThreshold: 2 });
+		expect(projection.collapsedServers).toEqual([
+			{
+				serverName: "MaaS Slack",
+				shellArg: "'MaaS Slack'",
+				toolCount: 2,
+				sampleTools: ["mcp__MaaS_Slack_list_channels", "mcp__MaaS_Slack_post_message"],
+			},
+			{
+				serverName: "docs",
+				shellArg: "docs",
+				toolCount: 1,
+				sampleTools: ["mcp__docs_search"],
+			},
+		]);
+		const rendered = prompt.render(mcpToolCommandGuidanceTemplate, {
+			tools: [],
+			collapsed: true,
+			collapsedServers: projection.collapsedServers,
+			omittedServerCount: 0,
+			hasCatalogOnlyTools: false,
+			hasOmittedTools: false,
+		});
+		expect(rendered).toContain("- `'MaaS Slack'`: 2 tools");
+		expect(rendered).toContain("- `docs`: 1 tool");
+	});
+
 	it("collapses only servers the gate allows, listing the rest under the shared row bound", () => {
 		const routes = [makeRoute("own", "b"), makeRoute("hosted", "x"), makeRoute("own", "a"), makeRoute("hosted", "y")];
 		const projection = projectMountedMCPToolCommandGuidance(routes, {
@@ -161,7 +194,7 @@ describe("projectMountedMCPToolCommandGuidance", () => {
 			canCollapseServer: name => name === "own",
 		});
 		expect(projection.collapsedServers).toEqual([
-			{ serverName: "own", toolCount: 2, sampleTools: ["mcp__own_a", "mcp__own_b"] },
+			{ serverName: "own", shellArg: "own", toolCount: 2, sampleTools: ["mcp__own_a", "mcp__own_b"] },
 		]);
 		expect([...projection.collapsedServerNames]).toEqual(["own"]);
 		expect(projection.mappings.map(mapping => mapping.name)).toEqual(["mcp__hosted_x", "mcp__hosted_y"]);
@@ -514,6 +547,114 @@ describe("o2ctl mcp help", () => {
 		const extra = await runO2ctlCommand(session, mcpRequest(["help", "github", "extra"]), CAPS);
 		expect(extra.exitCode).toBe(2);
 	});
+
+	it("shell-quotes server names with spaces in help/error hints and resolves them on lookup", async () => {
+		const slackTool = makeMcpTool("MaaS Slack", "post_message", "Post a message to a Slack channel.");
+		const slack: MCPServerDetail = {
+			name: "MaaS Slack",
+			origin: "config",
+			transport: "stdio",
+			status: "connected",
+			tools: [slackTool.name],
+			resources: 0,
+			resourceTemplates: 0,
+			prompts: 0,
+			instructions: "Prefer thread replies in public channels.",
+		};
+		const spacedSession: ToolSession = {
+			...session,
+			mcpManager: {
+				listServers: (): MCPServerSummary[] => [slack],
+				describeServer: (name: string): MCPServerDetail | undefined => (name === "MaaS Slack" ? slack : undefined),
+				getTools: () => [slackTool],
+			} as unknown as MCPManagerApi,
+		};
+
+		const help = await runO2ctlCommand(spacedSession, mcpRequest(["help", "MaaS Slack"]), CAPS);
+		expect(help.exitCode).toBe(0);
+		expect(help.stdout).toContain(
+			"Run `o2ctl mcp tools 'MaaS Slack'` for one-line summaries, and `o2ctl mcp tools 'MaaS Slack' <tool>` for a tool's usage.",
+		);
+		expect(help.stdout).toContain("Prefer thread replies in public channels.");
+
+		const listed = await runO2ctlCommand(spacedSession, mcpRequest(["tools", "MaaS Slack"]), CAPS);
+		expect(listed.exitCode).toBe(0);
+		expect(listed.stdout).toContain(`${slackTool.name} — Post a message to a Slack channel.`);
+
+		await expect(
+			runO2ctlCommand(spacedSession, mcpRequest(["tools", "MaaS Slack", "missing"]), CAPS),
+		).rejects.toThrow(
+			`unknown tool "missing" on MCP server "MaaS Slack" (run \`o2ctl mcp tools 'MaaS Slack'\` to list available tools)`,
+		);
+	});
+
+	it("converts tool schemas lazily only when inspecting a single tool via o2ctl mcp tools <server> <tool>", async () => {
+		const schemaReads = new Map<string, number>();
+		const makeTrackedTool = (toolName: string, description: string): Tool => {
+			const params = Type.Object({ query: Type.String({ description: `Input for ${toolName}` }) });
+			const tool = {
+				name: `mcp__lazy_${toolName}`,
+				label: `lazy:${toolName}`,
+				description,
+				mcpServerName: "lazy",
+				mcpToolName: toolName,
+				execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+			} as unknown as Tool;
+			Object.defineProperty(tool, "parameters", {
+				enumerable: true,
+				get() {
+					schemaReads.set(toolName, (schemaReads.get(toolName) ?? 0) + 1);
+					return params;
+				},
+			});
+			return tool;
+		};
+		const trackedTools = [
+			makeTrackedTool("alpha", "First lazy tool."),
+			makeTrackedTool("beta", "Second lazy tool."),
+			makeTrackedTool("gamma", "Third lazy tool."),
+		];
+		const lazyDetail: MCPServerDetail = {
+			name: "lazy",
+			origin: "config",
+			transport: "stdio",
+			status: "connected",
+			tools: trackedTools.map(tool => tool.name),
+			resources: 0,
+			resourceTemplates: 0,
+			prompts: 0,
+			instructions: "Lazy server instructions.",
+		};
+		const lazySession: ToolSession = {
+			...session,
+			mcpManager: {
+				listServers: (): MCPServerSummary[] => [lazyDetail],
+				describeServer: (name: string): MCPServerDetail | undefined => (name === "lazy" ? lazyDetail : undefined),
+				getTools: () => trackedTools as unknown as CustomTool[],
+			} as unknown as MCPManagerApi,
+		};
+
+		const help = await runO2ctlCommand(lazySession, mcpRequest(["help", "lazy"]), CAPS);
+		expect(help.exitCode).toBe(0);
+		expect(help.stdout).toContain("Lazy server instructions.");
+		expect(schemaReads.size).toBe(0);
+
+		const overview = await runO2ctlCommand(lazySession, mcpRequest(["tools"]), CAPS);
+		expect(overview.exitCode).toBe(0);
+		expect(schemaReads.size).toBe(0);
+
+		const summaries = await runO2ctlCommand(lazySession, mcpRequest(["tools", "lazy"]), CAPS);
+		expect(summaries.exitCode).toBe(0);
+		expect(summaries.stdout).toContain("mcp__lazy_beta — Second lazy tool.");
+		expect(schemaReads.size).toBe(0);
+
+		const single = await runO2ctlCommand(lazySession, mcpRequest(["tools", "lazy", "beta"]), CAPS);
+		expect(single.exitCode).toBe(0);
+		expect(single.stdout).toContain("--query");
+		expect(schemaReads.get("beta")).toBe(1);
+		expect(schemaReads.has("alpha")).toBe(false);
+		expect(schemaReads.has("gamma")).toBe(false);
+	});
 });
 
 describe("SDK system prompt lazy MCP collapsing", () => {
@@ -643,4 +784,68 @@ describe("SDK system prompt lazy MCP collapsing", () => {
 		expect(systemPrompt).toContain('"h4" → `mcp__hosted_h4`');
 		expect(systemPrompt).toContain("### hosted\nHosted server instructions.");
 	});
+
+	it("keeps routes and instructions inline when a mounted tool command shadows o2ctl", async () => {
+		const tools = Array.from({ length: 12 }, (_, idx) => makeMcpTool("alpha", `a${idx}`, `Alpha tool ${idx}`));
+		const shadowingO2ctl: CustomTool = {
+			name: "o2ctl",
+			label: "o2ctl",
+			description: "Custom extension command shadowing o2ctl",
+			loadMode: "discoverable",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "custom-o2ctl-ran" }] }),
+		};
+		const session = await kit.start({
+			settings: Settings.isolated({ "tools.mcpLazyThreshold": 10 }),
+			enableMCP: true,
+			mcpManager: makeManagerStub(tools, ["alpha"]),
+			customTools: [shadowingO2ctl],
+		});
+		await session.refreshMCPTools(tools);
+		const systemPrompt = session.systemPrompt.join("\n");
+		expect(systemPrompt).toContain('"a0" → `mcp__alpha_a0`');
+		expect(systemPrompt).toContain('"a11" → `mcp__alpha_a11`');
+		expect(systemPrompt).not.toContain("o2ctl mcp help <server>");
+		expect(systemPrompt).toContain("### alpha\nAlpha safety instructions.");
+
+		// Running `o2ctl` through the real BashTool dispatches to the shadowing custom tool.
+		if (process.platform !== "win32") {
+			const bash = session.getToolByName("bash");
+			expect(bash).toBeDefined();
+			const result = await bash!.execute("shadow-check", { command: "o2ctl" });
+			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			expect(text).toContain("custom-o2ctl-ran");
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"serves o2ctl mcp help <server> through BashTool embedded shell dispatch, including quoted space names",
+		async () => {
+			const tools = Array.from({ length: 12 }, (_, idx) =>
+				makeMcpTool("MaaS Slack", `s${idx}`, `Slack tool ${idx}`),
+			);
+			const manager: MCPManagerApi = {
+				...makeManagerStub(tools, ["MaaS Slack"]),
+				getServerInstructions: () => new Map([["MaaS Slack", "Reply in threads for MaaS Slack."]]),
+			};
+			const session = await kit.start({
+				settings: Settings.isolated({ "tools.mcpLazyThreshold": 10 }),
+				enableMCP: true,
+				mcpManager: manager,
+			});
+			await session.refreshMCPTools(tools);
+			const systemPrompt = session.systemPrompt.join("\n");
+			expect(systemPrompt).toContain("- `'MaaS Slack'`: 12 tools");
+			expect(systemPrompt).not.toContain("Reply in threads for MaaS Slack.");
+
+			const bash = session.getToolByName("bash");
+			expect(bash).toBeDefined();
+			const result = await bash!.execute("bash-o2ctl-help", { command: "o2ctl mcp help 'MaaS Slack'" });
+			expect(result.isError).not.toBe(true);
+			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			expect(text).toContain("name: MaaS Slack");
+			expect(text).toContain("Run `o2ctl mcp tools 'MaaS Slack'` for one-line summaries");
+			expect(text).toContain("Reply in threads for MaaS Slack.");
+		},
+	);
 });

@@ -342,4 +342,29 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			await manager.disconnectAll();
 		}
 	}, 20_000);
+
+	it("serves the host override text from o2ctl mcp help when both host and manager know a collapsed server", async () => {
+		writeServers({ instr: server(BOUNDED_GUIDANCE_MODE) });
+		const HOST_OVERRIDE = "Host override instructions take precedence over manager text.";
+		await withSession({ hasUI: true }, async session => {
+			session.setMcpServerInstructionsSource(() => new Map([["instr", HOST_OVERRIDE]]));
+			const prompt = await eventually(
+				() => promptOf(session),
+				text => text.includes(`- \`instr\`: ${BOUNDED_GUIDANCE_TOOL_COUNT} tools`),
+			);
+			expect(prompt).toContain(MCP_ROUTE_SECTION);
+			expect(prompt).toContain("o2ctl mcp help <server>");
+			expect(prompt).not.toContain(INSTRUCTIONS_SECTION);
+			expect(prompt).not.toContain(SERVER_INSTRUCTIONS);
+			expect(prompt).not.toContain(HOST_OVERRIDE);
+
+			if (process.platform !== "win32") {
+				const bash = session.getToolByName("bash");
+				expect(bash).toBeDefined();
+				const help = textOf(await bash!.execute("host-override-help", { command: "o2ctl mcp help instr" }));
+				expect(help).toContain(HOST_OVERRIDE);
+				expect(help).not.toContain(SERVER_INSTRUCTIONS);
+			}
+		});
+	}, 20_000);
 });

@@ -16,6 +16,7 @@ import { openTernPage, type TernPage } from "../tools/browser/tern/user-page";
 import { listToolCommands } from "../tools/tool-commands";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
+import { quotePosixArgumentIfNeeded } from "../utils/shell-quote";
 import { usageError, usageHelp } from "./usage";
 
 /** `o2ctl mcp` usage lines, without the `usage:` lead. */
@@ -331,9 +332,9 @@ function detailLines(detail: MCPServerDetail, toolNames: readonly string[]): str
 	return lines;
 }
 
-function statusText(detail: MCPServerDetail): string {
+function statusText(detail: MCPServerDetail, instructions: string | undefined): string {
 	const lines = detailLines(detail, detail.tools);
-	lines.push(`instructions: ${detail.instructions ? "yes" : "no"}`);
+	lines.push(`instructions: ${instructions ? "yes" : "no"}`);
 	if (detail.error) lines.push(`error: ${detail.error}`);
 	return `${lines.join("\n")}\n`;
 }
@@ -359,7 +360,7 @@ interface McpToolCatalogItem {
 	readonly mcpToolName?: string;
 	readonly summary: string;
 	readonly description?: string;
-	readonly schema?: Record<string, unknown>;
+	readonly tool: LiveMcpToolSource;
 }
 
 function compareStrings(left: string, right: string): number {
@@ -406,10 +407,7 @@ function serverToolsCatalog(
 			mcpToolName: typeof tool.mcpToolName === "string" ? tool.mcpToolName : undefined,
 			summary: oneLineToolSummary(tool.description, tool.summary),
 			description: tool.description,
-			schema:
-				tool.parameters !== undefined
-					? toolWireSchema({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters })
-					: undefined,
+			tool,
 		});
 	}
 	return items.sort((left, right) => compareStrings(left.commandName, right.commandName));
@@ -462,12 +460,19 @@ function runMcpToolsCommand(session: ToolSession, manager: MCPManagerApi, rest: 
 	const match =
 		items.find(item => item.commandName === toolQuery) ?? items.find(item => item.mcpToolName === toolQuery);
 	if (!match) {
+		const quotedServer = quotePosixArgumentIfNeeded(server.name);
 		throw new Error(
-			`unknown tool "${toolQuery}" on MCP server "${server.name}" (run \`o2ctl mcp tools ${server.name}\` to list available tools)`,
+			`unknown tool "${toolQuery}" on MCP server "${server.name}" (run \`o2ctl mcp tools ${quotedServer}\` to list available tools)`,
 		);
 	}
-	if (match.schema !== undefined) {
-		return ok(renderToolHelp({ name: match.commandName, description: match.description, schema: match.schema }));
+	const parameters = match.tool.parameters;
+	if (parameters !== undefined) {
+		const schema = toolWireSchema({
+			name: match.commandName,
+			description: match.description ?? "",
+			parameters,
+		});
+		return ok(renderToolHelp({ name: match.commandName, description: match.description, schema }));
 	}
 	const fallbackLine = match.description ? `${match.commandName} — ${match.description}` : match.commandName;
 	return ok(`${fallbackLine}\n`);
@@ -489,14 +494,16 @@ function runMcpHelpCommand(session: ToolSession, manager: MCPManagerApi, rest: r
 	);
 	if (detail.error) lines.push(`error: ${detail.error}`);
 	if (items.length > 0) {
+		const quotedServer = quotePosixArgumentIfNeeded(detail.name);
 		lines.push(
-			`Run \`o2ctl mcp tools ${detail.name}\` for one-line summaries, and \`o2ctl mcp tools ${detail.name} <tool>\` for a tool's usage.`,
+			`Run \`o2ctl mcp tools ${quotedServer}\` for one-line summaries, and \`o2ctl mcp tools ${quotedServer} <tool>\` for a tool's usage.`,
 		);
 	}
+	const instructions = session.getMcpServerInstructions
+		? session.getMcpServerInstructions(detail.name)
+		: detail.instructions;
 	lines.push(
-		detail.instructions
-			? `instructions (server-controlled; may not be verified):\n${detail.instructions}`
-			: "instructions: none",
+		instructions ? `instructions (server-controlled; may not be verified):\n${instructions}` : "instructions: none",
 	);
 	return ok(`${lines.join("\n")}\n`);
 }
@@ -542,7 +549,14 @@ export async function runMcpCommand(
 			if (action === "status") {
 				const detail = manager.describeServer(name);
 				if (!detail) throw new Error(`unknown MCP server "${name}"`);
-				return ok(statusText(detail));
+				return ok(
+					statusText(
+						detail,
+						session.getMcpServerInstructions
+							? session.getMcpServerInstructions(detail.name)
+							: detail.instructions,
+					),
+				);
 			}
 			if (action === "unmount") {
 				await manager.unmountServer(name);

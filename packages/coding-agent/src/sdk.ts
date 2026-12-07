@@ -126,6 +126,7 @@ import {
 } from "./extensibility/custom-commands";
 import { createAnnotationsAPI } from "./extensibility/custom-commands/bundled/annotate/api";
 import { discoverCustomToolPaths, loadCustomTools, type ToolPathWithSource } from "./extensibility/custom-tools";
+import { toolCommandNames } from "./exec/tool-command-host";
 import type {
 	CustomTool,
 	CustomToolContext,
@@ -207,6 +208,7 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
+import { isO2ctlMcpAvailable } from "./o2ctl";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
@@ -4669,16 +4671,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const own = mcpManager?.getServerInstructions();
 			const hosted = hostMcpServerInstructions?.();
 			if (!hosted || hosted.size === 0) return own;
-			if (!own || own.size === 0) return hosted;
-			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
+			const merged = new Map<string, string>(own ?? undefined);
+			for (const [name, text] of hosted) {
+				if (text.length > 0) merged.set(name, text);
+				else merged.delete(name);
+			}
+			if (merged.size === 0) return undefined;
+			return new Map([...merged].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
+		};
+		toolSession.getMcpServerInstructions = (serverName: string): string | undefined => {
+			const hosted = hostMcpServerInstructions?.();
+			if (hosted?.has(serverName)) return hosted.get(serverName) || undefined;
+			const own = mcpManager?.getServerInstructions();
+			if (own?.has(serverName)) return own.get(serverName) || undefined;
+			return toolSession.mcpManager?.describeServer(serverName)?.instructions;
 		};
 		/**
 		 * Whether `o2ctl mcp help <server>` can serve `serverName`: the bash tool serves `o2ctl mcp`
-		 * (its gate) and the session's own manager knows the server. Servers a host supplies from
-		 * elsewhere keep their tools listed and their instructions inline.
+		 * (MCP enabled, bash active, `o2ctl` not shadowed by a mounted command) and the session's own
+		 * manager knows the server. Servers a host supplies from elsewhere keep their tools listed and
+		 * their instructions inline.
 		 */
+		const canInspectMcpServerFor = (
+			serverName: string,
+			bashActive: boolean,
+			mountedCommandNames: Iterable<string>,
+		): boolean =>
+			bashActive &&
+			isO2ctlMcpAvailable(
+				toolSession.mcpManager !== undefined && toolSession.enableMCP !== false,
+				mountedCommandNames,
+			) &&
+			toolSession.mcpManager?.describeServer(serverName) !== undefined;
 		const canInspectMcpServer = (serverName: string): boolean =>
-			toolSession.enableMCP !== false && toolSession.mcpManager?.describeServer(serverName) !== undefined;
+			canInspectMcpServerFor(serverName, toolSession.isToolActive?.("bash") ?? true, toolCommandNames(toolSession));
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -4805,9 +4831,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						cfgToolsCommandInline.get(settings),
 					)
 				: undefined;
+			const canInspectForPrompt = (serverName: string): boolean =>
+				canInspectMcpServerFor(
+					serverName,
+					toolNames.includes("bash"),
+					toolCommands ? toolCommands.mountedNames : [],
+				);
 			const projection = projectMountedMCPToolCommandGuidance(
 				toolCommands ? collectMountedMCPToolRoutes(listToolCommands(toolCommands)) : [],
-				mcpToolCommandGuidanceOptions(settings, canInspectMcpServer),
+				mcpToolCommandGuidanceOptions(settings, canInspectForPrompt),
 			);
 			const isCollapsed = projection.collapsedServerNames.size > 0;
 			const routedCatalogNames = new Set(

@@ -30,7 +30,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - The user's `computer.takeover` setting refuses takeover: every input call stays in the background without moving the user's pointer or activating the target. A call with no background route throws `BackgroundUnavailable` with nothing sent, and taking over, `raise()`, activating opens, `computer.control.acquire` and desktop-root input are refused too.
   - When a screenshot proves background input did nothing, use AX (`el.press()`, `el.setValue()`) or `win.menu.select` instead; when no background route can do it, tell the user the step needs their screen.
 {% else %}
-  - Window input runs in the background without moving the user's pointer or activating the target, with or without `computer.control.acquire({reason})`.
+  - Window input runs in the background without moving the user's pointer or activating the target, with or without `computer.control.acquire({reason})`; in fallback mode, an input whose background route returns `BackgroundUnavailable` automatically reruns in takeover and restores focus afterward.
   - Pass `{ takeover: true }` only when a screenshot proves a background call did nothing and AX cannot do it.
 {% endif %}
   - NEVER call `raise()` or `apps.open(…, { activate: true })` to make input work; launching and window input work in the background. Verify UI changes with fresh AX or a screenshot.

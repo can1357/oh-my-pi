@@ -472,6 +472,12 @@ export interface ToolSession {
 	mcpToolScope?: MCPToolScope;
 	/** Brings this session's MCP tools up to its shared manager's current view; set for sessions following a manager they do not own (the owner is refreshed by the manager itself). */
 	syncMCPTools?: () => Promise<void>;
+	/**
+	 * Effective instructions for a named MCP server (host override taking precedence over
+	 * {@link mcpManager}, matching system-prompt and notice delivery). Unset outside SDK
+	 * sessions, where `o2ctl mcp help` falls back to `mcpManager.describeServer()`.
+	 */
+	getMcpServerInstructions?: (serverName: string) => string | undefined;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
 	localProtocolOptions?: LocalProtocolOptions;
 	/** Settings instance for passing to subagents */
