@@ -801,29 +801,26 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const session = await open({
 			extensions: [
 				pi => {
-					for (const name of ["stalled_registration_tool", "recovered_registration_tool"]) {
-						pi.on("session_start", async () => {
-							await Promise.resolve();
-							pi.registerTool(def(name, { loadMode: "essential" }));
-						});
-					}
+					const names = ["stalled_registration_tool", "recovered_registration_tool"];
+					// Register synchronously so the stalled tool is always inside the 10ms handler's scope.
+					pi.on("session_start", () => {
+						const name = names.shift();
+						if (name) pi.registerTool(def(name, { loadMode: "essential" }));
+					});
 				},
 			],
 		});
 		stallFirstPresentation(session);
 		const errors: string[] = [];
-		cleanups.push(
-			runnerOf(session).onError(error => {
-				errors.push(error.error);
-				// The 10ms budget only reaps the stalled first handler; handlers run sequentially and
-				// read the budget per handler, so restoring it keeps load from timing out the recovery.
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
-			}),
-		);
+		cleanups.push(runnerOf(session).onError(error => errors.push(error.error)));
+		// The runner reads the budget once per emission, so only the stalled emission runs under 10ms;
+		// the recovering registration is a later emission under the default budget.
 		testSetExtensionHandlerTimeoutMs(10);
 		await emitStart(session);
+		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+		await emitStart(session);
 
-		expect(errors).toContain("handler timed out after 10ms");
+		expect(errors.filter(error => error.includes("timed out"))).toEqual(["handler timed out after 10ms"]);
 		expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
 		expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
 	});

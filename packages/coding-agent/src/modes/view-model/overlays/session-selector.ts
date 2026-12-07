@@ -1,3 +1,5 @@
+import type { SessionForkTrigger } from "../../../session/session-entries";
+import type { ConversationNode } from "../../../session/conversation-tree";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
@@ -15,8 +17,18 @@ export interface SessionSelectorEntry {
 	firstMessage: string;
 	allMessagesText: string;
 	status?: SessionSelectorStatus;
+	/** `provider/model` of the session's last assistant reply; absent when it is not known. */
+	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
+	/** What created this session from its parent; absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation. */
+	branchOf?: string;
+	/** One-line excerpt of the session's last prompt, when the listing read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the reply to that prompt, when it has one. */
+	lastReply?: string;
 }
 
 /**
@@ -30,6 +42,9 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 	complete?: Promise<T[]>;
 }
 
+/** Reads a fork family's conversation tree from its sessions' paths, root first (see `readFamilyTree`). */
+export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<ConversationNode | undefined>;
+
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
 
@@ -40,6 +55,7 @@ function sessionSearchText(session: SessionSelectorEntry): string {
 		session.cwd ?? "",
 		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
+		session.model ?? "",
 		session.path,
 	];
 	return parts.filter(Boolean).join(" ");
@@ -220,54 +236,4 @@ export class SessionSearch<T extends SessionSelectorEntry> {
 		}
 		return result;
 	}
-}
-
-export interface SessionSelectorOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
-	onDelete?: (session: T) => Promise<boolean>;
-	/**
-	 * Rename the selected session to a user-supplied title; resolve with the
-	 * title as stored (the session canonicalizes it) or null when the rename
-	 * did not happen.
-	 */
-	onRename?: (session: T, title: string) => Promise<string | null>;
-	/** Persist the selected session's pin state (pin keys / the picker's Pin action). */
-	onSetPinned?: (session: T, pinned: boolean) => Promise<void>;
-	historyMatcher?: SessionHistoryMatcher;
-	/**
-	 * Complete folder listing when the constructor's `sessions` are a
-	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
-	 */
-	completeSessions?: Promise<T[]>;
-	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
-	loadAllSessions?: () => Promise<SessionListing<T>>;
-	/** Preloaded all-projects listing; cached so the first Tab toggle is instant. */
-	allSessions?: SessionListing<T>;
-	/** Picker heading; defaults to "Resume Session". */
-	title?: string;
-	/** Fixed scope label, or false to omit the scope suffix. */
-	scopeLabel?: string | false;
-	/** Group even a single-scope listing by project, e.g. an import picker. */
-	showCwd?: boolean;
-	/**
-	 * Reads the live terminal height so the visible window fits the viewport.
-	 * Omitted only in tests; defaults to a conservative 24 rows.
-	 */
-	getTerminalRows?: () => number;
-	/**
-	 * Fill the whole viewport and pin the footer (hint + bottom border) to the
-	 * last rows, so the footer stops drifting as the list window changes height.
-	 * Set by the standalone `--resume` picker (fullscreen alternate screen); the
-	 * in-editor selector leaves it off and renders compactly.
-	 */
-	fillHeight?: boolean;
-	/** Set of pinned session ids to display with a pin indicator. */
-	pinnedIds?: ReadonlySet<string>;
-	/** Path of the live session, or a getter so detach/newSession stays accurate. */
-	currentSessionPath?: string | (() => string | undefined);
-	/**
-	 * The picker is the whole program (`omp --resume`): the native picker
-	 * fills the screen surface (`size:"screen"`) instead of floating as a
-	 * sheet over the transcript.
-	 */
-	standalone?: boolean;
 }

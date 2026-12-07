@@ -7,52 +7,106 @@
  * a command (untraced, or with the run's trace: what runs now, loop
  * iterations, the values it bound) and threads the run's output in.
  */
+import { setImmediate } from "node:timers/promises";
 import { RunTrace } from "@oh-my-pi/pi-natives";
+import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ShellTrace, ShellVizPreferences, ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { Semaphore } from "../../task/parallel";
 import {
-	defaultShellVizPreferences,
+	attachedShellVisualization,
+	decodeShellPresentation,
 	readShellPresentation,
-	type ShellVisualizationSource,
-	shellVisualization,
+	restoreShellVisualization,
+	shellPresentationOptions,
 } from "../../tools/shell-viz";
 
-interface PresentOptions {
-	/** The command's args are still arriving: its unfinished end draws as it will continue. */
-	readonly streaming?: boolean;
-	/** The result text, replacing the engine's own capture. */
-	readonly output?: string;
-	readonly preferences?: ShellVizPreferences;
+/** A frame's semantic data, or null while native work is pending. */
+export type ShellFrame = ShellVizPresentation | null | undefined;
+
+const kFrame = Symbol("shellViz.frame");
+interface CachedFrame {
+	readonly key: string;
+	readonly revision: number | undefined;
+	readonly read: Accessor<ShellFrame>;
+}
+type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
+
+// A history rebuild can request many cards at once. Leave room for other native work.
+const frameSlots = new Semaphore(2);
+
+function unavailable(error: unknown): undefined {
+	logger.warn("Shell visualization unavailable; showing the plain command", {
+		error: error instanceof Error ? error.message : String(error),
+	});
+	return undefined;
 }
 
-function present(
-	source: () => ShellVisualizationSource | undefined,
-	snapshot: ShellTrace | undefined,
-	options: PresentOptions,
+/** Present the command before its run has produced a trace. */
+export function presentShellScript(
+	script: string,
+	preferences: ShellVizPreferences,
+	streaming: boolean,
 ): ShellVizPresentation | undefined {
 	try {
-		const visualization = source();
-		if (!visualization) return undefined;
-		const preferences = options.preferences ?? defaultShellVizPreferences();
-		return readShellPresentation(visualization, preferences, snapshot, options.output, options.streaming);
+		return readShellPresentation(new RunTrace(script), preferences, undefined, undefined, streaming);
 	} catch (error) {
-		logger.warn("Shell visualization unavailable; showing the plain command", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return undefined;
+		return unavailable(error);
 	}
 }
 
-/** The engine's presentation of `script` before it has a trace. Undefined when the engine refuses it. */
-export function presentShellScript(script: string, options: PresentOptions): ShellVizPresentation | undefined {
-	return present(() => new RunTrace(script), undefined, options);
-}
-
 /**
- * The engine's presentation of a traced run: the live run a snapshot is bound
- * to, else the restored snapshot. Undefined when the engine rejects the
- * snapshot; the card then shows the plain command, as with visualization off.
+ * Present a live run or a stored trace. Output is attached by the caller so an
+ * output-only result need not reduce the journal or re-render its source.
+ * `live` is the run the caller holds for `trace`: the trace's own binding is
+ * weak, so a caller that must keep presenting the run keeps it. `polled`: its
+ * executor may still poll the run (a streaming result, a running job's frame).
  */
-export function presentShellTrace(trace: ShellTrace, options: PresentOptions): ShellVizPresentation | undefined {
-	return present(() => shellVisualization(trace), trace, options);
+export function presentShellTrace(
+	trace: ShellTrace,
+	preferences: ShellVizPreferences,
+	polled: boolean,
+	live: RunTrace | undefined = attachedShellVisualization(trace),
+): ShellFrame {
+	const owner: FrameOwner = live ?? trace;
+	const revision = live?.version();
+	const options = shellPresentationOptions(preferences, trace, true);
+	const key = JSON.stringify(options);
+	const cached = owner[kFrame];
+	if (cached?.key === key && cached.revision === revision) return cached.read();
+
+	// An actively polled RunTrace shares its lock with snapshot(). Do not leave
+	// work holding that lock across ticks; a finished or restored run can render off-thread.
+	let read: Accessor<ShellFrame>;
+	if (live && polled) {
+		let frame: ShellFrame;
+		try {
+			frame = decodeShellPresentation(live.present(options));
+		} catch (error) {
+			frame = unavailable(error);
+		}
+		read = () => frame;
+	} else {
+		const frame = signal<ShellFrame>(null);
+		const render = async (): Promise<ShellVizPresentation | undefined> => {
+			await frameSlots.acquire();
+			try {
+				// Neither archive serialization nor native rendering is on the paint stack.
+				await setImmediate();
+				const source = live ?? (await restoreShellVisualization(trace));
+				return source && decodeShellPresentation(await source.presentAsync(options));
+			} catch (error) {
+				return unavailable(error);
+			} finally {
+				frameSlots.release();
+			}
+		};
+		void render().then(frame.set);
+		read = frame;
+	}
+
+	const next = { key, revision, read };
+	if (cached) owner[kFrame] = next;
+	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
+	return read();
 }

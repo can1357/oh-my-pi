@@ -4,11 +4,10 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
-	isQueuedMessageList,
 	queueShorthandMarks,
 	splitQueuedMessages,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
-import { createInputContext, pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
 const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : undefined), hasHandlers: () => false };
@@ -29,7 +28,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
-	const submit = (text: string) => t.editor.onSubmit?.(text);
+	const submit = (text: string) => submitDraft(t.editor, text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
 	return { ...t, onInput, sessionManager, submit, texts };
 }
@@ -42,7 +41,7 @@ describe("input controller — slash command history (#3148)", () => {
 		await t.submit("/mcp add srv --url http://x --token sk-secret123");
 		// The secret-bearing command still executes.
 		expect(t.ctx.handleMCPCommand).toHaveBeenCalledWith("/mcp add srv --url http://x --token sk-secret123");
-		expect(t.addToHistory.mock.calls).toEqual([["/hotkeys"], ["/mcp list"]]);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toEqual(["/hotkeys", "/mcp list"]);
 	});
 
 	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
@@ -52,8 +51,11 @@ describe("input controller — slash command history (#3148)", () => {
 		t.editor.pendingImageLinks.push("file:///draft.png");
 		await t.submit("/id [Image #1]");
 
-		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", { images: [image] });
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("/id [Image #1]");
+		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
+			images: [image],
+			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
+		});
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
 		expect(t.onInput).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);
@@ -91,7 +93,7 @@ describe("input controller — slash command history (#3148)", () => {
 		t.editor.setText(input);
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
-		expect(t.editor.addToHistory).toHaveBeenCalledWith(input);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
 });
@@ -173,14 +175,14 @@ describe("input controller — bare slash commands opt-in", () => {
 		const t = makeCtx();
 		await t.submit(word);
 		expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("/hotkeys");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
 	it("runs a bare extension command locally", async () => {
 		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
 		await t.submit("id");
-		expect(t.session.prompt).toHaveBeenCalledWith("/id", { images: undefined });
+		expect(t.session.prompt).toHaveBeenCalledWith("/id", expect.objectContaining({ images: undefined }));
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
@@ -194,7 +196,7 @@ describe("input controller — bare slash commands opt-in", () => {
 
 			await t.submit(t.editor.text());
 			expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-			expect(t.editor.addToHistory).toHaveBeenCalledWith("/hotkeys");
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
 			expect(t.onInput).not.toHaveBeenCalled();
 		});
 
@@ -295,7 +297,6 @@ describe("yield queue list parsing", () => {
 			"second",
 		]);
 		expect(splitQueuedMessages("1. first\n3. third")).toEqual(["1. first\n3. third"]);
-		expect(isQueuedMessageList("1. first\n2. second\n3. third\n4.")).toBe(true);
 		expect(splitQueuedMessages("1. first\n2. second\n3. third\n4.")).toEqual(["first", "second", "third"]);
 	});
 

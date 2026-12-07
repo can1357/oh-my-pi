@@ -15,10 +15,16 @@ import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" }
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
-/** The exact leading transcript represented by the live conversation. */
-export interface Ledger {
-	count: number;
+/** What the live conversation received for one transcript message. */
+export interface LedgerEntry {
 	digest: string;
+	/** Set for tool results: omp may prune them later while agy keeps the original. */
+	toolCallId: string | undefined;
+}
+
+/** The leading transcript represented by the live conversation, one entry per message. */
+export interface Ledger {
+	entries: LedgerEntry[];
 	pendingToolCallId?: string;
 }
 
@@ -36,14 +42,14 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only an exact visible prefix; otherwise fork a recorded turn end or reseed. */
+/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	if (
 		ledger &&
-		messages.length > ledger.count &&
-		transcriptDigest(messages.slice(0, ledger.count)) === ledger.digest
+		messages.length > ledger.entries.length &&
+		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		const tail = messages.slice(ledger.count);
+		const tail = messages.slice(ledger.entries.length);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -81,6 +87,24 @@ export function transcriptDigest(messages: readonly Message[]): string {
 		hash.update("\n");
 	}
 	return hash.digest("hex");
+}
+
+/** Record `messages` as the transcript the live conversation now holds. */
+export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
+	return messages.map(message => ({
+		digest: transcriptDigest([message]),
+		toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
+	}));
+}
+
+/**
+ * Whether the live conversation still represents `message`. Pruning only elides tool-result content
+ * agy already received, so a pruned result still matches the original result of the same call.
+ */
+function holds(entry: LedgerEntry, message: Message): boolean {
+	if (message.role === "toolResult" && message.prunedAt !== undefined && message.toolCallId === entry.toolCallId)
+		return true;
+	return entry.digest === transcriptDigest([message]);
 }
 
 /** Replay earlier turns as labelled text and image blocks, then send trailing input directly. */

@@ -129,7 +129,7 @@ function llmText(message: Context["messages"][number]): string {
 function expectAnnouncedMention(calls: readonly { context: Context }[], text: string): void {
 	expect(calls.length).toBe(2);
 	const texts = calls[1]!.context.messages.map(llmText);
-	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <model agent="m1"`));
+	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <MDL id="1" agent="m1"`));
 	const noticeIndexes = texts.flatMap((candidate, index) => (candidate.includes("Now available:") ? [index] : []));
 	expect(messageIndex).toBeGreaterThan(-1);
 	expect(noticeIndexes).toEqual([messageIndex - 1]);
@@ -358,6 +358,23 @@ describe("AgentSession aside delivery", () => {
 		expect(startedTurn).toBe(true);
 		expect(mock.calls).toHaveLength(1);
 		expect(sent(mock, 0)).toContain("IDLE_ASIDE_BODY");
+	});
+
+	// #21768: a kept-alive subagent's agent-initiated turn ran unobserved, so its result never reached the parent.
+	it("an agent-initiated turn on an idle session is observed until it ends", async () => {
+		const { session } = createSession();
+		const events: string[] = [];
+		session.setIrcWakeTurnObserver(records => {
+			events.push(`start:${JSON.stringify(records).includes("ADVISOR_NOTE")}`);
+			return async () => {
+				events.push("finish");
+			};
+		});
+		await session.sendCustomMessage(extAside("ADVISOR_NOTE"), { triggerTurn: true });
+		await session.waitForIdle();
+		await session.waitForTurnObservations();
+
+		expect(events).toEqual(["start:true", "finish"]);
 	});
 
 	it("two asides sent back to back to an idle session both reach the model, in order", async () => {
@@ -955,7 +972,7 @@ describe("AgentSession aside delivery", () => {
 			for (const [method, text] of [first, second]) await queueMentionVia[method](session, text);
 		});
 		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <model agent="m1"')) - 1]);
+		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"')) - 1]);
 		expect(texts).toContain(plain);
 	});
 
@@ -967,7 +984,7 @@ describe("AgentSession aside delivery", () => {
 			expect(session.removeQueuedMessage("delegate to ^openai/gpt-test", "followUp")).toBe(true);
 		});
 		expect(texts.some(text => text.startsWith("delegate to"))).toBe(false);
-		expect(texts.some(text => text.startsWith('again <model agent="m1"'))).toBe(true);
+		expect(texts.some(text => text.startsWith('again <MDL id="1" agent="m1"'))).toBe(true);
 		const notices = texts.filter(text => text.includes("Now available:"));
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("`m1`");
