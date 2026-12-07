@@ -2,13 +2,18 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import {
+	ANDROID_COMPILE_TARGET,
+	COMPILED_EXTERNAL_DEPENDENCIES,
+	compileCodingAgent,
+	type CodingAgentCompileTarget,
+} from "../packages/coding-agent/scripts/compile-binary";
 
 interface BinaryTarget {
 	id: string;
 	platform: string;
 	arch: string;
-	target: Bun.Build.CompileTarget;
+	target: CodingAgentCompileTarget;
 	outfile: string;
 }
 
@@ -73,6 +78,15 @@ const targets: BinaryTarget[] = [
 		arch: "arm64",
 		target: "bun-windows-arm64",
 		outfile: "packages/coding-agent/binaries/omp-windows-arm64.exe",
+	},
+];
+const optInTargets: BinaryTarget[] = [
+	{
+		id: "android-arm64",
+		platform: "android",
+		arch: "arm64",
+		target: ANDROID_COMPILE_TARGET,
+		outfile: "packages/coding-agent/binaries/omp-android-arm64",
 	},
 ];
 
@@ -166,11 +180,14 @@ async function resetArtifacts(): Promise<void> {
 
 async function main(): Promise<void> {
 	const requestedTargets = parseRequestedTargets();
-	const selectedTargets = requestedTargets ? targets.filter(target => requestedTargets.has(target.id)) : targets;
+	const availableTargets = [...targets, ...optInTargets];
+	const selectedTargets = requestedTargets
+		? availableTargets.filter(target => requestedTargets.has(target.id))
+		: targets;
 
 	if (requestedTargets) {
 		const unknownTargets = [...requestedTargets].filter(
-			requestedTarget => !targets.some(target => target.id === requestedTarget),
+			requestedTarget => !availableTargets.some(target => target.id === requestedTarget),
 		);
 		if (unknownTargets.length > 0) {
 			throw new Error(`Unknown release target(s): ${unknownTargets.join(", ")}`);

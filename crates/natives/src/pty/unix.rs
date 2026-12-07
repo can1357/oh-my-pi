@@ -51,10 +51,9 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 			if libc::setsid() == -1 {
 				return Err(io::Error::last_os_error());
 			}
-			#[cfg(target_os = "linux")]
-			let controlling = libc::ioctl(0, libc::TIOCSCTTY, 0);
-			#[cfg(not(target_os = "linux"))]
-			let controlling = libc::ioctl(0, libc::c_ulong::from(libc::TIOCSCTTY), 0);
+			// The ioctl request parameter's integer type differs between
+			// platforms.
+			let controlling = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
 			if controlling == -1 {
 				return Err(io::Error::last_os_error());
 			}
@@ -74,10 +73,10 @@ fn directory<'a>(cwd: Option<&'a Path>, env: &'a Env) -> Option<&'a Path> {
 }
 
 /// Signals there are (numbered from 1).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SIGNALS: libc::c_int = 65;
 /// Signals there are (numbered from 1).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SIGNALS: libc::c_int = 32;
 
 /// Marks every descriptor above the standard three close-on-exec in the
