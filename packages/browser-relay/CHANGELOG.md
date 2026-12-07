@@ -4,7 +4,7 @@
 
 ### Changed
 
-- The side panel's `.` and `c` continue shortcuts follow omp's `input.continueShortcuts` setting ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- The side panel’s `.` and `c` shortcuts for continuing now respect omp’s `input.continueShortcuts` setting ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
 
 ## [19.4.5] - 2026-12-05
 
