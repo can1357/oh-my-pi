@@ -732,7 +732,14 @@ fn tilde_user_dir(home: &Path, config_dir: &OsStr) -> Option<PathBuf> {
 		.map(PathBuf::from)
 		.unwrap_or_else(|| PathBuf::from("/"));
 	base.push(user);
-	base.push(rest.trim_start_matches('/'));
+	// On Windows a leading `\` is a rooted separator (`push` would reset to
+	// the drive root), so strip it for parity with JS `path.join`. On POSIX
+	// `\` is a literal filename character that JS keeps, so keep it here too.
+	#[cfg(windows)]
+	let rest = rest.trim_start_matches(['/', '\\']);
+	#[cfg(not(windows))]
+	let rest = rest.trim_start_matches('/');
+	base.push(rest);
 	Some(base)
 }
 
@@ -940,6 +947,16 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home\\state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolve_logs_dir_strips_backslash_root_after_tilde_user_on_windows() {
+		// JS `path.join(sibling, '\\state')` strips the rooted separator;
+		// Rust `push` must too, or the path resets to the drive root.
+		let dir =
+			resolve_logs_dir(Path::new(r"C:\Users\alice"), Some(OsStr::new(r"~bob/\state")), None);
+		assert_eq!(dir, PathBuf::from(r"C:\Users\bob\state\logs"));
 	}
 
 	#[test]
