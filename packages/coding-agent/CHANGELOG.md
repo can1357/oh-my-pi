@@ -7,7 +7,7 @@
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added attaching the browser tool to a `ws://` browser websocket (`app` or `browser.cdpUrl`), as Chrome's and Edge's built-in remote debugging exposes without `/json` routes ([#22065](https://github.com/can1357/oh-my-pi/pull/22065) by [@Xytronix](https://github.com/Xytronix))
-- Added cloud browsers (Steel, Browserbase, Kernel, Browser Use) to the browser tool via `browser.provider`, with saved logins via `browser.cloud.profile`
+- Added cloud browsers (Steel, Browserbase, Kernel, Browser Use) to the browser tool via `browser.provider`, with saved logins via `browser.cloud.profile` ([#22096](https://github.com/can1357/oh-my-pi/pull/22096) by [@Xytronix](https://github.com/Xytronix))
 - Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)
 - Apple Universal Clipboard content pastes its plain text into the composer instead of the staged RTFD path ([#21382](https://github.com/can1357/oh-my-pi/pull/21382) by [@SenCha930511](https://github.com/SenCha930511)).
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
