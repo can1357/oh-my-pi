@@ -4,7 +4,6 @@ import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	Message,
@@ -34,7 +33,7 @@ import { generateHealedToolCallId, MarkupHealingScanner, replyCallGrammar } from
 import { withDefusedToolMarkup } from "../utils/tool-markup-defuse";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
-import { failStream } from "./assistant-stream";
+import { createInitialAssistantMessage, failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -382,26 +381,6 @@ async function captureHttpErrorResponse(response: Response): Promise<CapturedHtt
 	};
 }
 
-function createEmptyOutput(model: Model<"ollama-chat">): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "ollama-chat" as Api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
 function endThinkingBlock(stream: AssistantMessageEventStream, output: AssistantMessage, index: number): void {
 	const block = output.content[index];
 	if (block?.type === "thinking") {
@@ -472,7 +451,7 @@ const streamOllamaOnce = (
 	void (async () => {
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
-		const output = createEmptyOutput(model);
+		const output = createInitialAssistantMessage("ollama-chat", model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let capturedErrorResponse: CapturedHttpErrorResponse | undefined;
 		let activeThinkingIndex: number | undefined;
