@@ -915,7 +915,9 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			const cacheRetention = resolveCacheRetention(options.cacheRetention);
 			const promptCachePolicy = resolvePromptCachePolicy(model, cacheRetention);
-			const convertedMessages = convertMessages(context, model, promptCachePolicy);
+			const convertedMessages = convertMessages(context, model, promptCachePolicy, {
+				omitDemotedReasoning: options.omitDemotedReasoning,
+			});
 			const toolPlan = planToolConfig(context.tools, options.toolChoice, convertedMessages);
 			let toolConfig = toolPlan.toolConfig;
 			const sentinelInjected = toolPlan.sentinelInjected;
@@ -1499,9 +1501,12 @@ function convertMessages(
 	context: Context,
 	model: Model<"bedrock-converse-stream">,
 	promptCachePolicy: BedrockPromptCachePolicy,
+	options?: { omitDemotedReasoning?: boolean },
 ): WireMessage[] {
 	const result: WireMessage[] = [];
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), {
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+	});
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];
