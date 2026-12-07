@@ -5,6 +5,7 @@ import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -466,8 +468,14 @@ describe("restoreSession with an older journal", () => {
 	 */
 	it.each([
 		[
-			"agentId and status null",
-			{ jobId: "OldJob", type: "task", agentId: null, status: null, endTime: Date.parse("2026-10-14T00:01:30Z") },
+			"a valid agentId and end time but a null status",
+			{
+				jobId: "OldJob",
+				type: "task",
+				agentId: "OldJob",
+				status: null,
+				endTime: Date.parse("2026-10-14T00:01:30Z"),
+			},
 		],
 		["agentId absent, status absent", { jobId: "OldJobBare", type: "task" }],
 		[
@@ -678,7 +686,24 @@ describe("restoreSession with a nested subagent", () => {
 });
 
 describe("restoreSession with a delivered result", () => {
-	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed", "Exact", "Live", "Waited", "Probed", "WaitedLate"];
+	const ids = [
+		"Woke",
+		"Gone",
+		"Rewound",
+		"ViaMessage",
+		"Failed",
+		"Exact",
+		"Live",
+		"Waited",
+		"Probed",
+		"WaitedLate",
+		"RealSnap",
+		"UrlId",
+		"Cancelled",
+		"BashTwin",
+		"EmptyUrl",
+		"ProcOne",
+	];
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
 
@@ -797,11 +822,11 @@ describe("restoreSession with a delivered result", () => {
 	});
 
 	/** A `wait`/`proc` tool result: the parent consumed the job's result, so no `async-result` was written. */
-	function snapshotResult(details: unknown): Parameters<SessionManager["appendMessage"]>[0] {
+	function snapshotResult(details: unknown, toolName = "wait"): Parameters<SessionManager["appendMessage"]>[0] {
 		return {
 			role: "toolResult",
 			toolCallId: "call_wait",
-			toolName: "wait",
+			toolName,
 			content: [{ type: "text", text: "snapshot" }],
 			details,
 			isError: false,
@@ -814,13 +839,60 @@ describe("restoreSession with a delivered result", () => {
 	}
 
 	it.each([
-		["a wait result", "Waited", (id: string) => ({ jobs: [snapshotJob(id)] })],
-		["a proc result", "Probed", (id: string) => ({ proc: { jobs: [snapshotJob(id, { status: "failed" })] } })],
-	])("skips a child whose result the parent consumed through %s", async (_label, id, details) => {
+		["a wait result", "Waited", (id: string) => ({ jobs: [snapshotJob(id)] }), "wait"],
+		[
+			"a proc result",
+			"Probed",
+			(id: string) => ({ proc: { jobs: [snapshotJob(id, { status: "failed" })] } }),
+			"proc",
+		],
+		["a proc result for one job", "ProcOne", (id: string) => ({ proc: { job: snapshotJob(id) } }), "proc"],
+		[
+			"a snapshot naming the agent apart from the job id",
+			"UrlId",
+			(id: string) => ({ jobs: [snapshotJob(`${id}-2`, { agentUrlId: id })] }),
+			"wait",
+		],
+		[
+			"a snapshot with an empty agent url id",
+			"EmptyUrl",
+			(id: string) => ({ jobs: [snapshotJob(id, { agentUrlId: "" })] }),
+			"wait",
+		],
+	])("skips a child whose result the parent consumed through %s", async (_label, id, details, toolName) => {
 		const restored = await restoreChild(id, "2026-10-16T00:01:00Z", main => {
-			main.appendMessage(snapshotResult(details(id)));
+			main.appendMessage(snapshotResult(details(id), toolName));
 		});
 		expect(restored).toEqual([]);
+	});
+
+	it("skips a child whose result a real wait snapshot handed over", async () => {
+		const restored = await restoreChild("RealSnap", "2026-10-16T00:01:00Z", async main => {
+			const jobs = new AsyncJobManager({});
+			try {
+				setSystemTime(new Date(ENDED_AT));
+				// A collided job id is suffixed while its agent id stays unsuffixed.
+				jobs.register("task", "RealSnap task", async () => "done", { id: "RealSnap-2", agentId: "RealSnap" });
+				await jobs.waitForAll();
+				const settled = jobs.getJob("RealSnap-2");
+				if (!settled) throw new Error("Expected the settled job");
+				const snapshot = snapshotJobs({ asyncJobManager: jobs } as unknown as ToolSession, [settled]);
+				main.appendMessage(snapshotResult({ jobs: snapshot }));
+			} finally {
+				await jobs.dispose({ timeoutMs: 1_000 });
+			}
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it.each([
+		["a cancelled task job", "Cancelled", { status: "cancelled" }],
+		["a bash job that shares the child's id", "BashTwin", { type: "bash" }],
+	])("restores a child when the snapshot shows %s", async (_label, id, fields) => {
+		const restored = await restoreChild(id, "2026-10-16T00:01:00Z", main => {
+			main.appendMessage(snapshotResult({ jobs: [snapshotJob(id, fields)] }));
+		});
+		expect(restored).toEqual([id]);
 	});
 
 	it("restores a child that woke after the wait snapshot that consumed its earlier result", async () => {
