@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The draft cursor stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064)).
+- The draft cursor stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.4.8] - 2026-12-07
 
