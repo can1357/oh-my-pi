@@ -476,6 +476,12 @@ behavior {
 	pricing-peer provider="minimax-code-cn" peers="minimax-cn" "minimax" {
 		alias "MiniMax-M3.1-Flash-Preview" peer-id="MiniMax-M3"
 	}
+	// Antigravity plan rows are seeded at $0; they show the list price of the
+	// API Google serves each model from: Gemini API, Anthropic, and Vertex
+	// Model Garden for GPT-OSS.
+	pricing-peer provider="antigravity-cli" peers="google" "anthropic" "google-vertex" {
+		alias "gpt-oss-120b-medium" peer-id="openai/gpt-oss-120b-maas"
+	}
 	hosted-default provider="zai-search" model="glm-4.7"
 	hosted-default provider="synthetic-search" model="auto"
 	// Built-in default model selector chains per agent role, most preferred
