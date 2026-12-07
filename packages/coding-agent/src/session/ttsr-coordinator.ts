@@ -100,6 +100,8 @@ export class TtsrCoordinator {
 	#pendingInjections: Rule[] = [];
 	#pendingExcerpts: Record<string, string> = {};
 	#perToolInjections = new Map<string, Rule[]>();
+	/** Per-tool reminders of headless calls, kept apart from `#perToolInjections` so they claim nothing. */
+	#headlessToolInjections = new Map<string, { rules: Rule[]; fired: Set<string> }>();
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
@@ -234,34 +236,84 @@ export class TtsrCoordinator {
 		return undefined;
 	}
 
-	/** Checks finalized arguments for a tool call issued through eval or another non-loop bridge. */
+	/**
+	 * Checks finalized arguments for a tool call issued through eval or another non-loop bridge.
+	 *
+	 * A headless call (a hidden auto-learn capture) gets the same rules, but its eligibility comes from its capture
+	 * run's own record (`context.firedStreamRules`, fresh when absent) alone: a rule fires once per capture run,
+	 * whatever the primary already saw. The primary conversation's state stays as it was: nothing is marked
+	 * injected or persisted and no trigger is announced.
+	 */
 	async beforeBridgedToolCall(
 		toolCallId: string,
 		tool: AgentTool,
 		args: unknown,
+		context?: AgentToolContext,
 	): Promise<{ block?: boolean; reason?: string } | undefined> {
 		if (!this.#manager?.hasRules()) return undefined;
 		const toolCall = { type: "toolCall", id: toolCallId, name: tool.name, arguments: args } as ToolCall;
 		const matchContext = this.#inspector.matchContext(toolCall, 0);
-		let matches: Rule[];
-		let matched: Record<string, string>;
-		try {
-			const regexMatches = this.#checkStream("", matchContext, toolCall, FINAL_CHECK);
-			matched = this.#matchedExcerpts(regexMatches, matchContext);
-			matches = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
-				(rule, index, all) => all.findIndex(candidate => candidate.name === rule.name) === index,
-			);
-		} finally {
-			if (matchContext.streamKey) this.#manager.clearStream(matchContext.streamKey);
+		if (context?.headless) {
+			return this.#beforeHeadlessCall(toolCall, matchContext, context.firedStreamRules ?? new Set<string>());
 		}
+		const { matches, matched } = await this.#matchBridgedCall(toolCall, matchContext);
 		if (matches.length === 0) return undefined;
-
+		const interrupts = this.#shouldInterrupt(matches, matchContext);
 		this.#emitTriggerOnce(matchContext, matches);
-		if (!this.#shouldInterrupt(matches, matchContext)) {
+		if (!interrupts) {
 			this.#addPerToolInjections(toolCallId, matches, { markInjected: false });
 			return undefined;
 		}
+		this.#markInjected(matches.map(rule => rule.name));
+		return this.#bridgedBlock(matches, matched);
+	}
 
+	/** A headless call's preflight: eligibility and claims use `fired`, the capture run's own record, alone. */
+	async #beforeHeadlessCall(
+		toolCall: ToolCall,
+		callContext: TtsrMatchContext,
+		fired: Set<string>,
+	): Promise<{ block?: boolean; reason?: string } | undefined> {
+		// A hidden call may reuse a primary call's id: its buffers live in a key domain no primary stream uses
+		// (`toolcall:`, `tool:`, `text`, `thinking`), so it can never replace or clear one.
+		const matchContext: TtsrMatchContext = {
+			...callContext,
+			firedRules: fired,
+			...(callContext.streamKey ? { streamKey: `headless-${callContext.streamKey}` } : {}),
+		};
+		const { matches, matched } = await this.#matchBridgedCall(toolCall, matchContext);
+		// A capture's calls run in parallel: claim against the run's record after the match, not before it.
+		const unfired = matches.filter(rule => !fired.has(rule.name));
+		if (unfired.length === 0) return undefined;
+		if (this.#shouldInterrupt(unfired, matchContext)) {
+			for (const rule of unfired) fired.add(rule.name);
+			return this.#bridgedBlock(unfired, matched);
+		}
+		this.#headlessToolInjections.set(toolCall.id, { rules: unfired, fired });
+		return undefined;
+	}
+
+	/** The rules a bridged call's final arguments match, with their regex excerpts; its buffers are cleared after. */
+	async #matchBridgedCall(
+		toolCall: ToolCall,
+		matchContext: TtsrMatchContext,
+	): Promise<{ matches: Rule[]; matched: Record<string, string> }> {
+		const manager = this.#manager;
+		if (!manager) return { matches: [], matched: {} };
+		try {
+			const regexMatches = this.#checkStream("", matchContext, toolCall, FINAL_CHECK);
+			const matched = this.#matchedExcerpts(regexMatches, matchContext);
+			const matches = [...regexMatches, ...(await this.#checkAstStream(matchContext, toolCall))].filter(
+				(rule, index, all) => all.findIndex(candidate => candidate.name === rule.name) === index,
+			);
+			return { matches, matched };
+		} finally {
+			if (matchContext.streamKey) manager.clearStream(matchContext.streamKey);
+		}
+	}
+
+	/** Blocks a bridged call on interrupting `matches`, with their reminder as the reason. */
+	#bridgedBlock(matches: Rule[], matched: Record<string, string>): { block: true; reason: string } {
 		const reminder = matches
 			.map(rule =>
 				prompt.render(ttsrInterruptTemplate, {
@@ -273,7 +325,6 @@ export class TtsrCoordinator {
 				}),
 			)
 			.join("\n\n");
-		this.#markInjected(matches.map(rule => rule.name));
 		return { block: true, reason: this.#formatAbortReason(matches) + "\n" + reminder };
 	}
 
@@ -368,7 +419,7 @@ export class TtsrCoordinator {
 		result: AgentToolResult,
 		context?: AgentToolContext,
 	): AgentToolResult | undefined {
-		const reminder = this.#buildToolReminder(toolCallId);
+		const reminder = context?.headless ? this.#takeHeadlessReminder(toolCallId) : this.#buildToolReminder(toolCallId);
 		if (!reminder) return undefined;
 		if (context?.addAdditionalContext) {
 			context.addAdditionalContext(reminder);
@@ -377,15 +428,34 @@ export class TtsrCoordinator {
 		return { ...result, content: [{ type: "text", text: reminder }, ...result.content] };
 	}
 
-	cancelBridgedToolCall(toolCallId: string): void {
-		this.#perToolInjections.delete(toolCallId);
+	/** Drops the pending reminder of the canceled call only: a headless call may share a primary call's id. */
+	cancelBridgedToolCall(toolCallId: string, context?: AgentToolContext): void {
+		(context?.headless ? this.#headlessToolInjections : this.#perToolInjections).delete(toolCallId);
 	}
 
 	#buildToolReminder(toolCallId: string): string | undefined {
 		const rules = this.#perToolInjections.get(toolCallId);
 		if (!rules || rules.length === 0) return undefined;
 		this.#perToolInjections.delete(toolCallId);
-		const reminder = rules
+		const ruleNames = rules.map(rule => rule.name.trim()).filter(name => name.length > 0);
+		if (ruleNames.length > 0) this.#markInjected(ruleNames);
+		return this.#renderToolReminder(rules);
+	}
+
+	/** A headless call's reminder, delivered to that call only and recorded in its capture run's record. */
+	#takeHeadlessReminder(toolCallId: string): string | undefined {
+		const pending = this.#headlessToolInjections.get(toolCallId);
+		this.#headlessToolInjections.delete(toolCallId);
+		if (!pending) return undefined;
+		// Another call of the same run may have delivered a rule since this call matched it.
+		const rules = pending.rules.filter(rule => !pending.fired.has(rule.name));
+		if (rules.length === 0) return undefined;
+		for (const rule of rules) pending.fired.add(rule.name);
+		return this.#renderToolReminder(rules);
+	}
+
+	#renderToolReminder(rules: Rule[]): string {
+		return rules
 			.map(rule =>
 				prompt.render(ttsrToolReminderTemplate, {
 					name: rule.name,
@@ -395,9 +465,6 @@ export class TtsrCoordinator {
 				}),
 			)
 			.join("\n\n");
-		const ruleNames = rules.map(rule => rule.name.trim()).filter(name => name.length > 0);
-		if (ruleNames.length > 0) this.#markInjected(ruleNames);
-		return reminder;
 	}
 
 	/** Resolves and clears the current resume gate. */

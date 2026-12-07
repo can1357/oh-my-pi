@@ -116,6 +116,12 @@ interface DefinitionBase {
 	 */
 	prepaint?: true;
 	/**
+	 * Set only in the operator's layers (global config, `--config`, runtime). A project layer's value is left out of
+	 * the merged view, so lookups, load warnings and provenance match what {@link operatorValue} reads. The merged
+	 * view filters only settings registered when it is built, so register such a setting at module load.
+	 */
+	operatorOnly?: true;
+	/**
 	 * Rejects a malformed configured value with a descriptive error. Runs on every load/reload and
 	 * before every write, so a typo fails loudly instead of silently reading as the default.
 	 */

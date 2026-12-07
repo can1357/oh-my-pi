@@ -301,10 +301,14 @@ function assertKnownSettingPaths(layer: RawSettings, prefix = ""): void {
 	}
 }
 
-/** `project` as it merges over the global layer: `null` (cleared) model roles fall back to global. */
+/**
+ * `project` as it merges over the global layer: `null` (cleared) model roles fall back to global, and an
+ * `operatorOnly` setting keeps the operator's value.
+ */
 function projectLayerForMerge(project: RawSettings): RawSettings {
-	const projectRoles = getByPath(project, ["modelRoles"]);
-	if (!isRecord(projectRoles)) return project;
+	const layer = withoutOperatorOnlySettings(project);
+	const projectRoles = getByPath(layer, ["modelRoles"]);
+	if (!isRecord(projectRoles)) return layer;
 
 	let filteredRoles: Record<string, unknown> | undefined;
 	for (const role in projectRoles) {
@@ -312,7 +316,18 @@ function projectLayerForMerge(project: RawSettings): RawSettings {
 		filteredRoles ??= { ...projectRoles };
 		delete filteredRoles[role];
 	}
-	return filteredRoles ? { ...project, modelRoles: filteredRoles } : project;
+	return filteredRoles ? { ...layer, modelRoles: filteredRoles } : layer;
+}
+
+/** `project` without the values of `operatorOnly` settings; `project` itself when it sets none. */
+function withoutOperatorOnlySettings(project: RawSettings): RawSettings {
+	let layer = project;
+	for (const setting of allSettings()) {
+		if (!setting.definition.operatorOnly || getByPath(layer, setting.segments) === undefined) continue;
+		if (layer === project) layer = { ...project };
+		deleteByPath(layer, setting.segments);
+	}
+	return layer;
 }
 
 /** One instance's own layers, lowest precedence first. */

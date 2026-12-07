@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `autolearn.captureTools` so the Auto-Learn capture turn can check a lesson with `read`, `grep`, `glob` or `ast_grep` before saving it; a notice lists the reads it ran ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
@@ -16,6 +17,7 @@
 
 ### Changed
 
+- An Auto-Learn capture now reports its managed-skill changes and reads in one notice when it ends ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))

@@ -20,12 +20,14 @@ import {
 	extensionAnswerable,
 	recordApprovalGrant,
 	buildApprovalPrompt,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { getApprovalGrants } from "../../tools/approval-cache";
+import { type ApprovalGrantStore, getApprovalGrants } from "../../tools/approval-cache";
+import type { Settings } from "../../config/settings";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -296,6 +298,67 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		return context?.toolSecrets?.sanitizeArguments(args, this.tool.name) ?? args;
 	}
 
+	/**
+	 * Whether the operator's own settings layers ({@link Settings.grantAuthority}) would ask before this call. A
+	 * headless call needs them to allow it too: a project layer must not relax the operator's policy unseen.
+	 */
+	#operatorAsks(
+		args: unknown,
+		settings: Settings | undefined,
+		privateArgs: boolean,
+		context: AgentToolContext,
+	): boolean {
+		const operator = settings?.grantAuthority();
+		// An SDK host's `autoApprove` holds here too: it lifts the approval mode, never an explicit per-tool policy.
+		const { approvalMode, userPolicies } = resolveApprovalFromContext({
+			autoApprove: context.autoApprove,
+			settings: operator,
+		});
+		const grants =
+			!privateArgs && approvalMode === "always-ask-cached"
+				? getApprovalGrants(operator?.getAgentDir(), this.runner.sessionId)
+				: undefined;
+		const resolved = resolveApproval(
+			this.tool,
+			args,
+			approvalMode,
+			userPolicies,
+			grants,
+			approvalRestrictions(operator, this.runner.cwd),
+			context,
+		);
+		if (resolved.policy !== "prompt") return resolved.policy === "deny";
+		const safetyChecks = computerSafetyChecks(context).length > 0;
+		return !this.#rememberable(resolved, args, grants, privateArgs, safetyChecks).sessionApproved;
+	}
+
+	/**
+	 * How the prompt `resolved` raised can be remembered: by target, when `grants` is set and the tool names what it
+	 * touches, or else for the rest of the session. Private arguments and provider safety checks allow neither.
+	 */
+	#rememberable(
+		resolved: ResolvedApproval,
+		args: unknown,
+		grants: ApprovalGrantStore | undefined,
+		privateArgs: boolean,
+		safetyChecks: boolean,
+	): { byTarget: boolean; sessionScope: { subject: string; key: string } | undefined; sessionApproved: boolean } {
+		const remembers = !privateArgs && !safetyChecks;
+		const byTarget = remembers && this.#remembersByTarget(resolved, args, grants);
+		const sessionScope = remembers && !byTarget ? sessionApprovalScope(resolved, this.tool.name) : undefined;
+		return {
+			byTarget,
+			sessionScope,
+			sessionApproved: sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key),
+		};
+	}
+
+	/** Whether the cached approval mode would remember this prompt by what the call touches. */
+	#remembersByTarget(resolved: ResolvedApproval, args: unknown, grants: ApprovalGrantStore | undefined): boolean {
+		if (grants === undefined || resolved.policy !== "prompt" || resolved.source !== "mode") return false;
+		return (this.tool.approvalCacheTargets?.(args)?.length ?? 0) > 0;
+	}
+
 	async #execute(
 		toolCallId: string,
 		params: Static<TParameters>,
@@ -309,13 +372,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// unconditionally so it cannot go stale; emit here only for dispatches
 		// the loop never saw — tool commands run inside bash and direct
 		// (non-loop) execution such as Cursor exec handlers.
-		const inheritedLoopDispatch = (context as LoopAwareToolContext | undefined)?.[LOOP_DISPATCH_CONTEXT] === true;
+		// A headless call (a hidden capture) never comes from the primary loop, which keys these markers by id
+		// and name only: leave them to the call that set them, even when a capture call's id collides with one.
+		const headless = context?.headless === true;
+		const inheritedLoopDispatch =
+			!headless && (context as LoopAwareToolContext | undefined)?.[LOOP_DISPATCH_CONTEXT] === true;
 		const loopDispatchedToolCall =
-			(this.runner.consumeLoopToolCall?.(toolCallId, this.tool.name) ?? false) || inheritedLoopDispatch;
+			!headless &&
+			((this.runner.consumeLoopToolCall?.(toolCallId, this.tool.name) ?? false) || inheritedLoopDispatch);
 		if (loopDispatchedToolCall && context && !inheritedLoopDispatch) {
 			(context as LoopAwareToolContext)[LOOP_DISPATCH_CONTEXT] = true;
 		}
-		const loopEmittedToolCall = this.runner.consumeToolCallEmitted(toolCallId, this.tool.name);
+		const loopEmittedToolCall = !headless && this.runner.consumeToolCallEmitted(toolCallId, this.tool.name);
 		// Resolve approval settings up front. A `deny` on the original input short-circuits before the
 		// runner is touched — an already-denied tool never emits `tool_call` — while the full gate below
 		// re-resolves against the (possibly revised) input so a handler cannot rewrite into a denied or
@@ -360,7 +428,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		const cancelPreflight = (): void => {
-			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
+			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId, context);
 		};
 		const emitsLocalToolCall = !loopEmittedToolCall && this.runner.hasHandlers("tool_call");
 		if (emitsLocalToolCall) {
@@ -378,6 +446,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					},
 					signal,
 					this.#agent,
+					context?.headless === true,
 				)) as ToolCallEventResult | undefined;
 
 				const applied = applyToolCallResult(
@@ -403,17 +472,21 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 			}
 		}
-		if (!loopDispatchedToolCall) {
-			const preflight = await this.runner.runToolCallPreflightBefore?.(
+		// A headless call runs preflight only once it passed the approval refusal below, so a refused hidden
+		// call starts nothing; it still runs before the interceptor, as the foreground order does.
+		const runPreflight = () =>
+			this.runner.runToolCallPreflightBefore?.(
 				toolCallId,
 				this.tool,
 				secrets?.sanitizeArguments(effectiveParams as Record<string, unknown>, toolName) ?? effectiveParams,
 				context,
 			);
+		const blockOnPreflight = (preflight: { block?: boolean; reason?: string } | undefined): void => {
 			if (preflight?.block) {
 				throw new Error(preflight.reason || "Tool execution was blocked by a preflight rule");
 			}
-		}
+		};
+		if (!loopDispatchedToolCall && !context?.headless) blockOnPreflight(await runPreflight());
 
 		// 2. Full approval gate against the (possibly revised) input that will actually run — resolves
 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
@@ -455,26 +528,28 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
-		// checks are per-call, so they never offer a grant of any kind.
-		const grantable =
-			!privateApproval &&
-			approvalGrants !== undefined &&
-			resolved.policy === "prompt" &&
-			resolved.source === "mode" &&
-			pendingSafetyChecks.length === 0;
-		const cacheTargets = grantable ? (this.tool.approvalCacheTargets?.(resolvedArgs)?.length ?? 0) > 0 : false;
-		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
-		// can be remembered by target instead, which keeps the grant to what it touches.
-		const sessionScope =
-			!privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
-				? sessionApprovalScope(resolved, toolName)
-				: undefined;
-		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
+		// checks are per-call, so they never offer a grant of any kind. Otherwise a prompt the approval mode
+		// raised can be approved for the rest of the session.
+		const {
+			byTarget: cacheTargets,
+			sessionScope,
+			sessionApproved,
+		} = this.#rememberable(resolved, resolvedArgs, approvalGrants, privateApproval, pendingSafetyChecks.length > 0);
 		const approvalCheck = {
 			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
+		// A headless call that needs approval is refused here, before the interceptor's judge, the preview wait
+		// and the broker: neither the user, an extension, nor a judge model sees it.
+		if (
+			context?.headless &&
+			(approvalCheck.required || this.#operatorAsks(resolvedArgs, approvalSettings, privateApproval, context))
+		) {
+			cancelPreflight();
+			throw new Error(`Tool "${this.tool.name}" needs approval, and this call cannot ask for it.`);
+		}
+		if (context?.headless && !loopDispatchedToolCall) blockOnPreflight(await runPreflight());
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
@@ -655,6 +730,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					isError: !!executionError || result.isError === true,
 				},
 				this.#agent,
+				context?.headless === true,
 			);
 
 			// Handler context reports into this call's sink like tool-authored

@@ -1,6 +1,13 @@
 import { describe, expect, it, mock as spyFunction } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentOptions, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	type AgentMessage,
+	type AgentOptions,
+	type AgentTool,
+	type AgentToolContext,
+	type StreamFn,
+} from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	FetchImpl,
@@ -18,13 +25,18 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { elicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/elicitation";
 import {
 	type AutoLearnCaptureRunnerOptions,
 	type AutoLearnCaptureStop,
 	createAutoLearnCaptureRunner,
+	promptFreeCaptureTool,
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CalledToolShaper } from "@oh-my-pi/pi-coding-agent/spotlight/index";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
@@ -275,7 +287,10 @@ describe("isolated auto-learn capture", () => {
 	}
 
 	type CaptureOptions = Partial<
-		Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "onCaptureStopped" | "createSessionId" | "settings">
+		Pick<
+			AutoLearnCaptureRunnerOptions,
+			"onSkillMutated" | "onCaptureStopped" | "createSessionId" | "settings" | "captureReadTools" | "onReadToolRan"
+		>
 	> & {
 		onCreate?: (options: AgentOptions) => void;
 	};
@@ -696,6 +711,92 @@ describe("isolated auto-learn capture", () => {
 
 		expect(closeCalls).toBe(1);
 		expect(providerState?.size).toBe(0);
+	});
+
+	const readCall = (id: string) => ({ content: [{ type: "toolCall" as const, id, name: "read", arguments: {} }] });
+
+	it("runs read tools for the first three model turns, then refuses them with the same tool list", async () => {
+		const mock = createMockModel({
+			responses: [readCall("r1"), readCall("r2"), readCall("r3"), readCall("r4"), { content: ["Done."] }],
+		});
+		const execute = spyFunction(async () => ({ content: text("file contents") }));
+		const liveRead = { ...readTool, execute };
+		const sourceAgent = source(mock, [readTool, manageSkillTool]);
+		const ran: string[] = [];
+		const runCapture = captureRunner(mock.stream, sourceAgent, [manageSkillTool], {
+			captureReadTools: () => [liveRead],
+			onReadToolRan: name => ran.push(name),
+		});
+
+		await runCapture("Automated capture prompt");
+
+		expect(execute).toHaveBeenCalledTimes(3);
+		expect(ran).toEqual(["read", "read", "read"]);
+		const requests = mock.calls.map(call => wireView(call.context.tools));
+		expect(new Set(requests).size).toBe(1);
+		const results = (mock.calls.at(-1)?.context.messages ?? []).filter(
+			(m): m is ToolResultMessage => m.role === "toolResult",
+		);
+		expect(results.map(result => result.isError ?? false)).toEqual([false, false, false, true]);
+	});
+
+	it("names the live read tools to the model only when there are some", async () => {
+		const mock = createMockModel({ responses: [{ content: ["Done."] }, { content: ["Done."] }] });
+		const sourceAgent = source(mock, [readTool, manageSkillTool]);
+
+		await captureRunner(mock.stream, sourceAgent, [manageSkillTool])("Automated capture prompt");
+		await captureRunner(mock.stream, sourceAgent, [manageSkillTool], { captureReadTools: () => [readTool] })(
+			"Automated capture prompt",
+		);
+
+		const [without, withReads] = mock.calls.map(call => call.context.messages);
+		// One extra message, and it names the live read tool.
+		expect(withReads.length).toBe(without.length + 1);
+		expect(JSON.stringify(withReads.at(-1))).toContain("`read`");
+		expect(JSON.stringify(without)).not.toContain("`read`");
+	});
+
+	it("gives a capture read no way to open a form, such as an MCP resource's elicitation", async () => {
+		let canElicit: boolean | undefined;
+		const recordingRead: AgentTool = {
+			...readTool,
+			approval: "read",
+			execute: async (_id, _params, _signal, _onUpdate, context) => {
+				canElicit = elicitHandler(context) !== undefined;
+				return { content: text("resource") };
+			},
+		};
+		const gated = promptFreeCaptureTool(recordingRead, () => true);
+		const ui = { formDialog: async () => undefined } as unknown as ExtensionUIContext;
+
+		await gated.execute("call", {}, undefined, undefined, { ui, hasUI: true } as AgentToolContext);
+
+		expect(elicitHandler({ ui, hasUI: true })).toBeDefined();
+		expect(canElicit).toBe(false);
+	});
+
+	it("keeps a capture search out of the primary session's Spotlight shaping", async () => {
+		const shaped: string[] = [];
+		const spotlightShape: CalledToolShaper = async call => {
+			shaped.push(call.toolCallId);
+			return call.result;
+		};
+		const grep = wrapToolWithMetaNotice<AgentTool>({
+			...readTool,
+			name: "grep",
+			approval: "read",
+			execute: async () => ({ content: text("match") }),
+		});
+		const gated = promptFreeCaptureTool(grep, () => true);
+		const toolCall = { toolCalls: [{ id: "call", name: "grep" }], index: 0 };
+
+		const result = await gated.execute("call", {}, undefined, undefined, {
+			spotlightShape,
+			toolCall,
+		} as unknown as AgentToolContext);
+
+		expect(result.content).toEqual(text("match"));
+		expect(shaped).toEqual([]);
 	});
 
 	it("stops a capture whose model keeps repeating the same learn call", async () => {

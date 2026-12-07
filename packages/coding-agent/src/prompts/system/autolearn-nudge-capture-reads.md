@@ -1,0 +1,1 @@
+Exception to "do not run other tools": before you save a lesson, you may use {{tools}} to check it against the current files, for a few steps only. Save nothing that the files contradict or that a rule or skill already states. Use these tools for nothing else.

@@ -36,6 +36,11 @@ export interface TtsrMatchContext {
 	filePaths?: string[];
 	/** Stable key to isolate buffering (for example a tool call ID). */
 	streamKey?: string;
+	/**
+	 * A caller's own record of the rules that already fired for it (a hidden auto-learn capture run). When set,
+	 * a rule can trigger until its name is in this set; the session's injection records are not consulted.
+	 */
+	firedRules?: ReadonlySet<string>;
 }
 
 /** Options for {@link TtsrManager.checkDelta} and {@link TtsrManager.checkSnapshot}. */
@@ -593,8 +598,12 @@ export class TtsrManager {
 		return this.#settingsSource();
 	}
 
-	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
-	#canTrigger(rule: Rule): boolean {
+	/**
+	 * Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. A context
+	 * with its own `firedRules` decides alone: the rule triggers once for that caller.
+	 */
+	#canTrigger(rule: Rule, context?: TtsrMatchContext): boolean {
+		if (context?.firedRules) return !context.firedRules.has(rule.name);
 		const record = this.#injectionRecords.get(rule.name);
 		if (!record) {
 			return true;
@@ -920,7 +929,7 @@ export class TtsrManager {
 				continue;
 			}
 			if (
-				!this.#canTrigger(entry.rule) ||
+				!this.#canTrigger(entry.rule, context) ||
 				!this.#matchesScope(entry, context) ||
 				!this.#matchesGlobalPaths(entry, context)
 			) {
@@ -1054,7 +1063,7 @@ export class TtsrManager {
 		const matches: Rule[] = [];
 		const deferred: TtsrEntry[] = [];
 		for (const entry of this.#rules.values()) {
-			if (entry.question || !this.#canTrigger(entry.rule)) {
+			if (entry.question || !this.#canTrigger(entry.rule, context)) {
 				continue;
 			}
 			const interrupts = this.interrupts(entry.rule, context.source);
