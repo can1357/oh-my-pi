@@ -62,7 +62,13 @@ describe("status line segments under pressure", () => {
 		const head = pathText("end");
 		expect(head).toBe("/home/user/monorepo-roo…");
 		expect(head).not.toContain("leaf");
-		expect(visibleWidth(head)).toBeLessThanOrEqual(visibleWidth(pathText()));
+		// Cut in terminal cells, so wide path components stay within maxLength.
+		const wide = segmentText("path", statusFacts({ cwd: "/home/user/项目仓库/包/源代码/叶子", home: "/home/user" }), {
+			preset: "custom",
+			segmentOptions: { path: { maxLength: 16, abbreviate: false, stripWorkPrefix: false, truncate: "end" } },
+		});
+		expect(wide).toEndWith("…");
+		expect(visibleWidth(wide ?? "")).toBeLessThanOrEqual(16);
 		const tail = pathText();
 		expect(tail).toContain("leaf");
 		expect(tail).not.toContain("monorepo-root");

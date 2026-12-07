@@ -5,6 +5,7 @@
  */
 import { pathToFileURL } from "node:url";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
+import { truncate as truncateEnd } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -18,7 +19,6 @@ import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
-	clampEnd,
 	clampStart,
 	compactionMark,
 	contextColor,
@@ -362,7 +362,7 @@ function pathSeg(input: SegInput): SegView {
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
 	const truncate = opts.truncate === "end" ? "end" : "start";
-	const clamp = truncate === "end" ? clampEnd : clampStart;
+	const clamp = truncate === "end" ? (text: string, width: number) => truncateEnd(text, width) : clampStart;
 	const href = pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
