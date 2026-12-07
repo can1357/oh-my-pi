@@ -20,6 +20,7 @@
    - `packages/coding-agent/src/web/search/providers/deepseek.ts` — DeepSeek Search API adapter.
    - `packages/coding-agent/src/web/search/providers/codex.ts` — OpenAI Codex SSE adapter.
    - `packages/coding-agent/src/web/search/providers/openai.ts` — billed OpenAI API Responses adapter, separate from Codex OAuth.
+   - `packages/coding-agent/src/web/search/providers/mistral.ts`: Mistral Conversations API `web_search` grounding.
    - `packages/coding-agent/src/web/search/providers/openrouter.ts` — chat-completions grounding through OpenRouter's web plugin.
    - `packages/coding-agent/src/web/search/providers/duckduckgo.ts` — DuckDuckGo HTML frontend scraper.
    - `packages/coding-agent/src/web/search/providers/ecosia.ts` — Ecosia browser-backed scraper.
@@ -181,6 +182,10 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
+   - **Mistral**: `packages/coding-agent/src/web/search/providers/mistral.ts`
+      - Availability: credentials for the selected model provider. `mistral` models declare this grounding.
+      - Querying: POST `<model.baseUrl>/conversations` (the Conversations API; Chat Completions cannot carry the source references) with `tools: [{ type: "web_search" }]`, `instructions`, `store: false`, and `completion_args.max_tokens` / `temperature` from `max_tokens` / `temperature`. Directives are re-emitted Google-style in `inputs`; domain allow/block lists exist only as Organization admin settings.
+      - Parses `message.output` text chunks into the answer and `tool_reference` chunks into sources/citations; `num_search_results ?? limit` caps sources locally (default `10`). `usage.connectors.web_search` gives the search count.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.
       - Querying: POSTs the Responses API with the selected `web` candidate's model id, `tools: [{ type: "web_search", ... }, { type: "x_search", ... }]`, and reasoning effort `low`; Grok decides per query whether to search the web, X posts, or both. A custom model-registry endpoint is supported, but official xAI OAuth credentials are refused for custom endpoints.
