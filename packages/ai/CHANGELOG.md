@@ -6,6 +6,10 @@
 
 - Added a `parameters` option to `validateToolArguments` that validates a call against a schema other than the tool's advertised `parameters` ([#22068](https://github.com/can1357/oh-my-pi/pull/22068), [#22069](https://github.com/can1357/oh-my-pi/pull/22069) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
