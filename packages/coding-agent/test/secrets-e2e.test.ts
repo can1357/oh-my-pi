@@ -20,6 +20,7 @@ import * as utils from "@oh-my-pi/pi-utils";
 import { flattenRichText } from "@oh-my-pi/pi-wire";
 import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/format";
 import { scanWireReferences } from "../src/atoms/wire-reference";
+import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const API_SOURCE = "omp-test/secrets-e2e";
@@ -215,6 +216,30 @@ describe("session secret boundaries", () => {
 			}
 		},
 	);
+
+	it("delivers a redacted model reply while a sibling browser run is active", async () => {
+		const model = createMockModel();
+		const session = await openSession(model);
+		const { placeholder } = await session.registerNamedSecret(NAMED_ATOM.id, SECRET);
+		model.push({ content: [`Received ${SECRET}`] });
+
+		const release = Promise.withResolvers<void>();
+		const browserRun = withBrowserPromiseCombinatorTracking(
+			{},
+			() => {},
+			() => release.promise,
+		);
+		try {
+			await session.prompt("Return the receipt.");
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: `Received ${placeholder}` }],
+			});
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
+	});
 
 	it("does not grant a guessed alias from another in-flight request or injected metadata", async () => {
 		const execute = bashEcho();
