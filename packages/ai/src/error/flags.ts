@@ -753,7 +753,7 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
+			PLAN_REQUIRED_PATTERN.test(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
@@ -1078,8 +1078,8 @@ function isAntigravityCliUnknownModelError(error: unknown, provider: string, mod
 	return suffix === "" || THINKING_EFFORTS.some(effort => suffix === `-${effort}`);
 }
 
-// Gemini's per-user quota endpoint refuses a model the signed-in plan does not
-// serve: "Model gemini-4-argon is not supported for per-user quota requests."
+// Gemini's per-user quota endpoint refuses a model the signed-in account has no
+// allowance for: "Model gemini-4-argon is not supported for per-user quota requests."
 const PER_USER_QUOTA_MODEL_DENIAL_PATTERN = /\bModel (\S+) is not supported for per-user quota requests\b/;
 
 /** Model id from a Gemini per-user quota model refusal. */
@@ -1213,12 +1213,12 @@ export function isOpenCodeFreeTierGateMessage(errorMessage: string | undefined):
 }
 
 /**
- * omp's own copy for a provider that switched off omp's OAuth client or API
- * ("Google has turned off Gemini access for omp's sign-in right now"). The
- * outage is omp-wide, not the account's: refreshing, rotating siblings, signing
- * in again, or disabling the credential cannot help.
+ * omp's own copy for a provider that switched off the OAuth client or API a
+ * login uses ("Google has turned off Gemini access for this sign-in right
+ * now"). The outage is client-wide, not the account's: refreshing, rotating
+ * siblings, signing in again, or disabling the credential cannot help.
  */
-const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for omp's sign-in\b/i;
+const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for this sign-in\b/i;
 
 /** Whether `errorMessage` is a transport's client-disabled copy (see {@link CLIENT_ACCESS_DISABLED_PATTERN}). */
 export function isClientAccessDisabledMessage(errorMessage: string | undefined): boolean {
