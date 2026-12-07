@@ -6,9 +6,11 @@
 
 - Tools with `lenientArgValidation` now receive the call's arguments with lossless repairs applied after a failed validation (a missing required argument filled from another harness's name for it, a string that is one complete JSON array or object decoded, including arguments sent as one JSON string), instead of the raw arguments ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
+## [19.4.8] - 2026-12-07
+
 ### Fixed
 
-- Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.4.7] - 2026-12-06
 
