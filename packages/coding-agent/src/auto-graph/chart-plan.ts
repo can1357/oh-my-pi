@@ -62,6 +62,8 @@ export type Rivals = "rows" | "columns";
  * - `histogram`: counts or shares over rows that are ordered bins (`1`, `2–5`, `6–20`, `100+`), as
  *   columns in bin order; two to four distributions side by side, as shares of each one's total when
  *   their totals differ ({@link ChartPlan.normalize}).
+ * - `sankey`: amounts moving between named states (`ready → failed | Count` or `From | To | Amount`),
+ *   as ribbons sized by each flow between source and destination totals.
  * - `stat`: a small table comparing two conditions (old vs new, on vs off) on one to four metrics, as a tile
  *   per metric: the factor between them in big figures over a short bar per condition ({@link statShape}).
  */
@@ -83,6 +85,7 @@ export type ChartKind =
 	| "stacked"
 	| "timeline"
 	| "waterfall"
+	| "sankey"
 	| "dots"
 	| "range"
 	| "slope"
@@ -171,6 +174,8 @@ export interface ChartPlan {
 	 * ({@link findTarget}).
 	 */
 	readonly target?: number;
+	/** `sankey`: destination column, when the source column names only the start rather than both ends. */
+	readonly destination?: number;
 	/** Which way each column improves, by column index; neutral columns absent. */
 	readonly polarity?: Readonly<Record<number, Polarity>>;
 	/** Which way each row's metric improves, by row index, where rows are metrics ({@link rowsAreMetrics}). */
@@ -338,6 +343,8 @@ export interface ChartSpec {
 	 * statuses ({@link outcomeTones}) and they are not all alike.
 	 */
 	readonly tones?: readonly (Status | undefined)[];
+	/** `sankey`: source and destination nodes connected by the measured flows. */
+	readonly sankey?: ChartSankey;
 	/**
 	 * `waterfall`: the bar the steps build to — the table's total row as
 	 * written, else the steps' sum written like their figures (`~$8.0M`).
@@ -407,6 +414,23 @@ export interface ChartSpec {
 	 * there is one). Each series is named by its quantile (`p50`, `max`).
 	 */
 	readonly ladders?: readonly ChartLadder[];
+}
+
+/** One end of a `sankey` chart, with the sum of the flows that touch it. */
+export interface SankeyNode {
+	readonly name: string;
+	readonly total: ChartPoint;
+}
+
+/** A directional network of flows, sized by one additive quantity. */
+export interface ChartSankey {
+	readonly sourceName: string;
+	readonly targetName: string;
+	readonly sources: readonly SankeyNode[];
+	readonly targets: readonly SankeyNode[];
+	/** Each flow's source and target indices and its amount, in source then target order. */
+	readonly flows: readonly { readonly source: number; readonly target: number; readonly point: ChartPoint }[];
+	readonly total: ChartPoint;
 }
 
 /** One measurement's quantiles in a `ladder` chart: its name and its series, lowest quantile first. */
@@ -689,6 +713,7 @@ export function tableTakeaways(
 		plan.kind === "bullet" ||
 		plan.kind === "ladder" ||
 		plan.kind === "histogram" ||
+		plan.kind === "sankey" ||
 		plan.transpose
 	);
 	const facts: Fact[] = [];
@@ -827,6 +852,9 @@ function guessStatus(table: TableAnalysis, plan: ChartPlan): number | undefined 
 function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	const { rows } = table;
 	let label = table.label;
+	// An arrow in a name is a route for an independent amount, not the two values of a paired measure.
+	const sankey = sankeyShape(table);
+	if (sankey) return sankey;
 	// A column of targets (`Target ≤ 200 µs`, `§6 budget`) is what each row's measure is read against.
 	const held = findTarget(table);
 	if (held)
@@ -1624,6 +1652,7 @@ function holdsInfinity(value: unknown): boolean {
 
 /** {@link buildChart} before it drops specs holding Infinity. */
 function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undefined {
+	if (plan.kind === "sankey") return sankeyChart(table, plan);
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
@@ -2089,6 +2118,160 @@ function calendarChart(table: TableAnalysis, plan: ChartPlan, label: TableColumn
 		series: [entry],
 		calendar: { days, peak, total },
 		caption: totalsCaption(table, label, [column], false),
+		title: plan.title,
+	};
+}
+
+// ── Transitions: Sankey flows ────────────────────────────────────────────────
+
+type SankeyRoutes = Map<string, Map<string, number[]>>;
+
+/** A flow table names both ends of every route, in one arrow label or two text columns. */
+function sankeyRoutes(table: TableAnalysis, source: TableColumn, target?: TableColumn): SankeyRoutes | undefined {
+	const routes: SankeyRoutes = new Map();
+	for (const row of table.rows) {
+		const start = source.cells[row]!;
+		const end = target?.cells[row];
+		if (isNumber(start) || start.kind === "missing" || isNumber(end) || end?.kind === "missing") return undefined;
+		const ends = end ? [start.text, end.text] : start.text.split(ARROW);
+		const from = ends[0]?.trim();
+		const to = ends[1]?.trim();
+		if (ends.length !== 2 || !from || !to) return undefined;
+		let targets = routes.get(from);
+		if (!targets) routes.set(from, (targets = new Map()));
+		let rows = targets.get(to);
+		if (!rows) targets.set(to, (rows = []));
+		rows.push(row);
+	}
+	return routes;
+}
+
+/**
+ * The first additive measure with enough flows to compare routes. Equal amounts still describe a network,
+ * so a constant measure that would be uninformative as bars is eligible.
+ */
+export function sankeyShape(table: TableAnalysis): ChartPlan | undefined {
+	if (table.rows.length < 3) return undefined;
+	const named = (header: string) =>
+		table.columns.find(column => column.role === "label" && column.header.toLowerCase() === header);
+	const from = named("from");
+	const to = named("to");
+	const paired = from && to ? sankeyRoutes(table, from, to) : undefined;
+	const source = paired ? from : table.label;
+	if (!source) return undefined;
+	const routes = paired ?? sankeyRoutes(table, source);
+	if (!routes) return undefined;
+	for (const amount of table.columns) {
+		if (amount.role === "measure" && sankeyMeasure(amount, routes))
+			return {
+				kind: "sankey",
+				label: source.index,
+				destination: paired ? to?.index : undefined,
+				series: [amount.index],
+				transpose: false,
+			};
+	}
+	return undefined;
+}
+
+/** At least three distinct positive flows; zero-valued routes take no room in a network. */
+function sankeyMeasure(column: TableColumn, routes: SankeyRoutes): boolean {
+	if (
+		column.mixed ||
+		!(column.dim === "count" || column.dim === "bytes" || column.dim === "currency" || column.dim === "duration")
+	)
+		return false;
+	let size = 0;
+	for (const destinations of routes.values()) {
+		for (const rows of destinations.values()) {
+			let active = false;
+			for (const row of rows) {
+				const cell = plainValue(column, row);
+				if (
+					!cell ||
+					!Number.isFinite(cell.value) ||
+					cell.value < 0 ||
+					cell.denominator !== undefined ||
+					cell.values ||
+					(column.dim === "currency" && cell.unit !== column.unit)
+				)
+					return false;
+				active ||= cell.value > 0;
+			}
+			if (active) size++;
+		}
+	}
+	// Three distinct pairs necessarily span at least two names on one side.
+	return size >= 3;
+}
+
+/** Parallel rows on the same route add to one ribbon; its number is shown in the table's units. */
+function sankeyChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undefined {
+	const label = table.columns[plan.label ?? -1];
+	const destination = table.columns[plan.destination ?? -1];
+	const amount = table.columns[plan.series[0] ?? -1];
+	if (!label || !amount) return undefined;
+	const routes = sankeyRoutes(table, label, destination);
+	if (!routes || !sankeyMeasure(amount, routes)) return undefined;
+	const combine = (points: readonly ChartPoint[]): ChartPoint =>
+		points.length === 1
+			? points[0]!
+			: {
+					value: points.reduce((sum, item) => sum + item.value, 0),
+					text: sumFigure(points),
+					emphasis: points.some(item => item.emphasis),
+				};
+	const sources: SankeyNode[] = [];
+	const targets: SankeyNode[] = [];
+	const incoming = new Map<string, ChartPoint[]>();
+	const edges: { source: number; target: string; point: ChartPoint }[] = [];
+	for (const [name, outgoing] of routes) {
+		const points: ChartPoint[] = [];
+		for (const [target, rows] of outgoing) {
+			const values: ChartPoint[] = [];
+			for (const row of rows) {
+				const cell = plainValue(amount, row)!;
+				if (cell.value > 0) values.push(point(cell));
+			}
+			if (!values.length) continue;
+			const flow = combine(values);
+			points.push(flow);
+			edges.push({ source: sources.length, target, point: flow });
+			let arrivals = incoming.get(target);
+			if (!arrivals) incoming.set(target, (arrivals = []));
+			arrivals.push(flow);
+		}
+		if (points.length) sources.push({ name, total: combine(points) });
+	}
+	// A state appearing on both sides stays in the same relative order; this keeps its self-loop
+	// from crossing other states' self-loops just because it happened to be named later on the right.
+	const targetIndex = new Map<string, number>();
+	const addTarget = (name: string) => {
+		const points = incoming.get(name);
+		if (!points || targetIndex.has(name)) return;
+		targetIndex.set(name, targets.length);
+		targets.push({ name, total: combine(points) });
+	};
+	for (const source of sources) addTarget(source.name);
+	for (const name of incoming.keys()) addTarget(name);
+	const flows = edges
+		.map(edge => ({ ...edge, target: targetIndex.get(edge.target)! }))
+		.sort((a, b) => a.source - b.source || a.target - b.target);
+	return {
+		kind: "sankey",
+		axis: destination ? `${label.header} → ${destination.header}` : label.header,
+		categories: flows.map(({ source, target }) => `${sources[source]!.name} → ${targets[target]!.name}`),
+		series: [
+			{ name: amount.header, dim: amount.dim!, unit: amount.unit, points: flows.map(flow => flow.point), notes: [] },
+		],
+		sankey: {
+			sourceName: destination ? label.header : "From",
+			targetName: destination?.header ?? "To",
+			sources,
+			targets,
+			flows,
+			total: combine(sources.map(node => node.total)),
+		},
 		title: plan.title,
 	};
 }
@@ -3359,6 +3542,7 @@ interface Fact extends Takeaway {
  * sentence over the figures as the table wrote them.
  */
 function chartFacts(spec: ChartSpec): Fact[] {
+	if (spec.sankey) return sankeyFacts(spec.sankey);
 	const facts: Fact[] = [];
 	const { categories, series } = spec;
 	const name = (at: number) => categories[at]!;
@@ -3585,6 +3769,32 @@ function flowFacts(spec: ChartSpec, total: ChartPoint): Fact[] {
 			text: `${first.name} is ${Math.round(lead * 100)}% ${of}`,
 			weight: 1 + lead,
 			striking,
+		},
+	];
+}
+
+/** The leading route is a headline when it accounts for most of the amount or towers over the next. */
+function sankeyFacts({ sources, targets, flows, total }: ChartSankey): Fact[] {
+	let first = flows[0]!;
+	let runnerUp = 0;
+	for (let at = 1; at < flows.length; at++) {
+		const flow = flows[at]!;
+		if (flow.point.value > first.point.value) {
+			runnerUp = first.point.value;
+			first = flow;
+		} else runnerUp = Math.max(runnerUp, flow.point.value);
+	}
+	if (first.point.value === runnerUp) return [];
+	const from = sources[first.source]!.name;
+	const to = targets[first.target]!.name;
+	const share = first.point.value / total.value;
+	const amount = first.point.text && total.text ? `${first.point.text} of ${total.text}` : percentText(share * 100);
+	return [
+		{
+			key: `flow:${first.source}:${first.target}`,
+			text: from === to ? `${amount} stayed ${to}` : `${amount} moved from ${from} to ${to}`,
+			weight: 1 + share,
+			striking: share >= DOMINANT_PART || first.point.value / runnerUp >= STRIKING,
 		},
 	];
 }
@@ -4424,6 +4634,8 @@ export function worthCharting(spec: ChartSpec): boolean {
 	const { kind, categories, series } = spec;
 	if (kind === "stat") return statStory(series) !== undefined;
 	if (kind === "calendar") return true;
+	// The flows add endpoint totals and a picture of splitting or merging, even for equal amounts.
+	if (kind === "sankey") return spec.sankey !== undefined;
 	// Factors share no unit with the table's figures: three metrics are enough once one moves noticeably.
 	if (kind === "change")
 		return (

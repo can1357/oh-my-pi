@@ -115,6 +115,23 @@ describe("candidateCharts", () => {
 		).toBe(true);
 	});
 
+	it("offers the flow network along with a chart of additional selected results", () => {
+		const moves = request([
+			["From", "To", "Requests", "Retries"],
+			["Gateway", "API", "135", "20"],
+			["Gateway", "Cache", "90", "4"],
+			["API", "Cache", "15", "2"],
+			["API", "Worker", "70", "10"],
+		]);
+		const charts = drawn(moves, { c3: yes(0.9) });
+		expect(
+			charts.some(chart =>
+				chart.startsWith('Sankey chart: ribbons from "From" states to "To" states, each sized by "Requests"'),
+			),
+		).toBe(true);
+		expect(charts.some(chart => chart.startsWith('Bar chart: one bar per From for "Retries"'))).toBe(true);
+	});
+
 	it("leads with a scorecard of the mixed-unit results and never divides unlike columns", () => {
 		// Median, Median tokens and the p-value share a unit (bare numbers) but not a quantity.
 		const charts = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.2) });

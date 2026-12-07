@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { buildChart, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
+import { buildChart, guessNaming, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
 import { renderChartSvg } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-svg";
 import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 
@@ -456,6 +456,101 @@ describe("tradeoff chart", () => {
 	});
 });
 
+describe("Sankey charts", () => {
+	it("draws correctly sized verdict flows with readable totals on both sides", () => {
+		const table = analyzeTable(
+			["参考变化", "对数"],
+			ROWS.map(row => row.slice(0, 2)),
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("sankey");
+		expect(plan?.title).toBe("357 of 447 stayed insufficient");
+		const svg = renderChartSvg(buildChart(table, plan!)!);
+		const [, width, height] = /viewBox="0 0 (\d+) (\d+)"/.exec(svg)!;
+		const [, plotTop] = [...svg.matchAll(/<g transform="translate\(0 ([\d.]+)\)">/g)].at(-1)!;
+		const nodes = [
+			...svg.matchAll(
+				/<text x="([\d.]+)" y="([\d.]+)" fill="var\(--fg\)"( text-anchor="end")?>([^<]+)<tspan font-weight="600">(\d+)<\/tspan><\/text>/g,
+			),
+		].map(([, x, y, left, name, total]) => ({
+			x: Number(x),
+			y: Number(y) + Number(plotTop),
+			left: Boolean(left),
+			name: name!.trim(),
+			total: Number(total),
+		}));
+		const extent = { supported: 86, contradicted: 105, insufficient: 100 };
+		for (const left of [true, false]) {
+			const side = nodes.filter(node => node.left === left).sort((a, b) => a.y - b.y);
+			expect(side.map(node => [node.name, node.total])).toEqual(
+				left
+					? [
+							["supported", 45],
+							["contradicted", 45],
+							["insufficient", 357],
+						]
+					: [
+							["supported", 9],
+							["contradicted", 9],
+							["insufficient", 429],
+						],
+			);
+			for (const [at, node] of side.entries()) {
+				const room =
+					node.name === "supported"
+						? extent.supported
+						: node.name === "contradicted"
+							? extent.contradicted
+							: extent.insufficient;
+				expect(left ? node.x - room : node.x + room).toBeWithin(0, Number(width));
+				expect(node.y).toBeWithin(12, Number(height) - 4);
+				if (at > 0) expect(node.y - side[at - 1]!.y).toBeGreaterThan(13);
+			}
+		}
+
+		const ribbons = [
+			...svg.matchAll(
+				/<path d="M[\d.]+ [\d.]+ C[^"]+? ([\d.]+) L[\d.]+ ([\d.]+) C[^"]+" fill="var\(--(success|error|muted)\)"[^>]*><title>[^<]+: (\d+)<\/title><\/path>/g,
+			),
+		];
+		expect(ribbons.map(([, , , tone, count]) => [tone, Number(count)])).toEqual([
+			["success", 45],
+			["error", 9],
+			["error", 9],
+			["error", 27],
+			["muted", 357],
+		]);
+		const [, largestTop, largestBottom] = ribbons.at(-1)!;
+		const heightPerUnit = (Number(largestBottom) - Number(largestTop)) / 357;
+		for (const [, top, bottom, , count] of ribbons.slice(0, -1))
+			expect(Math.abs(Number(bottom) - Number(top) - Number(count) * heightPerUnit)).toBeLessThan(0.15);
+		expect(
+			[...svg.matchAll(/font-size="11" text-anchor="end">(\d+)<\/text>/g)].map(([, count]) => Number(count)),
+		).toEqual([45, 27, 357]);
+	});
+
+	it("combines repeated From/To routes and uses the first non-negative amount", () => {
+		const table = analyzeTable(
+			["From", "To", "Delta", "Jobs", "Retries"],
+			[
+				["Queued", "Running", "-2", "6", "5"],
+				["Queued", "Running", "1", "4", "2"],
+				["Running", "Finished", "0", "7", "4"],
+				["Running", "Failed", "1", "2", "1"],
+			],
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("sankey");
+		const svg = renderChartSvg(buildChart(table, plan!)!);
+		expect([...svg.matchAll(/<path [^>]+><title>([^<]+)<\/title><\/path>/g)].map(([, route]) => route)).toEqual([
+			"Queued → Running: 10",
+			"Running → Finished: 7",
+			"Running → Failed: 2",
+		]);
+		expect(svg).toContain("ribbon width = Jobs");
+	});
+});
+
 describe("chart label column", () => {
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).
@@ -469,7 +564,14 @@ describe("chart label column", () => {
 				header,
 				ROWS.map(row => row.slice(0, columns)),
 			);
-			const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+			const spec = buildChart(table, {
+				kind,
+				label: table.label?.index,
+				...guessNaming(table, table.label),
+				series: table.measures.map(column => column.index),
+				transpose: false,
+			});
+			const svg = renderChartSvg(spec!);
 			expect(
 				labels(svg)
 					.map(label => label.content)
