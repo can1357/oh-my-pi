@@ -20,7 +20,15 @@ import { type Clock, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
-import type { CursorShape, MouseTracking, ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "../io";
+import type {
+	CursorShape,
+	MouseTracking,
+	ScreenSwitch,
+	TerminalIdentity,
+	TerminalInput,
+	TerminalPort,
+	TerminalStdinListenerMap,
+} from "../io";
 import { isTernPane, TERMINAL_PROFILES } from "../caps/identity";
 import {
 	type Env,
@@ -322,6 +330,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#startup = false;
 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
 	#emojiProbe: { row: number; col: number }[] | null = null;
+	#lastIdempotentRestore = "";
+	#lastPopRestore = "";
 
 	constructor(port: TerminalPort, options: ProcessInputOptions = {}) {
 		this.#port = port;
@@ -413,6 +423,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
+		this.#lastIdempotentRestore = "";
+		this.#lastPopRestore = "";
 		this.#enterRawMode();
 		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
@@ -527,11 +539,26 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#syncCprPending();
 
-		this.#port.write(this.#restoreSequence());
+		const idempotentRestore = this.#idempotentRestoreSequence();
+		const popRestore = this.#popRestoreSequence();
+		this.#lastIdempotentRestore = idempotentRestore;
+		this.#lastPopRestore = popRestore;
+		this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
 		this.#rearmPaste = false;
+	}
+
+	restoreSequence(options?: { readonly idempotentOnly?: boolean }): string {
+		const idempotent = this.#started ? this.#idempotentRestoreSequence() : this.#lastIdempotentRestore;
+		if (options?.idempotentOnly) return idempotent;
+		const pop = this.#started ? this.#popRestoreSequence() : this.#lastPopRestore;
+		return `${idempotent}${pop}`;
+	}
+
+	stdinListeners(): TerminalStdinListenerMap {
+		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
 	stop(): void {
@@ -713,11 +740,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 	}
 
-	#restoreSequence(): string {
+	#idempotentRestoreSequence(): string {
 		let out = this.#progress ? PROGRESS_CLEAR : "";
 		if (this.#reportFocus) out += "\x1b[?1004l";
 		if (this.#mouse !== "off") out += `\x1b[?${MOUSE_MODES[this.#mouse]}l\x1b[?1006l`;
-		if (this.#kittyFlags !== null) out += "\x1b[<u";
 		if (this.#modifyOtherKeys) out += "\x1b[>4;0m";
 		if (this.#win32Input) out += "\x1b[?9001l";
 		if (this.#inBandResize) out += "\x1b[?2048l";
@@ -729,9 +755,15 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#cursorShape !== undefined && this.#cursorShape !== "default") out += "\x1b[0 q";
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
 		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
-		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#alternateScroll) out += ALTERNATE_SCROLL_OFF;
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
+		return out;
+	}
+
+	#popRestoreSequence(): string {
+		let out = "";
+		if (this.#kittyFlags !== null) out += "\x1b[<u";
+		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
 	}
