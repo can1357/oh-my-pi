@@ -656,7 +656,9 @@ export function planChart(table: TableAnalysis): ChartPlan | undefined {
 	const guessed = guessShape(table);
 	// Two conditions on a few metrics read as a comparison where no chart of the rows would.
 	const drawn = guessed && buildChart(table, guessed);
-	const shape = (drawn && worthCharting(drawn) ? undefined : statShape(table, guessed)) ?? guessed;
+	const useful = drawn && worthCharting(drawn);
+	const tooShort = drawn !== undefined && !useful && !hasEnoughValues(drawn);
+	const shape = (useful ? undefined : statShape(table, guessed, tooShort)) ?? (tooShort ? undefined : guessed);
 	if (!shape) return undefined;
 	const plan = { ...shape, ...guessMeaning(table, shape) };
 	// Unprompted, a title states only a fact the figures alone make striking.
@@ -778,10 +780,8 @@ export function guessMeaning(
 		(plan.kind !== "scorecard" && table.columns.some(column => BEFORE.test(column.header)));
 	const polarity: Record<number, Polarity> = {};
 	for (const column of table.columns) {
-		// A signed delta's sign convention (saved vs. spent) is not in its unit.
-		if (column === label || column.role !== "measure" || DELTA.test(column.header) || column.signedShare >= 0.5)
-			continue;
-		const guessed = dimPolarity(column.dim, column.unit, change, column.scores);
+		if (column === label || column.role !== "measure") continue;
+		const guessed = plan.kind === "scatter" ? tradeoffPolarity(column) : measurePolarity(column, change);
 		if (guessed) polarity[column.index] = guessed;
 	}
 	const rowPolarity: Record<number, Polarity> = {};
@@ -803,6 +803,41 @@ export function guessMeaning(
 /** Whether `plan`'s rows may each be a metric of their own: a `change`, a transposed table, or mixed-unit columns. */
 export function rowsAreMetrics(table: TableAnalysis, plan: ChartPlan): boolean {
 	return plan.kind === "change" || plan.transpose || plan.series.some(index => table.columns[index]?.mixed);
+}
+
+/** A signed delta's sign convention (saved vs. spent) is not in its unit. */
+function measurePolarity(column: TableColumn, change: boolean): Polarity | undefined {
+	if (DELTA.test(column.header) || column.signedShare >= 0.5) return undefined;
+	return dimPolarity(column.dim, column.unit, change, column.scores);
+}
+
+/** Headers where the quantity is a burden or an outcome, not a budget, capacity, or share of a total. */
+const TRADEOFF_COST = /\b(?:cost|spend|price|expense)\b/i;
+const TRADEOFF_FOOTPRINT = /\b(?:footprint|rss|disk usage|memory usage)\b/i;
+const TRADEOFF_LOSS = /\b(?:error|failure|miss|drop|timeout)\s+rate\b/i;
+const TRADEOFF_SCORE = /\b(?:accuracy|pass(?:ed)?|success|precision|recall|auc|adherence)\b/i;
+const THROUGHPUT_HEADER = /\b(?:tps|qps|rps|throughput|tokens?(?:\/| per )s(?:ec(?:ond)?)?)\b/i;
+const TOKENS_PER_TASK = /\btokens?(?:\/| per )(?:task|run|request)\b/i;
+const ELAPSED_AGE = /\b(?:age|since)\b/i;
+
+/** A peer comparison trades results off only when the direction of each result is known. */
+function tradeoffPolarity(column: TableColumn): Polarity | undefined {
+	if (column.mixed || DELTA.test(column.header) || column.signedShare >= 0.5) return undefined;
+	if (column.dim === "duration" && ELAPSED_AGE.test(column.header)) return undefined;
+	if (
+		(column.dim === "currency" && TRADEOFF_COST.test(column.header)) ||
+		(column.dim === "bytes" && TRADEOFF_FOOTPRINT.test(column.header)) ||
+		(column.dim === "count" && TOKENS_PER_TASK.test(column.header)) ||
+		((column.dim === "percent" || column.dim === "rate") && TRADEOFF_LOSS.test(column.header))
+	)
+		return "lower";
+	if (
+		(column.dim === "percent" || column.dim === "count" || column.dim === "ratio") &&
+		TRADEOFF_SCORE.test(column.header)
+	)
+		return "higher";
+	if (column.dim === "count" && THROUGHPUT_HEADER.test(column.header)) return "higher";
+	return dimPolarity(column.dim, column.unit, false, column.scores);
 }
 
 /**
@@ -1024,14 +1059,32 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	if (dims.size === 1 && measures.length >= 4 && rows.length >= 3)
 		return { ...plan("heatmap", measures), shading: guessShading(measures, rows) };
 	if (!label && measures.length === 2 && rows.length >= 6) return plan("scatter", measures);
-	if (label?.role === "label" && measures.length === 2 && dims.size === 2 && rows.length >= MIN_TRADEOFF_ROWS) {
-		// Put the burden on x (time, spend, footprint), the outcome on y (throughput, score).
-		const burden = (column: TableColumn) => {
-			if (column.dim === "duration" || column.dim === "currency" || column.dim === "bytes") return 1;
-			return dimPolarity(column.dim, column.unit, false, column.scores) === "higher" ? -1 : 0;
-		};
-		const [first, second] = measures;
-		return plan("scatter", burden(second!) > burden(first!) ? [second!, first!] : measures);
+	const [first, second] = measures;
+	if (
+		label?.role === "label" &&
+		measures.length === 2 &&
+		first &&
+		second &&
+		dims.size === 2 &&
+		rows.length >= MIN_TRADEOFF_ROWS
+	) {
+		const a = tradeoffPolarity(first);
+		const b = tradeoffPolarity(second);
+		if (
+			a &&
+			b &&
+			!rows.some(row => TREE_NAME.test(label.cells[row]!.text)) &&
+			!derivedTradeoff(first, second, rows)
+		) {
+			let pairs = 0;
+			for (const row of rows) {
+				if (!columnCellFits(first.cells[row], first, true) || !columnCellFits(second.cells[row], second, true))
+					continue;
+				// Put a burden on x (time, spend, footprint) and the outcome on y (throughput, score).
+				if (++pairs >= MIN_TRADEOFF_ROWS)
+					return plan("scatter", a === "higher" && b === "lower" ? [second, first] : measures);
+			}
+		}
 	}
 	// Columns of one unit lying {@link QUANTITY_SPREAD}× apart count different things (`Tests` beside `Tokens`);
 	// timings and sizes spanning decades are one measurement, which dots placed on a log axis above.
@@ -1043,6 +1096,37 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		return plan(isConditionPair(measures[0]!.header, measures[1]!.header) ? "paired" : "grouped", measures);
 	if (measures.length >= 3) return plan("grouped", measures);
 	return plan("bar", measures);
+}
+
+/** A rounded share can restate amounts even when the displayed rows are only a subset of the total. */
+function derivedTradeoff(a: TableColumn, b: TableColumn, rows: readonly number[]): boolean {
+	if (a.restates === b.index || b.restates === a.index) return true;
+	const isShare = (column: TableColumn) =>
+		column.dim === "percent" && !column.scores && /\b(?:share|percent of)\b|%\s*of\b/i.test(column.header);
+	const share = isShare(a) ? a : isShare(b) ? b : undefined;
+	if (!share) return false;
+	const amount = share === a ? b : a;
+	let lo = 0;
+	let hi = Number.POSITIVE_INFINITY;
+	let paired = 0;
+	for (const row of rows) {
+		const x = plainValue(amount, row);
+		const y = plainValue(share, row);
+		if (!x || !y) continue;
+		if (x.value <= 0 || y.value <= 0) {
+			if (x.value === 0 && y.value === 0) continue;
+			return false;
+		}
+		// Rounded estimates can be coarser than their last digit. Intersect the possible scales,
+		// rather than requiring exact normalization over an incomplete list of parts.
+		const dx = writtenSlack(x) + (x.approx ? x.value * 0.05 : 0);
+		const dy = writtenSlack(y) + (y.approx ? y.value * 0.05 : 0);
+		lo = Math.max(lo, (y.value - dy) / (x.value + dx));
+		hi = Math.min(hi, (y.value + dy) / (x.value - dx));
+		if (lo > hi) return false;
+		paired++;
+	}
+	return paired >= MIN_TRADEOFF_ROWS;
 }
 
 /** Label headers saying each row is a metric of its own (`Metric`, `Stat`, `Measure`). */
@@ -1074,7 +1158,7 @@ function shareColumn(
 		let positive = 0;
 		let sum = 0;
 		for (const row of rows) {
-			const value = plainValue(share, row)?.value ?? -1;
+			const value = additiveValue(share, row)?.value ?? -1;
 			if (value < 0) return undefined;
 			if (value > 0) positive++;
 			sum += value;
@@ -1110,13 +1194,19 @@ function partAmount(column: TableColumn): boolean {
 	);
 }
 
+/** A bound such as `up to 35 GB` is not an amount that can be added to other rows. */
+function additiveValue(column: TableColumn, row: number): NumberCell | undefined {
+	const cell = plainValue(column, row);
+	return cell && !BOUND.test(cell.figure) ? cell : undefined;
+}
+
 /** `amount` gives the original figures for `share`, even where coarse rounding leaves both measures in the table. */
 function matchesShare(amount: TableColumn, share: TableColumn, rows: readonly number[]): boolean {
 	if (!partAmount(amount)) return false;
 	let positive = 0;
 	let total = 0;
 	for (const row of rows) {
-		const cell = plainValue(amount, row);
+		const cell = additiveValue(amount, row);
 		if (!cell || cell.value < 0) return false;
 		if (cell.value > 0) positive++;
 		total += cell.value;
@@ -1153,7 +1243,7 @@ function splitsTotal(table: TableAnalysis, label: TableColumn | undefined, colum
 	let positive = 0;
 	let sum = 0;
 	for (const row of rows) {
-		const cell = plainValue(column, row);
+		const cell = additiveValue(column, row);
 		if (!cell || cell.value < 0) return false;
 		if (cell.value > 0) positive++;
 		sum += cell.value;
@@ -1164,7 +1254,7 @@ function splitsTotal(table: TableAnalysis, label: TableColumn | undefined, colum
 	if (names.some(name => TOTAL_NAME.test(name)) || nested(cells, names)) return false;
 	for (const row of table.totals) {
 		if (!TOTAL_NAME.test(label.cells[row]!.text)) continue;
-		const total = plainValue(column, row);
+		const total = additiveValue(column, row);
 		if (total)
 			return (
 				addsUp(cells, total) ||
@@ -1266,14 +1356,22 @@ function guessFlow(
 		table.columns.some(other => other.restates === column.index && endsOf(other, column, rows));
 	if (!column.dim || !FLOW_DIMS[column.dim] || column.scores || column.mixed || PER_UNIT.test(column.header))
 		return undefined;
-	const cells = rows.map(row => plainValue(column, row));
-	if (cells.some(cell => !cell)) return undefined;
-	const values = cells.map(cell => cell!.value);
+	const cells: NumberCell[] = [];
+	for (const row of rows) {
+		const cell = additiveValue(column, row);
+		if (!cell) return undefined;
+		cells.push(cell);
+	}
+	const values = cells.map(cell => cell.value);
 	const negative = values.some(value => value < 0);
-	const totalRow = table.totals.find(row => plainValue(column, row));
-	const sums = totalRow !== undefined && addsUp(cells as NumberCell[], plainValue(column, totalRow)!);
+	let total: NumberCell | undefined;
+	for (const row of table.totals) {
+		total = additiveValue(column, row);
+		if (total) break;
+	}
+	const sums = total !== undefined && addsUp(cells, total);
 	// A total the rows miss is a subset or overlapping parts, not one run.
-	if ((totalRow !== undefined || led) && !sums) return undefined;
+	if ((total !== undefined || led) && !sums) return undefined;
 	const last = rows.at(-1)!;
 	// A cap stands above every step it caps (`Hard cap` $9.50 over `Video` $5.10).
 	const capped =
@@ -1796,7 +1894,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	} else {
 		categories = naming.names;
 		series = columns.map(column => ({
-			...columnSeries(column, rows, column.header, plan.kind === "scorecard"),
+			...columnSeries(column, rows, column.header, plan.kind === "scorecard", plan.kind === "scatter"),
 			// Plotted at their start, `a → b` cells rank where each began, not how it ended.
 			polarity: column.arrowShare >= 0.6 ? undefined : plan.polarity?.[column.index],
 		}));
@@ -2126,6 +2224,13 @@ function calendarChart(table: TableAnalysis, plan: ChartPlan, label: TableColumn
 
 type SankeyRoutes = Map<string, Map<string, number[]>>;
 
+/** Short natural-language states, not code identifiers, units, or descriptions of a conversion. */
+const FLOW_STATE = /^\p{L}+(?:['’-]\p{L}+)*(?: (?:\p{L}+(?:['’-]\p{L}+)*|\d+)){0,3}$/u;
+
+/** Even when written as bare numbers, an average, rate, or score is not a flow amount. */
+const NON_FLOW_AMOUNT =
+	/\b(?:latency|duration|time|seconds?|percent(?:age)?|ratio|scores?|throughput|precision|accuracy)\b/i;
+
 /** A flow table names both ends of every route, in one arrow label or two text columns. */
 function sankeyRoutes(table: TableAnalysis, source: TableColumn, target?: TableColumn): SankeyRoutes | undefined {
 	const routes: SankeyRoutes = new Map();
@@ -2136,7 +2241,7 @@ function sankeyRoutes(table: TableAnalysis, source: TableColumn, target?: TableC
 		const ends = end ? [start.text, end.text] : start.text.split(ARROW);
 		const from = ends[0]?.trim();
 		const to = ends[1]?.trim();
-		if (ends.length !== 2 || !from || !to) return undefined;
+		if (ends.length !== 2 || !from || !to || !FLOW_STATE.test(from) || !FLOW_STATE.test(to)) return undefined;
 		let targets = routes.get(from);
 		if (!targets) routes.set(from, (targets = new Map()));
 		let rows = targets.get(to);
@@ -2174,35 +2279,43 @@ export function sankeyShape(table: TableAnalysis): ChartPlan | undefined {
 	return undefined;
 }
 
-/** At least three distinct positive flows; zero-valued routes take no room in a network. */
+/** At least three distinct positive flows and a state shared by multiple routes, not isolated conversions. */
 function sankeyMeasure(column: TableColumn, routes: SankeyRoutes): boolean {
 	if (
 		column.mixed ||
-		!(column.dim === "count" || column.dim === "bytes" || column.dim === "currency" || column.dim === "duration")
+		PER_UNIT.test(column.header) ||
+		NON_FLOW_AMOUNT.test(column.header) ||
+		DELTA.test(column.header) ||
+		!(column.dim === "count" || column.dim === "bytes" || column.dim === "currency")
 	)
 		return false;
 	let size = 0;
-	for (const destinations of routes.values()) {
-		for (const rows of destinations.values()) {
+	let linked = false;
+	const states = new Set<string>();
+	for (const [source, destinations] of routes) {
+		for (const [target, rows] of destinations) {
 			let active = false;
 			for (const row of rows) {
-				const cell = plainValue(column, row);
+				const cell = additiveValue(column, row);
 				if (
 					!cell ||
 					!Number.isFinite(cell.value) ||
 					cell.value < 0 ||
 					cell.denominator !== undefined ||
 					cell.values ||
-					(column.dim === "currency" && cell.unit !== column.unit)
+					!sameChartUnit(cell, column)
 				)
 					return false;
 				active ||= cell.value > 0;
 			}
-			if (active) size++;
+			if (!active) continue;
+			size++;
+			linked ||= states.has(source) || states.has(target);
+			states.add(source);
+			states.add(target);
 		}
 	}
-	// Three distinct pairs necessarily span at least two names on one side.
-	return size >= 3;
+	return size >= 3 && linked;
 }
 
 /** Parallel rows on the same route add to one ribbon; its number is shown in the table's units. */
@@ -3233,7 +3346,7 @@ function beforeAfter(table: TableAnalysis, columns: readonly TableColumn[]): Tab
 		const start = from!.cells[row];
 		if (!to) return isNumber(start) && start.to !== undefined ? [[start.value, start.to]] : [];
 		const end = to.cells[row];
-		return isNumber(start) && isNumber(end) ? [[start.value, end.value]] : [];
+		return isScalar(start) && isScalar(end) && start.dim === end.dim ? [[start.value, end.value]] : [];
 	});
 	const positive = moves.flat().filter(value => value > 0);
 	const spread = positive.length >= 4 ? Math.max(...positive) / Math.min(...positive) : 1;
@@ -3273,7 +3386,7 @@ function againstBaseline(
 	const grid = columns.map(column =>
 		table.rows.map(row => {
 			const cell = column.cells[row];
-			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
+			return isScalar(cell) && cell.value > 0 ? cell.value : Number.NaN;
 		}),
 	);
 	if (pairSpread(grid) < ROW_SPREAD) return undefined;
@@ -4630,6 +4743,27 @@ function roundFactor(factor: number): string {
 	return factor >= 10 ? Math.round(factor).toLocaleString("en-US") : Number(factor.toFixed(1)).toString();
 }
 
+/** A lone series needs three values or two intervals; a scatter needs three pairs to show a relationship. */
+export function hasEnoughValues({ kind, series, x }: ChartSpec): boolean {
+	if (kind === "stat" || kind === "calendar" || kind === "sankey") return true;
+	if (kind === "scatter" && x) {
+		let pairs = 0;
+		const points = series[0]!.points;
+		for (let at = 0; at < points.length; at++)
+			if (points[at] && Number.isFinite(x.values[at]) && ++pairs >= MIN_TRADEOFF_ROWS) return true;
+		return false;
+	}
+	if (series.length > 1) return true;
+	let points = 0;
+	let intervals = 0;
+	for (const point of series[0]!.points) {
+		if (!point) continue;
+		if (++points >= 3) return true;
+		if (kind === "range" && point.upper !== undefined && point.upper > point.value && ++intervals >= 2) return true;
+	}
+	return false;
+}
+
 /**
  * Whether a chart of `spec` reads faster than its table: at least four
  * categories (or small-multiple panels), and either nine plotted values or a
@@ -4643,7 +4777,8 @@ function roundFactor(factor: number): string {
 export function worthCharting(spec: ChartSpec): boolean {
 	const { kind, categories, series } = spec;
 	if (kind === "stat") return statStory(series) !== undefined;
-	if (kind === "calendar") return true;
+	if (!hasEnoughValues(spec)) return false;
+	if (kind === "scatter" || kind === "calendar") return true;
 	// The flows add endpoint totals and a picture of splitting or merging, even for equal amounts.
 	if (kind === "sankey") return spec.sankey !== undefined;
 	// Factors share no unit with the table's figures: three metrics are enough once one moves noticeably.
@@ -4825,6 +4960,9 @@ const ROW_AFTER = rowMarker("after|new|patched|fixed|optimi[sz]ed|proposed|pr|br
 /** Row names that are code identifiers (`` `PI_CHUNK_LINES` ``, `MAX_OP_RETURN_LEN`): settings, not metrics. */
 const IDENTIFIER = /^`|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 
+/** Narrative text may describe a condition without naming a condition compared by the table. */
+const NARRATIVE_NAME = /^(?:subject|description|notes?|details?|summary)$/i;
+
 /** Row names of the two settings of one switch (`on` / `off`, `with` / `without`). */
 const SWITCH = /^(?:on|off|enabled|disabled|with|without|yes|no)\b/i;
 
@@ -4844,14 +4982,19 @@ const SWITCHED_OFF = /^(?:off|disabled|without|no)\b/i;
  * Every compared value is a positive plain number of its column's (or row's)
  * dimension, and the rows' names are text, not numbers.
  */
-function statShape(table: TableAnalysis, guess: ChartPlan | undefined): ChartPlan | undefined {
+function statShape(table: TableAnalysis, guess: ChartPlan | undefined, tooShort: boolean): ChartPlan | undefined {
 	const label = table.columns[guess?.label ?? table.label?.index ?? -1];
 	const { rows } = table;
 	// A label of numbers names rows only where it leads the table (`1 MiB (Windows default)`), not as a
 	// column of figures (`9.0s`, `up to 32.9s`) picked to name them.
-	if (label?.role !== "label" || (label.index > 0 && rows.some(row => isNumber(label.cells[row])))) return undefined;
+	if (
+		label?.role !== "label" ||
+		NARRATIVE_NAME.test(label.header) ||
+		(label.index > 0 && rows.some(row => isNumber(label.cells[row])))
+	)
+		return undefined;
 	const plain = (cell: Cell | undefined, dim: Dimension | undefined): cell is NumberCell =>
-		isNumber(cell) && cell.dim === dim && cell.value > 0 && cell.upper === undefined && cell.to === undefined;
+		isScalar(cell) && cell.dim === dim && cell.value > 0 && cell.upper === undefined && cell.to === undefined;
 	const measures = table.measures.filter(column => column !== label && !DELTA.test(column.header));
 	if (rows.length === 2) {
 		const [first = "", second = ""] = rows.map(row => label.cells[row]!.text.trim());
@@ -4861,29 +5004,33 @@ function statShape(table: TableAnalysis, guess: ChartPlan | undefined): ChartPla
 			(SWITCH.test(first) && SWITCH.test(second)) ||
 			RIVALS.test(label.header);
 		const metrics = measures.filter(column => rows.every(row => plain(column.cells[row], column.dim)));
-		if (!conditions || metrics.length === 0 || metrics.length > MAX_STATS || metrics.length < measures.length)
-			return undefined;
-		const plan: ChartPlan = {
-			kind: "stat",
-			label: label.index,
-			qualifiers: [],
-			series: metrics.map(column => column.index),
-			transpose: false,
-		};
-		const spec = buildChart(table, plan);
-		return spec && statStory(spec.series) ? plan : undefined;
+		if (conditions && metrics.length > 0 && metrics.length <= MAX_STATS && metrics.length === measures.length) {
+			const plan: ChartPlan = {
+				kind: "stat",
+				label: label.index,
+				qualifiers: [],
+				series: metrics.map(column => column.index),
+				transpose: false,
+			};
+			const spec = buildChart(table, plan);
+			if (spec && statStory(spec.series)) return plan;
+		}
 	}
-	if (rows.length < 2 || rows.length > 3 || measures.length !== 2) return undefined;
+	// Two complete metrics can rescue an otherwise too-short single series of factors.
+	if (rows.length < 2 || rows.length > 3 || (rows.length === 2 && !tooShort) || measures.length !== 2)
+		return undefined;
 	const [before, after] = measures;
 	if (!before || !after || !isTransition(before.header, after.header)) return undefined;
 	// Settings change rather than measure; buckets of one population (`Severity | Open | Fixed`) split it.
 	if (BUCKET_HEADER.test(label.header) || rows.some(row => IDENTIFIER.test(label.cells[row]!.text.trim())))
 		return undefined;
-	const dims = rows.map(row => {
-		const cell = before.cells[row];
-		return isNumber(cell) ? cell.dim : undefined;
-	});
-	if (!rows.every((row, at) => dims[at] && plain(before.cells[row], dims[at]) && plain(after.cells[row], dims[at])))
+	if (
+		!rows.every(row => {
+			const first = before.cells[row];
+			const second = after.cells[row];
+			return isNumber(first) && plain(first, first.dim) && plain(second, first.dim) && sameChartUnit(first, second);
+		})
+	)
 		return undefined;
 	const plan: ChartPlan = {
 		kind: "stat",
@@ -5116,9 +5263,14 @@ function arrowSubject(header: string): string {
 	return subject || header;
 }
 
-/** `to` as a factor of `from` (`59.4 s → 1.23 s` is 0.0207), when both are numbers of one dimension. */
+/** A slash list is not a scalar observation, even if its first item is a number. */
+function isScalar(cell: Cell | undefined): cell is NumberCell {
+	return isNumber(cell) && cell.values === undefined;
+}
+
+/** `to` as a factor of `from` (`59.4 s → 1.23 s` is 0.0207), when both are scalar numbers of one dimension. */
 function changePoint(from: Cell | undefined, to: Cell | undefined): ChartPoint | undefined {
-	if (!isNumber(from) || !isNumber(to) || from.dim !== to.dim || from.value <= 0 || to.value < 0) return undefined;
+	if (!isScalar(from) || !isScalar(to) || from.dim !== to.dim || from.value <= 0 || to.value < 0) return undefined;
 	return {
 		value: to.value / from.value,
 		text: `${from.figure} → ${to.figure}`,
@@ -5555,13 +5707,29 @@ function columnValues(column: TableColumn, rows: readonly number[]): number[] {
 	return values;
 }
 
-/** A column as a series: its cells of the column's dimension, other cells as gaps (status words kept as notes). */
-function columnSeries(column: TableColumn, rows: readonly number[], name: string, written = false): ChartSeries {
+/** Rates and money are not converted to base units (`TF/s` vs `TB/s`, EUR vs USD). */
+function sameChartUnit(a: NumberCell, b: Pick<TableColumn, "dim" | "unit">): boolean {
+	return a.dim === b.dim && ((a.dim !== "rate" && a.dim !== "currency") || a.unit === b.unit);
+}
+
+/** Whether a cell fits the dominant dimension, and the same unit where the comparison needs it. */
+function columnCellFits(cell: Cell | undefined, column: TableColumn, matchUnits: boolean): cell is NumberCell {
+	return matchUnits ? isScalar(cell) && sameChartUnit(cell, column) : isNumber(cell) && cell.dim === column.dim;
+}
+
+/** A column as a series: its cells of the chosen unit, other cells as gaps (unplotted scatter values kept as notes). */
+function columnSeries(
+	column: TableColumn,
+	rows: readonly number[],
+	name: string,
+	written = false,
+	matchUnits = false,
+): ChartSeries {
 	const points: (ChartPoint | null)[] = [];
 	const notes: (string | undefined)[] = [];
 	for (const row of rows) {
 		const cell = column.cells[row]!;
-		const fits = isNumber(cell) && cell.dim === column.dim;
+		const fits = columnCellFits(cell, column, matchUnits);
 		// A lone `5× → 2×` among plain values is where the row stands now: its end, not its start.
 		const moved = fits && cell.to !== undefined && column.arrowShare < 0.6;
 		points.push(
@@ -5575,7 +5743,7 @@ function columnSeries(column: TableColumn, rows: readonly number[], name: string
 					? point(cell, written)
 					: null,
 		);
-		notes.push(!fits && cell.kind !== "missing" && !isNumber(cell) ? cell.text : undefined);
+		notes.push(!fits && cell.kind !== "missing" && (matchUnits || !isNumber(cell)) ? cell.text : undefined);
 	}
 	return { name, dim: column.dim ?? "count", unit: column.unit, points, notes };
 }

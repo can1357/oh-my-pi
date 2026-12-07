@@ -556,7 +556,31 @@ describe("tradeoff chart", () => {
 		expect(svg).toContain(">Cost (log)</text>");
 		expect(svg).toContain(">Pass rate</text>");
 		expect(svg).toContain(">0%</text>");
-		expect(svg).not.toContain(">better</text>");
+		expect(svg).toContain(">better</text>");
+	});
+
+	it("keeps other units off the throughput axis and names their rows under the plot", () => {
+		const table = analyzeTable(
+			["Kernel", "Latency", "Throughput"],
+			[
+				["Single sequence", "5 ms", "404 TF/s"],
+				["Long batch", "11 ms", "398 TF/s"],
+				["Short batch", "1.5 ms", "378 TF/s"],
+				["Cache write", "0.14 ms", "0.95 TB/s"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("scatter");
+		const spec = buildChart(table, plan)!;
+		expect(spec.series[0]?.points.map(point => point?.text ?? null)).toEqual([
+			"404 TF/s",
+			"398 TF/s",
+			"378 TF/s",
+			null,
+		]);
+		const svg = renderChartSvg(spec);
+		expect(svg).toContain("Cache write");
+		expect(svg).toContain("0.95 TB/s");
 	});
 
 	it("still compares measures in the same dimension on a shared axis", () => {
