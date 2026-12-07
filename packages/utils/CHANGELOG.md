@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `getTouchHookCacheDir()` to resolve the file-tracking hook cache under `$XDG_CACHE_HOME/omp/cache/touch-hook` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ### Fixed
 
