@@ -152,6 +152,50 @@ printf '%s\\n' "\${COMPREPLY[@]}"
 	});
 });
 
+describe.skipIf(!hasBash)("Bash subcommand dispatch", () => {
+	// The registered commands, not the fixture above: short flags collide across commands there
+	// (`-p` is boolean at the root and value-taking elsewhere), which the fixture cannot show.
+	/** Candidates `_omp` offers for the word after `args`. */
+	async function candidates(...args: string[]): Promise<string[]> {
+		const script = `${await generateLiveCompletion("bash")}
+compopt() { :; }
+COMP_WORDS=(omp "$@")
+COMP_CWORD=$#
+_omp
+printf '%s\n' "\${COMPREPLY[@]}"
+`;
+		const result = Bun.spawnSync(["bash", "--noprofile", "--norc", "-c", script, "bash", ...args], {
+			env: { ...process.env, BASH_ENV: "" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		return result.stdout.toString().split("\n").filter(Boolean);
+	}
+
+	it("does not take a value-taking flag's argument as the subcommand", async () => {
+		// `--model` consumes `commit`, so the cursor is still at the top level.
+		const offered = await candidates("--model", "commit", "");
+		expect(offered).toContain("worktree");
+		expect(offered).not.toContain("--push");
+	});
+
+	it("does not skip the word after a flag that already holds its value", async () => {
+		// `--model=opus` consumes nothing after it, so `commit` is the subcommand.
+		const offered = await candidates("--model=opus", "commit", "--");
+		expect(offered).toContain("--push");
+	});
+
+	it("still dispatches on the word after a boolean flag, including a short one shared with another command", async () => {
+		// `--print` and `-p` take no value at the root, even though another command's `-p` consumes one.
+		for (const flag of ["--print", "-p", "-c"]) {
+			const offered = await candidates(flag, "commit", "--");
+			expect(offered).toContain("--push");
+		}
+		// `-mopus` keeps its value inside the one word, so `commit` is still the subcommand.
+		const attached = await candidates("-mopus", "commit", "--");
+		expect(attached).toContain("--push");
+	});
+});
+
 const hasZsh = process.platform !== "win32" && $which("zsh") !== null;
 
 describe.skipIf(!hasZsh)("zsh action helper under _arguments' calling convention", () => {

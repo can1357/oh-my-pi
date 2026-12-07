@@ -247,6 +247,36 @@ ${arms.join("\n")}
 }`;
 }
 
+/**
+ * `--name` and `-c` of the root flags that consume the next word. Only the root command's: the scan
+ * runs before the subcommand is known, and a short name means a value-taking flag on one command and a
+ * boolean on another. Folding every command's short names into one pattern would make the root's boolean
+ * `-p` consume the following word. A subcommand's own flags are completed after it is dispatched.
+ *
+ * `--flag=value` is matched apart from the bare flag, because it already holds its value and consumes
+ * nothing after it. Boolean flags are absent, so the word after one can be a subcommand.
+ */
+function valueTakingLabels(spec: CompletionSpec): string[] {
+	return spec.root.flags.filter(flag => flag.value.kind !== "flag").flatMap(flagLabels);
+}
+
+/** Bare flags, whose value is the following word. */
+function valueTakingFlags(spec: CompletionSpec): string {
+	return valueTakingLabels(spec).join("|");
+}
+
+/**
+ * Long flags already holding their value (`--model=opus`). Short flags are left out: `-m=*` is a glob
+ * that also matches the attached form `-mopus`, whose value is inside the same word, so the next word
+ * would be skipped though the parser keeps it.
+ */
+function valueTakingEquals(spec: CompletionSpec): string {
+	return valueTakingLabels(spec)
+		.filter(label => label.startsWith("--"))
+		.map(label => `${label}=*`)
+		.join("|");
+}
+
 function generateBash(spec: CompletionSpec): string {
 	const { bin } = spec;
 	const subWords = bashWords(spec.commands.flatMap(commandTokens).sort());
@@ -298,8 +328,12 @@ function generateBash(spec: CompletionSpec): string {
 	cur="\${COMP_WORDS[COMP_CWORD]}"
 	prev="\${COMP_WORDS[COMP_CWORD-1]}"
 	cmd=""
+	# A value-taking flag consumes the following word, so that word is not a subcommand.
+	# --cwd update <Tab> must stay at the top level, not complete the update command.
 	for (( i=1; i < COMP_CWORD; i++ )); do
 		case "\${COMP_WORDS[i]}" in
+			${valueTakingEquals(spec)}) ;;
+			${valueTakingFlags(spec)}) i=$((i + 1)) ;;
 			-*) ;;
 			*) cmd="\${COMP_WORDS[i]}"; break ;;
 		esac
