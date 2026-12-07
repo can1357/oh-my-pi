@@ -1217,7 +1217,7 @@
             const attemptLabel = assistantAttemptLabel(msg);
             if (attemptLabel) {
               const cost = msg.usage.cost?.total;
-              const costText = cost > 0 ? ` · $${cost.toFixed(6)}` : '';
+              const costText = cost >= 0.000001 ? ` · $${cost.toFixed(6)}` : cost > 0 ? ' · &lt; $0.000001' : '';
               const labelClass = msg.stopReason === 'aborted' ? ' class="error-text"' : '';
               html += `<div${labelClass}>${attemptLabel}${costText}</div>`;
             } else if (msg.stopReason === 'aborted') {
