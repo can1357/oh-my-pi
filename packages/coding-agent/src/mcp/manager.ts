@@ -1193,20 +1193,41 @@ export class MCPManager implements MCPManagerApi {
 				if (owned && this.#startupOwned.get(name) === owned) this.#endStartup(name);
 			};
 			let retrying = false;
+			let published = false;
 			const startupUpdate = toolsPromise
 				.then(async ({ connection, serverTools }) => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
 					this.#publishServerTools(name, connection, serverTools);
-					await this.#notifyOwnerToolsChanged();
-
-					notify({ type: "connected", serverName: name });
+					published = true;
+					try {
+						notify({ type: "connected", serverName: name });
+					} catch (error) {
+						logger.warn("MCP connection status listener failed", { path: `mcp:${name}`, error });
+					}
+					try {
+						await this.#notifyOwnerToolsChanged();
+					} catch (error) {
+						logger.warn("MCP owner tools-changed notification failed", { path: `mcp:${name}`, error });
+					}
 					void this.#loadServerResourcesAndPrompts(name, connection);
 				})
 				.catch(error => {
+					if (published) return;
 					// disconnectAll or disconnectServer aborted this connect: torn down, not failed.
-					if (isAbortedHandshake(connectSignal, error) || this.#pendingToolLoads.get(name) !== toolsPromise)
+					if (isAbortedHandshake(connectSignal, error) || this.#pendingToolLoads.get(name) !== toolsPromise) {
+						if (this.#pendingToolLoads.get(name) === toolsPromise) {
+							this.#pendingToolLoads.delete(name);
+						}
+						if (
+							!this.#connections.has(name) &&
+							!this.#pendingConnections.has(name) &&
+							!this.#pendingToolLoads.has(name)
+						) {
+							notify({ type: "disconnected", serverName: name });
+						}
 						return;
+					}
 					this.#pendingToolLoads.delete(name);
 					const message = error instanceof Error ? error.message : String(error);
 					notify(createMcpStartupFailure(name, message, sources[name]));
@@ -1217,7 +1238,12 @@ export class MCPManager implements MCPManagerApi {
 						notify({ type: "reconnecting", serverName: name });
 						const stopForwarding = onStatus
 							? this.addConnectionStatusListener(event => {
-									if ((event.type === "connected" || event.type === "failed") && event.serverName === name) {
+									if (
+										(event.type === "connected" ||
+											event.type === "failed" ||
+											event.type === "disconnected") &&
+										event.serverName === name
+									) {
 										onStatus(event);
 									}
 								})
@@ -2018,11 +2044,21 @@ export class MCPManager implements MCPManagerApi {
 		this.#epoch++;
 		this.#connectAbort.abort();
 		this.#connectAbort = new AbortController();
+		const pendingConnections = new Map(this.#pendingConnections);
+		const pendingToolLoads = new Map(this.#pendingToolLoads);
 		const promises = Array.from(this.#connections, ([name, connection]) => this.#discardConnection(name, connection));
 		await Promise.allSettled(promises);
-
-		this.#pendingConnections.clear();
-		this.#pendingToolLoads.clear();
+		for (const [name, promise] of pendingConnections) {
+			if (this.#pendingConnections.get(name) === promise) this.#pendingConnections.delete(name);
+		}
+		for (const [name, promise] of pendingToolLoads) {
+			if (this.#pendingToolLoads.get(name) === promise) this.#pendingToolLoads.delete(name);
+		}
+		for (const name of new Set([...pendingConnections.keys(), ...pendingToolLoads.keys()])) {
+			if (!this.#connections.has(name) && !this.#pendingConnections.has(name) && !this.#pendingToolLoads.has(name)) {
+				this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+			}
+		}
 		this.#startupUpdates.clear();
 		this.#startupOwned.clear();
 		this.#startupTools.clear();
@@ -2089,23 +2125,65 @@ export class MCPManager implements MCPManagerApi {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
 		const source = this.#sources.get(name) ?? connection?._source;
-		if (!config) return null;
+		if (!config) {
+			this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+			return null;
+		}
+
+		const reconnectEpoch = this.#epoch;
+		const initialConfig = config;
 
 		if (options.authChallenge) {
 			if (!this.#authHandler) {
 				logger.error("MCP auth challenge cannot be handled; no auth handler is configured", {
 					path: `mcp:${name}`,
 				});
+				if (!connection) {
+					this.#emitConnectionStatus({ type: "failed", serverName: name, error: "No auth handler is configured" });
+				}
 				return null;
 			}
 			try {
 				const refreshedConfig = await this.#authHandler(name, options.authChallenge);
-				if (!refreshedConfig) return null;
+				if (this.#epoch !== reconnectEpoch || this.#serverConfigs.get(name) !== initialConfig) {
+					if (
+						!this.#connections.has(name) &&
+						!this.#pendingConnections.has(name) &&
+						!this.#pendingToolLoads.has(name)
+					) {
+						this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+					}
+					return null;
+				}
+				if (!refreshedConfig) {
+					if (!connection) {
+						this.#emitConnectionStatus({
+							type: "failed",
+							serverName: name,
+							error: "Authentication cancelled or failed",
+						});
+					}
+					return null;
+				}
 				config = refreshedConfig;
 				this.#serverConfigs.set(name, config);
 				if (connection) connection.config = config;
 			} catch (error) {
+				if (this.#epoch !== reconnectEpoch || this.#serverConfigs.get(name) !== initialConfig) {
+					if (
+						!this.#connections.has(name) &&
+						!this.#pendingConnections.has(name) &&
+						!this.#pendingToolLoads.has(name)
+					) {
+						this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+					}
+					return null;
+				}
+				const msg = error instanceof Error ? error.message : String(error);
 				logger.error("MCP auth challenge handling failed", { path: `mcp:${name}`, error });
+				if (!connection) {
+					this.#emitConnectionStatus({ type: "failed", serverName: name, error: msg });
+				}
 				return null;
 			}
 		}
@@ -2115,7 +2193,6 @@ export class MCPManager implements MCPManagerApi {
 		// token may be what the server rejected, so mint fresh values once.
 		invalidateCommandValues(config);
 
-		const reconnectEpoch = this.#epoch;
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		try {
@@ -2136,6 +2213,13 @@ export class MCPManager implements MCPManagerApi {
 					storedEpoch: reconnectEpoch,
 					currentEpoch: this.#epoch,
 				});
+				if (
+					!this.#connections.has(name) &&
+					!this.#pendingConnections.has(name) &&
+					!this.#pendingToolLoads.has(name)
+				) {
+					this.#emitConnectionStatus({ type: "disconnected", serverName: name });
+				}
 				return null;
 			}
 			// Stale tools stay registered so they remain selected: a later call
