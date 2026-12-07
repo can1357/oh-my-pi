@@ -1,12 +1,7 @@
-import * as fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	FileSessionStorage,
-	type SessionStorageWriteOptions,
-	type WriteTextAtomicOptions,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SEED_USAGE = {
 	input: 10,
@@ -19,17 +14,12 @@ const SEED_USAGE = {
 
 /** Counts whole-file publishes and can fail the next atomic publish after a delay. */
 class CountingStorage extends FileSessionStorage {
-	/** Whole-file publishes started, sync and async. */
+	/** Atomic whole-file publishes started. */
 	publishes = 0;
 	/** When set, the next atomic publish waits `delayMs`, then throws. */
 	failNextAtomic: { delayMs: number; started: PromiseWithResolvers<void> } | undefined;
-
-	// Count in the line variants only: the base class routes an overridden
-	// `writeText*` through itself, so counting both would count each publish twice.
-	override writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
-		this.publishes++;
-		super.writeLinesSync(fpath, lines, options);
-	}
+	/** When set, the next atomic publish signals `started` and waits for `release` before writing. */
+	parkNextAtomic: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 
 	override async writeLinesAtomic(
 		fpath: string,
@@ -37,6 +27,12 @@ class CountingStorage extends FileSessionStorage {
 		options?: WriteTextAtomicOptions,
 	): Promise<void> {
 		this.publishes++;
+		const park = this.parkNextAtomic;
+		if (park) {
+			this.parkNextAtomic = undefined;
+			park.started.resolve();
+			await park.release.promise;
+		}
 		const failure = this.failNextAtomic;
 		if (failure) {
 			this.failNextAtomic = undefined;
@@ -101,6 +97,32 @@ describe("session rewrite amplification", () => {
 		}
 	});
 
+	it("publishes a second body for a rewrite requested after the first publish started serializing", async () => {
+		storage.publishes = 0;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		storage.parkNextAtomic = { started, release };
+		const first = manager.rewriteEntries();
+		await started.promise;
+		const entry = manager.getEntries().find(e => e.type === "custom");
+		if (entry?.type !== "custom") throw new Error("seed custom entry missing");
+		entry.data = { index: -1, note: "after-start" };
+		const second = manager.rewriteEntries();
+		release.resolve();
+		await Promise.all([first, second]);
+		expect(storage.publishes).toBe(2);
+
+		const reopened = await SessionManager.open(manager.getSessionFile()!, tempDir.path(), storage);
+		try {
+			const notes = reopened
+				.getEntries()
+				.flatMap(e => (e.type === "custom" ? [(e.data as { note?: string })?.note] : []));
+			expect(notes).toContain("after-start");
+		} finally {
+			await reopened.close();
+		}
+	});
+
 	it("does not leave a failed queued rewrite for later rewrites to join", async () => {
 		storage.publishes = 0;
 		const started = Promise.withResolvers<void>();
@@ -118,10 +140,17 @@ describe("session rewrite amplification", () => {
 			(error: unknown) => error,
 		);
 		expect(await firstSettled).toBeInstanceOf(Error);
-		await secondSettled;
+		expect(await secondSettled).toBeInstanceOf(Error);
+		// Neither rewrite's body reached disk: R2 was rejected by the prior failure without running.
+		expect(storage.publishes).toBe(1);
 
 		const forked = await manager.fork();
 		expect(forked).toBeDefined();
-		expect(fs.existsSync(forked!.newSessionFile)).toBe(true);
+		const reopened = await SessionManager.open(forked!.newSessionFile, tempDir.path(), storage);
+		try {
+			expect(reopened.getEntries().filter(e => e.type === "custom")).toHaveLength(3);
+		} finally {
+			await reopened.close();
+		}
 	});
 });
