@@ -1678,7 +1678,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		setExtensionLinkClicksProvider(() => this.#extensionLinkClicksAvailable());
 
-		this.statusLine = new SessionStatusLine(session, { deferStartupReads: true });
+		// A fresh session's meter keeps the prepainted bar's predicted context until startup reads begin.
+		const startupContext = session.messages.length === 0 ? this.#frame.predictedContext : undefined;
+		this.statusLine = new SessionStatusLine(session, {
+			deferStartupReads: true,
+			...(startupContext ? { startupContext } : {}),
+		});
 		this.statusLine.onPullRequest = pr => setTerminalTitlePullRequest(pr?.number);
 		this.statusLine.onResetExpiryNotice = notice => this.showWarning(notice);
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
@@ -2330,7 +2335,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#inputController.setupKeyHandlers();
 		this.#inputController.setupEditorSubmitHandler();
-		this.#frame.releaseStartupKeys({ replay: true });
+		this.#frame.releaseStartupInput({ replay: true });
 		if (this.#eventBus) {
 			this.#observerRegistry.subscribeToEventBus(this.#eventBus, this.#subagentEventBus ?? this.#eventBus);
 		}
@@ -6209,7 +6214,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		this.#cancelStartupBackground?.();
-		this.#frame.releaseStartupKeys();
+		this.#frame.releaseStartupInput();
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();

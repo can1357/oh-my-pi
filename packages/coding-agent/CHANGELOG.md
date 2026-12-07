@@ -20,6 +20,10 @@
 ### Fixed
 
 - Fixed `/guided-goal` acknowledging a confirmed objective without activating goal mode: confirmation now starts the goal, and unfinished interviews survive session resume ([#22022](https://github.com/can1357/oh-my-pi/pull/22022) by [@Yuncheng-255](https://github.com/Yuncheng-255))
+- Fixed the composer bar in Tern changing shape when the session finishes loading: the model chip shows its chevron from the first frame, the thinking-effort ring no longer sweeps in a second time, and the context meter no longer empties and refills
+- Fixed clicks on the Tern composer bar (model, context, thinking effort) being ignored while the session loads; they now take effect once it is ready
+- Fixed SmolLM word completion dropping all suggestions when its worker stops; n-gram suggestions continue while SmolLM waits to retry ([#22091](https://github.com/can1357/oh-my-pi/issues/22091))
+- Fixed bash `rm` on Windows failing with "Permission denied" on read-only files where Windows refuses to delete them as is, such as inside an AppContainer ([#22084](https://github.com/can1357/oh-my-pi/issues/22084))
 - Fixed typing freezing for seconds while Mnemopi recalled, retained or consolidated memories on a large memory store; Mnemopi's database work now runs on a background thread ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
 - Fixed `tab.id(n)` and `tab.ref(id)` inside `tab.run` returning a value without the element methods, so `tab.id(n).click()` failed with `tab.id(...).click is not a function` ([#22073](https://github.com/can1357/oh-my-pi/issues/22073))
 - Bash `pgrep -f`, `pkill -f` and `pidwait -f` match a process with no command line, such as a zombie, by its name as the system tools do: `[name]` on Linux (`[name] <defunct>` for a zombie), which `pgrep -a` prints, and the kernel name on macOS, which `pgrep -lf` prints ([#21335](https://github.com/can1357/oh-my-pi/pull/21335) by [@sjawhar](https://github.com/sjawhar))
