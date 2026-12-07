@@ -412,6 +412,138 @@ async fn each_refusal_carries_the_kind_of_check_that_made_it() {
 	}
 }
 
+/// Read `a.txt` (holding `text`), then edit it under each new tag until the
+/// store has evicted the read's version. Return every tag issued, oldest
+/// first.
+async fn edit_past_retention(workspace: &common::Workspace, text: &str) -> Vec<String> {
+	let mut issued = vec![workspace.snapshot("a.txt", text, None)];
+	for line in 1..=omp_edit::store::DEFAULT_MAX_VERSIONS_PER_PATH {
+		let tag = issued.last().expect("a tag");
+		workspace
+			.apply_json(
+				&json!({ "input": format!("[a.txt#{tag}]\nPUT {line}.={line}:\n+edited {line}\n") }),
+				&common::DiskWriter::default(),
+			)
+			.await
+			.expect("edit under the latest tag");
+		issued.push(omp_edit::store::file_hash(&workspace.read("a.txt").expect("a.txt")));
+	}
+	issued
+}
+
+/// Regression: the store keeps only the newest versions of each path. An edit
+/// under a tag that this session issued, but whose version the store had
+/// evicted, was refused as an unknown tag ("not from this session"), as if the
+/// tag were invented or copied from another session. The stale-tag reply
+/// gives the unknown-tag reply's advice, with its offer of the current tag:
+/// the store has no text for the evicted version, so the reply's rows sit at
+/// the numbers the edit wrote.
+#[tokio::test]
+async fn evicted_tag_from_this_session_is_refused_as_stale() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	let text = numbered_lines(30);
+	workspace.write("a.txt", &text);
+	let issued = edit_past_retention(&workspace, &text).await;
+	let edited = workspace.read("a.txt");
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{}]\nPUT 1.=1:\n+X\n", issued[0]) }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("an evicted tag must be refused");
+	assert_eq!(error.kind(), "stale_tag");
+	let current = issued.last().expect("the current tag");
+	let message = error.to_string();
+	assert!(message.contains(&format!("resend the edit under #{current}")), "{message}");
+	assert!(!message.contains("Section is bound to"), "{message}");
+	assert_eq!(workspace.read("a.txt"), edited);
+}
+
+/// An evicted tag that another file read in this session still holds keeps
+/// the other-file reply, which names that file: the 16-bit tag may have been
+/// pasted from it.
+#[tokio::test]
+async fn evicted_tag_that_another_read_file_holds_names_that_file() {
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	let text = numbered_lines(30);
+	workspace.write("a.txt", &text);
+	let first = edit_past_retention(&workspace, &text).await.remove(0);
+	let edited = workspace.read("a.txt");
+	let other = workspace.write("b.txt", &text);
+	workspace.snapshot("b.txt", &text, None);
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{first}]\nPUT 1.=1:\n+X\n") }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("a tag another file holds must be refused");
+	assert_eq!(error.kind(), "other_file_tag");
+	let origin = omp_edit::path_policy::canonical_key(&other);
+	let origin_line = format!("Hash #{first} was issued in this session for {}.", origin.display());
+	let message = error.to_string();
+	assert!(message.contains(&origin_line), "{message}");
+	assert_eq!(workspace.read("a.txt"), edited);
+}
+
+/// Regression: the reply to a refused edit records the file's current
+/// version, which issues its tag. With the path's issued tags at the cap and
+/// the file changed out of band, that evicted the oldest one, and an edit
+/// under it was refused as an unknown tag although the store still
+/// remembered the tag when the edit arrived.
+#[tokio::test]
+async fn oldest_remembered_tag_is_stale_when_the_reply_issues_a_new_tag() {
+	const MAX_ISSUED_TAGS_PER_PATH: usize = 64;
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	let mut versions = (0..).map(|n| format!("version {n}\n{}", numbered_lines(30)));
+	let mut text_with_new_tag = |issued: &[String]| {
+		versions
+			.find(|text| !issued.contains(&omp_edit::store::file_hash(text)))
+			.expect("a text with a new tag")
+	};
+	let mut issued = Vec::new();
+	while issued.len() < MAX_ISSUED_TAGS_PER_PATH {
+		let text = text_with_new_tag(&issued);
+		issued.push(workspace.snapshot("a.txt", &text, None));
+	}
+	let changed = text_with_new_tag(&issued);
+	workspace.write("a.txt", &changed);
+	let error = workspace
+		.apply_json(
+			&json!({ "input": format!("[a.txt#{}]\nPUT 2.=2:\n+X\n", issued[0]) }),
+			&common::DiskWriter::default(),
+		)
+		.await
+		.expect_err("an evicted tag must be refused");
+	assert_eq!(error.kind(), "stale_tag", "{error}");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(changed.as_str()));
+}
+
+/// An edit under an evicted tag is still refused as another file's tag when
+/// this file is back at the tagged content and another file was read with
+/// that content. No retained version of this file records which rows were
+/// displayed, so the seen-line guard cannot check the edit. This held before
+/// the store remembered issued tags. The test keeps the other-file check on
+/// retained versions (`has_hash`): with `issued_hash` there, this edit is
+/// written.
+#[tokio::test]
+async fn evicted_tag_that_another_file_holds_is_refused_as_other_file_tag() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	let text = numbered_lines(30);
+	workspace.write("a.txt", &text);
+	let first = edit_past_retention(&workspace, &text).await.remove(0);
+	workspace.write("a.txt", &text);
+	workspace.write("b.txt", &text);
+	workspace.snapshot("b.txt", &text, Some(&[1, 2, 3]));
+	workspace.config.enforce_seen_lines = true;
+	assert_eq!(
+		refusal_kind(&workspace, &format!("[a.txt#{first}]\nPUT 20.=20:\n+X\n")).await,
+		"other_file_tag"
+	);
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(text.as_str()));
+}
+
 #[tokio::test]
 async fn anchors_past_the_end_are_out_of_range_for_puts_cuts_and_pastes() {
 	let workspace = common::Workspace::new(EditMode::Hashline);

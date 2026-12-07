@@ -104,25 +104,44 @@ export class LeftoverProcessTracker {
 
 	/** Leftover roots; undefined when the service registry cannot be read. */
 	async #listRoots(): Promise<LeftoverProcess[] | undefined> {
-		const sessionId = this.#host.sessionManager.getSessionId();
-		const excluded: number[] = [];
-		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
-			if (job.status === "running" && job.process) excluded.push(...job.process.pids());
-		}
-		const held = heldShellProcesses(sessionId);
-		const leftovers = listLeftoverProcesses(sessionId, held, excluded);
+		const leftovers = this.#listOutsideJobs([]);
 		if (leftovers.length === 0) return leftovers;
 		// Services started by the bash tool carry the tag too: only consult the daemon when
 		// there is something to exclude them from.
 		const toolSession = this.#host.toolSession();
 		if (!toolSession) return leftovers;
+		const servicePids: number[] = [];
 		try {
 			const units = await listServices(toolSession, AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS));
-			for (const unit of units) excluded.push(...unit.pids);
+			for (const unit of units) servicePids.push(...unit.pids);
 		} catch (error) {
 			logger.warn("Leftover processes: service list failed; leaving processes alone", { error: String(error) });
 			return undefined;
 		}
-		return listLeftoverProcesses(sessionId, held, excluded);
+		return this.#listOutsideJobs(servicePids);
+	}
+
+	/**
+	 * Leftover roots outside `excludedPids` and the running jobs' processes. A running job keeps starting externals (a
+	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
+	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
+	 */
+	#listOutsideJobs(excludedPids: readonly number[]): LeftoverProcess[] {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		return listLeftoverProcesses(
+			sessionId,
+			heldShellProcesses(sessionId),
+			[...excludedPids, ...this.#runningJobPids()],
+			() => this.#runningJobPids(),
+		);
+	}
+
+	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
+	#runningJobPids(): number[] {
+		const pids: number[] = [];
+		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
+			if (job.status === "running" && job.process) pids.push(...job.process.pids());
+		}
+		return pids;
 	}
 }
