@@ -908,6 +908,8 @@ fn app() -> clap::Command {
 	clap::Command::new("xargs")
 		.version("0.8.0")
 		.about("Run commands using arguments derived from standard input")
+		// GNU `xargs` takes a long option by any unambiguous prefix (`--max-ar 1`).
+		.infer_long_args(true)
 		.arg(
 			Arg::new(options::COMMAND)
 				.help("The command to run")
@@ -1023,6 +1025,69 @@ fn app() -> clap::Command {
 				.overrides_with(options::REPLACE)
 				.value_parser(clap::value_parser!(String)),
 		)
+}
+
+/// Where the command `xargs` runs starts in `words` (`words[0]` is `xargs`),
+/// once its options and their values are past; `None` when none follows and
+/// `xargs` runs `echo`.
+///
+/// The options read as [`app`] declares them, which the builtin parses with:
+/// a long one by its name or any unambiguous prefix (`--max-ar 1`), its value
+/// attached (`--max-args=1`) or the next word; a short one in a cluster, its
+/// value the rest of the cluster or the next word (`-n1`, `-n 1`). `-i` and
+/// `--replace` take only an attached value, and an option the model lacks
+/// none. The shell's launcher walk shares this reading, so an option's value
+/// is not mistaken for the command.
+pub fn xargs_command<W: AsRef<[u8]>>(words: &[W]) -> Option<usize> {
+	let app = app();
+	let separate_value =
+		|arg: &Arg| arg.get_action().takes_values() && !arg.is_require_equals_set();
+	// Mirrors clap's `infer_long_args`: an exact name wins, else a unique prefix.
+	let long_option = |name: &[u8]| {
+		let name = std::str::from_utf8(name).ok()?;
+		let exact = app.get_arguments().find(|arg| arg.get_long() == Some(name));
+		exact.or_else(|| {
+			let mut prefixed = app
+				.get_arguments()
+				.filter(|arg| arg.get_long().is_some_and(|long| long.starts_with(name)));
+			let first = prefixed.next();
+			if prefixed.next().is_none() { first } else { None }
+		})
+	};
+	let mut index = 1;
+	while let Some(word) = words.get(index) {
+		let bytes = word.as_ref();
+		if bytes == b"--" {
+			index += 1;
+			break;
+		}
+		if bytes.len() < 2 || bytes[0] != b'-' {
+			break;
+		}
+		index += 1;
+		if let Some(name) = bytes.strip_prefix(b"--") {
+			if !name.contains(&b'=') && long_option(name).is_some_and(separate_value) {
+				index += 1;
+			}
+			continue;
+		}
+		for (at, &flag) in bytes.iter().enumerate().skip(1) {
+			let Some(arg) = app
+				.get_arguments()
+				.find(|arg| arg.get_short() == Some(char::from(flag)))
+			else {
+				continue;
+			};
+			if arg.get_action().takes_values() {
+				// The rest of the cluster is the value, else the next word is.
+				if at + 1 == bytes.len() && separate_value(arg) {
+					index += 1;
+				}
+				break;
+			}
+		}
+	}
+	(index < words.len()).then_some(index)
 }
 
 fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, XargsError> {
@@ -1684,6 +1749,13 @@ mod tests {
 	async fn replace_mode_skips_empty_input_without_r() {
 		let result = run_simple(&["-I", "{}", "echo", "{}"], "").await;
 		assert_eq!(result, (0, String::new(), String::new()));
+	}
+
+	#[tokio::test]
+	async fn long_options_take_unambiguous_prefixes() {
+		let (code, out, err) = run_simple(&["--max-ar", "1", "echo", "a"], "b c\n").await;
+		assert_eq!(code, 0, "stderr: {err:?}");
+		assert_eq!(out, "a b\na c\n");
 	}
 
 	#[tokio::test]

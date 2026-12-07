@@ -122,7 +122,7 @@ pub(super) fn names_url(spec: &SpawnSpec<'_>) -> bool {
 /// remote (`ssh`) launches. The first launcher is the file `path` names:
 /// `argv[0]` is only the name it is given (`exec -a NAME`, `exec -l`).
 fn omp_command(path: &[u8], argv: &[BString]) -> Option<crate::bash::launch::Launch> {
-	if is_omp(path) {
+	if crate::bash::launch::is_omp(path, cfg!(windows)) {
 		return Some(crate::bash::launch::Launch::default());
 	}
 	let words: Vec<&[u8]> = std::iter::once(path)
@@ -133,21 +133,12 @@ fn omp_command(path: &[u8], argv: &[BString]) -> Option<crate::bash::launch::Lau
 		return None;
 	}
 	let program = launch.program(&words)?;
-	is_omp(program.as_bytes()).then_some(launch)
+	crate::bash::launch::is_omp(program.as_bytes(), cfg!(windows)).then_some(launch)
 }
 
 /// Index of `omp` in `argv` when `path`/`argv` invokes `omp` locally.
 fn omp_argv_index(path: &[u8], argv: &[BString]) -> Option<usize> {
 	omp_command(path, argv).map(|launch| launch.at)
-}
-
-/// Whether `word` names the `omp` program, by any path.
-fn is_omp(word: &[u8]) -> bool {
-	let name = word
-		.rsplit(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
-		.next()
-		.unwrap_or(word);
-	name == b"omp" || (cfg!(windows) && name.eq_ignore_ascii_case(b"omp.exe"))
 }
 
 /// Whether the environment variable `name` holds a URL to resolve. `PWD`
@@ -418,6 +409,10 @@ mod tests {
 			&["env", "-", "tool.name=/opt/omp", "grep", "x", "local://out.txt"][..],
 			&["timeout", "30", "grep", "omp", "local://out.txt"][..],
 			&["command", "-v", "omp", "local://out.txt"][..],
+			// The value of `--max-args`, spelled as an unambiguous prefix.
+			&["xargs", "--max-a", "omp", "grep", "local://out.txt"][..],
+			&["npm", "exec", "-c", "omp read local://out.txt"][..],
+			&["npm", "install", "omp", "local://out.txt"][..],
 			&["setsid", "grep", "omp", "local://out.txt"][..],
 			&["uv", "run", "-m", "omp", "local://out.txt"][..],
 			&["ssh", "host", "omp", "read", "local://out.txt"][..],
@@ -454,6 +449,9 @@ mod tests {
 			(&["time", "FOO=bar", "omp", "read", "local://out.txt"][..], 2),
 			(&["stdbuf", "-oL", "omp", "read", "local://out.txt"][..], 2),
 			(&["xargs", "-a", "local://list", "omp", "read", "local://out.txt"][..], 3),
+			(&["xargs", "--max-ar", "1", "omp", "read", "local://out.txt"][..], 3),
+			(&["npm", "exec", "--", "omp", "read", "local://out.txt"][..], 3),
+			(&["npm", "--loglevel", "warn", "x", "--yes", "omp", "read", "local://out.txt"][..], 5),
 			(&["ifne", "omp", "read", "local://out.txt"][..], 1),
 			(&["uv", "run", "-w", "requests", "omp", "read", "local://out.txt"][..], 4),
 			(&["env", "-S", "omp", "read", "local://out.txt"][..], 2),

@@ -783,6 +783,46 @@ async fn omp_path_with_spaces_keeps_url_operands_and_still_resolves() {
 	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
 }
 
+/// The launcher's own option model finds the command it runs: `omp` behind
+/// `xargs`'s `--max-args` spelled as an unambiguous prefix, or behind
+/// `npm exec`/`npm x`, receives its URLs as written; another command there
+/// receives host paths.
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_behind_abbreviated_xargs_options_and_npm_exec_keeps_its_urls() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let directory = tempfile::tempdir().expect("isolated provider filesystem");
+	let docs = directory.path().join("docs");
+	fs::create_dir(&docs).expect("provider directory");
+	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
+	let bin = tempfile::tempdir().expect("program directory");
+	// Stand-in launchers print the arguments they were spawned with.
+	for name in ["xargs", "npm"] {
+		let launcher = bin.path().join(name);
+		fs::write(&launcher, b"#!/bin/sh\nprintf '%s\\n' \"$*\"\n").expect("stand-in launcher");
+		fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+			.expect("executable stand-in");
+	}
+	let script = format!(
+		"'{bin}/xargs' --max-ar 1 omp read virtual://docs/a.txt; '{bin}/xargs' --max-ar 1 grep omp \
+		 virtual://docs/a.txt; '{bin}/npm' exec -- omp read virtual://docs/a.txt; '{bin}/npm' x -- \
+		 omp read virtual://docs/a.txt; '{bin}/npm' exec -- grep omp virtual://docs/a.txt",
+		bin = bin.path().display(),
+	);
+	let run = run_virtual(directory.path(), &script).await;
+	assert_eq!(run.status, Some(0), "{}", run.stderr);
+	let file = docs.join("a.txt").display().to_string();
+	let expected = [
+		"--max-ar 1 omp read virtual://docs/a.txt".to_owned(),
+		format!("--max-ar 1 grep omp {file}"),
+		"exec -- omp read virtual://docs/a.txt".to_owned(),
+		"x -- omp read virtual://docs/a.txt".to_owned(),
+		format!("exec -- grep omp {file}"),
+	];
+	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
 /// A provider directory that aliases a real one is a usable working directory
 /// for a child process, and the `PWD` the child inherits names that same host
 /// directory rather than the URL it cannot open; one that aliases nothing is

@@ -237,6 +237,19 @@ describe("hostCommandUrls", () => {
 		expect(await hostAny("coproc grep omp skill://tdd")).toBe("coproc grep omp /host/tdd");
 	});
 
+	it("keeps omp's URLs in the script eval runs, behind an abbreviated xargs option, and behind npm exec", async () => {
+		const anyBacking: UrlBacking = async url => `/host/${url.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "")}`;
+		const hostAny = (command: string) => hostCommandUrls(command, anyBacking);
+		expect(await hostAny("eval omp read skill://tdd")).toBe("eval omp read skill://tdd");
+		expect(await hostAny("eval 'omp read' skill://tdd")).toBe("eval 'omp read' skill://tdd");
+		expect(await hostAny("eval cat skill://tdd")).toBe("eval cat /host/tdd");
+		expect(await hostAny("xargs --max-ar 1 omp read skill://tdd")).toBe("xargs --max-ar 1 omp read skill://tdd");
+		expect(await hostAny("xargs --max-ar 1 grep omp skill://tdd")).toBe("xargs --max-ar 1 grep omp /host/tdd");
+		expect(await hostAny("npm exec -- omp read skill://tdd")).toBe("npm exec -- omp read skill://tdd");
+		expect(await hostAny("npm x -- omp read skill://tdd")).toBe("npm x -- omp read skill://tdd");
+		expect(await hostAny("npm exec -- grep omp skill://tdd")).toBe("npm exec -- grep omp /host/tdd");
+	});
+
 	it("treats a here-document body as input, not command text", async () => {
 		const command = [
 			"python3 - local://args.json <<'PY' && cat local://after.txt",

@@ -1,13 +1,19 @@
 //! Launcher-prefix walking for command lines (`env`, `sudo`, `nice`,
-//! `timeout`, `xargs`, `npx`, `bunx`, `uv run`, `ssh host`, …).
+//! `timeout`, `xargs`, `npx`, `npm exec`, `bunx`, `uv run`, `ssh host`, …),
+//! and the words of a script `omp` takes as its own ([`omp_words`]).
 //!
 //! Shared policy imported by:
 //! - spawn-time URL rewriting (`crate::host::urls`),
-//! - client-terminal URL rewriting (via `omp-natives`'s `shell_launch`),
+//! - client-terminal URL rewriting (via `omp-natives`'s `shell_omp_words`),
 //! - embedded-language preview highlighting
 //!   (`crate::bash::trace::viz::embedded`).
 //!
 //! Additions or option changes here affect all three callers.
+
+use crate::bash::syntax::{
+	ArrayElem, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, Features, List,
+	NO_ALIASES, Parser, Part, RedirTarget, Seq, Simple, Word, WordPart, ansi_decode_all,
+};
 
 /// A command line past its launchers (`env`, `timeout`, `sudo`, `uv run`,
 /// `ssh host`, …).
@@ -258,41 +264,19 @@ fn launcher<W: AsRef<[u8]>>(words: &[W], windows: bool) -> Option<Step> {
 		"stdbuf" => skip_options(words, 1, b"ioe", &["--input", "--output", "--error"], b"", &[])?,
 		"command" => skip_options(words, 1, b"", &[], b"vV", &[])?,
 		"exec" => skip_options(words, 1, b"a", &[], b"", &[])?,
-		"xargs" => skip_options(
-			words,
-			1,
-			b"adEILnPs",
-			&[
-				"--arg-file",
-				"--delimiter",
-				"--max-args",
-				"--max-procs",
-				"--max-chars",
-				"--process-slot-var",
-			],
-			b"",
-			&[],
-		)?,
-		"npx" => skip_options(
-			words,
-			1,
-			b"pcw",
-			&[
-				"--package",
-				"--call",
-				"--cache",
-				"--userconfig",
-				"--prefix",
-				"--loglevel",
-				"--workspace",
-				"--shell",
-				"--script-shell",
-				"--registry",
-				"--node-options",
-			],
-			b"c",
-			&["--call"],
-		)?,
+		// `xargs`'s own argument model finds what it runs: a long option by
+		// any unambiguous prefix (`--max-ar 1`), as GNU `xargs` reads it.
+		"xargs" => omp_builtins::xargs_command(words)?,
+		"npx" => skip_options(words, 1, b"pcwCLm", &NPM_VALUE_OPTIONS, b"c", &["--call"])?,
+		// `npm [options] exec|x [options] [--] command` runs what `npx` does.
+		// npm reads `-p` as `--parseable`, not `--package`.
+		"npm" => {
+			let exec = skip_options(words, 1, b"cwCLm", &NPM_VALUE_OPTIONS, b"c", &["--call"])?;
+			if !matches!(words.get(exec)?.as_ref(), b"exec" | b"x") {
+				return None;
+			}
+			skip_options(words, exec + 1, b"cwCLm", &NPM_VALUE_OPTIONS, b"c", &["--call"])?
+		},
 		"bunx" => bunx_command(words, 1)?,
 		// `bun x` runs a package binary as `bunx` does.
 		"bun" if words.get(1).is_some_and(|w| w.as_ref() == b"x") => bunx_command(words, 2)?,
@@ -397,9 +381,344 @@ fn bunx_command<W: AsRef<[u8]>>(words: &[W], from: usize) -> Option<usize> {
 	)
 }
 
+/// npm config options whose value is the next word, which `npx` and
+/// `npm exec` both read (`npm help config`).
+const NPM_VALUE_OPTIONS: [&str; 11] = [
+	"--package",
+	"--call",
+	"--cache",
+	"--userconfig",
+	"--prefix",
+	"--loglevel",
+	"--workspace",
+	"--shell",
+	"--script-shell",
+	"--registry",
+	"--node-options",
+];
+
+/// Whether `word` names the `omp` program, by any path; with `windows`, in
+/// any case and with or without `.exe`.
+pub fn is_omp(word: &[u8], windows: bool) -> bool {
+	command_name(word, windows).is_some_and(|name| {
+		if windows {
+			name.eq_ignore_ascii_case("omp")
+		} else {
+			name == "omp"
+		}
+	})
+}
+
+/// Byte offsets of the words in `script` whose URLs `omp` resolves itself
+/// (`omp read skill://x:1-20`), in order.
+///
+/// For each command that runs `omp` locally, behind its launchers
+/// ([`launch`]): its arguments, the word holding an `env -S` command line that
+/// names it, and its leading assignments when no launcher runs it (a
+/// launcher is handed them first). Compound commands, function and `coproc`
+/// bodies, `$(…)` and `<(…)` count, and so does the script `eval` joins its
+/// arguments into: an argument holding part of an `omp` command there is
+/// `omp`'s. The script is read as bash reads it, up to its first syntax
+/// error.
+pub fn omp_words(script: &[u8], windows: bool) -> Vec<u32> {
+	let mut walk = OmpWords { windows, starts: Vec::new() };
+	let mut parser = Parser::new(script, Features::NONE, NO_ALIASES);
+	while let Some(Ok(command)) = parser.next_command() {
+		walk.list(command.list());
+	}
+	walk.starts.sort_unstable();
+	walk.starts.dedup();
+	walk.starts
+}
+
+/// The walk behind [`omp_words`]: the start of each word found so far.
+struct OmpWords {
+	windows: bool,
+	starts:  Vec<u32>,
+}
+
+impl OmpWords {
+	fn list(&mut self, list: List<'_>) {
+		for item in list.items() {
+			for pipeline in item.and_or().pipelines() {
+				for command in pipeline.stages() {
+					self.command(command);
+				}
+			}
+		}
+	}
+
+	fn command(&mut self, command: Command<'_>) {
+		match command.kind() {
+			CommandKind::Simple(simple) => self.simple(simple),
+			CommandKind::Brace(list) | CommandKind::Subshell(list) => self.list(list),
+			CommandKind::If(if_cmd) => {
+				for arm in if_cmd.arms() {
+					self.list(arm.cond);
+					self.list(arm.body);
+				}
+				if let Some(body) = if_cmd.else_body() {
+					self.list(body);
+				}
+			},
+			CommandKind::While(while_cmd) => {
+				self.list(while_cmd.cond());
+				self.list(while_cmd.body());
+			},
+			CommandKind::For(for_cmd) | CommandKind::Select(for_cmd) => {
+				for word in for_cmd.words().into_iter().flatten() {
+					self.word(word);
+				}
+				self.list(for_cmd.body());
+			},
+			CommandKind::ArithFor(arith_for) => self.list(arith_for.body()),
+			CommandKind::Case(case) => {
+				self.word(case.word());
+				for arm in case.arms() {
+					for pattern in arm.patterns() {
+						self.word(pattern);
+					}
+					self.list(arm.body());
+				}
+			},
+			CommandKind::Cond(cond) => self.cond(cond),
+			CommandKind::FuncDef(func) => self.command(func.body()),
+			CommandKind::Coproc(coproc) => self.command(coproc.body()),
+			CommandKind::Repeat(repeat) => {
+				self.word(repeat.count());
+				self.list(repeat.body());
+			},
+			CommandKind::Try(try_cmd) => {
+				self.list(try_cmd.body());
+				self.list(try_cmd.always());
+			},
+			CommandKind::AnonFunc(anon) => {
+				for arg in anon.args() {
+					self.word(arg);
+				}
+				self.command(anon.body());
+			},
+			CommandKind::Arith(_) => {},
+		}
+		for redir in command.redirs() {
+			if let RedirTarget::Word(word) = redir.target() {
+				self.word(word);
+			}
+		}
+	}
+
+	fn simple(&mut self, simple: Simple<'_>) {
+		let words = simple.words();
+		for assign in simple.assigns() {
+			self.assign(assign);
+		}
+		for word in words {
+			self.word(word);
+		}
+		let values: Vec<Vec<u8>> = words.iter().map(word_value).collect();
+		let builtin = values
+			.iter()
+			.position(|value| value != b"builtin" && value != b"command");
+		if let Some(at) = builtin
+			&& values[at] == b"eval"
+		{
+			self.eval(words.skip(at + 1), &values[at + 1..]);
+			return;
+		}
+		let launch = launch_with(&values, self.windows);
+		if launch.remote
+			|| !launch
+				.program(&values)
+				.is_some_and(|program| is_omp(program.as_bytes(), self.windows))
+		{
+			return;
+		}
+		if launch.at == 0 {
+			let first = words.first().map(|word| word.span().lo);
+			self.starts.extend(
+				simple
+					.assigns()
+					.iter()
+					.map(|assign| assign.span().lo)
+					.filter(|&lo| first.is_none_or(|first| lo < first)),
+			);
+		}
+		if launch.packed {
+			self
+				.starts
+				.extend(words.get(launch.at).map(|word| word.span().lo));
+		}
+		self
+			.starts
+			.extend(words.skip(launch.at + 1).iter().map(|word| word.span().lo));
+	}
+
+	/// `eval ARG…` runs its arguments, joined by spaces, as a script: the
+	/// arguments holding a word `omp` takes there are `omp`'s.
+	fn eval(&mut self, args: Seq<'_, Word<'_>>, values: &[Vec<u8>]) {
+		let mut script = Vec::new();
+		let mut offsets = Vec::with_capacity(values.len());
+		for value in values {
+			if !offsets.is_empty() {
+				script.push(b' ');
+			}
+			offsets.push(script.len());
+			script.extend_from_slice(value);
+		}
+		for start in omp_words(&script, self.windows) {
+			// The first argument starts at 0, so one always holds the word.
+			let arg = offsets.partition_point(|&offset| offset <= start as usize) - 1;
+			self.starts.extend(args.get(arg).map(|word| word.span().lo));
+		}
+	}
+
+	fn assign(&mut self, assign: Assign<'_>) {
+		match assign.value() {
+			AssignValue::Scalar(word) => self.word(word),
+			AssignValue::Array(elems) => self.elems(elems),
+		}
+	}
+
+	fn elems(&mut self, elems: Seq<'_, ArrayElem<'_>>) {
+		for elem in elems {
+			if let Some(key) = elem.key() {
+				self.word(key);
+			}
+			self.word(elem.value());
+		}
+	}
+
+	fn cond(&mut self, cond: CondExpr<'_>) {
+		match cond.get() {
+			Cond::Unary { arg, .. } | Cond::Word(arg) => self.word(arg),
+			Cond::Binary { lhs, rhs, .. } => {
+				self.word(lhs);
+				self.word(rhs);
+			},
+			Cond::Not(inner) | Cond::Group(inner) => self.cond(inner),
+			Cond::And(lhs, rhs) | Cond::Or(lhs, rhs) => {
+				self.cond(lhs);
+				self.cond(rhs);
+			},
+		}
+	}
+
+	/// The commands `word` substitutes (`$(…)`, `<(…)`, also inside
+	/// `${…}` and array values).
+	fn word(&mut self, word: Word<'_>) {
+		self.parts(word.parts());
+	}
+
+	fn parts(&mut self, parts: Seq<'_, WordPart<'_>>) {
+		for part in parts {
+			match part.get() {
+				Part::DQuote(parts) | Part::Locale(parts) => self.parts(parts),
+				Part::Comsub(comsub) => self.list(comsub.body()),
+				Part::ProcSub(procsub) => self.list(procsub.body()),
+				Part::Param(param) => {
+					for (_, word) in param.words().into_iter().flatten() {
+						self.word(word);
+					}
+				},
+				Part::Compound(elems) => self.elems(elems),
+				_ => {},
+			}
+		}
+	}
+}
+
+/// What `word` hands its command once the shell removes the quotes. An
+/// expansion, known only when the shell runs it, stands as `$`, so the word
+/// still reads as an option or a path by its literal text (`--registry=$URL`,
+/// `"$HOME/bin/omp"`).
+fn word_value(word: Word<'_>) -> Vec<u8> {
+	let mut value = Vec::new();
+	append_value(word.parts(), &mut value);
+	value
+}
+
+fn append_value(parts: Seq<'_, WordPart<'_>>, value: &mut Vec<u8>) {
+	for part in parts {
+		match part.get() {
+			Part::Lit(bytes) | Part::Escaped(bytes) | Part::SQuote(bytes) => {
+				value.extend_from_slice(bytes);
+			},
+			Part::DQuote(parts) | Part::Locale(parts) => append_value(parts, value),
+			// Bash ends `$'…'` at a NUL.
+			Part::AnsiC(bytes) => {
+				let decoded = ansi_decode_all(bytes);
+				value.extend_from_slice(decoded.split(|&b| b == 0).next().unwrap_or_default());
+			},
+			Part::DroppedQuote => {},
+			Part::Param(_)
+			| Part::Comsub(_)
+			| Part::Arith(_)
+			| Part::ProcSub(_)
+			| Part::Compound(_)
+			| Part::BadSubst(_)
+			| Part::BadComsub(_)
+			| Part::Zsh(_) => value.push(b'$'),
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::launch;
+	use super::{launch, omp_words};
+
+	/// The words of `script` `omp` takes as its own, each cut at the blank,
+	/// `;` or `)` after its start.
+	fn omp_owned(script: &str) -> Vec<&str> {
+		omp_words(script.as_bytes(), false)
+			.into_iter()
+			.map(|start| {
+				let rest = &script[start as usize..];
+				&rest[..rest.find([' ', ';', ')']).unwrap_or(rest.len())]
+			})
+			.collect()
+	}
+
+	#[test]
+	fn eval_arguments_holding_an_omp_command_are_omps() {
+		assert_eq!(omp_owned("eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert_eq!(omp_owned(r#"eval "omp read skill://tdd""#), [r#""omp"#]);
+		assert_eq!(omp_owned("eval 'omp read' skill://tdd"), ["'omp", "skill://tdd"]);
+		assert_eq!(omp_owned("builtin eval eval omp read skill://tdd"), ["read", "skill://tdd"]);
+		assert!(omp_owned("eval cat skill://tdd").is_empty());
+		assert!(omp_owned("eval 'cat skill://tdd; echo omp'").is_empty());
+	}
+
+	#[test]
+	fn omp_words_follow_the_parsed_commands() {
+		// A substitution runs a command of its own.
+		assert_eq!(omp_owned(r#"omp read "$(cat skill://a)" skill://b"#), [
+			"read",
+			r#""$(cat"#,
+			"skill://b"
+		]);
+		assert_eq!(omp_owned("cat $(omp read skill://a) <(omp read skill://b)"), [
+			"read",
+			"skill://a",
+			"read",
+			"skill://b"
+		]);
+		// Redirections are the shell's, and a launcher is handed the
+		// assignments before `omp`.
+		assert_eq!(omp_owned("A=skill://a 2>skill://e omp read skill://b >skill://f"), [
+			"A=skill://a",
+			"read",
+			"skill://b"
+		]);
+		assert_eq!(omp_owned("A=skill://a nice omp read skill://b"), ["read", "skill://b"]);
+		assert_eq!(
+			omp_owned("if omp read a; then cat b; fi; coproc N { omp read c; }; f() { omp read d; }"),
+			["read", "a", "read", "c", "read", "d"]
+		);
+		// A packed `env -S` line holds `omp`'s words.
+		assert_eq!(omp_owned(r#"env -S "omp read" skill://a"#), [r#""omp"#, "skill://a"]);
+		assert!(omp_owned("ssh host omp read skill://a").is_empty());
+		assert_eq!(omp_words(br#""C:\Tools\OMP.EXE" read x"#, true), [19, 24]);
+	}
 
 	#[test]
 	fn env_long_option_value_does_not_hide_the_split_command() {

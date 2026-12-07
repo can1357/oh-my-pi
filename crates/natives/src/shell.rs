@@ -227,28 +227,31 @@ pub fn repair_heredoc_continuations(script: String) -> Option<String> {
 	String::from_utf8(fixed).ok()
 }
 
-/// The local target command of `words` after walking past known launchers.
-#[napi(object)]
-#[derive(Debug, Clone)]
-pub struct ShellLaunch {
-	/// Index of the word naming the program.
-	pub index:   u32,
-	/// The program's name, past an option carrying it (`env -S=omp`).
-	pub program: String,
-}
-
-/// The local target command of `words` after walking past known launchers.
+/// UTF-16 offsets of the words in `script` whose URLs `omp` resolves itself,
+/// in order; a client terminal's command keeps those words as written.
 ///
-/// Returns `null` when the target runs remotely (`ssh`) or no command word
-/// remains.
+/// They are the arguments of each command that runs `omp` locally behind its
+/// launchers (`nice`, `env -S`, `xargs`, `npm exec`, `uv run`, …), in compound
+/// commands, functions, `$(…)` and the script `eval` runs alike, as the
+/// shell's parser reads `script`. `windows` reads paths with `\` separators
+/// and `.exe` suffixes (default: the host's convention).
 #[napi]
-pub fn shell_launch(words: Vec<String>, windows: Option<bool>) -> Option<ShellLaunch> {
-	let launch = omp_shell::bash::launch::launch_with(&words, windows.unwrap_or(cfg!(windows)));
-	if launch.remote || launch.at >= words.len() {
-		return None;
+pub fn shell_omp_words(script: String, windows: Option<bool>) -> Vec<u32> {
+	let starts =
+		omp_shell::bash::launch::omp_words(script.as_bytes(), windows.unwrap_or(cfg!(windows)));
+	let mut offsets = Vec::with_capacity(starts.len());
+	let mut pending = starts.into_iter().peekable();
+	let mut units = 0u32;
+	for (byte, character) in script.char_indices() {
+		while pending.next_if(|&start| start as usize <= byte).is_some() {
+			offsets.push(units);
+		}
+		if pending.peek().is_none() {
+			break;
+		}
+		units += character.len_utf16() as u32;
 	}
-	let program = launch.program(&words)?.to_string();
-	Some(ShellLaunch { index: u32::try_from(launch.at).ok()?, program })
+	offsets
 }
 
 #[napi(object)]
