@@ -1048,14 +1048,15 @@ export interface CreateAgentSessionOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/**
 	 * Writes the specs of the root session's live job widgets. Defaults to the
-	 * `widget` model role; tests inject a fake. Ignored for child sessions,
-	 * which share their root's widgets.
+	 * `widget` model role when `hasUI` is true or `async.widgets` is set
+	 * explicitly, else none (fallback views only); tests inject a fake. Ignored
+	 * for child sessions, which share their root's widgets.
 	 */
 	jobWidgetAuthor?: JobWidgetAuthor;
 	/**
 	 * Writes the captions of the root session's long command jobs. Defaults
-	 * to the `widget` model role; ignored for child sessions, like
-	 * {@link jobWidgetAuthor}.
+	 * to the `widget` model role under the same rule as {@link jobWidgetAuthor},
+	 * else none; ignored for child sessions, like it.
 	 */
 	jobCaptionWriter?: JobCaptionWriter;
 	/**
@@ -1140,6 +1141,11 @@ export interface CreateAgentSessionOptions {
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (RPC and ACP clients), so a todo replan may name an untitled
+	 * session. `autoTitle` implies it; ignored for subagents. Default: false.
+	 */
+	showsTitle?: boolean;
 	/**
 	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
@@ -2759,14 +2765,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined;
 			},
 		};
+		// Unset, only a UI renders job widgets and captions, so headless sessions
+		// keep the local fallback views and send no `widget`-role requests. An
+		// explicit `async.widgets` decides everywhere, letting a protocol client
+		// that renders `details.jobs[].widget` opt back in.
+		const modelWidgets = cfgAsyncWidgets.isConfigured(settings)
+			? cfgAsyncWidgets.get(settings)
+			: options.hasUI === true;
 		asyncJobManager.widgets = new JobWidgets({
 			enabled: () => cfgAsyncWidgets.get(settings),
 			author:
 				options.jobWidgetAuthor ??
-				createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") }),
+				(modelWidgets
+					? createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") })
+					: undefined),
 			captioner:
 				options.jobCaptionWriter ??
-				createModelJobCaptionWriter({ ...cheapModelOptions, onUsage: usagePurpose("job-caption") }),
+				(modelWidgets
+					? createModelJobCaptionWriter({ ...cheapModelOptions, onUsage: usagePurpose("job-caption") })
+					: undefined),
 		});
 	}
 	const scopedAsyncJobManager = asyncJobManager ?? options.asyncJobManager;
@@ -5977,6 +5994,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMcpResources: cursorMcpResources,
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
+			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
 		session.captureInitialToolSignature();
