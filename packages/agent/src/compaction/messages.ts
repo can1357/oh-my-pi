@@ -23,6 +23,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 	timestamp: number;
 }
 
@@ -196,6 +198,7 @@ export function createCustomMessage(
 	timestamp: string,
 	attribution?: MessageAttribution,
 	excludeFromContext?: boolean,
+	historyRewriteAt?: number,
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -205,6 +208,7 @@ export function createCustomMessage(
 		details,
 		attribution,
 		...(excludeFromContext ? { excludeFromContext: true } : {}),
+		...(historyRewriteAt !== undefined ? { historyRewriteAt } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }

@@ -94,6 +94,7 @@ import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
+import { isPruneRollbackProviderError } from "./context-prune";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -355,6 +356,10 @@ export interface TurnRecoveryHost {
 	 */
 	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void>;
 	resetCurrentResponsesProviderSession(reason: string): void;
+	/** Whether a just-applied surgical prune is pending rollback. */
+	hasPendingPruneRollback?(): boolean;
+	/** Revert a just-applied surgical prune; true when context was restored. */
+	rollbackPendingPrune?(reason: string): Promise<boolean>;
 	/**
 	 * Spend an eligible saved reset for the blocked provider pool.
 	 * `activeBlockUnblockAtMs` is the absolute unblock time parsed from the live
@@ -412,6 +417,8 @@ type RetryPolicyOptions = {
 	allowModelFallback?: boolean;
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
+	/** Internal: failed context repair fell through to a switch-only consult; never replay the same model. */
+	switchOnly?: boolean;
 	preserveFailedTurn?: boolean;
 };
 
@@ -435,6 +442,10 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** True while a dedicated context-repair continuation is in flight (independent of `#retryAttempt`). */
+	#contextRepairRetryActive = false;
+	/** Prompt generation whose pending prune was already rolled back. */
+	#pendingPruneRolledBackForPrompt: number | undefined;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
@@ -630,6 +641,8 @@ export class TurnRecovery {
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
+		this.#pendingPruneRolledBackForPrompt = undefined;
+		this.#contextRepairRetryActive = false;
 	}
 
 	/** Sets whether one terminal empty stop is accepted for the current prompt. */
@@ -721,20 +734,28 @@ export class TurnRecovery {
 				role: this.#activeRetryFallback.role,
 			});
 		}
-		if (this.#retryAttempt === 0) {
+		if (this.#retryAttempt === 0 && !this.#contextRepairRetryActive) {
 			return;
 		}
+		const attempt = Math.max(1, this.#retryAttempt);
 		await this.#closeRetrySaga(
-			{ success: true, attempt: this.#retryAttempt },
+			{ success: true, attempt },
 			{ retryErrors: { status: "recovered", supersedingMessage: message } },
 		);
 	}
 
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
-		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
-		const attempt = this.#retryAttempt;
+		if (
+			message.stopReason !== "error" ||
+			(this.#retryAttempt === 0 && !this.#contextRepairRetryActive) ||
+			compaction.continuationScheduled
+		) {
+			return;
+		}
+		const attempt = Math.max(1, this.#retryAttempt);
 		this.#retryAttempt = 0;
+		this.#contextRepairRetryActive = false;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,
@@ -1078,6 +1099,7 @@ export class TurnRecovery {
 			} finally {
 				this.#clearPendingRetryErrors();
 				this.#retryAttempt = 0;
+				this.#contextRepairRetryActive = false;
 				this.resolveRetry();
 			}
 		}
@@ -1137,7 +1159,7 @@ export class TurnRecovery {
 	async #recordPendingRetryError(
 		message: AssistantMessage,
 		id: number,
-		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
+		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number; attempt?: number },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
@@ -1159,7 +1181,7 @@ export class TurnRecovery {
 			entryId: branchEntry.id,
 			persistenceKey,
 			recovery,
-			attempt: this.#retryAttempt,
+			attempt: options.attempt ?? this.#retryAttempt,
 			note,
 		});
 	}
@@ -1287,6 +1309,7 @@ export class TurnRecovery {
 			});
 			this.#clearPendingRetryErrors();
 			this.#retryAttempt = 0;
+			this.#contextRepairRetryActive = false;
 			this.resolveRetry();
 			// A turn with no actionable output carries no transcript value, while its
 			// provider usage can anchor the next prompt at the full failed-request size
@@ -1762,6 +1785,36 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * A 400/422 that a pending prune rollback can fix: the rollback hook is
+	 * available, a prune awaits provider acceptance, and this prompt has not
+	 * already spent its rollback.
+	 */
+	#canRecoverRejectedContext(message: AssistantMessage): boolean {
+		return (
+			this.#host.hasPendingPruneRollback?.() === true &&
+			this.#host.rollbackPendingPrune !== undefined &&
+			this.#pendingPruneRolledBackForPrompt !== this.#host.promptGeneration() &&
+			isPruneRollbackProviderError(message)
+		);
+	}
+
+	/**
+	 * Whether a pending prune rollback can safely recover this failed turn.
+	 * Respects retry-enabled, session lifecycle, and replay-safety guards so
+	 * callers can route the rollback ahead of compaction/overflow handling.
+	 */
+	canRecoverRejectedContext(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error") return false;
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (!cfgRetry.get(this.#host.settings).enabled) return false;
+		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
+		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
+		if (this.#hasReplayUnsafeOutput(message)) return false;
+		return this.#canRecoverRejectedContext(message);
+	}
+
+	/**
 	 * Check if an error is retryable (transient errors, usage limits, or
 	 * account-scoped policy denials that can rotate credentials).
 	 * Context overflow is NOT retryable (handled by compaction instead).
@@ -1773,6 +1826,9 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
+		if (this.canRecoverRejectedContext(message)) {
+			return true;
+		}
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
@@ -2879,6 +2935,125 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Try the self-healing 400/422 path before the ordinary retry policy:
+	 * revert a just-applied surgical prune.
+	 * `failed` means the request matched the repair family but nothing was
+	 * repaired (rollback restored nothing or was already attempted) — the
+	 * caller must not fall through to a blind same-model retry.
+	 */
+	async #tryRecoverRejectedContext(message: AssistantMessage): Promise<"not-applicable" | "retry" | "failed"> {
+		if (message.stopReason !== "error") return "not-applicable";
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return "not-applicable";
+		// Never mutate context for a retry the user has disabled or for a turn
+		// whose output was already committed to the user.
+		if (!cfgRetry.get(this.#host.settings).enabled) return "not-applicable";
+		if (this.#isUsagePreflightBlocked(message)) return "not-applicable";
+		if (AIError.isResponsesRequestBodyReadTimeout(message)) return "not-applicable";
+		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return "not-applicable";
+		if (this.#hasReplayUnsafeOutput(message)) return "not-applicable";
+
+		const rollback = this.#host.rollbackPendingPrune;
+		if (
+			this.#host.hasPendingPruneRollback?.() !== true ||
+			rollback === undefined ||
+			!isPruneRollbackProviderError(message)
+		) {
+			return "not-applicable";
+		}
+
+		const generation = this.#host.promptGeneration();
+		if (this.#pendingPruneRolledBackForPrompt !== generation) {
+			const reason = message.errorMessage ?? "HTTP 400";
+			if (await rollback.call(this.#host, reason)) {
+				this.#pendingPruneRolledBackForPrompt = generation;
+				logger.info("Reverted pending context prune after provider rejection", { reason });
+				await this.#host.emitSessionEvent({
+					type: "notice",
+					level: "warning",
+					message:
+						"The provider rejected the request after a context edit. The pending context prune was reverted; retrying with the restored context.",
+					source: "turn-recovery",
+				});
+				return "retry";
+			}
+		}
+
+		return "failed";
+	}
+
+	/**
+	 * Schedule a dedicated, zero-delay continuation after a surgical context
+	 * repair (pending-prune rollback).
+	 *
+	 * Uses its own once-per-prompt repair allowance independent of the transient
+	 * retry budget: `#retryAttempt` is not incremented, `retry.maxRetries` does
+	 * not gate it, and switch-only fallback flags (`fireworksFastFallback`,
+	 * `hardErrorFallback`) are cleared so the repaired request always runs on
+	 * the current model.
+	 */
+	async #scheduleContextRepairContinuation(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		if (!retrySettings.enabled) return false;
+
+		const generation = this.#host.promptGeneration();
+		if (!this.#retryPromise) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#retryPromise = promise;
+			this.#retryResolve = resolve;
+		}
+		this.#contextRepairRetryActive = true;
+
+		const errorMessage = message.errorMessage || "Unknown error";
+		const id = this.#classifyRetryMessage(message);
+		const attempt = Math.max(1, this.#retryAttempt);
+		const maxAttempts = Math.max(attempt, retrySettings.maxRetries);
+		const preserveFailedTurn = options?.preserveFailedTurn === true;
+
+		await this.#recordPendingRetryError(message, id, {
+			switchedCredential: false,
+			switchedModel: false,
+			delayMs: 0,
+			attempt,
+		});
+
+		await this.#host.emitSessionEvent({
+			type: "auto_retry_start",
+			attempt,
+			maxAttempts,
+			delayMs: 0,
+			errorMessage,
+			errorId: message.errorId,
+		});
+		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+			return this.#endCancelledRetry();
+		}
+
+		if (!preserveFailedTurn) {
+			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
+			if (this.#host.promptGeneration() === generation) {
+				this.#stripFailedAssistantTail();
+			}
+		}
+
+		this.#host.scheduleAgentContinue({
+			source: "automatic-retry",
+			delayMs: 1,
+			generation,
+			shouldContinue: () =>
+				(this.#contextRepairRetryActive || this.#retryAttempt > 0) && this.#retryPromise !== undefined,
+			onError: error =>
+				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
+					logger.error("Closing a retry saga after a failed local continuation threw", {
+						error: failure instanceof Error ? failure.message : String(failure),
+					}),
+				),
+		});
+
+		return true;
+	}
+
+	/**
 	 * Handle retryable errors with exponential backoff, credential rotation, and
 	 * model-fallback chains. Also entered for NON-retryable errors when a switch
 	 * is the recovery (`fireworksFastFallback`, `hardErrorFallback`): then a
@@ -2888,6 +3063,28 @@ export class TurnRecovery {
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		try {
+			const contextRepair = await this.#tryRecoverRejectedContext(message);
+			if (contextRepair === "retry") {
+				return await this.#scheduleContextRepairContinuation(message, {
+					allowModelFallback: options?.allowModelFallback,
+					preserveFailedTurn: options?.preserveFailedTurn,
+				});
+			}
+			if (contextRepair === "failed") {
+				// A failed context repair must never fall through to replaying the
+				// unchanged request on the same model: only a model switch may run.
+				if (options?.hardErrorFallback || options?.fireworksFastFallback) {
+					return await this.#applyRetryPolicy(message, { ...options, switchOnly: true });
+				}
+				if (this.isHardErrorFallbackEligible(message)) {
+					return await this.#applyRetryPolicy(message, {
+						...options,
+						hardErrorFallback: true,
+						switchOnly: true,
+					});
+				}
+				return false;
+			}
 			return await this.#applyRetryPolicy(message, options);
 		} catch (error) {
 			// The policy's dead ends close their own saga through
@@ -2897,7 +3094,7 @@ export class TurnRecovery {
 			// else would close it.
 			if (this.#retryPromise) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
+					{ success: false, attempt: Math.max(1, this.#retryAttempt), finalError: message.errorMessage },
 					{},
 				);
 			}
@@ -2911,6 +3108,7 @@ export class TurnRecovery {
 	 */
 	async #applyRetryPolicy(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
+		const switchOnly = options?.switchOnly === true;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
 		// not a retry loop, so it runs even when the user disabled retries: it switches
@@ -3293,10 +3491,11 @@ export class TurnRecovery {
 		}
 
 		if (
-			!staleOpenAIResponsesReplayError &&
-			!switchedCredential &&
-			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal &&
+			(switchOnly ||
+				(!staleOpenAIResponsesReplayError &&
+					!switchedCredential &&
+					!stripDemotedReasoning &&
+					!resampleMidStreamRefusal)) &&
 			currentSelector
 		) {
 			// The retry budget bounds same-model retries against a failing provider. A
@@ -3349,6 +3548,7 @@ export class TurnRecovery {
 					// the fail-fast cap), or, under `retry.rateLimitWalksChain`, a rate
 					// limit on this model, which the next attempt re-hits.
 					sameModelRetryAvailable:
+						!switchOnly &&
 						!retryBudgetExhausted &&
 						!sourceRateLimited &&
 						!classifierRefusal &&
@@ -3388,6 +3588,22 @@ export class TurnRecovery {
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
+		if (switchOnly && !switchedModel) {
+			if (this.#retryAttempt > 1 || this.#contextRepairRetryActive) {
+				await this.#closeRetrySaga(
+					{
+						success: false,
+						attempt: Math.max(1, this.#retryAttempt - 1),
+						finalError: withFitSkipped(errorMessage),
+					},
+					{ terminalTurn: message },
+				);
+			}
+			this.#retryAttempt = 0;
+			this.#contextRepairRetryActive = false;
+			this.resolveRetry();
+			return false;
+		}
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -3431,34 +3647,43 @@ export class TurnRecovery {
 			// `auto_retry_end` so subscribers tracking retry-outstanding state
 			// (e.g. suppressing a duplicate error toast) don't stay latched on
 			// an announcement that never resolves.
-			if (this.#retryAttempt > 1) {
+			if (this.#retryAttempt > 1 || this.#contextRepairRetryActive) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
+					{
+						success: false,
+						attempt: Math.max(1, this.#retryAttempt - 1),
+						finalError: withFitSkipped(terminalError),
+					},
 					{ terminalTurn: message },
 				);
 			}
 			this.#retryAttempt = 0;
+			this.#contextRepairRetryActive = false;
 			this.resolveRetry();
 			return false;
 		}
-		// A fallback switch was the whole reason we entered (Fast→base degrade or
-		// a hard-error chain consult) but it could not happen (e.g. no candidate
-		// has a credential). Don't fall through to backing-off and retrying the
-		// failing model for an error the generic classifier wouldn't retry —
-		// surface it instead.
+		// A fallback switch was the whole reason we entered (Fast→base degrade,
+		// a hard-error chain consult, or a failed context repair) but it could
+		// not happen (e.g. no candidate has a credential). Don't fall through to
+		// backing-off and retrying the failing model — surface it instead.
 		if (
 			(options?.fireworksFastFallback || options?.hardErrorFallback) &&
 			!switchedModel &&
 			!this.isRetryableError(message)
 		) {
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
-			if (this.#retryAttempt > 1) {
+			if (this.#retryAttempt > 1 || this.#contextRepairRetryActive) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
+					{
+						success: false,
+						attempt: Math.max(1, this.#retryAttempt - 1),
+						finalError: withFitSkipped(errorMessage),
+					},
 					{ terminalTurn: message },
 				);
 			}
 			this.#retryAttempt = 0;
+			this.#contextRepairRetryActive = false;
 			this.resolveRetry();
 			return false;
 		}
@@ -3467,6 +3692,7 @@ export class TurnRecovery {
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
+			this.#contextRepairRetryActive = false;
 			await this.#closeRetrySaga(
 				{
 					success: false,
@@ -3563,8 +3789,9 @@ export class TurnRecovery {
 
 	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
 	async #endCancelledRetry(): Promise<false> {
-		const attempt = this.#retryAttempt;
+		const attempt = this.#retryAttempt > 0 ? this.#retryAttempt : this.#contextRepairRetryActive ? 1 : 0;
 		this.#retryAttempt = 0;
+		this.#contextRepairRetryActive = false;
 		this.#retryAbortController = undefined;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
@@ -3607,9 +3834,10 @@ export class TurnRecovery {
 	 * resolve the retry promise so the in-flight prompt() unwinds (issue #5382).
 	 */
 	async #failRetryAfterLocalContinueError(message: AssistantMessage, error: unknown): Promise<void> {
-		if (this.#retryAttempt === 0) return;
-		const attempt = this.#retryAttempt;
+		if (this.#retryAttempt === 0 && !this.#contextRepairRetryActive) return;
+		const attempt = Math.max(1, this.#retryAttempt);
 		this.#retryAttempt = 0;
+		this.#contextRepairRetryActive = false;
 		const localError = error instanceof Error ? error.message : String(error);
 		await this.#closeRetrySaga(
 			{
@@ -3646,6 +3874,7 @@ export class TurnRecovery {
 	 */
 	abortRetry(): void {
 		this.#retryAbortController?.abort();
+		this.#contextRepairRetryActive = false;
 		// Note: _retryAttempt is reset in the catch block of _autoRetry
 		this.resolveRetry();
 	}
@@ -3802,6 +4031,7 @@ export class TurnRecovery {
 
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
+		this.#contextRepairRetryActive = false;
 
 		// Re-attempt the turn
 		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });

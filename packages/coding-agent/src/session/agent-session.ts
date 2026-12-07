@@ -448,9 +448,11 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
+import type { PruneContextHost } from "./context-prune";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
+import { buildTurnMeterMessage, restoreTurnMeterState } from "./turn-meter";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
@@ -694,6 +696,7 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionV2RetainedMessageBudget,
+	cfgContextTurnMeter,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
@@ -1548,6 +1551,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#anthropicSlowModeLane: string | undefined;
 	/** `<lane>#<window>` of the wrap-up window this session already told the model about. */
 	#anthropicWrapUpHinted: string | undefined;
+	/** Wall-clock anchor for the per-turn resource meter's elapsed duration. */
+	#sessionWorkStartedAtMs = Date.now();
+	/** 1-based count of tool-continuing turns that emitted a resource meter. */
+	#turnMeterTurnCount = 0;
+	/** Monotonic surgical-prune sequence captured right before each outgoing model request. */
+	#inFlightRequestPruneSeq = 0;
 
 	#transformContext: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	#onPayload: SimpleStreamOptions["onPayload"] | undefined;
@@ -2881,6 +2890,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
+			hasPendingPruneRollback: () => this.#maintenance.hasPendingPruneRollback(),
+			rollbackPendingPrune: reason => this.#maintenance.rollbackPendingPrune(reason),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
@@ -2903,6 +2914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+			this.#inFlightRequestPruneSeq = this.#maintenance.getPruneSequence();
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -3013,6 +3025,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
 			await this.#maintenance.maintainContextMidRun(messages, signal, context);
+			if (context?.willContinue && !rewindReport) this.#appendTurnMeter(messages);
 		});
 		this.yieldQueue = new YieldQueue({
 			// A transition swaps the transcript under the agent, and a scheduled
@@ -3347,6 +3360,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#syncTurnMeterFromBranch();
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
 			setState: state => {
@@ -5659,6 +5673,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
+			if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
+				this.#maintenance.acknowledgePruneAccepted(this.#inFlightRequestPruneSeq);
+			}
 		}
 		if (event.type === "agent_end") this.#tools.releaseCapturedPrompt();
 		// Turn-boundary maintenance awaits this commit before draining steering;
@@ -6073,6 +6090,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let compactionResult = COMPACTION_CHECK_NONE;
 			let checkedCompaction = false;
 			if (activeGoal) {
+				if (this.#recovery.canRecoverRejectedContext(msg)) {
+					const didRetry = await this.#recovery.handleRetryableError(msg);
+					if (didRetry) {
+						endLoop({ continuing: true });
+						return;
+					}
+				}
 				// Payload rejections and overflows the chain may take get a pre-compaction chain consult; checkCompaction()'s overflow path commits a remedy before returning (#9235).
 				if (
 					(AIError.isPayloadRejection(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) &&
@@ -9026,6 +9050,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Reduce stored context with the selected shake strategy. */
 	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
+	}
+
+	/** Surgical context inspection and pruning host exposed to `prune_context`. */
+	getContextPruneHost(): PruneContextHost {
+		return this.#maintenance.createPruneContextHost();
 	}
 
 	/** Compact the active session history. */
@@ -14108,6 +14137,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration++;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
+			this.#inFlightRequestPruneSeq = 0;
+			this.#maintenance.clearPendingPruneRollback();
+			this.#syncTurnMeterFromBranch();
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
@@ -14266,6 +14298,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
 			this.#scheduledPrompts.reload();
+			this.#inFlightRequestPruneSeq = 0;
+			this.#maintenance.clearPendingPruneRollback();
 			this.#memory.rekeyForCurrentSessionId();
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
@@ -14515,6 +14549,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			display: false,
 			timestamp: Date.now(),
 		});
+	}
+
+	#syncTurnMeterFromBranch(): void {
+		const restored = restoreTurnMeterState(this.sessionManager.getBranch());
+		this.#turnMeterTurnCount = restored.turn;
+		this.#sessionWorkStartedAtMs = restored.startedAtMs ?? Date.now();
+	}
+
+	#appendTurnMeter(liveMessages: AgentMessage[]): void {
+		if (cfgContextTurnMeter.get(this.settings) !== true) return;
+		const usage = this.getContextUsage();
+		const stats = this.#stats.getSessionStats();
+		const contextTokens = usage?.tokens ?? 0;
+		const contextWindow = usage?.contextWindow ?? this.model?.contextWindow ?? undefined;
+		const turn = ++this.#turnMeterTurnCount;
+		const inputTokens = stats.tokens.input + stats.tokens.cacheRead + stats.tokens.cacheWrite;
+		const cachedTokens = stats.tokens.cacheRead;
+		const outputTokens = stats.tokens.output;
+		const meterMessage = {
+			...buildTurnMeterMessage({
+				turn,
+				contextTokens,
+				contextWindow,
+				inputTokens,
+				cachedTokens,
+				outputTokens,
+				costUsd: stats.cost > 0 ? stats.cost : undefined,
+				elapsedMs: Math.max(0, Date.now() - this.#sessionWorkStartedAtMs),
+			}),
+			attribution: "agent" as const,
+		};
+		// Push directly onto the live turn context and persist without using the steering queue
+		// so `steeringMode: "one-at-a-time"` never stalls other reminders or triggers a phantom turn.
+		liveMessages.push(meterMessage);
+		this.#appendCustomMessage(meterMessage);
 	}
 
 	/** Sets or clears one model family's live service tier. */
@@ -14930,6 +14999,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#syncTurnMeterFromBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
@@ -16105,6 +16175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncTurnMeterFromBranch();
 			if (switchingToDifferentSession) {
 				this.#closeAllProviderSessions("session switch");
 			} else if (didReloadConversationChange) {
@@ -16232,6 +16303,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
+			if (
+				switchingToDifferentSession ||
+				path.resolve(this.sessionManager.getCwd()) !== path.resolve(previousSessionState.cwd)
+			) {
+				this.#inFlightRequestPruneSeq = 0;
+				this.#maintenance.clearPendingPruneRollback();
+			}
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			return true;
 		} catch (error) {
@@ -16298,6 +16376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncTurnMeterFromBranch();
 			this.#advisors.resetAllRuntimes();
 			this.#advisors.reattachRecorderFeeds();
 			this.#reconnectToAgent();
@@ -16515,6 +16594,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncTurnMeterFromBranch();
+			this.#inFlightRequestPruneSeq = 0;
+			this.#maintenance.clearPendingPruneRollback();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
@@ -16651,6 +16733,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
+			this.#syncTurnMeterFromBranch();
+			this.#inFlightRequestPruneSeq = 0;
+			this.#maintenance.clearPendingPruneRollback();
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
@@ -17020,6 +17105,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#advisors.resetSessionState({ preserveCost: true });
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
+		this.#syncTurnMeterFromBranch();
 		this.#closeCodexProviderSessionsForHistoryRewrite();
 
 		this.#branchSummaryAbortController = undefined;

@@ -1091,7 +1091,7 @@ export function transformMessages<TApi extends Api>(
 		let latestRewriteAt: number | undefined;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
-			if (message.role === "user" && message.historyRewriteAt !== undefined) {
+			if ((message.role === "user" || message.role === "developer") && message.historyRewriteAt !== undefined) {
 				latestRewriteAt =
 					latestRewriteAt === undefined
 						? message.historyRewriteAt

@@ -19,6 +19,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"rewind",
 	"context_notes",
 	"new_context",
+	"prune_context",
 	"security_scan",
 	"task",
 	"wait",
@@ -69,6 +70,10 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	rewind: { summary: "Rewind to a saved checkpoint", defaultState: "off" },
 	context_notes: { summary: "Read or replace the session's persistent context notes", defaultState: "off" },
 	new_context: { summary: "Request a fresh context window after the current turn", defaultState: "off" },
+	prune_context: {
+		summary: "Inspect or surgically prune stale images and bulky tool outputs from active context",
+		defaultState: "on",
+	},
 	retain: { summary: "Store facts in long-term memory", defaultState: "off" },
 	recall: { summary: "Search long-term memory", defaultState: "off" },
 	reflect: { summary: "Synthesize an answer from long-term memory", defaultState: "off" },

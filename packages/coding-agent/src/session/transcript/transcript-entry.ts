@@ -31,6 +31,7 @@ export interface CustomMessageEntryLike {
 	display: boolean;
 	attribution?: MessageAttribution;
 	excludeFromContext?: boolean;
+	historyRewriteAt?: number;
 }
 
 /** Entries that replay as visible or hidden transcript messages. */
@@ -49,6 +50,7 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 		entry.timestamp,
 		attribution,
 		normalized.excludeFromContext,
+		entry.historyRewriteAt,
 	);
 }
 
