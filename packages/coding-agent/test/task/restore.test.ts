@@ -407,7 +407,15 @@ describe("restoreSession (omp --restore)", () => {
 		// The parent's own journal records that Finished's run ended.
 		setSystemTime(new Date("2026-10-13T00:02:00Z"));
 		main.appendCustomMessageEntry("async-result", "Background job Finished has completed.", true, {
-			jobs: [{ jobId: "Finished", type: "task", status: "completed", agentId: "Finished" }],
+			jobs: [
+				{
+					jobId: "Finished",
+					type: "task",
+					status: "completed",
+					agentId: "Finished",
+					endTime: Date.parse("2026-10-13T00:01:30Z"),
+				},
+			],
 		});
 		recordSessionActivation(main);
 		await main.ensureOnDisk();
@@ -436,7 +444,7 @@ describe("restoreSession (omp --restore)", () => {
 	});
 });
 describe("restoreSession with an older journal", () => {
-	const ids = ["OldJob", "OldJobIdOnly"];
+	const ids = ["OldJob", "OldJobIdOnly", "OldJobNoEnd", "OldJobBare"];
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
 
@@ -451,12 +459,21 @@ describe("restoreSession with an older journal", () => {
 	});
 
 	/**
-	 * The pre-status delivery shape: older journals carry `agentId`/`status` as null
-	 * or omit them, so they cannot prove a run ended and must not become a cutoff.
+	 * Older delivery shapes: journals carry `agentId`/`status`/`endTime` as null or omit
+	 * them, so they cannot prove a run ended and must not become a cutoff. Every row is
+	 * a task job, so only the missing fields stand between it and a cutoff.
 	 */
 	it.each([
-		["agentId and status null", { jobId: "OldJob", agentId: null, status: null }],
-		["agentId absent, status absent", { jobId: "OldJobIdOnly" }],
+		["agentId and status null", { jobId: "OldJob", type: "task", agentId: null, status: null }],
+		["agentId absent, status absent", { jobId: "OldJobBare", type: "task" }],
+		[
+			"a terminal status and end time but no agentId",
+			{ jobId: "OldJobIdOnly", type: "task", status: "completed", endTime: Date.parse("2026-10-14T00:01:30Z") },
+		],
+		[
+			"a terminal status and agentId but no end time",
+			{ jobId: "OldJobNoEnd", type: "task", status: "completed", agentId: "OldJobNoEnd" },
+		],
 	])("still restores a finished child when the delivery has %s", async (_label, job) => {
 		setSystemTime(new Date("2026-10-14T00:00:00Z"));
 		tempDir = TempDir.createSync("@pi-restore-legacy-");
@@ -546,7 +563,15 @@ describe("restoreSession with a nested subagent", () => {
 		setSystemTime(new Date("2026-10-15T00:02:00Z"));
 		const parentJournal = await SessionManager.open(parentFile, undefined, undefined, { throwIfMissing: true });
 		parentJournal.appendCustomMessageEntry("async-result", "Background job NestedChild has completed.", true, {
-			jobs: [{ jobId: "NestedChild", type: "task", status: "completed", agentId: "NestedChild" }],
+			jobs: [
+				{
+					jobId: "NestedChild",
+					type: "task",
+					status: "completed",
+					agentId: "NestedChild",
+					endTime: Date.parse("2026-10-15T00:01:30Z"),
+				},
+			],
 		});
 		await parentJournal.close();
 		recordSessionActivation(main);
@@ -576,5 +601,129 @@ describe("restoreSession with a nested subagent", () => {
 		expect(followUp.mock.calls[0]![0]).toMatchObject({ id: "NestedParent" });
 		await manager.getJob("NestedParent")!.promise;
 		await active.close();
+	});
+});
+
+describe("restoreSession with a delivered result", () => {
+	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed"];
+	let tempDir: TempDir | undefined;
+	let manager: AsyncJobManager | undefined;
+
+	afterEach(async () => {
+		setSystemTime();
+		vi.restoreAllMocks();
+		for (const id of ids) AgentRegistry.global().unregister(id);
+		await manager?.dispose({ timeoutMs: 1000 });
+		manager = undefined;
+		tempDir?.removeSync();
+		tempDir = undefined;
+	});
+
+	const ENDED_AT = "2026-10-16T00:01:30Z";
+
+	/** `delivered` `async-result` details for a task job `id` that settled at `ENDED_AT`. */
+	function taskDetails(id: string, status = "completed") {
+		return { jobs: [{ jobId: id, type: "task", status, agentId: id, endTime: Date.parse(ENDED_AT) }] };
+	}
+
+	/**
+	 * Restores a main session holding a cut-off child `id` written at `childAt`, then
+	 * runs `deliver` against the main journal. Returns the ids restore relaunched.
+	 */
+	async function restoreChild(
+		id: string,
+		childAt: string,
+		deliver: (main: SessionManager, beforeDelivery: string) => void,
+	): Promise<string[]> {
+		setSystemTime(new Date("2026-10-16T00:00:00Z"));
+		tempDir = TempDir.createSync("@pi-restore-delivered-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		const beforeDelivery = main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		setSystemTime(new Date(childAt));
+		await writeSubagent(mainFile, cwd, id, cutOff, "scout");
+		// The parent builds the delivery long after the job settled.
+		setSystemTime(new Date("2026-10-16T00:04:00Z"));
+		deliver(main, beforeDelivery);
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		manager = new AsyncJobManager({});
+		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(
+			taskResult(id, id, { agentSource: "user", task: `${id} task`, output: "restored" }),
+		);
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: vi.fn(async () => true),
+		} as unknown as AgentSession;
+		const outcome = await restoreSession(session);
+		for (const restored of outcome.subagents) await manager.getJob(restored)!.promise;
+		await active.close();
+		return outcome.subagents;
+	}
+
+	it("restores a child that woke after its job settled but before the delivery was written", async () => {
+		// The job settled at 00:01:30. The parent then messaged the child, which wrote entries
+		// at 00:03:00 and was cut off, and only afterwards flushed the delivery at 00:04:00.
+		const restored = await restoreChild("Woke", "2026-10-16T00:03:00Z", main => {
+			main.appendCustomMessageEntry("async-result", "Background job Woke has completed.", true, taskDetails("Woke"));
+		});
+		expect(restored).toEqual(["Woke"]);
+	});
+
+	it("skips a child whose last entry predates the job's end, however late the delivery was written", async () => {
+		const restored = await restoreChild("Gone", "2026-10-16T00:01:00Z", main => {
+			main.appendCustomMessageEntry("async-result", "Background job Gone has completed.", true, taskDetails("Gone"));
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it("skips a child whose delivery was persisted as a custom message entry", async () => {
+		const restored = await restoreChild("ViaMessage", "2026-10-16T00:01:00Z", main => {
+			main.appendMessage({
+				role: "custom",
+				customType: "async-result",
+				content: "Background job ViaMessage has completed.",
+				display: true,
+				attribution: "agent",
+				details: taskDetails("ViaMessage"),
+				timestamp: Date.now(),
+			});
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it("restores a child whose delivery sits on a branch the parent rewound away from", async () => {
+		const restored = await restoreChild("Rewound", "2026-10-16T00:01:00Z", (main, beforeDelivery) => {
+			main.appendCustomMessageEntry(
+				"async-result",
+				"Background job Rewound has completed.",
+				true,
+				taskDetails("Rewound"),
+			);
+			main.branch(beforeDelivery);
+			main.appendMessage({ role: "user", content: "try another way", timestamp: Date.now() });
+		});
+		expect(restored).toEqual(["Rewound"]);
+	});
+
+	it("treats a delivered failure as final and does not retry the child", async () => {
+		const restored = await restoreChild("Failed", "2026-10-16T00:01:00Z", main => {
+			main.appendCustomMessageEntry(
+				"async-result",
+				"Background job Failed has failed.",
+				true,
+				taskDetails("Failed", "failed"),
+			);
+		});
+		expect(restored).toEqual([]);
 	});
 });
