@@ -22,9 +22,8 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 
 import type { ToolSession } from "../tools";
 
-import { formatDuration, formatNumber, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentActivitySnapshot, CancelOutcome, CoordinationDetails, JobSnapshot } from "../tools/details/wait";
-import { previewLine } from "../utils/render-utils";
 
 import { isWaitingPollDetails } from "../tools/details/wait";
 
@@ -255,15 +254,7 @@ function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-/** Widest retry error kept on a job snapshot and its row; provider messages can run to paragraphs. */
-const RETRY_ERROR_MAX_WIDTH = 80;
-
-/**
- * The automatic retry a task agent is in, read from its progress record's
- * `retryState` (see `AgentProgress.retryState`). The remaining wait is fixed at
- * snapshot time so rows built from one snapshot agree, and the provider error
- * is sanitized, collapsed to one line and capped before it is stored.
- */
+/** Snapshot the retry countdown without reporting a failure while recovery is in progress. */
 function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
 	if (!isRecord(state)) return undefined;
 	const attempt = finiteNumber(state.attempt);
@@ -271,15 +262,10 @@ function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
 	if (attempt === undefined || maxAttempts === undefined) return undefined;
 	const startedAtMs = finiteNumber(state.startedAtMs) ?? now;
 	const delayMs = finiteNumber(state.delayMs) ?? 0;
-	const errorMessage =
-		typeof state.errorMessage === "string"
-			? previewLine(sanitizeText(state.errorMessage), RETRY_ERROR_MAX_WIDTH)
-			: "";
 	return {
 		attempt,
 		maxAttempts,
 		remainingMs: Math.max(0, startedAtMs + delayMs - now),
-		...(errorMessage ? { errorMessage } : {}),
 	};
 }
 
@@ -288,11 +274,8 @@ function retrySnapshot(state: unknown, now: number): JobSnapshot["retry"] {
  * ` — 5h7m · 90 req · $18.40 · ctx 160K/1M · stage: implementing`, from the
  * fields {@link snapshotJobs} copies out of the task's latest progress record.
  * A task in an automatic retry leads with it, so a row that is only
- * re-sending a failed request does not read as work:
- * ` — 6m15s · retrying 7/10 in 45s: usage limit reached · 7 req` while it
- * waits, then ` — 6m16s · retry 7/10 due, last error: usage limit reached`
- * once the delay has elapsed. The record does not say whether the retried
- * request has gone out yet, so the row claims only that the wait is over.
+ * re-sending a failed request does not read as work. Once the delay elapses,
+ * the row says the retry is due, not that the request has gone out.
  * Returns `""` for any other row and for a running task without progress
  * fields, so those rows keep their plain shape; duration alone never makes a
  * suffix. Pass `duration: false` where the row already shows the run time.
@@ -301,11 +284,11 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	if (job.type !== "task" || job.status !== "running") return "";
 	const parts: string[] = [];
 	if (job.retry) {
-		const { attempt, maxAttempts, remainingMs, errorMessage } = job.retry;
+		const { attempt, maxAttempts, remainingMs } = job.retry;
 		parts.push(
 			remainingMs > 0
-				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}${errorMessage ? `: ${errorMessage}` : ""}`
-				: `retry ${attempt}/${maxAttempts} due${errorMessage ? `, last error: ${errorMessage}` : ""}`,
+				? `retrying ${attempt}/${maxAttempts} in ${formatDuration(remainingMs)}`
+				: `retry ${attempt}/${maxAttempts} due`,
 		);
 	}
 	if (job.requests !== undefined && job.requests > 0) parts.push(`${job.requests} req`);

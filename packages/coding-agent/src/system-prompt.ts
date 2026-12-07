@@ -617,6 +617,8 @@ export interface BuildSystemPromptOptions {
 	crossInstanceAgents?: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+	/** The session may read MCP resources; false hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 	/**
 	 * Eval preludes advertised by this prompt. Each prelude's `guidance` is
 	 * appended as its own block after the rendered template, so custom templates
@@ -773,6 +775,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		outReplies = false,
 		crossInstanceAgents = false,
 		agentMessaging = true,
+		mcpUriAccess = true,
 		evalPreludes = [],
 		model,
 		includeModelInPrompt = true,
@@ -1090,6 +1093,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,
+		mcpUriAccess,
 	};
 	const filteredSkills = renderSkillDescriptions(
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],

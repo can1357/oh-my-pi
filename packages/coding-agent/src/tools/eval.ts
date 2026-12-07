@@ -525,6 +525,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			signal,
 			ctx?.toolCall?.steeringSignal,
 		);
+		// A detaching interrupt (`detachTools`) asks a backgroundable cell to keep
+		// running: the detach and the hard abort land in the same tick, so the wait can
+		// still report the abort. The request decides, not which signal won the race.
+		const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
 		switch (waitResult.kind) {
 			case "completed":
 				autoBgManager.releaseForegroundJob(jobId);
@@ -533,14 +537,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
 			case "aborted":
-				autoBgManager.cancel(jobId);
-				autoBgManager.releaseForegroundJob(jobId);
-				throw new ToolAbortError(latestText || "Eval cell aborted");
+				if (!detachRequested) {
+					autoBgManager.cancel(jobId);
+					autoBgManager.releaseForegroundJob(jobId);
+					throw new ToolAbortError(latestText || "Eval cell aborted");
+				}
 		}
 		backgrounded = true;
 		autoBgManager.backgroundJob(jobId);
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
-		return backgroundStartResult(waitResult.kind === "steer" ? "incoming message" : undefined);
+		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
 	}
 
 	/**

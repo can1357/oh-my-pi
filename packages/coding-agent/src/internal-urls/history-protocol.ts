@@ -20,7 +20,7 @@
  *   bare history://current reads the same unless an agent is named `current`
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
@@ -30,8 +30,9 @@ import {
 	renderTranscriptMessages,
 	TRANSCRIPT_KINDS,
 	TRANSCRIPT_LEVELS,
-	type TranscriptDetailRequest,
+	type TranscriptDetail,
 	type TranscriptDetails,
+	type TranscriptKind,
 	type TranscriptViewOptions,
 } from "../session/transcript-view";
 import {
@@ -86,6 +87,11 @@ const COMPLETE_DETAIL: TranscriptDetails = {
 	call: "normal",
 	result: "omit",
 };
+type HistoryDetail = Partial<Record<TranscriptKind, TranscriptDetail | "auto">>;
+
+/** Compact visible text and calls without introducing hidden record kinds. */
+const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
+
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
@@ -98,24 +104,30 @@ const MIN_BUDGET = 500;
  *
  * @throws {Error} when a parameter is malformed.
  */
-function historyViewOptions(url: InternalUrl, title: string): TranscriptViewOptions {
+function historyViewOptions(url: InternalUrl, title: string, reader?: Model): TranscriptViewOptions {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
+	const defaults = budget === null ? COMPLETE_DETAIL : COMPACT_DETAIL;
+	const requested = detail === null ? defaults : parseDetail(detail, defaults);
 	return {
 		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
-		detail: detail !== null ? parseDetail(detail) : budget !== null ? "auto" : COMPLETE_DETAIL,
+		detail:
+			requested.thinking !== "omit" && reader && !readerIncludesThinking(reader)
+				? { ...requested, thinking: "omit" }
+				: requested,
 		turns: turns === null ? undefined : parseTurns(turns),
 		window: undefined,
 		title,
 	};
 }
 
-/** `brief`, or per-kind `user:full,call:brief`. */
-function parseDetail(text: string): TranscriptDetailRequest {
+/** A global level controls visible records; thinking requires a per-kind request. */
+function parseDetail(text: string, defaults: HistoryDetail): HistoryDetail {
 	const all = TRANSCRIPT_LEVELS.find(level => level === text);
-	if (all) return all;
-	const request: Partial<TranscriptDetails> = {};
+	if (all === "auto") return COMPACT_DETAIL;
+	if (all) return { user: all, assistant: all, thinking: "omit", call: all, result: all };
+	const request = { ...defaults };
 	for (const pair of text.split(",")) {
 		const [name, value] = pair.split(":");
 		const kind = TRANSCRIPT_KINDS.find(candidate => candidate === name);
@@ -125,7 +137,7 @@ function parseDetail(text: string): TranscriptDetailRequest {
 				`history:// detail takes ${TRANSCRIPT_LEVELS.join(", ")}, or kind:level pairs like user:full,call:brief; got "${text}"`,
 			);
 		}
-		if (level !== "auto") request[kind] = level;
+		request[kind] = level;
 	}
 	return request;
 }
@@ -509,12 +521,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const { ref, visible, preferredArtifactDir } = await this.#lookup(agentId, context);
+		const reader = context?.session?.getActiveModel?.();
 		// No agent is named `current`: the caller means its own session's history.
 		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
 			// Registry miss — the agent may have been unregistered or lost on resume.
 			// Serve its transcript straight from disk if the session file persists.
-			const disk = await this.#resolveFromDisk(url, agentId, preferredArtifactDir);
+			const disk = await this.#resolveFromDisk(url, agentId, preferredArtifactDir, reader);
 			if (disk) return { ...disk, url: url.href };
 
 			const known = visible.map(candidate => candidate.id);
@@ -533,7 +546,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before
 			// giving up, in case the transcript lingers under an artifacts dir.
-			const disk = await this.#resolveFromDisk(url, ref.id, preferredArtifactDir);
+			const disk = await this.#resolveFromDisk(url, ref.id, preferredArtifactDir, reader);
 			if (disk) return { ...disk, url: url.href };
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
@@ -556,7 +569,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${ref.id} (${ref.status})`)).text;
+		const content = renderTranscriptMessages(
+			messages,
+			historyViewOptions(url, `# ${ref.id} (${ref.status})`, reader),
+		).text;
 		return {
 			url: url.href,
 			content,
@@ -577,12 +593,16 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	async #resolveFromDisk(
 		url: InternalUrl,
 		agentId: string,
-		preferredArtifactDir?: string,
+		preferredArtifactDir: string | undefined,
+		reader: Model | undefined,
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir);
 		if (!match) return undefined;
 		const messages = await loadSessionMessagesReadOnly(match.file);
-		const content = renderTranscriptMessages(messages, historyViewOptions(url, `# ${match.id} (on disk)`)).text;
+		const content = renderTranscriptMessages(
+			messages,
+			historyViewOptions(url, `# ${match.id} (on disk)`, reader),
+		).text;
 		return {
 			url: "",
 			content,
