@@ -6,6 +6,10 @@
 
 - Added `configureBackgroundTerminalDrain()` (`@oh-my-pi/pi-ai/utils/idle-iterator`) for hosts that outlive their requests: OpenAI-compatible chat-completions responses whose usage chunk or `[DONE]` arrives after the 2.5 s grace window are then read to the end in the background (up to 30 s after `finish_reason`) instead of being cancelled. It is off by default because an open response keeps the process alive ([#21966](https://github.com/can1357/oh-my-pi/pull/21966) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
