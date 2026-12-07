@@ -37,10 +37,14 @@ describe("hosted web search follows model lineage and transport", () => {
 		expect(model.webSearchModel).toBe("claude-haiku-4-5");
 	});
 
-	it.each<[string, string, Api, WebSearchGrounding | undefined]>([
-		["mistral", "mistral-medium-latest", "openai-completions", "mistral"],
-	])("a %s model %s on %s grants %p", (provider, id, api, grounding) => {
-		expect(buildModel(spec(api, provider, id)).webSearch).toBe(grounding);
+	it.each<[string, WebSearchGrounding | undefined]>([
+		["mistral-medium-latest", "mistral"],
+		["devstral-medium-latest", "mistral"],
+		["zai-glm-5-3", undefined],
+		["open-mistral-7b", undefined],
+		["voxtral-small-latest", undefined],
+	])("the mistral provider grants %s %p", (id, grounding) => {
+		expect(buildModel(spec("openai-completions", "mistral", id)).webSearch).toBe(grounding);
 	});
 
 	it("bundled rows carry the grounding their rules grant, since runtime never rebuilds them", () => {
