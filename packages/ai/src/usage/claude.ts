@@ -85,9 +85,6 @@ export function claudeReportCoversSharedGates(report: UsageReport): boolean {
 	);
 }
 
-const CLAUDE_USAGE_BETAS =
-	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11";
-
 interface ClaudeUsageBucket {
 	utilization?: number;
 	resets_at?: string;
@@ -762,7 +759,8 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 	const accessToken = claudeUsageToken(params.credential);
 	if (!accessToken) return null;
 
-	const headers = buildClaudeOAuthHeaders(accessToken, { beta: CLAUDE_USAGE_BETAS });
+	// Claude Code 2.1.336 sends `/api/oauth/usage` only the OAuth beta.
+	const headers = buildClaudeOAuthHeaders(accessToken);
 
 	let baseUrl: string | undefined;
 	let payload: ClaudeUsageResponse | null = null;

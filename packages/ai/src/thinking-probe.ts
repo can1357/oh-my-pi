@@ -1,9 +1,12 @@
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { clampThinkingLevelForModel, withoutUnverifiedThinking } from "@oh-my-pi/pi-catalog/model-thinking";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
 	type ThinkingCapability,
+	type ThinkingDisableAttempt,
+	type ThinkingDisableCapability,
+	type ThinkingEnableCapability,
 	type ThinkingProbeAttempt,
 	type ThinkingProbeFormat,
 	writeThinkingCapability,
@@ -11,16 +14,33 @@ import {
 import { $env, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "./error";
 import prompt from "./prompts/thinking-probe.md" with { type: "text" };
-import type { Api, Context, FetchImpl, Model, SimpleStreamOptions } from "./types";
+import type { Api, Context, FetchImpl, Model, OpenAIReasoningDisableMode, SimpleStreamOptions } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
 const PROBE_TIMEOUT_MS = 45_000;
 const PROBE_OUTPUT_TOKENS = 1024;
+/** Off-switch probes only need to see whether reasoning starts, which it does before any answer. */
+const DISABLE_PROBE_OUTPUT_TOKENS = 128;
 const TOGGLE_FORMATS: Partial<Record<ThinkingProbeFormat, true>> = {
 	zai: true,
 	qwen: true,
 	"qwen-chat-template": true,
 };
+const CHAT_FORMATS: readonly ThinkingProbeFormat[] = [
+	"openai",
+	"openrouter",
+	"zai",
+	"qwen",
+	"qwen-chat-template",
+	"chat-template",
+];
+/** Off encodings tried after the resolved one, in preference order: top-level effort, engine template kwargs, toggles. */
+const DISABLE_CANDIDATES: readonly OpenAIReasoningDisableMode[] = [
+	"none-effort",
+	"chat-template-thinking-false",
+	"qwen-enable-thinking-false",
+	"openrouter-enabled-false",
+];
 
 type RunRequest<TApi extends Api> = (
 	model: Model<TApi>,
@@ -36,14 +56,23 @@ interface ProbeFlight {
 
 const flights = new Map<string, ProbeFlight>();
 
-function formatBatches(api: Api): readonly (readonly ThinkingProbeFormat[])[] {
-	switch (api) {
+function isChatCompletions(model: Model<Api>): model is Model<"openai-completions"> {
+	return model.api === "openai-completions";
+}
+
+/** A known ladder on an unverified host tries the catalog's own dialect first, then the rest. */
+function chatBatches(model: Model<Api>): readonly (readonly ThinkingProbeFormat[])[] {
+	const resolved = isChatCompletions(model) && !model.thinking?.unverified ? model.compat.thinkingFormat : undefined;
+	const first = CHAT_FORMATS.find(format => format === resolved) ?? "openai";
+	return [[first], CHAT_FORMATS.filter(format => format !== first)];
+}
+
+function formatBatches(model: Model<Api>): readonly (readonly ThinkingProbeFormat[])[] {
+	switch (model.api) {
 		case "openai-completions":
-			return [["openai"], ["openrouter", "zai", "qwen", "qwen-chat-template", "chat-template"]];
+			return chatBatches(model);
 		case "openrouter":
-			return $env.PI_OPENROUTER_RESPONSES === "0"
-				? [["openai"], ["openrouter", "zai", "qwen", "qwen-chat-template", "chat-template"]]
-				: [["responses"]];
+			return $env.PI_OPENROUTER_RESPONSES === "0" ? chatBatches(model) : [["responses"]];
 		case "openai-responses":
 		case "azure-openai-responses":
 			return [["responses"]];
@@ -57,7 +86,7 @@ function formatBatches(api: Api): readonly (readonly ThinkingProbeFormat[])[] {
 	}
 }
 
-function hypothesis(format: ThinkingProbeFormat): ThinkingCapability {
+function hypothesis(format: ThinkingProbeFormat): ThinkingEnableCapability {
 	return {
 		checkedAt: Date.now(),
 		format,
@@ -67,18 +96,29 @@ function hypothesis(format: ThinkingProbeFormat): ThinkingCapability {
 	};
 }
 
-async function probeAttempt<TApi extends Api>(
-	model: Model<TApi>,
-	format: ThinkingProbeFormat,
-	effort: Effort | undefined,
+interface ProbeOutcome {
+	accepted: boolean;
+	observed: boolean;
+}
+
+/**
+ * `"server-error"`: the host answered 500 or 501, a failure on the request itself; an overloaded or
+ * unreachable upstream (502-504, 529) is plain inconclusive. Inconclusive alone too; the enable probe
+ * counts it as a rejection only beside an accepted plain control, where the thinking fields are the
+ * difference.
+ */
+type ProbeResult = ProbeOutcome | "server-error" | undefined;
+
+/** One small real request; `undefined` when it did not finish (quota, auth, transport, timeout). */
+async function probeRequest<TApi extends Api>(
+	candidate: Model<TApi>,
+	request: Pick<SimpleStreamOptions, "reasoning" | "disableReasoning" | "maxTokens">,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
-): Promise<ThinkingProbeAttempt | undefined> {
+): Promise<ProbeResult> {
 	const controller = new AbortController();
 	const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
 	const signal = AbortSignal.any([controller.signal, timeout, ...(options.signal ? [options.signal] : [])]);
-	const candidate =
-		format === "none" ? withoutUnverifiedThinking(model) : applyThinkingCapability(model, hypothesis(format));
 	let responseStatus: number | undefined;
 	let payloadCount = 0;
 	const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -100,8 +140,9 @@ async function probeAttempt<TApi extends Api>(
 			headers: options.headers,
 			fetch: probeFetch,
 			signal,
-			reasoning: format === "none" ? undefined : (effort ?? Effort.High),
-			maxTokens: PROBE_OUTPUT_TOKENS,
+			reasoning: request.reasoning,
+			disableReasoning: request.disableReasoning,
+			maxTokens: request.maxTokens,
 			maxHttpAttempts: 1,
 			maxRetryDelayMs: 0,
 			maxInFlightRequests: options.maxInFlightRequests,
@@ -119,24 +160,42 @@ async function probeAttempt<TApi extends Api>(
 			},
 		}).result();
 		options.signal?.throwIfAborted();
-		if (responseStatus === 400 || responseStatus === 422) {
-			return { format, effort, accepted: false, observed: false };
-		}
+		if (responseStatus === 400 || responseStatus === 422) return { accepted: false, observed: false };
+		if (responseStatus === 500 || responseStatus === 501) return "server-error";
 		if (result.stopReason === "error" || result.stopReason === "aborted") return undefined;
 		const observed =
 			(result.usage.reasoningTokens ?? 0) > 0 ||
 			result.content.some(
 				block => block.type === "thinking" && (block.thinking.length > 0 || Boolean(block.thinkingSignature)),
 			);
-		return { format, effort, accepted: true, observed };
+		return { accepted: true, observed };
 	} catch (error) {
 		options.signal?.throwIfAborted();
 		const status = responseStatus ?? AIError.status(error);
-		if (status === 400 || status === 422) return { format, effort, accepted: false, observed: false };
+		if (status === 400 || status === 422) return { accepted: false, observed: false };
+		if (status === 500 || status === 501) return "server-error";
 		return undefined;
 	} finally {
 		controller.abort();
 	}
+}
+
+/** `effort` is the ladder tier under test (none for toggles and the plain control); `sent` is the requested level. */
+async function probeAttempt<TApi extends Api>(
+	model: Model<TApi>,
+	format: ThinkingProbeFormat,
+	effort: Effort | undefined,
+	sent: Effort | undefined,
+	options: SimpleStreamOptions,
+	run: RunRequest<TApi>,
+): Promise<ThinkingProbeAttempt | "server-error" | undefined> {
+	// The plain control carries no thinking fields at all, whatever the model's ladder.
+	const candidate =
+		format === "none"
+			? { ...model, reasoning: false, thinking: undefined }
+			: applyThinkingCapability(model, { enable: hypothesis(format) });
+	const outcome = await probeRequest(candidate, { reasoning: sent, maxTokens: PROBE_OUTPUT_TOKENS }, options, run);
+	return outcome === "server-error" || !outcome ? outcome : { format, effort, ...outcome };
 }
 
 function ladderComplete(
@@ -151,7 +210,7 @@ function capabilityFor(
 	format: ThinkingProbeFormat,
 	accepted: readonly ThinkingProbeAttempt[],
 	attempts: readonly ThinkingProbeAttempt[],
-): ThinkingCapability {
+): ThinkingEnableCapability {
 	return {
 		checkedAt: Date.now(),
 		format,
@@ -165,9 +224,9 @@ function capabilityFor(
 
 interface ProbeSelection {
 	/** Present when some format was accepted or the probe settled on plain requests; `partial` when probes were inconclusive. */
-	persist: ThinkingCapability | undefined;
+	persist: ThinkingEnableCapability | undefined;
 	/** Format and efforts for this turn, avoiding rejected probes unless even the plain check was refused. */
-	dispatch: ThinkingCapability;
+	dispatch: ThinkingEnableCapability;
 }
 
 async function probe<TApi extends Api>(
@@ -175,9 +234,13 @@ async function probe<TApi extends Api>(
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
 ): Promise<ProbeSelection> {
-	const batches = formatBatches(model.api);
+	const batches = formatBatches(model);
+	// A known ladder is lineage truth; only an unverified one tries every tier.
+	const ladder = model.thinking?.unverified ? THINKING_EFFORTS : (model.thinking?.efforts ?? THINKING_EFFORTS);
 	const requested = options.reasoning ?? Effort.High;
-	const efforts = [requested, ...THINKING_EFFORTS.filter(effort => effort !== requested)];
+	const efforts = ladder.includes(requested) ? [requested, ...ladder.filter(effort => effort !== requested)] : ladder;
+	// A toggle sends no tier, but the request must still name one the model serves.
+	const toggleEffort = ladder.includes(Effort.High) ? Effort.High : (efforts[0] ?? Effort.High);
 	const attempts: ThinkingProbeAttempt[] = [];
 	// The neutral control distinguishes unsupported thinking from a model or
 	// endpoint that cannot serve even a plain request. It shares the first batch.
@@ -187,23 +250,56 @@ async function probe<TApi extends Api>(
 		if (!formats) continue;
 		const probed = new Map<ThinkingProbeFormat, ThinkingProbeAttempt[]>();
 		const rowsOf = (format: ThinkingProbeFormat): readonly ThinkingProbeAttempt[] => probed.get(format) ?? [];
-		const jobs: { format: ThinkingProbeFormat; promise: Promise<ThinkingProbeAttempt | undefined> }[] = [];
+		const jobs: {
+			format: ThinkingProbeFormat;
+			effort: Effort | undefined;
+			promise: Promise<ThinkingProbeAttempt | "server-error" | undefined>;
+		}[] = [];
 		for (const format of formats) {
 			probed.set(format, []);
 			for (const effort of TOGGLE_FORMATS[format] ? [undefined] : efforts) {
-				jobs.push({ format, promise: probeAttempt(model, format, effort, options, run) });
+				jobs.push({
+					format,
+					effort,
+					promise: probeAttempt(model, format, effort, effort ?? toggleEffort, options, run),
+				});
 			}
 		}
-		if (index === 0) jobs.push({ format: "none", promise: probeAttempt(model, "none", undefined, options, run) });
+		if (index === 0) {
+			jobs.push({
+				format: "none",
+				effort: undefined,
+				promise: probeAttempt(model, "none", undefined, undefined, options, run),
+			});
+		}
 		const results = await Promise.all(jobs.map(job => job.promise));
 		options.signal?.throwIfAborted();
+		const plain = index === 0 ? results.at(-1) : undefined;
+		if (plain && plain !== "server-error") {
+			baseline = plain;
+			attempts.push(plain);
+		}
+		const serverErrors: ThinkingProbeAttempt[] = [];
 		for (let jobIndex = 0; jobIndex < jobs.length; jobIndex++) {
-			const result = results[jobIndex];
 			const job = jobs[jobIndex];
-			if (!result || !job) continue;
+			const result = results[jobIndex];
+			if (!job || job.format === "none" || !result) continue;
+			if (result === "server-error") {
+				serverErrors.push({ format: job.format, effort: job.effort, accepted: false, observed: false });
+				continue;
+			}
 			attempts.push(result);
-			if (job.format === "none") baseline = result;
-			else probed.get(job.format)?.push(result);
+			probed.get(job.format)?.push(result);
+		}
+		// With the plain control served, a format the host only ever answered with 500/501 fails on its
+		// own fields (a relay forwarding unknown fields as SDK kwargs crashes instead of answering 400).
+		// A 500/501 beside an accepted tier of the same format stays inconclusive.
+		if (baseline?.accepted) {
+			for (const rejected of serverErrors) {
+				if (rowsOf(rejected.format).some(attempt => attempt.accepted)) continue;
+				attempts.push(rejected);
+				probed.get(rejected.format)?.push(rejected);
+			}
 		}
 		// A quota, auth, transport, or timeout failure is not a rejection, and it
 		// belongs only to the format that failed. A winning format whose own ladder
@@ -241,7 +337,7 @@ async function probe<TApi extends Api>(
 		}
 	}
 	if (baseline?.accepted) {
-		const capability: ThinkingCapability = {
+		const capability: ThinkingEnableCapability = {
 			checkedAt: Date.now(),
 			format: "none",
 			efforts: [],
@@ -263,38 +359,72 @@ async function probe<TApi extends Api>(
 	return { persist: undefined, dispatch: { ...hypothesis(fallback), attempts } };
 }
 
-async function learn<TApi extends Api>(
+/**
+ * Send every off encoding at once, the resolved one first; the first in preference order
+ * that is accepted with no reasoning observed wins, else `"none"`. An unfinished request
+ * ahead of the winner (or anywhere, without one) makes the result partial; `undefined`
+ * when nothing finished.
+ */
+async function probeDisable<TApi extends Api>(
 	model: Model<TApi>,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
-): Promise<ThinkingCapability> {
-	const cached = readThinkingCapability(model, options.thinkingCapabilityDbPath);
-	if (cached) return cached;
-	const key = JSON.stringify([
-		options.thinkingCapabilityDbPath,
+): Promise<ThinkingDisableCapability | undefined> {
+	const resolved = isChatCompletions(model) ? model.compat.reasoningDisableMode : undefined;
+	const modes = resolved === undefined ? DISABLE_CANDIDATES : [...new Set([resolved, ...DISABLE_CANDIDATES])];
+	const outcomes = await Promise.all(
+		modes.map(mode =>
+			probeRequest(
+				applyThinkingCapability(model, { disable: { checkedAt: Date.now(), mode, attempts: [] } }),
+				{ disableReasoning: true, maxTokens: DISABLE_PROBE_OUTPUT_TOKENS },
+				options,
+				run,
+			),
+		),
+	);
+	options.signal?.throwIfAborted();
+	const attempts: ThinkingDisableAttempt[] = [];
+	let winner: OpenAIReasoningDisableMode | undefined;
+	let inconclusiveAhead = false;
+	let inconclusive = false;
+	for (let index = 0; index < modes.length; index++) {
+		const mode = modes[index];
+		const outcome = outcomes[index];
+		if (mode === undefined) continue;
+		if (!outcome || outcome === "server-error") {
+			inconclusive = true;
+			if (winner === undefined) inconclusiveAhead = true;
+			continue;
+		}
+		attempts.push({ mode, ...outcome });
+		if (winner === undefined && outcome.accepted && !outcome.observed) winner = mode;
+	}
+	if (attempts.length === 0) return undefined;
+	const partial = winner === undefined ? inconclusive : inconclusiveAhead;
+	return { checkedAt: Date.now(), mode: winner ?? "none", attempts, ...(partial && { partial }) };
+}
+
+function flightKey(direction: "enable" | "disable", model: Model<Api>, dbPath: string | undefined): string {
+	return JSON.stringify([
+		direction,
+		dbPath,
 		model.provider,
 		model.api,
 		model.baseUrl,
 		model.requestModelId ?? model.id,
 	]);
+}
+
+/** One probe per key across concurrent turns; it is cancelled only when every waiter has gone. */
+async function shareProbe(
+	key: string,
+	options: SimpleStreamOptions,
+	start: (shared: SimpleStreamOptions) => Promise<ThinkingCapability>,
+): Promise<ThinkingCapability> {
 	let flight = flights.get(key);
 	if (!flight) {
 		const controller = new AbortController();
-		const sharedOptions = { ...options, signal: controller.signal };
-		const promise = probe(model, sharedOptions, run).then(selection => {
-			if (!selection.persist) return selection.dispatch;
-			const capability = writeThinkingCapability(model, selection.persist, options.thinkingCapabilityDbPath);
-			logger.debug("Learned thinking capability", {
-				provider: model.provider,
-				model: model.id,
-				format: capability.format,
-				efforts: capability.efforts,
-				observed: capability.observed,
-				partial: capability.partial === true,
-			});
-			// A complete row saved by another process outranks this run's partial evidence.
-			return capability === selection.persist ? selection.dispatch : capability;
-		});
+		const promise = start({ ...options, signal: controller.signal });
 		flight = { controller, promise, waiters: 0 };
 		flights.set(key, flight);
 		const held = flight;
@@ -312,34 +442,72 @@ async function learn<TApi extends Api>(
 	}
 }
 
-/** Resolve unknown thinking controls before dispatch, keeping probe traffic out of the caller's transcript and session state. */
-export function withProbedThinking<TApi extends Api>(
+async function learnEnable<TApi extends Api>(
 	model: Model<TApi>,
+	options: SimpleStreamOptions,
+	run: RunRequest<TApi>,
+): Promise<ThinkingCapability> {
+	const dbPath = options.thinkingCapabilityDbPath;
+	const cached = readThinkingCapability(model, dbPath);
+	if (cached?.enable) return cached;
+	return shareProbe(flightKey("enable", model, dbPath), options, async shared => {
+		const selection = await probe(model, shared, run);
+		if (!selection.persist) return { ...cached, enable: selection.dispatch };
+		const saved = writeThinkingCapability(model, { enable: selection.persist }, dbPath);
+		const enable = saved.enable ?? selection.persist;
+		logger.debug("Learned thinking capability", {
+			provider: model.provider,
+			model: model.id,
+			format: enable.format,
+			efforts: enable.efforts,
+			observed: enable.observed,
+			partial: enable.partial === true,
+		});
+		// A complete half saved by another process outranks this run's partial evidence.
+		return enable === selection.persist ? { ...saved, enable: selection.dispatch } : saved;
+	});
+}
+
+async function learnDisable<TApi extends Api>(
+	model: Model<TApi>,
+	options: SimpleStreamOptions,
+	run: RunRequest<TApi>,
+): Promise<ThinkingCapability> {
+	const dbPath = options.thinkingCapabilityDbPath;
+	const cached = readThinkingCapability(model, dbPath);
+	if (cached?.disable) return cached;
+	return shareProbe(flightKey("disable", model, dbPath), options, async shared => {
+		// Probe from the learned dialect, so its own off switch is the first candidate.
+		const base = cached?.enable ? applyThinkingCapability(model, { enable: cached.enable }) : model;
+		const disable = await probeDisable(base, shared, run);
+		if (!disable) return { ...cached };
+		const saved = writeThinkingCapability(model, { disable }, dbPath);
+		logger.debug("Learned thinking off switch", {
+			provider: model.provider,
+			model: model.id,
+			mode: saved.disable?.mode,
+			partial: saved.disable?.partial === true,
+		});
+		return saved;
+	});
+}
+
+function dispatchLearned<TApi extends Api>(
+	learning: () => Promise<Model<TApi>>,
 	context: Context,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
 ): AssistantMessageEventStream {
-	if (
-		!model.thinking?.unverified ||
-		options.reasoning === undefined ||
-		options.disableReasoning ||
-		options.forceReasoningOff ||
-		model.transport === "pi-native" ||
-		formatBatches(model.api).length === 0
-	) {
-		return run(model, context, options);
-	}
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		try {
-			const capability = await learn(model, options, run);
+			const learned = await learning();
 			options.signal?.throwIfAborted();
-			// Use a format this run accepted, or the first unrejected one; fall
-			// back to the primary hypothesis only if even the plain check was refused.
-			const learned = applyThinkingCapability(model, capability);
 			const inner = run(learned, context, {
 				...options,
-				reasoning: clampThinkingLevelForModel(learned, options.reasoning),
+				reasoning: options.disableReasoning
+					? options.reasoning
+					: clampThinkingLevelForModel(learned, options.reasoning),
 			});
 			for await (const event of inner) {
 				outer.push(event);
@@ -351,4 +519,53 @@ export function withProbedThinking<TApi extends Api>(
 		}
 	})();
 	return outer;
+}
+
+/**
+ * Resolve unknown thinking controls before dispatch, keeping probe traffic out of the caller's
+ * transcript and session state. An effort request learns the on controls of an unverified
+ * ladder or host dialect; an off request on an unverified chat-completions dialect learns
+ * which encoding actually stops reasoning. `forceReasoningOff` (external scratchpads,
+ * internal summaries) never probes: it applies only what earlier requests learned.
+ */
+export function withProbedThinking<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: SimpleStreamOptions,
+	run: RunRequest<TApi>,
+): AssistantMessageEventStream {
+	const thinking = model.thinking;
+	if (!thinking || model.transport === "pi-native") return run(model, context, options);
+	const dbPath = options.thinkingCapabilityDbPath;
+	if (options.disableReasoning || options.forceReasoningOff) {
+		// Off switches are chat-completions encodings.
+		if (!thinking.dialectUnverified || !model.reasoning || model.api !== "openai-completions") {
+			return run(model, context, options);
+		}
+		if (!options.disableReasoning) {
+			const cached = readThinkingCapability(model, dbPath);
+			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
+		}
+		return dispatchLearned(
+			async () => applyThinkingCapability(model, await learnDisable(model, options, run)),
+			context,
+			options,
+			run,
+		);
+	}
+	if (
+		options.reasoning === undefined ||
+		(!thinking.unverified && !thinking.dialectUnverified) ||
+		formatBatches(model).length === 0
+	) {
+		return run(model, context, options);
+	}
+	// Use a format this run accepted, or the first unrejected one; fall back to
+	// the primary hypothesis only if even the plain check was refused.
+	return dispatchLearned(
+		async () => applyThinkingCapability(model, await learnEnable(model, options, run)),
+		context,
+		options,
+		run,
+	);
 }

@@ -1,0 +1,19 @@
+// Provider-wire compat for the "xinference" serving engine (Xinference).
+// Rules-only: custom providers select it with models.yml `type: xinference`.
+
+provider "xinference" {
+	endpoint-type "engine" {
+		detect owned-by="xinference"
+		// The client's unauthenticated auth probe.
+		detect get="/v1/cluster/auth" json-key="auth"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// Top-level `enable_thinking` is normalized across templates (Qwen
+		// `enable_thinking`, DeepSeek `thinking`). `reasoning_effort` fails with
+		// HTTP 501 unless the model declares it, so the selected effort never
+		// reaches the wire: thinking is an on/off toggle.
+		thinking-format "qwen"
+		supports-reasoning-effort #false
+	}
+}

@@ -49,11 +49,16 @@ export interface LeftoverProcess {
  * `/bin/sleep 9 &`), minus the roots holding one of `excludedPids` (running bash calls,
  * service units) or a process that detached itself in their tree. A held process the shell's
  * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked.
+ *
+ * `excludedAfterScan` is read once the process table is collected and joins `excludedPids`
+ * before any root is chosen: pids that keep changing (a running job's externals) and were
+ * started during the scan go through the same ancestry checks as the rest.
  */
 export function listLeftoverProcesses(
 	sessionId: string,
 	held: readonly HeldProcess[],
 	excludedPids: Iterable<number>,
+	excludedAfterScan: () => Iterable<number>,
 ): LeftoverProcess[] {
 	if (!sessionId) return [];
 	const procs = ownedTagged(sessionId, listProcessesWithEnvPrefix(BASH_SESSION_ENV, `${sessionId}@`));
@@ -62,6 +67,7 @@ export function listLeftoverProcesses(
 	if (unseen.length > 0) procs.push(...processInfo(unseen));
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
 	const excluded = new Set(excludedPids);
+	for (const pid of excludedAfterScan()) excluded.add(pid);
 	const ownTag = bashSessionTag(sessionId);
 	for (const proc of procs) if (detachedItself(proc, ownTag)) excluded.add(proc.pid);
 	// Real ppids for pids the env scan misses (macOS hides the env of Apple-signed binaries),

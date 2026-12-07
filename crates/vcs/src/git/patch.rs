@@ -209,21 +209,19 @@ impl GitRepo {
 			}
 			// A staged `git mv` of a selected path fails both tests: the
 			// forward patch sees the entry already at the new path, the
-			// reverse does not find the edited content there. When the
-			// original locked index holds only the staged rename — the new
-			// path carrying the parent commit's blob of a path this
-			// selection deletes, with that deleted path absent from the
-			// index — the commit includes that rename, so adopting the
-			// committed blob loses no one else's staged work. Any other
-			// shape, including a same-path conflict or an independently
-			// staged addition whose evidence does not line up, keeps the
-			// entry as it is (issue #20298).
+			// reverse does not find the edited content there. If the index
+			// staged only the rename, adopting the committed blob loses no
+			// staged edits. Per-path selections emit deletions and additions
+			// separately, so match a selected deletion to a unique removed
+			// parent entry and a unique added index entry with its blob and mode.
+			// Otherwise keep the staged destination as-is (issue #20298).
 			let original = &*original_index.get_or_insert_with(|| index_state_map(&index));
 			let is_same_path_conflict = patch.old_path.is_some() && patch.old_path == patch.new_path;
 			if !is_same_path_conflict
 				&& let Some(new_path) = patch.new_path.as_deref()
 				&& let Some(parent) = parent_commit
 				&& let Some(staged) = original.get(new_path)
+				&& !staged.intent_to_add
 				&& state.get(new_path) == Some(staged)
 			{
 				if parent_tree.is_none() {
@@ -232,20 +230,25 @@ impl GitRepo {
 				}
 				let old_tree = parent_tree.as_ref().expect("parent tree loaded");
 				let own_old = patch.old_path.as_deref();
-				let is_staged_rename = |path: &str| {
-					!original.contains_key(path)
-						&& old_tree
-							.get(path)
-							.is_some_and(|base| base.id == staged.id && base.mode == staged.mode)
-				};
-				// The moved path comes from the patch's own rename side or
-				// from a separate deletion patch the per-path selection emits.
-				let renamed = own_old.is_some_and(is_staged_rename)
-					|| (own_old.is_none()
-						&& selection
-							.iter()
-							.filter_map(|other| other.old_path.as_deref())
-							.any(is_staged_rename));
+				let matches_staged =
+					|entry: &FileEntry| entry.id == staged.id && entry.mode == staged.mode;
+				let mut deleted = old_tree
+					.iter()
+					.filter(|(path, entry)| !original.contains_key(*path) && matches_staged(entry));
+				let renamed = !old_tree.contains_key(new_path)
+					&& deleted.next().is_some_and(|(source, _)| match own_old {
+						Some(old) => old == source.as_str(),
+						None => selection.iter().any(|other| {
+							other.new_path.is_none() && other.old_path.as_ref() == Some(source)
+						}),
+					})
+					&& deleted.next().is_none()
+					&& !original.iter().any(|(path, entry)| {
+						path != new_path
+							&& !entry.intent_to_add
+							&& matches_staged(entry)
+							&& !old_tree.contains_key(path)
+					});
 				if renamed {
 					// Text patches carry no `index` line, so the committed blob
 					// is reconstructed by applying the patch to its parent
@@ -2460,6 +2463,73 @@ mod tests {
 	fn reset(path: &Path) {
 		git(path, &["reset", "--hard", "-q", "HEAD"]);
 		git(path, &["clean", "-fdq"]);
+	}
+
+	#[test]
+	fn selective_commit_only_adopts_an_unambiguous_staged_rename() {
+		let add = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ \
+		           b/new.txt\n@@ -0,0 +1 @@\n+committed\n";
+		let delete_old = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- \
+		                  a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-original\n";
+		let delete_other = "diff --git a/other.txt b/other.txt\ndeleted file mode 100644\n--- \
+		                    a/other.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-original\n";
+		let rename = "diff --git a/old.txt b/moved.txt\nsimilarity index 100%\nrename from \
+		              old.txt\nrename to moved.txt\n";
+		for (label, source_patch, second_source, second_destination) in [
+			("unique move", delete_old.to_owned(), false, false),
+			("rename elsewhere", rename.to_owned(), false, false),
+			("two sources", format!("{delete_old}{delete_other}"), true, false),
+			("two destinations", delete_old.to_owned(), false, true),
+		] {
+			let mut files = vec![("old.txt", b"original\n".as_slice())];
+			if second_source {
+				files.push(("other.txt", b"original\n"));
+			}
+			let temp = init(&files);
+			let root = temp.path();
+			git(root, &["mv", "old.txt", "new.txt"]);
+			if second_source {
+				git(root, &["rm", "other.txt"]);
+			}
+			if second_destination {
+				fs::write(root.join("moved.txt"), b"original\n").expect("write second destination");
+				git(root, &["add", "moved.txt"]);
+			}
+			let repository = repo(root);
+			let index = root.join(".git").join("selection.index");
+			let selection = format!("{source_patch}{add}");
+			let expected_head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+			repository
+				.read_tree("HEAD", Some(&index))
+				.expect("seed private index");
+			repository
+				.apply_patch(&selection, &ApplyOptions {
+					cached: true,
+					index_path: Some(index.clone()),
+					..Default::default()
+				})
+				.expect("apply selection");
+			let (_, notes) = repository
+				.commit_reconciled(
+					"selective commit",
+					&crate::CommitOptions {
+						index_path: Some(index),
+						expected_head: Some(expected_head),
+						no_verify: true,
+						..Default::default()
+					},
+					&selection,
+				)
+				.unwrap_or_else(|error| panic!("{label}: {error}"));
+			assert_eq!(git(root, &["show", "HEAD:new.txt"]), "committed\n", "{label}");
+			if label == "unique move" {
+				assert!(notes.is_empty(), "{label}: {notes:?}");
+				assert_eq!(git(root, &["show", ":new.txt"]), "committed\n", "{label}");
+			} else {
+				assert!(notes.iter().any(|note| note.starts_with("new.txt:")), "{label}: {notes:?}");
+				assert_eq!(git(root, &["show", ":new.txt"]), "original\n", "{label}");
+			}
+		}
 	}
 
 	#[test]
