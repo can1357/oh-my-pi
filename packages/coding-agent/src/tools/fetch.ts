@@ -240,15 +240,17 @@ async function remoteReaderOptions(settings: Settings) {
 
 /**
  * Settings and credentials the native reader's site handlers read: the GitHub token, the
- * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`), and for X URLs
- * the resolved Grok request target.
+ * `providers.fetch` preference (YouTube prefers Parallel under `auto`/`parallel`; `steel` reaches
+ * them as `auto`, since Steel only adds a refusal fallback), and for X URLs the resolved Grok
+ * request target.
  */
 async function siteReaderOptions(url: string, { session, signal }: RenderContext) {
 	const siteCredentials: { site: string; token: string }[] = [];
 	const githubToken = $env.GITHUB_TOKEN || $env.GH_TOKEN;
 	if (githubToken) siteCredentials.push({ site: "github", token: githubToken });
+	const provider = cfgProvidersFetch.get(session.settings);
 	const siteSettings: { key: string; value: string }[] = [
-		{ key: "providers.fetch", value: cfgProvidersFetch.get(session.settings) },
+		{ key: "providers.fetch", value: provider === "steel" ? "auto" : provider },
 	];
 	const x = await resolveXReader(url, session, signal);
 	if (x) {
