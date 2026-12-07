@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `omp://` documentation links in the transcript open the doc in every install, not only a source checkout: the embedded doc is materialized into a read-only cache copy and linked, while the label still shows the `omp://` URL ([#18647](https://github.com/can1357/oh-my-pi/pull/18647) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))

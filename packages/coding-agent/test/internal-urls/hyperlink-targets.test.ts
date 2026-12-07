@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getDocsDiskRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
+import { getDocsDiskRoot, getEmbeddedDoc } from "@oh-my-pi/pi-coding-agent/internal-urls/docs-index";
 import { resolveMarkdownLinkHrefs } from "@oh-my-pi/pi-coding-agent/internal-urls/hyperlink-targets";
 import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import { LocalProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
@@ -79,12 +79,19 @@ describe("InternalUrlRouter.locateSync", () => {
 
 describe("resource links in assistant replies", () => {
 	let tempDir: string;
+	let docsCacheDir: string;
+	let originalDocsCacheDir: string | undefined;
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-markdown-links-"));
+		docsCacheDir = path.join(tempDir, "docs-cache");
+		originalDocsCacheDir = process.env.OMP_DOCS_CACHE_DIR;
+		process.env.OMP_DOCS_CACHE_DIR = docsCacheDir;
 	});
 
 	afterEach(async () => {
+		if (originalDocsCacheDir === undefined) delete process.env.OMP_DOCS_CACHE_DIR;
+		else process.env.OMP_DOCS_CACHE_DIR = originalDocsCacheDir;
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});
 
@@ -112,6 +119,31 @@ describe("resource links in assistant replies", () => {
 		expect(rendered).toContain(`[output]: ${artifactUri}`);
 	});
 
+	it("links an embedded omp:// doc to its materialized cache copy", async () => {
+		const text = "[Harness docs](omp://tui.md)";
+		const targets = await replyLinkTargets(text);
+		const fileUri = targets.get("omp://tui.md");
+		expect(fileUri).toBeString();
+		const cachedPath = url.fileURLToPath(fileUri!);
+		expect(path.dirname(path.dirname(cachedPath))).toBe(docsCacheDir);
+		expect(path.basename(cachedPath)).toBe("tui.md");
+		const cached = await fs.stat(cachedPath);
+		expect(cached.isFile()).toBe(true);
+		expect(await Bun.file(cachedPath).text()).toBe((await getEmbeddedDoc("tui.md"))!);
+		expect(linked(text, targets)).toBe(`[Harness docs](${fileUri})`);
+		const router = InternalUrlRouter.instance();
+		const corpusRoot = getDocsDiskRoot();
+		expect(router.locateSync("omp://tui.md")).toBe(corpusRoot === null ? undefined : path.join(corpusRoot, "tui.md"));
+		expect(router.writeTier("omp://tui.md", undefined, undefined)).toEqual({
+			tier: "write",
+			policy: "deny",
+			reason: "omp:// URLs are read-only",
+		});
+		const again = await replyLinkTargets(text);
+		expect(again.get("omp://tui.md")).toBe(fileUri);
+		expect((await fs.stat(cachedPath)).ino).toBe(cached.ino);
+	});
+
 	it("links ordinary paths against the session cwd while preserving source anchors", async () => {
 		const file = path.join(tempDir, "src", "my file.ts");
 		await Bun.write(file, "export const value = 1;");
@@ -126,16 +158,25 @@ describe("resource links in assistant replies", () => {
 		);
 	});
 
-	it("links omp:// docs to the file the active corpus was read from", async () => {
-		// `omp://` docs are embedded in the shipped build, so a link only exists
-		// where the corpus is read from the repo `docs/` tree.
+	it("links omp:// docs to a materialized copy of the embedded doc", async () => {
 		const docPath = "tools/read.md";
 		const href = `omp://${docPath}`;
-		const root = getDocsDiskRoot();
-		const onDisk = root === null ? undefined : path.join(root, docPath);
-		const targets = await replyLinkTargets(`[read docs](${href}) and [missing docs](omp://no-such-doc.md)`);
-		// The unknown doc keeps its plain URL instead of gaining a file link.
-		expect([...targets]).toEqual(onDisk === undefined ? [] : [[href, url.pathToFileURL(onDisk).href]]);
+		const text = `[read docs](${href}) and [missing docs](omp://no-such-doc.md)`;
+		const targets = await replyLinkTargets(text);
+		expect([...targets.keys()]).toEqual([href]);
+		const fileUri = targets.get(href)!;
+		const cachedPath = url.fileURLToPath(fileUri);
+		const diskRoot = getDocsDiskRoot();
+		expect(InternalUrlRouter.instance().locateSync(href)).toBe(
+			diskRoot === null ? undefined : path.join(diskRoot, docPath),
+		);
+		expect(path.relative(docsCacheDir, cachedPath).split(path.sep)).toEqual([
+			expect.stringMatching(/^[\da-f]{16}$/),
+			"tools",
+			"read.md",
+		]);
+		expect(await Bun.file(cachedPath).text()).toBe((await getEmbeddedDoc(docPath))!);
+		expect(linked(text, targets)).toBe(`[read docs](${fileUri}) and [missing docs](omp://no-such-doc.md)`);
 	});
 
 	it("stops linking a file once it is deleted", async () => {

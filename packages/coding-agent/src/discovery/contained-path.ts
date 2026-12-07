@@ -11,6 +11,7 @@
  * imports nothing from either to stay cycle-free.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 
 /** Resolve symlinks and equivalents; `null` when the path is missing or unresolvable. */
@@ -37,6 +38,39 @@ export async function resolveContainedPath(realBase: string, target: string): Pr
 	const real = await realpathIfExists(target);
 	if (real === null) return { status: "missing" };
 	return pathIsWithinLexical(realBase, real) ? { status: "ok", realPath: real } : { status: "outside" };
+}
+
+/**
+ * Write-path variant of {@link resolveContainedPath}: a missing leaf is only
+ * accepted when the deepest existing ancestor resolves inside `realBase`.
+ * {@link resolveContainedPath} reports `missing` for a target whose parent
+ * chain escapes the root through a symlink, which a following `mkdir`/write
+ * would then follow outside the base. Callers that create the target resolve
+ * the existing prefix first, so an escaping or dangling link fails closed.
+ */
+export async function resolveContainedPathForWrite(realBase: string, target: string): Promise<ContainedPathResolution> {
+	if (!pathIsWithinLexical(realBase, target)) return { status: "outside" };
+	const real = await realpathIfExists(target);
+	if (real !== null)
+		return pathIsWithinLexical(realBase, real) ? { status: "ok", realPath: real } : { status: "outside" };
+	// The leaf is missing. Find the deepest existing ancestor and resolve it:
+	// realpath follows every symlink in the existing prefix, so a link that
+	// escapes (or dangles) is rejected before the caller's mkdir/write follows
+	// it. `realBase` is the boundary — the caller creates it when absent.
+	let ancestor = path.dirname(target);
+	for (;;) {
+		try {
+			await fs.promises.lstat(ancestor);
+		} catch {
+			if (ancestor === realBase) return { status: "missing" };
+			ancestor = path.dirname(ancestor);
+			continue;
+		}
+		const resolved = await realpathIfExists(ancestor);
+		return resolved !== null && pathIsWithinLexical(realBase, resolved)
+			? { status: "missing" }
+			: { status: "outside" };
+	}
 }
 
 /**
