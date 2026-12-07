@@ -52,6 +52,7 @@ import {
 	type RowOrder,
 	rangeColumns,
 	rowsAreMetrics,
+	sankeyShape,
 	stageColumns,
 	type Takeaway,
 	tableLadders,
@@ -187,6 +188,7 @@ const OWN_FRAME: Partial<Record<ChartKind, true>> = {
 	treemap: true,
 	timeline: true,
 	waterfall: true,
+	sankey: true,
 	slope: true,
 	bullet: true,
 	histogram: true,
@@ -584,7 +586,12 @@ function comparesLike(
  * shape decides it (an x axis found among the measures).
  */
 type Shape = Pick<ChartPlan, "kind" | "series"> &
-	Partial<Pick<ChartPlan, "label" | "transpose" | "shading" | "whole" | "baselines" | "target" | "offsets" | "limit">>;
+	Partial<
+		Pick<
+			ChartPlan,
+			"label" | "transpose" | "shading" | "whole" | "baselines" | "target" | "offsets" | "limit" | "destination"
+		>
+	>;
 
 /**
  * The charts of `kind` the table's data can draw under `reading`, each over
@@ -605,6 +612,7 @@ type Shape = Pick<ChartPlan, "kind" | "series"> &
  *   what the headers say): `paired` for two of them, `change` against their baseline
  *   ({@link baselineOf}), `slope` across stages.
  * - `a → b` cells: `paired` for one column in one unit, `change` for several or for rows in units of their own.
+ * - `sankey`: one amount flowing between the states named by the rows ({@link sankeyShape}).
  * - `stacked`: the parts of a composition the values show, or outcome counts.
  * - `range`, `butterfly`, `bullet`, `ladder`, `histogram`: the columns {@link rangeColumns},
  *   {@link opposedColumns}, {@link findTarget}, {@link tableLadders} and {@link histogramColumns} find.
@@ -703,6 +711,10 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 		}
 		case "histogram":
 			return over(histogramColumns(table, measures)?.counts);
+		case "sankey": {
+			const flow = sankeyShape(table);
+			return flow ? [planShape(flow)] : [];
+		}
 		case "share":
 		case "treemap":
 		case "scatter":
@@ -715,8 +727,8 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 
 /** `plan`'s {@link Shape}: what it plots, without how its rows are named, ranked or read. */
 function planShape(plan: ChartPlan): Shape {
-	const { kind, series, label, transpose, whole, baselines, target, offsets, limit } = plan;
-	return { kind, series, label, transpose, whole, baselines, target, offsets, limit };
+	const { kind, series, label, transpose, whole, baselines, target, offsets, limit, destination } = plan;
+	return { kind, series, label, transpose, whole, baselines, target, offsets, limit, destination };
 }
 
 /** At most `max` of `columns`, in order, `lead` among them. */
@@ -886,6 +898,8 @@ function describeChart(spec: ChartSpec): string {
 		reference: spec.reference?.map(at => spec.categories[at]).join(", "),
 		whole: spec.whole?.name,
 		target: spec.targetName ?? "target",
+		sankeySource: spec.sankey?.sourceName,
+		sankeyTarget: spec.sankey?.targetName,
 		normalized: spec.normalized,
 		transition: spec.transition,
 		transposed: spec.transposed,

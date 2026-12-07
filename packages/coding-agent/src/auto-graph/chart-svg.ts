@@ -50,7 +50,9 @@ import {
 	intervalMiddle,
 	isConditionPair,
 	isRemainder,
+	outcomeTones,
 	type Polarity,
+	type SankeyNode,
 	percentText,
 	referenceFactors,
 	targetStanding,
@@ -467,6 +469,8 @@ function drawChart(spec: ChartSpec): Layer {
 			return drawWaterfall(spec);
 		case "timeline":
 			return drawTimeline(spec);
+		case "sankey":
+			return drawSankey(spec);
 		case "dots":
 			return drawDots(spec);
 		case "range":
@@ -2396,6 +2400,146 @@ function clockText(seconds: number): string {
 	const [hours, minutes, rest] = [Math.floor(whole / 3600), Math.floor((whole % 3600) / 60), whole % 60];
 	if (hours) return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
 	return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
+}
+
+// ── Sankey: flows between named states ─────────────────────────────────────
+
+/** Keep the ribbons nearly horizontal where they meet their nodes and carry counts. */
+const SANKEY_BEND = 0.46;
+const SANKEY_NODE_WIDTH = 10;
+const SANKEY_LABEL_GAP = 8;
+/** Verdicts in evidence comparisons have the same colors as status words. */
+const SANKEY_VERDICTS = new Map([
+	["supported", "pass"],
+	["contradicted", "fail"],
+	["insufficient", "pending"],
+]);
+
+/** A node's own height always reflects its amount; only empty space grows to keep tiny nodes readable. */
+function sankeySide(
+	nodes: readonly SankeyNode[],
+	heightOf: (value: number) => number,
+	figure: (point: ChartPoint) => string,
+) {
+	const gap = nodes.length > 5 ? 10 : 18;
+	let heightSum = 0;
+	let gutter = 142;
+	const layout = nodes.map(node => {
+		const height = heightOf(node.total.value);
+		const slot = Math.max(LABEL_SIZE, height);
+		const count = figure(node.total);
+		heightSum += slot;
+		gutter = Math.max(gutter, measure(node.name, LABEL_SIZE) + measure(count, LABEL_SIZE) * SEMIBOLD_WIDTH + 4);
+		return { name: node.name, height, slot, figure: count };
+	});
+	return { layout, heightSum, span: heightSum + gap * (nodes.length - 1), gutter: Math.min(WIDTH / 3 - PAD, gutter) };
+}
+
+/** Side colors come from outcome words only when the names collectively read as verdicts. */
+function sankeyOutcomes(nodes: readonly SankeyNode[]): Map<string, string> | undefined {
+	const names = [...new Set(nodes.map(node => node.name))];
+	const tones = outcomeTones(names.map(name => SANKEY_VERDICTS.get(name.toLowerCase()) ?? name));
+	return (
+		tones &&
+		new Map(
+			names.map((name, at) => [name, tones[at] === "good" ? "success" : tones[at] === "bad" ? "error" : "muted"]),
+		)
+	);
+}
+
+function drawSankey(spec: ChartSpec): Layer {
+	const { sources, targets, flows, total, sourceName, targetName } = spec.sankey!;
+	const entry = spec.series[0]!;
+	const figure = (point: ChartPoint) =>
+		point.text || formatValue(point.value, entry.dim, binaryBytes(entry) ? "iB" : entry.unit);
+	const heightOf = (value: number) => (value / total.value) * 224;
+	const left = sankeySide(sources, heightOf, figure);
+	const right = sankeySide(targets, heightOf, figure);
+	const span = Math.max(left.span, right.span);
+	const top = 22;
+	const outcomes = sankeyOutcomes([...sources, ...targets]);
+	const colors = sources.map((node, at) => outcomes?.get(node.name) ?? SERIES[at % SERIES.length]!);
+	const first = PAD + left.gutter + SANKEY_LABEL_GAP;
+	const last = WIDTH - PAD - right.gutter - SANKEY_LABEL_GAP;
+	const x0 = first + SANKEY_NODE_WIDTH;
+	const x1 = last - SANKEY_NODE_WIDTH;
+	const bend = (x1 - x0) * SANKEY_BEND;
+	const headers = [
+		text(first + SANKEY_NODE_WIDTH / 2, 5, fitText(sourceName, left.gutter, TICK_SIZE), {
+			size: TICK_SIZE,
+			fill: "muted",
+			anchor: "middle",
+		}),
+		text(last - SANKEY_NODE_WIDTH / 2, 5, fitText(targetName, right.gutter, TICK_SIZE), {
+			size: TICK_SIZE,
+			fill: "muted",
+			anchor: "middle",
+		}),
+	];
+	const nodes: string[] = [];
+	const labels: string[] = [];
+	const position = (side: typeof left, incoming: boolean, color: (at: number) => string) => {
+		const spacing = side.layout.length > 1 ? (span - side.heightSum) / (side.layout.length - 1) : 0;
+		const nodeX = incoming ? x1 : first;
+		const labelX = incoming ? last + SANKEY_LABEL_GAP : first - SANKEY_LABEL_GAP;
+		let y = top + (side.layout.length === 1 ? (span - side.span) / 2 : 0);
+		return side.layout.map((node, at) => {
+			const middle = y + node.slot / 2;
+			const nodeY = middle - node.height / 2;
+			y += node.slot + spacing;
+			nodes.push(rect(nodeX, nodeY, SANKEY_NODE_WIDTH, node.height, color(at), 1, Math.min(3, node.height / 2)));
+			const totalText = fitText(node.figure, side.gutter / SEMIBOLD_WIDTH, LABEL_SIZE);
+			const room = side.gutter - measure(totalText, LABEL_SIZE) * SEMIBOLD_WIDTH - 4;
+			let name = fitText(node.name, room, LABEL_SIZE);
+			if (name !== node.name) {
+				for (let chars = name.length; chars >= 7; chars--) {
+					const candidate = clipMiddle(node.name, chars);
+					if (measure(candidate, LABEL_SIZE) > room) continue;
+					name = candidate;
+					break;
+				}
+			}
+			labels.push(
+				text(labelX, middle, [{ content: `${name} ` }, { content: totalText, weight: 600 }], {
+					fill: "fg",
+					anchor: incoming ? "start" : "end",
+				}),
+			);
+			return nodeY;
+		});
+	};
+	const arrivals = targets.map(() => ({ size: 0, color: "muted" }));
+	for (const { source, target } of flows) {
+		const arrival = arrivals[target]!;
+		if (arrival.size++ === 0) arrival.color = colors[source]!;
+		else arrival.color = "muted";
+	}
+	const starts = position(left, false, at => colors[at]!);
+	const ends = position(right, true, at => outcomes?.get(targets[at]!.name) ?? arrivals[at]!.color);
+	const ribbons: string[] = [];
+	for (const { source, target, point } of flows) {
+		const height = heightOf(point.value);
+		const start = starts[source]!;
+		const end = ends[target]!;
+		const bottom = start + height;
+		const tail = end + height;
+		starts[source] = bottom;
+		ends[target] = tail;
+		const path = `M${num(x0)} ${num(start)} C${num(x0 + bend)} ${num(start)} ${num(x1 - bend)} ${num(end)} ${num(x1)} ${num(end)} L${num(x1)} ${num(tail)} C${num(x1 - bend)} ${num(tail)} ${num(x0 + bend)} ${num(bottom)} ${num(x0)} ${num(bottom)} Z`;
+		const value = figure(point);
+		const route = `${sources[source]!.name} → ${targets[target]!.name}: ${value}`;
+		ribbons.push(
+			`<path d="${path}" fill="${token(colors[source]!)}" fill-opacity="0.32"><title>${escapeXml(route)}</title></path>`,
+		);
+		// Near the attachment the ribbon is nearly horizontal. Tiny joins keep their number in the tooltip.
+		if (arrivals[target]!.size > 1 && height >= TICK_SIZE - 1 && measure(value, TICK_SIZE) <= (x1 - x0) / 5)
+			labels.push(text(x1 - 7, end + height / 2, value, { size: TICK_SIZE, fill: "fg", anchor: "end" }));
+	}
+	return {
+		height: top + span,
+		body: headers.join("") + ribbons.join("") + nodes.join("") + labels.join(""),
+		notes: [`ribbon width = ${entry.name || "amount"}`],
+	};
 }
 
 // ── Grids: heatmap and small multiples ──────────────────────────────────────
