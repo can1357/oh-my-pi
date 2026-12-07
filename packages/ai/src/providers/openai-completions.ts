@@ -6,6 +6,11 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
+import {
+	buildMistralVibeMetadata,
+	isMistralVibeAttributionEnabled,
+	mistralVibeClientHeaders,
+} from "@oh-my-pi/pi-catalog/wire/mistral";
 import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
@@ -1090,7 +1095,7 @@ const streamOpenAICompletionsOnce = (
 				: `${trimmedBaseUrl}/chat/completions`;
 			const createCompletionsStream = async (toolStrictModeOverride?: ToolStrictModeOverride) => {
 				const effectiveToolStrictModeOverride = disableStrictTools ? "none" : toolStrictModeOverride;
-				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride);
+				const builtParams = buildParams(model, context, options, effectiveToolStrictModeOverride, baseUrl);
 				appliedStrictTools = builtParams.strictToolsApplied;
 				reasoningOpaqueReplay = builtParams.reasoningOpaqueReplay;
 				let params = builtParams.params;
@@ -2262,13 +2267,16 @@ function createRequestSetup(
 		// axis) require shared client attribution headers prepended before caller
 		// headers. Kept here (not in the shared helper) because it is
 		// provider-specific request setup.
-		// ClinePass sends the mirrored Cline CLI identity; documented in wire/cline-pass.ts.
+		// ClinePass and Mistral Vibe send mirrored CLI client identity; documented
+		// in wire/cline-pass.ts and wire/mistral.ts.
 		prependHeaders: isKimiCodeEndpoint(model)
 			? getKimiCommonHeaders
 			: model.provider === "cline-pass"
 				? () => clinePassClientHeaders(promptCacheSessionId)
-				: undefined,
-		alibabaCodingPlanAuth: true,
+				: model.provider === "mistral"
+					? resolvedBaseUrl =>
+							isMistralVibeAttributionEnabled(model, resolvedBaseUrl) ? mistralVibeClientHeaders() : undefined
+					: undefined,
 		azureChatCompletions: { apiVersion, deploymentName },
 	});
 	if (!setup.baseUrl) {
@@ -2403,6 +2411,7 @@ function buildParams(
 	context: Context,
 	options: OpenAICompletionsOptions | undefined,
 	toolStrictModeOverride?: ToolStrictModeOverride,
+	resolvedBaseUrl?: string,
 ): {
 	params: OpenAICompletionsParams;
 	toolStrictMode: AppliedToolStrictMode;
@@ -2608,6 +2617,14 @@ function buildParams(
 		dropThinkingWhenReasoningEffort: compat.dropThinkingWhenReasoningEffort,
 	});
 	applyOpenAIChatCompletionsPromptCachePolicy(params, model, options);
+	if (isMistralVibeAttributionEnabled(model, resolvedBaseUrl)) {
+		const disableCache = resolveCacheRetention(options?.cacheRetention) === "none";
+		const defaultMetadata = buildMistralVibeMetadata(disableCache ? undefined : options);
+		const existing = isRecord(params.metadata) ? params.metadata : undefined;
+		// Mistral accepts arbitrary JSON values in `metadata` (`Dict[str, Any]`);
+		// preserve caller values verbatim when layering over Vibe defaults.
+		(params as Record<string, unknown>).metadata = existing ? { ...defaultMetadata, ...existing } : defaultMetadata;
+	}
 
 	return {
 		params,

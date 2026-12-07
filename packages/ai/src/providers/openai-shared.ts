@@ -24,6 +24,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { isOfficialMistralApiUrl } from "@oh-my-pi/pi-catalog/wire/mistral";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -198,7 +199,7 @@ export interface OpenAIRequestSetupOptions {
 	initiatorOverride?: MessageAttribution;
 	messages: Message[];
 	defaultBaseUrl?: string;
-	prependHeaders?: () => Record<string, string>;
+	prependHeaders?: (resolvedBaseUrl?: string) => Record<string, string> | undefined;
 	alibabaCodingPlanAuth?: boolean;
 	azureChatCompletions?: {
 		apiVersion: string;
@@ -279,9 +280,6 @@ export function resolveOpenAIRequestSetup(
 	);
 	if (model.provider === "coreweave") {
 		applyCoreWeaveProjectHeader(headers);
-	}
-	if (options.prependHeaders) {
-		headers = { ...options.prependHeaders(), ...headers };
 	}
 
 	let copilotPremiumRequests: number | undefined;
@@ -373,11 +371,28 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
+	if (options.defaultBaseUrl !== undefined) {
+		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
+	}
+	if (options.prependHeaders) {
+		headers = mergeHeaders(options.prependHeaders(baseUrl), headers);
+	}
+
 	// The conversation id stays authoritative for every native session header.
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
 	const sessionId = options.sessionId ?? options.promptCacheSessionId;
+	// Gate Mistral's native `x-affinity` KV-cache header on the resolved official
+	// host so custom proxies using `provider: "mistral"` keep generic `x-session-id`
+	// routing instead of inheriting a Mistral-only header.
+	const effectiveCompat =
+		(model.providerType ?? model.provider) === "mistral" && isOfficialMistralApiUrl(baseUrl)
+			? {
+					...model.compat,
+					promptCacheSessionHeader: model.compat?.promptCacheSessionHeader ?? "x-affinity",
+				}
+			: model.compat;
 	applyInferenceHeaders(headers, {
 		provider: model.provider,
 		providerType: model.providerType,
@@ -385,16 +400,13 @@ export function resolveOpenAIRequestSetup(
 		sessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
 		parentSessionId: options.parentSessionId,
-		compat: model.compat,
+		compat: effectiveCompat,
 	});
-	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
-		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
+	if (options.promptCacheSessionId && effectiveCompat?.promptCacheSessionHeader) {
+		setHeaderIfAbsent(headers, effectiveCompat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
-	applySessionHeader(headers, model.compat, options.sessionId);
+	applySessionHeader(headers, effectiveCompat, options.sessionId);
 
-	if (options.defaultBaseUrl !== undefined) {
-		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
-	}
 	// Attribute xAI traffic as omp unless a User-Agent is already set.
 	if (model.provider === "xai" || model.provider === "xai-oauth") {
 		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
