@@ -30,6 +30,8 @@ const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 40;
 /** Larger boxes (a country, a state) make the Overpass tag search too heavy for a shared server. */
 const MAX_OVERPASS_SPAN_DEGREES = 1;
+/** An address or a single POI has a box of a few metres; searches widen it to at least this (1–2 km). */
+const MIN_SEARCH_SPAN_DEGREES = 0.02;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES = 4 * 1024;
 const SOURCE = "OpenStreetMap";
@@ -152,10 +154,20 @@ async function nominatimSearch(request: LookupRequest, params: Record<string, st
 	return Array.isArray(places) ? places : [];
 }
 
+/** Widen `[low, high]` to the minimum search span around its centre when it is narrower. */
+function widen(low: number, high: number): [number, number] {
+	if (high - low >= MIN_SEARCH_SPAN_DEGREES) return [low, high];
+	const centre = (low + high) / 2;
+	return [centre - MIN_SEARCH_SPAN_DEGREES / 2, centre + MIN_SEARCH_SPAN_DEGREES / 2];
+}
+
+/** The place's bounding box, widened so an address or a single POI searches its surroundings. */
 function boundingBox(place: NominatimPlace): BoundingBox | undefined {
-	const [south, north, west, east] = (place.boundingbox ?? []).map(Number);
-	if (![south, north, west, east].every(Number.isFinite)) return undefined;
-	return { south: south!, north: north!, west: west!, east: east! };
+	const box = (place.boundingbox ?? []).map(Number);
+	if (box.length !== 4 || !box.every(Number.isFinite)) return undefined;
+	const [south, north] = widen(box[0]!, box[1]!);
+	const [west, east] = widen(box[2]!, box[3]!);
+	return { south, north, west, east };
 }
 
 /**

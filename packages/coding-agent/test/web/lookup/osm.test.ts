@@ -196,6 +196,30 @@ describe("OpenStreetMap lookup backend", () => {
 		expect(response.warnings?.[0]).toContain('"Germany" is too large');
 	});
 
+	it("widens a point-sized location such as an address to search around it", async () => {
+		const house = {
+			osm_type: "node",
+			osm_id: 3901335172,
+			display_name: "31, Oderberger Straße, Prenzlauer Berg, Berlin, 10435, Deutschland",
+			boundingbox: ["52.5404131", "52.5405131", "13.4051369", "13.4052369"],
+		};
+		const http = osmFetch({ area: [house], places: [] });
+
+		await places({ query: "cafe", location: "Oderberger Straße 31, Berlin" }, http.fetch);
+
+		// Nominatim's viewbox is west,north,east,south; Overpass's bbox is south,west,north,east.
+		const viewbox = http.requests[1]!.url.searchParams.get("viewbox")!.split(",").map(Number);
+		const data = new URLSearchParams(http.requests[2]!.body).get("data")!;
+		const overpassBox = /\(([^)]+)\);out/.exec(data)![1]!.split(",").map(Number);
+		expect(viewbox.map(value => value.toFixed(7))).toEqual(["13.3951869", "52.5504631", "13.4151869", "52.5304631"]);
+		expect(overpassBox.map(value => value.toFixed(7))).toEqual([
+			"52.5304631",
+			"13.3951869",
+			"52.5504631",
+			"13.4151869",
+		]);
+	});
+
 	it("reports a location Nominatim cannot find", async () => {
 		const http = osmFetch({ area: [] });
 
