@@ -1287,7 +1287,7 @@ export class SessionManager {
 	 * write: the queued task serializes the entries when it runs, so it already
 	 * carries the later in-place changes.
 	 */
-	#queuedRewrite: { readonly epoch: number; readonly done: Promise<void> } | undefined;
+	#queuedRewrite: { readonly token: symbol; readonly epoch: number; readonly done: Promise<void> } | undefined;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -2080,17 +2080,14 @@ export class SessionManager {
 	async #rewriteAtomically(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
-		// A publish queued under the current epoch and not yet started will
-		// serialize the entries when it runs, so it already carries this
-		// request's in-place changes: join it instead of queueing a second
-		// whole-file write in the same turn (prune + title, two prune passes).
 		const queued = this.#queuedRewrite;
 		if (queued && queued.epoch === this.#diskEpoch) return queued.done;
 
 		const startEpoch = this.#diskEpoch;
+		const token = Symbol();
 		const done = this.#scheduleDiskWork(
 			async () => {
-				if (this.#queuedRewrite?.epoch === startEpoch) this.#queuedRewrite = undefined;
+				if (this.#queuedRewrite?.token === token) this.#queuedRewrite = undefined;
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
@@ -2100,12 +2097,12 @@ export class SessionManager {
 			},
 			{ epoch: startEpoch },
 		);
-		this.#queuedRewrite = { epoch: startEpoch, done };
+		this.#queuedRewrite = { token, epoch: startEpoch, done };
 		// `work()` never runs when the scheduler rejects with a prior disk failure,
 		// so drop the entry once the task settles or later rewrites would join a dead promise.
 		void done
 			.finally(() => {
-				if (this.#queuedRewrite?.done === done) this.#queuedRewrite = undefined;
+				if (this.#queuedRewrite?.token === token) this.#queuedRewrite = undefined;
 			})
 			.catch(() => undefined);
 		await done;
