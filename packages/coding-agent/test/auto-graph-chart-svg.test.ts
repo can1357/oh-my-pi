@@ -90,6 +90,28 @@ function calendarCells(svg: string) {
 	);
 }
 
+it("draws an upper-bound gain as a bar with its bound shown", () => {
+	const table = analyzeTable(
+		["Lever", "Throughput gain"],
+		[
+			["Fewer layers", "~2.3×"],
+			["Batching", "up to ~2.8×"],
+			["FP8", "~2×"],
+		],
+	);
+	const plan = planChart(table)!;
+	expect(plan.kind).toBe("bar");
+
+	const svg = renderChartSvg(buildChart(table, plan)!);
+	const bars = [...svg.matchAll(/<rect x="[\d.]+" y="([\d.]+)" width="([\d.]+)"[^>]*fill="var\(--c\d\)"[^>]*\/>/g)];
+	expect(bars).toHaveLength(3);
+	const longest = bars.reduce((a, b) => (Number(a[2]) > Number(b[2]) ? a : b));
+	const label = /<text [^>]*y="([\d.]+)"[^>]*>≤2\.8×<\/text>/.exec(svg);
+	expect(label).not.toBeNull();
+	expect(Math.abs(Number(label![1]) - Number(longest[1]))).toBeLessThan(14);
+	expect(svg).toContain('stroke-dasharray="3 2"');
+});
+
 describe("calendar chart", () => {
 	it("draws daily counts in Monday-first weeks with month labels and an outlined peak", () => {
 		const table = analyzeTable(["Day", "Commits"], DAILY_COMMITS.toReversed());

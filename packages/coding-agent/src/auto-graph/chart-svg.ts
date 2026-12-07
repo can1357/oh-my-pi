@@ -776,7 +776,8 @@ function drawBars(spec: ChartSpec): Layer {
 			} else {
 				parts.push(
 					barRect(Math.min(zero, end), y, Math.max(MIN_BAR, Math.abs(end - zero)), barHeight, fill, opacity, {
-						estimate: estimates[index]!.has(at),
+						// A bound limits how far the bar can go; it is not an exact measurement at that endpoint.
+						estimate: estimates[index]!.has(at) || /^(?:[<>≤≥]|up to\b)/i.test(point.text),
 					}),
 				);
 				// A range's span past its low end, faint: at least the bar, possibly up to its end.
