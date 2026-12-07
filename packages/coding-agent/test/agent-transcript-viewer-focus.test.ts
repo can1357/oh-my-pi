@@ -4,8 +4,8 @@
  *   the agent takes messages, and a read-only advisor's viewer still answers Esc and the hub key.
  * - It parses a subagent's `edit` calls in the mode the subagent's edit tool read them in (the
  *   parent's settings resolved for each reply's model), so cards name their target files, not `…`.
- * - It draws the files a backgrounded call's job changed, which the session recorded when the job
- *   settled after the call's result, as cards where the record lands.
+ * - It settles a backgrounded call's card with the job's last frame, which the session recorded when
+ *   the job settled after the call's result, and draws the files it changed where the record lands.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -19,7 +19,7 @@ import { fullscreenMenuView, transcriptFocus } from "../src/modes/controllers/se
 import "../src/ui/tools";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
-import { JOB_FILE_CHANGES_CUSTOM_TYPE } from "../src/session/transcript/file-change-calls";
+import { JOB_RESULT_CUSTOM_TYPE } from "../src/session/transcript/tool-execution";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 import { mountLayer } from "./helpers/layer-terminal";
 
@@ -136,7 +136,7 @@ it("names each reply's edit target in the mode its model selects", async () => {
 	]);
 });
 
-it("draws the files a backgrounded call's job changed where the session recorded them", async () => {
+it("shows a backgrounded call's output and files from the session's record of its job", async () => {
 	const at = new Date().toISOString();
 	const message = (id: string, body: object) => ({
 		type: "message",
@@ -169,30 +169,41 @@ it("draws the files a backgrounded call's job changed where the session recorded
 		}),
 		{
 			type: "custom",
-			id: "changes",
+			id: "job-result",
 			parentId: null,
 			timestamp: at,
-			customType: JOB_FILE_CHANGES_CUSTOM_TYPE,
+			customType: JOB_RESULT_CUSTOM_TYPE,
 			data: {
 				toolCallId: "bash-call",
 				toolName: "bash",
-				changes: [
-					{
-						tool: "write",
-						mode: "execute",
+				result: {
+					content: [{ type: "text", text: "Generated the notes file." }],
+					details: {
+						async: { state: "completed", jobId: "bash-1", type: "bash" },
 						exitCode: 0,
-						args: { path: "/repo/generated-notes.txt", content: "hello\n" },
-						inner: { resolvedPath: "/repo/generated-notes.txt" },
+						changes: [
+							{
+								tool: "write",
+								mode: "execute",
+								exitCode: 0,
+								args: { path: "/repo/generated-notes.txt", content: "hello\n" },
+								inner: { resolvedPath: "/repo/generated-notes.txt" },
+							},
+						],
 					},
-				],
+				},
 			},
 		},
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
 	const { model } = viewerModel("sub", 40, sessionFile);
-	expect(model.blocks().map(block => `${block.kind}:${block.id}`)).toEqual([
+	const blocks = model.blocks();
+	expect(blocks.map(block => `${block.kind}:${block.id}`)).toEqual([
 		"assistant:call",
 		"tool:bash-call",
 		"tool:bash-call:change:0",
 	]);
+	const bash = blocks[1]!;
+	if (bash.kind !== "tool") throw new Error("Expected the bash card");
+	expect(bash.call.facts.result()?.content).toEqual([{ type: "text", text: "Generated the notes file." }]);
 });

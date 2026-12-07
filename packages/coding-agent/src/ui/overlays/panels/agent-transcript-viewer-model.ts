@@ -27,21 +27,18 @@ import type {
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
-import {
-	fileChangeCalls,
-	type JobFileChangesData,
-	jobFileChangesOf,
-} from "../../../session/transcript/file-change-calls";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
-/** An entry the viewer replays: a message, or what a backgrounded call's job changed ({@link jobFileChangesOf}). */
+/** An entry the viewer replays: a message, or the last frame of a backgrounded call's job ({@link jobResultOf}). */
 type ViewerEntry =
 	| SessionMessageEntryLike
-	| { readonly type: "jobFileChanges"; readonly at: number; readonly data: JobFileChangesData };
+	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
 
 /** The registry entry the viewer reads. */
 export interface ViewerAgentRef {
@@ -509,7 +506,7 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-	/** Message entries and job file-change records, noting the model (the first reply's, a model change's). */
+	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
 	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
 		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
@@ -518,8 +515,8 @@ export class AgentTranscriptViewerModel {
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
 			} else if (entry.type === "model_change") this.model = entry.model;
 			else {
-				const data = jobFileChangesOf(entry);
-				if (data) messages.push({ type: "jobFileChanges", at: Date.parse(entry.timestamp), data });
+				const data = jobResultOf(entry);
+				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
 			}
 		}
 		return messages;
@@ -545,10 +542,14 @@ export class AgentTranscriptViewerModel {
 	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
 		for (const entry of entries) {
-			if (entry.type === "jobFileChanges") {
-				// Drawn when the job settled, for a call this transcript holds.
-				const { toolCallId, toolName } = entry.data;
-				if (this.#tools.has(toolCallId)) this.#addFileChanges(added, toolCallId, toolName, entry.data, entry.at);
+			if (entry.type === "jobResult") {
+				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
+				const { toolCallId, toolName, result: frame } = entry.data;
+				const call = this.#tools.get(toolCallId);
+				if (!call) continue;
+				const { result, partial } = jobFrameResult(frame);
+				call.updateResult(result, partial, entry.at);
+				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
 				continue;
 			}
 			const message = entry.message;

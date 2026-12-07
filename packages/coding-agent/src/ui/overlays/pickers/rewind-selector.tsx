@@ -52,7 +52,7 @@ import {
 	type TranscriptEntryLike,
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
-import type { JobFileChangesData } from "../../../session/transcript/file-change-calls";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
 import type { LaneItem } from "../../styles/pickers/transcript-view";
@@ -80,8 +80,8 @@ import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
-	/** What backgrounded calls' jobs changed, by call id (`jobFileChanges`): their results predate it. */
-	readonly jobChanges?: ReadonlyMap<string, JobFileChangesData>;
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
 	/**
@@ -339,7 +339,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	onCleanup(() => {
 		for (const replica of replicas) replica.dispose();
 	});
-	const views = new TurnViews(props.jobChanges);
+	const views = new TurnViews(props.jobResults);
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
 		if (!replay) return termLane(rewindTargets(entries), views);
 		const replica = keep(() => replay(entries, clipped));

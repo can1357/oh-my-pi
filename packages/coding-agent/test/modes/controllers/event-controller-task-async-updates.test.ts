@@ -3,7 +3,8 @@
  * BEFORE the call's end is partial: the block stays tracked so `tool_execution_end` still delivers the
  * result (the "disappearing task call"). One arriving AFTER an end that parked the block as
  * background finalizes and untracks it. The files a backgrounded call's job changed show as cards
- * once its settled frame lands, and after a rebuild from the session's record of them.
+ * once its settled frame lands; a rebuild from the session's record of that frame (a resume) shows
+ * the call's final output and those files.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -13,7 +14,7 @@ import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { JOB_FILE_CHANGES_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/file-change-calls";
+import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { type BashToolDetails, formatBackgroundNotice } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { isSettled } from "@oh-my-pi/pi-tui";
@@ -408,11 +409,11 @@ describe("EventController async update finalization", () => {
 				inner: { resolvedPath: "/repo/generated-notes.txt" },
 			},
 		];
-		const settled = (toolCallId: string) =>
-			update(toolCallId, "bash", {
-				content: [{ type: "text", text: "done" }],
-				details: { async: { state: "completed", jobId: "bash-1", type: "bash" }, exitCode: 0, changes },
-			});
+		const lastFrame = {
+			content: [{ type: "text", text: "Generated the notes file." }],
+			details: { async: { state: "completed", jobId: "bash-1", type: "bash" }, exitCode: 0, changes },
+		};
+		const settled = (toolCallId: string) => update(toolCallId, "bash", lastFrame);
 		const args = { command: "./generate" };
 
 		it("draws them once the job settles", async () => {
@@ -431,12 +432,13 @@ describe("EventController async update finalization", () => {
 			expect(transcriptText(fixture.ctx.shell, 120)).not.toContain("generated-notes.txt");
 		});
 
-		it("draws them after a rebuild from the session's record", () => {
+		it("shows the job's output and files after a rebuild from the session's record of its last frame", () => {
 			const fixture = setup();
-			fixture.ctx.viewSession.sessionManager.appendCustomEntry(JOB_FILE_CHANGES_CUSTOM_TYPE, {
+			fixture.ctx.toolOutputExpanded = true;
+			fixture.ctx.viewSession.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
 				toolCallId: "tc-bash",
 				toolName: "bash",
-				changes,
+				result: lastFrame,
 			});
 			fixture.replayHelpers().renderSessionContext({
 				messages: [
@@ -444,7 +446,10 @@ describe("EventController async update finalization", () => {
 					toolResult("tc-bash", "bash", bashResult(formatBackgroundNotice("bash-1", 300))),
 				],
 			} as SessionContext);
-			expect(transcriptText(fixture.ctx.shell, 120)).toContain("generated-notes.txt");
+			const text = transcriptText(fixture.ctx.shell, 120);
+			expect(text).toContain("Generated the notes file.");
+			expect(text).not.toContain(formatBackgroundNotice("bash-1", 300));
+			expect(text).toContain("generated-notes.txt");
 		});
 	});
 });

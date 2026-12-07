@@ -2,8 +2,8 @@ import type * as fs from "node:fs";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
- * Parsed message and model metadata relevant to a transcript viewer, plus the custom entries listing
- * what backgrounded calls' jobs changed (`jobFileChangesOf`).
+ * Parsed message and model metadata relevant to a transcript viewer, plus the custom entries holding
+ * the last frames of backgrounded calls' jobs (`jobResultOf`).
  */
 export type AgentTranscriptEntry =
 	| SessionMessageEntryLike
