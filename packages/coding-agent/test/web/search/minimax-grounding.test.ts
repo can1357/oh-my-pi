@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api } from "@oh-my-pi/pi-ai";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -13,6 +15,12 @@ const storages: Array<{ close(): void }> = [];
 
 afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
+	vi.restoreAllMocks();
+});
+
+const organic = (...links: string[]) => ({
+	organic: links.map(link => ({ title: link, link })),
+	base_resp: { status_code: 0, status_msg: "success" },
 });
 
 interface Seen {
@@ -81,9 +89,11 @@ describe("MiniMax Token Plan search grounding", () => {
 			related_searches: [{ query: "bun vs node" }],
 			base_resp: { status_code: 0, status_msg: "success" },
 		};
-		const { response, seen } = await run("minimax", model, reply);
+		const { response, seen, available } = await run("minimax", model, reply);
 
+		expect(available).toBe(true);
 		expect(seen.url).toBe("https://api.minimax.example/v1/coding_plan/search");
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${KEY}`);
 		expect(seen.body).toEqual({ q: "bun runtime release" });
 		expect(response).toMatchObject({
 			provider: "minimax",
@@ -95,5 +105,105 @@ describe("MiniMax Token Plan search grounding", () => {
 	it("turns a base_resp auth code on HTTP 200 into a 401", async () => {
 		const { error } = await run("minimax", model, { base_resp: { status_code: 1004, status_msg: "login fail" } });
 		expect(error).toMatchObject({ provider: "minimax", status: 401 });
+	});
+
+	it.each([
+		["minimax-code", "https://api.minimax.io/v1/coding_plan/search", "global-plan-key"],
+		["minimax-code-cn", "https://api.minimaxi.com/v1/coding_plan/search", "china-plan-key"],
+	])("sends the selected %s plan key to its region's host", async (planProvider, endpoint, planKey) => {
+		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
+		authStorage.keys.setRuntime("minimax-code", "global-plan-key");
+		authStorage.keys.setRuntime("minimax-code-cn", "china-plan-key");
+		authStorage.keys.setRuntime("minimax", "payg-key");
+		authStorage.keys.setRuntime("minimax-cn", "payg-cn-key");
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		const selected = modelRegistry.find(planProvider, "MiniMax-M4");
+		expect(selected?.webSearch).toBe("minimax");
+		const seen: Seen = {};
+		const fetch: FetchImpl = async (input, init) => {
+			seen.url = String(input);
+			seen.headers = new Headers(init?.headers);
+			return Response.json(organic("https://bun.sh/"));
+		};
+		const provider = await getGroundedSearchProvider("minimax");
+		await provider.search({
+			query: "bun",
+			systemPrompt: "Use web search.",
+			authStorage,
+			modelRegistry,
+			model: selected!,
+			fetch,
+		});
+		expect(seen.url).toBe(endpoint);
+		expect(seen.headers?.get("authorization")).toBe(`Bearer ${planKey}`);
+	});
+
+	it("reports a plan rate limit (1002) as a 503 without the server message", async () => {
+		const { error } = await run("minimax", model, {
+			base_resp: { status_code: 1002, status_msg: `rate limit for Bearer ${KEY}` },
+		});
+		expect(error).toMatchObject({ provider: "minimax", status: 503 });
+		expect((error as Error).message).not.toContain(KEY);
+	});
+
+	it("reports an HTTP error by status without echoing the server body", async () => {
+		const leak = `bad request, Authorization: Bearer ${KEY}`;
+		const { error } = await run("minimax", model, () => new Response(leak, { status: 400 }));
+		expect(error).toMatchObject({ provider: "minimax", status: 400 });
+		expect((error as Error).message).toBe("MiniMax search error (HTTP 400)");
+	});
+
+	it("drops off-scope results before the result cap", async () => {
+		const { response } = await run("minimax", model, organic("https://example.com/bun", "https://bun.sh/docs"), {
+			query: "bun site:bun.sh",
+			numSearchResults: 1,
+		});
+		expect(response?.sources.map(source => source.url)).toEqual(["https://bun.sh/docs"]);
+	});
+
+	it.each([1.5, -3])("normalizes a requested count of %p to one result", async count => {
+		const reply = organic("https://a.example/", "https://b.example/", "https://c.example/");
+		const { response } = await run("minimax", model, reply, { numSearchResults: count });
+		expect(response?.sources).toHaveLength(1);
+	});
+
+	it("keeps searching for a session on another plan key after one key is rate-limited", async () => {
+		const settings = await Settings.init({ inMemory: true });
+		try {
+			const searched: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (_input: unknown, init?: RequestInit) => {
+				const auth = new Headers(init?.headers).get("authorization") ?? "";
+				searched.push(auth);
+				return Response.json(
+					auth === "Bearer limited-key"
+						? { base_resp: { status_code: 1002, status_msg: "rate limit" } }
+						: organic("https://bun.sh/"),
+				);
+			}) as typeof fetch);
+			const session = async (key: string) => {
+				const authStorage = createInMemoryAuthStorage();
+				storages.push(authStorage);
+				authStorage.keys.setRuntime("minimax-code", key);
+				const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+				return runSearchQuery(
+					{ query: "bun runtime" },
+					{
+						authStorage,
+						modelRegistry,
+						sessionModel: modelRegistry.find("minimax-code", "MiniMax-M4"),
+						settings: Settings.isolated({ "models.offline": true }),
+					},
+				);
+			};
+
+			await session("limited-key");
+			const healthy = await session("healthy-key");
+
+			expect(searched).toEqual(["Bearer limited-key", "Bearer healthy-key"]);
+			expect(healthy.details.response.sources.map(source => source.url)).toEqual(["https://bun.sh/"]);
+		} finally {
+			resetSettingsForTest();
+		}
 	});
 });
