@@ -221,7 +221,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-prompt-cache-key": wire("supportsPromptCacheKey", ["openai"]),
 	"supports-reasoning-effort": wire("supportsReasoningEffort", OAI),
 	"supports-reasoning-params": wire("supportsReasoningParams", OAI),
-	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses"]),
+	"supports-reasoning-summary": wire("supportsReasoningSummary", ["openai-responses", "bedrock"]),
 	"store-responses": wire("storeResponses", ["openai-responses"]),
 	"tool-name-prefix": wire("toolNamePrefix", ["openai-responses"], "scalar", ["_"]),
 	"reasoning-summary-default": wire("reasoningSummaryDefault", ["openai-responses"], "scalar", [
