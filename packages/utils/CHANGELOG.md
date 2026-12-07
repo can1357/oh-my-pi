@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ptree.exec` and `wait` take a `stdout` mode (`capture` or `ignore`) plus a `maxStdoutBytes` cap, so a child that writes continuously cannot grow the retained buffer while the pipe stays drained ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
@@ -11,9 +15,6 @@
 ### Added
 
 - Added `stringifyJsonLine` and `escapeJsonLineBreakers` to `@oh-my-pi/pi-utils/json` to keep each JSON Lines record on a single line, even for readers that recognize extra line separators, such as Python’s `str.splitlines()` ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens)).
-### Added
-
-- `ptree.exec` and `wait` take a `stdout` mode (`capture` or `ignore`) plus a `maxStdoutBytes` cap, so a child that writes continuously cannot grow the retained buffer while the pipe stays drained ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ## [19.4.4] - 2026-12-04
 
