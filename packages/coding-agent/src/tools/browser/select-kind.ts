@@ -13,8 +13,10 @@ import { resolveTernKind } from "./tern/kind";
 import { resolveWebKitKind } from "./webkit/kind";
 import {
 	cfgBrowserCdpUrl,
+	cfgBrowserCloudProfile,
 	cfgBrowserCmux,
 	cfgBrowserHeadless,
+	cfgBrowserProvider,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
 	cfgBrowserTern,
@@ -35,8 +37,8 @@ export function configuredRelayUrl(session: ToolSession, env: Record<string, str
 
 /**
  * The browser an open drives, by precedence: an explicit `app` (executable path, CDP URL, or a
- * keyword; `tern`/`webkit` throw when unavailable), the relay, `browser.cdpUrl`, Tern (`target`
- * adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
+ * keyword; `tern`/`webkit` throw when unavailable), the relay, a cloud vendor (`browser.provider`), `browser.cdpUrl`,
+ * Tern (`target` adopts a block over the `browser.tern` setting; `headed` does not opt out), a cmux surface, then
  * {@link ownBrowserKind}. `app: "auto"` skips the relay. Tern and cmux are automatic only while no
  * other omp owns the terminal, and no user surface is automatic for a subagent.
  * `PI_BROWSER_RELAY=only` (side-panel sessions) sends every open to the relay and rejects any other `app`.
@@ -104,6 +106,12 @@ export function selectBrowserKind(
 	if (app !== "auto" && !subagent) {
 		const relayKind = selectRelayKind({ settingEnabled: cfgBrowserRelay.get(session.settings), url: relayUrl }, env);
 		if (relayKind) return relayKind;
+	}
+	// A cloud vendor is as deliberate a choice as the relay, and outranks the standing cdpUrl fallback; subagents use
+	// it too, since it is not a surface in anyone's terminal.
+	const provider = cfgBrowserProvider.get(session.settings);
+	if (provider !== "local") {
+		return { kind: "cloud", provider, profile: cfgBrowserCloudProfile.get(session.settings)?.trim() || undefined };
 	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
 	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };

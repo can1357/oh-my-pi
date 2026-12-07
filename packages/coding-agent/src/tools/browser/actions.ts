@@ -7,6 +7,7 @@ import { AgentRegistry } from "../../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
+import { cloudProviderLabel } from "./cloud";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
 import {
 	type CdpTarget,
@@ -749,6 +750,7 @@ async function openOnKind(
 				cwd: session.cwd,
 				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
+				authStorage: session.authStorage,
 			}),
 		);
 
@@ -841,8 +843,11 @@ async function openOnKind(
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
 		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
+		const cloud = "browser" in tab.browser ? tab.browser.cloud : undefined;
 		const lines = [
 			opened,
+			cloud?.liveViewUrl &&
+				`Live view of the ${cloud.label} session, for a person to watch or take over (sign-in, 2FA, a captcha); the link grants control of the session: ${cloud.liveViewUrl}`,
 			...(tab.backend === "tern" ? ternNotes(tab, params.viewport) : []),
 			...notes,
 			result.note,
@@ -1179,6 +1184,8 @@ function describeBrowser(tab: TabSession): string {
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
 			return `connected ${displayCdpUrl(handle.cdpUrl ?? handle.kind.cdpUrl)}`;
+		case "cloud":
+			return `${cloudProviderLabel(handle.kind.provider)} cloud browser (session ${handle.cloud?.id ?? "?"})`;
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}
@@ -1223,6 +1230,8 @@ function describeKind(kind: BrowserKind): string {
 			return `spawned:${kind.path}`;
 		case "connected":
 			return `connected:${displayCdpUrl(kind.cdpUrl)}`;
+		case "cloud":
+			return `${cloudProviderLabel(kind.provider)} cloud browser${kind.profile ? ` (profile ${kind.profile})` : ""}`;
 		case "relay":
 			return browserKey(kind);
 		case "cmux":

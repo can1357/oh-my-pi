@@ -123,16 +123,17 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
 Browser choice:
 - No `app` → the first that applies:
   1. the user's Chrome through the relay (`browser.relay` setting; `PI_BROWSER_RELAY=1`/`=0` overrides it)
-  2. `browser.cdpUrl`
-  3. Tern inside a Tern pane
-  4. cmux
-  5. omp's own browser: headless WebKit when installed, downloaded first when no browser is (off with the `browser.webkit` setting or `PI_BROWSER_WEBKIT=0`),
+  2. a cloud browser (`browser.provider`: Steel, Browserbase, Kernel or Browser Use); its open result carries the vendor's live view link: give it to the user when a page needs them (sign-in, 2FA, a captcha)
+  3. `browser.cdpUrl`
+  4. Tern inside a Tern pane
+  5. cmux
+  6. omp's own browser: headless WebKit when installed, downloaded first when no browser is (off with the `browser.webkit` setting or `PI_BROWSER_WEBKIT=0`),
      else managed Chromium (installs on first use)
 - A subagent skips the relay, Tern and cmux: pass `app: "relay"` or `app: "tern"` when the task needs the user's browser or pane.
 - The open result names the browser and any fallback it took.
 - `app` is one string:
   - `"relay"` (the user's Chrome), `"tern"`, `"webkit"`, `"chromium"` (managed)
-  - `"own"` (omp's own browser: WebKit when installed, else Chromium; skips the relay, `browser.cdpUrl`, Tern and cmux)
+  - `"own"` (omp's own browser: WebKit when installed, else Chromium; skips the relay, the cloud browser, `browser.cdpUrl`, Tern and cmux)
   - `"auto"` (the choice above without the relay)
   - a CDP endpoint URL to attach to: `http://127.0.0.1:9222`, or a browser websocket `ws://…/devtools/browser/<id>` (Chrome/Edge built-in remote debugging, where the user must allow each connection, so tell them an open waits for it); when it is the URL of a running relay (`browser.targets()` lists them), that relay is driven instead
   - or an executable path to launch (Chromium-family browsers use an omp-owned profile unless `argv` supplies `--user-data-dir`)

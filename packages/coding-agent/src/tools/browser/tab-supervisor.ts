@@ -2271,13 +2271,14 @@ function isSettleManaged(tab: TabSession): boolean {
  * an adopted user block is released, not closed) and WebKit tabs (never
  * frozen either: the host protocol has no lifecycle op and the page always
  * sees a visible window, so rAF keeps running while idle — idle-close is
- * their only bound; the host process exits with its last tab), minus
- * `persist` opt-outs.
+ * their only bound; the host process exits with its last tab) and cloud tabs
+ * (a vendor bills the session until its last tab closes), minus `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
 	return (
 		isSettleManaged(tab) ||
-		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
+		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist) ||
+		(tab.backend === "worker" && tab.kindTag === "cloud" && tab.state === "alive" && !tab.persist)
 	);
 }
 
@@ -2622,6 +2623,7 @@ export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | und
 		case "relay":
 			return isLoopbackRelayUrl(kind.cdpUrl) ? "relay" : undefined;
 		case "connected":
+		case "cloud":
 			return undefined;
 	}
 }
@@ -2659,6 +2661,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 	} else if (
 		!opts.target &&
 		(browser.kind.kind === "connected" ||
+			browser.kind.kind === "cloud" ||
 			(browser.kind.kind === "spawned" && isChromiumBrowserExecutable(browser.kind.path)))
 	) {
 		// A CDP endpoint is often the user's own browser, and a dedicated Chrome profile can start with no pages:

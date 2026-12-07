@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../../config/registry";
+import { CLOUD_BROWSER_PROVIDERS } from "./cloud/common";
 
 export const cfgBrowserEnabled = register({
 	id: "browser.enabled",
@@ -26,6 +27,42 @@ export const cfgBrowserCdpUrl = register({
 		label: "Browser CDP URL",
 		description:
 			"Default CDP endpoint to attach to instead of launching a browser: an HTTP discovery endpoint (http://127.0.0.1:9222) or a browser websocket (ws://127.0.0.1:9222/devtools/browser/<id>, as Chrome's and Edge's built-in remote debugging serve). An explicit app on the tool call takes precedence.",
+	},
+});
+
+export const BROWSER_PROVIDERS = ["local", ...CLOUD_BROWSER_PROVIDERS] as const;
+
+export const cfgBrowserProvider = register({
+	id: "browser.provider",
+	type: "enum",
+	values: BROWSER_PROVIDERS,
+	default: "local",
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser Provider",
+		description:
+			"Where an open without app runs: local (omp's own browser, Tern, cmux) or a cloud browser vendor (steel, browserbase, kernel, browser-use). omp creates a session with the vendor's API key (STEEL_API_KEY, BROWSERBASE_API_KEY, KERNEL_API_KEY, BROWSER_USE_API_KEY), shows its live view link, and releases it when its last tab closes, the session ends or omp exits. Page contents, cookies and logins are then at the vendor. The relay and an explicit app take precedence; app \"own\" opts one open out.",
+		options: [
+			{ value: "local", label: "Local" },
+			{ value: "steel", label: "Steel" },
+			{ value: "browserbase", label: "Browserbase" },
+			{ value: "kernel", label: "Kernel" },
+			{ value: "browser-use", label: "Browser Use" },
+		],
+	},
+});
+
+export const cfgBrowserCloudProfile = register({
+	id: "browser.cloud.profile",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Cloud Browser Profile",
+		description:
+			"Name of the saved browser state a cloud session starts from and saves back to, so logins persist between runs: a Steel profile, a Browserbase context, a Kernel or Browser Use profile. omp creates it on first use. Unset: every session starts empty.",
 	},
 });
 
@@ -142,7 +179,7 @@ export const cfgBrowserIdleCloseSec = register({
 		group: "Grep & Browser",
 		label: "Browser Idle Close Timeout",
 		description:
-			"Close OMP-owned headless browser tabs and Tern browser picture-in-pictures idle longer than this many seconds (0 = never; session dispose still reaps). Never touches relay/CDP/spawned browsers or other sessions' tabs.",
+			"Close OMP-owned headless browser tabs, cloud browser tabs (browser.provider) and Tern browser picture-in-pictures idle longer than this many seconds (0 = never; session dispose still reaps). Never touches relay/CDP/spawned browsers or other sessions' tabs.",
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "900", label: "15 minutes" },

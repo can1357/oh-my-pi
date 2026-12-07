@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { errorMessage, isCompiledBinary, logger, postmortem, untilAborted, workerHostEntry } from "@oh-my-pi/pi-utils";
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Subprocess } from "bun";
 import type { Browser, ConnectOptions } from "puppeteer-core";
 import { ToolAbortError, ToolError } from "../tool-errors";
@@ -14,6 +15,7 @@ import {
 	normalizeAppArgs,
 	waitForCdp,
 } from "./attach";
+import { type CloudBrowserProviderId, type CloudBrowserSession, openCloudBrowserSession } from "./cloud";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -51,6 +53,8 @@ export type PuppeteerBrowserKind =
 	  }
 	| { kind: "spawned"; path: string; args?: string[] }
 	| { kind: "connected"; cdpUrl: string }
+	/** A session omp creates at a cloud browser vendor (`browser.provider`) and releases when the handle is disposed. */
+	| { kind: "cloud"; provider: CloudBrowserProviderId; profile?: string }
 	| RelayKind;
 
 export type BrowserKind = PuppeteerBrowserKind | CmuxKind | TernKind | WebKitKind;
@@ -78,6 +82,8 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	/** Lease on the shared Chromium daemon unit this handle uses; released on dispose. */
 	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
+	/** The cloud vendor session behind a `cloud` handle; dispose releases it, so its billing stops. */
+	cloud?: CloudBrowserSession;
 	stealth: StealthState;
 }
 
@@ -223,6 +229,8 @@ export function browserKey(kind: BrowserKind): string {
 			return `spawned:${JSON.stringify([kind.path, kind.args ?? []])}`;
 		case "connected":
 			return `connected:${kind.cdpUrl}`;
+		case "cloud":
+			return `cloud:${kind.provider}:${kind.profile ?? ""}`;
 		case "relay":
 			return kind.windowsInstance === undefined
 				? `relay:${kind.cdpUrl}`
@@ -242,6 +250,8 @@ export interface AcquireBrowserOptions {
 	signal?: AbortSignal;
 	/** Ask a relay served by an older omp to restart from the installed one. Default true. */
 	restartRelay?: boolean;
+	/** Credential store for a cloud vendor's API key; without one, only its environment variable counts. */
+	authStorage?: AuthStorage;
 }
 
 function isConnected(handle: BrowserHandle): boolean {
@@ -341,6 +351,41 @@ async function connectCdpWebSocket(cdpUrl: string, signal?: AbortSignal): Promis
 		const shown = displayCdpUrl(cdpUrl);
 		const reason = errorMessage(err).replaceAll(cdpUrl, shown);
 		throw new ToolError(`Cannot attach to the CDP browser websocket ${shown}: ${reason}`);
+	}
+}
+
+/** Attach to a CDP endpoint: a browser websocket directly, an HTTP discovery endpoint once it answers. */
+async function connectCdpEndpoint(cdpUrl: string, signal?: AbortSignal): Promise<Browser> {
+	if (isCdpWebSocketUrl(cdpUrl)) return await connectCdpWebSocket(cdpUrl, signal);
+	await waitForCdp(cdpUrl, 5_000, signal);
+	return await connectCdp({ browserURL: cdpUrl });
+}
+
+/**
+ * Create a session at the cloud vendor and attach to it as a connected endpoint. A failed or aborted attach releases
+ * the session (billing stops); errors name the vendor session, never its CDP URL, which carries the session's token.
+ */
+async function openCloudHandle(
+	kind: Extract<PuppeteerBrowserKind, { kind: "cloud" }>,
+	opts: AcquireBrowserOptions,
+): Promise<PuppeteerBrowserHandle> {
+	const cloud = await openCloudBrowserSession(kind.provider, kind.profile, {
+		authStorage: opts.authStorage,
+		signal: opts.signal,
+	});
+	try {
+		return puppeteerHandle(kind, await connectCdpEndpoint(cloud.cdpUrl, opts.signal), {
+			cdpUrl: cloud.cdpUrl,
+			cloud,
+		});
+	} catch (err) {
+		await cloud.release();
+		if (err instanceof ToolAbortError) throw err;
+		const session = `${cloud.label} session ${cloud.id}`;
+		const reason = errorMessage(err)
+			.replaceAll(cloud.cdpUrl, session)
+			.replaceAll(displayCdpUrl(cloud.cdpUrl), session);
+		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${reason}`);
 	}
 }
 
@@ -512,12 +557,10 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		}
 		case "connected": {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-			if (isCdpWebSocketUrl(cdpUrl)) {
-				return puppeteerHandle(kind, await connectCdpWebSocket(cdpUrl, opts.signal), { cdpUrl });
-			}
-			await waitForCdp(cdpUrl, 5_000, opts.signal);
-			return puppeteerHandle(kind, await connectCdp({ browserURL: cdpUrl }), { cdpUrl });
+			return puppeteerHandle(kind, await connectCdpEndpoint(cdpUrl, opts.signal), { cdpUrl });
 		}
+		case "cloud":
+			return await openCloudHandle(kind, opts);
 		case "relay":
 			return await openRelayHandle(kind, opts);
 		case "spawned":
@@ -567,6 +610,12 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 		// OMP owns the profile directory (our explicit --user-data-dir disables puppeteer's cleanup); tolerant of the
 		// Windows lock-held window (issue #7058).
 		if (handle.userDataDir) await removeUserDataDir(handle.userDataDir);
+		return;
+	}
+	// A cloud session is omp's and billed until released, whoever asked and with or without `kill`.
+	if (kind === "cloud") {
+		disconnect(handle, "cloud");
+		await handle.cloud?.release();
 		return;
 	}
 	// Connected and relay browsers belong to the user: drop our CDP link, never kill.
