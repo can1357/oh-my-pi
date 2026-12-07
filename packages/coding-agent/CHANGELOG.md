@@ -56,6 +56,7 @@
 - A subagent's live task card keeps the real `[exit code 0]`, `[took 2.5s]` and `[Showing …]` lines it wrote instead of deleting them as if they were runner notices ([#21405](https://github.com/can1357/oh-my-pi/pull/21405) by [@jchanghong023](https://github.com/jchanghong023))
 - A collaboration guest's Agent Hub transcript viewer no longer loses records after pruning rewrites a subagent's transcript ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar))
 - An SDK session given its own `agentDir` now journals its idle recaps in that directory's history.db, and its `archive` prelude's `recaps()` and its resumed recap line read them from there, never from the default journal. Deleting such a session removes its recaps from that journal ([#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed an answer from a retry fallback being credited to a model picked while that answer streamed: the session's serving model and a task's reported model now name the fallback that answered, as a fallback, and `retry_fallback_succeeded` fires for it ([#22082](https://github.com/can1357/oh-my-pi/pull/22082) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.7] - 2026-12-06
 

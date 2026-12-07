@@ -270,6 +270,12 @@ export interface AgentToolCallingOptions {
 }
 
 /**
+ * Key of the value {@link AgentLoopConfig.onRequestModel} returned for the
+ * request an assistant answer came from. A symbol, so it is never persisted.
+ */
+export const kRequestTag = Symbol("agent-request-tag");
+
+/**
  * Configuration for the agent loop.
  */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
@@ -617,6 +623,21 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * run-loop start. Falls back to the static {@link model} when unset.
 	 */
 	getModel?: () => Model;
+
+	/**
+	 * Optional. Called while a provider request is prepared, right after
+	 * {@link getModel} fixes its model. A value it returns is the request's tag:
+	 * it is passed to {@link onRequestReasoning} and set on the request's
+	 * provider answer under {@link kRequestTag}, so a host reads what it recorded
+	 * for the request from the answer itself. Without it, no tag is set.
+	 */
+	onRequestModel?: (model: Model) => unknown;
+	/**
+	 * Optional. Called with the request's tag (from {@link onRequestModel}) once
+	 * the request's reasoning is resolved, with the values the request sends:
+	 * {@link getReasoning} and {@link getDisableReasoning}, else the static ones.
+	 */
+	onRequestReasoning?: (tag: unknown, reasoning: Effort | undefined, disableReasoning: boolean | undefined) => void;
 
 	/**
 	 * Dynamic reasoning-disable override, resolved per LLM call. When set,

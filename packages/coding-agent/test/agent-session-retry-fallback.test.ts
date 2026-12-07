@@ -30,6 +30,7 @@ import {
 	applied,
 	bundled,
 	errorStream,
+	emptyUsage,
 	type FallbackRun,
 	type FallbackSetup,
 	GPT4O,
@@ -175,6 +176,87 @@ function gatedTextStream(model: Model<Api>, gate: Promise<void>, text: string): 
 		for await (const event of textStream(model, text)) stream.push(event);
 	});
 	return stream;
+}
+
+/**
+ * A stream that completes with `toolCall`, stamped with `model`'s identity as its provider would stamp it,
+ * plus any `fields` the provider reports.
+ */
+function toolCallStream(
+	model: Model<Api>,
+	toolCall: ToolCall,
+	fields: Partial<AssistantMessage> = {},
+): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [toolCall],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: emptyUsage(),
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+			...fields,
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+		stream.push({
+			type: "toolcall_delta",
+			contentIndex: 0,
+			delta: JSON.stringify(toolCall.arguments),
+			partial: message,
+		});
+		stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
+		stream.push({ type: "done", reason: "toolUse", message });
+	});
+	return stream;
+}
+
+const probeSchema = type({ value: type("string") });
+/** The call a fallback makes to {@link probeTool}. */
+const PROBE_CALL: ToolCall = { type: "toolCall", id: "probe-1", name: "probe", arguments: { value: "done" } };
+
+/** A `probe` tool that runs `onRun` before it answers. */
+function probeTool(onRun?: () => Promise<unknown>): AgentTool<typeof probeSchema, { value: string }> {
+	return {
+		name: "probe",
+		label: "Probe",
+		description: "Probe the workspace",
+		parameters: probeSchema,
+		async execute(_toolCallId, params) {
+			await onRun?.();
+			return { content: [{ type: "text", text: params.value }], details: params };
+		},
+	};
+}
+
+/**
+ * An extension whose `message_end` handler holds the first tool-call answer until `release()`. The session
+ * settles an answer after its `message_end` handlers, which do not hold up the run.
+ */
+async function holdFirstToolCallSettlement(h: RetryFallbackHarness) {
+	const sessionManager = SessionManager.inMemory();
+	const runtime = new ExtensionRuntime();
+	const gate = Promise.withResolvers<void>();
+	let held = false;
+	const extension = await loadExtensionFromFactory(
+		pi => {
+			pi.on("message_end", async ({ message }) => {
+				if (held || message.role !== "assistant" || !message.content.some(block => block.type === "toolCall"))
+					return;
+				held = true;
+				await gate.promise;
+			});
+		},
+		h.tempDir.path(),
+		new EventBus(),
+		runtime,
+		"held-message-end",
+	);
+	const extensionRunner = new ExtensionRunner([extension], runtime, h.tempDir.path(), sessionManager, h.registry);
+	return { sessionManager, extensionRunner, release: gate.resolve };
 }
 
 function untilEvent(session: AgentSession, match: (event: AgentSessionEvent) => boolean): Promise<void> {
@@ -365,6 +447,13 @@ function routedSelector(model: Model<Api>): string {
 	const only =
 		model.compat && "openRouterRouting" in model.compat ? model.compat.openRouterRouting?.only?.[0] : undefined;
 	return only ? `${sel(model)}@${only}` : sel(model);
+}
+
+/** {@link GLM} pinned to the OpenRouter upstream `only`. */
+function glmRoute(only: string): Model<Api> {
+	const model = parseModelPattern(`${GLM}@${only}`, [bundled(GLM)]).model;
+	if (!model) throw new Error(`Expected ${GLM}@${only} to resolve`);
+	return model;
 }
 
 /** A session on a routed OpenRouter primary that rate-limits once, falling back to MINI; records routed selectors. */
@@ -3683,6 +3772,532 @@ describe("AgentSession retry fallback", () => {
 		expect(fallbackChange).toMatchObject({
 			model: MINI,
 			fallback: { from: SONNET, trigger: "usage-preflight", reason: fallbacks[0].reason },
+		});
+	});
+
+	// A model picked while the fallback's request is in flight decides where the next request goes, not
+	// which model gave the answer already on its way.
+	it("credits the answer to the fallback that gave it when another model is picked while it streams", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			respond: model => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				started.resolve();
+				return gatedTextStream(model, release.promise, "the fallback's answer");
+			},
+		});
+
+		const answered = turn(session, "Sonnet is overloaded: the fallback answers");
+		await started.promise;
+		await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+		release.resolve();
+		await answered;
+
+		const reply = lastAssistant(session);
+		expect({
+			requested,
+			answeredBy: `${reply.provider}/${reply.model}`,
+			model: sel(session.model!),
+			serving: session.servingModel,
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			requested: [SONNET, MINI],
+			answeredBy: MINI,
+			model: GPT4O,
+			serving: servedBy(MINI, true),
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	// The session can settle the fallback's tool call after the tool it asked for has already picked
+	// another model; the request after the pick goes to that model and is credited to it.
+	it("credits the fallback's tool call to it, and the next answer to the model its tool picked", async () => {
+		const toolSchema = type({ value: type("string") });
+		const probe: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe the workspace",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			agent: { state: { tools: [probe] } },
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				if (sel(model) === MINI && attempt === 0) {
+					return toolCallStream(model, {
+						type: "toolCall",
+						id: "probe-1",
+						name: "probe",
+						arguments: { value: "done" },
+					});
+				}
+				return textStream(model, "the picked model's answer");
+			},
+		});
+
+		await turn(session, "Sonnet is overloaded: the fallback calls a tool");
+
+		const reply = lastAssistant(session);
+		expect({
+			requested,
+			answeredBy: `${reply.provider}/${reply.model}`,
+			serving: { selector: session.servingModel?.selector, isFallback: session.servingModel?.isFallback },
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			requested: [SONNET, MINI, GPT4O],
+			answeredBy: GPT4O,
+			serving: { selector: GPT4O, isFallback: false },
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	// Two routes of one model answer under the same provider and model id. Only the request that was out when
+	// the model changed is the fallback's; an abort ends that request.
+	it("credits the next answer to the route picked while a fallback request ran, once that request was aborted", async () => {
+		const chutes = `${GLM}@chutes`;
+		const cerebras = `${GLM}@cerebras`;
+		const routes: string[] = [];
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let picked = false;
+		const { session, events } = h.fallback({
+			model: glmRoute("cerebras"),
+			roles: { default: cerebras },
+			chains: [chutes],
+			respond: model => {
+				const route = routedSelector(model);
+				routes.push(route);
+				if (route === chutes) {
+					started.resolve();
+					const stream = new AssistantMessageEventStream();
+					void release.promise.then(async () => {
+						const aborted = errorStream(model, { stopReason: "aborted", errorMessage: "Request was aborted" });
+						for await (const event of aborted) stream.push(event);
+					});
+					return stream;
+				}
+				return picked ? textStream(model, "the picked route's answer") : { throw: OVERLOADED_503 };
+			},
+		});
+
+		const answering = turn(session, "Cerebras is overloaded: Chutes answers");
+		await started.promise;
+		picked = true;
+		await withTimeout(session.setModel(glmRoute("cerebras")), 5_000, "The model change hung");
+		const aborting = session.abort();
+		release.resolve();
+		await aborting;
+		await answering.catch(() => undefined);
+		await turn(session, "Answer on the picked route");
+
+		expect({
+			routes,
+			serving: { identity: session.servingModel?.modelIdentity, isFallback: session.servingModel?.isFallback },
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			routes: [cerebras, chutes, cerebras],
+			serving: { identity: cerebras, isFallback: false },
+			succeeded: [],
+		});
+	});
+
+	it("credits the next answer to the route picked during a long tool call, after the fallback's tool call settled", async () => {
+		const chutes = `${GLM}@chutes`;
+		const cerebras = `${GLM}@cerebras`;
+		const routes: string[] = [];
+		let picked = false;
+		const fallbackSettled = Promise.withResolvers<void>();
+		const toolSchema = type({ value: type("string") });
+		const probe: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe the workspace",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				// The tool runs on after the session settled the tool call that asked for it.
+				await fallbackSettled.promise;
+				picked = true;
+				await withTimeout(session.setModel(glmRoute("cerebras")), 5_000, "The model change hung");
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+		const { session, events } = h.fallback({
+			model: glmRoute("cerebras"),
+			roles: { default: cerebras },
+			chains: [chutes],
+			agent: { state: { tools: [probe] } },
+			respond: model => {
+				const route = routedSelector(model);
+				routes.push(route);
+				if (route === chutes) {
+					return toolCallStream(model, {
+						type: "toolCall",
+						id: "probe-1",
+						name: "probe",
+						arguments: { value: "done" },
+					});
+				}
+				return picked ? textStream(model, "the picked route's answer") : { throw: OVERLOADED_503 };
+			},
+		});
+		void untilEvent(session, isFallbackSucceeded).then(fallbackSettled.resolve);
+
+		await turn(session, "Cerebras is overloaded: Chutes calls a tool");
+
+		expect({
+			routes,
+			serving: { identity: session.servingModel?.modelIdentity, isFallback: session.servingModel?.isFallback },
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			routes: [cerebras, chutes, cerebras],
+			serving: { identity: cerebras, isFallback: false },
+			succeeded: [{ type: "retry_fallback_succeeded", model: chutes, role: "default" }],
+		});
+	});
+
+	// Esc in the TUI while a retry is pending, or RPC `abort_retry`, ends the retry's bookkeeping, not the request.
+	it("credits the fallback's answer to it when retry bookkeeping is aborted after another model is picked", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, events } = h.fallback({
+			chains: [MINI],
+			respond: model => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				started.resolve();
+				return gatedTextStream(model, release.promise, "the fallback's answer");
+			},
+		});
+
+		const answered = turn(session, "Sonnet is overloaded: the fallback answers");
+		await started.promise;
+		await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+		session.abortRetry();
+		release.resolve();
+		await answered;
+
+		expect({ serving: session.servingModel, succeeded: events("retry_fallback_succeeded") }).toEqual({
+			serving: servedBy(MINI, true),
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	// The request's model is fixed only after every before-model-call hook ran, and a hook may await.
+	it("credits the answer to the model picked while the request's model-call hooks ran", async () => {
+		let picked = false;
+		const { session, agent, requested, events } = h.fallback({
+			chains: [MINI],
+			respond: model =>
+				sel(model) === SONNET ? { throw: OVERLOADED_503 } : textStream(model, `the answer of ${sel(model)}`),
+		});
+		agent.addBeforeModelCallHook(async () => {
+			if (picked || sel(session.model!) !== MINI) return;
+			picked = true;
+			await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+		});
+
+		await turn(session, "Sonnet is overloaded: another model is picked before the fallback's request");
+
+		expect({
+			requested,
+			serving: { selector: session.servingModel?.selector, isFallback: session.servingModel?.isFallback },
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			requested: [SONNET, GPT4O],
+			serving: { selector: GPT4O, isFallback: false },
+			succeeded: [],
+		});
+	});
+
+	// The session settles an answer after its `message_end` extension handlers, which do not hold up the run.
+	it("credits a fallback's later answer to it when the session settles its earlier answer late", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const runtime = new ExtensionRuntime();
+		const firstSettles = Promise.withResolvers<void>();
+		let held = false;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("message_end", async ({ message }) => {
+					if (held || message.role !== "assistant" || !message.content.some(block => block.type === "toolCall")) {
+						return;
+					}
+					held = true;
+					await firstSettles.promise;
+				});
+			},
+			h.tempDir.path(),
+			new EventBus(),
+			runtime,
+			"late-message-end",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, h.tempDir.path(), sessionManager, h.registry);
+		const toolSchema = type({ value: type("string") });
+		const probe: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe the workspace",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+		const secondStarted = Promise.withResolvers<void>();
+		const secondRelease = Promise.withResolvers<void>();
+		const { session, events } = h.fallback({
+			chains: [MINI],
+			agent: { state: { tools: [probe] } },
+			session: { sessionManager, extensionRunner },
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				if (attempt === 0) {
+					return toolCallStream(model, {
+						type: "toolCall",
+						id: "probe-1",
+						name: "probe",
+						arguments: { value: "done" },
+					});
+				}
+				secondStarted.resolve();
+				return gatedTextStream(model, secondRelease.promise, "the fallback's second answer");
+			},
+		});
+
+		const answered = turn(session, "Sonnet is overloaded: the fallback calls a tool, then answers");
+		await secondStarted.promise;
+		await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+		const firstCredited = untilEvent(session, isFallbackSucceeded);
+		firstSettles.resolve();
+		await withTimeout(firstCredited, 5_000, "The first answer was not credited to the fallback");
+		secondRelease.resolve();
+		await answered;
+
+		expect({ serving: session.servingModel, succeeded: events("retry_fallback_succeeded") }).toEqual({
+			serving: servedBy(MINI, true),
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	it("keeps the credit with the picked model's answer when the fallback's earlier answer settles after it arrived", async () => {
+		const held = await holdFirstToolCallSettlement(h);
+		const { session, events } = h.fallback({
+			chains: [MINI],
+			agent: {
+				state: {
+					tools: [probeTool(() => withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung"))],
+				},
+			},
+			session: { sessionManager: held.sessionManager, extensionRunner: held.extensionRunner },
+			respond: model => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				return sel(model) === MINI
+					? toolCallStream(model, PROBE_CALL)
+					: textStream(model, "the picked model's answer");
+			},
+		});
+		const pickedAnswered = untilEvent(
+			session,
+			event =>
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				event.message.model === bundled(GPT4O).id,
+		);
+
+		const answered = turn(session, "Sonnet is overloaded: the fallback calls a tool that picks another model");
+		// The picked model's answer reaches the session while the fallback's tool call is still held.
+		await withTimeout(pickedAnswered, 5_000, "The picked model did not answer");
+		held.release();
+		await answered;
+
+		expect({
+			serving: { selector: session.servingModel?.selector, isFallback: session.servingModel?.isFallback },
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			serving: { selector: GPT4O, isFallback: false },
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	it("announces each fallback of a chain once, when the first one's answer settles after the chain moved on", async () => {
+		const held = await holdFirstToolCallSettlement(h);
+		const nextStarted = Promise.withResolvers<void>();
+		const nextRelease = Promise.withResolvers<void>();
+		const { session, events } = h.fallback({
+			chains: [MINI, GPT4O],
+			agent: { state: { tools: [probeTool()] } },
+			session: { sessionManager: held.sessionManager, extensionRunner: held.extensionRunner },
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				if (sel(model) === MINI)
+					return attempt === 0 ? toolCallStream(model, PROBE_CALL) : { throw: OVERLOADED_503 };
+				nextStarted.resolve();
+				return gatedTextStream(model, nextRelease.promise, "the next fallback's answer");
+			},
+		});
+
+		const answered = turn(session, "Sonnet is overloaded: the first fallback calls a tool, then fails");
+		await withTimeout(nextStarted.promise, 5_000, "The chain did not move to the next fallback");
+		const firstAnnounced = untilEvent(session, isFallbackSucceeded);
+		held.release();
+		await withTimeout(firstAnnounced, 5_000, "The first fallback's answer did not settle");
+		nextRelease.resolve();
+		await answered;
+
+		expect(events("retry_fallback_succeeded")).toEqual([
+			{ type: "retry_fallback_succeeded", model: MINI, role: "default" },
+			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
+		]);
+	});
+
+	it("credits the answer to the thinking level its request sent, set while the request was prepared", async () => {
+		let picked: Effort | undefined;
+		const { session } = h.fallback({
+			chains: [FLASH],
+			agent: {
+				// Awaited after the request's model is fixed and before its thinking level is read.
+				transformContext: async messages => {
+					if (picked === undefined && sel(session.model!) === FLASH) {
+						picked = session.thinkingLevel === Effort.Low ? Effort.High : Effort.Low;
+						session.setThinkingLevel(picked);
+					}
+					return messages;
+				},
+			},
+			respond: model =>
+				sel(model) === SONNET ? { throw: OVERLOADED_503 } : textStream(model, "the fallback's answer"),
+		});
+
+		await turn(session, "Sonnet is overloaded: the thinking level changes while the fallback's request is prepared");
+
+		expect({
+			selector: session.servingModel?.selector,
+			thinkingLevel: session.servingModel?.thinkingLevel,
+			isFallback: session.servingModel?.isFallback,
+		}).toEqual({ selector: `${FLASH}:${picked}`, thinkingLevel: picked, isFallback: true });
+	});
+
+	it("keeps a fallback's answer credited to it across a fork of the session made while it streams", async () => {
+		const dir = path.join(h.tempDir.path(), "fork-in-flight");
+		setAgentDir(path.join(dir, "agent"));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, sessionManager, events } = h.fallback({
+			chains: [MINI],
+			session: { sessionManager: SessionManager.create(dir, dir) },
+			respond: model => {
+				if (sel(model) === SONNET) return { throw: OVERLOADED_503 };
+				started.resolve();
+				return gatedTextStream(model, release.promise, "the fallback's answer");
+			},
+		});
+
+		const answered = turn(session, "Sonnet is overloaded: the session forks while the fallback answers");
+		await started.promise;
+		const sessionIdBeforeFork = sessionManager.getSessionId();
+		expect(await session.fork()).toBe(true);
+		await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+		release.resolve();
+		await answered;
+
+		expect({
+			forked: sessionManager.getSessionId() !== sessionIdBeforeFork,
+			serving: session.servingModel,
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			forked: true,
+			serving: servedBy(MINI, true),
+			succeeded: [{ type: "retry_fallback_succeeded", model: MINI, role: "default" }],
+		});
+	});
+
+	it("keeps the credit with the picked model's answer when the fallback's earlier answer settles last", async () => {
+		const tierStarted = Promise.withResolvers<void>();
+		const tierRelease = Promise.withResolvers<void>();
+		// Recording the refused priority tier holds the fallback's answer before the session settles it.
+		vi.spyOn(h.registry.authStorage.limits, "markServiceTierUnavailable").mockImplementation(async () => {
+			tierStarted.resolve();
+			await tierRelease.promise;
+			return false;
+		});
+		const { session, events } = h.fallback({
+			model: MINI,
+			chains: [SONNET],
+			agent: {
+				state: {
+					tools: [
+						probeTool(async () => {
+							await tierStarted.promise;
+							await withTimeout(session.setModel(bundled(GPT4O)), 5_000, "The model change hung");
+						}),
+					],
+				},
+			},
+			respond: model => {
+				if (sel(model) === MINI) return { throw: OVERLOADED_503 };
+				return sel(model) === SONNET
+					? toolCallStream(model, PROBE_CALL, { disabledFeatures: ["priority"], credentialId: 1 })
+					: textStream(model, "the picked model's answer");
+			},
+		});
+		session.setServiceTierFamily("anthropic", "priority");
+		const pickedSettled = untilEvent(session, event => event.type === "auto_retry_end" && event.success);
+
+		const answered = turn(session, "Mini is overloaded: the fallback calls a tool that picks another model");
+		// The picked model's answer settles while the fallback's answer still waits on tier bookkeeping.
+		await withTimeout(pickedSettled, 5_000, "The picked model's answer did not settle");
+		tierRelease.resolve();
+		await answered;
+
+		expect(session.servingModel).toEqual(servedBy(GPT4O, false));
+		expect(events("retry_fallback_succeeded")).toEqual([
+			{ type: "retry_fallback_succeeded", model: SONNET, role: "default" },
+		]);
+	});
+
+	it("credits the answer to the thinking level its request sent when the session's level is cleared while the request is prepared", async () => {
+		let cleared = false;
+		const { session, agent, events } = h.fallback({
+			chains: [`${FLASH}:high`],
+			agent: {
+				// Awaited after the request's model is fixed and before its reasoning is read.
+				transformContext: async messages => {
+					if (!cleared && sel(session.model!) === FLASH) {
+						cleared = true;
+						session.setThinkingLevel(undefined);
+					}
+					return messages;
+				},
+			},
+			respond: model =>
+				sel(model) === SONNET ? { throw: OVERLOADED_503 } : textStream(model, "the fallback's answer"),
+		});
+		const sent: { reasoning: Effort | undefined; disableReasoning: boolean | undefined }[] = [];
+		const stream = agent.streamFn;
+		agent.streamFn = (model, context, options) => {
+			if (sel(model) === FLASH)
+				sent.push({ reasoning: options?.reasoning, disableReasoning: options?.disableReasoning });
+			return stream(model, context, options);
+		};
+
+		await turn(
+			session,
+			"Sonnet is overloaded: the session's thinking level is cleared while the fallback's request is prepared",
+		);
+
+		expect({ cleared, sent }).toEqual({ cleared: true, sent: [{ reasoning: Effort.High, disableReasoning: false }] });
+		expect({
+			selector: session.servingModel?.selector,
+			thinkingLevel: session.servingModel?.thinkingLevel,
+			succeeded: events("retry_fallback_succeeded"),
+		}).toEqual({
+			selector: `${FLASH}:high`,
+			thinkingLevel: Effort.High,
+			succeeded: [{ type: "retry_fallback_succeeded", model: `${FLASH}:high`, role: "default" }],
 		});
 	});
 

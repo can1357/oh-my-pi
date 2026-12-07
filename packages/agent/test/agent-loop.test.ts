@@ -45,6 +45,7 @@ import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/ut
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import {
 	createAssistantMessage,
@@ -338,6 +339,28 @@ describe("agentLoop with AgentMessage", () => {
 		expect(result.telemetry?.stepCount).toBe(1);
 		expect(result.telemetry?.chats.total).toBe(1);
 		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
+	});
+
+	it("sends the static reasoning the config holds once the request's credential resolves", async () => {
+		const keyRequested = Promise.withResolvers<void>();
+		const keyRelease = Promise.withResolvers<void>();
+		const { stream, mock, config } = startLoop({
+			responses: [DONE],
+			reasoning: Effort.Low,
+			getApiKey: async () => {
+				keyRequested.resolve();
+				await keyRelease.promise;
+				return "test-key";
+			},
+		});
+		const drained = Array.fromAsync(stream);
+
+		await keyRequested.promise;
+		config.reasoning = Effort.High;
+		keyRelease.resolve();
+		await drained;
+
+		expect(mock.calls[0]?.options?.reasoning).toBe(Effort.High);
 	});
 
 	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {

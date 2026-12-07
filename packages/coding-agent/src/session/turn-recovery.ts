@@ -4,8 +4,9 @@ import {
 	type AgentMessage,
 	isExcludedFromContext,
 	isSyntheticToolResultMessage,
+	kRequestTag,
 	lastContextIndex,
-	type ThinkingLevel,
+	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
@@ -429,6 +430,20 @@ type UsageLimitOutcome = {
 export const kUsageLimitRequestProvider = Symbol("usage-limit-request-provider");
 type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
 
+/** What a request was sent to, recorded when its model was fixed ({@link TurnRecovery.recordRequest}). */
+type RequestRecord = {
+	model: Model;
+	/** The level the request sent ({@link TurnRecovery.recordRequestReasoning}). */
+	thinkingLevel: ThinkingLevel | undefined;
+	isFallback: boolean;
+	fallback: ActiveRetryFallbackState | undefined;
+	/** The session the request belongs to; a fork moves it to the fork's id ({@link TurnRecovery.reanchorServedAttribution}). */
+	session: { id: string };
+	/** Grows with each request, so an answer that settles after a newer request's answer changes nothing that answer set. */
+	sequence: number;
+};
+type RecordedAssistantMessage = AssistantMessage & { [kRequestTag]?: RequestRecord };
+
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
@@ -487,6 +502,14 @@ export class TurnRecovery {
 	 * with how the previous one was routed.
 	 */
 	#fallbackRoutedFor: string | undefined;
+	/** Records made by {@link recordRequest}, so an answer is credited only from this session's own record. */
+	readonly #requestRecords = new WeakSet<RequestRecord>();
+	/** The session that new request records belong to. */
+	#requestSession: { id: string } | undefined;
+	/** {@link RequestRecord.sequence} of the newest request; the next request gets the one after it. */
+	#requestSequence = 0;
+	/** {@link RequestRecord.sequence} of the newest request whose answer settled. */
+	#settledRequestSequence = 0;
 	/**
 	 * Session whose requests leave other models' reasoning out instead of
 	 * replaying it as text, after a `reasoning_extraction` refusal of a request
@@ -620,6 +643,9 @@ export class TurnRecovery {
 		if (this.#demotedReasoningOmittedFor === previousSessionId) {
 			this.#demotedReasoningOmittedFor = sessionId;
 		}
+		if (this.#requestSession?.id === previousSessionId) {
+			this.#requestSession.id = sessionId;
+		}
 	}
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
@@ -680,48 +706,89 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Records which model produced this turn, re-arms the one-shot Responses
-	 * request-body-timeout recovery, marks an active fallback as having served,
-	 * then closes a successful retry saga and annotates recovered persisted
-	 * errors.
+	 * Records what a request goes to, at the moment its model is fixed: the
+	 * routed model, the thinking level, and whether it is the retry fallback.
+	 * The agent sets the record on the request's answer, which is credited from
+	 * it ({@link onAssistantSettledSuccessfully}) whatever changed meanwhile.
+	 */
+	recordRequest(model: Model): RequestRecord {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		if (this.#requestSession?.id !== sessionId) this.#requestSession = { id: sessionId };
+		const record: RequestRecord = {
+			model,
+			thinkingLevel: this.#host.thinkingLevel(),
+			isFallback: this.#fallbackRouted,
+			fallback: this.#activeRetryFallback,
+			session: this.#requestSession,
+			sequence: ++this.#requestSequence,
+		};
+		this.#requestRecords.add(record);
+		return record;
+	}
+
+	/**
+	 * Records the thinking level a request sends, from the values the agent read
+	 * for it: `off` when it disables reasoning, else its effort.
+	 */
+	recordRequestReasoning(tag: unknown, reasoning: Effort | undefined, disableReasoning: boolean | undefined): void {
+		const record = tag as RequestRecord;
+		if (!this.#requestRecords.has(record)) return;
+		record.thinkingLevel = disableReasoning ? ThinkingLevel.Off : reasoning;
+	}
+
+	/**
+	 * Records which model produced this turn (the one its request was sent to,
+	 * {@link recordRequest}), re-arms the one-shot Responses request-body-timeout
+	 * recovery, marks the request's fallback as having served, then closes a
+	 * successful retry saga and annotates recovered persisted errors. An answer
+	 * that settles after a newer request's answer only marks its fallback as having served.
 	 */
 	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const tag = (message as RecordedAssistantMessage)[kRequestTag];
+		const request = tag && this.#requestRecords.has(tag) && tag.session.id === sessionId ? tag : undefined;
+		// Settlement awaits bookkeeping, so an answer can settle after a newer request's answer. Such
+		// an answer still proves its own fallback, but the attribution, the retry saga and the
+		// progress marker belong to the newer answer.
+		const superseded = request !== undefined && request.sequence < this.#settledRequestSequence;
+		if (request && !superseded) this.#settledRequestSequence = request.sequence;
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
 		// one-shot bound on an unchanged-request loop is unaffected.
-		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
-		const model = this.#host.model();
-		if (model) {
-			const level = this.#host.thinkingLevel();
+		if (!superseded) this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
+		const model = request ? request.model : this.#host.model();
+		const level = request ? request.thinkingLevel : this.#host.thinkingLevel();
+		const selector = model ? formatRetryFallbackSelector(model, level) : undefined;
+		if (model && selector && !superseded) {
 			this.#lastServed = {
 				attribution: {
-					selector: formatRetryFallbackSelector(model, level),
+					selector,
 					modelIdentity: formatModelStringWithRouting(model),
 					thinkingLevel: level,
-					isFallback: this.#fallbackRouted,
+					isFallback: request ? request.isFallback : this.#fallbackRouted,
 					contextWindow: model.contextWindow,
 				},
-				sessionId: this.#host.sessionManager.getSessionId(),
+				sessionId,
 			};
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
 		// owns every turn it serves. Gating this on the saga left such a fallback
 		// permanently unproven, hiding it from observers for the whole session.
-		if (this.#activeRetryFallback && !this.#activeRetryFallback.served && model) {
-			this.#activeRetryFallback.served = true;
+		const fallback = request ? request.fallback : this.#activeRetryFallback;
+		if (fallback && !fallback.served && selector) {
+			fallback.served = true;
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
-				model:
-					this.#lastServed?.attribution.selector ?? formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
-				role: this.#activeRetryFallback.role,
+				model: selector,
+				role: fallback.role,
 			});
 		}
-		if (this.#retryAttempt === 0) {
+		if (superseded || this.#retryAttempt === 0) {
 			return;
 		}
 		await this.#closeRetrySaga(
@@ -2458,13 +2525,16 @@ export class TurnRecovery {
 		// candidate as fallback-routed. Attribution itself is safe regardless — it
 		// names the last model that served, which this swap has not changed.
 		const routedBeforeSwap = this.#fallbackRoutedFor;
-		const servedBeforeSwap = this.#activeRetryFallback?.served;
+		// Each candidate gets its own success latch (`served`): a request record keeps the arm it was sent
+		// under, so an earlier candidate's answer that settles late marks only that candidate.
+		const armBeforeSwap = this.#activeRetryFallback;
+		const candidateArm = armBeforeSwap && { ...armBeforeSwap, served: false };
 		this.#markFallbackRouted();
-		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
+		this.#activeRetryFallback = candidateArm;
 		await this.#host.setModelWithProviderSessionReset(candidate);
 		if (options.signal?.aborted) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
+			if (this.#activeRetryFallback === candidateArm) this.#activeRetryFallback = armBeforeSwap;
 			if (previousModel && this.#host.model() === candidate) {
 				await this.#host.setModelWithProviderSessionReset(previousModel);
 			}
@@ -2472,7 +2542,7 @@ export class TurnRecovery {
 		}
 		if (this.#host.model() !== candidate) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
+			if (this.#activeRetryFallback === candidateArm) this.#activeRetryFallback = armBeforeSwap;
 			return false;
 		}
 		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
