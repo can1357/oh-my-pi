@@ -224,13 +224,18 @@ describe("streamSink", () => {
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-tail-"));
 			const eagain = Promise.withResolvers<void>();
-			const write = spyOn(fs, "write").mockImplementationOnce((...args: unknown[]) => {
-				const callback = args.at(-1);
-				queueMicrotask(() => {
-					if (typeof callback === "function") callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
-					eagain.resolve();
-				});
-			});
+			const failWithEagain = Object.assign(
+				(...args: unknown[]) => {
+					const callback = args.at(-1);
+					queueMicrotask(() => {
+						if (typeof callback === "function")
+							callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+						eagain.resolve();
+					});
+				},
+				{ __promisify__: fs.write.__promisify__ },
+			);
+			const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
 			vi.useFakeTimers();
 			try {
 				const outPath = path.join(dir, "out.bin");
