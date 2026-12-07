@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { buildChart, guessNaming, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
+import { buildChart, guessNaming, planChart, tableTakeaways } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
 import { renderChartSvg } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-svg";
 import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 
@@ -276,6 +276,14 @@ describe("treemap", () => {
 		["DerivedData", "3.9 GB"],
 		["rest", "2.4 GB"],
 	];
+
+	it("headlines the largest part's share, writing the total in the table's units", () => {
+		const table = analyzeTable(["Location", "Size"], disk);
+		const plan = planChart(table)!;
+		const takeaway = "target/ holds 32% of 57.0 GB";
+		expect(tableTakeaways(table, plan)[0]?.text).toBe(takeaway);
+		expect(plan.title).toBe(takeaway);
+	});
 
 	it.each([false, true])("gives disk usage proportional, labelled tiles (total row: %s)", total => {
 		const rows = total ? [...disk, ["Total", "57 GB"]] : disk;
