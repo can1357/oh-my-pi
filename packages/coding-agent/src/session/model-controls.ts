@@ -657,10 +657,11 @@ export class ModelControls {
 		configured: ConfiguredThinkingLevel | undefined,
 	): boolean {
 		const resolved = resolveSessionThinking(this.#host.sessionManager.getBranch());
+		const recordedLevel = thinkingLevel ?? ThinkingLevel.Inherit;
 		return (
 			resolved.hasSavedThinkingEntry &&
-			resolved.thinkingLevel === (thinkingLevel ?? "off") &&
-			resolved.configuredThinkingLevel === configured
+			resolved.thinkingLevel === recordedLevel &&
+			resolved.configuredThinkingLevel === (configured ?? recordedLevel)
 		);
 	}
 

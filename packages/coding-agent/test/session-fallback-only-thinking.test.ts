@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -10,6 +10,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { resolveSessionThinking } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -104,6 +105,71 @@ describe("fallback-only thinking entries", () => {
 		await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 		return file;
 	}
+
+	test.each([undefined, ThinkingLevel.Inherit])(
+		"resumes provider-default reasoning after reselecting %s on an imported session",
+		async level => {
+			freshDir();
+			const transcript = SessionManager.inMemory(tempDir);
+			transcript.appendModelChange(`${PRIMARY}:${ThinkingLevel.Inherit}`);
+			transcript.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+			const target = await writeTranscript(transcript);
+			const sessionManager = await SessionManager.open(target, path.join(tempDir, "imported"));
+			const { session } = await createAgentSession(sessionOptions(sessionManager));
+			try {
+				expect(resolveSessionThinking(sessionManager.getBranch()).hasSavedThinkingEntry).toBe(false);
+				expect(session.agent.state).toMatchObject({ thinkingLevel: undefined, disableReasoning: false });
+
+				// The public setter records explicit picks even when they leave the live state unchanged.
+				session.setThinkingLevel(level, false);
+				expect(session.agent.state).toMatchObject({ thinkingLevel: undefined, disableReasoning: false });
+				expect(resolveSessionThinking(sessionManager.getBranch())).toEqual({
+					thinkingLevel: ThinkingLevel.Inherit,
+					configuredThinkingLevel: ThinkingLevel.Inherit,
+					hasSavedThinkingEntry: true,
+				});
+				await sessionManager.flush();
+			} finally {
+				await session.dispose();
+			}
+
+			const reopenedManager = await SessionManager.open(target, path.join(tempDir, "reopened"));
+			const { session: reopened } = await createAgentSession(sessionOptions(reopenedManager));
+			try {
+				expect(reopened.agent.state).toMatchObject({ thinkingLevel: undefined, disableReasoning: false });
+			} finally {
+				await reopened.dispose();
+			}
+		},
+	);
+
+	test("keeps inherited reasoning after leaving off and resuming with a different model", async () => {
+		freshDir();
+		const transcript = SessionManager.inMemory(tempDir);
+		transcript.appendModelChange(PRIMARY);
+		transcript.appendThinkingLevelChange(ThinkingLevel.Off);
+		transcript.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		const target = await writeTranscript(transcript);
+		const sessionManager = await SessionManager.open(target, path.join(tempDir, "imported"));
+		const { session } = await createAgentSession(sessionOptions(sessionManager));
+		try {
+			expect(session.agent.state.disableReasoning).toBe(true);
+			session.setThinkingLevel(ThinkingLevel.Inherit);
+			expect(resolveSessionThinking(sessionManager.getBranch()).thinkingLevel).toBe(ThinkingLevel.Inherit);
+
+			sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, FALLBACK);
+			sessionManager.appendThinkingLevelChange(Effort.XHigh, Effort.XHigh, { retryFallback: true });
+			const other = session.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+			if (!other) throw new Error("Expected bundled claude-sonnet-4-6");
+			// Picking a different model while resuming records the restored pre-fallback effort again.
+			await expect(session.switchSession(target, { model: other })).resolves.toBe(true);
+			expect(session.model?.id).toBe(other.id);
+			expect(session.agent.state).toMatchObject({ thinkingLevel: undefined, disableReasoning: false });
+			expect(resolveSessionThinking(sessionManager.getBranch()).thinkingLevel).toBe(ThinkingLevel.Inherit);
+		} finally {
+			await session.dispose();
+		}
+	});
 
 	test("resumes the configured default when the only thinking entry is a fallback hop", async () => {
 		freshDir();

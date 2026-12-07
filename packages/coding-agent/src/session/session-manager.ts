@@ -1,6 +1,7 @@
 import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	Message,
@@ -4376,7 +4377,8 @@ export class SessionManager {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
 			...this.#freshEntryFields(),
-			thinkingLevel: thinkingLevel ?? null,
+			// Legacy null replays as off; an unset effort uses the provider default instead.
+			thinkingLevel: thinkingLevel ?? ThinkingLevel.Inherit,
 			configured: configured ?? null,
 			...(options?.retryFallback === undefined ? {} : { retryFallback: options.retryFallback }),
 		};
