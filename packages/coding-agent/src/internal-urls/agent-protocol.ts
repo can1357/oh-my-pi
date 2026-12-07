@@ -49,6 +49,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
+import { agentOutputOwner } from "../task/runtime/output-owners";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -343,20 +344,25 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	return ref !== undefined && ref.kind !== "advisor" && registry.isRunning(ref);
 }
 
+/** A caller may read only an output whose agent belongs to its own root session. */
+export function ownsAgentOutput(
+	registry: AgentRegistryApi,
+	agentId: string,
+	context: ResolveContext | undefined,
+): boolean {
+	const ref = registry.get(agentId);
+	const sessionKey = ref?.sessionKey ?? agentOutputOwner(agentId);
+	if (sessionKey === undefined) return true;
+	if (context?.rootSessionId === undefined) return true;
+	return sessionKey === context.rootSessionId;
+}
+
 /**
  * Handler for agent:// URLs.
  *
  * Resolves output IDs like "reviewer_0" to their artifact files,
  * with optional JSON extraction.
  */
-/** A caller may read only an output whose agent belongs to its own root session. */
-function ownsAgentOutput(registry: AgentRegistryApi, agentId: string, context: ResolveContext | undefined): boolean {
-	const ref = registry.get(agentId);
-	if (!ref?.sessionKey) return true;
-	if (context?.rootSessionId === undefined) return true;
-	return ref.sessionKey === context.rootSessionId;
-}
-
 export class AgentProtocolHandler implements ProtocolHandler {
 	readonly scheme = "agent";
 	readonly spec: SchemeSpec = {
