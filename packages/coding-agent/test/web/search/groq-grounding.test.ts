@@ -6,6 +6,7 @@ import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
+import { applyQueryConstraints, parseSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/query";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const KEY = "selected-provider-key";
@@ -146,6 +147,37 @@ describe("Groq browser_search grounding", () => {
 		]);
 		const { response } = await run("groq", model, reply, { query: "site:example.com bun", numSearchResults: 1 });
 		expect(response?.sources.map(source => source.url)).toEqual(["https://other.test/a", "https://example.com/b"]);
+	});
+
+	it("counts only constraint matches toward the cap so a matching intitle:/filetype: hit past it survives", async () => {
+		const cases = [
+			{
+				query: "intitle:release bun",
+				results: [
+					{ title: "Bun blog", url: "https://bun.sh/a" },
+					{ title: "Bun release notes", url: "https://bun.sh/b" },
+				],
+				expected: "https://bun.sh/b",
+			},
+			{
+				query: "site:bun.sh filetype:pdf bun",
+				results: [
+					{ title: "Page", url: "https://bun.sh/a.html" },
+					{ title: "Paper", url: "https://bun.sh/b.pdf" },
+				],
+				expected: "https://bun.sh/b.pdf",
+			},
+		];
+		for (const { query, results, expected } of cases) {
+			const reply = completion([{ type: "browser.search", search_results: { results } }]);
+			const { response } = await run("groq", model, reply, { query, numSearchResults: 1 });
+			// The orchestrator's constraint pass over what the provider returned.
+			const filtered = applyQueryConstraints(response?.sources ?? [], parseSearchQuery(query));
+			expect({ urls: filtered.sources.map(source => source.url), dropped: filtered.dropped }).toEqual({
+				urls: [expected],
+				dropped: [],
+			});
+		}
 	});
 
 	it("counts executed search actions by name, not by tool category", async () => {

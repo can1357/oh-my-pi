@@ -1,7 +1,13 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { asRecord } from "@oh-my-pi/pi-utils";
-import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery, scopeConstraints } from "../query";
+import {
+	applyQueryConstraints,
+	formatQuery,
+	GOOGLE_QUERY_SYNTAX,
+	parseSearchQuery,
+	type StructuredQuery,
+} from "../query";
 import type { SearchResponse, SearchSource, SearchUsage } from "../types";
 import { SearchProviderError } from "../types";
 import { clampNumResults } from "../utils";
@@ -84,24 +90,26 @@ function executedToolSources(executedTools: unknown[]): SearchSource[] {
 }
 
 /**
- * Keep sources until `limit` of them are in `query`'s scope. Off-scope sources
- * met on the way stay so the pipeline drops and reports them; capping before
- * the scope filter would hide an in-scope hit that Groq already returned.
+ * Keep sources until `limit` of them survive `query`'s constraint filter, the
+ * same {@link applyQueryConstraints} pass the orchestrator runs (scope held,
+ * `intitle:`/`filetype:`/date relaxed only when nothing matches). Sources that
+ * fail it on the way stay so the pipeline drops and reports them; capping
+ * first would hide a matching hit that Groq already returned.
  */
 function capSources(sources: SearchSource[], limit: number, query: StructuredQuery | undefined): SearchSource[] {
-	const scope = query && scopeConstraints(query);
-	if (!scope) return sources.slice(0, limit);
+	if (!query?.hasConstraints) return sources.slice(0, limit);
+	const matching = new Set(applyQueryConstraints(sources, query).sources);
 	const kept: SearchSource[] = [];
-	let inScope = 0;
+	let counted = 0;
 	for (const source of sources) {
-		if (inScope >= limit) break;
+		if (counted >= limit) break;
 		kept.push(source);
-		if (scope.matches(source)) inScope++;
+		if (matching.has(source)) counted++;
 	}
 	return kept;
 }
 
-/** Map a Groq chat completion that ran `browser_search`; `query` scopes the local `limit` cap. */
+/** Map a Groq chat completion that ran `browser_search`; `query`'s constraints decide what counts toward `limit`. */
 export function parseGroqBrowserSearch(payload: unknown, limit: number, query?: StructuredQuery): SearchResponse {
 	const response = asRecord(payload);
 	const choices = response?.choices;
