@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)`.
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
