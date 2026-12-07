@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import type { Api, ModelSpec, WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -39,5 +40,20 @@ describe("hosted web search follows model lineage and transport", () => {
 		["minimax-code", "MiniMax-M4", "anthropic-messages", "minimax"],
 	])("a %s model %s on %s grants %p", (provider, id, api, grounding) => {
 		expect(buildModel(spec(api, provider, id)).webSearch).toBe(grounding);
+	});
+});
+
+describe("bundled MiniMax Token Plan grounding", () => {
+	it.each([
+		["minimax-code", "minimax"],
+		["minimax-code-cn", "minimax-cn"],
+	] as const)("grounds every %s row and keeps %s's scores for shared ids", (plan, payg) => {
+		const rows = getBundledModels(plan);
+		expect(rows.filter(model => model.webSearch !== "minimax").map(model => model.id)).toEqual([]);
+		const peers = new Map(getBundledModels(payg).map(model => [model.id, model]));
+		const shared = rows.filter(model => peers.has(model.id));
+		expect(shared.map(model => [model.id, model.int, model.tps])).toEqual(
+			shared.map(model => [model.id, peers.get(model.id)?.int, peers.get(model.id)?.tps]),
+		);
 	});
 });
