@@ -10,6 +10,18 @@
 - Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed background scrolls on iPhone Mirroring stopping after one wheel event's distance (128 pixels of a Safari page), whatever distance was asked for: up to 6,000 pixels now go out as wheel events of at most 30 pixels ([#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed the first X11 background click or key of a session sometimes crashing the Cinnamon desktop or a running GTK 3 app ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `Process.killTree`, `Process.terminate` and `Process.children` leaving children of a multi-threaded process running under gVisor (GKE Sandbox) after its main thread exited, or when a thread exited mid-walk ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
+- Sloppy-mode edit matcher digests no longer begin with an internal `\0HEADERS` marker when the edit uses `*** Find` headers, so rules that match an edit's content see only the edit text.
+- Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary FIFO or file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
+- Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
+- Fixed the built-in `lsof` on overlayfs, such as a Docker container's file system: a regular-file operand lists only its holders, and a mount root such as `/` lists the files held open under it ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` instead of rsync 3.5.1's `Too many levels of symbolic links (40)` when a directory's destination name is a symlink to a directory with another mode ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `rsync` sometimes reporting a cancelled read or a protocol stream error, instead of `received SIGUSR1`, for the receiving half of a local copy stopped before its transfer began, such as after a protocol version mismatch on a busy system ([#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -102,7 +114,6 @@
 - For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
 - On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
 - `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
-- Fixed `Process.killTree`, `Process.terminate` and `Process.children` leaving children of a multi-threaded process running under gVisor (GKE Sandbox) after its main thread exited, or when a thread exited mid-walk ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 
@@ -129,17 +140,6 @@
 - Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it. This could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as locked worktrees or ones whose relative `gitdir` points to an existing checkout ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree contains a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
-- Sloppy-mode edit matcher digests no longer begin with an internal `\0HEADERS` marker when the edit uses `*** Find` headers, so rules that match an edit's content see only the edit text.
-- Fixed `highlightCode` hanging on deeply nested JavaScript, which froze the JavaScript thread ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
-- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary FIFO or file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it, which could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar))
-- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
-- Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
-- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
-- Fixed the built-in `lsof` on overlayfs, such as a Docker container's file system: a regular-file operand lists only its holders, and a mount root such as `/` lists the files held open under it ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` instead of rsync 3.5.1's `Too many levels of symbolic links (40)` when a directory's destination name is a symlink to a directory with another mode ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the built-in `rsync` sometimes reporting a cancelled read or a protocol stream error, instead of `received SIGUSR1`, for the receiving half of a local copy stopped before its transfer began, such as after a protocol version mismatch on a busy system ([#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 
@@ -2530,91 +2530,4 @@
 - Added `cache` option to `glob()`, `grep()`, and `fuzzyFind()` to enable shared filesystem scan caching
 - Added `invalidateFsScanCache()` function to manually invalidate filesystem scan cache entries
 
-## [11.14.0] - 2026-02-12
-
-### Added
-
-- Added `PtySession` class for PTY-backed interactive command execution with streaming output
-- Added `PtyStartOptions` interface to configure pseudo-terminal sessions with command, working directory, environment variables, and terminal dimensions
-- Added `PtyRunResult` interface to report command exit code, cancellation, and timeout status
-- Added `write()` method to send raw input to PTY stdin
-- Added `resize()` method to dynamically adjust PTY column and row dimensions
-- Added `kill()` method to force-terminate active commands
-
-## [11.3.0] - 2026-02-06
-
-### Added
-
-- OSC 52 fallback for clipboard operations over SSH/mosh connections
-- Termux support with `termux-clipboard-set` integration
-- Headless environment guards to prevent clipboard errors when no display server is available
-- Async clipboard API with improved error handling and fallback strategies
-
-### Changed
-
-- OSC 52 clipboard emission now only occurs in real terminal environments (when stdout is a TTY), preventing unnecessary output in piped or headless contexts
-- Improved error handling for OSC 52 writes to gracefully handle EPIPE errors when stdout is closed or piped to processes that exit early
-- Clipboard functions now return promises for better async handling
-- Native clipboard operations are now best-effort with graceful degradation
-
-## [11.0.0] - 2026-02-05
-
-### Removed
-
-- Removed legacy type aliases `WasmMatch` and `WasmSearchResult`
-
-## [10.6.0] - 2026-02-04
-
-### Changed
-
-- Added separate grep context before/after options in bindings
-
-## [10.2.2] - 2026-02-02
-
-### Added
-
-- Exported `getWorkProfile` function and `WorkProfile` type for work profiling capabilities
-
-## [10.2.0] - 2026-02-02
-
-### Breaking Changes
-
-- Replaced `find()` with `glob()` - update imports and function calls
-- Changed file type filtering from string values to `FileType` enum
-- Removed `abortShellExecution()` function - use `Shell.abort()` method instead
-- Removed `RequestOptions` parameter from `htmlToMarkdown()` - pass options directly
-
-### Added
-
-- Added `glob()` function for file discovery with glob pattern matching and .gitignore support
-- Added `Cancellable` interface for timeout and abort signal support across async operations
-- Added `FileType` enum to filter glob results by file type (File, Dir, Symlink)
-- Added `signal` parameter to shell operations for cancellation via AbortSignal
-
-### Changed
-
-- Renamed `find()` to `glob()` for file discovery operations
-- Renamed `FindMatch` to `GlobMatch` and `FindOptions` to `GlobOptions`
-- Moved timeout and abort signal handling into unified `Cancellable` interface across grep, glob, and shell modules
-- Updated `Shell.abort()` to accept optional abort reason parameter
-- Simplified `htmlToMarkdown()` signature by removing `RequestOptions` parameter
-
-### Removed
-
-- Removed `RequestOptions` type and `wrapRequestOptions()` utility function
-- Removed `abortShellExecution()` function; use `Shell.abort()` instead
-- Removed `executionId` parameter from `ShellExecuteOptions`
-
-## [10.1.0] - 2026-02-01
-
-### Breaking Changes
-
-- Changed `executionId` parameter type from `string` to `number` in `abortShellExecution()` and `ShellExecuteOptions`
-- Removed `sessionKey` field from `ShellExecuteOptions`
-
-### Added
-
-- Added `getWorkProfile()` function to retrieve work scheduling profiling data from a circular buffer of recent activity
-- Added `WorkProfile` type with folded stack format, markdown summary, SVG flamegraph, and sample metrics for profiling results
-
-Older entries are archived in [packages/natives/CHANGELOG.md@ca0e0fc19bdb](https://github.com/can1357/oh-my-pi/blob/ca0e0fc19bdb3e44c59609fae85c589b264229dc/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@0343ba7ee817](https://github.com/can1357/oh-my-pi/blob/0343ba7ee817276c054e554ddf062702e64af4fe/packages/natives/CHANGELOG.md).
