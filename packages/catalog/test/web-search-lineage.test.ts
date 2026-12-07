@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import type { Api, ModelSpec, WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -43,5 +44,22 @@ describe("hosted web search follows model lineage and transport", () => {
 		["minimax-cn", undefined],
 	])("MiniMax-M4 on %s grants %p", (provider, grounding) => {
 		expect(buildModel(spec("anthropic-messages", provider, "MiniMax-M4")).webSearch).toBe(grounding);
+	});
+});
+
+describe("bundled MiniMax Token Plan rows", () => {
+	// Grounding is the only plan-specific field; shared model ids keep the PAYG peer's scores.
+	it.each([
+		["minimax-code", "minimax"],
+		["minimax-code-cn", "minimax-cn"],
+	] as const)("grounds every %s row and keeps %s's int/tps for shared ids", (plan, payg) => {
+		const rows = getBundledModels(plan);
+		expect(rows.filter(model => model.webSearch !== "minimax").map(model => model.id)).toEqual([]);
+		const peers = new Map(getBundledModels(payg).map(model => [model.id, model]));
+		const shared = rows.filter(model => peers.has(model.id));
+		expect(shared.length).toBeGreaterThan(0);
+		expect(shared.map(model => [model.id, model.int, model.tps])).toEqual(
+			shared.map(model => [model.id, peers.get(model.id)?.int, peers.get(model.id)?.tps]),
+		);
 	});
 });
