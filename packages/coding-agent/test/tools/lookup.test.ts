@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { formatLookupResponse } from "@oh-my-pi/pi-coding-agent/tools/lookup";
 import { runLookup } from "@oh-my-pi/pi-coding-agent/web/lookup";
-import { LookupError, type LookupQuery } from "@oh-my-pi/pi-coding-agent/web/lookup/types";
+import { LOOKUP_PROVIDER_IDS, LookupError, type LookupQuery } from "@oh-my-pi/pi-coding-agent/web/lookup/types";
+import { cfgLookupProvider } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const opened: AuthStorage[] = [];
@@ -37,15 +38,31 @@ async function lookup(query: LookupQuery, payload: object) {
 	return { ...outcome, request: http.request() };
 }
 
-let savedKey: string | undefined;
+// Clear every backend's env key so availability depends only on the test's own storage.
+const BACKEND_ENV_KEYS = ["PARALLEL_API_KEY", "SERPAPI_API_KEY"] as const;
+let savedKeys: Partial<Record<(typeof BACKEND_ENV_KEYS)[number], string>> = {};
 beforeEach(() => {
-	savedKey = process.env.PARALLEL_API_KEY;
-	delete process.env.PARALLEL_API_KEY;
+	savedKeys = {};
+	for (const name of BACKEND_ENV_KEYS) {
+		savedKeys[name] = process.env[name];
+		delete process.env[name];
+	}
 });
 afterEach(() => {
 	for (const authStorage of opened.splice(0)) authStorage.close();
-	if (savedKey === undefined) delete process.env.PARALLEL_API_KEY;
-	else process.env.PARALLEL_API_KEY = savedKey;
+	for (const name of BACKEND_ENV_KEYS) {
+		const saved = savedKeys[name];
+		if (saved === undefined) delete process.env[name];
+		else process.env[name] = saved;
+	}
+});
+
+describe("providers.lookup setting", () => {
+	it("offers every lookup backend in the settings menu", () => {
+		const ui = cfgLookupProvider.definition.ui;
+		const options = ui && "options" in ui && Array.isArray(ui.options) ? ui.options : [];
+		expect(options.map(option => option.value)).toEqual(["auto", ...LOOKUP_PROVIDER_IDS]);
+	});
 });
 
 describe("lookup with the Parallel backend", () => {
