@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `--session-id` creating a second session under an id that a local saved session already carries: one with a custom filename such as `current.jsonl`, one whose generated filename records another id, or one still in the project's legacy session directory; `--fork`, `--no-session` and RPC `new_session` now refuse such an id
+- Fixed `--session-id` creating a second session under an id that a local saved session already carries: one with a custom filename such as `current.jsonl`, one whose generated filename records another id, or one still in the project's legacy session directory; `--fork`, `--no-session` and RPC `new_session` now refuse such an id ([#22083](https://github.com/can1357/oh-my-pi/pull/22083) by [@sjawhar](https://github.com/sjawhar))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06
