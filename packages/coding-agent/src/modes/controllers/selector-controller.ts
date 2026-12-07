@@ -1594,20 +1594,30 @@ export class SelectorController {
 
 	/**
 	 * Alternate branches of `entryId`'s turn for the rewind selector's strip:
-	 * every other child of its parent, each unrolled along its most-recent
-	 * descendants (children are timestamp-ordered, so the last child chain is
-	 * the branch's latest continuation) and filtered to message entries.
+	 * every other child of its parent, each unrolled along its newest child that
+	 * leads to a transcript entry (children are timestamp-ordered; a usage record
+	 * journaled after the turn went on is no continuation) and filtered to
+	 * message entries.
 	 */
 	#siblingBranchPaths(entryId: string): BranchVariantPath[] {
 		const entry = this.ctx.sessionManager.getEntry(entryId);
 		if (!entry) return [];
 		const forest = this.ctx.sessionManager.getTree();
 		const byId = new Map<string, SessionTreeNode>();
+		const order: SessionTreeNode[] = [];
 		const stack = [...forest];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
 			byId.set(node.entry.id, node);
+			order.push(node);
 			stack.push(...node.children);
+		}
+		// Children before parents: the nodes with a transcript entry at or under them. A usage record journaled
+		// after the turn that goes on is a newer child, yet no continuation.
+		const carries = new Set<SessionTreeNode>();
+		for (let index = order.length - 1; index >= 0; index--) {
+			const node = order[index]!;
+			if (isTranscriptEntry(node.entry) || node.children.some(child => carries.has(child))) carries.add(node);
 		}
 		const siblings =
 			entry.parentId === null
@@ -1619,7 +1629,7 @@ export class SelectorController {
 			let node: SessionTreeNode | undefined = sibling;
 			while (node) {
 				if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-				node = node.children.at(-1);
+				node = node.children.findLast(child => carries.has(child));
 			}
 			if (entries.length > 0) paths.push({ rootId: sibling.entry.id, entries });
 		}
@@ -2195,9 +2205,8 @@ export class SelectorController {
 					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
 						return false;
 					}
-					const storage = new FileSessionStorage();
 					try {
-						await storage.deleteSessionWithArtifacts(session.path);
+						await this.#deleteSessionWithArtifacts(session.path);
 						return true;
 					} catch (error) {
 						throw new Error(
@@ -2303,6 +2312,19 @@ export class SelectorController {
 			titleSource?: "auto" | "user" | undefined;
 		};
 		setSessionTerminalTitle(sessionManager.getSessionName?.(), sessionManager.getCwd());
+	}
+
+	/**
+	 * Delete the session file `sessionPath`, its rows in history.db and
+	 * stats.db, and its artifacts dir. The current session manager's recap journal
+	 * ({@link SessionManager.getRecapJournalPath}), set for a session rooted in
+	 * an agent dir of its own, is where this root's sessions keep their
+	 * recaps, so their rows are purged there too.
+	 */
+	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+		await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath, {
+			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
+		});
 	}
 
 	async #detachActiveSessionBeforeDeletion(sessionPath: string): Promise<boolean> {
@@ -2472,7 +2494,7 @@ export class SelectorController {
 		}
 
 		// Delete the session file and artifacts directory
-		await storage.deleteSessionWithArtifacts(sessionFile);
+		await this.#deleteSessionWithArtifacts(sessionFile);
 
 		// Show session selector
 		this.ctx.showStatus("Session deleted");

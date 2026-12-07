@@ -266,6 +266,12 @@ export async function installedChromiumBrowsers(options: ChromiumLocations = {})
 	return installed;
 }
 
+/** Google Chrome when installed, else the first supported browser: the one `omp browser-relay` installs into and restarts. */
+export async function defaultChromiumBrowser(): Promise<ChromiumBrowser | undefined> {
+	const browsers = await installedChromiumBrowsers();
+	return browsers.find(browser => browser.name === "Google Chrome") ?? browsers[0];
+}
+
 /** The profile Chrome itself used last, falling back to `Default`. */
 export async function lastUsedProfile(userDataDir: string): Promise<string> {
 	const lastUsed = jsonAt(await readJson(path.join(userDataDir, "Local State")), "profile", "last_used");
@@ -279,8 +285,8 @@ export async function lastUsedProfile(userDataDir: string): Promise<string> {
 	return "Default";
 }
 
-/** Process ids of `browser`, matched on its executable path (or macOS application name). */
-async function browserProcessIds(browser: ChromiumBrowser): Promise<number[]> {
+/** Process listing lines of `browser` (`pid command` on POSIX), matched on its executable path (or macOS application name). */
+async function browserProcesses(browser: ChromiumBrowser): Promise<string[]> {
 	const result =
 		process.platform === "win32"
 			? await Bun.$`tasklist /FI ${`IMAGENAME eq ${path.basename(browser.executable)}`} /FO CSV /NH`
@@ -288,21 +294,37 @@ async function browserProcessIds(browser: ChromiumBrowser): Promise<number[]> {
 					.nothrow()
 			: await Bun.$`ps -Ao pid=,command=`.quiet().nothrow();
 	if (result.exitCode !== 0) return [];
-	const pids: number[] = [];
-	for (const line of result.stdout.toString().split("\n")) {
-		if (!line.includes(browser.executable) && !(browser.app && line.includes(browser.app))) continue;
-		const pid = Number.parseInt(line.trim().split(/\s+/)[0] ?? "", 10);
-		if (Number.isFinite(pid)) pids.push(pid);
-	}
-	return pids;
+	return result.stdout
+		.toString()
+		.split("\n")
+		.filter(line => line.includes(browser.executable) || (browser.app !== undefined && line.includes(browser.app)));
+}
+
+/** Whether a running instance of `browser` was launched with command-line switch `flag`; needs POSIX `ps`. */
+export async function browserRunsWith(browser: ChromiumBrowser, flag: string): Promise<boolean> {
+	return (await browserProcesses(browser)).some(line => line.includes(flag));
+}
+
+/** How {@link stopBrowser} treats a browser that is slow to quit. */
+export interface StopBrowserOptions {
+	/** Grace period for the graceful quit (default 15s). */
+	timeoutMs?: number;
+	/** Kill the browser once the grace period ends (default); `false` throws instead and leaves it running. */
+	force?: boolean;
 }
 
 /**
  * Gracefully stops every instance of `browser`, forcing it after `timeoutMs`. Chrome rewrites preference files from
  * memory, so a profile must not be edited while its browser runs. Returns whether the browser was running.
+ *
+ * @throws When `force` is `false` and the browser is still running after `timeoutMs`, e.g. held by a "Leave site?"
+ * dialog.
  */
-export async function stopBrowser(browser: ChromiumBrowser, timeoutMs = 15_000): Promise<boolean> {
-	if ((await browserProcessIds(browser)).length === 0) return false;
+export async function stopBrowser(
+	browser: ChromiumBrowser,
+	{ timeoutMs = 15_000, force = true }: StopBrowserOptions = {},
+): Promise<boolean> {
+	if ((await browserProcesses(browser)).length === 0) return false;
 	if (process.platform === "darwin" && browser.app) {
 		const name = browser.app.replace(/\.app$/, "");
 		await Bun.$`osascript -e ${`tell application "${name}" to quit`}`.quiet().nothrow();
@@ -313,21 +335,28 @@ export async function stopBrowser(browser: ChromiumBrowser, timeoutMs = 15_000):
 	}
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if ((await browserProcessIds(browser)).length === 0) return true;
+		if ((await browserProcesses(browser)).length === 0) return true;
 		await Bun.sleep(150);
+	}
+	if (!force) {
+		throw new Error(`${browser.name} did not quit within ${timeoutMs / 1000}s; close any open dialog and retry`);
 	}
 	await Bun.$`pkill -KILL -f ${browser.executable}`.quiet().nothrow();
 	return true;
 }
 
 /** Starts `browser` again after a preference write. */
-export async function startBrowser(browser: ChromiumBrowser): Promise<void> {
+/**
+ * Starts `browser` with command-line `args`. On macOS a running instance ignores them, so stop it first.
+ */
+export async function startBrowser(browser: ChromiumBrowser, args: readonly string[] = []): Promise<void> {
 	if (process.platform === "darwin") {
-		if (browser.bundleId) await Bun.$`open -b ${browser.bundleId}`.quiet().nothrow();
-		else if (browser.app) await Bun.$`open -a ${path.join("/Applications", browser.app)}`.quiet().nothrow();
+		const extra = args.length > 0 ? ["--args", ...args] : [];
+		if (browser.bundleId) await Bun.$`open -b ${browser.bundleId} ${extra}`.quiet().nothrow();
+		else if (browser.app) await Bun.$`open -a ${path.join("/Applications", browser.app)} ${extra}`.quiet().nothrow();
 		return;
 	}
-	Bun.spawn([browser.executable], { stdio: ["ignore", "ignore", "ignore"] }).unref();
+	Bun.spawn([browser.executable, ...args], { stdio: ["ignore", "ignore", "ignore"] }).unref();
 }
 
 /** Resource packs that may carry the pref-hash seed; on macOS they sit in the framework's versioned Resources. */
