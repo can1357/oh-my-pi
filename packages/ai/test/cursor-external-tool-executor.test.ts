@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as http2 from "node:http2";
 import { AuthGatewaySessionStateStore } from "@oh-my-pi/pi-ai/auth-gateway";
-import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import {
+	buildCursorAllowedToolsHeader,
+	buildGrpcRequest,
+	type CursorOptions,
+	streamCursor,
+} from "@oh-my-pi/pi-ai/providers/cursor";
 import type {
 	AssistantMessage,
 	Message,
@@ -321,13 +326,15 @@ describe("Cursor runs whose tools an external executor owns", () => {
 			advertised: ["read", "bash", "edit", "write"],
 		},
 		{
-			// A local bridge answers native frames, so Cursor keeps its native
-			// tools and the bridged ones are not offered twice. Only `bash` is
-			// re-included: `resolve`/`reject` run as its commands, so a staged
-			// preview can otherwise never be finalized.
+			// A local bridge answers native frames, so Cursor keeps only the native
+			// tools OMP granted and bridges (plus MCP for the remaining tools), and
+			// the bridged ones are not offered twice. Only `bash` is re-included:
+			// `resolve`/`reject` run as its commands, so a staged preview can
+			// otherwise never be finalized.
 			mode: "a local bridge",
 			options: {},
-			allowedTools: undefined,
+			allowedTools:
+				"read_tool_call,ls_tool_call,shell_tool_call,edit_tool_call,delete_tool_call,mcp_tool_call,get_mcp_tools_tool_call",
 			advertised: ["edit", "bash"],
 		},
 	])("limits Cursor's toolset and MCP catalog for a run with $mode", async ({ options, allowedTools, advertised }) => {
@@ -335,6 +342,22 @@ describe("Cursor runs whose tools an external executor owns", () => {
 
 		expect(run.headers["x-cursor-agent-allowed-tools"]).toBe(allowedTools);
 		expect(run.advertised).toEqual(advertised);
+	});
+
+	it("scopes direct-mode x-cursor-agent-allowed-tools to granted bridged tools and empty tool lists", () => {
+		const readOnly = [tool("read"), tool("grep")];
+		expect(buildCursorAllowedToolsHeader(readOnly, [], false)).toBe("read_tool_call,ls_tool_call,grep_tool_call");
+		expect(buildCursorAllowedToolsHeader([], [], false)).toBe("");
+		expect(buildCursorAllowedToolsHeader(undefined, [], false)).toBeUndefined();
+		// Unhandled Cursor IDE tools (like native Glob/LSP/Ask) are never enabled; they stay in MCP.
+		expect(
+			buildCursorAllowedToolsHeader(
+				[tool("read"), tool("glob"), tool("lsp"), tool("ask")],
+				[create(proto.McpToolDefinitionSchema, { name: "glob", providerIdentifier: "pi-agent", toolName: "glob" })],
+				false,
+				{ listMcpResources: async () => [] },
+			),
+		).toBe("read_tool_call,ls_tool_call,mcp_tool_call,get_mcp_tools_tool_call,list_mcp_resources_tool_call");
 	});
 
 	it("hands an MCP call to the client, stops the turn for it, and sends its result on the next request", async () => {
@@ -353,14 +376,66 @@ describe("Cursor runs whose tools an external executor owns", () => {
 			{ externalToolExecutor: true },
 			{ conversationId: `external-${crypto.randomUUID()}`, blobStore },
 		);
-		const toolRecords = conversationState.rootPromptMessagesJson
-			.map(id => new TextDecoder().decode(blobStore.get(Buffer.from(id).toString("hex"))))
-			.filter(record => record.includes('"tool-result"'));
+		const decodedRoot = conversationState.rootPromptMessagesJson.map(id =>
+			JSON.parse(new TextDecoder().decode(blobStore.get(Buffer.from(id).toString("hex")))),
+		);
+		const assistantCallRecord = decodedRoot.find(
+			record => record.role === "assistant" && Array.isArray(record.content),
+		);
+		const toolRecords = decodedRoot.filter(record => record.role === "tool" && Array.isArray(record.content));
+		// Rebuilt external-executor history uses CallDynamicTool so the model never
+		// sees bare tool names that Cursor hides behind the dynamic namespace.
+		expect(assistantCallRecord).toMatchObject({
+			role: "assistant",
+			content: [
+				{
+					type: "tool-call",
+					toolCallId: "call-read-1",
+					toolName: "CallDynamicTool",
+					args: { namespace: "pi-agent", toolName: "read", arguments: { path: "file1.py" } },
+				},
+			],
+		});
 		// The server's own records answer the call with the handoff text; the
 		// model must see what the client's tool returned instead.
-		expect(toolRecords.map(record => JSON.parse(record))).toMatchObject([
-			{ role: "tool", content: [{ type: "tool-result", toolCallId: "call-read-1", result: "file 1" }] },
+		expect(toolRecords).toMatchObject([
+			{
+				role: "tool",
+				content: [
+					{ type: "tool-result", toolName: "CallDynamicTool", toolCallId: "call-read-1", result: "file 1" },
+				],
+			},
 		]);
+		// History-bearing roots also carry the dynamic-tools rule with rendered signatures
+		// when the caller's system prompt does not already inline `namespace functions`.
+		const rulesEntry = decodedRoot.find(
+			record => record.role === "user" && typeof record.content === "string" && record.content.startsWith("<rules>"),
+		);
+		expect(rulesEntry?.content).toContain("CallDynamicTool");
+		expect(rulesEntry?.content).toContain("namespace functions {");
+		expect(rulesEntry?.content).toContain("type read =");
+	});
+
+	it("avoids duplicating namespace functions in the dynamic-tools rule when systemPrompt already includes it", async () => {
+		const blobStore = new Map<string, Uint8Array>();
+		const { conversationState } = await buildGrpcRequest(
+			model(),
+			{
+				systemPrompt: ["Base rules\nnamespace functions {\ntype read = (_: { path: string });\n}"],
+				messages: [user, { ...fileResult(1), role: "user", content: "follow-up" } as Message],
+				tools,
+			},
+			{ externalToolExecutor: true },
+			{ conversationId: `external-inline-${crypto.randomUUID()}`, blobStore },
+		);
+		const decodedRoot = conversationState.rootPromptMessagesJson.map(id =>
+			JSON.parse(new TextDecoder().decode(blobStore.get(Buffer.from(id).toString("hex")))),
+		);
+		const rulesEntry = decodedRoot.find(
+			record => record.role === "user" && typeof record.content === "string" && record.content.startsWith("<rules>"),
+		);
+		expect(rulesEntry?.content).toContain("CallDynamicTool");
+		expect(rulesEntry?.content?.match(/namespace functions \{/g)).toHaveLength(1);
 	});
 });
 
@@ -622,6 +697,27 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 			expect((await response.result()).stopReason).toBe("aborted");
 			await run.closed;
 			expect(cursor.runs.map(served => [served.answers.length, served.cancelled])).toEqual([[1, true]]);
+			expect(states.size).toBe(0);
+		}, states);
+	});
+
+	it("cancels a parked run and rebuilds when the history prefix or system prompt changes before resume", async () => {
+		const states = new Map<string, ProviderSessionState>();
+		await relay(async ({ cursor, request, handOff }) => {
+			const { first, run } = await handOff();
+			expect(run.cancelled).toBe(false);
+
+			// Simulate compaction rewriting the user message before the parked assistant turn
+			// while leaving the assistant call and its tool result at the tail.
+			const compactedUser: Message = { role: "user", content: "Compacted summary of earlier turns.", timestamp: 1 };
+			const rebuilt = request([compactedUser, first, fileResult(1)]);
+			(await cursor.run(1)).end(finished("Rebuilt after compaction."));
+			expect(text(await rebuilt)).toBe("Rebuilt after compaction.");
+			await run.closed;
+			expect(cursor.runs.map(served => [served.action, served.answers.length, served.cancelled])).toEqual([
+				["userMessageAction", 0, true],
+				["resumeAction", 0, false],
+			]);
 			expect(states.size).toBe(0);
 		}, states);
 	});
