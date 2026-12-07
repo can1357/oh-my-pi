@@ -440,6 +440,7 @@ export interface CompiledCredentialField {
 export type CompiledCredentialExpiry =
 	| { mode: "seconds"; path: string; fromPath?: string; skewMs: number; fallbackMs?: number }
 	| { mode: "jwt"; skewMs: number; fallbackMs?: number }
+	| { mode: "timestamp"; path: string; skewMs: number }
 	| { mode: "never" };
 
 /** Token-response → `OAuthCredentials` projection. */

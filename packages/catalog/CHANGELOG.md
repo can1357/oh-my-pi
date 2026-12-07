@@ -33,6 +33,7 @@
 
 - Added the `snapcompact-frame-size` catalog rule and moved snapcompact's remaining per-model frame shapes into `snapcompact-variant` and `snapcompact-frame-size` rules, so a model line or host sets its frames in KDL ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
 - Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+- Added the `fireworks-nexus` provider: `/login fireworks-nexus` signs in to a Fireworks Nexus plan in the browser, and the model list shows only the models that plan includes (Nexus Auto for Pro and Team) ([#21883](https://github.com/can1357/oh-my-pi/pull/21883) by [@ThePsyberSleuth](https://github.com/ThePsyberSleuth))
 
 ### Changed
 

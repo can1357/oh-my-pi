@@ -1,0 +1,24 @@
+// Fireworks Nexus: the Fireworks gateway behind a Nexus plan. Model ids go on the
+// wire unchanged (no `wire-model-id-mode`): the gateway accepts `auto` but answers
+// 404 for `accounts/fireworks/models/auto`, the id the `fireworks` provider would send.
+
+provider "fireworks-nexus" {
+	default-model "auto"
+	env "FIREWORKS_NEXUS_API_KEY"
+	base-url "https://api.fireworks.ai/inference/v1"
+	// `/v1/serverless/models` lists only the models the account's plan may call;
+	// anything else answers 403 "is not included", so the discovered list replaces the bundle.
+	dynamic-models-authoritative #true
+	discovery label="Fireworks Nexus" oauth-provider="fireworks-nexus"
+
+	// Every Nexus plan includes the `auto` router, so it is bundled for a cold start.
+	// Billing is per plan, not per token.
+	seed api="openai-completions" base-url="https://api.fireworks.ai/inference/v1" bundle="always" {
+		model "auto" name="Nexus Auto" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048575 max-tokens=131072
+		}
+	}
+}

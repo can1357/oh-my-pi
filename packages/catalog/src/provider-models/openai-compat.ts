@@ -1613,6 +1613,51 @@ export function stripFireworksDeepSeekThinkingToggle(
 	return { ...model, compat: nextCompat };
 }
 
+/**
+ * Every row of a paginated Fireworks list route (`nextPageToken`, 25-page cap) on
+ * `baseUrl`'s origin, or null on any failure so the manager's cache survives.
+ */
+async function fetchFireworksPages(
+	baseUrl: string,
+	path: string,
+	query: Record<string, string>,
+	rowsKey: string,
+	apiKey: string,
+	config?: ProviderConfig,
+): Promise<Record<string, unknown>[] | null> {
+	let origin: string;
+	try {
+		origin = new URL(baseUrl).origin;
+	} catch {
+		return null;
+	}
+	const fetchImpl = discoveryFetch(config?.fetch);
+	const rows: Record<string, unknown>[] = [];
+	let pageToken = "";
+	for (let page = 0; page < 25; page++) {
+		const url = new URL(`${origin}${path}`);
+		for (const key in query) url.searchParams.set(key, query[key]);
+		if (pageToken) url.searchParams.set("pageToken", pageToken);
+		let payload: unknown;
+		try {
+			const response = await fetchImpl(url.toString(), {
+				method: "GET",
+				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+			});
+			if (!response.ok) return null;
+			payload = await response.json();
+		} catch {
+			return null;
+		}
+		if (!isRecord(payload)) return null;
+		const list = payload[rowsKey];
+		for (const record of Array.isArray(list) ? list : []) if (isRecord(record)) rows.push(record);
+		pageToken = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
+		if (!pageToken) break;
+	}
+	return rows;
+}
+
 /** Paginated control-plane `List Models` (lists on-demand models too); any failure returns null. */
 async function fetchFireworksServerlessModels(
 	baseUrl: string,
@@ -1628,59 +1673,40 @@ async function fetchFireworksServerlessModels(
 	]);
 	// models.dev keys Fireworks rows by wire id, so they are re-keyed to public ids.
 	const fireworksCosts = new Map(fireworksRows.map(model => [toFireworksPublicModelId(model.id), model.cost]));
-	let origin: string;
-	try {
-		origin = new URL(baseUrl).origin;
-	} catch {
-		return null;
-	}
-	const fetchImpl = discoveryFetch(config?.fetch);
+	const records = await fetchFireworksPages(
+		baseUrl,
+		"/v1/accounts/fireworks/models",
+		{ filter: "supports_serverless=true", pageSize: "200" },
+		"models",
+		apiKey,
+		config,
+	);
+	if (!records) return null;
 	const collected = new Map<string, ModelSpec<"openai-completions">>();
-	let pageToken = "";
-	for (let page = 0; page < 25; page++) {
-		const url = new URL(`${origin}/v1/accounts/fireworks/models`);
-		url.searchParams.set("filter", "supports_serverless=true");
-		url.searchParams.set("pageSize", "200");
-		if (pageToken) url.searchParams.set("pageToken", pageToken);
-		let payload: unknown;
-		try {
-			const response = await fetchImpl(url.toString(), {
-				method: "GET",
-				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
-			});
-			if (!response.ok) return null;
-			payload = await response.json();
-		} catch {
-			return null;
-		}
-		if (!isRecord(payload)) return null;
-		for (const record of Array.isArray(payload.models) ? payload.models : []) {
-			if (!isRecord(record) || toBoolean(record.supportsServerless) !== true) continue;
-			if (typeof record.state === "string" && record.state !== "READY") continue;
-			// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
-			const id = typeof record.name === "string" && toFireworksPublicModelId(record.name);
-			if (!id) continue;
-			const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
-			const model: ModelSpec<"openai-completions"> = {
-				...reference,
-				id,
-				name: toModelName(record.displayName, reference?.name ?? id),
-				api: "openai-completions",
-				provider: "fireworks",
-				baseUrl,
-				// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
-				reasoning: reference?.reasoning ?? true,
-				input: toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
-				cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
-				// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
-				maxTokens: reference?.maxTokens ?? null,
-				...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
-			};
-			collected.set(id, stripFireworksDeepSeekThinkingToggle(model, id));
-		}
-		pageToken = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
-		if (!pageToken) break;
+	for (const record of records) {
+		if (toBoolean(record.supportsServerless) !== true) continue;
+		if (typeof record.state === "string" && record.state !== "READY") continue;
+		// `name` is the resource name, e.g. `accounts/fireworks/models/kimi-k2p7-code`.
+		const id = typeof record.name === "string" && toFireworksPublicModelId(record.name);
+		if (!id) continue;
+		const reference = modelsDevReferences.get(id) ?? bundledReferences(id);
+		const model: ModelSpec<"openai-completions"> = {
+			...reference,
+			id,
+			name: toModelName(record.displayName, reference?.name ?? id),
+			api: "openai-completions",
+			provider: "fireworks",
+			baseUrl,
+			// No reasoning bit on the control plane; every serverless chat LLM Fireworks ships reasons.
+			reasoning: reference?.reasoning ?? true,
+			input: toBoolean(record.supportsImageInput) === true ? ["text", "image"] : (reference?.input ?? ["text"]),
+			cost: fireworksCosts.get(id) ?? reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: toPositiveNumber(record.contextLength, reference?.contextWindow ?? null),
+			// No max-output budget either; output caps are rule-owned (providers/fireworks.kdl).
+			maxTokens: reference?.maxTokens ?? null,
+			...(toBoolean(record.supportsTools) === false ? { supportsTools: false } : {}),
+		};
+		collected.set(id, stripFireworksDeepSeekThinkingToggle(model, id));
 	}
 	return Array.from(collected.values());
 }
@@ -1744,6 +1770,73 @@ export function fireworksModelManagerOptions(config?: ProviderConfig): ModelMana
 /** Fire Pass `fpk_…` keys do not authorize `/v1/models`, so the bundled catalog is canonical. */
 export function firepassModelManagerOptions(_config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return { providerId: "firepass" };
+}
+
+/**
+ * Fireworks Nexus serves `GET /v1/serverless/models` per account: only the models
+ * the plan may call (Pro/Team: the `auto` router; Enterprise: open models too).
+ * Each row's `usage_identifier` is the id the gateway accepts. Rows the `fireworks-nexus`
+ * bundle lacks (Enterprise open models) borrow the `fireworks` bundle's row for limits and
+ * cost; only the Pro roster (`auto`) is verified live. Any failure returns null.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	bundledReferences: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	config?: ProviderConfig,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const records = await fetchFireworksPages(baseUrl, "/v1/serverless/models", {}, "data", apiKey, config);
+	if (!records) return null;
+	const collected = new Map<string, ModelSpec<"openai-completions">>();
+	for (const record of records) {
+		const id = [record.usage_identifier, record.name, record.id].find(
+			(value): value is string => typeof value === "string" && value.length > 0,
+		);
+		if (!id || collected.has(id)) continue;
+		const reference = bundledReferences(id);
+		const modalities = Array.isArray(record.input_modalities) ? record.input_modalities : undefined;
+		const model: ModelSpec<"openai-completions"> = {
+			...reference,
+			id,
+			name: toModelName(record.display_name, reference?.name ?? id),
+			api: "openai-completions",
+			provider: "fireworks-nexus",
+			baseUrl,
+			reasoning: reference?.reasoning ?? true,
+			input: modalities
+				? modalities.includes("image")
+					? ["text", "image"]
+					: ["text"]
+				: (reference?.input ?? ["text"]),
+			cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: toPositiveNumber(record.context_length, reference?.contextWindow ?? null),
+			maxTokens: reference?.maxTokens ?? null,
+			...(toBoolean(record.supports_tools) === false ? { supportsTools: false } : {}),
+		};
+		collected.set(id, stripFireworksDeepSeekThinkingToggle(model, toFireworksPublicModelId(id)));
+	}
+	return Array.from(collected.values());
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const nexusReferences = createReferenceResolver(() =>
+		createBundledReferenceMap<"openai-completions">("fireworks-nexus"),
+	);
+	const fireworksReferences = createReferenceResolver(() =>
+		createBundledReferenceMap<"openai-completions">("fireworks"),
+	);
+	const bundledReferences = (id: string) => nexusReferences(id) ?? fireworksReferences(toFireworksPublicModelId(id));
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	return {
+		providerId: "fireworks-nexus",
+		// The roster is the plan's allowed list: a successful fetch replaces the seed.
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, bundledReferences, config),
+		}),
+	};
 }
 
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;
