@@ -307,6 +307,17 @@ export class UiHelpers {
 		this.#lastStatus = undefined;
 	}
 
+	clearKeyedStatus(key: string): "removed" | "retired" | "missing" {
+		const keyed = this.#keyedStatuses.get(key);
+		if (!keyed) return "missing";
+		this.#keyedStatuses.delete(key);
+		const transcript = this.ctx.shell.transcript;
+		if (!transcript.blocks().includes(keyed)) return "missing";
+		if (transcript.retired(keyed)) return "retired";
+		transcript.remove(keyed);
+		return "removed";
+	}
+
 	/** Remove the last collapsible status while nothing came after it in the transcript. */
 	#withdrawLastStatus(): void {
 		const transcript = this.ctx.shell.transcript;

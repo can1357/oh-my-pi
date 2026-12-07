@@ -2,6 +2,8 @@
 import { signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
+import { sanitizeMcpStatusText } from "../../mcp/startup-events";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
@@ -555,8 +557,9 @@ export class MCPCommandController {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return "disconnected";
 
+		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
 		const status = signal<string | undefined>(undefined);
-		const block = this.#ctx.present(() => mcpConnectingBlock(name, status), { live: true });
+		const block = this.#ctx.present(() => mcpConnectingBlock(safeName, status), { live: true });
 		try {
 			try {
 				await withTimeout(manager.waitForConnection(name), 10_000, "Connection still pending");
@@ -566,16 +569,33 @@ export class MCPCommandController {
 			const state = manager.getConnectionStatus(name);
 			if (state === "connected") {
 				// Connection may complete after initial reload; rebind runtime MCP tools now.
-				await this.#ctx.session.refreshMCPTools(manager.getTools());
-				status.set(fg("success", `${sym("status.enabled")} Connected to "${name}"`));
+				try {
+					await this.#ctx.session.refreshMCPTools(manager.getTools());
+					status.set(fg("success", `${sym("status.enabled")} Connected to "${safeName}"`));
+				} catch (error) {
+					const safeError = sanitizeMcpStatusText(errorMessage(error), TRUNCATE_LENGTHS.CONTENT);
+					status.set(
+						fg(
+							"error",
+							`${sym("status.error")} Connected to "${safeName}", but failed to refresh tools: ${safeError}`,
+						),
+					);
+					throw error;
+				}
 			} else if (state === "connecting") {
-				status.set(fg("muted", `◌ "${name}" is still connecting...`));
+				status.set(fg("muted", `◌ "${safeName}" is still connecting...`));
 			} else if (suppressDisconnectedWarning) {
-				status.set(fg("muted", `◌ Connection check complete for "${name}"`));
+				status.set(fg("muted", `◌ Connection check complete for "${safeName}"`));
 			} else {
-				status.set(fg("warning", `${sym("status.warning")} Could not connect to "${name}" yet`));
+				status.set(fg("warning", `${sym("status.warning")} Could not connect to "${safeName}" yet`));
 			}
 			return state;
+		} catch (error) {
+			if (status.peek() === undefined) {
+				const safeError = sanitizeMcpStatusText(errorMessage(error), TRUNCATE_LENGTHS.CONTENT);
+				status.set(fg("error", `${sym("status.error")} Failed to connect to "${safeName}": ${safeError}`));
+			}
+			throw error;
 		} finally {
 			this.#ctx.shell.transcript.settle(block);
 		}
