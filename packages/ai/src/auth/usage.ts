@@ -11,7 +11,7 @@ import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
-import { resolveUsedFraction } from "../usage";
+import { RETRY_AFTER_WINDOW_ID, resolveUsedFraction } from "../usage";
 import type {
 	ClientUsageReport,
 	ClientUsageSummary,
@@ -1098,7 +1098,15 @@ export class UsageService implements UsageApi {
 
 			// The broker owns its reported providers; only extension and configured
 			// providers absent from its response need local credentials and a local probe.
-			const brokerProviders = new Set(reports.map(report => report.provider));
+			const brokerProviders = new Set(
+				reports
+					.filter(
+						report =>
+							report.limits.length === 0 ||
+							!report.limits.every(limit => limit.window?.id === RETRY_AFTER_WINDOW_ID),
+					)
+					.map(report => report.provider),
+			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
 				if (options?.provider !== undefined && provider !== options.provider) continue;
@@ -1106,7 +1114,9 @@ export class UsageService implements UsageApi {
 			}
 			if (localProviders.size === 0) return reports;
 			const localReports = await this.#fetchLocalReports(options, localProviders);
-			return localReports?.length ? [...reports, ...localReports] : reports;
+			if (!localReports?.length) return reports;
+			const probed = new Set(localReports.map(report => report.provider));
+			return [...reports.filter(report => !probed.has(report.provider)), ...localReports];
 		}
 		return this.#fetchLocalReports(
 			options,
