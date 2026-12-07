@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
-import { persistForeignSession } from "../src/session/foreign-session-import";
+import { importClaudeTranscript, persistForeignSession } from "../src/session/foreign-session-import";
 import { buildSessionContext } from "../src/session/session-context";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
@@ -405,4 +405,36 @@ it("persists a foreign session with a fresh OMP identity and source provenance",
 	} finally {
 		await reopened.close();
 	}
+});
+
+it("imports an exact Claude file into the requested worktree even when the original checkout exists", async () => {
+	const { info } = await createClaudeFixture();
+	const worktree = path.join(tempRoot, "selected worktree");
+	const sessions = path.join(tempRoot, "omp-sessions");
+	await fs.mkdir(info.cwd);
+	await fs.mkdir(worktree);
+	const before = await fs.readFile(info.path, "utf8");
+	const imported = await importClaudeTranscript(info.path, worktree, {
+		sessionDir: sessions,
+		suppressBreadcrumb: true,
+	});
+	const file = imported.getSessionFile()!;
+	await imported.close();
+	const reopened = await SessionManager.open(file, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		expect(reopened.getRecordedCwd()).toBe(worktree);
+		expect(reopened.getEntries()).toContainEqual(
+			expect.objectContaining({ type: "message", message: expect.objectContaining({ content: "First prompt" }) }),
+		);
+		expect(await fs.readFile(info.path, "utf8")).toBe(before);
+	} finally {
+		await reopened.close();
+	}
+	await expect(importClaudeTranscript(info.path, path.join(tempRoot, "missing"))).rejects.toThrow(
+		"Working directory does not exist",
+	);
+	const unrelated = await writeJsonl(path.join(tempRoot, "unrelated.jsonl"), [{ type: "metadata" }]);
+	await expect(importClaudeTranscript(unrelated, worktree, { sessionDir: sessions })).rejects.toThrow(
+		"No conversation messages",
+	);
 });
