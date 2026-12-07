@@ -47,7 +47,7 @@ import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
-import { resolveProviderModelReference } from "../config/model-resolver";
+import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	type AuthBrokerClientConfig,
@@ -264,10 +264,11 @@ export function gatewayRoutableProviders(storage: AuthStorage, settings: Setting
  */
 export interface GatewayModelIndex {
 	/**
-	 * Every served model, catalog order. One array per rebuild:
-	 * `resolveProviderModelReference` caches its lookups on the array identity.
+	 * Every served model, catalog order. One array per rebuild, never mutated:
+	 * `resolveProviderModelReference` caches its lookups on the array identity,
+	 * and it is the pool role selectors resolve in.
 	 */
-	readonly models: readonly Model<Api>[];
+	readonly models: Model<Api>[];
 	/** `provider/id` → model. */
 	readonly qualified: ReadonlyMap<string, Model<Api>>;
 	/**
@@ -326,15 +327,28 @@ export function indexModelsByRequestId(
  * (`openrouter/<id>:floor`, `:nitro`, …), cloned from its base model under the
  * requested id so the suffix reaches OpenRouter — the same selectors `--model`
  * accepts. A refused `provider/id` resolves to nothing.
+ *
+ * With `settings`, an id that is no served `provider/id` but a role selector
+ * (`@smol`, as `--model` accepts) resolves to the first served candidate of the
+ * role's chain that `options.accepts` admits, in {@link resolveRoleChain} order:
+ * the `modelRoles` value, then `retry.fallbackChains[role]`, else the role's
+ * built-in priority list. Roles are read per call; a thinking suffix (on the
+ * selector or in the configuration) only sets a level, which the resolved
+ * model does not carry — clients send their own effort.
  */
 export function resolveGatewayModel(
 	id: string,
 	index: GatewayModelIndex,
 	options?: ModelResolveOptions,
+	settings?: Settings,
 ): Model<Api> | undefined {
 	const accepts = options?.accepts ?? (() => true);
 	const exact = index.qualified.get(id);
 	if (exact) return accepts(exact) ? exact : undefined;
+	const role = settings ? resolveExplicitModelRole(id, settings) : undefined;
+	if (settings && role) {
+		return resolveRoleChain(role, settings, index.models).find(({ model }) => accepts(model))?.model;
+	}
 	for (const tier of index.bare.get(id) ?? []) {
 		const admitted = tier.filter(accepts);
 		if (admitted.length > 0) return admitted.find(model => model.api === options?.api) ?? admitted[0];
@@ -446,7 +460,8 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		bearerTokens: gatewayToken ? [gatewayToken] : [],
 		trustProxyHeaders: flags.trustProxyHeaders,
 		version: VERSION,
-		resolveModel: (id, options) => resolveGatewayModel(id, index, options),
+		// `@role` ids read `modelRoles` / `retry.fallbackChains` from `settings` per request.
+		resolveModel: (id, options) => resolveGatewayModel(id, index, options, settings),
 		listModels: () => index.qualified.values(),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
