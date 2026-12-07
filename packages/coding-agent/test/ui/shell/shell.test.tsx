@@ -20,6 +20,7 @@ function attachedTranscript() {
 		contentInHistory: () => false,
 		replayHistory: () => replays++,
 		redescribe: () => {},
+		renew: () => {},
 	});
 	return { transcript, retired, replays: () => replays };
 }
