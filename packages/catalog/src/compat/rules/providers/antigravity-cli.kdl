@@ -10,16 +10,14 @@ provider "antigravity-cli" {
 	preserves-max-output-tokens #false
 	// agy executes its control tools internally alongside the IDE MCP tools.
 	requires-native-tools #true
-	// Every row carries a zero rate card because plan quota covers the request,
-	// so an undeclared zero would render as `free` pricing. These models are
-	// included in the signed-in plan instead.
-	pricing-status "included"
 
 	// The roster `agy acp` 1.5.12 advertises in `session/new` config options
 	// (orchestrators omitted: they drive agy's own subagents, which this
 	// transport replaces). Context windows are the `usage_update.size` agy
 	// reports after `session/set_config_option`; output caps are the
-	// `maxOutputTokens` agy sends upstream. Plan usage, so no token price.
+	// `maxOutputTokens` agy sends upstream. Plan quota covers the request;
+	// seeded at $0 so `pricing-peer` mirrors each model's API list price at
+	// build time.
 	seed api="antigravity-acp" base-url="https://antigravity.google" bundle="always" {
 		model "gemini-4-carbon" name="Gemini 4 Carbon" {
 			reasoning #true

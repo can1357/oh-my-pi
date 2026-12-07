@@ -216,6 +216,53 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expectOpen();
 		expect(h.mode.hookInput).toBeUndefined();
 	});
+
+	it("stops interactive UI before shell.stop() and flushes before postmortem.quit", async () => {
+		h.mode.isInitialized = true;
+		h.mode.setWorkingMessage("working...");
+		let shellStopSettled = false;
+		const stopEntered = Promise.withResolvers<void>();
+		const stopGate = Promise.withResolvers<void>();
+		const replaySpy = vi.spyOn(h.mode.shell.host!, "replayHistory");
+		const origHostStop = h.mode.shell.host!.stop.bind(h.mode.shell.host!);
+		vi.spyOn(h.mode.shell.host!, "stop").mockImplementationOnce(async () => {
+			stopEntered.resolve();
+			await stopGate.promise;
+			await origHostStop();
+			shellStopSettled = true;
+		});
+
+		const quitting = h.mode.shutdown();
+		await stopEntered.promise;
+		expect(h.mode.isInitialized).toBe(false);
+		await Promise.resolve();
+		await Bun.sleep(10);
+		expect(postmortem.quit).not.toHaveBeenCalled();
+
+		stopGate.resolve();
+		await quitting;
+		await quitCalled.promise;
+
+		expect(shellStopSettled).toBe(true);
+		expect(replaySpy).not.toHaveBeenCalled();
+		expectClosed();
+	});
+
+	it("completes shutdown best-effort when shell.stop() rejects", async () => {
+		h.mode.isInitialized = true;
+		const origHostStop = h.mode.shell.host!.stop.bind(h.mode.shell.host!);
+		vi.spyOn(h.mode.shell.host!, "stop").mockImplementationOnce(async () => {
+			await origHostStop();
+			throw new Error("EIO");
+		});
+
+		await h.mode.shutdown();
+		await quitCalled.promise;
+
+		expect(h.mode.isInitialized).toBe(false);
+		expect(h.mode.teardownFailed).toBe(false);
+		expect(postmortem.quit).toHaveBeenCalledWith(0);
+	});
 });
 
 async function createShutdownHost() {
