@@ -122,10 +122,10 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
- * The session path names no file while a writer still holds it open: something
- * outside the session deleted the journal. An append would land in the unlinked
- * inode and vanish once the descriptor closes, so the caller republishes the
- * whole journal instead.
+ * The session path names no file while a writer still holds it open, in the
+ * same directory the writer opened in: something deleted just the journal. An
+ * append would land in the unlinked inode and vanish once the descriptor
+ * closes, so the caller republishes the whole journal instead.
  */
 export class SessionFileMissingError extends Error {
 	readonly path: string;
@@ -336,6 +336,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * last found it naming `#fd`; reset whenever `#fd` changes.
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
+	/**
+	 * By-name identity of the session's directory when the writer opened, to tell
+	 * a deleted journal from a removed tree. Birth time guards against a
+	 * recreated directory reusing the inode number.
+	 */
+	#dirIdentity: { ino: bigint; dev: bigint; birthtimeNs: bigint };
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
@@ -359,6 +365,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
+		const dirStat = fs.statSync(dir, { bigint: true });
+		this.#dirIdentity = { ino: dirStat.ino, dev: dirStat.dev, birthtimeNs: dirStat.birthtimeNs };
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
 			fpath,
@@ -407,17 +415,21 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed. A path
-	 * that names no file was deleted under the descriptor: throws
-	 * {@link SessionFileMissingError} rather than append where no reader sees it.
+	 * interleave, so re-open the live path when its identity changed.
+	 *
+	 * A missing path in the same directory lost just the journal: throws
+	 * {@link SessionFileMissingError} so the caller republishes it. A directory
+	 * that is gone or was recreated (the append lock's gate re-creates it) was
+	 * removed with the session: a session delete takes its artifacts directory,
+	 * subagent journals included, and that stays removed.
 	 *
 	 * Returns the size of the descriptor the next write appends to (the append
 	 * rollback point).
 	 */
 	#reopenIfReplaced(): number {
 		const namesHeld = this.#pathNamesHeld();
-		if (namesHeld === undefined) throw new SessionFileMissingError(this.#fpath);
-		if (namesHeld) return fs.fstatSync(this.#fd).size;
+		if (namesHeld === undefined && this.#directoryKept()) throw new SessionFileMissingError(this.#fpath);
+		if (namesHeld !== false) return fs.fstatSync(this.#fd).size;
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
@@ -434,13 +446,26 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return Number(next.size);
 	}
 
+	/** Whether the session's directory is still the one this writer opened in. */
+	#directoryKept(): boolean {
+		let dir: fs.BigIntStats;
+		try {
+			dir = fs.statSync(path.dirname(this.#fpath), { bigint: true });
+		} catch (err) {
+			if (isEnoent(err)) return false;
+			throw err;
+		}
+		const kept = this.#dirIdentity;
+		return dir.ino === kept.ino && dir.dev === kept.dev && dir.birthtimeNs === kept.birthtimeNs;
+	}
+
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path did not keep the line either: the
-	 * retry reports it through `#reopenIfReplaced`.
+	 * session path names. A vanished path counts as landed: nothing replaced it,
+	 * and the next append reports a deleted journal through `#reopenIfReplaced`.
 	 */
 	#holdsLivePath(): boolean {
-		return this.#pathNamesHeld() === true;
+		return this.#pathNamesHeld() !== false;
 	}
 
 	#recordError(err: unknown): Error {
