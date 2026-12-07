@@ -6,6 +6,10 @@
 
 - Removed the `prompt-cache-lookback` catalog rule and `resolvePromptCacheLookback()`; nothing reads them now that normal turns never rewrite sent messages ([#21974](https://github.com/can1357/oh-my-pi/pull/21974) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
