@@ -762,7 +762,7 @@ export function progressRows(
 	const frozen = live && cx.frozen;
 	const description = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: Seg[] = [];
-	if (progress.retryState && running) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
+	if (progress.retryState && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
 	else if (progress.retryFailure && (status === "failed" || status === "aborted"))
 		statusBadge = [seg(" "), seg(bracket(cx, "rate-limited"), "error")];
 	else if (status === "failed" || status === "aborted") statusBadge = [seg(" "), seg(bracket(cx, status), "error")];
@@ -801,7 +801,7 @@ export function progressRows(
 	lines.push(...routeLine(progress.resolvedModelRoute, cp, maxWidth));
 	lines.push(...taskSection(progress.assignment ?? progress.task, cp, cx.expanded));
 	const hook = seg(cx.glyph("tree.hook"));
-	if (running) {
+	if (running && !frozen) {
 		if (progress.stage)
 			lines.push(truncLine([...cp, seg(replaceTabs(sanitizeText(progress.stage)), "muted")], maxWidth, ""));
 		if (progress.currentTool) {
@@ -825,7 +825,7 @@ export function progressRows(
 			lines.push(line);
 		}
 	}
-	if (progress.retryState && running) {
+	if (progress.retryState && running && !frozen) {
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";

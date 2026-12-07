@@ -1106,6 +1106,8 @@ export interface ToolRenderResultOptions {
 	expanded: boolean;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
+	/** Whether the tool call was cancelled */
+	cancelled?: boolean;
 	/** Current spinner frame index for animated elements (optional) */
 	spinnerFrame?: number;
 }
