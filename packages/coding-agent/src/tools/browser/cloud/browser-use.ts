@@ -3,6 +3,7 @@ import {
 	type CloudBrowserProvider,
 	type CloudSessionRequest,
 	cloudRequest,
+	liveStoredId,
 	optionalString,
 	profileKey,
 	releaseOnFailure,
@@ -10,12 +11,12 @@ import {
 } from "./common";
 
 /**
- * The profile for `browser.cloud.profile`: the id omp recorded, else the profile of that exact name (the list
- * searches names), else a new profile with that name.
+ * The profile for `browser.cloud.profile`: the id omp recorded while it still exists, else the profile of that exact
+ * name (the list searches names), else a new profile with that name.
  */
 async function profileId(request: CloudSessionRequest, profile: string, headers: Record<string, string>) {
 	const key = profileKey("browser-use", profile);
-	const known = await request.profiles.get(key);
+	const known = await liveStoredId(request, "Browser Use", key, id => `/profiles/${id}`, headers);
 	if (known) return known;
 	const listed = await cloudRequest(request, "Browser Use", "GET", `/profiles?query=${encodeURIComponent(profile)}`, {
 		headers,

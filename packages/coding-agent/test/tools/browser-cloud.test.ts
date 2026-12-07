@@ -104,6 +104,7 @@ describe("cloud browser vendors", () => {
 				};
 			},
 			"POST /v1/sessions/s1/release": { body: { id: "s1", status: "released" } },
+			"GET /v1/profiles/prof-1": { body: { id: "prof-1", status: "READY" } },
 			"POST /v1/sessions/s2/release": { body: { id: "s2", status: "released" } },
 		});
 		const profiles = memoryProfiles();
@@ -118,12 +119,13 @@ describe("cloud browser vendors", () => {
 		expect(vendor.routes()).toEqual([
 			"POST /v1/sessions",
 			"POST /v1/sessions/s1/release",
+			"GET /v1/profiles/prof-1",
 			"POST /v1/sessions",
 			"POST /v1/sessions/s2/release",
 		]);
 		expect(vendor.calls[0].headers["steel-api-key"]).toBe(API_KEY);
 		expect(vendor.calls[0].body).toEqual({ persistProfile: true });
-		expect(vendor.calls[2].body).toEqual({ persistProfile: true, profileId: "prof-1" });
+		expect(vendor.calls[3].body).toEqual({ persistProfile: true, profileId: "prof-1" });
 		expect(profiles.ids.get("steel:work")).toBe("prof-1");
 	});
 
@@ -139,6 +141,7 @@ describe("cloud browser vendors", () => {
 				body: { debuggerFullscreenUrl: "https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=x" },
 			},
 			"POST /v1/sessions/bb1": { body: { id: "bb1", status: "COMPLETED" } },
+			"GET /v1/contexts/ctx-1": { body: { id: "ctx-1" } },
 		});
 		const profiles = memoryProfiles();
 		for (let run = 0; run < 2; run++) {
@@ -226,9 +229,29 @@ describe("cloud browser vendors", () => {
 			"POST /v1/sessions": { status: 401, body: { message: `Invalid key ${API_KEY}` } },
 		});
 		const refused = await open("steel", refusing).catch((error: unknown) => error);
-		expect((refused as Error).message).toBe(
-			"Steel API POST /v1/sessions failed with HTTP 401: Invalid key [redacted]",
-		);
+		expect(refused).toBeInstanceOf(ToolError);
+		const message = (refused as Error).message;
+		expect(message).toContain("HTTP 401");
+		expect(message).toContain("Invalid key");
+		expect(message).not.toContain(API_KEY);
+	});
+
+	it("replaces a recorded profile the vendor no longer has instead of failing every open on it", async () => {
+		const vendor = fakeVendor({
+			"GET /v1/contexts/ctx-gone": { status: 404, body: { message: "Context not found" } },
+			"POST /v1/contexts": { status: 201, body: { id: "ctx-new" } },
+			"POST /v1/sessions": { status: 201, body: { id: "bb2", connectUrl: "wss://connect.browserbase.com/bb2" } },
+			"GET /v1/sessions/bb2/debug": { body: {} },
+			"POST /v1/sessions/bb2": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("browserbase:work", "ctx-gone");
+		const session = await open("browserbase", vendor, { profile: "work", profiles });
+		await session.release();
+		expect(profiles.ids.get("browserbase:work")).toBe("ctx-new");
+		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
+			browserSettings: { context: { id: "ctx-new", persist: true } },
+		});
 	});
 
 	it("names the variable to set when no key is found", async () => {

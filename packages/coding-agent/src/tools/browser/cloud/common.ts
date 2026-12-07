@@ -151,6 +151,30 @@ export function profileKey(provider: CloudBrowserProviderId, profile: string): s
 	return `${provider}:${profile}`;
 }
 
+/**
+ * The vendor profile or context id omp recorded for `key`, if the vendor still has it. One deleted in the vendor's
+ * dashboard, or expired (Steel drops a profile unused for 30 days), reads as none, so the caller creates a new one
+ * and records it instead of failing every later open on the dead id.
+ */
+export async function liveStoredId(
+	request: CloudSessionRequest,
+	label: string,
+	key: string,
+	route: (id: string) => string,
+	headers: Record<string, string>,
+): Promise<string | undefined> {
+	const id = await request.profiles.get(key);
+	if (!id) return undefined;
+	try {
+		await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers });
+		return id;
+	} catch (err) {
+		if (!(err instanceof CloudApiError && err.status === 404)) throw err;
+		logger.debug(`The ${label} profile omp recorded is gone; creating a new one`, { key, id });
+		return undefined;
+	}
+}
+
 /** The default store: `browser-cloud-profiles.json` in omp's agent directory. */
 export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-profiles.json")): CloudProfileStore {
 	const read = async (): Promise<Record<string, string>> => {

@@ -5,6 +5,7 @@ import {
 	type CloudBrowserProvider,
 	type CloudSessionRequest,
 	cloudRequest,
+	liveStoredId,
 	optionalString,
 	profileKey,
 	releaseOnFailure,
@@ -12,8 +13,8 @@ import {
 } from "./common";
 
 /**
- * The context for `browser.cloud.profile`: the one omp created for it before, else a new context named after it.
- * Browserbase can create a context by name but not look one up by name, so omp keeps the id.
+ * The context for `browser.cloud.profile`: the one omp created for it before while it still exists, else a new
+ * context named after it. Browserbase can create a context by name but not look one up by name, so omp keeps the id.
  */
 async function contextId(
 	request: CloudSessionRequest,
@@ -22,7 +23,7 @@ async function contextId(
 	projectId: string | undefined,
 ): Promise<string> {
 	const key = profileKey("browserbase", profile);
-	const known = await request.profiles.get(key);
+	const known = await liveStoredId(request, "Browserbase", key, id => `/v1/contexts/${id}`, headers);
 	if (known) return known;
 	let created: unknown;
 	try {

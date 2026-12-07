@@ -1,6 +1,7 @@
 import {
 	type CloudBrowserProvider,
 	cloudRequest,
+	liveStoredId,
 	optionalString,
 	profileKey,
 	releaseOnFailure,
@@ -23,7 +24,9 @@ export const steelProvider: CloudBrowserProvider = {
 	async create(request) {
 		const headers = { "steel-api-key": request.apiKey };
 		const key = request.profile ? profileKey("steel", request.profile) : undefined;
-		const profileId = key ? await request.profiles.get(key) : undefined;
+		const profileId = key
+			? await liveStoredId(request, "Steel", key, id => `/v1/profiles/${id}`, headers)
+			: undefined;
 		const body: Record<string, unknown> = {};
 		if (key) {
 			body.persistProfile = true;
