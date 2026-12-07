@@ -140,6 +140,10 @@ import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import {
+	isBuiltinSystemPromptTemplateSpecifier,
+	requireBuiltinSystemPromptTemplate,
+} from "./prompts/system/builtin-templates";
+import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,
 	loadSystemPromptTemplateFile,
@@ -1523,14 +1527,19 @@ export async function buildSessionOptions(
 		throw new Error("--system-prompt and --system-prompt-template cannot be combined");
 	}
 	const cwd = options.cwd;
+	// `builtin:<name>` selects a bundled preset before any file read; an unknown name fails here, before startup.
+	const presetTemplate =
+		parsed.systemPromptTemplate !== undefined && isBuiltinSystemPromptTemplateSpecifier(parsed.systemPromptTemplate)
+			? requireBuiltinSystemPromptTemplate(parsed.systemPromptTemplate).content
+			: undefined;
 	const discoveredOverride =
 		parsed.systemPrompt === undefined && parsed.systemPromptTemplate === undefined
 			? await discoverSystemPromptOverride(cwd)
 			: undefined;
 	const systemPromptSource =
 		parsed.systemPrompt ?? (discoveredOverride?.kind === "text" ? discoveredOverride.path : undefined);
-	const templatePath =
-		parsed.systemPromptTemplate ?? (discoveredOverride?.kind === "template" ? discoveredOverride.path : undefined);
+	// Any other value is a strict file path whose contents stay raw template text, even when they read `builtin:…`.
+	const templatePath = presetTemplate === undefined ? parsed.systemPromptTemplate : undefined;
 	const appendPromptSource =
 		parsed.appendSystemPrompt ??
 		findConfigFile("APPEND_SYSTEM.md", { user: false }) ??
@@ -1543,12 +1552,12 @@ export async function buildSessionOptions(
 				: resolvePromptInput(systemPromptSource, "system prompt"),
 			resolvePromptInput(appendPromptSource, "append system prompt", { expandAtImports: true }),
 			resolvePromptInput(titleSystemPromptSource, "title system prompt"),
-			// Discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
-			discoveredOverride?.kind === "template" && parsed.systemPromptTemplate === undefined
-				? Promise.resolve(discoveredOverride.content)
-				: templatePath === undefined
-					? Promise.resolve(undefined)
-					: loadSystemPromptTemplateFile(templatePath),
+			// Presets resolve above and discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
+			templatePath === undefined
+				? Promise.resolve(
+						presetTemplate ?? (discoveredOverride?.kind === "template" ? discoveredOverride.content : undefined),
+					)
+				: loadSystemPromptTemplateFile(templatePath),
 		]);
 
 	if (sessionManager) options.sessionManager = sessionManager;

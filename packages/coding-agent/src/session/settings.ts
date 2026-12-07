@@ -26,6 +26,11 @@ import {
 	TINY_MODEL_DTYPE_SETTING_VALUES,
 } from "../tiny/dtype";
 import { DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS, MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
+import {
+	formatBuiltinSystemPromptTemplateChoices,
+	isBuiltinSystemPromptTemplateSpecifier,
+	resolveBuiltinSystemPromptTemplate,
+} from "../prompts/system/builtin-templates";
 import { compileModelPatterns } from "../utils/model-patterns";
 import { DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -498,16 +503,20 @@ function isUserTemplatePath(templatePath: unknown): templatePath is string {
 /**
  * `systemPromptTemplates` entries, unchanged.
  *
- * @throws Error naming every blank model pattern (use SYSTEM.md / APPEND_SYSTEM.md for all models)
- * and every pattern whose template path is not absolute or `~/`-relative.
+ * @throws Error naming every blank model pattern (use SYSTEM.md / APPEND_SYSTEM.md for all models),
+ * every pattern whose template path is not absolute or `~/`-relative, and every unknown `builtin:` name.
  */
 export function validateSystemPromptTemplates(value: unknown): Record<string, string> {
 	if (!isRecord(value)) return EMPTY_STRING_RECORD;
 	const blankPatterns: string[] = [];
 	const invalidPaths: string[] = [];
+	const unknownBuiltins: string[] = [];
 	for (const pattern in value) {
+		const template = value[pattern];
 		if (!pattern.trim()) blankPatterns.push(JSON.stringify(pattern));
-		else if (!isUserTemplatePath(value[pattern])) invalidPaths.push(pattern);
+		else if (typeof template === "string" && isBuiltinSystemPromptTemplateSpecifier(template)) {
+			if (!resolveBuiltinSystemPromptTemplate(template)) unknownBuiltins.push(`${pattern} (${template})`);
+		} else if (!isUserTemplatePath(template)) invalidPaths.push(pattern);
 	}
 	const problems: string[] = [];
 	if (blankPatterns.length > 0) {
@@ -518,13 +527,19 @@ export function validateSystemPromptTemplates(value: unknown): Record<string, st
 	if (invalidPaths.length > 0) {
 		problems.push(`template paths must be absolute or start with ~/: ${invalidPaths.join(", ")}`);
 	}
+	if (unknownBuiltins.length > 0) {
+		problems.push(
+			`unknown builtin templates (valid: ${formatBuiltinSystemPromptTemplateChoices()}): ${unknownBuiltins.join(", ")}`,
+		);
+	}
 	if (problems.length > 0) throw new Error(`systemPromptTemplates ${problems.join("; ")}`);
 	return value as Record<string, string>;
 }
 
 /**
- * Per-model system prompt: model-selector substring (case-insensitive) → template path. Config-file only.
- * Templates should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md.
+ * Per-model system prompt: model-selector substring (case-insensitive) → template path, or
+ * `builtin:<name>` for a bundled template (`builtin:minimal`, alias `builtin:freehand`). Config-file only.
+ * Template files should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md.
  */
 export const cfgSystemPromptTemplates = register({
 	id: "systemPromptTemplates",
