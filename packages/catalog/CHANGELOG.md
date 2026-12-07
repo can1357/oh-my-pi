@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `minimax` web-search grounding for MiniMax Token Plan models (`minimax-code`, `minimax-code-cn`) ([#22107](https://github.com/can1357/oh-my-pi/pull/22107) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

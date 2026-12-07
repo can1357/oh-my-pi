@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import type { Api, ModelSpec, WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -33,5 +34,29 @@ describe("hosted web search follows model lineage and transport", () => {
 	it("replaces a retired Anthropic proxy search target with the lineage target", () => {
 		const model = proxy("claude-opus-4-5", "anthropic-messages", { webSearchModel: "claude-3-5-haiku" });
 		expect(model.webSearchModel).toBe("claude-haiku-4-5");
+	});
+
+	// Token Plan and PAYG share model ids; only the plan key reaches `/v1/coding_plan/search`.
+	it.each<[string, WebSearchGrounding | undefined]>([
+		["minimax-code", "minimax"],
+		["minimax-code-cn", "minimax"],
+		["minimax", undefined],
+		["minimax-cn", undefined],
+	])("MiniMax-M4 on %s grants %p", (provider, grounding) => {
+		expect(buildModel(spec("anthropic-messages", provider, "MiniMax-M4")).webSearch).toBe(grounding);
+	});
+});
+
+describe("bundled MiniMax rows", () => {
+	// The plan/PAYG boundary on the shipped catalog: only Token Plan rows reach `/v1/coding_plan/search`.
+	it.each<[string, WebSearchGrounding | undefined]>([
+		["minimax-code", "minimax"],
+		["minimax-code-cn", "minimax"],
+		["minimax", undefined],
+		["minimax-cn", undefined],
+	])("every bundled %s row grounds as %p", (provider, grounding) => {
+		const rows = getBundledModels(provider);
+		expect(rows.length).toBeGreaterThan(0);
+		expect(new Set(rows.map(model => model.webSearch))).toEqual(new Set([grounding]));
 	});
 });
