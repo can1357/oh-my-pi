@@ -56,6 +56,7 @@ import {
 	type ServiceTierInheritSettingValue,
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
+import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
@@ -189,6 +190,7 @@ import {
 import {
 	cfgTierSubagent,
 	cfgTiers,
+	cfgProvidersCacheRetention,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
 	cfgPrewalkAutoTarget,
@@ -676,6 +678,8 @@ export interface ExecutorOptions {
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
 	compactionThresholdOverride?: CompactionThresholdPair;
+	/** Exact-name `task.agentCacheRetentionOverrides` entry selected by dispatch. */
+	cacheRetentionOverride?: CacheRetentionSettingValue;
 	/** Exact-name `task.agentAccountPools` entry selected by dispatch; see `CreateAgentSessionOptions.oauthAccountPools`. */
 	oauthAccountPools?: OAuthAccountPools;
 	/** Override local:// protocol options so subagent shares parent's local:// root */
@@ -1380,9 +1384,24 @@ export interface RootCompactionThresholds extends CompactionThresholdPair {
 	modelThresholdsEnabled: boolean;
 }
 
-/** Settings from {@link createSubagentSettings}, tagged with its chain's root compaction thresholds. */
+/**
+ * `providers.cacheRetention` of the root settings a subagent chain started
+ * from. A `task.agentCacheRetentionOverrides` entry applies only to the agent
+ * it names; that agent's own children resolve against this root value.
+ */
+const kRootCacheRetention = Symbol("task.rootCacheRetention");
+
+/** Settings from {@link createSubagentSettings}, tagged with its chain's root compaction thresholds and cache retention. */
 interface SubagentChainSettings extends Settings {
 	[kRootCompactionThresholds]?: RootCompactionThresholds;
+	[kRootCacheRetention]?: CacheRetentionSettingValue;
+}
+
+/** Settings overrides applying an exact-name prompt-cache retention entry to one subagent. */
+export function cacheRetentionSettings(
+	retention: CacheRetentionSettingValue | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+	return retention === undefined ? undefined : { "providers.cacheRetention": retention };
 }
 
 /**
@@ -1438,6 +1457,9 @@ export function createSubagentSettings(
 		thresholdTokens: cfgCompactionThresholdTokens.get(baseSettings),
 		modelThresholdsEnabled: cfgCompactionModelThresholdsEnabled.get(baseSettings),
 	};
+	// Same rule for a parent subagent's own cache retention entry.
+	const inheritedRootCacheRetention = baseSettings[kRootCacheRetention];
+	const rootCacheRetention = inheritedRootCacheRetention ?? cfgProvidersCacheRetention.get(baseSettings);
 	// Every other setting reads through to the parent live; writes on the overlay stay local.
 	const subagentSettings: SubagentChainSettings = baseSettings.overlay(
 		{
@@ -1446,6 +1468,7 @@ export function createSubagentSettings(
 				"compaction.thresholdTokens": inheritedRootThresholds.thresholdTokens,
 				"compaction.modelThresholdsEnabled": inheritedRootThresholds.modelThresholdsEnabled,
 			}),
+			...cacheRetentionSettings(inheritedRootCacheRetention),
 			// A subagent's thinking level is chosen at spawn (agent definition, `effort`, or this
 			// snapshot of the parent default); a later parent default edit must not re-steer it.
 			defaultThinkingLevel: cfgDefaultThinkingLevel.get(baseSettings),
@@ -1480,6 +1503,7 @@ export function createSubagentSettings(
 		{ derived: true },
 	);
 	subagentSettings[kRootCompactionThresholds] = rootThresholds;
+	subagentSettings[kRootCacheRetention] = rootCacheRetention;
 	return subagentSettings;
 }
 
@@ -5406,6 +5430,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		settings,
 		{
 			...compactionThresholdSettings(options.compactionThresholdOverride),
+			...cacheRetentionSettings(options.cacheRetentionOverride),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
@@ -6178,6 +6203,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
+				cacheRetention: options.cacheRetentionOverride,
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
