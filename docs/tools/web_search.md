@@ -20,6 +20,7 @@
    - `packages/coding-agent/src/web/search/providers/deepseek.ts` — DeepSeek Search API adapter.
    - `packages/coding-agent/src/web/search/providers/codex.ts` — OpenAI Codex SSE adapter.
    - `packages/coding-agent/src/web/search/providers/openai.ts` — billed OpenAI API Responses adapter, separate from Codex OAuth.
+   - `packages/coding-agent/src/web/search/providers/minimax.ts`: MiniMax Token Plan search grounding.
    - `packages/coding-agent/src/web/search/providers/openrouter.ts` — chat-completions grounding through OpenRouter's web plugin.
    - `packages/coding-agent/src/web/search/providers/duckduckgo.ts` — DuckDuckGo HTML frontend scraper.
    - `packages/coding-agent/src/web/search/providers/ecosia.ts` — Ecosia browser-backed scraper.
@@ -181,6 +182,10 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
+   - **MiniMax** — `packages/coding-agent/src/web/search/providers/minimax.ts`
+      - Availability: credentials for the selected `minimax-code` / `minimax-code-cn` model (Token Plan key).
+      - Querying: POST `<model base origin>/v1/coding_plan/search` with `{ q }`, the API behind MiniMax's official Token Plan MCP `web_search` tool. Directives are re-emitted Google-style. A non-zero `base_resp.status_code` on HTTP 200 is an error (1004/2049 as 401, 1008 as 402, 1002 as 429).
+      - `organic[]` becomes sources (`link`, `snippet`, `date`), `related_searches` become related questions; `num_search_results ?? limit` caps sources locally.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.
       - Querying: POSTs the Responses API with the selected `web` candidate's model id, `tools: [{ type: "web_search", ... }, { type: "x_search", ... }]`, and reasoning effort `low`; Grok decides per query whether to search the web, X posts, or both. A custom model-registry endpoint is supported, but official xAI OAuth credentials are refused for custom endpoints.

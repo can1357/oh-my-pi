@@ -3,6 +3,8 @@
 provider "minimax-code" priority=1 {
 	default-model "MiniMax-M4"
 	env "MINIMAX_CODE_API_KEY"
+	// Token Plan web search (`/v1/coding_plan/search`) on the plan key.
+	web-search "minimax"
 
 	// MiniMax-M4 (2026-12-03): included on Token Plan and M Plan; seeded at
 	// $0 so `pricing-peer` mirrors `minimax`'s PAYG list price at build time.
