@@ -21,7 +21,7 @@ import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
@@ -73,6 +73,13 @@ import {
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
 import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
+import {
+	changedPathsBetween,
+	describeWorkspaceUndo,
+	formatWorkspaceRestoreConfirmation,
+	SnapshotConflictError,
+	type WorkspaceRestoreResult,
+} from "../../session/workspace-snapshots";
 import {
 	codexUsagePlan,
 	formatActiveAccountLabel,
@@ -2289,6 +2296,70 @@ export class CommandController {
 		this.ctx.statusLine.refresh();
 		this.ctx.shell.host?.replayHistory();
 		this.ctx.showStatus(formatShakeSummary(result));
+	}
+
+	/**
+	 * TUI handler for `/undo`: restore workspace files to before the latest completed turn on the
+	 * active branch that changed them. Unless `force`, it first plans the restore and asks: a turn's
+	 * snapshots cannot tell the agent's edits from someone else's made during the turn, so the user
+	 * confirms exactly which files get overwritten or deleted before anything on disk changes.
+	 */
+	async handleUndoCommand(force = false): Promise<void> {
+		const snapshots = this.ctx.session.workspaceSnapshots;
+		const activeEntryIds = new Set(this.ctx.sessionManager.getBranch().map(entry => entry.id));
+		let result: WorkspaceRestoreResult;
+		try {
+			const turn = await snapshots.findLatestRestorableTurn(activeEntryIds);
+			if (!turn) {
+				this.ctx.showStatus("Nothing to undo (no earlier turn changed workspace files).");
+				return;
+			}
+			const turnPaths = new Set(changedPathsBetween(turn.checkpoint, turn.baseline));
+			if (force) {
+				result = await snapshots.restoreTo(turn.checkpoint.id, {
+					force: true,
+					paths: turnPaths,
+					baselineId: turn.baseline.id,
+				});
+			} else {
+				const plan = await snapshots.planRestore(turn.checkpoint.id, {
+					paths: turnPaths,
+					baselineId: turn.baseline.id,
+				});
+				if (plan.restored.length === 0 && plan.deleted.length === 0 && plan.skipped.length === 0) {
+					this.ctx.showStatus("Nothing to undo: workspace files already match the last turn's snapshot");
+					return;
+				}
+				const confirm = await this.ctx.showHookSelector(
+					formatWorkspaceRestoreConfirmation("Undo last turn", plan),
+					["Confirm", "Cancel"],
+				);
+				if (confirm !== "Confirm") {
+					this.ctx.showStatus(
+						plan.conflicts.length > 0 ? "Undo cancelled (conflicting external edits kept)" : "Undo cancelled",
+					);
+					return;
+				}
+				try {
+					result = await snapshots.restoreTo(turn.checkpoint.id, { approvedPlan: plan });
+				} catch (error) {
+					if (error instanceof SnapshotConflictError) {
+						this.ctx.showWarning(
+							`Undo aborted because files changed during confirmation (${error.conflicts.join(", ")}); run /undo again to review the updated plan`,
+						);
+						return;
+					}
+					throw error;
+				}
+			}
+		} catch (error) {
+			this.ctx.showError(`Undo failed: ${errorMessage(error)}`);
+			return;
+		}
+		this.ctx.statusLine.refreshVcs();
+		const { message, partial } = describeWorkspaceUndo(result);
+		if (partial) this.ctx.showWarning(message);
+		else this.ctx.showStatus(message);
 	}
 
 	async executeCompaction(

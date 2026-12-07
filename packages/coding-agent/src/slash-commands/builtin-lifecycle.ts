@@ -22,6 +22,7 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
+import { describeWorkspaceUndo } from "../session/workspace-snapshots";
 import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
@@ -522,6 +523,34 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const mode = parseShakeMode(command.args);
 			if (typeof mode === "string") await ctx.handleShakeCommand(mode);
 			else ctx.showWarning(mode.error);
+		}),
+	},
+	{
+		name: "undo",
+		icon: "history",
+		description: "Restore workspace files from the last turn's snapshot",
+		acpDescription: "Restore workspace files from the last turn's snapshot",
+		inlineHint: "[--force]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const trimmed = command.args.trim();
+			if (trimmed !== "" && trimmed !== "--force") {
+				return usage("Usage: /undo [--force]", runtime);
+			}
+			const outcome = await runtime.session.undoLastWorkspaceTurn({ force: trimmed === "--force" });
+			if (!outcome) {
+				await runtime.output("Nothing to undo (no earlier turn changed workspace files).");
+				return;
+			}
+			await runtime.output(`${describeWorkspaceUndo(outcome.result).message}.`);
+		},
+		handleTui: clearThen(async (ctx, command) => {
+			const trimmed = command.args.trim();
+			if (trimmed !== "" && trimmed !== "--force") {
+				ctx.showWarning("Usage: /undo [--force]");
+				return;
+			}
+			await ctx.handleUndoCommand(trimmed === "--force");
 		}),
 	},
 	{

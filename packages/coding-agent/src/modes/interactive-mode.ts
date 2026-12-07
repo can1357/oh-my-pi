@@ -7400,6 +7400,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleShakeCommand(mode);
 	}
 
+	handleUndoCommand(force?: boolean): Promise<void> {
+		return this.#commandController.handleUndoCommand(force);
+	}
+
 	executeCompaction(
 		customInstructionsOrOptions?: string | CompactOptions,
 		isAuto?: boolean,
