@@ -200,16 +200,16 @@ describe("restoreTurnMeterState", () => {
 		};
 	}
 
-	it("returns zero turns and undefined start for empty or config-only branches", () => {
-		expect(restoreTurnMeterState([])).toEqual({ turn: 0, startedAtMs: undefined });
+	it("returns zero turns and zero elapsed time for empty or config-only branches", () => {
+		expect(restoreTurnMeterState([])).toEqual({ turn: 0, elapsedMs: 0 });
 		const configOnly: SessionEntry[] = [
 			{ type: "model_change", id: "m1", parentId: null, timestamp: iso(BASE_MS), model: "anthropic/claude" },
 			{ type: "thinking_level_change", id: "t1", parentId: "m1", timestamp: iso(BASE_MS), thinkingLevel: "high" },
 		];
-		expect(restoreTurnMeterState(configOnly)).toEqual({ turn: 0, startedAtMs: undefined });
+		expect(restoreTurnMeterState(configOnly)).toEqual({ turn: 0, elapsedMs: 0 });
 	});
 
-	it("recovers latest persisted meter turn and exact work-start timestamp across final stop turns and compaction", () => {
+	it("recovers latest persisted meter turn and active elapsed time across final stop turns and compaction", () => {
 		const entries: SessionEntry[] = [
 			userEntry("u1", BASE_MS + 2_000),
 			assistantEntry("a1", BASE_MS + 5_000, "toolUse"),
@@ -223,13 +223,13 @@ describe("restoreTurnMeterState", () => {
 		// Final text answer does not advance the tool-turn meter; compaction keeps prior work state.
 		expect(restoreTurnMeterState(entries)).toEqual({
 			turn: 2,
-			startedAtMs: BASE_MS,
+			elapsedMs: 15_000,
 		});
 
-		// Rewinding to turn 1 restores turn 1 and its start timestamp.
+		// Rewinding to turn 1 restores turn 1 and its elapsed time.
 		expect(restoreTurnMeterState(entries.slice(0, 3))).toEqual({
 			turn: 1,
-			startedAtMs: BASE_MS,
+			elapsedMs: 6_000,
 		});
 	});
 
@@ -240,7 +240,7 @@ describe("restoreTurnMeterState", () => {
 			meterEntry("m1", BASE_MS + 2_000, 4, 20_000),
 			resetEntry("r1", BASE_MS + 50_000),
 		];
-		expect(restoreTurnMeterState(preReset)).toEqual({ turn: 0, startedAtMs: undefined });
+		expect(restoreTurnMeterState(preReset)).toEqual({ turn: 0, elapsedMs: 0 });
 
 		const postReset: SessionEntry[] = [
 			...preReset,
@@ -250,7 +250,7 @@ describe("restoreTurnMeterState", () => {
 		];
 		expect(restoreTurnMeterState(postReset)).toEqual({
 			turn: 1,
-			startedAtMs: BASE_MS + 60_000,
+			elapsedMs: 5_000,
 		});
 	});
 
@@ -278,7 +278,7 @@ describe("restoreTurnMeterState", () => {
 		];
 		expect(restoreTurnMeterState(noMeters)).toEqual({
 			turn: 2,
-			startedAtMs: BASE_MS + 1_000,
+			elapsedMs: 0,
 		});
 
 		// Trailing un-metered paired tool turn (even with stopReason: "stop") advances persisted meter turn.
@@ -290,7 +290,18 @@ describe("restoreTurnMeterState", () => {
 		];
 		expect(restoreTurnMeterState(withTrailing)).toEqual({
 			turn: 4,
-			startedAtMs: BASE_MS,
+			elapsedMs: 10_000,
 		});
+	});
+
+	it("restores the persisted active time however long the session sat idle", () => {
+		const hourMs = 3_600_000;
+		const entries: SessionEntry[] = [
+			userEntry("u1", BASE_MS),
+			meterEntry("m1", BASE_MS + 120_000, 3, 120_000),
+			// Resumed the next morning.
+			userEntry("u2", BASE_MS + 16 * hourMs),
+		];
+		expect(restoreTurnMeterState(entries)).toEqual({ turn: 3, elapsedMs: 120_000 });
 	});
 });

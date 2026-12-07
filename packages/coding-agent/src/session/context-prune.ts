@@ -25,12 +25,12 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import { base64ImageSize } from "@oh-my-pi/pi-agent-core/image-tokens";
 import type { AssistantMessage, ImageContent, Model, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
-import { isInvalidThinkingSignatureError } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { spillUrl, truncate } from "@oh-my-pi/pi-utils";
 import {
 	type BashExecutionMessage,
+	type BranchSummaryMessage,
+	type CompactionSummaryMessage,
 	type FileMentionMessage,
 	isEmptyErrorTurn,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -175,7 +175,6 @@ export interface ElideToolResultsInEntriesResult {
 export interface PruneImagesResult {
 	removed: number;
 	tokensFreed: number;
-	rollback?: PruneRollbackSnapshot;
 }
 
 export interface ElideToolResultsResult {
@@ -183,7 +182,6 @@ export interface ElideToolResultsResult {
 	tokensFreed: number;
 	artifactId?: string;
 	skippedIds: string[];
-	rollback?: PruneRollbackSnapshot;
 }
 
 export interface ShakeContextResult {
@@ -191,13 +189,13 @@ export interface ShakeContextResult {
 	blocksDropped: number;
 	tokensFreed: number;
 	artifactId?: string;
-	rollback?: PruneRollbackSnapshot;
 }
 
 /**
  * What the `prune_context` tool needs from the session: the active branch's
  * inspection plus the three mutations, each persisted (artifact offload,
- * `rewriteEntries()`, history replay) and returning its rollback snapshot.
+ * `rewriteEntries()`, history replay) with its rollback snapshot pending until
+ * a provider response accepts the pruned history.
  */
 export interface PruneContextHost {
 	inspectContext(limit?: number): ContextPruneInspection;
@@ -267,8 +265,8 @@ function isContextEntry(entry: SessionEntry): entry is SessionMessageEntry | Cus
 		);
 	}
 	if (entry.type !== "message") return false;
-	const message = entry.message as AgentMessage & { excludeFromContext?: boolean };
-	if (message.excludeFromContext === true) return false;
+	const message = entry.message;
+	if ("excludeFromContext" in message && message.excludeFromContext === true) return false;
 	if (message.role === "assistant" && (message.retryRecovery || isEmptyErrorTurn(message))) return false;
 	return true;
 }
@@ -396,16 +394,29 @@ function hasSignedThinking(entry: SessionEntry): boolean {
 	);
 }
 
-function canCarryHistoryRewriteAt(entry: SessionEntry): entry is SessionMessageEntry | CustomMessageEntry {
-	if (!isContextEntry(entry)) return false;
-	if (entry.type === "message") return entry.message.role !== "assistant";
-	return true;
+/** Context messages whose `historyRewriteAt` marker reaches the converted prompt (see `convertToLlm`). */
+type HistoryRewriteCarrierMessage = Exclude<
+	AgentMessage,
+	AssistantMessage | BranchSummaryMessage | CompactionSummaryMessage
+>;
+
+/** Context entries that can record a prefix-bound history rewrite without touching assistant turns. */
+type HistoryRewriteCarrierEntry =
+	| (SessionMessageEntry & { message: HistoryRewriteCarrierMessage })
+	| CustomMessageEntry;
+
+function isHistoryRewriteCarrierMessage(message: AgentMessage): message is HistoryRewriteCarrierMessage {
+	return message.role !== "assistant" && message.role !== "branchSummary" && message.role !== "compactionSummary";
 }
 
-function stampEntryHistoryRewriteAt(entry: SessionMessageEntry | CustomMessageEntry, rewriteAt: number): void {
+function canCarryHistoryRewriteAt(entry: SessionEntry): entry is HistoryRewriteCarrierEntry {
+	if (!isContextEntry(entry)) return false;
+	return entry.type === "custom_message" || isHistoryRewriteCarrierMessage(entry.message);
+}
+
+function stampEntryHistoryRewriteAt(entry: HistoryRewriteCarrierEntry, rewriteAt: number): void {
 	if (entry.type === "message") {
-		const target = entry.message as AgentMessage & { historyRewriteAt?: number };
-		target.historyRewriteAt = Math.max(target.historyRewriteAt ?? rewriteAt, rewriteAt);
+		entry.message.historyRewriteAt = Math.max(entry.message.historyRewriteAt ?? rewriteAt, rewriteAt);
 		invalidateMessageCache(entry.message);
 		return;
 	}
@@ -566,85 +577,6 @@ export function restorePruneRollbackSnapshot(snapshot: PruneRollbackSnapshot): n
 	return restored.length;
 }
 
-const AUTH_OR_RATE_LIMIT_RE =
-	/\b(?:unauthorized|unauthenticated|forbidden|authentication(?:[ _-]?error)?|authorization(?:[ _-]?error)?|invalid[ _-]?api[ _-]?key|permission[ _-]?denied|access[ _-]?denied|rate[ _-]?limit|too[ _-]?many[ _-]?requests|usage[ _-]?limit|resource[ _-]?exhausted|quota|overloaded)\b/i;
-const SERVER_ERROR_RE =
-	/\b(?:internal[ _-]?server[ _-]?error|bad[ _-]?gateway|service[ _-]?unavailable|gateway[ _-]?timeout)\b/i;
-const TOKEN_CONTEXT_OVERFLOW_RE =
-	/(?:context[ _-]?(?:length|window)|maximum context|prompt is too long|too many tokens|token[ _-]?limit|tokens?[^\n]{0,40}(?:exceed|maximum|limit)|(?:exceed|maximum|limit)[^\n]{0,40}tokens?)/i;
-const THINKING_VALIDATION_RE =
-	/(?:thinking|redacted_thinking|signature)[^\n]{0,100}(?:invalid|required|missing|unsupported|not supported|not permitted|must|should|expected|cannot|modified|unrecognized|unexpected|unknown|extra|disallowed)|(?:invalid|required|missing|unsupported|not supported|not permitted|must|should|expected|cannot|modified|unrecognized|unexpected|unknown|extra|disallowed)[^\n]{0,100}(?:thinking|redacted_thinking|signature)/i;
-const EFFORT_VALIDATION_RE =
-	/\b(?:reasoning[ _.]?effort|reasoning value|effort)\b[^\n]{0,80}\b(?:invalid|unsupported|not supported|not permitted|must be|expected|unknown|unexpected|unrecognized|allowed)\b|\b(?:invalid|unsupported|not supported|not permitted|must be|expected|unknown|unexpected|unrecognized|allowed)\b[^\n]{0,80}\b(?:reasoning[ _.]?effort|reasoning value|effort)\b/i;
-const REASONING_VALIDATION_RE =
-	/\breasoning\b[^\n]{0,60}\b(?:invalid|unsupported|not supported|required|must|expected|unrecognized|unknown)\b|\b(?:invalid|unsupported|not supported|required|must|expected|unrecognized|unknown)\b[^\n]{0,60}\breasoning\b/i;
-const TOOL_DEFINITION_OR_SCHEMA_ERROR_RE =
-	/\b(?:tools?(?:\.\d+|\[\d+\])|functions?(?:\.\d+|\[\d+\])|function_declarations(?:\.\d+|\[\d+\])?|input_schema|json[ _-]?schema|structured[ _-]?outputs?|response_format|tool_choice|tool[ _-]?(?:definition|schema|declaration|specification|parameter)s?|function[ _-]?(?:definition|schema|declaration|parameter)s?)\b|\b(?:tools|functions)\s*:\s*(?:too\s+many|exceed|must\s+be|invalid|tool\s+names?\b|duplicate|array)|\b(?:tool|function)\s+names?\b[^\n]{0,40}\b(?:must\s+(?:be\s+unique|match)|invalid|duplicate|too\s+long|exceed)\b|\b(?:invalid|malformed|unsupported|duplicate)\s+(?:schema|tool\s+name|function\s+name|tools\b|functions\b|tool(?!\s+(?:message|result|call|role|use))\b|function(?!\s+call)\b)|\b(?:schema|parameters)\b[^\n]{0,60}\b(?:invalid|malformed|unsupported|must\s+be|required|missing|expected|strict)\b/i;
-const BAD_REQUEST_MARKER_RE = /\b(?:bad[ -]request|invalid_request_error|unprocessable(?:\s+entity)?)\b/i;
-const MESSAGE_STRUCTURE_RE =
-	/\bmessages?(?:\.\d+|\b)[^\n]{0,100}\b(?:invalid|required|unexpected|must|missing|malformed|not supported|tool_use|tool_result|role|content)\b|\b(?:tool_use|tool_result|tool_call)\b[^\n]{0,100}\b(?:without|missing|invalid|unexpected|must|required)\b|\broles?\b[^\n]{0,60}\b(?:alternate|invalid|must)\b/i;
-const STATUS_TEXT_PATTERNS = [
-	/^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?([1-5]\d{2})\b/i,
-	/\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _]code)?|error(?:\s+code)?|code|returned|responded with|failed with)\s*[:#]?\s*([1-5]\d{2})\b/i,
-] as const;
-
-/** HTTP status of a failed request: structured fields first, then the error text. */
-function readProviderStatus(message: AssistantMessage): number | undefined {
-	if (typeof message.errorStatus === "number" && message.errorStatus >= 100 && message.errorStatus <= 599) {
-		return message.errorStatus;
-	}
-	if (message.errorId !== undefined && message.errorId >= 100 && message.errorId <= 599) {
-		return message.errorId;
-	}
-	const text = message.errorMessage;
-	if (!text) return undefined;
-	for (const pattern of STATUS_TEXT_PATTERNS) {
-		const match = pattern.exec(text);
-		if (match) return Number.parseInt(match[1], 10);
-	}
-	return AIError.status({ message: text });
-}
-
-function isEffortOrThinkingSignatureRejection(message: AssistantMessage, text: string): boolean {
-	if (AIError.isSignedContentRejection(message.api, message)) return true;
-	if (isInvalidThinkingSignatureError(text)) return true;
-	return THINKING_VALIDATION_RE.test(text) || EFFORT_VALIDATION_RE.test(text) || REASONING_VALIDATION_RE.test(text);
-}
-
-/**
- * A failed request may have been caused by a just-applied surgical context
- * prune (message structure, tool pairing, etc.). This is intentionally broad
- * within 400/422 because the caller's pending-prune check is the authority on
- * whether a prune is actually pending; auth, rate-limit, effort, tool
- * definition/schema, and context overflow failures are never prune-repair
- * candidates.
- */
-export function isPruneRollbackProviderError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error") return false;
-	const text = message.errorMessage ?? message.errorClassificationMessage ?? "";
-
-	const status = readProviderStatus(message);
-	if (status !== undefined) {
-		if (status !== 400 && status !== 422) return false;
-	} else if (!text) {
-		return false;
-	}
-	if (AIError.is(message.errorId, AIError.Flag.AuthFailed) || AIError.is(message.errorId, AIError.Flag.UsageLimit)) {
-		return false;
-	}
-	if (AIError.is(message.errorId, AIError.Flag.Grammar)) return false;
-	if (AUTH_OR_RATE_LIMIT_RE.test(text) || SERVER_ERROR_RE.test(text)) return false;
-	if (TOKEN_CONTEXT_OVERFLOW_RE.test(text)) return false;
-	if (isEffortOrThinkingSignatureRejection(message, text)) return false;
-	if (TOOL_DEFINITION_OR_SCHEMA_ERROR_RE.test(text)) return false;
-	if (AIError.isContextOverflow(message)) return false;
-
-	if (status === undefined && !BAD_REQUEST_MARKER_RE.test(text) && !MESSAGE_STRUCTURE_RE.test(text)) {
-		return false;
-	}
-	return true;
-}
-
 /**
  * Replace image carriers older than the newest `keepRecent` in every
  * model-visible, unprotected, non-assistant message inside the active context
@@ -707,7 +639,7 @@ export function pruneImagesInEntries(
 		}
 	}
 
-	let markerTarget: SessionMessageEntry | CustomMessageEntry | undefined;
+	let markerTarget: HistoryRewriteCarrierEntry | undefined;
 	if (firstSignedAssistantIdx >= 0) {
 		const earliestEntry = entries[earliestMutatedIdx];
 		if (earliestEntry && canCarryHistoryRewriteAt(earliestEntry)) {

@@ -72,7 +72,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	new_context: { summary: "Request a fresh context window after the current turn", defaultState: "off" },
 	prune_context: {
 		summary: "Inspect or surgically prune stale images and bulky tool outputs from active context",
-		defaultState: "on",
+		defaultState: "off",
 	},
 	retain: { summary: "Store facts in long-term memory", defaultState: "off" },
 	recall: { summary: "Search long-term memory", defaultState: "off" },

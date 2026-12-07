@@ -1,12 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	ContextPruneInspection,
 	ElideToolResultsRequest,
 	PruneContextHost,
-	PruneRollbackSnapshot,
 } from "@oh-my-pi/pi-coding-agent/session/context-prune";
+import { resolveBuiltinToolPlan } from "@oh-my-pi/pi-coding-agent/tools";
 import { PruneContextTool } from "@oh-my-pi/pi-coding-agent/tools/prune-context";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { toolSession } from "../helpers/tcodingagen12";
 
 type PruneContextParams = PruneContextTool["parameters"]["infer"];
 
@@ -39,8 +41,6 @@ const inspection: ContextPruneInspection = {
 	],
 };
 
-const rollback: PruneRollbackSnapshot = { entries: [], createdAt: 0, description: "fake" };
-
 function fakeHost() {
 	const calls: Array<[string, unknown]> = [];
 	const host: PruneContextHost = {
@@ -50,15 +50,15 @@ function fakeHost() {
 		},
 		pruneImages: async options => {
 			calls.push(["images", options]);
-			return { removed: 3, tokensFreed: 4_500, rollback };
+			return { removed: 3, tokensFreed: 4_500 };
 		},
 		elideToolResults: async (request: ElideToolResultsRequest) => {
 			calls.push(["elide", request]);
-			return { elided: 2, tokensFreed: 15_000, artifactId: "7", skippedIds: ["toolu_gone"], rollback };
+			return { elided: 2, tokensFreed: 15_000, artifactId: "7", skippedIds: ["toolu_gone"] };
 		},
 		shakeContext: async () => {
 			calls.push(["shake", undefined]);
-			return { toolResultsDropped: 4, blocksDropped: 1, tokensFreed: 30_000, artifactId: "8", rollback };
+			return { toolResultsDropped: 4, blocksDropped: 1, tokensFreed: 30_000, artifactId: "8" };
 		},
 	};
 	const tool = PruneContextTool.createIf({ getContextPruneHost: () => host });
@@ -127,7 +127,6 @@ describe("PruneContextTool", () => {
 		expect(textOf(result)).toBe(
 			"Elided 2 tool results, ~15K tokens freed. Full output: local://7.log\nSkipped (unknown, protected, already pruned, or too small): toolu_gone",
 		);
-		// The rollback snapshot holds whole entries; it never rides along in persisted details.
 		expect(result.details).toEqual({
 			mode: "elide",
 			elided: 2,
@@ -204,6 +203,14 @@ describe("PruneContextTool", () => {
 		expect(tool.approval({ mode: "images" })).toBe("write");
 		expect(tool.approval({ mode: "elide", toolCallIds: ["x"] })).toBe("write");
 		expect(tool.approval({ mode: "shake" })).toBe("write");
+	});
+
+	it("is offered only once pruneContext.enabled opts in", async () => {
+		const allowed = async (settings: Settings) =>
+			(await resolveBuiltinToolPlan(toolSession({ settings }))).isAllowed("prune_context");
+
+		expect(await allowed(Settings.isolated())).toBe(false);
+		expect(await allowed(Settings.isolated({ "pruneContext.enabled": true }))).toBe(true);
 	});
 
 	it("propagates recovery artifact failures from elide and shake", async () => {

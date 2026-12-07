@@ -94,7 +94,6 @@ import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
-import { isPruneRollbackProviderError } from "./context-prune";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
@@ -1785,33 +1784,38 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * A 400/422 that a pending prune rollback can fix: the rollback hook is
-	 * available, a prune awaits provider acceptance, and this prompt has not
-	 * already spent its rollback.
+	 * A 400/422 that a pending prune rollback could fix, whether or not this
+	 * prompt already spent its rollback: the turn failed replay-safely with
+	 * retries enabled, a prune awaits provider acceptance, and the rollback hook
+	 * is available.
 	 */
-	#canRecoverRejectedContext(message: AssistantMessage): boolean {
-		return (
-			this.#host.hasPendingPruneRollback?.() === true &&
-			this.#host.rollbackPendingPrune !== undefined &&
-			this.#pendingPruneRolledBackForPrompt !== this.#host.promptGeneration() &&
-			isPruneRollbackProviderError(message)
-		);
-	}
-
-	/**
-	 * Whether a pending prune rollback can safely recover this failed turn.
-	 * Respects retry-enabled, session lifecycle, and replay-safety guards so
-	 * callers can route the rollback ahead of compaction/overflow handling.
-	 */
-	canRecoverRejectedContext(message: AssistantMessage): boolean {
+	#isRejectedContextRepairCandidate(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		// Never mutate context for a retry the user has disabled or for a turn
+		// whose output was already committed to the user.
 		if (!cfgRetry.get(this.#host.settings).enabled) return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
-		return this.#canRecoverRejectedContext(message);
+		return (
+			this.#host.hasPendingPruneRollback?.() === true &&
+			this.#host.rollbackPendingPrune !== undefined &&
+			AIError.isHistoryShapeRejection(message)
+		);
+	}
+
+	/**
+	 * Whether a pending prune rollback can safely recover this failed turn now:
+	 * a repair candidate whose prompt has not already spent its rollback.
+	 * Callers route the rollback ahead of compaction/overflow handling.
+	 */
+	canRecoverRejectedContext(message: AssistantMessage): boolean {
+		return (
+			this.#pendingPruneRolledBackForPrompt !== this.#host.promptGeneration() &&
+			this.#isRejectedContextRepairCandidate(message)
+		);
 	}
 
 	/**
@@ -2942,43 +2946,24 @@ export class TurnRecovery {
 	 * caller must not fall through to a blind same-model retry.
 	 */
 	async #tryRecoverRejectedContext(message: AssistantMessage): Promise<"not-applicable" | "retry" | "failed"> {
-		if (message.stopReason !== "error") return "not-applicable";
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return "not-applicable";
-		// Never mutate context for a retry the user has disabled or for a turn
-		// whose output was already committed to the user.
-		if (!cfgRetry.get(this.#host.settings).enabled) return "not-applicable";
-		if (this.#isUsagePreflightBlocked(message)) return "not-applicable";
-		if (AIError.isResponsesRequestBodyReadTimeout(message)) return "not-applicable";
-		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return "not-applicable";
-		if (this.#hasReplayUnsafeOutput(message)) return "not-applicable";
-
-		const rollback = this.#host.rollbackPendingPrune;
-		if (
-			this.#host.hasPendingPruneRollback?.() !== true ||
-			rollback === undefined ||
-			!isPruneRollbackProviderError(message)
-		) {
-			return "not-applicable";
+		if (!this.canRecoverRejectedContext(message)) {
+			// A candidate that cannot recover now already spent this prompt's rollback.
+			return this.#isRejectedContextRepairCandidate(message) ? "failed" : "not-applicable";
 		}
 
 		const generation = this.#host.promptGeneration();
-		if (this.#pendingPruneRolledBackForPrompt !== generation) {
-			const reason = message.errorMessage ?? "HTTP 400";
-			if (await rollback.call(this.#host, reason)) {
-				this.#pendingPruneRolledBackForPrompt = generation;
-				logger.info("Reverted pending context prune after provider rejection", { reason });
-				await this.#host.emitSessionEvent({
-					type: "notice",
-					level: "warning",
-					message:
-						"The provider rejected the request after a context edit. The pending context prune was reverted; retrying with the restored context.",
-					source: "turn-recovery",
-				});
-				return "retry";
-			}
-		}
-
-		return "failed";
+		const reason = message.errorMessage ?? "HTTP 400";
+		if (!(await this.#host.rollbackPendingPrune?.(reason))) return "failed";
+		this.#pendingPruneRolledBackForPrompt = generation;
+		logger.info("Reverted pending context prune after provider rejection", { reason });
+		await this.#host.emitSessionEvent({
+			type: "notice",
+			level: "warning",
+			message:
+				"The provider rejected the request after a context edit. The pending context prune was reverted; retrying with the restored context.",
+			source: "turn-recovery",
+		});
+		return "retry";
 	}
 
 	/**

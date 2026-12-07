@@ -1332,6 +1332,59 @@ export function isTextAmbiguousContextOverflow(
 	return !(message !== undefined && isUsageBackedContextOverflow(message, contextWindow));
 }
 
+/** Kinds whose cause lies outside the replayed history: credentials, quota, throughput, context or payload size, request options. */
+const NON_HISTORY_REJECTION_KINDS =
+	Flag.AuthFailed |
+	Flag.OAuthExpiry |
+	Flag.UsageLimit |
+	Flag.Transient |
+	Flag.Timeout |
+	Flag.RetriesExhausted |
+	Flag.AccountPolicy |
+	Flag.ContentBlocked |
+	Flag.ContextOverflow |
+	Flag.PayloadRejected |
+	Flag.Grammar |
+	Flag.FastModeUnsupported |
+	Flag.CacheControlUnsupported;
+/** Rejected request options no history restore changes: thinking settings or replayed signatures, reasoning effort, output budget, tool definitions and schemas. */
+const REQUEST_OPTION_REJECTION_PATTERNS = [
+	/(?:thinking|redacted_thinking|signature)[^\n]{0,100}(?:invalid|required|missing|unsupported|not supported|not permitted|must|should|expected|cannot|modified|unrecognized|unexpected|unknown|extra|disallowed)|(?:invalid|required|missing|unsupported|not supported|not permitted|must|should|expected|cannot|modified|unrecognized|unexpected|unknown|extra|disallowed)[^\n]{0,100}(?:thinking|redacted_thinking|signature)/i,
+	/\b(?:reasoning[ _.]?effort|reasoning value|effort)\b[^\n]{0,80}\b(?:invalid|unsupported|not supported|not permitted|must be|expected|unknown|unexpected|unrecognized|allowed)\b|\b(?:invalid|unsupported|not supported|not permitted|must be|expected|unknown|unexpected|unrecognized|allowed)\b[^\n]{0,80}\b(?:reasoning[ _.]?effort|reasoning value|effort)\b/i,
+	/\breasoning\b[^\n]{0,60}\b(?:invalid|unsupported|not supported|required|must|expected|unrecognized|unknown)\b|\b(?:invalid|unsupported|not supported|required|must|expected|unrecognized|unknown)\b[^\n]{0,60}\breasoning\b/i,
+	/\bmax(?:imum)?[ _](?:output[ _]|completion[ _])?tokens\b/i,
+	/\b(?:tools?(?:\.\d+|\[\d+\])|functions?(?:\.\d+|\[\d+\])|function_declarations(?:\.\d+|\[\d+\])?|input_schema|json[ _-]?schema|structured[ _-]?outputs?|response_format|tool_choice|tool[ _-]?(?:definition|schema|declaration|specification|parameter)s?|function[ _-]?(?:definition|schema|declaration|parameter)s?)\b|\b(?:tools|functions)\s*:\s*(?:too\s+many|exceed|must\s+be|invalid|tool\s+names?\b|duplicate|array)|\b(?:tool|function)\s+names?\b[^\n]{0,40}\b(?:must\s+(?:be\s+unique|match)|invalid|duplicate|too\s+long|exceed)\b|\b(?:invalid|malformed|unsupported|duplicate)\s+(?:schema|tool\s+name|function\s+name|tools\b|functions\b|tool(?!\s+(?:message|result|call|role|use))\b|function(?!\s+call)\b)|\b(?:schema|parameters)\b[^\n]{0,60}\b(?:invalid|malformed|unsupported|must\s+be|required|missing|expected|strict)\b/i,
+] as const;
+/** Evidence of a request-shape rejection when no HTTP status survived: a bad-request marker or message-structure wording. */
+const HISTORY_SHAPE_TEXT_PATTERNS = [
+	/\b(?:bad[ -]request|invalid_request_error|unprocessable(?:\s+entity)?)\b/i,
+	/\bmessages?(?:\.\d+|\b)[^\n]{0,100}\b(?:invalid|required|unexpected|must|missing|malformed|not supported|tool_use|tool_result|role|content)\b|\b(?:tool_use|tool_result|tool_call)\b[^\n]{0,100}\b(?:without|missing|invalid|unexpected|must|required)\b|\broles?\b[^\n]{0,60}\b(?:alternate|invalid|must)\b/i,
+] as const;
+
+/**
+ * A 400/422 rejecting the replayed message history's shape (tool pairing, roles,
+ * content blocks): the failure a client-side history rewrite can cause and
+ * restoring that history can fix. Credentials, quota, throughput, context or
+ * payload size, signed-content replays, reasoning and output-budget options, and
+ * tool definitions never qualify. Without an HTTP status, the text must carry a
+ * bad-request marker or message-structure wording.
+ */
+export function isHistoryShapeRejection(message: AssistantMessage): boolean {
+	if (message.stopReason !== "error") return false;
+	const text = message.errorClassificationMessage ?? message.errorMessage ?? "";
+	const httpStatus =
+		message.errorStatus ?? statusFromId(message.errorId) ?? (text ? status({ message: text }) : undefined);
+	if (httpStatus === undefined) {
+		if (!HISTORY_SHAPE_TEXT_PATTERNS.some(pattern => pattern.test(text))) return false;
+	} else if (httpStatus !== 400 && httpStatus !== 422) {
+		return false;
+	}
+	const textId = classifyText(text || undefined, httpStatus, false, message.api, message.provider, message.model);
+	if ((((message.errorId ?? 0) | textId) & NON_HISTORY_REJECTION_KINDS) !== 0) return false;
+	if (isSignedContentRejection(message.api, message)) return false;
+	return !REQUEST_OPTION_REJECTION_PATTERNS.some(pattern => pattern.test(text));
+}
+
 export function stringify(id: number | undefined): string {
 	if (!id) return "none";
 	if (!isClassified(id)) return `status:${id}`;

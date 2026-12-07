@@ -1591,6 +1591,8 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/** Timestamp of a client-side history rewrite represented by this result (an image pruned from it); unlike `prunedAt`, the output itself stays intact. */
+	historyRewriteAt?: number;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**

@@ -26,7 +26,7 @@ export interface TurnMeterSnapshot {
 	outputTokens: number;
 	/** Cumulative spend in USD; omitted when unknown or unpriced. */
 	costUsd?: number;
-	/** Wall-clock time since the session's work started. */
+	/** Active work time on the branch: summed run time, idle gaps between runs excluded. */
 	elapsedMs: number;
 }
 
@@ -89,30 +89,12 @@ export function buildTurnMeterMessage(
 	};
 }
 
-/** Restored turn-meter counter and elapsed-clock anchor for an active branch. */
+/** Restored turn-meter counter and active work time for an active branch. */
 export interface RestoredTurnMeterState {
 	/** Latest completed tool-turn count on the active branch (0 when empty or freshly cleared). */
 	turn: number;
-	/** Epoch ms when active work on this branch started, or `undefined` when no active activity exists. */
-	startedAtMs: number | undefined;
-}
-
-function entryTimestampMs(entry: SessionEntry): number | undefined {
-	if (entry.type === "message") {
-		const ts = entry.message.timestamp;
-		if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) return ts;
-	}
-	const parsed = Date.parse(entry.timestamp);
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-function isActivityEntry(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" ||
-		entry.type === "custom_message" ||
-		entry.type === "compaction" ||
-		entry.type === "branch_summary"
-	);
+	/** Active work time the latest persisted meter reported, or 0 without one; idle wall-clock gaps never count. */
+	elapsedMs: number;
 }
 
 function extractTurnMeterDetails(entry: SessionEntry): { turn?: number; elapsedMs?: number } | undefined {
@@ -141,40 +123,32 @@ function extractTurnMeterDetails(entry: SessionEntry): { turn?: number; elapsedM
 }
 
 /**
- * Recover the turn-meter counter and branch work-start timestamp by scanning
- * the active branch after the latest `/clear` reset boundary.
+ * Recover the turn-meter counter and active work time by scanning the active
+ * branch after the latest `/clear` reset boundary.
  *
  * Persisted {@link TURN_METER_MESSAGE_TYPE} entries carry the authoritative
- * turn count and elapsed clock (surviving compaction and rewinding cleanly);
- * any subsequent un-metered tool-use assistant turns advance the count, and
- * branches without meter entries fall back to counting completed tool-use
- * turns and using the earliest active entry timestamp.
+ * turn count and active elapsed time (surviving compaction and rewinding
+ * cleanly); any subsequent un-metered tool-use assistant turns advance the
+ * count, and branches without meter entries fall back to counting completed
+ * tool-use turns from zero elapsed time.
  */
 export function restoreTurnMeterState(entries: readonly SessionEntry[]): RestoredTurnMeterState {
 	const resetBoundaryIndex = entries.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
 	const startIndex = resetBoundaryIndex + 1;
-	if (startIndex >= entries.length) return { turn: 0, startedAtMs: undefined };
+	if (startIndex >= entries.length) return { turn: 0, elapsedMs: 0 };
 
-	let earliestActivityMs: number | undefined;
 	let lastMeterTurn: number | undefined;
 	let lastMeterIndex = -1;
-	let derivedStartMs: number | undefined;
+	let elapsedMs = 0;
 
 	for (let i = startIndex; i < entries.length; i++) {
-		const entry = entries[i]!;
-		const ts = entryTimestampMs(entry);
-		if (isActivityEntry(entry) && ts !== undefined) {
-			earliestActivityMs = earliestActivityMs === undefined ? ts : Math.min(earliestActivityMs, ts);
-		}
-		const meter = extractTurnMeterDetails(entry);
+		const meter = extractTurnMeterDetails(entries[i]!);
 		if (!meter) continue;
 		if (meter.turn !== undefined) {
 			lastMeterTurn = meter.turn;
 			lastMeterIndex = i;
 		}
-		if (ts !== undefined && meter.elapsedMs !== undefined) {
-			derivedStartMs = Math.max(0, ts - meter.elapsedMs);
-		}
+		if (meter.elapsedMs !== undefined) elapsedMs = meter.elapsedMs;
 	}
 
 	let trailingToolTurns = 0;
@@ -203,8 +177,5 @@ export function restoreTurnMeterState(entries: readonly SessionEntry[]): Restore
 		if (hasPairedToolCall) trailingToolTurns++;
 	}
 
-	return {
-		turn: (lastMeterTurn ?? 0) + trailingToolTurns,
-		startedAtMs: derivedStartMs ?? earliestActivityMs,
-	};
+	return { turn: (lastMeterTurn ?? 0) + trailingToolTurns, elapsedMs };
 }

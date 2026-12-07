@@ -1,10 +1,9 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
@@ -13,7 +12,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { isPruneRollbackProviderError } from "@oh-my-pi/pi-coding-agent/session/context-prune";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TURN_METER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-meter";
@@ -119,6 +117,7 @@ describe("turn resource meter and prune_context on AgentSession", () => {
 	it("appends a hidden per-turn resource meter on continuing tool turns without triggering a phantom turn", async () => {
 		const { session, mock } = await createSessionHarness({
 			tools: [echoTool("probe ok") as AgentTool],
+			settingsOverrides: { "context.turnMeter": true },
 			responses: [toolCallResponse("call_1", "echo_probe", {}), { content: ["DONE"], stopReason: "stop" }],
 		});
 
@@ -139,10 +138,9 @@ describe("turn resource meter and prune_context on AgentSession", () => {
 		}
 	});
 
-	it("omits the turn resource meter when context.turnMeter is disabled", async () => {
+	it("omits the turn resource meter by default", async () => {
 		const { session, mock } = await createSessionHarness({
 			tools: [echoTool("probe ok") as AgentTool],
-			settingsOverrides: { "context.turnMeter": false },
 			responses: [toolCallResponse("call_1", "echo_probe", {}), { content: ["DONE"], stopReason: "stop" }],
 		});
 
@@ -192,6 +190,56 @@ describe("turn resource meter and prune_context on AgentSession", () => {
 		expect(freshMeters).toHaveLength(1);
 	});
 
+	it("reports active work time on the meter, not the idle gap before a resume", async () => {
+		const hourMs = 3_600_000;
+		let toolRunMs = 60_000;
+		const slowTool: AgentTool<typeof emptySchema, unknown> = {
+			name: "echo_probe",
+			label: "Echo",
+			description: "Return probe text after simulated work",
+			parameters: emptySchema,
+			approval: "read",
+			async execute() {
+				setSystemTime(new Date(Date.now() + toolRunMs));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		setSystemTime(new Date("2026-01-05T09:00:00Z"));
+		cleanups.push(() => setSystemTime());
+		const { session } = await createSessionHarness({
+			tools: [slowTool as AgentTool],
+			persistSession: true,
+			settingsOverrides: { "context.turnMeter": true },
+			responses: [
+				toolCallResponse("call_day1", "echo_probe", {}),
+				{ content: ["DAY1_DONE"], stopReason: "stop" },
+				toolCallResponse("call_day2", "echo_probe", {}),
+				{ content: ["DAY2_DONE"], stopReason: "stop" },
+			],
+		});
+
+		await session.prompt("day 1");
+		await session.waitForIdle();
+		// Resumed the next morning: 16 idle hours after the persisted meter.
+		setSystemTime(new Date(Date.now() + 16 * hourMs));
+		await session.switchSession(session.sessionFile!);
+		toolRunMs = 30_000;
+		await session.prompt("day 2");
+		await session.waitForIdle();
+
+		const elapsed = session.sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "custom_message" &&
+				entry.customType === TURN_METER_MESSAGE_TYPE &&
+				typeof entry.content === "string"
+					? [entry.content.split(" | ").at(-1)]
+					: [],
+			);
+		// Day 2 adds its 30s tool run to day 1's minute of work.
+		expect(elapsed).toEqual(["1.0m", "1.5m"]);
+	});
+
 	it("wires PruneContextTool through AgentSession and rolls back the prune on HTTP 400 provider rejection", async () => {
 		const bulkyPayload = `BULKY_HEADER\n${"x".repeat(4000)}\nBULKY_FOOTER`;
 		const bulkyTool: AgentTool<typeof emptySchema, unknown> = {
@@ -213,7 +261,6 @@ describe("turn resource meter and prune_context on AgentSession", () => {
 
 		const { session, mock } = await createSessionHarness({
 			tools: [bulkyTool as AgentTool, pruneTool as AgentTool],
-			settingsOverrides: { "context.turnMeter": false },
 			responses: [
 				toolCallResponse("call_bulky", "dump_log", {}),
 				toolCallResponse("call_prune", "prune_context", {
@@ -413,60 +460,6 @@ function createHost(options: {
 }
 
 describe("prune rollback on provider rejection", () => {
-	it("uses prune rollback for structural 400/422s and excludes tool schemas, effort, transport, and overflow", () => {
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 invalid_request_error: messages.1: tool_use ids without tool_result", 400),
-			),
-		).toBe(true);
-		expect(
-			isPruneRollbackProviderError(
-				providerError(
-					"400 invalid_request_error: An assistant message with 'tool_calls' must be followed by tool messages",
-					400,
-				),
-			),
-		).toBe(true);
-		expect(isPruneRollbackProviderError(providerError("422 Unprocessable Entity: bad message shape", 422))).toBe(
-			true,
-		);
-		expect(
-			isPruneRollbackProviderError(providerError("400 invalid_request_error: reasoning_effort invalid", 400)),
-		).toBe(false);
-		expect(isPruneRollbackProviderError(providerError("429 Too Many Requests", 429))).toBe(false);
-		expect(
-			isPruneRollbackProviderError(providerError("400 invalid_request_error: context_length_exceeded", 400)),
-		).toBe(false);
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 invalid_request_error: tools.0.custom.input_schema: JSON schema is invalid", 400),
-			),
-		).toBe(false);
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 invalid_request_error: tools[1].function.parameters: missing required property", 400),
-			),
-		).toBe(false);
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 invalid_request_error: input_schema.properties.path: invalid type", 400),
-			),
-		).toBe(false);
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 invalid_request_error: tools: Tool names must be unique", 400),
-			),
-		).toBe(false);
-		expect(
-			isPruneRollbackProviderError(
-				providerError("400 Bad Request: invalid grammar", 400, { errorId: AIError.create(AIError.Flag.Grammar) }),
-			),
-		).toBe(false);
-		const statusOnly = providerError("", 400);
-		statusOnly.errorMessage = undefined;
-		expect(isPruneRollbackProviderError(statusOnly)).toBe(true);
-	});
-
 	it("rolls back a pending prune once and retries immediately", async () => {
 		let pendingPrune = true;
 		const failed = providerError(

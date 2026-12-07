@@ -260,6 +260,8 @@ export interface BashExecutionMessage {
 	timestamp: number;
 	/** If true, this message is excluded from LLM context (!! prefix) */
 	excludeFromContext?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 }
 
 /**
@@ -277,6 +279,8 @@ export interface PythonExecutionMessage {
 	timestamp: number;
 	/** If true, this message is excluded from LLM context ($ prefix) */
 	excludeFromContext?: boolean;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 }
 
 /**
@@ -308,6 +312,8 @@ export interface HookMessage<T = unknown> {
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 	timestamp: number;
 }
 
@@ -326,6 +332,8 @@ export interface FileMentionMessage {
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
 	}>;
+	/** Timestamp of a client-side history rewrite represented by this message. */
+	historyRewriteAt?: number;
 	timestamp: number;
 }
 

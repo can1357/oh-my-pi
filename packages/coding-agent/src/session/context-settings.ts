@@ -104,13 +104,13 @@ export const cfgExtendedContext = register({
 export const cfgContextTurnMeter = register({
 	id: "context.turnMeter",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "context",
 		group: "General",
 		label: "Turn Resource Meter",
 		description:
-			"After tool turns, append a compact 1-line meter to the model context: turn count, context fullness, cumulative and cached tokens, cost, and elapsed time. Earlier meters are never rewritten, so the prompt cache stays warm",
+			"After tool turns, append a compact 1-line meter to the model context: turn count, context fullness, cumulative and cached tokens, cost, and active work time. Earlier meters are never rewritten, so the prompt cache stays warm",
 	},
 });
 

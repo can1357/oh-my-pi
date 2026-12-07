@@ -1160,6 +1160,19 @@ export const cfgCheckpointEnabled = register({
 	},
 });
 
+export const cfgPruneContextEnabled = register({
+	id: "pruneContext.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Prune Context",
+		description:
+			"Enable the prune_context tool for inspecting and surgically pruning stale images and bulky tool outputs",
+	},
+});
+
 // Fetching and browser
 export const cfgFetchEnabled = register({
 	id: "fetch.enabled",
@@ -1587,6 +1600,7 @@ export const cfgBuiltinToolGates = combine({
 	grep: cfgGrepEnabled,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
+	pruneContext: cfgPruneContextEnabled,
 	security: cfgSecurityEnabled,
 	taskMaxRecursionDepth: cfgTaskMaxRecursionDepth,
 	todo: cfgTodoEnabled,

@@ -1551,8 +1551,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#anthropicSlowModeLane: string | undefined;
 	/** `<lane>#<window>` of the wrap-up window this session already told the model about. */
 	#anthropicWrapUpHinted: string | undefined;
-	/** Wall-clock anchor for the per-turn resource meter's elapsed duration. */
-	#sessionWorkStartedAtMs = Date.now();
+	/** Active work time on this branch for the per-turn resource meter, flushed when a run closes. */
+	#sessionActiveWorkMs = 0;
+	/** Start of the open run's active time not yet flushed into {@link #sessionActiveWorkMs}. */
+	#activeRunStartedAtMs: number | undefined;
 	/** 1-based count of tool-continuing turns that emitted a resource meter. */
 	#turnMeterTurnCount = 0;
 	/** Monotonic surgical-prune sequence captured right before each outgoing model request. */
@@ -6866,6 +6868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openRun(): void {
 		if (this.#runActive) return;
 		this.#runActive = true;
+		this.#activeRunStartedAtMs = Date.now();
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
 	}
@@ -6973,6 +6976,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
+		this.#sessionActiveWorkMs = this.#activeWorkMs();
+		this.#activeRunStartedAtMs = undefined;
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
@@ -14554,7 +14559,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#syncTurnMeterFromBranch(): void {
 		const restored = restoreTurnMeterState(this.sessionManager.getBranch());
 		this.#turnMeterTurnCount = restored.turn;
-		this.#sessionWorkStartedAtMs = restored.startedAtMs ?? Date.now();
+		this.#sessionActiveWorkMs = restored.elapsedMs;
+		// Active time before the sync belongs to the previous branch; an open run counts from now.
+		this.#activeRunStartedAtMs = this.#runActive ? Date.now() : undefined;
+	}
+
+	/** Meter elapsed time: flushed runs plus the open run so far, so idle gaps between runs never count. */
+	#activeWorkMs(): number {
+		const runStartedAt = this.#activeRunStartedAtMs;
+		return this.#sessionActiveWorkMs + (runStartedAt === undefined ? 0 : Math.max(0, Date.now() - runStartedAt));
 	}
 
 	#appendTurnMeter(liveMessages: AgentMessage[]): void {
@@ -14576,7 +14589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				cachedTokens,
 				outputTokens,
 				costUsd: stats.cost > 0 ? stats.cost : undefined,
-				elapsedMs: Math.max(0, Date.now() - this.#sessionWorkStartedAtMs),
+				elapsedMs: this.#activeWorkMs(),
 			}),
 			attribution: "agent" as const,
 		};

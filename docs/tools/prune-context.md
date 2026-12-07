@@ -8,12 +8,12 @@
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/prune-context.md`
 - Entry mutation and rollback snapshots: `packages/coding-agent/src/session/context-prune.ts`
 - Host, persistence, and pending-rollback bookkeeping: `packages/coding-agent/src/session/session-maintenance.ts`
-- Provider-rejection rollback: `packages/coding-agent/src/session/turn-recovery.ts`
+- Provider-rejection rollback: `packages/coding-agent/src/session/turn-recovery.ts`, with request-shape classification in `AIError.isHistoryShapeRejection` (`packages/ai/src/error/flags.ts`)
 - Registration: `packages/coding-agent/src/tools/registry.ts`
 
 ## Registration / Visibility
 
-- Created for sessions that expose a context-prune host (every SDK-created session). Default state is on; `loadMode = "discoverable"`, so it is listed for discovery rather than loaded eagerly.
+- Registration requires `pruneContext.enabled = true` (default `false`; **Settings → Tools → Prune Context**) and a session that exposes a context-prune host (every SDK-created session). `loadMode = "discoverable"`, so once enabled it is listed for discovery rather than loaded eagerly.
 - Approval is `read` for `inspect` (or no mode) and `write` for every mutating mode.
 - `strict = false`: the arguments that apply differ by mode.
 
@@ -55,4 +55,4 @@
 
 ## Related
 
-The per-turn resource meter (`context.turnMeter`, on by default) appends one hidden line after each tool-continuing turn, e.g. `[meter] turn 12 | context 48K/200K (24%) | in 210K (cached 185K, 88%) out 9.1K | $0.42 | 3.4m`, so the model can decide when pruning is worth it. Earlier meters are never rewritten, so the cached prompt prefix stays intact.
+The per-turn resource meter (`context.turnMeter`, off by default) appends one hidden line after each tool-continuing turn, e.g. `[meter] turn 12 | context 48K/200K (24%) | in 210K (cached 185K, 88%) out 9.1K | $0.42 | 3.4m`, so the model can decide when pruning is worth it. The last field is active work time: runs on the branch add up, and idle time between them (an overnight pause before a resume) never counts. Earlier meters are never rewritten, so the cached prompt prefix stays intact.

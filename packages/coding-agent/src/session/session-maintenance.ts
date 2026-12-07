@@ -764,12 +764,7 @@ export class SessionMaintenance {
 	/** Monotonic sequence counter for surgical prune mutations. */
 	#pruneSequence = 0;
 	/** Reversible pre-prune snapshots accumulated until a subsequent provider response accepts them. */
-	#pendingPruneRollbacks: Array<{
-		snapshot: PruneRollbackSnapshot;
-		seq: number;
-		anchoredDelta: number;
-		assistantBefore: AssistantMessage | undefined;
-	}> = [];
+	#pendingPruneRollbacks: Array<{ snapshot: PruneRollbackSnapshot; seq: number }> = [];
 	#pendingLiveContextSync = false;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
@@ -1472,8 +1467,8 @@ export class SessionMaintenance {
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("prune-images");
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		this.#recordPendingPrune(result.snapshot, anchoredTokensRemoved);
-		return { removed: result.removed, tokensFreed: result.tokensFreed, rollback: result.snapshot };
+		this.#recordPendingPrune(result.snapshot);
+		return { removed: result.removed, tokensFreed: result.tokensFreed };
 	}
 
 	/** Surgically elide targeted or oversized tool results, offloading originals to `local://`. */
@@ -1538,13 +1533,12 @@ export class SessionMaintenance {
 			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 			this.#host.resetAdvisorRuntimes("prune-context");
 			this.#host.closeCodexProviderSessionsForHistoryRewrite();
-			this.#recordPendingPrune(result.snapshot, anchoredTokensRemoved);
+			this.#recordPendingPrune(result.snapshot);
 			return {
 				elided: result.elided,
 				tokensFreed: result.tokensFreed,
 				artifactId,
 				skippedIds: result.skippedIds,
-				rollback: result.snapshot,
 			};
 		} finally {
 			if (!reservationFilled) {
@@ -1571,30 +1565,18 @@ export class SessionMaintenance {
 		const snapshotTargets: SessionEntry[] = branchEntries.slice(window.startIndex);
 		if (anchorEntry && !snapshotTargets.includes(anchorEntry)) snapshotTargets.push(anchorEntry);
 		const preSnapshot = createPruneRollbackSnapshot(snapshotTargets, "shake");
-		const prevAnchoredRemoved =
-			anchorEntry?.type === "message" && anchorEntry.message.role === "assistant"
-				? (anchorEntry.message.contextSnapshot?.historyRewriteTokensRemoved ?? 0)
-				: 0;
 		const result = await this.shake("elide", {
 			requireArtifact: true,
 			keepBoundaryId,
 			anchorCompaction: window.compaction,
 		});
 		const changed = result.toolResultsDropped > 0 || result.blocksDropped > 0;
-		if (changed) {
-			const nextAnchoredRemoved =
-				anchorEntry?.type === "message" && anchorEntry.message.role === "assistant"
-					? (anchorEntry.message.contextSnapshot?.historyRewriteTokensRemoved ?? 0)
-					: 0;
-			const anchoredDelta = Math.max(0, nextAnchoredRemoved - prevAnchoredRemoved);
-			this.#recordPendingPrune(preSnapshot, anchoredDelta);
-		}
+		if (changed) this.#recordPendingPrune(preSnapshot);
 		return {
 			toolResultsDropped: result.toolResultsDropped,
 			blocksDropped: result.blocksDropped,
 			tokensFreed: result.tokensFreed,
 			artifactId: result.artifactId,
-			...(changed ? { rollback: preSnapshot } : {}),
 		};
 	}
 
@@ -1635,15 +1617,9 @@ export class SessionMaintenance {
 		return this.#pruneSequence;
 	}
 
-	#recordPendingPrune(snapshot: PruneRollbackSnapshot | undefined, anchoredDelta = 0): number {
+	#recordPendingPrune(snapshot: PruneRollbackSnapshot | undefined): void {
 		this.#pendingLiveContextSync = true;
-		if (!snapshot) return this.#pruneSequence;
-		const seq = ++this.#pruneSequence;
-		const assistantBefore = this.#host.agent.state.messages.findLast(
-			(message): message is AssistantMessage => message.role === "assistant",
-		);
-		this.#pendingPruneRollbacks.push({ snapshot, seq, anchoredDelta, assistantBefore });
-		return seq;
+		if (snapshot) this.#pendingPruneRollbacks.push({ snapshot, seq: ++this.#pruneSequence });
 	}
 
 	/** Drop pending prune rollbacks recorded at or before `seq` (all when omitted) once accepted by a provider response. */
@@ -1656,25 +1632,9 @@ export class SessionMaintenance {
 		this.#pendingPruneRollbacks = this.#pendingPruneRollbacks.filter(entry => entry.seq > seq);
 	}
 
-	/**
-	 * Clear pending surgical-prune rollbacks once a subsequent provider request accepts the pruned history.
-	 * Pass a prune sequence captured before the request started to clear only rollbacks at or before `seq`,
-	 * or omit to clear all pending rollbacks (e.g. session reset/switch).
-	 */
-	clearPendingPruneRollback(seqOrSettledAssistant?: number | AssistantMessage): void {
-		if (this.#pendingPruneRollbacks.length === 0) return;
-		if (seqOrSettledAssistant === undefined) {
-			this.#pendingPruneRollbacks = [];
-			return;
-		}
-		if (typeof seqOrSettledAssistant === "number") {
-			this.acknowledgePruneAccepted(seqOrSettledAssistant);
-			return;
-		}
-		// Never let the async message_end of the turn whose own tool call pruned context wipe its rollback.
-		this.#pendingPruneRollbacks = this.#pendingPruneRollbacks.filter(
-			entry => entry.assistantBefore === seqOrSettledAssistant,
-		);
+	/** Drop every pending surgical-prune rollback (new session, fork, branch, or switch). */
+	clearPendingPruneRollback(): void {
+		this.#pendingPruneRollbacks = [];
 	}
 
 	/** Revert all pending surgical prunes in reverse mutation order after a provider 400/422 rejection. */
