@@ -46,6 +46,95 @@ function expectClear(svg: string, width: (label: { content: string; bold: boolea
 	}
 }
 
+/** Daily activity spanning a Thursday start, three months, and 13 Monday-first weeks. */
+const DAILY_COMMITS = Array.from({ length: 84 }, (_, day) => {
+	const date = new Date(Date.UTC(2026, 0, day + 1)).toISOString().slice(0, 10);
+	return [date, date === "2026-02-13" ? "25" : String(day % 13)];
+});
+
+/** Day marks by their tooltip date, including zeroes and dates with no reported count. */
+function calendarCells(svg: string) {
+	return new Map(
+		[
+			...svg.matchAll(
+				/<g><title>([\d-]+): [^<]+<\/title><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"([^<]+)(<rect [^>]+>)?<\/g>/g,
+			),
+		].map(([, date, x, y, width, height, style, outline]) => [
+			date!,
+			{ x: Number(x), y: Number(y), width: Number(width), height: Number(height), style, outline },
+		]),
+	);
+}
+
+describe("calendar chart", () => {
+	it("draws daily counts in Monday-first weeks with month labels and an outlined peak", () => {
+		const table = analyzeTable(["Day", "Commits"], DAILY_COMMITS.toReversed());
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("calendar");
+		expect(plan.title).toContain("2026-02-13");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const marks = calendarCells(svg);
+		expect(marks.size).toBe(84);
+		expect(new Set([...marks.values()].map(({ x }) => x)).size).toBe(13);
+
+		const monday = marks.get("2026-01-05")!;
+		const tuesday = marks.get("2026-01-06")!;
+		const sunday = marks.get("2026-01-04")!;
+		const thursday = marks.get("2026-01-01")!;
+		const friday = marks.get("2026-02-13")!;
+		const row = tuesday.y - monday.y;
+		expect(row).toBeGreaterThan(0);
+		expect(tuesday.x).toBe(monday.x);
+		expect(monday.x).toBeGreaterThan(sunday.x);
+		expect(sunday.y).toBe(monday.y + 6 * row);
+		expect(thursday.y).toBe(monday.y + 3 * row);
+		expect(friday.y).toBe(monday.y + 4 * row);
+		expect(friday.outline).toContain('stroke="var(--fg)"');
+		for (const label of ["Jan", "Feb", "Mar", "Mon", "Wed", "Fri"]) expect(svg).toContain(`>${label}</text>`);
+
+		const [, width, height] = /<svg [^>]*width="(\d+)" height="(\d+)"/.exec(svg)!;
+		const offset = [...svg.matchAll(/transform="translate\(0 ([\d.]+)\)"/g)].at(-1)![1];
+		for (const cell of marks.values()) {
+			expect(cell.x).toBeGreaterThan(0);
+			expect(cell.y).toBeGreaterThan(0);
+			expect(cell.x + cell.width).toBeLessThan(Number(width));
+			expect(Number(offset) + cell.y + cell.height).toBeLessThan(Number(height));
+		}
+	});
+
+	it("distinguishes a missing day and a failed count from a recorded zero", () => {
+		const rows = DAILY_COMMITS.flatMap(row =>
+			row[0] === "2026-01-08" ? [] : [row[0] === "2026-01-09" ? [row[0], "TIMEOUT"] : row],
+		);
+		const table = analyzeTable(["Day", "Commits"], rows);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const marks = calendarCells(svg);
+		expect(marks.get("2026-01-01")?.style).toContain('fill="var(--border)"');
+		for (const date of ["2026-01-08", "2026-01-09"]) {
+			expect(marks.get(date)?.style).toContain('fill="none"');
+			expect(marks.get(date)?.style).toContain('stroke="var(--border)"');
+		}
+		expect(svg).toContain("<title>2026-01-09: TIMEOUT</title>");
+	});
+
+	it("requires four weeks of real, unique dates and non-negative counts", () => {
+		const fourWeeks = DAILY_COMMITS.slice(0, 28).filter((_, day) => day % 4 !== 1);
+		expect(planChart(analyzeTable(["Day", "Commits"], fourWeeks))?.kind).toBe("calendar");
+		expect(planChart(analyzeTable(["Day", "Commits"], fourWeeks.slice(0, -1)))?.kind).toBe("line");
+		const duplicate = [...DAILY_COMMITS.slice(0, -1), DAILY_COMMITS[0]!];
+		const negative = DAILY_COMMITS.with(30, ["2026-01-31", "-8"]);
+		expect(planChart(analyzeTable(["Day", "Commits"], duplicate))?.kind).toBe("line");
+		expect(planChart(analyzeTable(["Day", "Commits"], negative))?.kind).toBe("line");
+	});
+	it("leaves a week of activity, timestamped rows, and multiple counts as lines", () => {
+		expect(planChart(analyzeTable(["Day", "Commits"], DAILY_COMMITS.slice(0, 7)))?.kind).toBe("line");
+		const timestamps = DAILY_COMMITS.map(([date, count]) => [`${date}T12:00:00Z`, count!]);
+		expect(planChart(analyzeTable(["Time", "Commits"], timestamps))?.kind).toBe("line");
+		const multiple = DAILY_COMMITS.map(([date, count], day) => [date!, count!, String(5 + (day % 7))]);
+		expect(planChart(analyzeTable(["Day", "Commits", "Sessions"], multiple))?.kind).toBe("line");
+	});
+});
+
 describe("chart header key", () => {
 	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
 		const table = analyzeTable(

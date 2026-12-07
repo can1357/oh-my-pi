@@ -100,6 +100,20 @@ describe("readingQuestions", () => {
 });
 
 describe("candidateCharts", () => {
+	it("offers the calendar when only one daily count is a result", () => {
+		const activity = request([
+			["Day", "Commits", "Sessions"],
+			...Array.from({ length: 63 }, (_, day) => [
+				new Date(Date.UTC(2026, 1, day + 1)).toISOString().slice(0, 10),
+				String(day % 13),
+				String(5 + (day % 7)),
+			]),
+		]);
+		expect(has(drawn(activity, {}), "Calendar heatmap:")).toBe(false);
+		expect(
+			has(drawn(activity, { c1: yes(0.9), c2: yes(0.1) }), 'Calendar heatmap: one cell per day for "Commits"'),
+		).toBe(true);
+	});
 	it("leads with every result on its own scale and never divides unlike columns", () => {
 		// Median, Median tokens and the p-value share a unit (bare numbers) but not a quantity.
 		const charts = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.2) });
