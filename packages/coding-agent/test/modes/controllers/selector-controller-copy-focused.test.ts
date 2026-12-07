@@ -27,7 +27,7 @@ function sessionWithReply(reply: string) {
 		},
 	] as SessionMessageEntry[];
 	return {
-		sessionManager: { getBranch: () => entries, getCwd: () => "/tmp" },
+		sessionManager: { getBranch: () => entries, getEntries: () => entries, getCwd: () => "/tmp" },
 		getToolByName: () => undefined,
 		hasBuiltInTool: () => false,
 		extensionRunner: undefined,
