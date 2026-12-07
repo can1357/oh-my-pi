@@ -46,6 +46,45 @@ function expectClear(svg: string, width: (label: { content: string; bold: boolea
 	}
 }
 
+describe("chart header key", () => {
+	it("wraps an untitled chart's over-wide legend inside the viewport, telling clashing names apart", () => {
+		const table = analyzeTable(
+			["Target & path", "Cold connect p50", "Echo p50", "RTT", "Throughput"],
+			[
+				["xeon.internal · v3 punched direct (by ID, LAN)", "413 ms", "0.86 ms", "2.3 ms", "848.8 Mbit/s"],
+				["xeon.internal · raw udp:192.168.1.69:18376", "4.7 ms", "0.51 ms", "1.2 ms", "840.6 Mbit/s"],
+				[
+					"can.internal · v3 punched direct (by ID, closed UDP 18376)",
+					"456.6 ms",
+					"61.3 ms",
+					"63.9 ms",
+					"32.5 Mbit/s",
+				],
+				["can.internal · v3 punched direct (run 2)", "455.7 ms", "59.2 ms", "60.4 ms", "31.2 Mbit/s"],
+				[
+					"can.internal · forced relay (--direct none, my.omp.sh)",
+					"494.7 ms",
+					"72.4 ms",
+					"73.1 ms",
+					"102.5 Mbit/s",
+				],
+				["can.internal · raw udp:65.109.116.51:18376", "timed out", "—", "—", "blocked by firewall"],
+			],
+		);
+		const spec = buildChart(table, planChart(table)!)!;
+		expect(spec.title).toBeUndefined();
+		const svg = renderChartSvg(spec);
+		const dots = [...svg.matchAll(/<circle cx="(-?[\d.]+)" cy="([\d.]+)" r="4"/g)].map(([, x]) => Number(x));
+		expect(dots).toHaveLength(6);
+		for (const x of dots) expect(x).toBeGreaterThanOrEqual(4);
+		const names = [...svg.matchAll(/<text [^>]*fill="var\(--muted\)"[^>]*>([^<]*)<\/text>/g)]
+			.map(([, content]) => content!)
+			.filter(content => content.includes(".internal"));
+		expect(names).toHaveLength(6);
+		expect(new Set(names).size).toBe(6);
+	});
+});
+
 describe("chart label column", () => {
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).

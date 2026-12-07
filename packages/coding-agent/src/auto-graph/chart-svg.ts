@@ -337,7 +337,9 @@ function drawHeader(spec: ChartSpec, layer: Layer): Layer {
 	const fullTitle = spec.title ?? "";
 	if (!fullTitle && !subtitle && keyWidth === 0) return { height: 0, body: "" };
 	const titleSize = LABEL_SIZE * SEMIBOLD_WIDTH;
-	const inline = keyWidth === 0 || !fullTitle || measure(fullTitle, titleSize) + 24 + keyWidth <= span;
+	// The first line's text: the title, else the note leading in its place.
+	const lead = fullTitle ? measure(fullTitle, titleSize) : subtitle ? measure(subtitle, TICK_SIZE) : 0;
+	const inline = keyWidth === 0 || (lead ? lead + 24 : 0) + keyWidth <= span;
 	const room = inline && keyWidth ? span - keyWidth - 24 : span;
 	const lines = fullTitle ? titleLines(fullTitle, room) : [];
 	const figure = titleFigure(fullTitle);
@@ -370,15 +372,16 @@ function drawHeader(spec: ChartSpec, layer: Layer): Layer {
 		);
 		if (!beside) height += TITLE_LINE - 2;
 	}
+	// A key that shares no line with text goes under it, or opens the header when no text leads.
+	const keyY = inline || !lead ? 8 : height + 8;
 	if (layer.ramp) {
-		const y = inline ? 8 : height + 8;
-		parts.push(drawRamp(layer.ramp, inline ? WIDTH - PAD - keyWidth : PAD, y));
-		if (!inline) height += LEGEND_LINE;
+		parts.push(drawRamp(layer.ramp, inline ? WIDTH - PAD - keyWidth : PAD, keyY));
+		if (keyY > 8) height += LEGEND_LINE;
 	} else if (items.length) {
 		if (inline) {
 			parts.push(drawLegend(items, WIDTH - PAD - keyWidth, WIDTH - PAD, 8).body);
 		} else {
-			const legend = drawLegend(items, PAD, WIDTH - PAD, height + 8);
+			const legend = drawLegend(items, PAD, WIDTH - PAD, keyY);
 			parts.push(legend.body);
 			height = legend.height;
 		}
@@ -4599,8 +4602,8 @@ function fitText(content: string, width: number, size: number): string {
 
 /**
  * Category names clipped to `chars`, keeping their start; where two clip to
- * one label, an identifier or path (no spaces) keeps both ends instead
- * (`V12X_DAEM…TENV_DEV`), the end being where such names differ.
+ * one label, each keeps both ends instead ({@link clipMiddle}), the end being
+ * where such names differ.
  */
 function clipNames(names: readonly string[], chars: number): string[] {
 	const clipped = names.map(name => clip(name, chars));
@@ -4612,12 +4615,26 @@ function clipNames(names: readonly string[], chars: number): string[] {
 		else if (owner !== names[at]) clashing.add(label);
 	});
 	if (clashing.size === 0 || chars < 7) return clipped;
-	const head = Math.ceil((chars - 1) / 2);
-	return clipped.map((label, at) => {
-		const name = names[at]!;
-		if (!clashing.has(label) || /\s/.test(name)) return label;
+	return clipped.map((label, at) => (clashing.has(label) ? clipMiddle(names[at]!, chars) : label));
+}
+
+/**
+ * `name` in `chars` with its middle elided: an identifier or path cut
+ * mid-token (`V12X_DAEM…TENV_DEV`), prose at the word boundaries inside each
+ * half (`can.internal · … direct (run 2)`).
+ */
+function clipMiddle(name: string, chars: number): string {
+	if (!/\s/.test(name)) {
+		const head = Math.ceil((chars - 1) / 2);
 		return `${name.slice(0, head)}…${name.slice(name.length - (chars - 1 - head))}`;
-	});
+	}
+	const cut = Math.ceil((chars - 3) / 2);
+	const head = (/\s/.test(name[cut]!) ? name.slice(0, cut) : name.slice(0, cut).replace(/\s+\S*$/, "")).trimEnd();
+	const start = name.length - (chars - 3 - head.length);
+	const tail = (
+		/\s/.test(name[start - 1]!) ? name.slice(start) : name.slice(start).replace(/^\S*\s+/, "")
+	).trimStart();
+	return `${head} … ${tail}`;
 }
 
 function token(name: string): string {
