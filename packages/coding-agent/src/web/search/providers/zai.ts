@@ -491,15 +491,19 @@ function webSearchApiError(status: number, body: string): SearchProviderError {
 	);
 }
 
-/** Sources from a Web Search API reply: `search_result[]` items share the MCP tool's shape. */
-function parseWebSearchApiResponse(payload: unknown): SearchResponse {
+/**
+ * Sources from a Web Search API reply, capped at `count`: `search_result[]` items share the MCP
+ * tool's shape, and the API reference documents `count` only for `search_pro_jina`, so the cap
+ * is enforced here too.
+ */
+function parseWebSearchApiResponse(payload: unknown, count: number): SearchResponse {
 	const record = asRecord(payload);
 	if (!record || !Array.isArray(record.search_result)) {
 		throw new SearchProviderError("zai-api", "Z.AI web search returned no search_result array", 502);
 	}
 	return {
 		provider: "zai-api",
-		sources: toSources(record.search_result),
+		sources: toSources(record.search_result).slice(0, count),
 		requestId: asString(record.request_id) ?? asString(record.id) ?? undefined,
 		usage: { searchRequests: 1 },
 		authMode: "api_key",
@@ -535,7 +539,7 @@ async function searchZaiWebSearchApi(params: SearchParams): Promise<SearchRespon
 			});
 			const text = await response.text();
 			if (!response.ok) throw webSearchApiError(response.status, text);
-			return parseWebSearchApiResponse(tryParseJson(text));
+			return parseWebSearchApiResponse(tryParseJson(text), count);
 		},
 		{
 			signal: params.signal,

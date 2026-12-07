@@ -164,6 +164,15 @@ describe("Z.AI web search grounding", () => {
 		expect(seen.body).toMatchObject({ count });
 	});
 
+	it("returns no more sources than requested when the engine ignores count", async () => {
+		const item = ZAI_REPLY.search_result[0]!;
+		const reply = {
+			search_result: [1, 2, 3, 4, 5].map(i => ({ ...item, link: `https://example.com/${i}`, title: `Result ${i}` })),
+		};
+		const { response } = await search(zai, reply, { numSearchResults: 2 });
+		expect(response?.sources.map(source => source.url)).toEqual(["https://example.com/1", "https://example.com/2"]);
+	});
+
 	it.each([
 		[429, { error: { code: "1113", message: "Insufficient balance or no resource package. Please recharge." } }],
 		[401, { error: { code: "1000", message: "Authentication Failed" } }],
