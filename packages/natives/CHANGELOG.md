@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
 ### Fixed
 
 - Fixed terminal text measurement, slicing, and wrapping to treat `ESC 7`, `ESC 8`, `ESC =`, and `ESC >` as zero-width control sequences.

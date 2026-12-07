@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
 ### Added
 
 - Added `continueShortcuts` to the collaboration `SessionState` API ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).

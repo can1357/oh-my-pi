@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
 ### Added
 
 - Added `input.continueShortcuts` to control which of `.` and `c` continue the session. Set it to `[]` to send both as normal messages. RPC `get_state` reports the active shortcuts in `continueShortcuts` ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
