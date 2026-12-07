@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
 ### Fixed
 
-- Fixed `visibleWidth` measuring Indic conjuncts and other complex-script clusters wider than slicing and truncation cut them, which could misalign or overflow rows ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed `visibleWidth` to measure Indic conjuncts and other complex-script clusters consistently with text slicing and truncation, preventing terminal rows from misaligning or overflowing ([#22037](https://github.com/can1357/oh-my-pi/issues/22037)).
 
 ## [19.4.7] - 2026-12-06
 

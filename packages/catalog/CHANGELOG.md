@@ -6,9 +6,11 @@
 
 - Added the `minimax` web-search grounding for MiniMax Token Plan models (`minimax-code`, `minimax-code-cn`) ([#22107](https://github.com/can1357/oh-my-pi/pull/22107) by [@Xytronix](https://github.com/Xytronix))
 
+## [19.4.8] - 2026-12-07
+
 ### Fixed
 
-- Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))
+- Fixed the thinking levels offered for local Qwen4 models on llama.cpp, LM Studio, and vLLM-compatible engines: `low`, `high`, and `xhigh` are now available instead of the previous options that included the unsupported `medium` level ([#22030](https://github.com/can1357/oh-my-pi/issues/22030)).
 
 ## [19.4.7] - 2026-12-06
 
