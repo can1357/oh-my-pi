@@ -578,6 +578,37 @@ export const cfgTaskMaxRuntimeMs = register({
 	},
 });
 
+export const TASK_PENDING_JOBS = ["handoff", "block"] as const;
+/** What a subagent that finishes with background jobs still running does (`task.pendingJobs`). */
+export type TaskPendingJobs = (typeof TASK_PENDING_JOBS)[number];
+
+export const cfgTaskPendingJobs = register({
+	id: "task.pendingJobs",
+	type: "enum",
+	values: TASK_PENDING_JOBS,
+	default: "handoff",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Pending Jobs",
+		description: "What happens when a subagent finishes while background jobs it started are still running",
+		options: [
+			{
+				value: "handoff",
+				label: "Hand Off",
+				description:
+					"Return the result at once; its running bash jobs pass to the parent, which gets their results and a notice naming them. Eval cells, child agents and isolated runs' jobs still hold the subagent until they settle.",
+			},
+			{
+				value: "block",
+				label: "Block",
+				description:
+					"Refuse every turn end while any job runs: the subagent is reminded each time to wait on its jobs or cancel them",
+			},
+		],
+	},
+});
+
 export const cfgTaskCompletionProbe = register({
 	id: "task.completionProbe",
 	type: "boolean",

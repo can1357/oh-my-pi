@@ -185,6 +185,7 @@ Artifacts and side channels:
    - Shares the parent `local://` root and `ArtifactManager` with subagents.
 - Background work / cancellation
    - `write proc://<jobId>/kill` (empty `content`) or parent tool-call abort cancels background jobs; parent tool-call abort cancels sync runs through the call signal. A cancelled run stops but its agent stays `idle` and resumable. An owned running subagent without a job can be cancelled through `proc://<agentId>/kill`, which aborts and releases its session.
+   - Jobs a subagent leaves running when it finishes (its `yield`, or a turn end without `yield` for a message result) follow `task.pendingJobs`. `handoff` (default) returns the result at once: its running bash jobs move to the parent (`AsyncJobManager.transferJobs`), whose follow-ups carry their results, and the result envelope lists them in `<handed-off-jobs>`. Eval cells, child agents, and every job of an isolated run (its workspace is torn down after the run) cannot move and still hold the run until they settle. `block` answers every turn end that leaves any owned job running with a reminder to `wait` for it or cancel it, until none runs.
    - Missing-`yield` recovery sends up to three internal reminder prompts to the child session.
 
 ## Limits & Caps

@@ -175,10 +175,12 @@ export interface AsyncJob {
 	/** Latest tool-render details reported by the running job. */
 	latestDetails?: AsyncJobDetails;
 	/**
-	 * Registry id of the agent that registered the job (e.g. "Main",
-	 * "AuthLoader"). Used by scoped cancel/list APIs so a subagent's teardown
-	 * does not cancel its parent's jobs. Undefined for callers that don't
-	 * supply an id (e.g. legacy tests, SDK consumers without an agent context).
+	 * Registry id of the agent that owns the job (e.g. "Main", "AuthLoader"):
+	 * the one that registered it, or the parent a finishing subagent handed it
+	 * to ({@link AsyncJobManagerApi.transferJobs}). Used by scoped cancel/list
+	 * APIs so a subagent's teardown does not cancel its parent's jobs, and to
+	 * route the result. Undefined for callers that don't supply an id (e.g.
+	 * legacy tests, SDK consumers without an agent context).
 	 */
 	ownerId?: string;
 	/**
@@ -437,6 +439,12 @@ export interface AsyncJobManagerApi {
 	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
+	/**
+	 * Re-own running jobs to `ownerId`: its delivery sink receives their results and its scoped
+	 * list, wait and cancel calls see them. A finishing subagent hands its jobs to its parent this
+	 * way. Returns the ids moved; settled and unknown ids are skipped.
+	 */
+	transferJobs(jobIds: string[], ownerId: string): string[];
 	/** Evict settled jobs matching the filter now; returns how many. */
 	evictCompletedJobs(filter?: AsyncJobFilter): number;
 	/** The record an evicted job left behind; undefined for live or unknown ids, or a filter whose owner does not match. */
@@ -1003,6 +1011,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
 		this.#cancelJobs(filter, reason);
+	}
+
+	transferJobs(jobIds: string[], ownerId: string): string[] {
+		const moved: string[] = [];
+		for (const id of distinctJobIds(jobIds)) {
+			const job = this.#jobs.get(id);
+			if (job?.status !== "running") continue;
+			job.ownerId = ownerId;
+			moved.push(id);
+			this.#notifyJobsChanged(id);
+		}
+		return moved;
 	}
 
 	#cancelJobs(filter?: AsyncJobFilter, reason?: unknown): void {

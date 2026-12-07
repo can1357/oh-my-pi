@@ -95,6 +95,11 @@ No `yield` tool exists: ROLE mentions of `yield`, sections, or output fields des
 
 Giving up is a last resort. If truly blocked, your final message MUST describe what you tried and the exact blocker.
 {% endif %}
+{% if pendingJobs == "handoff" %}
+Bash jobs you started that still run when you finish pass to your parent with your result; `wait` for any whose outcome your result needs.
+{% elif pendingJobs == "block" %}
+You cannot end a turn while a background job you own runs: `wait` for it or cancel it (`proc://<id>/kill`) first.
+{% endif %}
 You NEVER give up due to uncertainty, missing information obtainable via tools or repo context, or needing a design decision you can derive yourself.
 
 You MUST keep going until this ticket is closed. This matters.
