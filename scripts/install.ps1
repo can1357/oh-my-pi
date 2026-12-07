@@ -478,9 +478,9 @@ function Remove-OmpState {
     # An absolute override names the state root directly; ~user/... is a
     # sibling of the profile directory (CLI expandTilde rule); otherwise it
     # is a name under the profile directory. Only drive-qualified absolutes
-    # and UNC paths pass through as-is — a drive-relative path like \omp
-    # keeps the old profile-joined resolution.
-    $isUnc = $dirName.StartsWith("\\")
+    # and UNC paths (either slash direction) pass through as-is — a
+    # drive-relative path like \omp keeps the old profile-joined resolution.
+    $isUnc = $dirName.StartsWith("\\") -or $dirName.StartsWith("//")
     $isDriveQualified = $dirName.Length -ge 3 -and $dirName[1] -eq ':' -and ($dirName[2] -eq '\' -or $dirName[2] -eq '/')
     if ($isUnc -or $isDriveQualified) {
         $stateRoot = [System.IO.Path]::GetFullPath($dirName)
