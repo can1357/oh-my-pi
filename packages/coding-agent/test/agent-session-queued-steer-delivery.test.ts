@@ -350,6 +350,7 @@ describe("AgentSession queued steer delivery", () => {
 					withLocalSubmission: async (_text, submit) => submit(),
 					hasActiveBtw: () => false,
 					hasActiveOmfg: () => false,
+					isGuidedGoalInterviewActive: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
 				await ctx.composer.onSubmit?.("change direction", ["change direction"]);

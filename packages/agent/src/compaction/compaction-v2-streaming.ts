@@ -138,7 +138,7 @@ export function shouldUseCompactionV2Streaming(
 }
 
 /** Effective compaction request adapter: the `remoteCompaction.api` override, else the model's own API. Always defined — `Model.api` is required. */
-function compactionV2Api(model: Model): Api {
+export function compactionV2Api(model: Model): Api {
 	return model.remoteCompaction?.api ?? model.api;
 }
 
@@ -205,39 +205,32 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(1, Math.floor(value)));
 }
 
-/** Build a V2 streaming compaction request from Responses-native history. */
+/**
+ * Build a V2 streaming compaction request from the body a normal turn sends
+ * for the same context, so the request shares that turn's cached prefix. The
+ * Codex compaction wire contract is applied on every adapter: top-level
+ * `instructions` become the tagged base-instructions item (measured to read the
+ * same cached prefix as top-level instructions on GPT Luna), and Responses Lite
+ * reshapes tools. The compaction trigger is appended at send time.
+ */
 export function buildCompactionV2Request(
 	model: Model,
-	input: unknown[],
-	instructions: string,
+	turnBody: OpenAICodexCompactionBody,
 	options?: {
-		tools?: unknown[];
-		reasoning?: { effort: string; summary: string };
 		sessionId?: string;
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
 ): CompactionV2Request {
-	const cacheOptions = { sessionId: options?.sessionId, promptCacheKey: options?.promptCacheKey };
-	const promptCacheKey = getOpenAIPromptCacheKey(cacheOptions);
-	const body: OpenAICodexCompactionBody = {
-		model: resolveCompactionV2Model(model),
-		input,
-		instructions,
-		stream: true,
-		store: false,
-		...(options?.reasoning || model.useResponsesLite
-			? {
-					reasoning: model.useResponsesLite ? { ...options?.reasoning, context: "all_turns" } : options?.reasoning,
-					include: ["reasoning.encrypted_content"],
-				}
-			: {}),
-		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
-		// No `tool_choice`: an ordinary turn leaves it unset, and the shared prefix must match.
-		...(options?.tools && options.tools.length > 0 ? { tools: options.tools } : {}),
-	};
+	const body: OpenAICodexCompactionBody = { ...turnBody };
 	if (model.useResponsesLite) {
+		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
+		body.reasoning = { ...reasoning, context: "all_turns" };
+		const include = Array.isArray(body.include) ? body.include : [];
+		body.include = include.includes("reasoning.encrypted_content")
+			? include
+			: [...include, "reasoning.encrypted_content"];
 		applyCodexResponsesLiteShape(body);
 	} else {
 		moveCodexInstructionsToInput(body);

@@ -85,11 +85,13 @@ export interface ReplaySafeStreamRetryPolicy {
 
 class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
+	readonly errorId?: number;
 
-	constructor(message: string, status: number | undefined) {
+	constructor(message: string, status: number | undefined, errorId?: number) {
 		super(message);
 		this.name = "FinalizedProviderStreamError";
 		this.status = status;
+		this.errorId = errorId;
 	}
 }
 
@@ -168,7 +170,11 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
 				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
+					new FinalizedProviderStreamError(
+						failedMessage.errorMessage,
+						failedMessage.errorStatus,
+						failedMessage.errorId,
+					),
 				);
 
 			let delayMs: number | undefined;

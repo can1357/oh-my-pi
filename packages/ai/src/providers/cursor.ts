@@ -5082,7 +5082,7 @@ function assistantTextStep(text: string) {
  * user message, step and turn is a blob in the store.
  */
 function buildConversationTurns(history: CursorHistory): Uint8Array[] {
-	const { messages, historyEnd, blobStore, targetModelId, replays } = history;
+	const { messages, historyEnd, blobStore, replays } = history;
 	const { toolResults, pairedToolCallIds } = history.tools;
 	const turns: Uint8Array[] = [];
 	const isUserTurn = (msg: Message) => msg.role === "user" || msg.role === "developer";

@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -140,12 +140,27 @@ describe("streamSink", () => {
 					sink.syncWrites?.("flush");
 					expect(sink.pending()).toBe(0);
 					await sink.flush();
-					const flushed = fs.readFileSync(flushPath, "utf8");
-					expect(flushed.length).toBe(100 * 1024 + "!TEARDOWN!".length);
-					expect(flushed).toContain("!TEARDOWN!");
-					expect(flushed).not.toContain(STREAM_RESET);
+					const flushed = await Bun.file(flushPath).text();
+					expect(flushed).toContain(STREAM_RESET);
+					expect(flushed.split("!TEARDOWN!").length - 1).toBe(1);
+					expect(flushed).toEndWith(STREAM_RESET);
 				} finally {
 					fs.closeSync(appendFd);
+				}
+
+				// Sub-check: syncWrites("flush") with inFlightBytes > 0 and unsentBytes === 0 arms needsSyncReset for a subsequent write.
+				const flushResetPath = path.join(dir, "flush-reset.bin");
+				const resetFd = fs.openSync(flushResetPath, "a");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: resetFd });
+					sink.write("F".repeat(100 * 1024));
+					sink.syncWrites?.("flush");
+					sink.write("!RESTORE!");
+					await sink.flush();
+					const resetFlushed = await Bun.file(flushResetPath).text();
+					expect(resetFlushed).toContain(`${STREAM_RESET}!RESTORE!`);
+				} finally {
+					fs.closeSync(resetFd);
 				}
 
 				// Read-only fd triggers fatal EBADF via onError without racing on closed fd reuse.
@@ -198,6 +213,47 @@ describe("streamSink", () => {
 					fs.closeSync(fd);
 				}
 			} finally {
+				write.mockRestore();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"still delivers a small tail kept by dropQueued() while an EAGAIN retry is pending",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-tail-"));
+			const eagain = Promise.withResolvers<void>();
+			const failWithEagain = Object.assign(
+				(...args: unknown[]) => {
+					const callback = args.at(-1);
+					queueMicrotask(() => {
+						if (typeof callback === "function")
+							callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+						eagain.resolve();
+					});
+				},
+				{ __promisify__: fs.write.__promisify__ },
+			);
+			const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
+			vi.useFakeTimers();
+			try {
+				const outPath = path.join(dir, "out.bin");
+				const fd = fs.openSync(outPath, "w");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+					sink.write("restore");
+					await eagain.promise;
+					expect(sink.dropQueued?.()).toBe("flushed");
+					// The EAGAIN retry must still be armed to write the kept tail.
+					vi.advanceTimersByTime(10);
+					await sink.flush();
+					expect(fs.readFileSync(outPath, "utf8")).toBe("restore");
+				} finally {
+					fs.closeSync(fd);
+				}
+			} finally {
+				vi.useRealTimers();
 				write.mockRestore();
 				fs.rmSync(dir, { recursive: true, force: true });
 			}
