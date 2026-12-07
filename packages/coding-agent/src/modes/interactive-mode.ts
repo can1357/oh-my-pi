@@ -106,7 +106,7 @@ import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
-import type { AgentHubRegistry } from "../registry/agent-hub-types";
+import { type AgentHubRegistry, isSubagentDisplayRunning } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
@@ -1807,11 +1807,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				input: () => {
 					// A collab guest's registry mirrors the host's session: every agent in it is the session's.
 					const root = this.collabGuest ? undefined : this.sessionManager.getSessionFile();
+					const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
 					return collectTrayInput({
 						observers: this.#observerRegistry,
-						refs: getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global())
-							.list()
-							.filter(ref => isSessionTreeRef(ref, root)),
+						refs: registry.list().filter(ref => isSessionTreeRef(ref, root)),
+						isRunning: ref => isSubagentDisplayRunning(registry, ref),
 						manager: this.session.asyncJobManager,
 						snapshot: () => this.session.getAsyncJobSnapshot({ recentLimit: Number.POSITIVE_INFINITY }),
 						irc: IrcBus.existing(),

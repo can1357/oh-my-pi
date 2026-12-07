@@ -22,6 +22,7 @@ export interface AgentMetricsSummary {
 
 /** Live session data and actions used by the agent hub. */
 export interface AgentHubSession {
+	readonly runStartedAt?: number;
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly model: Model | undefined;
 	readonly servingModel?: { selector: string; isFallback: boolean };
@@ -80,4 +81,14 @@ export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordL
 	list(): readonly TRecord[];
 	get(id: string): TRecord | undefined;
 	onChange(listener: () => void): () => void;
+	isRunning?(ref: TRecord): boolean;
+}
+
+/** Whether a subagent ref should be displayed as running in UI indicators. */
+export function isSubagentDisplayRunning<TRecord extends AgentRecordLike>(
+	registry: Pick<AgentHubRegistry<TRecord>, "isRunning">,
+	ref: TRecord,
+): boolean {
+	if (ref.session == null) return ref.status === "running";
+	return registry.isRunning ? registry.isRunning(ref) : ref.status === "running";
 }

@@ -599,7 +599,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// doesn't wire this generically (the live path does it in the executor).
 	// The internal run-state signal precedes deferrable public `agent_end`,
 	// keeping idle-TTL ownership synchronized even while prompts unwind.
-	registry.syncSessionStatus(ref.id, session);
+	registry.syncSessionStatus(ref.id, session, { reconcileIdle: true });
 	attachIrcWakeTurnMonitor(session, {
 		id: ref.id,
 		agent: persistedAgentDefinition(ref.displayName, init),
