@@ -241,6 +241,8 @@ export interface ParsedAgentFields {
 	description: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/** MCP servers the agent's sessions see: absent = every server, empty = none. */
+	mcp?: string[];
 	model?: string[];
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -337,6 +339,20 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
+	// mcp: absent, `*` or `true` → every server; `none`, `false` or `[]` → none; else the named servers.
+	// Any other declaration, YAML-null (an empty `mcp:` or a list commented out) and malformed values
+	// included, grants no server rather than widening access.
+	const rawMcp = frontmatter.mcp;
+	const mcpFlag = parseBoolean(rawMcp);
+	const mcpKeyword = typeof rawMcp === "string" ? rawMcp.trim() : undefined;
+	const mcp =
+		rawMcp === undefined || mcpFlag === true || mcpKeyword === "*"
+			? undefined
+			: mcpFlag === false || mcpKeyword === "none"
+				? []
+				: (parseArrayOrCSV(rawMcp)
+						?.map(s => s.trim())
+						.filter(Boolean) ?? []);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
@@ -353,6 +369,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		description,
 		tools,
 		spawns,
+		mcp,
 		model,
 		output,
 		thinkingLevel,

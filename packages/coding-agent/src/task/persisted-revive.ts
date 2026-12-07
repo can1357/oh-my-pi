@@ -16,6 +16,7 @@ import {
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { MCPManager } from "../mcp/manager";
+import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
@@ -438,12 +439,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
-	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
+	// A subagent limited to no MCP server revives without one, as it spawned.
+	const mcpServers = init.mcpServers;
+	const mcpManager = restrictToolNames || mcpServers?.length === 0 ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
-		? followMCPTools(mcpManager, {
+		? followMCPTools(scopeMCPManager(mcpManager, mcpServers), {
 				scope: reopened.getSessionId(),
 				grants: expectedRef.history?.mcpToolGrants,
 				onClose: recordMCPToolGrants(ref.id),
@@ -531,8 +534,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						enableMCP: !mcpManager,
+						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
+						enableMCP: !mcpManager && mcpServers === undefined,
 						mcpManager,
+						mcpServers,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
 						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
