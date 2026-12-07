@@ -66,6 +66,7 @@ import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "..
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
+import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
@@ -172,6 +173,7 @@ import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants 
 import { assembleYieldResult } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
+	cfgTaskAgentMcp,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 	cfgTaskSoftRequestBudgetNotice,
@@ -5872,11 +5874,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 
-			const mcpServers = intersectMCPServers(options.mcpServers, agent.mcp);
+			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
+			const mcpOverrides = cfgTaskAgentMcp.get(settings);
+			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
+				? parseAgentMcp(mcpOverrides[agent.name])
+				: agent.mcp;
+			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
 			const parentMcp = options.mcpManager;
-			if (agent.mcp?.length && parentMcp) {
+			if (declaredMcp?.length && parentMcp) {
 				// Looks up only the declared names: `listServers()` would summarize every server's tools per spawn.
-				const unknown = agent.mcp.filter(name => parentMcp.describeServer(name) === undefined);
+				const unknown = declaredMcp.filter(name => parentMcp.describeServer(name) === undefined);
 				if (unknown.length > 0) {
 					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
 				}

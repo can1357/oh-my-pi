@@ -619,6 +619,23 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 		expect(forwarded?.enableMCP).toBe(false);
 	}, 20_000);
 
+	it("lets `task.agentMcp` replace the frontmatter declaration either way", async () => {
+		const settings = Settings.isolated({ "task.agentMcp": { task: "*", other: "none" } });
+		const widened = await spawnWith({ mcpManager: manager, settings, agent: { ...taskAgent, mcp: [] } }, child());
+		const names = widened.forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		expect(names).toEqual(expect.arrayContaining([toolOf("alpha"), toolOf("bravo")]));
+
+		const narrowed = await spawnWith(
+			{ mcpManager: manager, settings, agent: { ...taskAgent, name: "other" } },
+			child(),
+		);
+		expect(narrowed.forwarded?.enableMCP).toBe(false);
+	}, 20_000);
+
+	it("rejects a malformed `task.agentMcp` entry at load instead of guessing", () => {
+		expect(() => Settings.isolated({ "task.agentMcp": { scout: 42 } })).toThrow("Invalid task.agentMcp.scout");
+	});
+
 	it("never lets a nested child see a server its spawner could not", async () => {
 		const { result, forwarded } = await spawnWith(
 			{ mcpManager: scopeMCPManager(manager, ["alpha"]), agent: { ...taskAgent, mcp: ["alpha", "bravo"] } },
