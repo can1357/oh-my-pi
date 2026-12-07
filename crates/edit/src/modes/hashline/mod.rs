@@ -92,7 +92,7 @@ impl ModeEngine for HashlineEngine {
 	}
 
 	fn inspect(&self, args: &ArgSnapshot) -> Inspection {
-		inspect_input(args.input.as_deref().unwrap_or_default())
+		inspect_input(args.input.as_deref().unwrap_or_default(), args.path.as_deref())
 	}
 }
 
@@ -160,8 +160,15 @@ fn header_parts(input: &str) -> Vec<(String, usize, usize)> {
 	headers
 }
 
-fn inspect_input(input: &str) -> Inspection {
-	let headers = header_parts(input);
+/// Paths, per-file added lines, and file ops of a (possibly partial) payload.
+/// Ops sent without a header belong to the call's `path`, as staging reads
+/// them.
+fn inspect_input(input: &str, path: Option<&str>) -> Inspection {
+	let options = SplitOptions { cwd: None, path };
+	let headers = match input::headerless_target(input, &options) {
+		Ok(Some(target)) => vec![(target, 0, 0)],
+		_ => header_parts(input),
+	};
 	let paths = headers.iter().map(|(path, ..)| path.clone()).collect();
 	let mut entries = Vec::<(String, String)>::new();
 	for (index, (path, _, body_start)) in headers.iter().enumerate() {
@@ -180,7 +187,7 @@ fn inspect_input(input: &str) -> Inspection {
 		}
 	}
 	let mut file_ops = Vec::new();
-	if let Ok(patch) = Patch::parse(input, &SplitOptions { cwd: None, path: None }) {
+	if let Ok(patch) = Patch::parse(input, &options) {
 		for section in patch.sections {
 			if let Ok(Some(op)) = section.file_op() {
 				match op {
@@ -200,8 +207,10 @@ mod tests {
 
 	#[test]
 	fn inspect_extracts_paths_and_added_lines_from_partial_input() {
-		let inspected =
-			inspect_input("[*** Update File: src/a.ts#ABCD]\nPUT 1.=1:\n+new\n[src/b.ts]\nCUT 2.=2");
+		let inspected = inspect_input(
+			"[*** Update File: src/a.ts#ABCD]\nPUT 1.=1:\n+new\n[src/b.ts]\nCUT 2.=2",
+			None,
+		);
 		assert_eq!(inspected.paths, ["src/a.ts", "src/b.ts"]);
 		assert_eq!(inspected.entries, [("src/a.ts".into(), "new".into())]);
 	}

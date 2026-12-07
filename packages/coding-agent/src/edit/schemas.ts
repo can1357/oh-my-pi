@@ -54,12 +54,14 @@ export const hashlineEditParamsSchema = type({
 export type HashlineParams = typeof hashlineEditParamsSchema.infer;
 
 /**
- * A payload-mode call (`input`) that names its file in `path`, as validated; no mode advertises `path`.
- * Declaring it keeps the single-argument repair from taking the path for a missing payload.
+ * A payload-mode call (`input`) that also sends `path` or a JSON-encoded `edits` list, as validated; no payload
+ * mode advertises either. Declaring them keeps the single-argument repair from taking the path or the list for a
+ * missing payload.
  */
-export const inputWithPathEditSchema = type({
+export const payloadCallEditSchema = type({
 	input: "string",
 	"path?": "string",
+	"edits?": "string",
 });
 
 export const sloppyEditSchema = type({

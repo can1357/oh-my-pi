@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentEvent, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { StreamingEditGuard } from "@oh-my-pi/pi-coding-agent/session/stream-guards";
+import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { formatHashlineHeader } from "@oh-my-pi/pi-coding-agent/tools/hashline-format";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { fileToolSession } from "./helpers/Ucodingagen24";
@@ -128,6 +129,40 @@ describe("streaming edits", () => {
 				if (mode === "replace") expect(error).toContain("No changes would be made");
 				expect(guard.abortTriggered).toBe(mode === "patch");
 				expect(aborts).toHaveLength(mode === "patch" ? 1 : 0);
+			} finally {
+				stream.cancel();
+			}
+		} finally {
+			temp.removeSync();
+		}
+	});
+
+	test("finishes the preview of another harness's replacement in the engine it runs in", async () => {
+		// The patch engine refuses `edits: [{oldText, newText}]` ("Update operation requires diff"), and that final
+		// preview once aborted a call that runs as a replacement.
+		const temp = TempDir.createSync("@stream-replace-shape-");
+		try {
+			const path = "sample.txt";
+			await Bun.write(temp.join(path), "alpha\n");
+			const settings = Settings.isolated({ "edit.mode": "patch", "edit.streamingAbort": true });
+			const { guard, aborts } = createGuard(settings, temp.path());
+			const tool = new EditTool(fileToolSession(temp.path(), settings), "patch");
+			const args = { path, edits: [{ oldText: "alpha", newText: "ALPHA" }] };
+			const final = Promise.withResolvers<unknown>();
+			const stream = streamEdit(tool, args as never, update => {
+				guard.maybeAbort(event(update));
+				if (update && typeof update === "object" && "streaming" in update && update.streaming === false) {
+					final.resolve(update);
+				}
+			});
+			try {
+				expect(await final.promise).toMatchObject({ files: [{ diff: expect.stringContaining("ALPHA") }] });
+				expect(aborts).toEqual([]);
+				const call = { type: "toolCall" as const, id, name: "edit", arguments: args };
+				const registered: Tool = tool;
+				const result = await tool.execute(id, validateAgentToolArguments(registered, call) as never);
+				expect(result.isError).not.toBe(true);
+				expect(await Bun.file(temp.join(path)).text()).toBe("ALPHA\n");
 			} finally {
 				stream.cancel();
 			}

@@ -11,12 +11,19 @@ export const REPLACE_OLD_KEYS = ["old_string", "oldText", "old_text", "oldString
 export const REPLACE_NEW_KEYS = ["new_string", "newText", "new_text", "newString", "new_str", "new"] as const;
 const REPLACE_ALL_KEYS = ["replace_all", "replaceAll"] as const;
 const REPLACE_FIELDS = [REPLACE_OLD_KEYS, REPLACE_NEW_KEYS, REPLACE_ALL_KEYS] as const;
+/** Keys of a `patch` mode entry: an entry holding one is a patch instruction, whatever text it also carries. */
+const PATCH_ENTRY_KEYS = ["diff", "op", "rename"] as const;
 
 /** Whether `record` holds a replacement's old or new text under any name. */
 function namesReplacement(record: Record<string, unknown>): boolean {
 	for (const key of REPLACE_OLD_KEYS) if (Object.hasOwn(record, key)) return true;
 	for (const key of REPLACE_NEW_KEYS) if (Object.hasOwn(record, key)) return true;
 	return false;
+}
+
+/** Whether an `edits` entry is a replacement: replacement text under any name and no patch instruction. */
+function isReplacement(entry: unknown): entry is Record<string, unknown> {
+	return isRecord(entry) && namesReplacement(entry) && !PATCH_ENTRY_KEYS.some(key => Object.hasOwn(entry, key));
 }
 
 /**
@@ -40,7 +47,7 @@ function withCanonicalNames(record: Record<string, unknown>): Record<string, unk
 
 /**
  * `edits` as a list of replacements: a JSON string decodes, and a lone replacement becomes a list of one.
- * Undefined unless every entry holds replacement text.
+ * Undefined unless every entry is a replacement ({@link isReplacement}).
  */
 function replacementEntries(edits: unknown): Record<string, unknown>[] | undefined {
 	let value = edits;
@@ -52,31 +59,32 @@ function replacementEntries(edits: unknown): Record<string, unknown>[] | undefin
 		}
 	}
 	const entries: unknown[] = Array.isArray(value) ? value : [value];
-	if (entries.length === 0) return undefined;
-	for (const entry of entries) if (!isRecord(entry) || !namesReplacement(entry)) return undefined;
-	return entries as Record<string, unknown>[];
+	return entries.length > 0 && entries.every(isReplacement) ? entries : undefined;
 }
 
 /**
  * `args` in the `replace` engine's names when they are a replacement written another harness's way: `edits`
- * whose every entry holds replacement text (a batch), or old or new text at the root (one replacement).
- * Undefined for any other call, including one that carries an `input` payload.
+ * whose every entry is a replacement (a batch), or, with no `edits`, old or new text at the root (one
+ * replacement). Undefined for any other call, including one that carries an `input` payload and a batch holding
+ * a patch instruction, which keeps its native shape.
  */
 export function replaceArguments(args: Record<string, unknown>): Record<string, unknown> | undefined {
 	if (typeof args.input === "string" || typeof args._input === "string") return undefined;
-	const entries = Object.hasOwn(args, "edits") ? replacementEntries(args.edits) : undefined;
-	if (entries) return { ...args, edits: entries.map(withCanonicalNames) };
+	if (Object.hasOwn(args, "edits")) {
+		const entries = replacementEntries(args.edits);
+		return entries && { ...args, edits: entries.map(withCanonicalNames) };
+	}
 	return namesReplacement(args) ? withCanonicalNames(args) : undefined;
 }
 
 /** Whether `edit` arguments are a `replace` call in the engine's own names: one replacement, or a batch. */
 export function isReplaceCall(args: unknown): boolean {
 	if (!isRecord(args) || typeof args.input === "string") return false;
-	if (typeof args.old_string === "string") return true;
 	const { edits } = args;
+	if (edits === undefined) return typeof args.old_string === "string";
 	return (
 		Array.isArray(edits) &&
 		edits.length > 0 &&
-		edits.every(entry => isRecord(entry) && typeof entry.old_string === "string")
+		edits.every(entry => isReplacement(entry) && typeof entry.old_string === "string")
 	);
 }

@@ -27,6 +27,7 @@ import {
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -82,7 +83,7 @@ import {
 	applyPatchSchema,
 	type HashlineParams,
 	hashlineEditParamsSchema,
-	inputWithPathEditSchema,
+	payloadCallEditSchema,
 	type MagicEditParams,
 	magicEditSchema,
 	type PatchParams,
@@ -598,9 +599,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	/**
 	 * Every mode reads a replacement written in another harness's names or layout ({@link replaceArguments}):
-	 * it validates as a `replace` call and runs in that engine. A payload-mode call that names its file in `path`
-	 * but sends no `input` validates with `path` declared, so the single-argument repair cannot take the path for
-	 * the payload and the call is refused for the payload it lacks.
+	 * it validates as a `replace` call and runs in that engine. A payload-mode call without its `input` takes a
+	 * payload the model wrote into the intent field `i` (the agent loop hands back a several-line `i` it stripped
+	 * from such a call); one that sends `path` or a JSON-encoded `edits` list instead validates with both declared,
+	 * so the single-argument repair cannot take either for the payload and the call is refused for the one it lacks.
 	 */
 	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
 		const parameters = this.parameters;
@@ -612,8 +614,15 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			return { arguments: replace, parameters: replaceEditSchema };
 		}
 		if (parameters === replaceEditSchema || parameters === patchEditSchema) return undefined;
-		if (args.input !== undefined || !Object.hasOwn(args, "path")) return undefined;
-		return { arguments: args, parameters: inputWithPathEditSchema };
+		if (args.input !== undefined) return undefined;
+		const intent = args[INTENT_FIELD];
+		if (typeof intent === "string") {
+			const adapted: Record<string, unknown> = { ...args, input: intent };
+			delete adapted[INTENT_FIELD];
+			return { arguments: adapted };
+		}
+		if (typeof args.path !== "string" && typeof args.edits !== "string") return undefined;
+		return { arguments: args, parameters: payloadCallEditSchema };
 	}
 
 	get examples(): readonly ToolExample[] | undefined {
@@ -703,8 +712,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		this.#sessions.get(init.toolCallId)?.native.close();
 		const rawInput = init.customWireName !== undefined;
 		let settled: Promise<void> = Promise.resolve();
-		const startPreview = (raw: boolean): OpenEditSession => {
-			const call = this.#openSession(raw, undefined, (error, batch) => {
+		const startPreview = (raw: boolean, mode?: EditMode): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, mode, (error, batch) => {
 				if (error) {
 					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
 					return;
@@ -745,13 +754,18 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			},
 			end: args => {
 				if (this.#sessions.get(init.toolCallId) !== open) return;
-				const json = JSON.stringify(args);
-				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				// The final preview reads a replacement written another harness's way as it runs: renamed, in `replace`.
+				const final = (isRecord(args) && replaceArguments(args)) || args;
+				const mode = this.#modeOf(final);
+				const json = JSON.stringify(final);
+				const matches =
+					final === args && (rawInput ? isRecord(args) && args.input === streamed : json === streamed);
 				if (!matches) {
-					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
-					if (rawInput) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text, and an
+					// engine of another mode would refuse the call's shape.
+					if (rawInput || mode !== open.mode) {
 						open.native.close();
-						open = startPreview(false);
+						open = startPreview(false, mode);
 						this.#sessions.set(init.toolCallId, open);
 					}
 					open.native.setArgsJson(json);
@@ -815,7 +829,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			// No deltas were streamed (non-streaming provider, inline recovery,
 			// Cursor batch frames), or a pre-execution hook revised the arguments:
 			// the parsed args are the whole effective payload.
-			open = this.#openSession(false, signal, undefined, mode);
+			open = this.#openSession(false, signal, mode);
 			open.native.setArgsJson(argsJson);
 			open.native.finish();
 		}
@@ -929,8 +943,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	 * so repeat lookups for one object pay once.
 	 */
 	#inspect(args: unknown): EditInspection {
-		if (this.#magic) {
-			// The payload names its files itself; the native inspectors do not know its syntax.
+		// Described changes name their files themselves; the native inspectors do not know their syntax. A
+		// replacement runs in `replace` in every mode, so it is inspected there.
+		if (this.#magic && !isReplaceCall(args)) {
 			const input = (args as { input?: unknown } | null | undefined)?.input;
 			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
 		}
@@ -962,8 +977,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	#openSession(
 		rawInput: boolean,
 		signal?: AbortSignal,
-		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
 		mode: EditMode = this.mode,
+		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
 	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
 		const call: EditCall = {

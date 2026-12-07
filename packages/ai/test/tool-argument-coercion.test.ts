@@ -754,6 +754,13 @@ describe("single-string-field coercion", () => {
 			{ input: 123, _input: "hello" },
 			{ input: "123" },
 		],
+		[
+			// A tool may take raw JSON text as its argument; JSON syntax says nothing about where it was meant to go.
+			"remaps a lone string holding JSON text",
+			type({ input: type("string") }),
+			{ _input: '[{"op":"update"}]' },
+			{ input: '[{"op":"update"}]' },
+		],
 	]);
 
 	it("rejects an ambiguous two-string payload identically in either key order", () => {
@@ -766,14 +773,6 @@ describe("single-string-field coercion", () => {
 		expect(second).toBe(first);
 		expect(first).toContain('Validation failed for tool "t"');
 		expect(first).toContain("path must be a string (was missing)");
-	});
-
-	it("never takes a lone string holding a JSON list for the payload", () => {
-		// An `edits` list sent to the patch-string `edit` once became its patch text and drew "File not found: [{…".
-		const args = { edits: JSON.stringify([{ op: "update", diff: "@@\n-a\n+b" }]) };
-		expect(errorOf(() => run(type({ input: type("string") }), args))).toContain(
-			"input must be a string (was missing)",
-		);
 	});
 });
 

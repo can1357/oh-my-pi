@@ -230,12 +230,13 @@ impl PatchSection {
 pub struct Patch {
 	pub sections: Vec<PatchSection>,
 }
-/// Optional context for section splitting and headerless streaming recovery.
+/// Optional context for section splitting and headerless recovery.
 #[derive(Default)]
 pub struct SplitOptions<'a> {
 	/// Working directory used to shorten absolute header paths.
 	pub cwd:  Option<&'a Path>,
-	/// Target path used when a streaming body has no header yet.
+	/// The call's structured `path`: the file ops sent without any header belong
+	/// to ([`headerless_target`]).
 	pub path: Option<&'a str>,
 }
 impl Patch {
@@ -424,14 +425,17 @@ fn split_raw_sections(
 	input: &str,
 	options: &SplitOptions<'_>,
 ) -> Result<Vec<RawSection>, EditError> {
-	let input = normalize_fallback(input, options)?;
-	let stripped = strip_leading_blanks(&input);
+	let target = headerless_target(input, options)?;
+	let stripped = match target {
+		Some(_) => input.strip_prefix('\u{feff}').unwrap_or(input).to_owned(),
+		None => strip_leading_blanks(input),
+	};
 	let lines: Vec<&str> = stripped
 		.split('\n')
 		.map(|line| line.strip_suffix('\r').unwrap_or(line))
 		.collect();
 	let first = lines.first().copied().unwrap_or("");
-	if parse_header_line(first, options.cwd)?.is_none() {
+	if target.is_none() && parse_header_line(first, options.cwd)?.is_none() {
 		if is_unified_hunk_header(first.trim_end()) {
 			return Err(EditError::parse(
 				"unified-diff hunk header (`@@ -N,M +N,M @@`) is not valid in hashline. File sections \
@@ -448,7 +452,16 @@ fn split_raw_sections(
 	}
 	let tokenizer = Tokenizer::new();
 	let mut sections = Vec::new();
-	let mut current: Option<RawSection> = None;
+	// Headerless ops form one untagged section of the target, so staging answers
+	// with its current tag.
+	let mut current = target.map(|path| RawSection {
+		path,
+		file_hash: None,
+		diff: String::new(),
+		interleaved: false,
+		placeholder: false,
+		boundaries: Vec::new(),
+	});
 	let mut body = Vec::new();
 	for line in lines {
 		let clean = unbracket_envelope_markers(line.trim_end());
@@ -469,25 +482,32 @@ fn split_raw_sections(
 	flush_section(&mut sections, &mut current, &mut body);
 	Ok(sections)
 }
-fn normalize_fallback(input: &str, options: &SplitOptions<'_>) -> Result<String, EditError> {
+
+/// The file headerless ops belong to: the call's structured `path`.
+///
+/// Applies when no row is a section header and some row is an op. The path is
+/// taken as a file name, never parsed as header text, so a `#TAG`-like suffix
+/// in it names a different file instead of supplying a snapshot tag.
+pub fn headerless_target(
+	input: &str,
+	options: &SplitOptions<'_>,
+) -> Result<Option<String>, EditError> {
 	let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
 	for line in stripped.lines() {
 		if parse_header_line(line, options.cwd)?.is_some() {
-			return Ok(input.to_string());
+			return Ok(None);
 		}
 	}
 	let Some(path) = options.path else {
-		return Ok(input.to_string());
+		return Ok(None);
 	};
 	if !contains_recognizable_hashline_operations(input) {
-		return Ok(input.to_string());
+		return Ok(None);
 	}
 	let path = normalize_hashline_path(path, options.cwd);
-	if path.is_empty() {
-		return Ok(input.to_string());
-	}
-	Ok(format!("[{path}]\n{input}"))
+	Ok((!path.is_empty()).then_some(path))
 }
+
 fn flush_section(
 	sections: &mut Vec<RawSection>,
 	current: &mut Option<RawSection>,

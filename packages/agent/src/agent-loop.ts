@@ -14,7 +14,6 @@ import {
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
-	singleRequiredStringKey,
 	streamSimple,
 	stripSchemaDescriptions,
 	type Tool,
@@ -1179,18 +1178,20 @@ export function extractIntent(args: Record<string, unknown>): {
 }
 
 /**
- * `args` with a multi-line harness intent as the tool's lone required string argument, when the call left that
- * argument out: models that mistake `i` for the payload write the whole argument there, and no intent spans
- * several lines. Undefined when the tool reads anything else or the intent is one line.
+ * `args` with the harness intent the loop stripped put back as `i`, for a call that failed validation without it,
+ * when the tool's {@link AgentTool.adaptArguments} takes that `i` into its arguments: models that mistake `i` for
+ * the payload write the whole argument there. Undefined for a tool whose adapter leaves `i` alone, and for an intent
+ * without several lines of content, which reads as an intent.
  */
-function intentAsPayload(
+function argsWithPayloadIntent(
 	tool: AgentTool,
 	intent: unknown,
 	args: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-	if (typeof intent !== "string" || !intent.includes("\n")) return undefined;
-	const key = singleRequiredStringKey(toolWireSchema(tool));
-	return key === undefined || args[key] !== undefined ? undefined : { ...args, [key]: intent };
+	if (!tool.adaptArguments || typeof intent !== "string" || !intent.trim().includes("\n")) return undefined;
+	const withIntent = { ...args, [INTENT_FIELD]: intent };
+	const adapted = tool.adaptArguments(withIntent);
+	return adapted && !Object.hasOwn(adapted.arguments, INTENT_FIELD) ? withIntent : undefined;
 }
 
 /**
@@ -3344,7 +3345,7 @@ async function prepareToolCallDispatch(
 		let observableArgs = validate(argsForExecution);
 		if (observableArgs === undefined && tool) {
 			// Only a call that fails as sent is read this way: one that validates keeps `i` as its intent.
-			const payloadArgs = intentAsPayload(tool, sentIntent, argsForExecution);
+			const payloadArgs = argsWithPayloadIntent(tool, sentIntent, argsForExecution);
 			if (payloadArgs) {
 				try {
 					observableArgs = validateAgentToolArguments(tool, { ...toolCall, arguments: payloadArgs });

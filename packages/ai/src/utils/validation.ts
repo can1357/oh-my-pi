@@ -1328,7 +1328,7 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): { v
  * field, else `undefined`. Recognizes the closed single-argument tool shape
  * (`{ type: "object", properties: { X: { type: "string" } }, required: ["X"] }`).
  */
-export function singleRequiredStringKey(schema: unknown): string | undefined {
+function singleRequiredStringKey(schema: unknown): string | undefined {
 	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return undefined;
 	const obj = schema as Record<string, unknown>;
 	if (obj.type !== "object") return undefined;
@@ -1344,9 +1344,6 @@ export function singleRequiredStringKey(schema: unknown): string | undefined {
 	return (propertySchema as Record<string, unknown>).type === "string" ? key : undefined;
 }
 
-/** The types a string holding JSON container text parses to. */
-const JSON_CONTAINER_TYPES = ["array", "object"];
-
 /**
  * LLM-quirk repair for single-argument tools. When a tool declares exactly one
  * property — a required string — some providers deliver the payload under a
@@ -1355,9 +1352,7 @@ const JSON_CONTAINER_TYPES = ["array", "object"];
  * key is absent but exactly one other field holds a string, adopt that string
  * as the declared key so the call validates instead of failing with "<key> was
  * missing". A present-but-wrong-type value is left alone so its real type error
- * still surfaces, and a string holding a JSON array or object is never adopted:
- * that is structured data (an `edits` list sent to a tool that reads one patch
- * string), not the payload under another name.
+ * still surfaces.
  *
  * Two or more string candidates are ambiguous: nothing distinguishes the real
  * argument from the model's other fields, so picking one would resolve by
@@ -1382,13 +1377,7 @@ function normalizeSingleStringField(schema: unknown, value: unknown): { value: u
 		}
 		adopted = candidate;
 	}
-	if (
-		ambiguous ||
-		adopted === undefined ||
-		tryParseJsonForTypes(record[adopted] as string, JSON_CONTAINER_TYPES).changed
-	) {
-		return { value, changed: false };
-	}
+	if (ambiguous || adopted === undefined) return { value, changed: false };
 	const next = { ...record, [key]: record[adopted] };
 	delete next[adopted];
 	return { value: next, changed: true };

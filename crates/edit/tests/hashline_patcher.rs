@@ -34,6 +34,20 @@ fn matcher_paths_accept_partial_sections_and_header_noise() {
 }
 
 #[test]
+fn matcher_paths_name_the_call_path_for_ops_sent_without_a_header() {
+	// Approval and stream matchers see the file staging edits: the call's
+	// `path`, taken as a file name even where it ends like a tag.
+	let engine = HashlineEngine { enforce_seen_lines: false, max_columns: 512 };
+	let inspected = engine.inspect(&ArgSnapshot {
+		path: Some("src/a.ts#1A2B".into()),
+		input: Some("PUT 1.=1:\n+one".into()),
+		..ArgSnapshot::default()
+	});
+	assert_eq!(inspected.paths, ["src/a.ts#1A2B"]);
+	assert_eq!(inspected.entries, [("src/a.ts#1A2B".into(), "one".into())]);
+}
+
+#[test]
 fn no_op_diagnostics_preserve_model_guidance() {
 	assert_eq!(
 		no_change_diagnostic("a.ts"),
@@ -615,6 +629,25 @@ async fn call_path_heads_ops_sent_without_a_header() {
 		.await
 		.expect("the input's header wins over the call's path");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some("alpha\nBETA\ngamma\n"));
+}
+
+#[tokio::test]
+async fn call_path_never_supplies_a_snapshot_tag() {
+	// A `path` ending in `#` and a tag names that file; it does not tag the base
+	// file, so the untagged ops apply nowhere.
+	let current = omp_edit::store::file_hash(UNTAGGED_TEXT);
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", UNTAGGED_TEXT);
+	let writer = common::DiskWriter::default();
+	let path = format!("a.txt#{current}");
+	let error = workspace
+		.apply_json(&json!({ "path": path, "input": "PUT 2.=2:\n+BETA\n" }), &writer)
+		.await
+		.expect_err("a structured path must not tag the base file")
+		.to_string();
+	assert_eq!(error, format!("File not found: {path}. Use the write tool to create new files."));
+	assert!(writer.requests.lock().is_empty());
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(UNTAGGED_TEXT));
 }
 
 #[test]
