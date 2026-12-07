@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the `groq` web-search grounding for Groq's GPT-OSS models, which search through Groq's server-side `browser_search` tool
+- Added the `groq` web-search grounding for Groq's GPT-OSS models, which search through Groq's server-side `browser_search` tool ([#22105](https://github.com/can1357/oh-my-pi/pull/22105) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
