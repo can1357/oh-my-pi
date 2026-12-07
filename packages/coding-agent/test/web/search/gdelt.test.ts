@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
@@ -37,9 +37,20 @@ function makeParams(query: string, fetch: FetchImpl): SearchParams {
 	};
 }
 
+/** Settle every pending promise continuation; `setImmediate` stays real under fake timers. */
+function drainPending(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
 describe("GDELT search provider", () => {
 	beforeEach(() => {
 		resetGdeltRequestSlotsForTests();
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
 	});
 
 	it("maps phrases, exclusions, OR groups, sites, and date bounds onto DOC API parameters", async () => {
@@ -148,5 +159,30 @@ describe("GDELT search provider", () => {
 			provider: "gdelt",
 			status: 429,
 		});
+	});
+
+	it("waits only on requests actually sent, not on queued searches that were aborted", async () => {
+		const start = Date.UTC(2026, 11, 6, 12);
+		vi.useFakeTimers({ now: start });
+		const capture = captureFetch();
+		await searchGdelt(makeParams("ukraine", capture.fetchMock));
+
+		const cancel = new AbortController();
+		const queued = [
+			searchGdelt({ ...makeParams("gaza", capture.fetchMock), signal: cancel.signal }),
+			searchGdelt({ ...makeParams("sudan", capture.fetchMock), signal: cancel.signal }),
+		];
+		cancel.abort();
+		expect((await Promise.allSettled(queued)).map(result => result.status)).toEqual(["rejected", "rejected"]);
+
+		vi.advanceTimersByTime(4_900);
+		const next = searchGdelt(makeParams("taiwan", capture.fetchMock));
+		await drainPending();
+		expect(capture.urls).toHaveLength(1);
+
+		vi.advanceTimersByTime(100);
+		await drainPending();
+		expect(capture.urls.map(url => url.searchParams.get("query"))).toEqual(["ukraine", "taiwan"]);
+		await next;
 	});
 });

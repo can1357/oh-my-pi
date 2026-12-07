@@ -7,7 +7,7 @@
  * defaults and runs when a role, fallback chain, or per-request selector
  * names `web/gdelt`.
  */
-import { sleepUntil, tryParseJson } from "@oh-my-pi/pi-utils";
+import { sleepUntil, tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
@@ -48,23 +48,33 @@ interface GdeltArticle {
 	sourcecountry?: string | null;
 }
 
-/** Start of the next allowed request, shared by every search in this process. */
-let nextRequestAt = 0;
+/** When this process last sent a GDELT request; every search shares it. */
+let lastRequestAt = Number.NEGATIVE_INFINITY;
+/** Settles once every search queued so far has sent its request or given up. */
+let requestQueue: Promise<void> = Promise.resolve();
 
 /**
- * Wait for this process's next GDELT request slot. Slots are claimed in call
- * order before waiting, so concurrent searches queue instead of colliding.
+ * Wait until this process may send its next GDELT request. Searches take turns
+ * in call order, and each turn waits out the interval since the last request
+ * actually sent, so a search aborted while queued gives its turn back.
  */
 async function claimRequestSlot(signal: AbortSignal | undefined): Promise<void> {
-	const now = Date.now();
-	const slot = Math.max(now, nextRequestAt);
-	nextRequestAt = slot + MIN_REQUEST_INTERVAL_MS;
-	if (slot > now) await sleepUntil(slot, signal);
+	const previous = requestQueue;
+	const { promise: turn, resolve: endTurn } = Promise.withResolvers<void>();
+	requestQueue = previous.then(() => turn);
+	try {
+		await untilAborted(signal, previous);
+		await sleepUntil(lastRequestAt + MIN_REQUEST_INTERVAL_MS, signal);
+		lastRequestAt = Date.now();
+	} finally {
+		endTurn();
+	}
 }
 
-/** Forget the claimed request slots, so tests do not wait on each other. */
+/** Forget earlier requests and queued searches, so tests do not wait on each other. */
 export function resetGdeltRequestSlotsForTests(): void {
-	nextRequestAt = 0;
+	lastRequestAt = Number.NEGATIVE_INFINITY;
+	requestQueue = Promise.resolve();
 }
 
 /**
