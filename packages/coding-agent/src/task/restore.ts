@@ -152,21 +152,62 @@ function endedRunOf(job: unknown): { agentId: string; endedAt: number } | undefi
 	return { agentId: record.agentId, endedAt: record.endTime };
 }
 
-/** The `details` of an `async-result` delivery, in either form a journal persists it. */
-function deliveryDetails(entry: SessionEntry): unknown {
-	if (entry.type === "custom_message") {
-		return entry.customType === ASYNC_RESULT_MESSAGE_TYPE ? entry.details : undefined;
+/**
+ * The agent and settle time of a task job a `wait`/`proc` snapshot reports as ended. Taking the
+ * result through a snapshot supersedes its `async-result` push, so this is the only record of
+ * it. `agentUrlId` is the agent whose transcript the job ran, else the job id names it.
+ */
+function snapshotRunOf(job: unknown): { agentId: string; endedAt: number } | undefined {
+	if (typeof job !== "object" || job === null) return undefined;
+	const record = job as {
+		agentUrlId?: unknown;
+		id?: unknown;
+		settledAtMs?: unknown;
+		status?: unknown;
+		type?: unknown;
+	};
+	if (record.type !== "task" || typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) {
+		return undefined;
 	}
-	if (entry.type === "message" && entry.message.role === "custom") {
-		return entry.message.customType === ASYNC_RESULT_MESSAGE_TYPE ? entry.message.details : undefined;
+	const agentId = typeof record.agentUrlId === "string" ? record.agentUrlId : record.id;
+	if (typeof agentId !== "string" || typeof record.settledAtMs !== "number" || !Number.isFinite(record.settledAtMs)) {
+		return undefined;
 	}
-	return undefined;
+	return { agentId, endedAt: record.settledAtMs };
+}
+
+type EndedRun = { agentId: string; endedAt: number };
+
+/** Every task run `entry` records as ended: an `async-result` delivery, or a `wait`/`proc` result. */
+function endedRunsIn(entry: SessionEntry): EndedRun[] {
+	const runs: EndedRun[] = [];
+	const add = (ended: EndedRun | undefined) => {
+		if (ended) runs.push(ended);
+	};
+	const delivery =
+		entry.type === "custom_message"
+			? entry
+			: entry.type === "message" && entry.message.role === "custom"
+				? entry.message
+				: undefined;
+	if (delivery) {
+		if (delivery.customType !== ASYNC_RESULT_MESSAGE_TYPE) return runs;
+		const jobs = (delivery.details as { jobs?: unknown } | undefined)?.jobs;
+		if (Array.isArray(jobs)) for (const job of jobs) add(endedRunOf(job));
+	} else if (entry.type === "message" && entry.message.role === "toolResult") {
+		const details = entry.message.details as { jobs?: unknown; proc?: { jobs?: unknown; job?: unknown } } | undefined;
+		if (Array.isArray(details?.jobs)) for (const job of details.jobs) add(snapshotRunOf(job));
+		if (Array.isArray(details?.proc?.jobs)) for (const job of details.proc.jobs) add(snapshotRunOf(job));
+		add(snapshotRunOf(details?.proc?.job));
+	}
+	return runs;
 }
 
 /**
- * When each subagent's run last ended, from the parent journal's `async-result`
- * deliveries: a delivered `completed` or `failed` result is the parent's own
- * record that the run ended. The time is the job's own `endTime`, not the
+ * When each subagent's run last ended, from the parent journal: a delivered
+ * `async-result`, or a `wait`/`proc` result that handed the parent the job's
+ * `completed` or `failed` snapshot (which supersedes the delivery), is the
+ * parent's own record that the run ended. The time is the job's own `endTime`, not the
  * delivery's, because a delivery can be built long after the job settled, and a
  * child woken in between has transcript entries between the two.
  *
@@ -174,8 +215,8 @@ function deliveryDetails(entry: SessionEntry): unknown {
  * power loss) leaves a transcript that still ends mid-turn, so
  * {@link hasRestorableTurn} reads it as interrupted. A clean dispose is not that
  * case: parking a kept-alive subagent disposes it in `AgentLifecycleManager.park`,
- * which appends a `session_exit` of kind `normal`, and `hasRestorableTurn`
- * refuses that.
+ * which records a `session_exit` of kind `normal` when the session has a turn to
+ * account for, and `hasRestorableTurn` refuses that.
  * The parent's delivery is the only record that such a run ended. A child that
  * woke again afterward has a newer transcript entry, and {@link findRevivals}
  * keeps restoring it.
@@ -187,11 +228,7 @@ function deliveryDetails(entry: SessionEntry): unknown {
 function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, number> {
 	const cutoffs = new Map<string, number>();
 	for (const entry of entries) {
-		const jobs = (deliveryDetails(entry) as { jobs?: unknown } | undefined)?.jobs;
-		if (!Array.isArray(jobs)) continue;
-		for (const job of jobs) {
-			const ended = endedRunOf(job);
-			if (!ended) continue;
+		for (const ended of endedRunsIn(entry)) {
 			const previous = cutoffs.get(ended.agentId);
 			if (previous === undefined || ended.endedAt > previous) cutoffs.set(ended.agentId, ended.endedAt);
 		}
