@@ -4,15 +4,15 @@
  * `OMP_DAEMON_DIR` is the only seam the client and server share, so it is set
  * (and `OMP_DAEMON_TCP` cleared) for the duration of one test and restored by
  * `dispose()`, which also shuts the daemon down, kills any process the test
- * tracked, and removes the dir.
+ * tracked and every daemon started for the dir, and removes the dir.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FileLock } from "@oh-my-pi/pi-natives";
+import { FileLock, listProcessesWithEnvPrefix, Process } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG } from "../../src/daemon/protocol";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
 
@@ -38,6 +38,19 @@ export function isAlive(pid: number): boolean {
 		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * SIGKILL every daemon process started for `dir`, tracked or not. A client that cannot dial spawns
+ * another daemon every second until one answers, so on a loaded machine a test can start daemons
+ * nobody tracked; one that starts after `dir` is removed makes it again and takes its free lock. Each
+ * has `dir` in its environment; where no process environment is readable (Windows) this finds none.
+ */
+function killDaemonsOf(dir: string): void {
+	for (const daemon of listProcessesWithEnvPrefix(DAEMON_DIR_ENV, dir)) {
+		if (daemon.envValue !== dir || !daemon.command.split(" ").includes(DAEMON_WORKER_ARG)) continue;
+		Process.fromPid(daemon.pid)?.signal(os.constants.signals.SIGKILL);
 	}
 }
 
@@ -120,6 +133,7 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
+			killDaemonsOf(this.dir);
 			await fs.rm(this.dir, { recursive: true, force: true });
 		}
 	}
