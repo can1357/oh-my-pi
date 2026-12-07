@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Hindsight losing the last turns when a session closes before the server responds or a short session is resumed without new turns ([#22024](https://github.com/can1357/oh-my-pi/issues/22024)).
+- Fixed Hindsight losing the last turns when a session closes before the server responds or a short session is resumed without new turns ([#22024](https://github.com/can1357/oh-my-pi/issues/22024), [#22116](https://github.com/can1357/oh-my-pi/pull/22116) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.4.8] - 2026-12-07
 
