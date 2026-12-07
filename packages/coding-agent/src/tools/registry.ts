@@ -287,8 +287,6 @@ export interface ToolSession {
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
-	/** Whether this session may expose `todo` (with `todo.enabled`). `false` drops it here only, not in subagents. */
-	enableTodo?: boolean;
 	/**
 	 * Whether MCP capabilities may be forwarded to child sessions. `false`
 	 * prohibits inherited-manager and process-global MCP fallback.
@@ -838,11 +836,7 @@ async function buildBuiltinToolPlan(
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
-			return (
-				session.enableTodo !== false &&
-				(!includeYield || session.prewalkArmed === true) &&
-				cfgTodoEnabled.get(session.settings)
-			);
+			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
