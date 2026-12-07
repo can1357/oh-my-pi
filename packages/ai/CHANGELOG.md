@@ -16,6 +16,7 @@
 - Antigravity CLI keeps its live conversation when the model plans several tool calls in one response, running them as consecutive steps instead of replaying the whole history into a new conversation ([#22176](https://github.com/can1357/oh-my-pi/issues/22176))
 - Fixed concurrent omp sessions signing out locally stored OAuth accounts when an auth broker is configured and one session has already spent the refresh token.
 - Antigravity CLI keeps the live conversation across `/shake` elisions and rejects an oversized history replay instead of silently losing the latest prompt ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
+- Anthropic OAuth tokens that reject Claude Code `anthropic-beta` values (e.g. WIF workspace tokens refusing `tool-provenance-2026-10-26`) no longer fail every turn with HTTP 400: the refused betas are dropped on retry and for the rest of the session ([#22197](https://github.com/can1357/oh-my-pi/issues/22197))
 - Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
