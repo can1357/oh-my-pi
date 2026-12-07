@@ -369,6 +369,8 @@ interface OpenAIDetection {
 	isVenice: boolean;
 	requiresEnabledThinking: boolean;
 	isXiaomiMimo: boolean;
+	/** A local model server by provider id or type (llama.cpp, LM Studio, vLLM, Ollama), on any URL. */
+	isLocalServerProvider: boolean;
 	isLocalOpenAICompatBackend: boolean;
 	isLocalServingBackend: boolean;
 	isOpenRouter: boolean;
@@ -389,9 +391,9 @@ function detectOpenAI(
 	const isDirectDeepseekApi = endpoint.hosts.model.deepseekDirect;
 	const isDeepseekFamily = endpoint.hosts.model.deepseekFamily || facts.is("deepseek");
 	const isDeepseekReasoning = isDeepseekFamily && reasoningCapable;
+	const isLocalServerProvider = LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true;
 	const isLocalOpenAICompatBackend =
-		PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
-		(LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true || endpoint.loopback);
+		PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true && (isLocalServerProvider || endpoint.loopback);
 	return {
 		facts,
 		endpoint,
@@ -406,6 +408,7 @@ function detectOpenAI(
 		isVenice: endpoint.hosts.model.venice,
 		requiresEnabledThinking: isMoonshotNative && facts.is("kimi") && facts.family("k2.7-code"),
 		isXiaomiMimo: isXiaomiHost && facts.is("mimo"),
+		isLocalServerProvider,
 		isLocalOpenAICompatBackend,
 		isLocalServingBackend: isLocalOpenAICompatBackend || endpoint.loopback,
 		isOpenRouter: endpoint.hosts.model.openrouter,
@@ -615,7 +618,9 @@ function detectOpenAICompat(
 				: d.isLocalOpenAICompatBackend
 					? "grammar"
 					: undefined,
-		streamFirstEventTimeoutMs: d.isLocalServingBackend ? 0 : undefined,
+		// Unbounded prefill only for a declared local server: a loopback or LAN URL
+		// can be a proxy in front of a remote API, whose stalled request must time out.
+		streamFirstEventTimeoutMs: d.isLocalServerProvider ? 0 : undefined,
 		streamIdleTimeoutMs,
 		stripDeepseekSpecialTokens: false,
 		neutralizeDeepseekSpecialTokens: false,
@@ -755,10 +760,9 @@ function resolveOpenAIResponsesPolicy(
 	const supportsPromptCacheBreakpoints = endpoint.official && facts.is("openai") && facts.revGte("5.6");
 	const thinkingFormat: ResolvedOpenAISharedCompat["thinkingFormat"] = isOpenRouter ? "openrouter" : "openai";
 	const reasoningCapable = compatReasoning(spec, axes);
+	const isLocalServerProvider = LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true;
 	const isLocalServingBackend =
-		(PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true &&
-			LOCAL_OPENAI_COMPAT_PROVIDERS[backendProvider] === true) ||
-		endpoint.loopback;
+		(PROXY_OPENAI_COMPAT_PROVIDERS[backendProvider] !== true && isLocalServerProvider) || endpoint.loopback;
 	const isAnthropicModel = facts.is("anthropic");
 	const isDeepseekFamily = facts.is("deepseek");
 
@@ -852,7 +856,8 @@ function resolveOpenAIResponsesPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
-		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
+		// As in chat completions, a loopback or LAN URL alone keeps the first-event deadline.
+		streamFirstEventTimeoutMs: isLocalServerProvider ? 0 : spec.compat?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,

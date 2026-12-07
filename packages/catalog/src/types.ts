@@ -574,7 +574,8 @@ export interface OpenAICompat {
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
-	 * (disabled for local OpenAI-compatible backends).
+	 * (disabled for the llama.cpp, LM Studio, vLLM and Ollama providers; a
+	 * loopback or LAN base URL alone keeps the transport default).
 	 */
 	streamFirstEventTimeoutMs?: number;
 	/**

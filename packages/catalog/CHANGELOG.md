@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))
+- Fixed a loopback or LAN base URL, such as a local proxy at `http://127.0.0.1:8787/v1`, switching off the first-event stream timeout: a request its upstream never answered waited until the run was killed instead of timing out and being retried. The llama.cpp, LM Studio, vLLM and Ollama providers still wait for the first event without a limit ([#22092](https://github.com/can1357/oh-my-pi/pull/22092) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.7] - 2026-12-06
 
