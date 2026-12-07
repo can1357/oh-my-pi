@@ -1304,6 +1304,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agent: agentType,
 					agentSource,
 					modelRole: policy.modelRole,
+					modelSelectionTier: policy.modelSelectionTier,
 					status: "pending",
 					task: renderSubagentUserPrompt(assignment),
 					assignment,
@@ -1340,7 +1341,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
 			const progress = spawns.map(spawn => {
 				const wake = wakeRuns.get(spawn.agentId);
-				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+				if (!wake) return { ...spawn.progress };
+				// A cold-revived agent's wake monitor has no spawn options, so the spawn's tier is kept.
+				const modelSelectionTier = wake.progress.modelSelectionTier ?? spawn.progress.modelSelectionTier;
+				return { ...wake.progress, modelSelectionTier, status: wake.state };
 			});
 			return {
 				projectAgentsDir: syncProjectAgentsDir,
@@ -1622,6 +1626,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// and running counters without reverting the "running"
 						// status back to the subagent's initial "pending" snapshot.
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
+						progress.modelSelectionTier = nextProgress.modelSelectionTier ?? progress.modelSelectionTier;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
 						progress.resolvedThinkingLevel = nextProgress.resolvedThinkingLevel;
@@ -1723,6 +1728,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.retryState = undefined;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
+					progress.modelSelectionTier = singleResult?.modelSelectionTier ?? progress.modelSelectionTier;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
 					if (singleResult?.resolvedModel) {

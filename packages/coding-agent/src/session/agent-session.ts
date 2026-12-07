@@ -8507,6 +8507,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The subagent transcript's latest `session_init` (the spawn record later turns, wakes and revivals read their
+	 * original settings from), or null when it has none.
+	 */
+	getSessionInit(): PersistedSessionInit | null {
+		const sessionFile = this.sessionManager.getSessionFile();
+		let cached = this.#sessionInit;
+		if (!cached || cached.sessionFile !== sessionFile) {
+			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
+			this.#sessionInit = cached;
+		}
+		return cached.init;
+	}
+
+	/**
 	 * Keeps a subagent transcript's latest `session_init` on the base prompt and work-pool yield items
 	 * its model calls are built from, appending a newer one when either changes: signed thinking is
 	 * bound to the system prompt and tools, so cold revival must replay them. A per-turn override is
@@ -8514,13 +8528,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * without a `session_init` are left alone.
 	 */
 	#recordModelCallSystemPrompt(prompt: string[]): void {
-		const sessionFile = this.sessionManager.getSessionFile();
-		let cached = this.#sessionInit;
-		if (!cached || cached.sessionFile !== sessionFile) {
-			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
-			this.#sessionInit = cached;
-		}
-		const { init } = cached;
+		const init = this.getSessionInit();
+		const cached = this.#sessionInit!;
 		if (!init) return;
 		const base = this.#tools.baseOfSystemPrompt(prompt);
 		const items = this.#workPoolYieldItems;

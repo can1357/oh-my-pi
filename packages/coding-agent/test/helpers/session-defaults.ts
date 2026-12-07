@@ -25,5 +25,6 @@ export function createSessionDefaults() {
 		subscribeRunState: () => () => {},
 		addDisposer: () => {},
 		getWorkPoolYieldItems: () => [],
+		getSessionInit: () => null,
 	} satisfies Partial<AgentSession>;
 }

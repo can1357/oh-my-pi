@@ -1517,7 +1517,23 @@ export interface AgentModelPatternResolutionOptions {
 	fallbackModelPattern?: string;
 }
 
+/**
+ * Which selection source supplied an agent's model patterns. It is recorded before model
+ * availability, auth fallback or a `before_subagent_spawn` replacement, and never changes them:
+ * - `request`: the call's own model (a host `model`, or an approved per-call `model`).
+ * - `agent-override`: `task.agentModelOverrides[agentName]`.
+ * - `agent-frontmatter`: the agent definition's own `model` list.
+ * - `inherit-parent`: the parent's active model, else its explicitly set model; also what an agent
+ *   bound to bare `@default` (`*`) or an unconfigured `@task` gets.
+ * - `role-default`: `modelRoles.default`, when the parent has no model to inherit.
+ *
+ * No tier is recorded when no source supplied patterns (no request, override, frontmatter, parent
+ * model or `modelRoles.default`): the child then picks its model as a fresh session would.
+ */
+export type ModelSelectionTier = "request" | "agent-override" | "agent-frontmatter" | "inherit-parent" | "role-default";
+
 interface EffectiveAgentModelSelection {
+	tier: ModelSelectionTier | undefined;
 	source?: string | string[];
 	patterns: string[];
 }
@@ -1529,12 +1545,12 @@ function resolveEffectiveAgentModelSelection(
 
 	const requestPatterns = resolveConfiguredModelPatterns(requestModel, settings);
 	if (requestPatterns.length > 0) {
-		return { source: requestModel, patterns: requestPatterns };
+		return { tier: "request", source: requestModel, patterns: requestPatterns };
 	}
 
 	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, settings);
 	if (overridePatterns.length > 0) {
-		return { source: settingsOverride, patterns: overridePatterns };
+		return { tier: "agent-override", source: settingsOverride, patterns: overridePatterns };
 	}
 
 	const normalizedAgentPatterns = normalizeModelPatternList(agentModel);
@@ -1544,24 +1560,28 @@ function resolveEffectiveAgentModelSelection(
 	if (configuredAgentPatterns.length > 0) {
 		if (
 			singleAgentPattern === formatModelRoleAlias("task") ||
-			singleAgentPattern === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
+			singleAgentPattern === `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task` ||
+			!agentInheritsSessionModel
 		) {
-			return { source: agentModel, patterns: configuredAgentPatterns };
+			return { tier: "agent-frontmatter", source: agentModel, patterns: configuredAgentPatterns };
 		}
-		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
-	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
-	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
+	const parentModel = activeModelPattern?.trim() || fallbackModelPattern?.trim();
+	const fallback = parentModel || settings?.getModelRole("default")?.trim() || "";
+	const patterns = resolveConfiguredModelPatterns(fallback, settings);
+	if (patterns.length === 0) return { tier: undefined, patterns };
+	return { tier: parentModel ? "inherit-parent" : "role-default", patterns };
 }
 
-/** Effective agent model patterns paired with the pre-expansion role alias behind them. */
+/** Effective agent model patterns paired with the pre-expansion role alias and the tier behind them. */
 export interface AgentModelSelection {
 	/** Expanded model patterns to spawn with. */
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** Selection source that supplied {@link patterns}; `undefined` when none did. */
+	tier: ModelSelectionTier | undefined;
 }
 
 /**
@@ -1571,8 +1591,8 @@ export interface AgentModelSelection {
  * discards, and deriving the two halves separately is how they drift apart.
  */
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
-	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
-	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
+	const { tier, source, patterns } = resolveEffectiveAgentModelSelection(options);
+	return { patterns, role: resolveExplicitModelRole(source, options.settings), tier };
 }
 
 /** Effective agent model patterns alone, for callers with no interest in role identity. */
