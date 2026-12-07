@@ -11,6 +11,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TextPredictor } from "@oh-my-pi/pi-natives";
 import type { ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
 import { predictModule } from "../../src/daemon/modules/predict";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "../../src/daemon/protocol";
@@ -21,6 +22,7 @@ import {
 	type TextPredictReply,
 	textPredictKey,
 } from "../../src/predict/protocol";
+import * as smollmWeights from "../../src/predict/smollm-weights";
 
 const CLIENT: ModuleClient = { connectionId: "predict-test", pid: process.pid, build: "test" };
 // The predict module uses no core services.
@@ -143,6 +145,41 @@ describe("daemon predict module", () => {
 			error: "predict: prefix must be a string",
 		});
 		expect(await rawCall(unit, "rewind", {})).toEqual({ ok: false, error: "predict: unknown call rewind" });
+	});
+
+	it("keeps serving and learning n-gram completions when a ready SmolLM worker stops, then retries", async () => {
+		const dir = await agentDir("smollm-stops", ZQORBIT_PROMPTS);
+		const unit = await openUnit(dir);
+		// Open the real n-gram engine before simulating a SmolLM worker that
+		// loads successfully but stops on its first prediction.
+		expect(await suggestion(unit)).toBe("orbit");
+		vi.spyOn(smollmWeights, "smolLmWeightsReady").mockResolvedValue(true);
+		const now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		let stopsOnComplete = true;
+		vi.spyOn(TextPredictor.prototype, "ready").mockImplementation(async function (this: TextPredictor) {
+			const willStop = stopsOnComplete;
+			stopsOnComplete = false;
+			let stopped = false;
+			const stoppedError = new Error("text prediction engine stopped");
+			this.complete = async () => {
+				if (!willStop) return { suffix: "uibble", confidence: 1 };
+				stopped = true;
+				throw stoppedError;
+			};
+			this.observe = this.persist = async () => {
+				if (stopped) throw stoppedError;
+			};
+		});
+
+		const query: TextPredictCalls["complete"]["params"] = { ...COMPLETE, method: "smollm" };
+		expect((await call(unit, "complete", query))?.suffix).toBe("orbit");
+		appendHistory(dir, ["check the zqorbit calculation twice"]);
+		expect(await call(unit, "sync", {})).toEqual({ ingested: 1 });
+		expect((await call(unit, "complete", query))?.suffix).toBe("orbit");
+
+		clock.mockReturnValue(now + 60_000);
+		expect((await call(unit, "complete", query))?.suffix).toBe("uibble");
 	});
 
 	it.each(["flush", "stop"] as const)(
