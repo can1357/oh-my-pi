@@ -223,6 +223,42 @@ describe("monitor events", () => {
 		expect(details.events?.[1]).toMatchObject({ id: "chk-same", links: [] });
 	});
 
+	it("reports every changed Firecrawl page of a check, past the first batch of page results", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
+		const pages = [
+			...Array.from({ length: 30 }, (_, i) => ({ url: `https://example.com/same-${i}`, status: "same" })),
+			...Array.from({ length: 101 }, (_, i) => ({ url: `https://example.com/changed-${i}`, status: "changed" })),
+			{ url: "https://example.com/new", status: "new" },
+		];
+		// Mirrors GET /monitor/{id}/checks/{checkId}: optional status filter, 25 results by default, at most 100.
+		const harness = setup(url => {
+			if (url.pathname.endsWith("/checks")) {
+				return Response.json({
+					success: true,
+					data: [
+						{ id: "chk-1", status: "completed", summary: { totalPages: 132, same: 30, changed: 101, new: 1 } },
+					],
+				});
+			}
+			const status = url.searchParams.get("status");
+			const limit = Math.min(Number(url.searchParams.get("limit") ?? 25), 100);
+			const skip = Number(url.searchParams.get("skip") ?? 0);
+			const matching = status ? pages.filter(page => page.status === status) : pages;
+			const nextUrl = new URL(url);
+			nextUrl.searchParams.set("skip", String(skip + limit));
+			const next = skip + limit < matching.length ? nextUrl.toString() : null;
+			return Response.json({ success: true, next, data: { pages: matching.slice(skip, skip + limit), next } });
+		});
+		const { details } = await harness.run({ op: "events", id: monitorId });
+		const event = details.events?.[0];
+		expect(event?.text).toBe("1 new, 101 changed");
+		expect(event?.links.map(link => link.url)).toEqual([
+			"https://example.com/new",
+			...Array.from({ length: 101 }, (_, i) => `https://example.com/changed-${i}`),
+		]);
+	});
+
 	it("returns Exa runs with their results", async () => {
 		process.env.EXA_API_KEY = "exa-key";
 		const harness = setup(() =>
