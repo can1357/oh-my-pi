@@ -12,12 +12,8 @@ import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 const KEY = "selected-provider-key";
 const storages: Array<{ close(): void }> = [];
 
-const originalTz = process.env.TZ;
-
 afterEach(() => {
 	setSystemTime();
-	if (originalTz === undefined) delete process.env.TZ;
-	else process.env.TZ = originalTz;
 	for (const storage of storages.splice(0)) storage.close();
 });
 
@@ -138,16 +134,17 @@ describe("Qianfan Baidu search grounding", () => {
 		expect(seen.body?.resource_type_filter).toEqual([{ type: "web", top_k: topK }]);
 	});
 
-	// Baidu's offset-less dates are China Standard Time; the shared post-filter
-	// must keep the same calendar day Baidu's window used, in any client timezone.
+	// Baidu's offset-less dates are China Standard Time. Reduced to that calendar
+	// day, they parse as UTC midnight in every client timezone, so the shared
+	// post-filter keeps the same day Baidu's window used.
 	it.each([
-		{ tz: "America/New_York", query: "bun before:2026-03-11", date: "2026-03-10 23:30:00" },
-		{ tz: "Asia/Tokyo", query: "bun after:2026-03-11", date: "2026-03-11 05:00:00" },
-	])("keeps a near-midnight Baidu date for $query in $tz", async ({ tz, query, date }) => {
-		process.env.TZ = tz;
+		{ query: "bun before:2026-03-11", date: "2026-03-10 23:30:00", day: "2026-03-10" },
+		{ query: "bun after:2026-03-11", date: "2026-03-11 05:00:00", day: "2026-03-11" },
+	])("keeps a near-midnight Baidu date on its China calendar day for $query", async ({ query, date, day }) => {
 		const inside = query.includes("before:") ? "2026-03-01 12:00:00" : "2026-03-20 12:00:00";
 		const reply = { references: [web(1, "https://a.example/", inside), web(2, "https://b.example/", date)] };
 		const { response } = await run("qianfan", model, reply, { query });
+		expect(response?.sources[1]?.publishedDate).toBe(day);
 		const filtered = applyQueryConstraints(response?.sources ?? [], parseSearchQuery(query));
 		expect(filtered.sources.map(source => source.url)).toEqual(["https://a.example/", "https://b.example/"]);
 	});
