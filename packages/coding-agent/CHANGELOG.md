@@ -4,9 +4,8 @@
 
 ### Fixed
 
-- Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
-- Fixed advisor reviews running indefinitely on consecutive tool errors when the call arguments kept changing ([#14877](https://github.com/can1357/oh-my-pi/issues/14877))
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed advisor reviews running indefinitely on consecutive tool errors when the call arguments kept changing ([#14877](https://github.com/can1357/oh-my-pi/issues/14877), [#22119](https://github.com/can1357/oh-my-pi/pull/22119) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 
 ## [19.4.8] - 2026-12-07
