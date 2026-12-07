@@ -7,14 +7,18 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { mockFetch } from "../helpers/fetch-mock";
 import { toolSession } from "../helpers/ucodingagen7";
 
-function makeSession(fetch?: FetchImpl): ToolSession {
+function makeSession(fetch?: FetchImpl, fetchProvider: "auto" | "steel" = "auto"): ToolSession {
 	const cwd = process.cwd();
 	const artifactsDir = path.join(cwd, ".fetch-http-status-artifacts");
 	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getArtifactsDir: () => artifactsDir,
 		allocateOutputArtifact: async () => ({ id: "test", path: path.join(artifactsDir, `test.log`) }),
-		settings: Settings.isolated({ "fetch.enabled": true, "providers.webKeyless": true }),
+		settings: Settings.isolated({
+			"fetch.enabled": true,
+			"providers.webKeyless": true,
+			"providers.fetch": fetchProvider,
+		}),
 		fetch,
 	});
 }
@@ -215,7 +219,7 @@ describe("read URL a site refuses", () => {
 		}
 	});
 
-	async function read() {
+	async function read(fetchProvider: "auto" | "steel") {
 		// Akamai's plain refusal: a 403 with no wall header the reader can name.
 		const server = Bun.serve({
 			port: 0,
@@ -242,7 +246,7 @@ describe("read URL a site refuses", () => {
 			}
 			return new Response(`Markdown Content:\n${POST_MARKDOWN}`);
 		});
-		const result = await new ReadTool(makeSession(transport)).execute("call", {
+		const result = await new ReadTool(makeSession(transport, fetchProvider)).execute("call", {
 			path: `${origin}/groceries/search?query=milk`,
 		});
 		return {
@@ -254,9 +258,9 @@ describe("read URL a site refuses", () => {
 		};
 	}
 
-	it("reads a refused page through Steel when a Steel key is set, and through no other reader", async () => {
+	it("reads a refused page through Steel when providers.fetch is steel, and through no other reader", async () => {
 		process.env.STEEL_API_KEY = "steel-test-key";
-		const result = await read();
+		const result = await read("steel");
 
 		expect(result.method).toBe("steel");
 		expect(result.text).toContain("# Software 2.0");
@@ -269,8 +273,9 @@ describe("read URL a site refuses", () => {
 		]);
 	});
 
-	it("keeps a refused page private without Steel", async () => {
-		const result = await read();
+	it("keeps a refused page private when Steel is not chosen, even with a Steel key", async () => {
+		process.env.STEEL_API_KEY = "steel-test-key";
+		const result = await read("auto");
 
 		expect(result.method).toBe("failed");
 		expect(result.text).toContain("Failed to fetch URL (HTTP 403)");

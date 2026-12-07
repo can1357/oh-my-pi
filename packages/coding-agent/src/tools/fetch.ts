@@ -213,21 +213,26 @@ async function remoteReaderOptions(settings: Settings) {
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
+	const steel = provider === "steel";
 	const [parallelKey, firecrawlKey, jinaCredential, steelCredential] = await Promise.all([
 		findParallelApiKey(storage),
 		findFirecrawlApiKey(storage),
 		findCredential(storage, getEnvApiKey("jina"), "jina"),
-		findCredential(storage, getEnvApiKey("steel"), "steel"),
+		steel ? findCredential(storage, getEnvApiKey("steel"), "steel") : null,
 	]);
 	if (parallelKey) remote.push({ kind: "parallel", apiKey: parallelKey });
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
-	// Steel is a hosted browser: the only reader that also gets pages the site refused.
+	// Steel is a hosted browser and the only reader that also gets pages the site refused, so it runs
+	// only when chosen, never from a discovered key. It is a fallback, not a reader for every page.
 	// A self-hosted Steel Browser (`STEEL_BASE_URL`) needs no key.
-	const steelKey = steelCredential?.trim() || undefined;
-	const steelBaseUrl = process.env.STEEL_BASE_URL?.trim() || undefined;
-	if (steelKey || steelBaseUrl) remote.push({ kind: "steel", apiKey: steelKey, baseUrl: steelBaseUrl });
+	if (steel) {
+		const apiKey = steelCredential?.trim() || undefined;
+		const baseUrl = process.env.STEEL_BASE_URL?.trim() || undefined;
+		if (apiKey || baseUrl) remote.push({ kind: "steel", apiKey, baseUrl });
+		return { remote, preferRemote: false };
+	}
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
 	return { remote, preferRemote: provider !== "auto" && provider !== "local" };

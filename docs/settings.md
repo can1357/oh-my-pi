@@ -1172,11 +1172,11 @@ engine (`renderHtml` and `Reader`, see
 [HTML conversion](./natives-media-system-utils.md#html-conversion-renderhtml-reader)):
 it selects the article body and writes Markdown or plain text from the HTML
 already fetched, with no external reader. The automatic provider order is
-`local` > `parallel` > `firecrawl` > `jina` > `steel`. `providers.fetch=steel`
-tries Steel's hosted browser (`STEEL_API_KEY`, or `STEEL_BASE_URL` for a
-self-hosted Steel Browser) before the local rendering. Steel is the only reader
-that also gets a page the site refused (HTTP 403, 429, 503 or 999) once the
-headless browser failed too.
+`local` > `parallel` > `firecrawl` > `jina`. `providers.fetch=steel` keeps that
+order and adds Steel's hosted browser (`STEEL_API_KEY`, or `STEEL_BASE_URL` for
+a self-hosted Steel Browser) as a last fallback: for a challenge page, and as the
+only reader that gets a page the site refused (HTTP 403, 429, 503 or 999) once
+the headless browser failed too. A Steel key alone never enables it.
 
 `providers.openaiResponsesWebsockets` opts standard Responses into WS and defaults
 to `false`; `providers.openaiWebsockets` and `PI_CODEX_WEBSOCKET` govern Codex only.

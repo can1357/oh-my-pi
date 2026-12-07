@@ -4,6 +4,7 @@
 
 ### Added
 
+- `getEnvApiKey("steel")` resolves `STEEL_API_KEY` ([#22080](https://github.com/can1357/oh-my-pi/pull/22080) by [@Xytronix](https://github.com/Xytronix))
 - Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed

@@ -1575,7 +1575,7 @@ export const cfgProvidersFetch = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Priority: local > parallel > firecrawl > jina > steel",
+				description: "Priority: local > parallel > firecrawl > jina",
 			},
 			{ value: "local", label: "Local", description: "In-process reader engine (always available)" },
 			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
@@ -1585,7 +1585,7 @@ export const cfgProvidersFetch = register({
 				value: "steel",
 				label: "Steel",
 				description:
-					"Steel hosted browser; requires STEEL_API_KEY or STEEL_BASE_URL. Also reads pages that refuse direct fetches",
+					"Auto, plus Steel's hosted browser (STEEL_API_KEY or STEEL_BASE_URL) for pages that block or refuse direct fetches",
 			},
 		],
 	},

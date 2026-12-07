@@ -439,6 +439,7 @@ impl Reader {
 		self.probed = false;
 		self.compressed = false;
 		self.remote = 0;
+		self.refused = false;
 		self.notes.clear();
 		self.pending = Pending::Idle;
 		let parsed = match Url::parse(url) {
@@ -1293,9 +1294,11 @@ impl Reader {
 			|| BROWSE_STATUSES.contains(&status);
 		// Remote readers get a page whose wall served a challenge. A refusal
 		// goes only to a reader that reads refusals (a hosted browser the user
-		// set up); the text readers never see it.
-		let refusal =
-			!(200..300).contains(&status) && (wall.is_some() || BLOCKED_STATUSES.contains(&status));
+		// chose for this); the text readers never see it. A 401 asks for
+		// credentials, so it is never handed off, wall or not.
+		let refusal = !(200..300).contains(&status)
+			&& !BROWSE_STATUSES.contains(&status)
+			&& (wall.is_some() || BLOCKED_STATUSES.contains(&status));
 		let remote = match &wall {
 			_ if self.options.raw => None,
 			Some(name) if (200..300).contains(&status) => {
@@ -1533,10 +1536,19 @@ mod tests {
 	fn pump(
 		options: Options,
 		url: &str,
+		serve: impl FnMut(&Request) -> Response,
+		browse: impl FnMut(&str) -> Response,
+	) -> Run {
+		pump_reader(&mut Reader::new(options), url, serve, browse)
+	}
+
+	/// [`pump`] on an existing reader, to read several URLs with one reader.
+	fn pump_reader(
+		reader: &mut Reader,
+		url: &str,
 		mut serve: impl FnMut(&Request) -> Response,
 		mut browse: impl FnMut(&str) -> Response,
 	) -> Run {
-		let mut reader = Reader::new(options);
 		let mut step = reader.open(url);
 		let (mut requests, mut browsed) = (Vec::new(), Vec::new());
 		for _ in 0..64 {
@@ -2304,6 +2316,42 @@ mod tests {
 		let raw =
 			pump(Options { raw: true, ..steel() }, "https://x.test/q/1", |_| cloudflare(), no_browser);
 		assert!(!raw.purposes().contains(&Purpose::Remote));
+
+		// A 401 asks for credentials: the browser still tries it, Steel never
+		// gets it, even behind a named wall.
+		let unauthorized = pump(
+			Options { browser: true, ..steel() },
+			"https://x.test/account",
+			|_| Response { status: 401, ..cloudflare() },
+			|_| Response { status: 401, ..cloudflare() },
+		);
+		assert_eq!(unauthorized.browsed, ["https://x.test/account"]);
+		assert!(!unauthorized.purposes().contains(&Purpose::Remote));
+	}
+
+	#[test]
+	fn a_refusal_does_not_narrow_the_next_read_on_the_same_reader() {
+		let mut reader = Reader::new(steel());
+		let refused = pump_reader(
+			&mut reader,
+			"https://x.test/q/1",
+			|request| match request.purpose {
+				Purpose::Remote => response(500, "application/json", "{\"message\":\"x\"}"),
+				_ => cloudflare(),
+			},
+			no_browser,
+		);
+		assert!(matches!(refused.output, Output::Failed { status: 403, .. }));
+		let challenge = pump_reader(
+			&mut reader,
+			"https://x.test/canonical",
+			|request| match request.purpose {
+				Purpose::Remote => response(200, "text/plain", JINA_POST),
+				_ => html(CHALLENGE),
+			},
+			no_browser,
+		);
+		assert_eq!(challenge.page().strategy, "jina");
 	}
 
 	#[test]
