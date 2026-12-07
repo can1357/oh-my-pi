@@ -3596,6 +3596,7 @@ describe("agent output ownership", () => {
 	it("queues non-steer deliveries until the initial artifact attempt", async () => {
 		const started = Promise.withResolvers<string>();
 		const release = Promise.withResolvers<void>();
+		const deliveredNow = Promise.withResolvers<void>();
 		let delivered = false;
 		TaskRuntimeRegistry.global().register(
 			fakeRuntime({
@@ -3606,6 +3607,7 @@ describe("agent output ownership", () => {
 				},
 				onDeliver: async () => {
 					delivered = true;
+					deliveredNow.resolve();
 					return { outcome: "injected" };
 				},
 			}),
@@ -3625,11 +3627,13 @@ describe("agent output ownership", () => {
 			live = getLiveExternalAgent(id);
 		}
 		if (!live) throw new Error("live handle must exist");
-		const queued = live.deliver({ from: "Main", body: "later" }, "aside");
+		await expect(live.deliver({ from: "Main", body: "later" }, "aside")).resolves.toEqual({
+			outcome: "queued",
+		});
 		expect(delivered).toBe(false);
 		release.resolve();
 		await running;
-		await expect(queued).resolves.toEqual({ outcome: "injected" });
+		await deliveredNow.promise;
 		expect(delivered).toBe(true);
 		await live.dispose("done");
 	});

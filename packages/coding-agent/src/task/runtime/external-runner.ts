@@ -314,8 +314,6 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const pendingDeliveries: Array<{
 		message: { from: string; body: string; replyTo?: string; progress?: boolean };
 		mode: "steer" | "aside" | "followUp";
-		resolve: (result: TaskRuntimeAgentDeliveryResult) => void;
-		reject: (error: unknown) => void;
 	}> = [];
 	const clearIdleTimer = (): void => {
 		if (idleTimer === undefined) return;
@@ -400,9 +398,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const disposeExternal = (reason?: string): Promise<void> => {
 		if (disposed) return Promise.resolve();
 		disposed = true;
-		for (const pending of pendingDeliveries.splice(0)) {
-			pending.reject(new Error(reason ?? "External handle disposed"));
-		}
+		pendingDeliveries.length = 0;
 		if (!controller.signal.aborted) controller.abort();
 		clearIdleTimer();
 		request.signal?.removeEventListener("abort", onParentAbort);
@@ -704,7 +700,12 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			deliveryBarrierReleased = true;
 			const pending = pendingDeliveries.splice(0);
 			for (const item of pending) {
-				void enqueueDelivery(item.message, item.mode).then(item.resolve, item.reject);
+				void enqueueDelivery(item.message, item.mode).catch(error =>
+					logger.debug("External runtime queued delivery failed", {
+						agentId: id,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
 			}
 		};
 		releaseLive = registerLiveExternalAgent({
@@ -715,14 +716,13 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			ownerSessionKey: parentSessionKey ?? sessionKey,
 			refGeneration: ref?.generation,
 			handle,
-			deliver: (message, mode) => {
+			deliver: async (message, mode) => {
 				// The initial artifact write can land after a queued follow-up.
 				// Park every non-steer delivery until that write is attempted, so
 				// the initial answer cannot overwrite the newer publication.
 				if (mode !== "steer" && !deliveryBarrierReleased) {
-					const { promise, resolve, reject } = Promise.withResolvers<TaskRuntimeAgentDeliveryResult>();
-					pendingDeliveries.push({ message, mode, resolve, reject });
-					return promise;
+					pendingDeliveries.push({ message, mode });
+					return { outcome: "queued" };
 				}
 				return enqueueDelivery(message, mode);
 			},
