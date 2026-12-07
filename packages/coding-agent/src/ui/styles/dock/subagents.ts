@@ -29,7 +29,7 @@ const MIN_DETAIL = 8;
 /** Widest detail. */
 const MAX_DETAIL = 40;
 
-function headLine(theme: Theme, entry: SubagentEntry, width: number, displayId = entry.displayId): string {
+function headLine(theme: Theme, entry: SubagentEntry, width: number, displayId: string): string {
 	const accent = (text: string): string => theme.fg("accent", text);
 	const dot = theme.fg(entry.waiting ? "muted" : "accent", theme.symbols.symbol("status.running"));
 	const id = truncate(displayId, Math.max(0, width - 2));
@@ -134,14 +134,11 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const dim = (text: string): string => theme.fg("dim", text);
 	const symbols = theme.symbols;
-	const nested = entries.some(entry => entry.id.includes("."));
-	const paddingX = nested ? Math.min(terminalPaddingX(), cx.width) : terminalPaddingX();
+	const paddingX = terminalPaddingX();
 	const pad = " ".repeat(paddingX);
 	const content = Math.max(0, cx.width - 2 * paddingX);
 	const layout = subagentLayout(entries.length, model.expanded());
 	const preview = model.livePreview();
-	// Rows are the tree's content width: the outer indent and the branch take four cells.
-	const rowWidth = Math.max(0, content - 4);
 	const title = truncate(
 		`${theme.style("strong", theme.fg("accent", "Subagents"))}${dim(`${symbols.symbol("sep.dot")}${entries.length} running`)}`,
 		content,
@@ -151,73 +148,49 @@ function paintSubagents(node: UiNode, cx: PaintContext): Block {
 	const gap = content - visibleWidth(title) - visibleWidth(hint);
 	const rows = ["", `${pad}${hint && gap >= 2 ? `${title}${" ".repeat(gap)}${hint}` : title}`];
 	const hits: Hit[] = [];
-	if (nested) {
-		const forest = buildSubagentForest(entries);
-		const treeState = { items: 0, live: false };
-		limitSubagentForest(forest, layout.items, treeState, preview);
-		const now = treeState.live ? cx.now() : 0;
-		const vertical = dim(symbols.symbol("tree.vertical"));
-		const guideWidth = visibleWidth(vertical) + 2;
-		const blankGuide = " ".repeat(guideWidth);
-		const verticalGuide = `${vertical}  `;
-		const walk = (siblings: readonly SubagentTreeNode[], guides: string): void => {
-			siblings.forEach((branch, index) => {
-				const last = index === siblings.length - 1;
-				const lead = ` ${guides}${dim(symbols.symbol(last ? "tree.last" : "tree.branch"))} `;
-				const top = rows.length;
-				const nextGuides = `${guides}${last ? blankGuide : verticalGuide}`;
-				if (branch.entry) {
-					const line = headLine(theme, branch.entry, Math.max(0, content - visibleWidth(lead)), branch.label);
-					rows.push(`${pad}${truncate(`${lead}${line}`, content, "")}`);
-					if (preview && branch.entry.call) {
-						const callLead = ` ${nextGuides}${branch.children.length > 0 ? `${vertical} ` : ""}`;
-						const callWidth = Math.max(0, content - visibleWidth(callLead));
-						rows.push(
-							`${pad}${truncate(`${callLead}${callLine(theme, branch.entry.call, callWidth, now)}`, content, "")}`,
-						);
-					}
-					hits.push({
-						row: top,
-						col: 0,
-						width: cx.width,
-						height: rows.length - top,
-						node,
-						act: `subagents.focus=${branch.entry.id}`,
-					});
-				} else {
-					const mark = `${dim(symbols.symbol("status.pending"))} `;
-					const label = truncate(branch.label, Math.max(0, content - visibleWidth(lead) - visibleWidth(mark)), "");
-					rows.push(`${pad}${truncate(`${lead}${mark}${dim(label)}`, content, "")}`);
-				}
-				if (branch.children.length > 0) {
-					walk(branch.children, nextGuides);
-				}
-			});
-		};
-		walk(forest, "");
-	} else {
-		const shown = entries.slice(0, layout.items);
-		const live = preview && shown.some(entry => entry.call?.live && entry.call.startedAt !== undefined);
-		const now = live ? cx.now() : 0;
-		shown.forEach((entry, index) => {
-			const last = index === shown.length - 1;
+	const forest = buildSubagentForest(entries);
+	const treeState = { items: 0, live: false };
+	limitSubagentForest(forest, layout.items, treeState, preview);
+	const now = treeState.live ? cx.now() : 0;
+	const vertical = dim(symbols.symbol("tree.vertical"));
+	const guideWidth = visibleWidth(vertical) + 2;
+	const blankGuide = " ".repeat(guideWidth);
+	const verticalGuide = `${vertical}  `;
+	const walk = (siblings: readonly SubagentTreeNode[], guides: string): void => {
+		siblings.forEach((branch, index) => {
+			const last = index === siblings.length - 1;
+			const lead = ` ${guides}${dim(symbols.symbol(last ? "tree.last" : "tree.branch"))} `;
 			const top = rows.length;
-			const branch = `${dim(symbols.symbol(last ? "tree.last" : "tree.branch"))} `;
-			rows.push(`${pad}${truncate(` ${branch}${headLine(theme, entry, rowWidth)}`, content, "")}`);
-			if (preview && entry.call) {
-				const hang = last ? "   " : `${dim(symbols.symbol("tree.vertical"))}  `;
-				rows.push(`${pad}${truncate(` ${hang}${callLine(theme, entry.call, rowWidth, now)}`, content, "")}`);
+			const nextGuides = `${guides}${last ? blankGuide : verticalGuide}`;
+			if (branch.entry) {
+				const line = headLine(theme, branch.entry, Math.max(0, content - visibleWidth(lead)), branch.label);
+				rows.push(`${pad}${truncate(`${lead}${line}`, content, "")}`);
+				if (preview && branch.entry.call) {
+					const callLead = ` ${nextGuides}${branch.children.length > 0 ? `${vertical} ` : ""}`;
+					const callWidth = Math.max(0, content - visibleWidth(callLead));
+					rows.push(
+						`${pad}${truncate(`${callLead}${callLine(theme, branch.entry.call, callWidth, now)}`, content, "")}`,
+					);
+				}
+				hits.push({
+					row: top,
+					col: 0,
+					width: cx.width,
+					height: rows.length - top,
+					node,
+					act: `subagents.focus=${branch.entry.id}`,
+				});
+			} else {
+				const mark = `${dim(symbols.symbol("status.pending"))} `;
+				const label = truncate(branch.label, Math.max(0, content - visibleWidth(lead) - visibleWidth(mark)), "");
+				rows.push(`${pad}${truncate(`${lead}${mark}${dim(label)}`, content, "")}`);
 			}
-			hits.push({
-				row: top,
-				col: 0,
-				width: cx.width,
-				height: rows.length - top,
-				node,
-				act: `subagents.focus=${entry.id}`,
-			});
+			if (branch.children.length > 0) {
+				walk(branch.children, nextGuides);
+			}
 		});
-	}
+	};
+	walk(forest, "");
 	if (layout.toggle) {
 		const label = layout.toggle === "expand" ? `… ${entries.length - layout.items} more — expand` : "… show less";
 		hits.push({
