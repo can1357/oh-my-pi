@@ -1797,24 +1797,28 @@ function buildOpenAiResponsesCompactionInput(
 }
 
 /**
- * Resolve the Responses `reasoning` param for a V2 compaction request the same
- * way a normal turn does — through {@link resolveOpenAICompatPolicy}, so it
- * honors per-model effort support, `omitReasoningEffort`, disable modes, and the
- * wire-effort mapping. Returns `undefined` for non-reasoning models or when the
- * user selected `Off` (matching the normal-turn omission, not a fabricated shape).
+ * Resolve the message role and reasoning through the same compatibility policy
+ * as a normal Responses turn, including the model's reasoning-dependent rules.
  */
-function buildCompactionV2Reasoning(
+function buildCompactionV2PolicyOptions(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	thinkingLevel: ThinkingLevel | undefined,
-): { effort: string; summary: string } | undefined {
+) {
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
 		reasoning: resolveCompactionEffort(model, thinkingLevel),
 	});
 	const reasoning = policy.reasoning;
-	if (!reasoning.modelSupported || reasoning.disabled || reasoning.omitReasoningEffort) return undefined;
-	if (reasoning.requestedEffort === undefined) return undefined;
-	return { effort: reasoning.wireEffort ?? reasoning.requestedEffort, summary: "auto" };
+	return {
+		systemRole: policy.messages.systemRole,
+		reasoning:
+			reasoning.modelSupported &&
+			!reasoning.disabled &&
+			!reasoning.omitReasoningEffort &&
+			reasoning.requestedEffort !== undefined
+				? { effort: reasoning.wireEffort ?? reasoning.requestedEffort, summary: "auto" }
+				: undefined,
+	};
 }
 
 /** One native protocol's failure, and whether its transport already retried transient errors. */
@@ -2225,8 +2229,9 @@ export async function compact(
 				? buildCompactionV2RequestFromBody(model, { ...codexBody, input: trimmed.input }, requestOptions)
 				: buildCompactionV2Request(model, trimmed.input, instructions, {
 						...requestOptions,
+						systemPrompt,
 						tools,
-						reasoning: buildCompactionV2Reasoning(model, summaryOptions.thinkingLevel),
+						...buildCompactionV2PolicyOptions(model, summaryOptions.thinkingLevel),
 					});
 			const startedAt = Date.now();
 			const remote = await withAuth(

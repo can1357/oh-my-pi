@@ -20,10 +20,14 @@ import type {
 	OpenAICodexCompatibilityMetadata,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
+	buildResponsesDeveloperInstructions,
 	getOpenAIPromptCacheKey,
 	getOpenAIResponsesRoutingSessionId,
 	parseAzureDeploymentNameMap,
+	type OpenAICompatPolicy,
+	resolveOpenAICompatPolicy,
 	resolveOpenAIRequestSetup,
+	usesInlineDeveloperInstructions,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
@@ -211,6 +215,9 @@ export function buildCompactionV2Request(
 	input: unknown[],
 	instructions: string,
 	options?: {
+		/** Individual prompt blocks, when available, for the standard Responses instruction prefix. */
+		systemPrompt?: readonly string[];
+		systemRole?: OpenAICompatPolicy["messages"]["systemRole"];
 		tools?: unknown[];
 		reasoning?: { effort: string; summary: string };
 		sessionId?: string;
@@ -221,10 +228,21 @@ export function buildCompactionV2Request(
 ): CompactionV2Request {
 	const cacheOptions = { sessionId: options?.sessionId, promptCacheKey: options?.promptCacheKey };
 	const promptCacheKey = getOpenAIPromptCacheKey(cacheOptions);
+	const developerInstructions =
+		model.api === "openai-responses" &&
+		!model.useResponsesLite &&
+		usesInlineDeveloperInstructions(
+			model as Model<"openai-responses">,
+			options?.systemRole ??
+				resolveOpenAICompatPolicy(model, { endpoint: "responses", reasoning: options?.reasoning?.effort }).messages
+					.systemRole,
+		)
+			? buildResponsesDeveloperInstructions(options?.systemPrompt ?? instructions)
+			: undefined;
 	const body: OpenAICodexCompactionBody = {
 		model: resolveCompactionV2Model(model),
-		input,
-		instructions,
+		input: developerInstructions?.length ? [...developerInstructions, ...input] : input,
+		...(developerInstructions ? {} : { instructions }),
 		stream: true,
 		store: false,
 		...(options?.reasoning || model.useResponsesLite
@@ -239,7 +257,7 @@ export function buildCompactionV2Request(
 	};
 	if (model.useResponsesLite) {
 		applyCodexResponsesLiteShape(body);
-	} else {
+	} else if (!developerInstructions) {
 		moveCodexInstructionsToInput(body);
 	}
 	return buildCompactionV2RequestFromBody(model, body, options);
