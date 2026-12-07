@@ -198,9 +198,9 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output may include parsed free-text `answer`, `sources`, `requestId`.
    - **Exa** — `packages/coding-agent/src/web/search/providers/exa.ts`
       - Availability: available unless `exa.enabled=false`. `EXA_API_KEY` or a stored credential for `exa` selects the API; otherwise search uses the public MCP, which counts as keyless. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`.
+      - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`. With a key, `exa.searchMode` picks the request: `lite` (default) sends `type: "lite"` with `contents.highlights` capped at 500 characters per result; `full` sends `type: "auto"` with per-result `contents.summary`, which Exa bills per page.
       - `limit` and `num_search_results` are collapsed together before dispatch.
-      - Output: synthesized `answer` from up to 3 result summaries, `sources`, `requestId`.
+      - Output: `sources` (snippets from highlights, else summary or text), `requestId`, and in `full` mode a synthesized `answer` from up to 3 result summaries.
    - **TinyFish** — `packages/coding-agent/src/web/search/providers/tinyfish.ts`
       - Availability: `TINYFISH_API_KEY` or `agent.db` credential for `tinyfish`.
       - Querying: GET `https://api.search.tinyfish.ai` with `X-API-Key` and `query`; `recency` maps to `recency_minutes`.

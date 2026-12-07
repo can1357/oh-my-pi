@@ -298,7 +298,7 @@ export function createTerminalDriver(
 			}
 			return terminal.queryCursor();
 		},
-		keyboardScreenModes: () => terminal.keyboardScreenModes(),
+		switchScreen: alternate => terminal.switchScreen(alternate),
 		images,
 		canReplay: () => replayListeners.size > 0,
 		onInvalidate: (request, cause) => {

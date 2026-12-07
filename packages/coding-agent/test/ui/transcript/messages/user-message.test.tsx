@@ -1,10 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
+import { replaysPromptMarks } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { legacyTextToRichText } from "../../../../src/atoms";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
@@ -61,8 +62,19 @@ screenSuite("user-message", corpusCase => {
 	};
 });
 
-test("emits complete OSC 133 zones only on first retirement, not during viewport or history redraws", async () => {
-	const term = memoryTerminal({ columns: 40, rows: 8 });
+const ED3 = "\x1b[3J";
+
+const zones = (text: string) =>
+	Array.from(text.matchAll(/\x1b]133;A\x07\x1b]133;B\x07(.*?)\x1b]133;C\x07\x1b]133;D;0\x07/g), match =>
+		Bun.stripANSI(match[1]!).trim(),
+	);
+
+/**
+ * A transcript on a terminal kept in memory, rendered the way the host renders it. Its first prompt
+ * can retire, and a rebuild remounts it next to an unmarked prompt and a new one.
+ */
+async function zoneSession(init: MemoryTerminalInit) {
+	const term = memoryTerminal(init);
 	const driver = createTerminalDriver(term.options);
 	const rebuilt = signal(false);
 	const dock = signal<readonly string[]>([]);
@@ -80,39 +92,112 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 			),
 		dock: <rows lines={dock} />,
 	}));
-	const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME });
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => PLAIN_THEME,
+		replayHistoryMarks: () => replaysPromptMarks(driver.identity),
+	});
+	await driver.start();
+	backend.start();
 	const output = () => term.output.join("");
-	const reset = () => {
-		driver.resetDisplay();
-		backend.renderNow();
+	return {
+		term,
+		backend,
+		dock,
+		rebuilt,
+		output,
+		/** What the terminal holds now: a replay clears history before writing it again. */
+		sinceClear: () => output().slice(Math.max(0, output().lastIndexOf(ED3))),
+		reset: () => {
+			driver.resetDisplay();
+			backend.renderNow();
+		},
+		/** Moves the top two rows of the first bubble into history; its bottom padding stays live. */
+		retireFirst: () => {
+			settle(surface.main()[0]!);
+			dock.set(["1", "2", "3", "4", "5", "6", "7"]);
+			backend.renderNow();
+		},
+		async dispose() {
+			backend.stop();
+			await driver.stop();
+			surface.dispose();
+		},
 	};
+}
+
+test("emits one OSC 133 zone per prompt in terminal history, and marks it again when history is replayed", async () => {
+	const session = await zoneSession({ columns: 40, rows: 8 });
+	const { output, sinceClear, reset } = session;
 	try {
-		await driver.start();
-		backend.start();
 		for (let i = 0; i < 5; i++) reset();
 		expect(output()).toContain("first prompt");
 		expect(output()).not.toContain("\x1b]133;");
 
-		// The top two rows enter history; the bubble's bottom padding is still live.
-		settle(surface.main()[0]!);
-		dock.set(["1", "2", "3", "4", "5", "6", "7"]);
-		backend.renderNow();
-		const zones = () =>
-			Array.from(output().matchAll(/\x1b]133;A\x07\x1b]133;B\x07(.*?)\x1b]133;C\x07\x1b]133;D;0\x07/g), match =>
-				Bun.stripANSI(match[1]!).trim(),
-			);
-		expect(zones()).toEqual(["first prompt"]);
+		session.retireFirst();
+		expect(zones(output())).toEqual(["first prompt"]);
+		session.dock.set(["1", "2", "3", "4", "5", "6", "7", "8"]);
+		session.backend.renderNow(); // A viewport repaint leaves the zone already in history alone.
+		expect(zones(output())).toEqual(["first prompt"]);
 
-		reset(); // Rewrites the partially retired bubble at the head of the viewport.
-		rebuilt.set(true); // A transcript rebuild can also remount the same message.
+		reset(); // Clears history and writes the first bubble again.
+		expect(zones(sinceClear())).toEqual(["first prompt"]);
+		session.rebuilt.set(true); // A transcript rebuild can also remount the same message.
 		reset();
-		backend.flush();
-		expect(zones()).toEqual(["first prompt", "next prompt"]);
-		expect(output().match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
+		session.backend.flush();
+		const held = sinceClear();
+		expect(held).toContain("unmarked prompt");
+		expect(zones(held)).toEqual(["first prompt", "next prompt"]);
+		expect(held.match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
 	} finally {
-		backend.stop();
-		await driver.stop();
-		surface.dispose();
+		await session.dispose();
+	}
+});
+
+test("never marks replayed prompts again in VS Code, which keeps the commands a clear erased", async () => {
+	const session = await zoneSession({ columns: 40, rows: 8, env: { TERM_PROGRAM: "vscode" } });
+	const { output, sinceClear, reset } = session;
+	try {
+		session.retireFirst();
+		expect(zones(output())).toEqual(["first prompt"]);
+		reset();
+		expect(sinceClear()).toContain("first prompt");
+		expect(zones(sinceClear())).toEqual([]);
+		session.rebuilt.set(true);
+		reset();
+		session.backend.flush();
+		expect(zones(sinceClear())).toEqual(["next prompt"]);
+		expect(zones(output())).toEqual(["first prompt", "next prompt"]);
+	} finally {
+		await session.dispose();
+	}
+});
+
+test("marks the copy an append-mode width change writes below the kept history once", async () => {
+	const session = await zoneSession({
+		columns: 40,
+		rows: 8,
+		driver: { resizeScrollback: "append", resizeSettleMs: 1 },
+	});
+	const { output } = session;
+	try {
+		session.retireFirst();
+		expect(zones(output())).toEqual(["first prompt"]);
+		const before = output().length;
+		session.term.resize(30, 8);
+		await Bun.sleep(20);
+		session.backend.renderNow();
+		const appended = output().slice(before);
+		expect(appended).not.toContain(ED3);
+		expect(zones(appended)).toEqual(["first prompt"]);
+
+		const settled = output().length;
+		session.dock.set(["1", "2", "3", "4", "5", "6", "7", "8"]);
+		session.backend.renderNow();
+		expect(output().slice(settled)).not.toContain("\x1b]133;");
+	} finally {
+		await session.dispose();
 	}
 });
 

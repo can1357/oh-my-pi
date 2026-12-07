@@ -26,7 +26,7 @@ const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|passwo
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
-const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
+const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
 /**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
  * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
@@ -107,7 +107,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
-		isReadableName(value)
+		// An `@` file mention is as readable as the name it mentions.
+		isReadableName(value.startsWith("@") ? value.slice(1) : value)
 	) {
 		return;
 	}

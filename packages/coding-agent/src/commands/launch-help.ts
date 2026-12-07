@@ -133,6 +133,10 @@ export const launchHelp = {
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
+		skill: Flags.string({
+			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
+			multiple: true,
+		}),
 		"only-mcp": Flags.string({
 			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
 		}),
