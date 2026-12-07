@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -10,9 +10,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRewindFileSnapshots } from "@oh-my-pi/pi-coding-agent/session/workspace-snapshot-settings";
 import { SnapshotConflictError } from "@oh-my-pi/pi-coding-agent/session/workspace-snapshots";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
 const cleanups: Array<() => void> = [];
 afterEach(() => {
 	while (cleanups.length > 0) cleanups.pop()?.();
@@ -335,5 +336,189 @@ describe("Workspace snapshots on AgentSession", () => {
 		expect(undone).not.toBeNull();
 		expect(undone!.result.deleted).toEqual(["forked.txt"]);
 		expect(await Bun.file(path.join(workdir, "forked.txt")).exists()).toBe(false);
+	});
+
+	it("defaults rewind.fileSnapshots to false and does not snapshot unless opted in", async () => {
+		expect(cfgRewindFileSnapshots.default).toBe(false);
+		expect(cfgRewindFileSnapshots.get(Settings.isolated())).toBe(false);
+
+		const tempDir = TempDir.createSync("@pi-workspace-snapshots-default-");
+		const workdir = path.join(tempDir.path(), "work");
+		const agentDir = path.join(tempDir.path(), "agent");
+		await fs.mkdir(workdir, { recursive: true });
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("mock", "test-key");
+		cleanups.push(() => {
+			authStorage.close();
+			tempDir.removeSync();
+		});
+
+		const writeTool: AgentTool<typeof writeFileSchema, unknown> = {
+			name: "write_disk",
+			label: "Write Disk",
+			description: "Write a file on disk",
+			parameters: writeFileSchema,
+			approval: "write",
+			async execute(_id, params) {
+				await Bun.write(path.join(workdir, params.file), params.body);
+				return { content: [{ type: "text", text: `wrote ${params.file}` }], details: {} };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				toolCallResponse("call_def1", "write_disk", { file: "a.txt", body: "edited\n" }),
+				{ content: ["DONE"], stopReason: "stop" },
+			],
+		});
+		const settings = await Settings.loadIsolated({
+			cwd: workdir,
+			agentDir,
+			inMemory: true,
+			overrides: { "compaction.enabled": false, "todo.enabled": false, "todo.reminders": false },
+		});
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock, systemPrompt: ["Test"], tools: [writeTool as AgentTool], messages: [] },
+				convertToLlm,
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.create(workdir, path.join(tempDir.path(), "sessions")),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			toolRegistry: new Map([[writeTool.name, writeTool as AgentTool]]),
+		});
+		cleanups.push(() => {
+			void session.dispose();
+		});
+
+		await session.prompt("write a.txt");
+		await session.waitForIdle();
+		expect(await Bun.file(path.join(workdir, "a.txt")).text()).toBe("edited\n");
+		await expect(fs.readdir(path.join(agentDir, "snapshots"))).rejects.toThrow();
+	});
+
+	it("does not block function-approval read tools on pending checkpoints or capture a post-turn baseline for read-only turns", async () => {
+		const readSchema = type({ file: type("string") });
+		let checkpointSettled = false;
+		let executedWhileCheckpointPending = false;
+		const { promise: checkpointGate, resolve: releaseCheckpoint } = Promise.withResolvers<void>();
+
+		const fnReadTool: AgentTool<typeof readSchema, unknown> = {
+			name: "read_disk_fn",
+			label: "Read Disk",
+			description: "Read a file using function-valued read approval",
+			parameters: readSchema,
+			approval: () => ({ tier: "read" }),
+			async execute(_id, params) {
+				executedWhileCheckpointPending = !checkpointSettled;
+				releaseCheckpoint();
+				return { content: [{ type: "text", text: `read ${params.file}` }], details: {} };
+			},
+		};
+
+		const { session, workdir } = await createSessionHarness({
+			tools: [fnReadTool as AgentTool],
+			persistSession: true,
+			settingsOverrides: { "rewind.fileSnapshots": true },
+			responses: [
+				toolCallResponse("call_r1", "read_disk_fn", { file: "a.txt" }),
+				{ content: ["READ_ONLY_DONE"], stopReason: "stop" },
+			],
+		});
+		await Bun.write(path.join(workdir, "a.txt"), "hello\n");
+
+		const originalCheckpointAsync = session.workspaceSnapshots.checkpointAsync.bind(session.workspaceSnapshots);
+		let pendingCheckpoint: Promise<unknown> | undefined;
+		spyOn(session.workspaceSnapshots, "checkpointAsync").mockImplementation(opts => {
+			const pending = checkpointGate.then(() => originalCheckpointAsync(opts));
+			pendingCheckpoint = pending;
+			void pending.finally(() => {
+				checkpointSettled = true;
+			});
+			return pending;
+		});
+		const originalWait = session.workspaceSnapshots.waitForPendingCheckpoint.bind(session.workspaceSnapshots);
+		const waitSpy = spyOn(session.workspaceSnapshots, "waitForPendingCheckpoint").mockImplementation(async signal => {
+			await checkpointGate;
+			return originalWait(signal);
+		});
+		const baselineSpy = spyOn(session.workspaceSnapshots, "capturePostTurnBaseline");
+
+		await session.prompt("inspect a.txt");
+		await session.waitForIdle();
+		await pendingCheckpoint;
+
+		expect(executedWhileCheckpointPending).toBe(true);
+		expect(waitSpy).not.toHaveBeenCalled();
+		expect(checkpointSettled).toBe(true);
+		expect(baselineSpy).not.toHaveBeenCalled();
+		expect(await session.workspaceSnapshots.findLatestRestorableTurn()).toBeUndefined();
+	});
+
+	it("non-UI /undo previews the plan without modifying disk unless --force is passed", async () => {
+		let workdirRef = "";
+		const writeTool: AgentTool<typeof writeFileSchema, unknown> = {
+			name: "write_disk",
+			label: "Write Disk",
+			description: "Write a file on disk",
+			parameters: writeFileSchema,
+			approval: "write",
+			async execute(_id, params) {
+				await Bun.write(path.join(workdirRef, params.file), params.body);
+				return { content: [{ type: "text", text: `wrote ${params.file}` }], details: {} };
+			},
+		};
+
+		const { session, workdir } = await createSessionHarness({
+			tools: [writeTool as AgentTool],
+			persistSession: true,
+			settingsOverrides: { "rewind.fileSnapshots": true },
+			responses: [
+				toolCallResponse("call_u1", "write_disk", { file: "a.txt", body: "agent-edit\n" }),
+				toolCallResponse("call_u2", "write_disk", { file: "created.txt", body: "new-file\n" }),
+				{ content: ["UPDATED"], stopReason: "stop" },
+			],
+		});
+		workdirRef = workdir;
+		await Bun.write(path.join(workdir, "a.txt"), "original\n");
+
+		await session.prompt("edit a.txt and create created.txt");
+		await session.waitForIdle();
+		expect(await Bun.file(path.join(workdir, "a.txt")).text()).toBe("agent-edit\n");
+		expect(await Bun.file(path.join(workdir, "created.txt")).exists()).toBe(true);
+
+		const outputs: string[] = [];
+		const runtime = {
+			session,
+			sessionManager: session.sessionManager,
+			settings: session.settings,
+			cwd: workdir,
+			output: (text: string) => {
+				outputs.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		};
+
+		// Without --force, non-UI /undo reports the plan and leaves disk untouched.
+		const previewResult = await executeAcpBuiltinSlashCommand("/undo", runtime);
+		expect(previewResult).toEqual({ consumed: true });
+		expect(outputs).toHaveLength(1);
+		expect(outputs[0]).toContain("Undo preview (no files modified)");
+		expect(outputs[0]).toContain("a.txt");
+		expect(outputs[0]).toContain("created.txt");
+		expect(outputs[0]).toContain("/undo --force");
+		expect(await Bun.file(path.join(workdir, "a.txt")).text()).toBe("agent-edit\n");
+		expect(await Bun.file(path.join(workdir, "created.txt")).exists()).toBe(true);
+
+		// With --force, non-UI /undo applies the restore and deletes created files.
+		const applyResult = await executeAcpBuiltinSlashCommand("/undo --force", runtime);
+		expect(applyResult).toEqual({ consumed: true });
+		expect(outputs).toHaveLength(2);
+		expect(outputs[1]).toContain("Undid last turn");
+		expect(await Bun.file(path.join(workdir, "a.txt")).text()).toBe("original\n");
+		expect(await Bun.file(path.join(workdir, "created.txt")).exists()).toBe(false);
 	});
 });

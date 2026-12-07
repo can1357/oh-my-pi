@@ -11,7 +11,7 @@
 - Transition tables now draw Sankey charts showing where counts or amounts flow between states.
 - Added `relocateForeignReasoning` (Model → Thinking, off by default) to keep code blocks and technical notes from other models' reasoning in their tool results after switching to Claude, instead of dropping that reasoning.
 - Added `task.pendingJobs` to choose what happens when a subagent finishes with background jobs still running: `handoff` (default) returns its result at once and passes its running bash jobs to the parent, naming them in the result; `block` keeps reminding the subagent to wait for or cancel its jobs before it may end a turn.
-- Added per-turn content-addressed workspace file snapshots (`rewind.fileSnapshots`, on by default) wired into `/rewind` and a new `/undo [--force]` command with conflict detection for external edits ([#22167](https://github.com/can1357/oh-my-pi/pull/22167) by [@eggpeat](https://github.com/eggpeat)).
+- Added per-turn content-addressed workspace file snapshots (`rewind.fileSnapshots`, off by default) wired into `/rewind` and a new `/undo [--force]` command with conflict detection for external edits ([#22167](https://github.com/can1357/oh-my-pi/pull/22167) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
 

@@ -7,11 +7,14 @@ import {
 	describeWorkspaceUndo,
 	formatWorkspaceRestoreConfirmation,
 	formatWorkspaceRestorePlan,
+	gcWorkspaceSnapshots,
 	SnapshotConflictError,
 	summarizeWorkspaceRestore,
 	WorkspaceSnapshotManager,
+	type WorkspaceRestorePlan,
 	type WorkspaceSnapshotRecord,
 } from "@oh-my-pi/pi-coding-agent/session/workspace-snapshots";
+import { PREVIEW_LIMITS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const posixModes = process.platform !== "win32";
@@ -702,7 +705,7 @@ describe("WorkspaceSnapshotManager", () => {
 		expect(await tooMany.checkpoint({ label: "turn 1" })).toBeNull();
 	});
 
-	it("stores each distinct tree once as a content-addressed manifest and reads inline legacy records", async () => {
+	it("stores each distinct tree once as a content-addressed manifest and rejects records without manifestSha256", async () => {
 		using work = TempDir.createSync("@omp-ws-snap-work-");
 		using store = TempDir.createSync("@omp-ws-snap-store-");
 		const root = work.path();
@@ -738,7 +741,7 @@ describe("WorkspaceSnapshotManager", () => {
 			}),
 		);
 		const fresh = new WorkspaceSnapshotManager({ workdir: root, sessionId: "s3", storeRoot: store.path() });
-		expect(await fresh.changedSince(legacyId)).toEqual([{ path: "a.txt", status: "modified" }]);
+		await expect(fresh.changedSince(legacyId)).rejects.toThrow(/Unknown workspace snapshot/);
 		expect(await fresh.changedSince(turn1.id)).toEqual([{ path: "a.txt", status: "modified" }]);
 	});
 
@@ -1012,5 +1015,168 @@ describe("WorkspaceSnapshotManager", () => {
 		const bigPlan = await manager.planRestore(turn1.id);
 		expect(bigPlan.conflicts).toContain("small.txt");
 		expect(bigPlan.observedStates["small.txt"]).toMatch(/^oversized:/);
+	});
+
+	it("sanitizes control characters, tabs, ANSI escapes, and newlines in formatted paths and bounds confirmation previews", () => {
+		const spoof = "ok.txt\n  - spoof.txt";
+		const crPath = "cr\rfile.txt";
+		const tabPath = "tab\tfile.txt";
+		const ansiPath = "\x1b[31mred.txt\x1b[0m";
+		const plan: WorkspaceRestorePlan = {
+			snapshotId: "snap1",
+			restored: [spoof, crPath],
+			deleted: [tabPath],
+			unchanged: 0,
+			skipped: [ansiPath],
+			conflicts: [spoof, ansiPath],
+			observedStates: {},
+		};
+
+		const summary = formatWorkspaceRestorePlan(plan);
+		expect(summary).not.toContain("\n");
+		expect(summary).not.toContain("\r");
+		expect(summary).not.toContain("\t");
+		expect(summary).not.toContain("\x1b");
+		expect(summary).toContain("ok.txt\\n  - spoof.txt");
+		expect(summary).toContain("cr\\rfile.txt");
+		expect(summary).toContain("red.txt");
+
+		const conflictError = new SnapshotConflictError([spoof, tabPath, ansiPath]);
+		expect(conflictError.message).not.toContain("\n");
+		expect(conflictError.message).not.toContain("\t");
+		expect(conflictError.message).not.toContain("\x1b");
+		expect(conflictError.message).toContain("ok.txt\\n  - spoof.txt");
+
+		const confirmation = formatWorkspaceRestoreConfirmation("Undo\nspoof", plan);
+		expect(confirmation).not.toContain("\r");
+		expect(confirmation).not.toContain("\t");
+		expect(confirmation).not.toContain("\x1b");
+		const lines = confirmation.split("\n");
+		expect(lines[0]).toStartWith("Undo\\nspoof:");
+		expect(lines.some(line => line === "  - spoof.txt")).toBe(false);
+		expect(lines.some(line => line === "  - ok.txt\\n  - spoof.txt")).toBe(true);
+
+		const manyRestored = Array.from({ length: PREVIEW_LIMITS.COLLAPSED_ITEMS + 4 }, (_, i) => `file-${i}.ts`);
+		const manyConflicts = Array.from({ length: PREVIEW_LIMITS.COLLAPSED_ITEMS + 2 }, (_, i) => `conflict-${i}.ts`);
+		const largePlan: WorkspaceRestorePlan = {
+			snapshotId: "snap2",
+			restored: manyRestored,
+			deleted: [],
+			unchanged: 0,
+			skipped: [],
+			conflicts: manyConflicts,
+			observedStates: {},
+		};
+		const bounded = formatWorkspaceRestoreConfirmation("Undo last turn", largePlan);
+		expect(bounded).toContain(`Overwrite external edits (${manyConflicts.length}):`);
+		expect(bounded).toContain("  ... (+2 more)");
+		expect(bounded).toContain(`Restore (${manyRestored.length}):`);
+		expect(bounded).toContain("  ... (+4 more)");
+		expect(bounded).not.toContain(`file-${PREVIEW_LIMITS.COLLAPSED_ITEMS}.ts`);
+
+		const unbounded = formatWorkspaceRestoreConfirmation("Undo last turn", largePlan, { maxPerSection: Infinity });
+		expect(unbounded).not.toContain("... (+");
+		expect(unbounded).toContain(`file-${manyRestored.length - 1}.ts`);
+	});
+
+	it("gcWorkspaceSnapshots sweeps orphaned sessions, unreferenced manifests/blobs, and empty workspace dirs while preserving live sessions", async () => {
+		using work1 = TempDir.createSync("@omp-ws-snap-gc-w1-");
+		using work2 = TempDir.createSync("@omp-ws-snap-gc-w2-");
+		using store = TempDir.createSync("@omp-ws-snap-gc-store-");
+		const root1 = work1.path();
+		const root2 = work2.path();
+
+		await put(root1, "shared.txt", "shared-bytes\n");
+		await put(root1, "live-only.txt", "live-bytes\n");
+		const liveMgr = new WorkspaceSnapshotManager({ workdir: root1, sessionId: "live-s", storeRoot: store.path() });
+		const liveTurn = required(await liveMgr.checkpoint({ label: "live turn" }));
+
+		await put(root1, "orphan-only.txt", "orphan-bytes\n");
+		const orphanMgr = new WorkspaceSnapshotManager({
+			workdir: root1,
+			sessionId: "orphan-s",
+			storeRoot: store.path(),
+		});
+		const orphanTurn = required(await orphanMgr.checkpoint({ label: "orphan turn" }));
+
+		await put(root2, "gone.txt", "gone-workspace-bytes\n");
+		const goneMgr = new WorkspaceSnapshotManager({ workdir: root2, sessionId: "gone-s", storeRoot: store.path() });
+		required(await goneMgr.checkpoint({ label: "gone turn" }));
+
+		const workspaceDirs = (await fs.readdir(store.path())).sort();
+		expect(workspaceDirs).toHaveLength(2);
+
+		// Add a stray unreferenced blob and manifest inside work1's store to verify mark-and-sweep.
+		const w1StoreDir = (
+			await Promise.all(
+				workspaceDirs.map(async name => {
+					const dir = path.join(store.path(), name);
+					const recs = await fs.readdir(path.join(dir, "snapshots"));
+					return recs.includes(`${liveTurn.id}.json`) ? dir : undefined;
+				}),
+			)
+		).find(dir => dir !== undefined)!;
+		const strayBlobHash = "a".repeat(64);
+		const strayManifestHash = "b".repeat(64);
+		await Bun.write(path.join(w1StoreDir, "blobs", strayBlobHash), "stray-blob");
+		await Bun.write(
+			path.join(w1StoreDir, "manifests", `${strayManifestHash}.json`),
+			JSON.stringify({ files: {}, dirs: [] }),
+		);
+
+		const dryRun = await gcWorkspaceSnapshots({
+			storeRoot: store.path(),
+			liveSessionIds: new Set(["live-s"]),
+			apply: false,
+		});
+		expect(dryRun.workspaces).toBe(2);
+		expect(dryRun.wouldRemoveWorkspaces).toBe(1);
+		expect(dryRun.removedWorkspaces).toBe(0);
+		expect(dryRun.wouldDeleteIndexes).toBe(2);
+		expect(dryRun.deletedIndexes).toBe(0);
+		expect(dryRun.wouldDeleteRecords).toBe(2);
+		expect(dryRun.deletedRecords).toBe(0);
+		expect(dryRun.wouldDeleteManifests).toBe(3); // orphan-s + gone-s + stray manifest
+		expect(dryRun.deletedManifests).toBe(0);
+		expect(dryRun.wouldDeleteBlobs).toBe(3); // orphan-only.txt + gone.txt + stray blob
+		expect(dryRun.deletedBlobs).toBe(0);
+		expect(dryRun.bytes).toBeGreaterThan(0);
+		expect(dryRun.errors).toEqual([]);
+		// Dry-run leaves everything untouched.
+		expect(await Bun.file(path.join(w1StoreDir, "snapshots", `${orphanTurn.id}.json`)).exists()).toBe(true);
+		expect(await Bun.file(path.join(w1StoreDir, "blobs", strayBlobHash)).exists()).toBe(true);
+
+		const applied = await gcWorkspaceSnapshots({
+			storeRoot: store.path(),
+			liveSessionIds: new Set(["live-s"]),
+			apply: true,
+		});
+		expect(applied.wouldRemoveWorkspaces).toBe(1);
+		expect(applied.removedWorkspaces).toBe(1);
+		expect(applied.deletedIndexes).toBe(2);
+		expect(applied.deletedRecords).toBe(2);
+		expect(applied.deletedManifests).toBe(3);
+		expect(applied.deletedBlobs).toBe(3);
+		expect(applied.bytes).toBe(dryRun.bytes);
+		expect(applied.errors).toEqual([]);
+
+		// Empty second workspace directory was removed; live workspace remains intact.
+		expect(await fs.readdir(store.path())).toEqual([path.basename(w1StoreDir)]);
+		expect(await Bun.file(path.join(w1StoreDir, "snapshots", `${orphanTurn.id}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(w1StoreDir, "blobs", strayBlobHash)).exists()).toBe(false);
+		expect(await Bun.file(path.join(w1StoreDir, "manifests", `${strayManifestHash}.json`)).exists()).toBe(false);
+
+		// Live session still restores cleanly from its preserved shared and live blobs.
+		await put(root1, "shared.txt", "modified\n");
+		await put(root1, "live-only.txt", "modified\n");
+		const resumedLive = new WorkspaceSnapshotManager({
+			workdir: root1,
+			sessionId: "live-s",
+			storeRoot: store.path(),
+		});
+		const restored = await resumedLive.restoreTo(liveTurn.id, { force: true });
+		expect(restored.restored).toEqual(["live-only.txt", "shared.txt"]);
+		expect(await text(root1, "shared.txt")).toBe("shared-bytes\n");
+		expect(await text(root1, "live-only.txt")).toBe("live-bytes\n");
 	});
 });

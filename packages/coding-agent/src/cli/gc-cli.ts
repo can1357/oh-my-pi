@@ -41,6 +41,7 @@ import {
 } from "../session/session-db-purge";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
+import { gcWorkspaceSnapshots, type WorkspaceSnapshotGcResult } from "../session/workspace-snapshots";
 import {
 	type CompressCandidate,
 	type CompressMethod,
@@ -58,6 +59,7 @@ import {
 	cfgGcCompressAfterDays,
 	cfgGcRetainNewestGlobal,
 	cfgGcRetainNewestPerCwd,
+	cfgGcSnapshots,
 	cfgGcStale,
 	cfgGcStaleRetainDays,
 	cfgGcStaleRetainNewest,
@@ -107,6 +109,7 @@ export interface GcCommandFlags {
 	stale?: boolean;
 	compress?: boolean;
 	strip?: boolean;
+	snapshots?: boolean;
 	coldArchiveAfterDays?: number;
 	retainNewestGlobal?: number;
 	retainNewestPerCwd?: number;
@@ -233,6 +236,7 @@ export interface GcResult {
 	blobs?: BlobGcResult;
 	archive?: ArchiveGcResult;
 	compress?: CompressGcResult;
+	snapshots?: WorkspaceSnapshotGcResult;
 	wal?: WalGcResult;
 	lockPath: string;
 }
@@ -271,6 +275,7 @@ interface ResolvedGcOptions {
 	runStale: boolean;
 	runCompress: boolean;
 	runStrip: boolean;
+	runSnapshots: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
 	retainNewestPerCwd: number;
@@ -324,7 +329,8 @@ async function resolveOptions({
 		flags.wal === true ||
 		flags.stale === true ||
 		flags.compress === true ||
-		flags.strip === true;
+		flags.strip === true ||
+		flags.snapshots === true;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
 	const compressSelected = selected && flags.compress === true;
@@ -355,6 +361,7 @@ async function resolveOptions({
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
 		runCompress: selected ? flags.compress === true : read(cfgGcCompress),
 		runStrip: selected ? flags.strip === true : read(cfgGcStrip),
+		runSnapshots: selected ? flags.snapshots === true : read(cfgGcSnapshots),
 		coldArchiveAfterDays: numberSetting(
 			flags.coldArchiveAfterDays,
 			read(cfgGcColdArchiveAfterDays),
@@ -393,6 +400,7 @@ export function collectGcErrors(result: GcResult): string[] {
 		...(result.strip?.errors ?? []).map(error => `strip: ${error}`),
 		...(result.blobs?.errors ?? []).map(error => `blobs: ${error}`),
 		...(result.archive?.errors ?? []).map(error => `archive: ${error}`),
+		...(result.snapshots?.errors ?? []).map(error => `snapshots: ${error}`),
 		...(result.compress?.errors ?? []).map(error => `compress: ${error}`),
 	];
 }
@@ -2434,6 +2442,37 @@ async function withGcLock<T>(agentDir: string, fn: (lockPath: string) => Promise
 	return result as T;
 }
 
+async function collectLiveSessionIds(agentDir: string, track: ProgressTracker): Promise<Set<string>> {
+	const files = new Map<string, string>();
+	for (const file of await collectGlobFiles(JSONL_GLOB, getSessionsDir(agentDir))) {
+		files.set(normalizePathForComparison(file), file);
+	}
+	for (const file of await collectRegisteredSessionPaths(getCustomSessionFilesDir(agentDir))) {
+		if (!(await statIfPresent(file))?.isFile()) continue;
+		files.set(normalizePathForComparison(file), file);
+	}
+	for (const file of await collectBreadcrumbSessionFiles(getTerminalSessionsDir(agentDir))) {
+		if (!(await statIfPresent(file))?.isFile()) continue;
+		files.set(normalizePathForComparison(file), file);
+	}
+	const ids = new Set<string>();
+	for (const file of track.each("Scanning live sessions for snapshots", [...files.values()])) {
+		const id = await readSessionHeaderId(file);
+		if (id) ids.add(id);
+	}
+	return ids;
+}
+
+async function runSnapshotsGc(options: ResolvedGcOptions): Promise<WorkspaceSnapshotGcResult> {
+	const liveSessionIds = await collectLiveSessionIds(options.agentDir, options.track);
+	return gcWorkspaceSnapshots({
+		storeRoot: path.join(options.agentDir, "snapshots"),
+		liveSessionIds,
+		apply: options.apply,
+		minAgeMs: GC_WRITE_GRACE_MS,
+	});
+}
+
 function renderText(result: GcResult): string {
 	const lines = [`GC ${result.apply ? "applied" : "dry-run"} (${result.agentDir})`];
 	if (result.stale) {
@@ -2468,6 +2507,16 @@ function renderText(result: GcResult): string {
 			);
 		}
 		if (result.archive.errors.length > 0) lines.push(`session errors: ${result.archive.errors.length}`);
+	}
+	if (result.snapshots) {
+		const snap = result.snapshots;
+		const wouldDelete =
+			snap.wouldDeleteIndexes + snap.wouldDeleteRecords + snap.wouldDeleteManifests + snap.wouldDeleteBlobs;
+		const deleted = snap.deletedIndexes + snap.deletedRecords + snap.deletedManifests + snap.deletedBlobs;
+		lines.push(
+			`snapshots: ${deleted}/${wouldDelete} files (${snap.deletedIndexes}/${snap.wouldDeleteIndexes} indexes, ${snap.deletedRecords}/${snap.wouldDeleteRecords} records, ${snap.deletedManifests}/${snap.wouldDeleteManifests} manifests, ${snap.deletedBlobs}/${snap.wouldDeleteBlobs} blobs), ${formatBytes(snap.bytes)}`,
+		);
+		if (snap.errors.length > 0) lines.push(`snapshot errors: ${snap.errors.length}`);
 	}
 	if (result.compress) {
 		const compress = result.compress;
@@ -2512,6 +2561,7 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
 		if (options.runBlobs) next.blobs = await runBlobGc(options, archiveRoot);
 		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
+		if (options.runSnapshots) next.snapshots = await runSnapshotsGc(options);
 		if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
 		if (options.runWal) next.wal = await runWalGc(options);
 		return next;

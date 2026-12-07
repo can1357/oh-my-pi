@@ -2345,7 +2345,7 @@ export class CommandController {
 				} catch (error) {
 					if (error instanceof SnapshotConflictError) {
 						this.ctx.showWarning(
-							`Undo aborted because files changed during confirmation (${error.conflicts.join(", ")}); run /undo again to review the updated plan`,
+							`Undo aborted during confirmation: ${error.message}. Run /undo again to review the updated plan.`,
 						);
 						return;
 					}

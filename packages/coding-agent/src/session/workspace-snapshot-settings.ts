@@ -6,7 +6,7 @@ export const DEFAULT_SNAPSHOT_MAX_FILE_BYTES = 1024 * 1024;
 export const cfgRewindFileSnapshots = register({
 	id: "rewind.fileSnapshots",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "context",
 		group: "General",

@@ -38,6 +38,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileType, glob } from "@oh-my-pi/pi-natives";
 import {
+	errorMessage,
 	getAgentDir,
 	hasFsCode,
 	isEexist,
@@ -46,10 +47,13 @@ import {
 	isEnotdir,
 	isRecord,
 	logger,
+	sanitizeText,
 	Serial,
 	Snowflake,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { PREVIEW_LIMITS } from "../utils/render-utils";
+import { replaceTabs } from "../utils/text-width";
 
 /** One snapshotted regular file. */
 export interface WorkspaceSnapshotFile {
@@ -250,16 +254,32 @@ export function formatWorkspaceRestorePlan(plan: WorkspaceRestoreResult): string
 	return parts.length > 0 ? parts.join(", ") : "change no files";
 }
 
+export interface WorkspaceRestoreConfirmationOptions {
+	/** Maximum paths shown per section before summarizing remaining entries. Defaults to {@link PREVIEW_LIMITS.COLLAPSED_ITEMS}. */
+	maxPerSection?: number;
+}
+
 /**
- * Multi-line confirmation text listing every affected path without truncation so the user can
- * inspect all files being restored, deleted, skipped, or overwritten before confirming.
+ * Multi-line confirmation text listing affected paths per section, sanitized for terminal display
+ * and bounded per section (default {@link PREVIEW_LIMITS.COLLAPSED_ITEMS}) with a `... (+N more)`
+ * summary line when a section exceeds the limit.
  */
-export function formatWorkspaceRestoreConfirmation(heading: string, plan: WorkspaceRestorePlan): string {
-	const lines: string[] = [`${heading}: ${formatWorkspaceRestorePlan(plan)}`];
+export function formatWorkspaceRestoreConfirmation(
+	heading: string,
+	plan: WorkspaceRestorePlan,
+	options: WorkspaceRestoreConfirmationOptions = {},
+): string {
+	const limit = options.maxPerSection ?? PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines: string[] = [`${sanitizeDisplayPath(heading)}: ${formatWorkspaceRestorePlan(plan)}`];
 	const appendSection = (label: string, paths: readonly string[]): void => {
 		if (paths.length === 0) return;
 		lines.push(`${label} (${paths.length}):`);
-		for (const rel of paths) lines.push(`  - ${rel}`);
+		const shown = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : paths.length;
+		const visible = paths.slice(0, shown);
+		for (const rel of visible) lines.push(`  - ${sanitizeDisplayPath(rel)}`);
+		if (paths.length > visible.length) {
+			lines.push(`  ... (+${paths.length - visible.length} more)`);
+		}
 	};
 	appendSection("Overwrite external edits", plan.conflicts);
 	appendSection("Restore", plan.restored);
@@ -570,7 +590,6 @@ export class WorkspaceSnapshotManager {
 			// The latest persisted record is lost: whatever it did is unknown.
 			if (this.#historyGap) return undefined;
 			const records = this.#records;
-			// Checkpoints at or after this index were undone by a later restore.
 			// Checkpoints at or after this index were undone by a later whole-workspace restore.
 			let undoneFrom = records.length;
 			// Individual checkpoints retired by a later turn-scoped `/undo`.
@@ -766,9 +785,6 @@ export class WorkspaceSnapshotManager {
 				// mkdir leaves an existing directory's mode alone.
 				await fs.chmod(dir, STORE_DIR_MODE);
 			}
-			for (const name of await fs.readdir(layout.blobsDir)) {
-				if (HASH_RE.test(name)) this.#knownBlobs.add(name);
-			}
 			return true;
 		} catch (err) {
 			logger.warn("Workspace snapshots disabled: store is unusable", {
@@ -888,12 +904,10 @@ export class WorkspaceSnapshotManager {
 			throw err;
 		}
 		const record = parseRecord(raw);
-		if (record?.id !== id) return undefined;
-		if (record.manifestSha256 !== undefined) {
-			const manifest = await this.#loadManifest(layout, record.manifestSha256);
-			record.files = manifest.files;
-			record.dirs = manifest.dirs;
-		}
+		if (record?.id !== id || record.manifestSha256 === undefined) return undefined;
+		const manifest = await this.#loadManifest(layout, record.manifestSha256);
+		record.files = manifest.files;
+		record.dirs = manifest.dirs;
 		return record;
 	}
 
@@ -1603,8 +1617,14 @@ function countOf(count: number, noun: string): string {
 	return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
+function sanitizeDisplayPath(rel: string): string {
+	const noAnsi = rel.includes("\x1b") ? Bun.stripANSI(rel) : rel;
+	const escaped = noAnsi.replaceAll("\r", "\\r").replaceAll("\n", "\\n");
+	return replaceTabs(sanitizeText(escaped));
+}
+
 function formatPathList(paths: readonly string[], shown: number): string {
-	const head = paths.slice(0, shown).join(", ");
+	const head = paths.slice(0, shown).map(sanitizeDisplayPath).join(", ");
 	return paths.length > shown ? `${head} and ${paths.length - shown} more` : head;
 }
 
@@ -1957,10 +1977,7 @@ function parseManifest(raw: unknown): Manifest | undefined {
 	return { files, dirs: raw.dirs.filter((rel): rel is string => typeof rel === "string" && isValidRel(rel)) };
 }
 
-/**
- * Parse a persisted record. Its `files` and `dirs` come from the manifest named by
- * `manifestSha256`; a record without one carries its file map inline.
- */
+/** Parse a persisted record whose `files` and `dirs` live in the manifest named by `manifestSha256`. */
 function parseRecord(raw: unknown): WorkspaceSnapshotRecord | undefined {
 	if (!isRecord(raw)) return undefined;
 	const {
@@ -1970,7 +1987,6 @@ function parseRecord(raw: unknown): WorkspaceSnapshotRecord | undefined {
 		kind,
 		label,
 		createdAt,
-		files,
 		excluded,
 		manifestSha256,
 		restoredTo,
@@ -1984,27 +2000,26 @@ function parseRecord(raw: unknown): WorkspaceSnapshotRecord | undefined {
 		typeof label !== "string" ||
 		typeof createdAt !== "number" ||
 		!Array.isArray(excluded) ||
+		typeof manifestSha256 !== "string" ||
+		!HASH_RE.test(manifestSha256) ||
 		(entryId !== undefined && typeof entryId !== "string") ||
 		(restoredTo !== undefined && typeof restoredTo !== "string") ||
 		(undoneCheckpointId !== undefined && typeof undoneCheckpointId !== "string") ||
-		(checkpointId !== undefined && typeof checkpointId !== "string") ||
-		(manifestSha256 !== undefined && (typeof manifestSha256 !== "string" || !HASH_RE.test(manifestSha256)))
+		(checkpointId !== undefined && typeof checkpointId !== "string")
 	) {
 		return undefined;
 	}
-	const inlineFiles = manifestSha256 === undefined ? parseFiles(files) : undefined;
-	if (manifestSha256 === undefined && !inlineFiles) return undefined;
 	const record: WorkspaceSnapshotRecord = {
 		id,
 		sessionId,
 		kind: kind === "baseline" || kind === "restore" ? kind : "checkpoint",
 		label,
 		createdAt,
-		files: inlineFiles ?? Object.create(null),
+		files: Object.create(null),
 		dirs: [],
 		excluded: excluded.filter((rel): rel is string => typeof rel === "string" && isValidRel(rel)),
+		manifestSha256,
 	};
-	if (typeof manifestSha256 === "string") record.manifestSha256 = manifestSha256;
 	if (typeof entryId === "string") record.entryId = entryId;
 	if (typeof restoredTo === "string") record.restoredTo = restoredTo;
 	if (typeof undoneCheckpointId === "string") record.undoneCheckpointId = undoneCheckpointId;
@@ -2208,5 +2223,419 @@ async function restoreFile(layout: StoreLayout, rel: string, file: WorkspaceSnap
 	} catch (err) {
 		await fs.rm(temp, { force: true });
 		throw err;
+	}
+}
+
+const SESSION_INDEX_FILE_RE = /^([0-9a-f]{32})\.idx$/;
+const SNAPSHOT_STAGING_RE = /^\..*\.[0-9a-f]+\.tmp$/i;
+
+export interface WorkspaceSnapshotGcOptions {
+	/** Directory holding per-workspace stores. Default `<getAgentDir()>/snapshots`. */
+	storeRoot?: string;
+	/** Live or retained session IDs whose snapshot indexes and reachable objects must be preserved. */
+	liveSessionIds: ReadonlySet<string>;
+	/** Delete orphaned files and empty workspace directories when `true`; dry-run when `false`. Default `false`. */
+	apply?: boolean;
+	/** Minimum file age (ms) before an orphaned index or unreferenced object is eligible for deletion. Default `0`. */
+	minAgeMs?: number;
+	/** Reference epoch timestamp (ms) for `minAgeMs`. Default `Date.now()`. */
+	nowMs?: number;
+}
+
+export interface WorkspaceSnapshotGcResult {
+	workspaces: number;
+	wouldRemoveWorkspaces: number;
+	removedWorkspaces: number;
+	wouldDeleteIndexes: number;
+	deletedIndexes: number;
+	wouldDeleteRecords: number;
+	deletedRecords: number;
+	wouldDeleteManifests: number;
+	deletedManifests: number;
+	wouldDeleteBlobs: number;
+	deletedBlobs: number;
+	bytes: number;
+	errors: string[];
+}
+
+/**
+ * Mark-and-sweep workspace snapshot stores under `storeRoot` (`<agentDir>/snapshots`).
+ * Removes session index files whose session ID is no longer in `liveSessionIds` (and older than
+ * `minAgeMs`), sweeps unreferenced snapshot records, manifests, and blobs, and removes empty
+ * workspace snapshot directories.
+ */
+export async function gcWorkspaceSnapshots(options: WorkspaceSnapshotGcOptions): Promise<WorkspaceSnapshotGcResult> {
+	const apply = options.apply === true;
+	const minAgeMs = Math.max(0, options.minAgeMs ?? 0);
+	const nowMs = options.nowMs ?? Date.now();
+	const cutoffMs = minAgeMs > 0 ? nowMs - minAgeMs : Number.POSITIVE_INFINITY;
+	const result: WorkspaceSnapshotGcResult = {
+		workspaces: 0,
+		wouldRemoveWorkspaces: 0,
+		removedWorkspaces: 0,
+		wouldDeleteIndexes: 0,
+		deletedIndexes: 0,
+		wouldDeleteRecords: 0,
+		deletedRecords: 0,
+		wouldDeleteManifests: 0,
+		deletedManifests: 0,
+		wouldDeleteBlobs: 0,
+		deletedBlobs: 0,
+		bytes: 0,
+		errors: [],
+	};
+
+	const rawRoot = options.storeRoot ?? path.join(getAgentDir(), "snapshots");
+	const rootStat = await lstatIfExists(rawRoot);
+	if (!rootStat) return result;
+	if (!rootStat.isDirectory()) {
+		result.errors.push(`${rawRoot}: snapshot store root is not a directory`);
+		return result;
+	}
+	let storeRoot: string;
+	try {
+		storeRoot = await fs.realpath(rawRoot);
+	} catch (err) {
+		if (isEnoent(err)) return result;
+		result.errors.push(`${rawRoot}: ${errorMessage(err)}`);
+		return result;
+	}
+
+	let workspaceEntries: Dirent[];
+	try {
+		workspaceEntries = await fs.readdir(storeRoot, { withFileTypes: true });
+	} catch (err) {
+		if (isEnoent(err)) return result;
+		result.errors.push(`${storeRoot}: ${errorMessage(err)}`);
+		return result;
+	}
+
+	const liveIndexHashes = new Set<string>();
+	for (const sessionId of options.liveSessionIds) {
+		liveIndexHashes.add(sha256Hex(sessionId).slice(0, 32));
+	}
+	const isOldEnough = (mtimeMs: number): boolean => minAgeMs === 0 || mtimeMs <= cutoffMs;
+
+	for (const entry of workspaceEntries) {
+		if (!entry.isDirectory()) continue;
+		const storeDir = path.join(storeRoot, entry.name);
+		result.workspaces += 1;
+		await gcWorkspaceStoreDir(storeDir, liveIndexHashes, apply, isOldEnough, result);
+	}
+	return result;
+}
+
+async function readdirNamesIfPresent(dir: string, errors: string[]): Promise<string[] | undefined> {
+	try {
+		return await fs.readdir(dir);
+	} catch (err) {
+		if (isEnoent(err)) return [];
+		errors.push(`${dir}: ${errorMessage(err)}`);
+		return undefined;
+	}
+}
+
+async function unlinkIfPresent(file: string, errors: string[]): Promise<boolean> {
+	try {
+		await fs.unlink(file);
+		return true;
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		errors.push(`${file}: ${errorMessage(err)}`);
+		return false;
+	}
+}
+
+async function rmdirIfEmpty(dir: string): Promise<"removed" | "missing" | "nonempty"> {
+	try {
+		await fs.rmdir(dir);
+		return "removed";
+	} catch (err) {
+		if (isEnoent(err)) return "missing";
+		if (hasFsCode(err, "ENOTEMPTY") || isEexist(err)) return "nonempty";
+		throw err;
+	}
+}
+
+async function gcWorkspaceStoreDir(
+	storeDir: string,
+	liveIndexHashes: ReadonlySet<string>,
+	apply: boolean,
+	isOldEnough: (mtimeMs: number) => boolean,
+	result: WorkspaceSnapshotGcResult,
+): Promise<void> {
+	const errorsBefore = result.errors.length;
+	const sessionsDir = path.join(storeDir, "sessions");
+	const snapshotsDir = path.join(storeDir, "snapshots");
+	const manifestsDir = path.join(storeDir, "manifests");
+	const blobsDir = path.join(storeDir, "blobs");
+	const subdirs = [sessionsDir, snapshotsDir, manifestsDir, blobsDir];
+
+	try {
+		const stat = await lstatIfExists(storeDir);
+		if (!stat?.isDirectory() || (await fs.realpath(storeDir)) !== storeDir) {
+			result.errors.push(`${storeDir}: workspace snapshot store is redirected`);
+			return;
+		}
+		for (const dir of subdirs) {
+			const subStat = await lstatIfExists(dir);
+			if (subStat && (!subStat.isDirectory() || (await fs.realpath(dir)) !== dir)) {
+				result.errors.push(`${dir}: workspace snapshot directory is redirected`);
+				return;
+			}
+		}
+	} catch (err) {
+		result.errors.push(`${storeDir}: ${errorMessage(err)}`);
+		return;
+	}
+
+	// 1. Session indexes -> referenced snapshot record IDs.
+	const sessionFiles = await readdirNamesIfPresent(sessionsDir, result.errors);
+	if (!sessionFiles) return;
+	let keptSessions = 0;
+	let indexReadFailed = false;
+	const referencedRecords = new Set<string>();
+	for (const name of sessionFiles) {
+		const abs = path.join(sessionsDir, name);
+		const stat = await lstatIfExists(abs);
+		if (!stat) continue;
+		if (!stat.isFile()) {
+			keptSessions += 1;
+			continue;
+		}
+		if (SNAPSHOT_STAGING_RE.test(name)) {
+			if (isOldEnough(stat.mtimeMs)) {
+				result.bytes += stat.size;
+				if (apply && !(await unlinkIfPresent(abs, result.errors))) keptSessions += 1;
+			} else {
+				keptSessions += 1;
+			}
+			continue;
+		}
+		const match = SESSION_INDEX_FILE_RE.exec(name);
+		if (!match) {
+			keptSessions += 1;
+			continue;
+		}
+		const isKept = liveIndexHashes.has(match[1]) || !isOldEnough(stat.mtimeMs);
+		if (isKept) {
+			keptSessions += 1;
+			try {
+				const lines = (await Bun.file(abs).text()).split("\n");
+				const start = lines[0]?.startsWith("{") ? 1 : 0;
+				for (let i = start; i < lines.length; i++) {
+					const id = lines[i].trim();
+					if (SNAPSHOT_ID_RE.test(id)) referencedRecords.add(id);
+				}
+			} catch (err) {
+				if (!isEnoent(err)) {
+					result.errors.push(`${abs}: ${errorMessage(err)}`);
+					indexReadFailed = true;
+				}
+			}
+			continue;
+		}
+		result.wouldDeleteIndexes += 1;
+		result.bytes += stat.size;
+		if (apply) {
+			if (await unlinkIfPresent(abs, result.errors)) result.deletedIndexes += 1;
+			else keptSessions += 1;
+		}
+	}
+	if (indexReadFailed) return;
+
+	// 2. Snapshot records -> referenced manifest SHA-256s.
+	const snapshotFiles = await readdirNamesIfPresent(snapshotsDir, result.errors);
+	if (!snapshotFiles) return;
+	let keptRecords = 0;
+	let recordReadFailed = false;
+	const referencedManifests = new Set<string>();
+	for (const name of snapshotFiles) {
+		const abs = path.join(snapshotsDir, name);
+		const stat = await lstatIfExists(abs);
+		if (!stat) continue;
+		if (!stat.isFile()) {
+			keptRecords += 1;
+			continue;
+		}
+		if (SNAPSHOT_STAGING_RE.test(name)) {
+			if (isOldEnough(stat.mtimeMs)) {
+				result.bytes += stat.size;
+				if (apply && !(await unlinkIfPresent(abs, result.errors))) keptRecords += 1;
+			} else {
+				keptRecords += 1;
+			}
+			continue;
+		}
+		const id = name.endsWith(".json") ? name.slice(0, -5) : undefined;
+		if (!id || !SNAPSHOT_ID_RE.test(id)) {
+			keptRecords += 1;
+			continue;
+		}
+		const isKept = referencedRecords.has(id) || !isOldEnough(stat.mtimeMs);
+		if (isKept) {
+			keptRecords += 1;
+			try {
+				const record = parseRecord(await Bun.file(abs).json());
+				if (record?.manifestSha256) {
+					referencedManifests.add(record.manifestSha256);
+				} else {
+					result.errors.push(`${abs}: invalid workspace snapshot record`);
+					recordReadFailed = true;
+				}
+			} catch (err) {
+				if (!isEnoent(err)) {
+					result.errors.push(`${abs}: ${errorMessage(err)}`);
+					recordReadFailed = true;
+				}
+			}
+			continue;
+		}
+		result.wouldDeleteRecords += 1;
+		result.bytes += stat.size;
+		if (apply) {
+			if (await unlinkIfPresent(abs, result.errors)) result.deletedRecords += 1;
+			else keptRecords += 1;
+		}
+	}
+	if (recordReadFailed) return;
+
+	// 3. Manifests -> referenced blob SHA-256s.
+	const manifestFiles = await readdirNamesIfPresent(manifestsDir, result.errors);
+	if (!manifestFiles) return;
+	let keptManifests = 0;
+	let manifestReadFailed = false;
+	const referencedBlobs = new Set<string>();
+	for (const name of manifestFiles) {
+		const abs = path.join(manifestsDir, name);
+		const stat = await lstatIfExists(abs);
+		if (!stat) continue;
+		if (!stat.isFile()) {
+			keptManifests += 1;
+			continue;
+		}
+		if (SNAPSHOT_STAGING_RE.test(name)) {
+			if (isOldEnough(stat.mtimeMs)) {
+				result.bytes += stat.size;
+				if (apply && !(await unlinkIfPresent(abs, result.errors))) keptManifests += 1;
+			} else {
+				keptManifests += 1;
+			}
+			continue;
+		}
+		const sha256 = name.endsWith(".json") ? name.slice(0, -5) : undefined;
+		if (!sha256 || !HASH_RE.test(sha256)) {
+			keptManifests += 1;
+			continue;
+		}
+		const isKept = referencedManifests.has(sha256) || !isOldEnough(stat.mtimeMs);
+		if (isKept) {
+			keptManifests += 1;
+			try {
+				const manifest = parseManifest(await Bun.file(abs).json());
+				if (manifest) {
+					for (const file of Object.values(manifest.files)) referencedBlobs.add(file.sha256);
+				} else {
+					result.errors.push(`${abs}: invalid workspace snapshot manifest`);
+					manifestReadFailed = true;
+				}
+			} catch (err) {
+				if (!isEnoent(err)) {
+					result.errors.push(`${abs}: ${errorMessage(err)}`);
+					manifestReadFailed = true;
+				}
+			}
+			continue;
+		}
+		result.wouldDeleteManifests += 1;
+		result.bytes += stat.size;
+		if (apply) {
+			if (await unlinkIfPresent(abs, result.errors)) result.deletedManifests += 1;
+			else keptManifests += 1;
+		}
+	}
+	if (manifestReadFailed) return;
+
+	// 4. Blobs.
+	const blobFiles = await readdirNamesIfPresent(blobsDir, result.errors);
+	if (!blobFiles) return;
+	let keptBlobs = 0;
+	for (const name of blobFiles) {
+		const abs = path.join(blobsDir, name);
+		const stat = await lstatIfExists(abs);
+		if (!stat) continue;
+		if (!stat.isFile()) {
+			keptBlobs += 1;
+			continue;
+		}
+		if (SNAPSHOT_STAGING_RE.test(name)) {
+			if (isOldEnough(stat.mtimeMs)) {
+				result.bytes += stat.size;
+				if (apply && !(await unlinkIfPresent(abs, result.errors))) keptBlobs += 1;
+			} else {
+				keptBlobs += 1;
+			}
+			continue;
+		}
+		if (!HASH_RE.test(name)) {
+			keptBlobs += 1;
+			continue;
+		}
+		const isKept = referencedBlobs.has(name) || !isOldEnough(stat.mtimeMs);
+		if (isKept) {
+			keptBlobs += 1;
+			continue;
+		}
+		result.wouldDeleteBlobs += 1;
+		result.bytes += stat.size;
+		if (apply) {
+			if (await unlinkIfPresent(abs, result.errors)) result.deletedBlobs += 1;
+			else keptBlobs += 1;
+		}
+	}
+
+	// 5. Remove empty workspace snapshot directories (and their stat-cache.json).
+	if (
+		keptSessions > 0 ||
+		keptRecords > 0 ||
+		keptManifests > 0 ||
+		keptBlobs > 0 ||
+		result.errors.length > errorsBefore
+	) {
+		return;
+	}
+	const topEntries = await readdirNamesIfPresent(storeDir, result.errors);
+	if (!topEntries) return;
+	const removableTopFiles: Array<{ abs: string; size: number }> = [];
+	for (const name of topEntries) {
+		if (name === "sessions" || name === "snapshots" || name === "manifests" || name === "blobs") continue;
+		const abs = path.join(storeDir, name);
+		const stat = await lstatIfExists(abs);
+		if (!stat) continue;
+		if (
+			stat.isFile() &&
+			(name === "stat-cache.json" || SNAPSHOT_STAGING_RE.test(name)) &&
+			isOldEnough(stat.mtimeMs)
+		) {
+			removableTopFiles.push({ abs, size: stat.size });
+			continue;
+		}
+		return;
+	}
+	for (const file of removableTopFiles) result.bytes += file.size;
+	result.wouldRemoveWorkspaces += 1;
+	if (!apply) return;
+	try {
+		for (const dir of subdirs) {
+			if ((await rmdirIfEmpty(dir)) === "nonempty") return;
+		}
+		for (const file of removableTopFiles) {
+			if (!(await unlinkIfPresent(file.abs, result.errors))) return;
+		}
+		if ((await rmdirIfEmpty(storeDir)) === "removed") {
+			result.removedWorkspaces += 1;
+		}
+	} catch (err) {
+		result.errors.push(`${storeDir}: ${errorMessage(err)}`);
 	}
 }

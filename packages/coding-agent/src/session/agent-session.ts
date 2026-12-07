@@ -290,7 +290,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { resolveApproval, resolveToolTier } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -457,6 +457,7 @@ import {
 	changedPathsBetween,
 	WorkspaceSnapshotManager,
 	type WorkspaceRestoreOptions,
+	type WorkspaceRestorePlan,
 	type WorkspaceRestoreResult,
 	type WorkspaceSnapshotRecord,
 } from "./workspace-snapshots";
@@ -6725,7 +6726,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		const runner = this.#extensionRunner;
-		if (ctx.tool.approval !== "read") {
+		const metadata = ctx.toolCall.providerMetadata;
+		const computer = metadata?.type === "computer" ? metadata : undefined;
+		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
+		if (resolveToolTier(ctx.tool, approvalArgs) !== "read") {
 			if (this.#turnHasActiveCheckpoint) this.#turnHadMutatingTool = true;
 			await this.#workspaceSnapshots.waitForPendingCheckpoint(signal);
 		}
@@ -6736,14 +6740,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return ttsrResult;
 		}
 		if (!runner?.hasHandlers("tool_call")) return undefined;
-		const metadata = ctx.toolCall.providerMetadata;
-		const computer = metadata?.type === "computer" ? metadata : undefined;
 		// Parity with the wrapper's pre-emit short-circuit: an already-denied
 		// call never reaches extensions. Deny is mode-independent (tool decision
 		// or user policy), so resolving under the most permissive mode is exact;
 		// the wrapper still enforces the mode-accurate gate before execution.
 		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
-		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
 		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
 			return undefined;
 		}
@@ -9063,6 +9064,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Per-turn workspace snapshot store used by `/rewind` and `/undo`. */
 	get workspaceSnapshots(): WorkspaceSnapshotManager {
 		return this.#workspaceSnapshots;
+	}
+
+	/** Compute a non-mutating restore plan for the most recent completed turn on the active branch. */
+	async planUndoLastWorkspaceTurn(): Promise<{
+		snapshot: WorkspaceSnapshotRecord;
+		plan: WorkspaceRestorePlan;
+	} | null> {
+		const activeEntryIds = new Set(this.sessionManager.getBranch().map(entry => entry.id));
+		const turn = await this.#workspaceSnapshots.findLatestRestorableTurn(activeEntryIds);
+		if (!turn) return null;
+		const paths = new Set(changedPathsBetween(turn.checkpoint, turn.baseline));
+		const plan = await this.#workspaceSnapshots.planRestore(turn.checkpoint.id, {
+			paths,
+			baselineId: turn.baseline.id,
+		});
+		return { snapshot: turn.checkpoint, plan };
 	}
 
 	/** Restore workspace files touched by the most recent completed turn on the active branch. */

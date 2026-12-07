@@ -18,6 +18,7 @@ import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/bl
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { WorkspaceSnapshotManager } from "@oh-my-pi/pi-coding-agent/session/workspace-snapshots";
 import {
 	getBlobsDir,
 	getCustomSessionFilesDir,
@@ -2057,5 +2058,91 @@ describe("runGcCommand replay data stripping", () => {
 			.split("\n")
 			.slice(0, -1);
 		expectStripped(lines, replayLines(id));
+	});
+});
+
+describe("runGcCommand workspace snapshots", () => {
+	async function ageTree(dir: string, ageDays = 1): Promise<void> {
+		for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+			const abs = path.join(dir, entry.name);
+			if (entry.isDirectory()) await ageTree(abs, ageDays);
+			else await agePath(abs, ageDays);
+		}
+	}
+
+	test("dry-run reports orphaned snapshots and --apply sweeps them while preserving live and fresh snapshots", async () => {
+		const snapshotsRoot = path.join(root, "snapshots");
+		const liveWork = path.join(root, "ws-live");
+		const orphanWork = path.join(root, "ws-orphan");
+		const freshWork = path.join(root, "ws-fresh");
+		await fs.mkdir(liveWork, { recursive: true });
+		await fs.mkdir(orphanWork, { recursive: true });
+		await fs.mkdir(freshWork, { recursive: true });
+
+		await writeSession("live-snap-session", "complete", { ageDays: 10 });
+		await Bun.write(path.join(liveWork, "keep.txt"), "live-file\n");
+		const liveMgr = new WorkspaceSnapshotManager({
+			workdir: liveWork,
+			sessionId: "live-snap-session",
+			storeRoot: snapshotsRoot,
+		});
+		await liveMgr.checkpoint({ label: "live turn" });
+
+		await Bun.write(path.join(orphanWork, "old.txt"), "orphan-file\n");
+		const orphanMgr = new WorkspaceSnapshotManager({
+			workdir: orphanWork,
+			sessionId: "orphan-snap-session",
+			storeRoot: snapshotsRoot,
+		});
+		await orphanMgr.checkpoint({ label: "orphan turn" });
+
+		await ageTree(snapshotsRoot, 2);
+
+		// Fresh orphaned snapshot (within write grace) must be protected by runGcCommand.
+		await Bun.write(path.join(freshWork, "fresh.txt"), "fresh-file\n");
+		const freshMgr = new WorkspaceSnapshotManager({
+			workdir: freshWork,
+			sessionId: "fresh-orphan-session",
+			storeRoot: snapshotsRoot,
+		});
+		await freshMgr.checkpoint({ label: "fresh turn" });
+
+		const dryRun = await gc({ snapshots: true });
+		expect(dryRun.snapshots).toMatchObject({
+			workspaces: 3,
+			wouldRemoveWorkspaces: 1,
+			removedWorkspaces: 0,
+			wouldDeleteIndexes: 1,
+			deletedIndexes: 0,
+			wouldDeleteRecords: 1,
+			deletedRecords: 0,
+			wouldDeleteManifests: 1,
+			deletedManifests: 0,
+			wouldDeleteBlobs: 1,
+			deletedBlobs: 0,
+			errors: [],
+		});
+		expect(dryRun.snapshots?.bytes).toBeGreaterThan(0);
+		expect(writes.join("")).toContain("snapshots: 0/4 files");
+		expect(await fs.readdir(snapshotsRoot)).toHaveLength(3);
+
+		const applied = await gc({ snapshots: true, apply: true });
+		expect(applied.snapshots).toMatchObject({
+			workspaces: 3,
+			wouldRemoveWorkspaces: 1,
+			removedWorkspaces: 1,
+			wouldDeleteIndexes: 1,
+			deletedIndexes: 1,
+			wouldDeleteRecords: 1,
+			deletedRecords: 1,
+			wouldDeleteManifests: 1,
+			deletedManifests: 1,
+			wouldDeleteBlobs: 1,
+			deletedBlobs: 1,
+			errors: [],
+		});
+		expect(applied.snapshots?.bytes).toBe(dryRun.snapshots?.bytes);
+		// Orphan workspace removed; live and fresh workspaces preserved.
+		expect(await fs.readdir(snapshotsRoot)).toHaveLength(2);
 	});
 });
