@@ -4,12 +4,13 @@
 //!
 //! A site handler ([`crate::sites`]) that owns the URL reads it first; when it
 //! declines, the page is read. Escalation order for the page itself: the
-//! user-agent ladder (rotating on refusal statuses and bot walls), then the
-//! headless browser (`Step::Browse`) when `Options::browser` is on, then the
-//! remote readers ([`crate::remote`]) for a 2xx challenge (never for a
-//! refusal). A readable HTML page then tries, in order: a page-specific
-//! Markdown alternate, `Accept: text/markdown` negotiation, the preferred
-//! remote reader when `Options::prefer_remote` is on, and the local rendering.
+//! user-agent ladder ([`agent_ladder`], rotating on refusal statuses and bot
+//! walls), then the headless browser (`Step::Browse`) when `Options::browser`
+//! is on, then the remote readers ([`crate::remote`]) for a 2xx challenge
+//! (never for a refusal). A readable HTML page then tries, in order: a
+//! page-specific Markdown alternate, `Accept: text/markdown` negotiation, the
+//! preferred remote reader when `Options::prefer_remote` is on, and the local
+//! rendering.
 //! A rendering with nothing in it tries the page's feed alternates, llms.txt
 //! candidates and its first linked document, then the browser for a JS shell,
 //! then the remote readers.
@@ -29,14 +30,27 @@ use crate::{
 	wall::{self, BLOCKED_STATUSES, MIN_RENDERED_CHARS, Verdict},
 };
 
+/// Chrome 131's stable release (2024-11-12), in ms since the Unix epoch.
+const CHROME_131_MS: u64 = 1_731_369_600_000;
+/// Chrome ships a stable major every four weeks.
+const CHROME_RELEASE_MS: u64 = 28 * 86_400_000;
+
 /// User agents a page fetch tries in turn while the site refuses the previous
 /// one.
-pub const USER_AGENTS: [&str; 3] = [
-	"curl/8.0",
-	"Mozilla/5.0 (compatible; TextBot/1.0)",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
-	 Chrome/131.0.0.0 Safari/537.36",
-];
+///
+/// The last is Chrome's stable release at `now_ms`: edges such as Akamai
+/// refuse a Chrome major a few releases old over HTTP/1.1.
+pub fn agent_ladder(now_ms: u64) -> [String; 3] {
+	let chrome = 131 + now_ms.saturating_sub(CHROME_131_MS) / CHROME_RELEASE_MS;
+	[
+		"curl/8.0".to_owned(),
+		"Mozilla/5.0 (compatible; TextBot/1.0)".to_owned(),
+		format!(
+			"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
+			 Chrome/{chrome}.0.0.0 Safari/537.36"
+		),
+	]
+}
 /// Page fetch attempts when transport errors repeat, even under a single user
 /// agent.
 const MIN_ATTEMPTS: usize = 3;
@@ -49,6 +63,16 @@ const SNIFF_BYTES: usize = 4096;
 /// `Accept-Encoding` of a page refetched after its identity response arrived
 /// as undecodable bytes.
 const COMPRESSED_ENCODINGS: &str = "gzip, deflate, br";
+/// Headers a browser sends when navigating to a typed URL, sent with agents
+/// that claim a browser engine. Some edges (Akamai on `media.defense.gov`)
+/// refuse a browser agent without `Sec-Fetch-Dest`, `-Mode` and `-Site`.
+const NAVIGATION_HEADERS: [(&str, &str); 5] = [
+	("Sec-Fetch-Dest", "document"),
+	("Sec-Fetch-Mode", "navigate"),
+	("Sec-Fetch-Site", "none"),
+	("Sec-Fetch-User", "?1"),
+	("Upgrade-Insecure-Requests", "1"),
+];
 /// Failure statuses a browser load may get past besides the refusal statuses
 /// (401 is how some news sites refuse a fetch).
 const BROWSE_STATUSES: [u16; 1] = [401];
@@ -64,7 +88,7 @@ pub struct Options {
 	pub render:           render::Options,
 	/// Escalate walls, refusals and JS shells to the headless browser.
 	pub browser:          bool,
-	/// User-agent ladder; empty uses [`USER_AGENTS`]. A single entry (a
+	/// User-agent ladder; empty uses [`agent_ladder`]. A single entry (a
 	/// caller's own agent) never rotates on refusal.
 	pub user_agents:      Vec<String>,
 	/// Let site handlers ([`crate::sites`]) read the URLs they own.
@@ -391,7 +415,7 @@ impl Reader {
 	/// A reader configured by `options`.
 	pub fn new(options: Options) -> Self {
 		let agents = if options.user_agents.is_empty() {
-			USER_AGENTS.iter().map(|&agent| agent.to_owned()).collect()
+			agent_ladder(options.now_ms).into()
 		} else {
 			options.user_agents.clone()
 		};
@@ -555,17 +579,23 @@ impl Reader {
 			},
 			_ => Retry::None,
 		};
+		let mut headers = vec![
+			("User-Agent".to_owned(), self.agent().to_owned()),
+			("Accept".to_owned(), accept.to_owned()),
+			("Accept-Language".to_owned(), "en-US,en;q=0.5".to_owned()),
+			// Cloudflare Markdown for Agents corrupts bytes when compression is
+			// negotiated.
+			("Accept-Encoding".to_owned(), "identity".to_owned()),
+		];
+		// curl or a bot sending `Sec-Fetch-*` is an inconsistent fingerprint.
+		let agent = self.agent();
+		if agent.contains("AppleWebKit/") || agent.contains("Gecko/") {
+			headers.extend(NAVIGATION_HEADERS.map(|(name, value)| (name.to_owned(), value.to_owned())));
+		}
 		Step::Fetch(Request {
 			url,
 			method: "GET".to_owned(),
-			headers: vec![
-				("User-Agent".to_owned(), self.agent().to_owned()),
-				("Accept".to_owned(), accept.to_owned()),
-				("Accept-Language".to_owned(), "en-US,en;q=0.5".to_owned()),
-				// Cloudflare Markdown for Agents corrupts bytes when compression is
-				// negotiated.
-				("Accept-Encoding".to_owned(), "identity".to_owned()),
-			],
+			headers,
 			body: None,
 			max_bytes: strategy::MAX_BYTES,
 			purpose,
@@ -1571,7 +1601,7 @@ mod tests {
 		assert!(run.page().content.contains("Revenue grew in the quarter"));
 		assert_eq!(run.purposes(), [Purpose::Page, Purpose::UaRetry, Purpose::Negotiate]);
 		// Probes keep the agent the site accepted.
-		assert_eq!(run.requests[2].2, USER_AGENTS[1]);
+		assert_eq!(run.requests[2].2, agent_ladder(0)[1]);
 	}
 
 	#[test]
@@ -1894,7 +1924,7 @@ mod tests {
 				.iter()
 				.any(|n| n == "Blocked by bot protection (Cloudflare)")
 		);
-		assert_eq!(run.requests.len(), USER_AGENTS.len());
+		assert_eq!(run.requests.len(), agent_ladder(0).len());
 	}
 
 	#[test]
