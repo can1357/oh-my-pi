@@ -91,8 +91,9 @@ export function createFakeRedis(): FakeRedis {
 		rename: op("rename", (src: string, dst: string) => {
 			const value = strings.get(src);
 			if (value === undefined) throw new Error("ERR no such key");
-			strings.set(dst, value);
+			// Deleting first keeps the value of a rename onto its own key, as Redis does.
 			strings.delete(src);
+			strings.set(dst, value);
 		}),
 		scan: op("scan", (_cursor: string, ...rest: string[]): [string, string[]] => {
 			const prefix = rest[rest.indexOf("MATCH") + 1].replace(/\*$/, "");

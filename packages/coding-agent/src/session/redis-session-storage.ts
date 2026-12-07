@@ -503,36 +503,63 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * One attempt with the index keys declared; the script reads the marker in the
-	 * same command. Only a refusal Redis gives before running it, or the script's
+	 * same command. Only Redis refusing those keys before running it, or the script's
 	 * report that it may not GET the marker, selects the original keys, and only
 	 * while `#indexSeen` is false; while it is true, the write sends nothing more and
-	 * fails with `indexAccessLost`. Any other error propagates, so nothing is published twice.
+	 * fails with `indexAccessLost`. A move or delete passes `native`, the command older
+	 * builds sent, which Redis refusing `EVAL` itself selects on the same terms, unless a
+	 * marker read that Redis allows finds the prefix filling or done. A user refused
+	 * `EVAL` cannot maintain an index, and the operator precondition forbids enabling
+	 * one it writes. Any other error propagates, so nothing is published twice.
 	 */
 	async #sendMutation(
 		script: string,
 		baseKeys: string[],
 		args: string[],
 		replyLength: number,
-		base: () => Promise<unknown> = () =>
-			this.#client.send("EVAL", [script, String(baseKeys.length), ...baseKeys, ...args]),
+		native?: () => Promise<unknown>,
 	): Promise<unknown> {
+		const original =
+			native ?? (() => this.#client.send("EVAL", [script, String(baseKeys.length), ...baseKeys, ...args]));
 		const keys = [...baseKeys, ...this.#indexKeys()];
 		let reply: unknown;
 		try {
 			reply = await this.#client.send("EVAL", [script, String(keys.length), ...keys, ...args]);
 		} catch (error) {
-			if (!keyPermissionRefused(error)) throw error;
+			const evalRefused = native !== undefined && commandPermissionRefused(error, "eval");
+			if (!evalRefused && !keyPermissionRefused(error)) throw error;
 			if (this.#indexSeen) throw indexAccessLost(this.#prefix, error);
-			return base();
+			// A refused EVAL, unlike a refused index key, says nothing of the marker, so read it if Redis allows.
+			if (evalRefused && (await this.#readMarker())) {
+				this.#indexSeen = true;
+				throw indexAccessLost(this.#prefix, error);
+			}
+			return original();
 		}
 		if (Array.isArray(reply) && reply.length === 1 && reply[0] === MARKER_GET_DENIED) {
 			if (this.#indexSeen)
 				throw indexAccessLost(this.#prefix, new Error("NOPERM Redis path-index marker GET is not permitted"));
-			return base();
+			return original();
 		}
 		const indexed = indexedFlag(reply, replyLength);
 		if (indexed !== undefined) this.#indexSeen = indexed;
 		return reply;
+	}
+
+	/**
+	 * The marker, or null when Redis refuses this user its read. It is read with
+	 * `getrange`, since warming never sends the content read `get`.
+	 */
+	async #readMarker(): Promise<string | null> {
+		let state: string;
+		try {
+			state = await this.#client.getrange(this.#markerKey(), 0, -1);
+		} catch (error) {
+			if (keyPermissionRefused(error) || commandPermissionRefused(error, "getrange")) return null;
+			throw error;
+		}
+		if (state !== "" && !/^(?:filling|done):.+$/s.test(state)) throw new Error("Invalid Redis path index state");
+		return state;
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
@@ -573,18 +600,11 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Index rows when the marker is done, else null for the scan. The marker read
 	 * here is only a hint: the read script checks done in its own command. A user
-	 * refused the marker, the script or the index keys reads by scan. The marker is
-	 * read with `getrange`, since warming never sends the content read `get`.
+	 * refused the marker, the script or the index keys reads by scan.
 	 */
 	async #indexedSizes(): Promise<Map<string, number> | null> {
-		let state: string;
-		try {
-			state = await this.#client.getrange(this.#markerKey(), 0, -1);
-		} catch (error) {
-			if (keyPermissionRefused(error) || commandPermissionRefused(error, "getrange")) return null;
-			throw error;
-		}
-		if (state !== "" && !/^(?:filling|done):.+$/s.test(state)) throw new Error("Invalid Redis path index state");
+		const state = await this.#readMarker();
+		if (state === null) return null;
 		this.#indexSeen = state !== "";
 		if (!state.startsWith("done:")) return null;
 		let result: unknown;

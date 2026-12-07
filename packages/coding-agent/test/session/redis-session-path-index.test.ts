@@ -29,6 +29,11 @@ const expected: Listing = Object.fromEntries(
 	Object.entries(legacy).map(([p, content]) => [p, { size: Buffer.byteLength(content), content }]),
 );
 
+/** `expected` without `paths`, in its order and with its file objects. */
+function expectedWithout(...paths: string[]): Listing {
+	return Object.fromEntries(Object.entries(expected).filter(([p]) => !paths.includes(p)));
+}
+
 /** The path set and size hash that index `files`: sorted paths and decimal byte sizes. */
 function indexOf(files: Listing): { paths: string[]; sizes: Record<string, string> } {
 	return {
@@ -78,6 +83,11 @@ function tracked(
 		},
 	});
 	return { client, calls };
+}
+
+/** A recorded call's name: the storage script's `OMP_*` name for `EVAL`, else the command. */
+function callName(call: Call): string {
+	return call.command === "EVAL" ? (/^-- (OMP_\w+)/.exec(call.args[0] ?? "")?.[1] ?? "") : call.command;
 }
 
 /** Delete every key that matches `pattern`, one SCAN batch at a time. */
@@ -253,6 +263,14 @@ function expectRestartRefusal(error: unknown, prefix: string): void {
 	expect(error.cause).toMatchObject({ message: expect.stringMatching(/^NOPERM /) });
 }
 
+/** Redis's dispatch-time refusal of EVAL itself to `client`'s user, which a no-EVAL writer's scripts get. */
+async function evalRefusal(client: RedisClient): Promise<Error> {
+	const refusal = await rejectionOf(client.send("EVAL", ["return 1", "0"]));
+	if (!(refusal instanceof Error)) throw new Error("Redis must refuse this user EVAL with an error");
+	expect(refusal.message).toMatch(/^NOPERM .*'eval' command/i);
+	return refusal;
+}
+
 describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 	it("stays disabled across writer opens until the operator enables this prefix", async () => {
 		await using s = await openRedis();
@@ -401,7 +419,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(paths).toContain(target);
 		expect(sizes[target]).toBe(String(Buffer.byteLength(legacy[source])));
 
-		const files = Object.fromEntries(Object.entries(expected).filter(([p]) => p !== deleted && p !== source));
+		const files = expectedWithout(deleted, source);
 		files[appended] = { size: Buffer.byteLength(appendedContent), content: appendedContent };
 		files[created] = { size: 4, content: "new\n" };
 		files[target] = expected[source];
@@ -420,7 +438,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			const release = Promise.withResolvers<void>();
 			let armed = false;
 			const writer = tracked(s.writer, async call => {
-				const name = call.command === "EVAL" ? (/^-- (OMP_\w+)/.exec(call.args[0] ?? "")?.[1] ?? "") : call.command;
+				const name = callName(call);
 				if (!armed || !["OMP_MOVE", "OMP_REMOVE", "RENAME", "DEL"].includes(name)) return;
 				armed = false;
 				reached.resolve();
@@ -479,7 +497,6 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 	for (const acl of [
 		{ name: "a base-key-only writer", baseKeysOnly: true },
 		{ name: "a writer denied GET", deny: "get" },
-		{ name: "a base-key-only writer denied GET", baseKeysOnly: true, deny: "get" },
 	]) {
 		it(`${acl.name} on a disabled prefix can create, append, truncate, move, delete and slice without index keys`, async () => {
 			await using s = await openRedis(acl);
@@ -650,6 +667,105 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			await opening.catch(() => {});
 		}
 	});
+
+	// Older builds moved and deleted with RENAME and DEL, so a user that Redis refuses EVAL itself could do both. On a
+	// prefix with no mark it still does: after the refused script, the store reads the mark, or is refused that read as
+	// a user limited to the original keys or denied GETRANGE is, and sends the same command.
+	for (const acl of [
+		{ name: "a writer refused EVAL", markRefused: false },
+		{ name: "a writer limited to the original keys and refused EVAL", baseKeysOnly: true, markRefused: true },
+		{ name: "a writer refused EVAL and GETRANGE", denyAlso: "getrange", markRefused: true },
+	]) {
+		it(`${acl.name} moves and deletes a prefix with no index mark by RENAME and DEL after its read of the mark`, async () => {
+			await using s = await openRedis({ deny: "eval", baseKeysOnly: acl.baseKeysOnly });
+			if (acl.denyAlso) await s.denyWriter(acl.denyAlso);
+			const key = (name: string) => `${s.prefix}${name}`;
+			await evalRefusal(s.writer);
+			// The row's user reads the mark, or Redis refuses it that read.
+			const refusedMark = await s.writer.getrange(key("path-index"), 0, -1).then(
+				() => false,
+				() => true,
+			);
+			expect(refusedMark).toBe(acl.markRefused);
+			const writer = tracked(s.writer);
+			const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+			const opened = writer.calls.length;
+			await storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl");
+			await storage.unlink("/s/a/1.jsonl");
+			await storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+
+			// Each operation's refused script by name, its read of the mark, then the command an older build sent.
+			const commands = ["GETRANGE", "RENAME", "DEL"];
+			const sent = writer.calls.slice(opened).flatMap(call => {
+				if (call.command === "EVAL") return [callName(call)];
+				return commands.includes(call.command) ? [[call.command, ...call.args].join(" ")] : [];
+			});
+			const markRead = `GETRANGE ${key("path-index")} 0 -1`;
+			expect(sent).toEqual([
+				"OMP_MOVE",
+				markRead,
+				`RENAME ${key("file:/s/c/6.jsonl")} ${key("file:/s/c/moved.jsonl")}`,
+				"OMP_REMOVE",
+				markRead,
+				`DEL ${key("file:/s/a/1.jsonl")}`,
+				"OMP_REMOVE",
+				markRead,
+				`DEL ${key("file:/s/a/2.jsonl")} ${key("file:/s/a/2/sub.jsonl")}`,
+			]);
+
+			const files = expectedWithout("/s/a/1.jsonl", "/s/a/2.jsonl", "/s/a/2/sub.jsonl", "/s/c/6.jsonl");
+			files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
+			expect(await s.stored()).toEqual(files);
+			// An older build's metadata updates follow: the moved file keeps its mtime, and deleted files lose theirs.
+			const mtimes = await s.admin.hgetall(key("meta"));
+			expect(Object.keys(mtimes).sort()).toEqual(Object.keys(files).sort());
+			expect(mtimes["/s/c/moved.jsonl"]).toBe("1000");
+			expect((await s.readerListing()).files).toEqual(files);
+			expect(await s.unexpectedKeys()).toEqual([]);
+		});
+	}
+
+	// A user refused EVAL cannot maintain an index, so docs/session.md forbids enabling one it writes. When an operator
+	// does, the store's next move or delete reads the mark, writes nothing and says to restart the writer.
+	for (const mark of ["filling", "enabled"] as const) {
+		it(`a writer refused EVAL that finds the prefix ${mark} after it opened moves and deletes nothing and says to restart it, also after the disabling step; a store opened anew moves and deletes`, async () => {
+			await using s = await openRedis({ deny: "eval" });
+			// Opened while the prefix had no mark, before the operator's step.
+			const storage = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
+			const slow = pausingOperator(s.admin, "fill");
+			const enabling = RedisSessionStorage.enablePathIndex({
+				client: mark === "filling" ? slow.client : s.admin,
+				prefix: s.prefix,
+				scanCount,
+			});
+			try {
+				await (mark === "filling" ? slow.paused(enabling) : enabling);
+				const before = await s.snapshot();
+				expectRestartRefusal(await rejectionOf(storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl")), s.prefix);
+				expectRestartRefusal(await rejectionOf(storage.unlink("/s/a/1.jsonl")), s.prefix);
+				expectRestartRefusal(await rejectionOf(storage.deleteSessionWithArtifacts("/s/a/2.jsonl")), s.prefix);
+				expect(await s.snapshot()).toEqual(before);
+			} finally {
+				slow.release.resolve();
+				await enabling.catch(() => {});
+			}
+
+			// The disabling step alone does not let this store move: it last found the prefix filling or enabled.
+			await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+			const disabled = await s.snapshot();
+			expectRestartRefusal(await rejectionOf(storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl")), s.prefix);
+			expect(await s.snapshot()).toEqual(disabled);
+
+			// A store opened anew, as a restarted writer opens it, reads no mark and sends RENAME and DEL.
+			const restarted = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
+			await restarted.rename("/s/c/6.jsonl", "/s/c/moved.jsonl");
+			await restarted.unlink("/s/a/1.jsonl");
+			const files = expectedWithout("/s/a/1.jsonl", "/s/c/6.jsonl");
+			files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
+			expect(await s.stored()).toEqual(files);
+			expect(await s.unexpectedKeys()).toEqual([]);
+		});
+	}
 
 	it("in the documented order, disable, open the writer's store anew with its full grant, then narrow: its writes land on the original keys alone and readers get the base's answers", async () => {
 		await using s = await openRedis({ enable: true });
@@ -833,6 +949,7 @@ describe.skipIf(!redisUrl)("the Redis test double's move and delete scripts agai
 	const cases: { name: string; run: (a: RedisSessionStorage, b: RedisSessionStorage) => Promise<unknown> }[] = [
 		{ name: "a move", run: a => a.rename("/p/a.jsonl", "/p/b.jsonl") },
 		{ name: "a move onto an existing file", run: a => a.rename("/p/a.jsonl", "/p/c.jsonl") },
+		{ name: "a move onto itself", run: a => a.rename("/p/a.jsonl", "/p/a.jsonl") },
 		{
 			name: "a move whose source another store deleted",
 			run: async (a, b) => {
@@ -893,4 +1010,28 @@ describe.skipIf(!redisUrl)("the Redis test double's move and delete scripts agai
 			}
 		});
 	}
+
+	// The move above reaches the double's `rename` through its script; this one through the direct command.
+	it("a move onto itself by a store Redis refuses EVAL sends RENAME and keeps the file through the double as through Redis", async () => {
+		await using s = await openRedis({ deny: "eval" });
+		// The refusal this server gives the writer's user, which the double then gives the store's move script.
+		const refusal = await evalRefusal(s.writer);
+		const redis = createFakeRedis();
+		for (const [p, content] of Object.entries(legacy)) {
+			await redis.set(`${s.prefix}file:${p}`, content);
+			await redis.hset(`${s.prefix}meta`, p, "1000");
+		}
+		const file = "/s/a/1.jsonl";
+		const viaDouble = await RedisSessionStorage.create({ client: redis, prefix: s.prefix, scanCount });
+		redis.failNext("send", refusal);
+		await viaDouble.rename(file, file);
+		const viaRedis = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
+		await viaRedis.rename(file, file);
+
+		const key = `${s.prefix}file:${file}`;
+		expect(redis.calls.filter(call => call.method === "rename").map(call => call.args)).toEqual([[key, key]]);
+		const stored = await redisState(s.admin, s.prefix);
+		expect(stored.files[file]).toBe(legacy[file]);
+		expect(doubleState(redis, s.prefix)).toEqual(stored);
+	});
 });
