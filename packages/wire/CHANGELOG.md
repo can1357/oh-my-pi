@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Added `continueShortcuts` to the collaboration `SessionState` API ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
+- Added `icon` and `meta` to `TspCardProps` so cards can show a named icon in the header and muted text after it.
+
+### Fixed
+
+- Collaboration clients can now restart an incremental transcript read if a transcript rewrite invalidates their cursor ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

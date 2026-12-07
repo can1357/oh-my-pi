@@ -223,14 +223,11 @@ fn reserved_names_cover_every_earlier_resolution() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn session_commands_resolve_between_builtins_and_path() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let root = tempfile::tempdir().expect("tempdir");
 	let bin = root.path().join("bin");
 	std::fs::create_dir(&bin).expect("mkdir bin");
 	let program = bin.join("probe");
-	std::fs::write(&program, "#!/bin/sh\necho from-path\n").expect("write program");
-	std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+	omp_shell::testkit::program::write(&program, "#!/bin/sh\necho from-path\n", 0o755);
 	let on_path = "PATH=\"$PWD/bin:$PATH\"; probe";
 
 	let shell = Shell::new(None);

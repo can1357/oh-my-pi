@@ -130,11 +130,8 @@ describe("startup changelog summary", () => {
 			{ Other: 1, Added: 1, Changed: 1, Fixed: 1 },
 		],
 	])("counts %s", (_name, content, categoryCounts: Record<string, number>) => {
-		const selection = summarize(content);
-		expect(selection.categoryCounts).toEqual(categoryCounts);
-		let total = 0;
-		for (const category in categoryCounts) total += categoryCounts[category]!;
-		expect(selection.changeCount).toBe(total);
+		const { groups } = summarize(content);
+		expect(Object.fromEntries(groups.map(group => [group.name, group.items.length]))).toEqual(categoryCounts);
 	});
 
 	test("announces the change count the rendered breakdown sums to", () => {
