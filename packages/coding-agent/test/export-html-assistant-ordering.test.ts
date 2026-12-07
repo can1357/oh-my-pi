@@ -329,6 +329,25 @@ describe("HTML export assistant content ordering", () => {
 		expect(cardText("unbilled")).not.toContain("No visible response");
 	});
 
+	test("marks a billed attempt below the display precision instead of showing zero", () => {
+		const rendered = renderExportViewer(
+			[
+				messageEntry("tiny", null, {
+					role: "assistant",
+					content: [],
+					stopReason: "stop",
+					usage: { input: 1, cost: { total: 0.0000001 } },
+				}),
+				messageEntry("follow-up", "tiny", { role: "user", content: "next" }),
+			],
+			"follow-up",
+			{ immediateTimers: true },
+		);
+		const card = rendered.document.getElementById("entry-tiny")?.textContent;
+		expect(card).toContain("< $0.000001");
+		expect(card).not.toContain("$0.000000");
+	});
+
 	test.each([
 		{ name: "token-limited", stopReason: "length", content: [] },
 		{ name: "redacted-only", stopReason: "stop", content: [{ type: "redactedThinking", data: "opaque" }] },
