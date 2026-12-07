@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { defaultUsageProvider } from "@oh-my-pi/pi-ai/usage/registry";
@@ -6,6 +6,16 @@ import { defaultUsageProvider } from "@oh-my-pi/pi-ai/usage/registry";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe("mistral billing budget usage provider", () => {
+	let prevMistralApiBilling: string | undefined;
+	beforeEach(() => {
+		prevMistralApiBilling = process.env.PI_MISTRAL_API_BILLING;
+		delete process.env.PI_MISTRAL_API_BILLING;
+	});
+	afterEach(() => {
+		if (prevMistralApiBilling === undefined) delete process.env.PI_MISTRAL_API_BILLING;
+		else process.env.PI_MISTRAL_API_BILLING = prevMistralApiBilling;
+	});
+
 	it("parses vibe_budget and api_budget from /v1/billing/budget into monthly USD limits", async () => {
 		const provider = defaultUsageProvider("mistral");
 		expect(provider).toBeDefined();

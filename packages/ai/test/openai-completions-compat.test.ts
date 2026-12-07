@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import {
@@ -1110,6 +1110,21 @@ describe("mistral prompt_cache_key regression (#15079)", () => {
 });
 
 describe("mistral Vibe billing attribution, x-affinity, and modern tool compat", () => {
+	let prevMistralApiBilling: string | undefined;
+	let prevOpenAiBaseUrl: string | undefined;
+	beforeEach(() => {
+		prevMistralApiBilling = process.env.PI_MISTRAL_API_BILLING;
+		prevOpenAiBaseUrl = process.env.OPENAI_BASE_URL;
+		delete process.env.PI_MISTRAL_API_BILLING;
+		delete process.env.OPENAI_BASE_URL;
+	});
+	afterEach(() => {
+		if (prevMistralApiBilling === undefined) delete process.env.PI_MISTRAL_API_BILLING;
+		else process.env.PI_MISTRAL_API_BILLING = prevMistralApiBilling;
+		if (prevOpenAiBaseUrl === undefined) delete process.env.OPENAI_BASE_URL;
+		else process.env.OPENAI_BASE_URL = prevOpenAiBaseUrl;
+	});
+
 	const captureWire = async (
 		model: Model<"openai-completions">,
 		options?: OpenAICompletionsOptions,
@@ -1201,6 +1216,17 @@ describe("mistral Vibe billing attribution, x-affinity, and modern tool compat",
 			expect(res.body).not.toHaveProperty("metadata");
 			expect(res.headers["user-agent"]).not.toBe("mistral-client-python/Mistral-Vibe/3.2.1");
 		}
+
+		process.env.OPENAI_BASE_URL = "https://api.mistral.ai/v1";
+		const envResolved = completionsModel({
+			id: "mistral-large-4",
+			provider: "mistral",
+			baseUrl: undefined as unknown as string,
+		});
+		const envRes = await captureWire(envResolved, { sessionId: "env-mistral-session" });
+		expect(envRes.headers["user-agent"]).toBe("mistral-client-python/Mistral-Vibe/3.2.1");
+		expect(envRes.body.metadata).toMatchObject({ call_source: "vibe_code", session_id: "env-mistral-session" });
+		delete process.env.OPENAI_BASE_URL;
 
 		const regional = completionsModel({
 			id: "mistral-large-4",
