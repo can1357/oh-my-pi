@@ -184,6 +184,7 @@ class FakeAgentSession {
 	planModeState: PlanModeState | undefined;
 	planProposalHandler: PlanProposalHandler | undefined;
 	planReferencePath: string | undefined;
+	planRole: { model: Model; thinkingLevel?: string } | undefined;
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -285,6 +286,25 @@ class FakeAgentSession {
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
+	}
+
+	configuredThinkingLevel(): string | undefined {
+		return this.thinkingLevel;
+	}
+
+	resolveRoleModelWithThinking(role: string) {
+		const resolved = role === "plan" ? this.planRole : undefined;
+		return {
+			model: resolved?.model,
+			thinkingLevel: resolved?.thinkingLevel,
+			explicitThinkingLevel: resolved?.thinkingLevel !== undefined,
+			warning: undefined,
+		};
+	}
+
+	async setModelTemporary(model: Model, thinkingLevel?: string): Promise<void> {
+		await this.setModel(model);
+		this.setThinkingLevel(thinkingLevel);
 	}
 
 	async setModel(model: Model): Promise<void> {
@@ -850,6 +870,57 @@ describe("ACP agent", () => {
 		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
 		expect(session.planModeState).toBeUndefined();
 		expect(session.planProposalHandler).toBeUndefined();
+	});
+
+	it("plan mode runs on the plan role model and restores the pre-plan model on exit (#22112)", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.thinkingLevel = "low";
+		session.planRole = { model: TEST_MODELS[1]!, thinkingLevel: "high" };
+
+		const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+		expect([configValue(entered, "model"), configValue(entered, "thinking")]).toEqual([MODEL_B, "high"]);
+		expect(configValue(updatesOf(harness, "config_option_update", sessionId).at(-1)!, "model")).toBe(MODEL_B);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		expect([session.model?.id, session.thinkingLevel]).toEqual([TEST_MODELS[0]!.id, "low"]);
+	});
+
+	it("defers a plan-mode model switch requested mid-turn until the next prompt", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
+		session.planRole = { model: TEST_MODELS[1]! };
+		const modelAtPrompt: Array<string | undefined> = [];
+		const prompt = session.prompt.bind(session);
+		session.prompt = async text => {
+			modelAtPrompt.push(session.model?.id);
+			return prompt(text);
+		};
+
+		session.isStreaming = true;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
+		session.isStreaming = false;
+		await promptText(harness, sessionId, "plan it");
+		expect(modelAtPrompt).toEqual([TEST_MODELS[1]!.id]);
+	});
+
+	it("plan approval mid-turn returns to the pre-plan model before the next prompt", async () => {
+		const { harness, sessionId, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+		});
+		// openPlanSession entered plan mode before the role existed; re-enter with it.
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		session.planRole = { model: TEST_MODELS[1]! };
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
+		await writePlan("words-counter-plan.md");
+
+		// `propose` runs inside the agent's turn.
+		session.isStreaming = true;
+		await session.planProposalHandler!("words-counter");
+		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
+		session.isStreaming = false;
+		await promptText(harness, sessionId, "implement it");
+		expect(session.model?.id).toBe(TEST_MODELS[0]!.id);
 	});
 
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {

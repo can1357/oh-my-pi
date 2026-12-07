@@ -6,6 +6,7 @@
 
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
+- In ACP, entering plan mode now switches to the `plan` role model and leaving it restores the previous model, as in the TUI ([#22112](https://github.com/can1357/oh-my-pi/issues/22112)).
 
 ## [19.4.8] - 2026-12-07
 
