@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the `encourageEdits` setting: the system prompt now always tells the model to make individual file edits with `edit` instead of Python scripts run through `bash` (sed and perl stay allowed).
+
 ### Added
 
 - `python` commands in the bash tool start in a few milliseconds: the shell hands each one to an interpreter it started in advance, with common standard modules already imported, and every command still runs in a process of its own; `PI_DISABLE_WARM_PYTHON=1` opts a command out.
