@@ -98,6 +98,12 @@ describe("formatTitleUserMessage", () => {
 		const context = "<chat>\n<user>\nfix parser\n</user>\n</chat>";
 		expect(formatTitleUserMessage(context)).toBe(context);
 	});
+	it("appends the language instruction after a preserved chat context", () => {
+		const context = "<chat>\n<user>\nfix parser\n</user>\n</chat>";
+		expect(formatTitleUserMessage(context, "Japanese")).toBe(
+			"<chat>\n<user>\nfix parser\n</user>\n</chat>\n\nWrite the title in Japanese.",
+		);
+	});
 });
 
 describe("formatTitleConversationContext", () => {

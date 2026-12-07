@@ -174,9 +174,12 @@ export function stripChatScaffolding(message: string): string {
 
 /** Wrap a preprocessed user message for title generation. Preformatted replan
  *  contexts pass through untouched. */
-export function formatTitleUserMessage(message: string): string {
-	if (isPreformattedChatContext(message)) return message;
-	return `<user>\n${preprocessTinyMessage(message)}\n</user>`;
+export function formatTitleUserMessage(message: string, language?: string): string {
+	const formatted = isPreformattedChatContext(message)
+		? message
+		: `<user>\n${preprocessTinyMessage(message)}\n</user>`;
+	const languageInstruction = language?.trim();
+	return languageInstruction ? `${formatted}\n\nWrite the title in ${languageInstruction}.` : formatted;
 }
 
 /** One recent conversation turn supplied to title refresh after replanning. */

@@ -54,6 +54,18 @@ export const cfgTitleGenerator = register({
 	},
 });
 
+export const cfgTitleLanguage = register({
+	id: "title.language",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tasks",
+		group: "Modes",
+		label: "Title Language",
+		description: "Language for generated session titles; leave unset to use the model's choice",
+	},
+});
+
 export const cfgTitleRefreshOnReplan = register({
 	id: "title.refreshOnReplan",
 	type: "boolean",

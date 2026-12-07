@@ -70,12 +70,13 @@ export interface TinyTitleDownloadOptions {
 /**
  * Per-request controls for {@link TinyTitleClient.generate}.
  *
- * Carries the optional abort signal and title-system-prompt override used by
- * callers that customize automatic session-title generation.
+ * Carries the optional abort signal, title-system-prompt override, and language
+ * used by callers that customize automatic session-title generation.
  */
 export interface TinyTitleGenerateOptions {
 	signal?: AbortSignal;
 	systemPrompt?: string;
+	language?: string;
 }
 
 export interface TinyModelChatOptions {
@@ -235,10 +236,10 @@ async function mlxOpenSpec(
 
 // ── Prompt construction / output parsing ─────────────────────────────
 
-function buildTitleMessages(message: string, systemPrompt?: string): TinyChatMessage[] {
+function buildTitleMessages(message: string, systemPrompt?: string, language?: string): TinyChatMessage[] {
 	return [
 		{ role: "system", content: systemPrompt?.trim() || TINY_TITLE_SYSTEM_PROMPT },
-		{ role: "user", content: formatTitleUserMessage(message) },
+		{ role: "user", content: formatTitleUserMessage(message, language) },
 	];
 }
 
@@ -345,7 +346,7 @@ export class TinyTitleClient {
 		const request: TinyWorkerRequest = {
 			type: "chat",
 			id: String(++this.#nextRequestId),
-			messages: buildTitleMessages(message, options.systemPrompt),
+			messages: buildTitleMessages(message, options.systemPrompt, options.language),
 			prefill: TITLE_PREFILL,
 			stop: TITLE_CLOSE,
 			maxNewTokens: TITLE_MAX_NEW_TOKENS,

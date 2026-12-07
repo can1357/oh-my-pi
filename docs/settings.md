@@ -1307,12 +1307,18 @@ The session journal (`session.jsonl`) records the experiment as `custom` entries
 
 The result's `details.spotlight` trace carries the same sizes and coins, `savedTokens`, and for a changed text `original` (the original as a session artifact, its kept runs and reasons, and its per-line heat: each line's rank among the lines Spotlight scored, `0`–`9`). A held-out result's trace adds `holdout: true`; `savedTokens` is the would-be saving, `original.kept` the would-be kept runs, and `original.shapedUrl` the session artifact holding the would-be text.
 
+### Session titles
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `title.language` | string | unset | Language for automatically generated session titles. When set, a language instruction is appended after the title context; when unset, the request stays unchanged. |
+
 ### Other groups
 
 Every schema path not individually tabulated in this catalog is explicitly deferred to `omp config list`. Additional groups include:
 
 - Agent behavior and safety: `ask.*`, `dev.*`, `eval.*`, `features.*`, `goal.*`, `loop.*`, `model.loopGuard.*`, `model.toolCallLoopGuard.*`, `prewalk.*`, `recap.*`, `sharpshooter.*`, `task.*`, `tools.*`, and `vault.*`.
-- Execution and content: `commit.*`, `completion.*`, `edit.*`, `error.*`, `extensionHandlers.*`, `generate_image.*`, `git.*`, `images.*`, `live.*`, `paste.*`, `power.*`, `read.*`, `shellMinimizer.*`, `speech.*`, `terminal.*`, and `title.*`.
+- Execution and content: `commit.*`, `completion.*`, `edit.*`, `error.*`, `extensionHandlers.*`, `generate_image.*`, `git.*`, `images.*`, `live.*`, `paste.*`, `power.*`, `read.*`, `shellMinimizer.*`, `speech.*`, `terminal.*`, and the rest of `title.*`.
 - Interface and startup: `composer.*`, `display.*`, `extensionRenderers.*`, `input.*`, `marketplace.*`, `spelling.*`, `statusLine.*`, `startup.*`, `stt.*`, `tui.*`, `ttsr.*`, and `update.*`. `extensionRenderers.assistantText` (default `false`) enables [assistant text renderers](./extensions.md#assistant-text-renderer) and [extension link schemes](./extensions.md#extension-link-schemes); `extensionRenderers.transcriptPresenters` (default `false`) enables [transcript presenters](./extensions.md#transcript-presenter).
 - Discovery, sharing, and auth: `auth.*`, `browser.*`, `claudeResets.*`, `codexResets.*`, `collab.*`, `commands.*`, `contextFiles.*`, `gc.*`, `ida.*`, `mcp.*`, `share.*`, `skills.*`, `stream.*`, and `telemetry.*`. `contextFiles.extra` is documented in [Context files](./context-files.md#extra-filenames). `mcp.allowedServers` (default `[]`) scopes a session to the MCP servers it names; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). `mcp.acpServers` (default `[]`) names on-disk MCP servers that `omp acp` sessions load alongside the host's `mcpServers`; see [On-disk servers in ACP sessions](./mcp-config.md#on-disk-servers-in-acp-sessions).
 - Ungrouped keys: `setupVersion`, `proseOnlyThinking`, `omitThinking`, `externalThinking`, `includeWorkspaceTree`, `autocompleteMaxVisible`, `emojiAutocomplete`, `disabledExtensions`, `enabledExtensions`, `inlineToolDescriptors`, and `treeFilterMode`.
