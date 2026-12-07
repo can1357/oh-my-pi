@@ -543,10 +543,6 @@
 			"types": "./src/web/lookup/*.ts",
 			"import": "./src/web/lookup/*.ts"
 		},
-		"./web/lookup/providers/*": {
-			"types": "./src/web/lookup/providers/*.ts",
-			"import": "./src/web/lookup/providers/*.ts"
-		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"

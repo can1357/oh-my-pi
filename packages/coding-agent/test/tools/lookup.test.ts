@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { formatLookupResponse } from "@oh-my-pi/pi-coding-agent/tools/lookup";
 import { runLookup } from "@oh-my-pi/pi-coding-agent/web/lookup";
-import type { LookupQuery } from "@oh-my-pi/pi-coding-agent/web/lookup/types";
+import { LookupError, type LookupQuery } from "@oh-my-pi/pi-coding-agent/web/lookup/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const opened: AuthStorage[] = [];
@@ -343,6 +343,16 @@ describe("lookup backend selection", () => {
 		await expect(
 			runLookup({ kind: "places", query: "ramen", provider: "parallel" }, { authStorage: storage(undefined) }),
 		).rejects.toThrow("Parallel is not configured: set PARALLEL_API_KEY.");
+	});
+
+	it("reports an explicit backend's HTTP failure as a lookup error, like the automatic path", async () => {
+		const http = fixture({ detail: "query too long" }, 400);
+		const failure = runLookup(
+			{ kind: "places", query: "ramen", provider: "parallel" },
+			{ authStorage: storage("parallel-key"), fetch: http.fetch },
+		);
+		await expect(failure).rejects.toBeInstanceOf(LookupError);
+		await expect(failure).rejects.toThrow("Parallel API error (400): query too long");
 	});
 });
 

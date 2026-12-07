@@ -4,14 +4,14 @@ import { truncate } from "@oh-my-pi/pi-utils";
 import lookupDescription from "../prompts/tools/lookup.md" with { type: "text" };
 import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 import { LOOKUP_BACKENDS, type LookupFailure, type LookupResponse, runLookup } from "../web/lookup";
-import { LookupError } from "../web/lookup/types";
+import { LOOKUP_ENTITY_TYPES, LOOKUP_KINDS, LOOKUP_PROVIDER_IDS, LookupError } from "../web/lookup/types";
 import { cfgLookupProvider } from "../web/settings";
 import type { FileTouchingTool } from "./earlier-calls";
 import type { ToolSession } from "./index";
 import { ToolError, throwIfAborted } from "./tool-errors";
 
 export const lookupSchema = type({
-	kind: "'places' | 'shopping' | 'flights' | 'hotels' | 'images' | 'entities' | 'jobs' | 'events' | 'news' | 'trends'",
+	kind: type.enumerated(...LOOKUP_KINDS),
 	query: "string?",
 	location: "string?",
 	origin: "string?",
@@ -22,8 +22,8 @@ export const lookupSchema = type({
 	checkout: "string?",
 	guests: "number?",
 	limit: "number?",
-	entity_type: "'people' | 'companies'?",
-	provider: "'auto' | 'parallel'?",
+	"entity_type?": type.enumerated(...LOOKUP_ENTITY_TYPES),
+	"provider?": type.enumerated("auto", ...LOOKUP_PROVIDER_IDS),
 });
 
 export type LookupToolParams = typeof lookupSchema.infer;

@@ -37,7 +37,7 @@
 - Single-shot result.
 - `content[0].text`: a header `<Backend> · <kind> · N results`, then `Note:` lines for backends that failed before the answering one and `Warning:` lines from the backend, then one numbered block per item: title with price, rating and review count; URL; address and phone; coordinates; times; description (truncated to 280 characters); `source:`.
 - `details: LookupToolDetails`: `{ response: LookupResponse; failures?: { provider, message }[] }`.
-- `LookupItem`: `{ title, url, description?, price?, currency?, rating?, reviews?, address?, lat?, lng?, phone?, times?, source, raw? }`. `rating` is a number out of 5 or a tier such as `great`. `source` names who offers the item (merchant, airline, seller, image page) and falls back to the backend.
+- `LookupItem`: `{ title, url, description?, price?, currency?, rating?, reviews?, address?, lat?, lng?, phone?, times?, source }`. `rating` is a number out of 5 or a tier such as `great`. `source` names who offers the item (merchant, airline, seller, image page) and falls back to the backend.
 
 ## Flow
 

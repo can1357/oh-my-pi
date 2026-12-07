@@ -69,7 +69,6 @@ export interface LookupItem {
 	/** Schedule text: flight times, opening hours, check-in windows. */
 	times?: string;
 	source: string;
-	raw?: unknown;
 }
 
 export interface LookupResponse {

@@ -88,7 +88,12 @@ export async function runLookup(
 		if (!(await backend.isAvailable(options.authStorage))) {
 			throw new LookupError(`${backend.label} is not configured: set ${backend.credentialHint}.`, backend.id);
 		}
-		return { response: await backend.lookup(request), failures: [] };
+		try {
+			return { response: await backend.lookup(request), failures: [] };
+		} catch (error) {
+			if (options.signal?.aborted || error instanceof LookupError) throw error;
+			throw new LookupError(error instanceof Error ? error.message : String(error), backend.id);
+		}
 	}
 
 	const order = LOOKUP_DEFAULT_ORDER[kind];
