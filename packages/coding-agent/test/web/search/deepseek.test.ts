@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search/index";
 import { searchDeepSeek } from "@oh-my-pi/pi-coding-agent/web/search/providers/deepseek";
@@ -68,11 +69,12 @@ it("uses the official credential only for the default DeepSeek endpoint", async 
 	const authStorage = createInMemoryAuthStorage();
 	try {
 		authStorage.keys.setRuntime("deepseek", "official-key");
-		await searchDeepSeek({ query: "official query", authStorage, fetch });
+		const modelRegistry = new ModelRegistry(authStorage);
+		const model = modelRegistry.find("web", "deepseek")!;
+		const params = { authStorage, fetch, modelRegistry, model, systemPrompt: "" };
+		await searchDeepSeek({ ...params, query: "official query" });
 		process.env.DEEPSEEK_TOOLS_BASE_URL = "https://gateway.example.org";
-		await expect(searchDeepSeek({ query: "gateway query", authStorage, fetch })).rejects.toThrow(
-			"DEEPSEEK_TOOLS_API_KEY",
-		);
+		await expect(searchDeepSeek({ ...params, query: "gateway query" })).rejects.toThrow("DEEPSEEK_TOOLS_API_KEY");
 		expect(requests).toEqual([{ url: "https://api.deepseek.com/v1/tools/search", key: "Bearer official-key" }]);
 	} finally {
 		authStorage.close();
