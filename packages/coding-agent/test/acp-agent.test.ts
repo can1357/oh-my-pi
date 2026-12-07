@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
@@ -1094,7 +1095,7 @@ describe("ACP agent", () => {
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
-		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel("high") },
+		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },
 		{ configId: "model", value: MODEL_B, change: (s: FakeAgentSession) => s.setModel(TEST_MODELS[1]!) },
 	])("pushes config_option_update when $configId changes internally", async ({ configId, value, change }) => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
@@ -1112,7 +1113,7 @@ describe("ACP agent", () => {
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.setThinkingLevel("medium");
+		session.setThinkingLevel(ThinkingLevel.Medium);
 		expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
 		// A prompt establishes that the client knows the session: /effort pushes exactly one update before the timer.
 		await promptText(harness, sessionId, "/effort high");
@@ -1155,7 +1156,7 @@ describe("ACP agent", () => {
 			const updates = updatesOf(harness, "config_option_update", undefined, before);
 			expect(updates).toHaveLength(1);
 			expect(configValue(updates[0]!, "thinking")).toBe("high");
-			expect(session.thinkingLevel).toBe("high");
+			expect(session.thinkingLevel).toBe(ThinkingLevel.High);
 		} finally {
 			release.resolve();
 			await prompt;
