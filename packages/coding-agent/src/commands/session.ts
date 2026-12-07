@@ -15,7 +15,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { resolveSessionFileArg } from "../cli/session-arg";
-import { importClaudeTranscript } from "../session/foreign-session-import";
+import { ClaudeSessionStore } from "../session/claude-session-store";
 import { SessionMoveRefusedError } from "../session/session-manager";
 import { probeSessionLeases } from "../session/session-storage";
 import {
@@ -150,7 +150,9 @@ export default class Session extends Command {
 				case "import-claude": {
 					if (!flags.cwd) throw new CliUsageError(`Missing --cwd <dir>. Usage: ${usage}`);
 					try {
-						const manager = await importClaudeTranscript(source, flags.cwd, { suppressBreadcrumb: true });
+						const manager = await new ClaudeSessionStore().importTranscript(source, flags.cwd, {
+							suppressBreadcrumb: true,
+						});
 						const file = manager.getSessionFile();
 						await manager.close();
 						if (!file) throw new Error("Imported session was not saved");

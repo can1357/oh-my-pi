@@ -11,8 +11,9 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
+import { directoryExists, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
+import { recordForeignSessionImport } from "./foreign-session-import";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
@@ -397,16 +398,46 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 	/** Loads and converts a Claude transcript while preserving its source tree and timestamps. */
 	async load(info: ForeignSessionInfo): Promise<SessionManager> {
 		if (info.source !== this.source) throw new Error(`Cannot load ${info.source} session with ClaudeSessionStore`);
+		return (await this.#loadTranscript(info.path, info.cwd, info.title)).manager;
+	}
+
+	/** Import one explicit transcript into an existing directory without starting a turn. */
+	async importTranscript(
+		transcript: string,
+		cwd: string,
+		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
+	): Promise<SessionManager> {
+		const file = path.resolve(transcript);
+		const destination = path.resolve(cwd);
+		if (path.extname(file) !== ".jsonl") throw new Error(`Not a Claude transcript file: ${file}`);
+		if (!(await directoryExists(destination))) throw new Error(`Working directory does not exist: ${destination}`);
+		const id = path.basename(file, ".jsonl");
+		const { manager, sourceCwd } = await this.#loadTranscript(file, destination, await readTitleSidecar(file, id));
+		if (!manager.getEntries().some(entry => entry.type === "message")) {
+			throw new Error(`No conversation messages in Claude transcript: ${file}`);
+		}
+		recordForeignSessionImport(manager, { source: this.source, id, path: file, cwd: sourceCwd });
+		await manager.moveTo(destination);
+		return manager.persistCopy(options);
+	}
+
+	async #loadTranscript(
+		file: string,
+		fallbackCwd: string,
+		listedTitle?: string,
+	): Promise<{ manager: SessionManager; sourceCwd?: string }> {
 		let records: ForeignJsonRecord[];
 		let stats: fsTypes.Stats;
 		try {
-			[records, stats] = await Promise.all([collectForeignJsonRecords(info.path), fs.stat(info.path)]);
+			stats = await fs.stat(file);
+			if (!stats.isFile()) throw new Error("Expected a regular file");
+			records = await collectForeignJsonRecords(file);
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
-			throw new Error(`Unable to read Claude session ${info.id}: ${detail}`);
+			throw new Error(`Unable to read Claude transcript ${file}: ${detail}`);
 		}
 		if (records.length === 0 && stats.size > 0)
-			throw new Error(`Claude session ${info.id} contains no readable records`);
+			throw new Error(`Claude transcript ${file} contains no readable records`);
 
 		const sourceParents = new Map<string, string | null>();
 		let sourceCwd: string | undefined;
@@ -420,7 +451,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			if (value.type === "ai-title") aiTitle = stringField(value, "aiTitle") ?? aiTitle;
 		}
 
-		const manager = SessionManager.inMemory(sourceCwd ?? info.cwd);
+		const manager = SessionManager.inMemory(sourceCwd ?? fallbackCwd);
 		const sourceTails = new Map<string, string>();
 		const usedIds = new Set<string>();
 		const toolNames = new Map<string, string>();
@@ -470,10 +501,10 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			if (parentId) sourceTails.set(sourceUuid, parentId);
 		}
 
-		// The sidecar (info.title) is rewritten on every /rename, so it outranks older transcript titles.
-		const userTitle = info.title ?? sourceTitle;
+		// The sidecar is rewritten on every /rename, so it outranks older transcript titles.
+		const userTitle = listedTitle ?? sourceTitle;
 		const title = userTitle ?? aiTitle;
 		if (title) await manager.setSessionName(title, userTitle ? "user" : "auto");
-		return manager;
+		return { manager, sourceCwd };
 	}
 }

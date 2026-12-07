@@ -1,5 +1,3 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { directoryExists } from "@oh-my-pi/pi-utils";
 import type * as ClaudeStore from "./claude-session-store";
 import type * as CodexStore from "./codex-session-store";
@@ -39,50 +37,28 @@ export function foreignSessionInfoToSessionInfo(info: ForeignSessionInfo): Sessi
 	};
 }
 
-/** Import one explicit Claude transcript into an existing directory, without a picker. */
-export async function importClaudeTranscript(
-	transcript: string,
-	cwd: string,
-	options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
-): Promise<SessionManager> {
-	const file = path.resolve(transcript);
-	const destination = path.resolve(cwd);
-	const stat = await fs.stat(file);
-	if (!stat.isFile() || path.extname(file) !== ".jsonl") throw new Error(`Not a Claude transcript file: ${file}`);
-	if (!(await directoryExists(destination))) throw new Error(`Working directory does not exist: ${destination}`);
-	return persistForeignSession(
-		createForeignSessionStore("claude"),
-		{
-			source: "claude",
-			id: path.basename(file, ".jsonl"),
-			path: file,
-			cwd: destination,
-			created: stat.birthtime,
-			modified: stat.mtime,
-		},
-		{ ...options, cwd: destination },
-	);
+/** Record where a conversation came from before saving the copy. */
+export function recordForeignSessionImport(
+	manager: SessionManager,
+	info: Pick<ForeignSessionInfo, "source" | "id" | "path"> & { cwd?: string },
+): void {
+	manager.appendCustomEntry("foreign_session_import", {
+		source: info.source,
+		sourceId: info.id,
+		sourcePath: info.path,
+		...(info.cwd === undefined ? {} : { sourceCwd: info.cwd }),
+	});
 }
 
 /** Import and persist one foreign session under a fresh OMP session identity. */
 export async function persistForeignSession(
 	store: ForeignSessionStore,
 	info: ForeignSessionInfo,
-	options?: { cwd?: string; fallbackCwd?: string; sessionDir?: string; suppressBreadcrumb?: boolean },
+	options?: { fallbackCwd?: string; sessionDir?: string; suppressBreadcrumb?: boolean },
 ): Promise<SessionManager> {
 	const imported = await store.load(info);
-	imported.appendCustomEntry("foreign_session_import", {
-		source: info.source,
-		sourceId: info.id,
-		sourcePath: info.path,
-		sourceCwd: imported.getCwd(),
-	});
-	if (options?.cwd) {
-		if (!imported.getEntries().some(entry => entry.type === "message")) {
-			throw new Error(`No conversation messages in Claude transcript: ${info.path}`);
-		}
-		await imported.moveTo(options.cwd);
-	} else if (options?.fallbackCwd && !(await directoryExists(imported.getCwd()))) {
+	recordForeignSessionImport(imported, info);
+	if (options?.fallbackCwd && !(await directoryExists(imported.getCwd()))) {
 		await imported.moveTo(options.fallbackCwd);
 	}
 	return await imported.persistCopy(options);
