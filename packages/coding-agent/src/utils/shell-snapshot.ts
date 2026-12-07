@@ -16,11 +16,11 @@ interface SnapshotFailure {
 	/** rc file `mtime:size` when the attempt failed; a change re-arms creation. */
 	rcStamp: string;
 	/** Hash of the environment the rc ran with; a different environment re-arms creation. */
-	envStamp: number | bigint;
+	envStamp: string;
 	retryAt: number;
 }
 
-/** Snapshot path per shell; re-checked for existence on every hit. */
+/** Snapshot path per `(shell, startup env hash)`; re-checked for existence on every hit. */
 const cachedSnapshots = new Map<string, string>();
 const inflightSnapshots = new Map<string, Promise<string | null>>();
 const failedSnapshots = new Map<string, SnapshotFailure>();
@@ -33,6 +33,21 @@ function sanitizeSnapshotEnv(env: Record<string, string | undefined>): Record<st
 	delete sanitized.BASH_ENV;
 	delete sanitized.ENV;
 	return sanitized;
+}
+
+function computeSnapshotEnvHash(env: Record<string, string | undefined>): string {
+	const sanitized = sanitizeSnapshotEnv(env);
+	const keys = Object.keys(sanitized)
+		.filter(key => sanitized[key] !== undefined)
+		.sort();
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const key of keys) {
+		hasher.update(key);
+		hasher.update("\0");
+		hasher.update(sanitized[key]!);
+		hasher.update("\0");
+	}
+	return hasher.digest("hex");
 }
 
 /**
@@ -197,7 +212,8 @@ export async function getOrCreateSnapshot(
 		return null;
 	}
 
-	const cacheKey = shell;
+	const envHash = computeSnapshotEnvHash(env);
+	const cacheKey = `${shell}\0${envHash}`;
 	const cached = cachedSnapshots.get(cacheKey);
 	if (cached) {
 		// A cleaned-up snapshot must be recreated, never handed to the shell.
@@ -214,7 +230,7 @@ export async function getOrCreateSnapshot(
 		if (
 			performance.now() < failure.retryAt &&
 			rcFileStamp(rcFile) === failure.rcStamp &&
-			Bun.hash(JSON.stringify(env)) === failure.envStamp
+			envHash === failure.envStamp
 		) {
 			return null;
 		}
@@ -230,7 +246,7 @@ export async function getOrCreateSnapshot(
 		} else {
 			failedSnapshots.set(cacheKey, {
 				rcStamp: rcFileStamp(rcFile),
-				envStamp: Bun.hash(JSON.stringify(env)),
+				envStamp: envHash,
 				retryAt: performance.now() + SNAPSHOT_FAILURE_RETRY_MS,
 			});
 		}

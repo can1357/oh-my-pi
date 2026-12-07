@@ -45,9 +45,11 @@ import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
+import { type BashEnvPolicy, filterShellEnv, isActiveBashEnvPolicy } from "./env-policy";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
+	cfgBashEnvPolicy,
 	cfgShellMinimizer,
 	cfgShellPath,
 	type ShellMinimizerSettings,
@@ -225,6 +227,41 @@ export interface ShellForkOutcome {
  *  `unset`. `.envrc` never produces non-identifier names in practice. */
 const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Launcher/session markers synthesized by `procmgr.getShellConfig` (not ambient host secrets). */
+const OMP_LAUNCHER_ENV_KEYS = ["OMPCODE", "CLAUDECODE", "GPG_TTY", "GIT_EDITOR", "CI"] as const;
+
+function collectLiveProcessEnv(): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries(Bun.env)) {
+		if (value !== undefined) env[key] = value;
+	}
+	return env;
+}
+
+/**
+ * Applies `policy` to a host environment before re-layering OMP's own launcher
+ * markers (`OMPCODE`, `CLAUDECODE`, etc.), then applies explicit `policy.set`
+ * overrides last so `inherit: "core"` / `"none"` never drop OMP session markers.
+ */
+function applyBashEnvPolicyToEnv(
+	hostEnv: Readonly<Record<string, string>>,
+	policy: BashEnvPolicy,
+	launcherEnv: Readonly<Record<string, string>>,
+): Record<string, string> {
+	const filtered = filterShellEnv(hostEnv, { ...policy, set: undefined });
+	for (const key of OMP_LAUNCHER_ENV_KEYS) {
+		if (Object.hasOwn(launcherEnv, key)) {
+			filtered[key] = launcherEnv[key];
+		}
+	}
+	if (policy.set) {
+		for (const [key, value] of Object.entries(policy.set)) {
+			filtered[key] = value;
+		}
+	}
+	return filtered;
+}
+
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
 const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
@@ -271,6 +308,10 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 }
 
 export interface DirenvPreflightOptions {
+	/** Base environment visible to `.envrc` evaluation (e.g. policy-filtered env). */
+	baseEnv?: Record<string, string>;
+	/** Start the direnv evaluation shell with an empty host environment so only `baseEnv` is visible. */
+	clearEnv?: boolean;
 	/** Caller-supplied env overlay; these values win over direnv-provided ones. */
 	callerEnv?: Record<string, string>;
 	signal?: AbortSignal;
@@ -320,7 +361,14 @@ export async function applyDirenvPreflight(
 			? Math.min(opts.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default, opts.callerTimeoutMs)
 			: opts.timeoutMs;
 	const direnvDiff =
-		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
+		opts.direnvSetting === "off"
+			? null
+			: await loadDirenvEnv(cwd, {
+					timeoutMs: loadTimeoutMs,
+					signal: opts.signal,
+					...(opts.baseEnv !== undefined ? { baseEnv: opts.baseEnv } : {}),
+					...(opts.clearEnv !== undefined ? { clearEnv: opts.clearEnv } : {}),
+				});
 	if (!direnvDiff) {
 		return { command: withPrefix(command), env: opts.callerEnv };
 	}
@@ -802,7 +850,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
-	const { shell, args, env: shellEnv, prefix } = shellConfig;
+	const { shell, args, env: rawShellEnv, prefix } = shellConfig;
+	const envPolicy = options?.useUserShell === true ? undefined : cfgBashEnvPolicy.get(settings.grantAuthority());
+	const envPolicyActive = isActiveBashEnvPolicy(envPolicy);
+	const shellEnv =
+		envPolicyActive && envPolicy ? applyBashEnvPolicyToEnv(rawShellEnv, envPolicy, rawShellEnv) : rawShellEnv;
+	const direnvBaseEnv =
+		envPolicyActive && envPolicy
+			? applyBashEnvPolicyToEnv(collectLiveProcessEnv(), envPolicy, rawShellEnv)
+			: undefined;
 	const bashShell = isBashShell(shell);
 	// `!` hotkey commands on zsh/fish run in a real PTY: interactive shell
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
@@ -833,8 +889,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
 	const [snapshotPath, preflight] = await Promise.all([
-		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
+		bashShell && envPolicy?.inherit !== "none" ? getOrCreateSnapshot(shell, shellEnv) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
+			baseEnv: direnvBaseEnv,
+			clearEnv: envPolicyActive,
 			callerEnv: options?.env,
 			signal: options?.signal,
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
@@ -843,7 +901,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			commandPrefix: prefix,
 		}),
 	]);
-	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	const commandEnvOverrides =
+		envPolicyActive && envPolicy?.set && Object.keys(envPolicy.set).length > 0
+			? { ...envPolicy.set, ...preflight.env }
+			: preflight.env;
+	const commandEnv = buildNonInteractiveEnv(commandEnvOverrides, {
+		baseEnv: envPolicyActive ? shellEnv : undefined,
+		inheritLocale: options?.useUserShell === true,
+	});
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -940,10 +1005,19 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
+		clearEnv: envPolicyActive,
 		snapshotPath: snapshotPath ?? undefined,
 		minimizer,
 	};
-	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	const sessionKey = buildSessionKey(
+		shell,
+		prefix,
+		snapshotPath,
+		sessionEnv,
+		options?.sessionKey,
+		minimizer,
+		envPolicyActive,
+	);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When
@@ -959,7 +1033,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			options?.seedSessionKey === undefined
 				? undefined
 				: shellSessions.get(
-						buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options.seedSessionKey, minimizer),
+						buildSessionKey(
+							shell,
+							prefix,
+							snapshotPath,
+							sessionEnv,
+							options.seedSessionKey,
+							minimizer,
+							envPolicyActive,
+						),
 					);
 		shellSession = seed?.fork() ?? new Shell(shellOptions);
 		shellSessions.set(sessionKey, shellSession);
@@ -1247,12 +1329,19 @@ function buildSessionKey(
 	env: Record<string, string>,
 	agentSessionKey?: string,
 	minimizer?: MinimizerOptions,
+	clearEnv = false,
 ): string {
 	const entries = Object.entries(env);
 	entries.sort(([a], [b]) => a.localeCompare(b));
 	const envSerialized = entries.map(([key, value]) => `${key}=${value}`).join("\n");
 	const minimizerSerialized = minimizer ? JSON.stringify(minimizer) : "";
-	return [agentSessionKey ?? "", shell, prefix ?? "", snapshotPath ?? "", envSerialized, minimizerSerialized].join(
-		"\n",
-	);
+	return [
+		agentSessionKey ?? "",
+		shell,
+		prefix ?? "",
+		snapshotPath ?? "",
+		envSerialized,
+		minimizerSerialized,
+		clearEnv ? "1" : "0",
+	].join("\n");
 }
