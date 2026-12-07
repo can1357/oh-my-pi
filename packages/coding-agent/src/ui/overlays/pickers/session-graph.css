@@ -70,6 +70,13 @@
 	border-right: 2px solid var(--lc);
 	border-top-right-radius: 9px;
 }
+/* Branches leaving a split that the graph leaves out: the fork's curve, cut short and dashed. */
+.sg-fork.stub {
+	bottom: auto;
+	height: 9px;
+	border-right-style: dashed;
+	opacity: 0.8;
+}
 .sg-node {
 	top: calc(50% - 7px);
 	width: 14px;
@@ -93,6 +100,15 @@
 }
 .sg-row.split:hover {
 	background: none;
+}
+.sg-row.split.pick {
+	cursor: pointer;
+}
+.sg-row.split.pick:hover {
+	background: var(--l1, rgb(127 127 127 / 8%));
+}
+.sg-row.split.sel {
+	background: rgb(from var(--accent, #5b8dff) r g b / 14%);
 }
 .sg-row.split .sg-name {
 	font-weight: 400;

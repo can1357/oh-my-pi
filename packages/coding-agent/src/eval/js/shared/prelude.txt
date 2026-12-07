@@ -792,6 +792,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	globalThis.console = consoleBridge;
 	globalThis.print = consoleBridge.log;
 	globalThis.tool = tool;
+	// OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
+	globalThis.functions = tool;
 	globalThis.completion = completion;
 	globalThis.output = output;
 	globalThis.agent = agent;

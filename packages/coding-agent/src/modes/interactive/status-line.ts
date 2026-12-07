@@ -30,7 +30,13 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import {
+	BRAND_FADE_MS,
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	statusModel,
+} from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -195,6 +201,8 @@ export class SessionStatusLine implements StatusLineModel {
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
 	readonly #live: Signal<boolean>;
+	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
+	#startupContext: StatusContext | undefined;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
 	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
@@ -281,9 +289,10 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	});
 
-	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean }) {
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext }) {
 		this.#session = session;
 		this.#live = signal(!options?.deferStartupReads);
+		this.#startupContext = options?.startupContext;
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
 		this.#syncClock();
@@ -444,6 +453,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#focusedAgentId = focusedAgentId;
 		if (session !== this.#session) {
 			this.#session = session;
+			this.#startupContext = undefined;
 			this.#attach(session);
 		}
 		this.refresh();
@@ -606,6 +616,9 @@ export class SessionStatusLine implements StatusLineModel {
 		let percent: number | null =
 			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
+		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
+		const predicted = live ? undefined : this.#startupContext;
+		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
 			contextWindow = override.contextWindow || contextWindow;
@@ -939,10 +952,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			this.#usageFetchedAt = Date.now();
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();

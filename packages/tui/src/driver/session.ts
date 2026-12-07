@@ -13,7 +13,7 @@ import { releaseTerminalOutput } from "@oh-my-pi/pi-utils/terminal-output-guard"
 import { type DetectedTerminal, detectTerminal } from "./caps/detect";
 import type { TerminalCapabilities } from "./contract";
 import type { ProcessTerminalDriver } from "./index";
-import type { TerminalIdentity } from "./io";
+import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
@@ -21,11 +21,17 @@ let restore: (() => Promise<void>) | undefined;
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
+let activeStdinListeners: TerminalStdinListenerMap | null = null;
 
 /** Record `driver` as the terminal's owner (its `start`). */
-export function claimTerminal(driver: ProcessTerminalDriver, restoreOwner: () => Promise<void>): void {
+export function claimTerminal(
+	driver: ProcessTerminalDriver,
+	restoreOwner: () => Promise<void>,
+	stdinListeners?: TerminalStdinListenerMap,
+): void {
 	active = driver;
 	restore = restoreOwner;
+	activeStdinListeners = stdinListeners ?? null;
 	if (restoreRegistered) return;
 	restoreRegistered = true;
 	// Only the actual exit event cannot await replies. Signals and fatal errors
@@ -40,12 +46,18 @@ export function releaseTerminal(driver: ProcessTerminalDriver): void {
 	if (active === driver) {
 		active = null;
 		restore = undefined;
+		activeStdinListeners = null;
 	}
 }
 
 /** The started driver that owns the terminal in this thread, if any. */
 export function activeTerminalDriver(): ProcessTerminalDriver | null {
 	return active;
+}
+
+/** Stdin listeners owned by the active terminal driver, if any. */
+export function activeTerminalStdinListeners(): TerminalStdinListenerMap | null {
+	return activeStdinListeners;
 }
 
 function environmentTerminal(): DetectedTerminal {

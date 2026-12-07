@@ -412,6 +412,35 @@ describe("AgentSession bash session ownership", () => {
 		expect((await session.executeBash('printf "[%s]" "$PI_LEFT_SESSION_MARK"')).output).toBe("[]");
 	});
 
+	it("cancels a user command aborted while its user_bash hook is pending", async () => {
+		const hookStarted = Promise.withResolvers<void>();
+		const hook = Promise.withResolvers<undefined>();
+		createSession(
+			undefined,
+			fakeRunner({
+				emitUserBash: vi.fn(() => {
+					hookStarted.resolve();
+					return hook.promise;
+				}),
+			}),
+		);
+		const marker = path.join(tempDir.path(), "hook-abort-marker");
+		const running = session.executeBash(`printf ran > "${marker}"`);
+		await hookStarted.promise;
+
+		const runningDuringHook = session.isBashRunning;
+		session.abortBash();
+		hook.resolve(undefined);
+		const result = await running;
+
+		expect({ cancelled: result.cancelled, ran: fs.existsSync(marker), runningDuringHook }).toEqual({
+			cancelled: true,
+			ran: false,
+			runningDuringHook: true,
+		});
+		expect(session.isBashRunning).toBe(false);
+	});
+
 	it("stores minimized bash output with the originating session", async () => {
 		const oldSessionFile = await createSeededSession();
 

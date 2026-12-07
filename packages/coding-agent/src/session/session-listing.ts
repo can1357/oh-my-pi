@@ -3,10 +3,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
-import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
-import type { FamilyTreeLeaf, FamilyTreeNode } from "../modes/view-model/overlays/session-families";
+import {
+	buildConversationTree,
+	type ConversationNode,
+	type ConversationPath,
+	type ConversationStep,
+	conversationStep,
+	recordText,
+} from "./conversation-tree";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -232,54 +238,27 @@ interface SessionTail {
 const LAST_EXCHANGE_CHARS = 240;
 
 /**
- * The text of a message record's `content`, blocks joined by a space. Records are read unvalidated, so a
- * malformed one (content missing, an object, non-text or null blocks) yields what text it has, or "", rather
- * than throwing and hiding the whole session from the listing.
- */
-function recordText(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return textContent(
-		content.filter(
-			(block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string",
-		),
-		" ",
-	);
-}
-
-/**
- * A family's conversation read from its members' files: the sessions' current paths merged by entry id (a fork
- * copies the turns it keeps with their ids), so shared turns meet and each session's leaf ends a branch.
- * Branches abandoned inside one session are not on its path and stay out.
- */
-interface FamilyEntry {
-	readonly parentId: string | null;
-	/** One-line excerpt of a user request (a prompt). */
-	readonly prompt?: string;
-	/** One-line excerpt of an assistant reply's text. */
-	readonly reply?: string;
-	/** A step inside a turn: a tool call or its result, before the turn's final reply. */
-	readonly midTurn: boolean;
-	readonly children: string[];
-	/** Paths of the sessions whose current leaf this is. */
-	readonly ends: string[];
-}
-
-/**
- * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first): where its
- * branches part, each snapped to the user turn it lies in (splits within one turn merge), and where each
- * session ended. Sessions ending on the same entry share one leaf. A session that cannot be read is left out;
- * those sharing no turn with the first (a fork back to the start, a copy that renumbered its entries) part from it
- * at a split before any prompt.
+ * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first), its leaves keyed
+ * by session path: each session's current path (branches abandoned inside a session stay out) merged by
+ * {@link buildConversationTree}. A session that cannot be read is left out.
  */
 export async function readFamilyTree(
 	paths: readonly string[],
 	storage: SessionStorage = new FileSessionStorage(),
-): Promise<FamilyTreeNode | undefined> {
-	const excerpt = (text: string): string | undefined =>
-		singleLine(stripControl(text)).trim().slice(0, LAST_EXCHANGE_CHARS) || undefined;
-	const files = await Promise.all(
-		paths.map(async path => {
+): Promise<ConversationNode | undefined> {
+	return buildConversationTree(await readSessionPaths(paths, storage));
+}
+
+/**
+ * The current path of each session in `paths` (the leaf a resume continues from, by the session manager's rule),
+ * keyed by session path, in order; a session that cannot be read is left out.
+ */
+export async function readSessionPaths(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<ConversationPath[]> {
+	const read = await Promise.all(
+		paths.map(async (path): Promise<ConversationPath | undefined> => {
 			const ordered: SessionEntry[] = [];
 			try {
 				await visitEntriesFromFile(
@@ -294,140 +273,18 @@ export async function readFamilyTree(
 				return undefined;
 			}
 			// The leaf a resume continues from, by the same rule as the session manager's load.
-			return {
-				path,
-				entries: new Map(ordered.map(entry => [entry.id, entry])),
-				leaf: resolveSessionLeafId(ordered),
-			};
+			const entries = new Map(ordered.map(entry => [entry.id, entry]));
+			const steps: ConversationStep[] = [];
+			for (let id = resolveSessionLeafId(ordered); id !== null && steps.length <= entries.size;) {
+				const entry = entries.get(id);
+				if (!entry) break;
+				steps.push(conversationStep(entry));
+				id = entry.parentId;
+			}
+			return { key: path, steps: steps.reverse() };
 		}),
 	);
-	const nodes = new Map<string, FamilyEntry>();
-	const roots: string[] = [];
-	/** Sessions that went back before the first entry and sent nothing since: their path is empty. */
-	const empty: string[] = [];
-	for (const file of files) {
-		if (!file) continue;
-		if (file.leaf === null) {
-			empty.push(file.path);
-			continue;
-		}
-		const chain: SessionEntry[] = [];
-		for (let id: string | null = file.leaf; id !== null && chain.length <= file.entries.size;) {
-			const entry = file.entries.get(id);
-			if (!entry) break;
-			chain.push(entry);
-			id = entry.parentId;
-		}
-		chain.reverse();
-		let parent: FamilyEntry | undefined;
-		for (const entry of chain) {
-			let node = nodes.get(entry.id);
-			if (!node) {
-				const message = entry.type === "message" ? entry.message : undefined;
-				const request = isUserRequestEntry(entry)
-					? recordText(
-							message
-								? "content" in message
-									? message.content
-									: undefined
-								: "content" in entry
-									? entry.content
-									: undefined,
-						)
-					: undefined;
-				node = {
-					parentId: entry.parentId,
-					prompt: request === undefined ? undefined : excerpt(request),
-					reply: message?.role === "assistant" ? excerpt(recordText(message.content)) : undefined,
-					midTurn:
-						message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
-					children: [],
-					ends: [],
-				};
-				nodes.set(entry.id, node);
-				if (!parent) roots.push(entry.id);
-			}
-			if (parent && !parent.children.includes(entry.id)) parent.children.push(entry.id);
-			parent = node;
-		}
-		parent?.ends.push(file.path);
-	}
-
-	/** The closest prompt at or above `id`. */
-	const above = (id: string): string | undefined => exchangeAt(id).prompt;
-	/** The last exchange at `id`: the closest prompt at or above it, and the reply to it, if one came yet. */
-	const exchangeAt = (id: string): { prompt?: string; reply?: string } => {
-		let reply: string | undefined;
-		for (let at: string | null = id; at !== null;) {
-			const node = nodes.get(at);
-			if (!node) break;
-			if (node.prompt !== undefined) return { prompt: node.prompt, ...(reply !== undefined ? { reply } : {}) };
-			reply ??= node.reply;
-			at = node.parentId;
-		}
-		return reply !== undefined ? { reply } : {};
-	};
-	/** Walks a branch down from `start` to where it ends or parts: the first prompt and newest reply on the way. */
-	const follow = (start: string): { end: string; first?: string; ownReply?: string } => {
-		let first: string | undefined;
-		let ownReply: string | undefined;
-		for (let id = start; ;) {
-			const node = nodes.get(id)!;
-			first ??= node.prompt;
-			if (node.reply !== undefined) ownReply = node.reply;
-			if (node.children.length !== 1 || node.ends.length > 0) return { end: id, first, ownReply };
-			id = node.children[0]!;
-		}
-	};
-	const leafAt = (id: string, branch: { first?: string; ownReply?: string }, midTurn: boolean): FamilyTreeLeaf => {
-		// A leaf ending on a pending prompt has no reply yet: never the turn's before it.
-		const last = exchangeAt(id);
-		return {
-			kind: "leaf",
-			sessions: nodes.get(id)!.ends,
-			...(branch.first !== undefined ? { first: branch.first } : {}),
-			...(branch.ownReply !== undefined ? { ownReply: branch.ownReply } : {}),
-			...(last.prompt !== undefined ? { lastPrompt: last.prompt } : {}),
-			...(last.reply !== undefined ? { reply: last.reply } : {}),
-			midTurn,
-		};
-	};
-	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for sessions ending at it. */
-	const branches = (id: string): FamilyTreeNode[] => {
-		const node = nodes.get(id)!;
-		const out: FamilyTreeNode[] = [];
-		for (const child of node.children) {
-			const branch = follow(child);
-			const end = nodes.get(branch.end)!;
-			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.midTurn));
-			else if (branch.first === undefined) out.push(...branches(branch.end));
-			else {
-				const prompt = above(branch.end);
-				out.push({
-					kind: "split",
-					...(prompt !== undefined ? { prompt } : {}),
-					...(branch.first !== prompt ? { from: branch.first } : {}),
-					children: branches(branch.end),
-				});
-			}
-		}
-		if (node.ends.length > 0) out.push(leafAt(id, {}, node.midTurn));
-		return out;
-	};
-	const top = (root: string): FamilyTreeNode => {
-		const branch = follow(root);
-		if (nodes.get(branch.end)!.children.length === 0) return leafAt(branch.end, branch, false);
-		const prompt = above(branch.end);
-		return { kind: "split", ...(prompt !== undefined ? { prompt } : {}), children: branches(branch.end) };
-	};
-	const [main, ...others] = [
-		...roots.map(top),
-		...(empty.length > 0 ? [{ kind: "leaf", sessions: empty, midTurn: false } satisfies FamilyTreeLeaf] : []),
-	];
-	if (!main) return undefined;
-	// Branches sharing no turn with the first (a fork back to the start, a copy that renumbered its entries)
-	// part from it before any prompt.
-	return others.length === 0 ? main : { kind: "split", children: [main, ...others] };
+	return read.filter(path => path !== undefined);
 }
 
 /**
@@ -1137,7 +994,8 @@ export function isForeignSession(session: SessionInfo): boolean {
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
- * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
+ * consumer (GC, ACP load/resume, `resolveResumableSession`) keeps the
+ * unfiltered scan; ACP `session/list` skips them too.
  */
 export function isEmptySession(session: SessionInfo): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;

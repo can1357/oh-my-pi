@@ -1,10 +1,8 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { SessionForkTrigger } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
-import {
-	type FamilyTreeNode,
-	foldSessionFamilies,
-} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-families";
+import { foldSessionFamilies } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-families";
+import type { ConversationNode } from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type MountedSessionSelector, mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 
@@ -102,11 +100,11 @@ describe("session selector automatic-fork families", () => {
 
 	it("draws an unfolded family as its conversation tree: splits as context, each leaf a session to resume", async () => {
 		// `base` went on past the split; `second` asked the same next prompt again, so both go by their reply.
-		const tree: FamilyTreeNode = {
+		const tree: ConversationNode = {
 			kind: "split",
 			prompt: "base ask",
 			children: [
-				{ kind: "leaf", sessions: [base.path], first: "keep going", reply: "base answer", midTurn: false },
+				{ kind: "leaf", keys: [base.path], first: "keep going", reply: "base answer", midTurn: false },
 				{
 					kind: "split",
 					prompt: "first ask",
@@ -114,18 +112,18 @@ describe("session selector automatic-fork families", () => {
 					children: [
 						{
 							kind: "leaf",
-							sessions: [first.path],
+							keys: [first.path],
 							lastPrompt: "first ask",
 							reply: "first answer",
 							midTurn: false,
 						},
-						{ kind: "leaf", sessions: [edited.path], first: "edited ask", reply: "edited answer", midTurn: true },
+						{ kind: "leaf", keys: [edited.path], first: "edited ask", reply: "edited answer", midTurn: true },
 					],
 				},
-				{ kind: "leaf", sessions: [second.path], first: "keep going", reply: "second answer", midTurn: false },
+				{ kind: "leaf", keys: [second.path], first: "keep going", reply: "second answer", midTurn: false },
 			],
 		};
-		let loaded: Promise<FamilyTreeNode | undefined> | undefined;
+		let loaded: Promise<ConversationNode | undefined> | undefined;
 		const loadFamilyTree = (paths: readonly string[]) => {
 			// The family's sessions, root first.
 			expect(paths[0]).toBe(base.path);
@@ -170,9 +168,9 @@ describe("session selector automatic-fork families", () => {
 		session: SessionSelectorEntry,
 		first: string,
 		more: SessionSelectorEntry[] = [],
-	): FamilyTreeNode => ({
+	): ConversationNode => ({
 		kind: "leaf",
-		sessions: [session.path, ...more.map(other => other.path)],
+		keys: [session.path, ...more.map(other => other.path)],
 		first,
 		reply: `${first} reply`,
 		midTurn: false,
@@ -180,9 +178,9 @@ describe("session selector automatic-fork families", () => {
 
 	it("keeps the selected leaf's own line in sight when its splits outgrow the list", async () => {
 		// The root's branch leads out of seven splits, one per turn: more lines than a short terminal lists.
-		let deep: FamilyTreeNode = leafOf(base, "deep end");
+		let deep: ConversationNode = leafOf(base, "deep end");
 		for (let turn = 6; turn >= 1; turn--) deep = { kind: "split", prompt: `turn ${turn}`, children: [deep] };
-		const tree: FamilyTreeNode = {
+		const tree: ConversationNode = {
 			kind: "split",
 			prompt: "turn 0",
 			children: [deep, leafOf(first, "first leaf"), leafOf(second, "second leaf"), leafOf(edited, "edited leaf")],
@@ -217,7 +215,7 @@ describe("session selector automatic-fork families", () => {
 
 	it("keeps the tree of a family's newest members when an older read lands last", async () => {
 		const complete = Promise.withResolvers<readonly SessionSelectorEntry[]>();
-		const reads: PromiseWithResolvers<FamilyTreeNode | undefined>[] = [];
+		const reads: PromiseWithResolvers<ConversationNode | undefined>[] = [];
 		const selector = mountSessionSelector({
 			sessions: ALL.filter(session => session !== second),
 			completeSessions: complete.promise,
@@ -233,7 +231,7 @@ describe("session selector automatic-fork families", () => {
 			await complete.promise;
 			selector.screen();
 			expect(reads).toHaveLength(2);
-			const full: FamilyTreeNode = {
+			const full: ConversationNode = {
 				kind: "split",
 				prompt: "base ask",
 				children: [
@@ -245,9 +243,9 @@ describe("session selector automatic-fork families", () => {
 			};
 			reads[1]!.resolve(full);
 			await reads[1]!.promise;
-			const stale: FamilyTreeNode = {
+			const stale: ConversationNode = {
 				...full,
-				children: (full.children as FamilyTreeNode[]).filter((_, i) => i !== 2),
+				children: (full.children as ConversationNode[]).filter((_, i) => i !== 2),
 			};
 			reads[0]!.resolve(stale);
 			await reads[0]!.promise;
@@ -260,7 +258,7 @@ describe("session selector automatic-fork families", () => {
 
 	it("shows the current session for its copies on their shared leaf", async () => {
 		// `first` (the current session) and the newer `second` hold the same conversation.
-		const tree: FamilyTreeNode = {
+		const tree: ConversationNode = {
 			kind: "split",
 			prompt: "base ask",
 			children: [leafOf(base, "base leaf"), leafOf(second, "shared leaf", [first]), leafOf(edited, "edited leaf")],
@@ -287,7 +285,7 @@ describe("session selector automatic-fork families", () => {
 	});
 
 	it("keeps a pinned copy as a row of its own on its shared leaf", async () => {
-		const tree: FamilyTreeNode = {
+		const tree: ConversationNode = {
 			kind: "split",
 			prompt: "base ask",
 			children: [leafOf(base, "base leaf"), leafOf(second, "shared leaf", [first]), leafOf(edited, "edited leaf")],

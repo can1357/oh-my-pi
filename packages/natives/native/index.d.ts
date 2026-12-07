@@ -29,6 +29,15 @@ export declare class AudioPlayback {
   stop(): void
 }
 
+/** Reads the stdin console's input on a native thread until stopped. */
+export declare class ConsoleInputReader {
+  /**
+   * Stop reading. Input not yet read stays in the console for the next
+   * reader (another program after a handoff). Idempotent.
+   */
+  stop(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
   constructor(options?: DesktopSessionOptions | undefined | null)
@@ -1787,6 +1796,45 @@ export interface CaptureRegion {
   height: number
 }
 
+/**
+ * Chrome's device id for preference authenticators
+ * (`services/preferences/tracked/device_id_*.cc`).
+ *
+ * The `IOPlatformUUID` on macOS, the machine SID on Windows; empty on Linux,
+ * where Chrome has none, and when the lookup fails, as in Chrome.
+ */
+export declare function chromiumDeviceId(): string
+
+/**
+ * Asks every running instance of the browser at `executable` to quit the way
+ * its own Exit does; returns how many instances it reached.
+ *
+ * Instances are its processes without `--type=`. Exiting saves every window
+ * for session restore first, and "Leave site?" prompts can still hold the
+ * browser open. Windows gets Chrome's `IDC_EXIT` command: `WM_CLOSE` would
+ * close windows one by one as the user would, dropping all but the last from
+ * the session. macOS gets a quit Apple event, Linux SIGTERM.
+ */
+export declare function chromiumExit(executable: string, binaryName: string): number
+
+/** A running process of a Chromium browser. */
+export interface ChromiumProcess {
+  pid: number
+  /** Full command line; empty when unreadable. */
+  command: string
+}
+
+/**
+ * The caller's processes of the browser installed at `executable`, with
+ * their command lines; `binary_name` names the browser's own image (Linux).
+ *
+ * Windows matches processes in the caller's session whose image is
+ * `executable` (compared case-insensitively), macOS those whose image lies in
+ * its app bundle (helpers included), Linux those whose image is the browser
+ * rather than its launcher, and those whose command line names `executable`.
+ */
+export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
+
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -1804,6 +1852,19 @@ export interface ClipboardImage {
  * the host calls this from its exit handler.
  */
 export declare function closeDesktopEventTaps(): void
+
+/**
+ * One batch of console input: the text typed or pasted, and the window size
+ * when the batch resized the console.
+ */
+export interface ConsoleInputChunk {
+  /** Characters the batch typed, in order; empty for a resize alone. */
+  text: string
+  /** The console window's new column count; absent unless it resized. */
+  columns?: number
+  /** The console window's new row count; absent unless it resized. */
+  rows?: number
+}
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -3716,6 +3777,12 @@ export interface OpenedApplication {
   running: boolean
   pid?: number
   window?: DesktopWindow
+  /**
+   * On macOS, the application that was in front when an open without
+   * `activate` or `reveal` started, when the opened application is in
+   * front instead once the open returns; absent otherwise.
+   */
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
@@ -5132,6 +5199,16 @@ export interface SpellingRange {
 }
 
 /**
+ * Start reading the stdin console's input in batches, `callback` hearing each.
+ *
+ * Call after `enableConsoleVtInput`: without VT input the console reports
+ * keys without the sequences a terminal sends. `null` when stdin is not a
+ * console, and always off Windows; stop the reader before anything else reads
+ * stdin.
+ */
+export declare function startConsoleInputReader(callback: (err: null | Error, chunk: ConsoleInputChunk) => void): ConsoleInputReader | null
+
+/**
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
@@ -5657,7 +5734,18 @@ export declare function vcsDiscoverForDisplay(dir: string): VcsRepo | null
 export declare function vcsGitClone(url: string, target: string, options: VcsCloneOptions, signal?: unknown | undefined | null): Promise<void>
 
 /** Discover the Git checkout containing a directory. */
-export declare function vcsGitDiscover(dir: string): VcsGitRepo | null
+export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
+
+/** Git discovery options. */
+export interface VcsGitDiscoverOptions {
+  /**
+   * Stop at a git directory (a bare repository, or a `.git` directory) the
+   * walk reaches, as git does, instead of climbing to an enclosing checkout.
+   * The repository found that way has no work tree: use it only for
+   * operations that need none, such as `worktreeAdd`.
+   */
+  gitDirs?: boolean
+}
 
 /** Discover Git metadata without opening the repository. */
 export declare function vcsGitRepoInfo(dir: string): VcsGitRepoInfo | null
