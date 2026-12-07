@@ -244,18 +244,15 @@ function preferXAI(
 	return [...xaiModelChain(modelRegistry, activeSettings).map(model => ({ model, explicit: false })), ...chain];
 }
 
-function isHackerNewsEngine(model: Model<Api>): boolean {
-	return model.provider === "web" && model.id === "hackernews";
-}
-
 /**
- * Move the chain's `web/hackernews` candidate to the front, or prepend the
- * pool's as an automatic candidate when the chain has none.
+ * Move the chain's `web/<id>` candidate to the front, or prepend the pool's
+ * as an automatic candidate when the chain has none.
  */
-function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): RoleChainCandidate[] {
-	const listed = chain.filter(candidate => isHackerNewsEngine(candidate.model));
-	if (listed.length > 0) return [...listed, ...chain.filter(candidate => !isHackerNewsEngine(candidate.model))];
-	const model = pool.find(isHackerNewsEngine);
+function preferWebEngine(chain: RoleChainCandidate[], pool: Model<Api>[], id: string): RoleChainCandidate[] {
+	const isEngine = (model: Model<Api>) => model.provider === "web" && model.id === id;
+	const listed = chain.filter(candidate => isEngine(candidate.model));
+	if (listed.length > 0) return [...listed, ...chain.filter(candidate => !isEngine(candidate.model))];
+	const model = pool.find(isEngine);
 	return model ? [{ model, explicit: false }, ...chain] : chain;
 }
 
@@ -287,11 +284,17 @@ async function executeSearch(
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
 	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
-	// General engines index HN threads sparsely and late; a query whose every
-	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
-	const hnOnly =
-		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!params.model && hnOnly) expanded = preferHackerNews(expanded, pool);
+	// Vertical engines: general engines index HN threads sparsely and late and
+	// do not search filing text, so a query whose every `site:` (with or
+	// without a path) is Hacker News or SEC tries that engine's API first.
+	const siteHostsOf = parsedQuery.sites.map(site => site.split("/", 1)[0]!);
+	if (!params.model && siteHostsOf.length > 0) {
+		if (siteHostsOf.every(host => host === "news.ycombinator.com")) {
+			expanded = preferWebEngine(expanded, pool, "hackernews");
+		} else if (siteHostsOf.every(host => host === "sec.gov" || host.endsWith(".sec.gov"))) {
+			expanded = preferWebEngine(expanded, pool, "sec");
+		}
+	}
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
