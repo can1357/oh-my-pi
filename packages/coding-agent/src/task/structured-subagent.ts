@@ -30,6 +30,7 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { setLiveExternalAgentArtifactCleanup } from "./runtime/live-handles";
+import { forgetAgentArtifactsOwner } from "./runtime/output-owners";
 import { MCPManager } from "../mcp/manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
@@ -1533,6 +1534,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
 		const cleanupArtifacts = async (): Promise<void> => {
+			forgetAgentArtifactsOwner(lease.artifactsDir);
 			await fs.rm(lease.artifactsDir, { recursive: true, force: true });
 			lease.unregister?.();
 		};

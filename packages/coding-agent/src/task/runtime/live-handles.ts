@@ -6,6 +6,7 @@
  * `write agent://<id>` and `write proc://<id>/kill` while its handle lives.
  */
 import type { TaskRuntimeAgentDeliveryResult, TaskRuntimeHandle } from "./types";
+import { forgetAgentArtifactsOwnerForSession } from "./output-owners";
 
 export interface LiveExternalAgent {
 	readonly agentId: string;
@@ -84,6 +85,7 @@ export async function disposeLiveExternalAgentsForSession(
 	reason = "Owner session closed",
 ): Promise<void> {
 	if (!ownerSessionKey) return;
+	forgetAgentArtifactsOwnerForSession(ownerSessionKey);
 	const targets = [...live.values()].filter(entry => entry.ownerSessionKey === ownerSessionKey);
 	await Promise.allSettled(targets.map(entry => entry.dispose(reason)));
 	for (const entry of targets) {

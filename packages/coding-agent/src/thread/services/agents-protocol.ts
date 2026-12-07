@@ -89,7 +89,7 @@ export type IrcBusProtocol = {
 		],
 		IrcMessage | null
 	>;
-	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
+	take: RpcMethod<[agentId: string, from?: string, sessionKey?: string], IrcMessage | undefined>;
 	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;

@@ -595,7 +595,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
-	rememberAgentArtifactsOwner(artifactsDir, ref?.sessionKey ?? sessionKey);
+	rememberAgentArtifactsOwner(artifactsDir, ref?.sessionKey ?? sessionKey, parentSessionKey ?? sessionKey);
 
 	let turn: TaskRuntimeTurnResult | undefined;
 	let failure: string | undefined;

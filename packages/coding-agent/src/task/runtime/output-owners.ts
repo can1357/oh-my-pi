@@ -6,26 +6,38 @@
  */
 import * as path from "node:path";
 
-const directoryOwners = new Map<string, string>();
-
-/** Remember the root session that owns outputs under `artifactsDir`. */
-export function rememberAgentArtifactsOwner(artifactsDir: string, sessionKey: string | undefined): void {
-	if (sessionKey) directoryOwners.set(path.resolve(artifactsDir), sessionKey);
+interface DirectoryOwner {
+	readonly rootSessionKey: string;
+	readonly ownerSessionKey?: string;
 }
 
-/** Root session that owns `filePath`, using the longest matching artifact directory. */
+const directoryOwners = new Map<string, DirectoryOwner>();
+
+/** Remember the root session that owns outputs under `artifactsDir`. */
+export function rememberAgentArtifactsOwner(
+	artifactsDir: string,
+	rootSessionKey: string | undefined,
+	ownerSessionKey?: string,
+): void {
+	if (!rootSessionKey) return;
+	directoryOwners.set(path.resolve(artifactsDir), { rootSessionKey, ownerSessionKey });
+}
+
+/** Root session that owns the directory containing `filePath`, if known. */
 export function agentOutputOwnerForPath(filePath: string): string | undefined {
-	const target = path.resolve(filePath);
-	let bestDir = "";
-	let owner: string | undefined;
-	for (const [dir, candidate] of directoryOwners) {
-		if (target !== dir && !target.startsWith(`${dir}${path.sep}`)) continue;
-		if (dir.length > bestDir.length) {
-			bestDir = dir;
-			owner = candidate;
-		}
+	return directoryOwners.get(path.dirname(path.resolve(filePath)))?.rootSessionKey;
+}
+
+/** Drop provenance for one artifact directory. */
+export function forgetAgentArtifactsOwner(artifactsDir: string): void {
+	directoryOwners.delete(path.resolve(artifactsDir));
+}
+
+/** Drop provenance for every external output owned by one AgentSession. */
+export function forgetAgentArtifactsOwnerForSession(ownerSessionKey: string): void {
+	for (const [dir, owner] of directoryOwners) {
+		if (owner.ownerSessionKey === ownerSessionKey) directoryOwners.delete(dir);
 	}
-	return owner;
 }
 
 /** Test-only: drop retained output provenance. */

@@ -100,14 +100,22 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 	const out: AgentActivitySnapshot[] = [];
 	for (const ref of registry.list()) {
 		if (ref.kind !== "sub") continue;
-		if (callerSessionKey !== undefined && ref.sessionKey !== undefined && ref.sessionKey !== callerSessionKey)
-			continue;
 		const external = getLiveExternalAgent(ref.id, {
 			sessionKey: ref.sessionKey,
 			refGeneration: ref.generation,
 		});
-		const live = registry.isRunning(ref) || external?.handle.isRunning === true;
-		if (ref.status !== "running" && !live) continue;
+		// The session/live checks below are external-only. Native refs keep the
+		// pre-existing running-status behavior, including refs whose captured
+		// session key no longer matches the current session.
+		if (
+			external &&
+			callerSessionKey !== undefined &&
+			ref.sessionKey !== undefined &&
+			ref.sessionKey !== callerSessionKey
+		)
+			continue;
+		const live = external ? registry.isRunning(ref) || external.handle.isRunning === true : registry.isRunning(ref);
+		if (ref.status !== "running" && !(external && live)) continue;
 		if (ref.id === selfId || covered.has(ref.id)) continue;
 		const acceptedAt = staleAccepted.has(ref.id) ? ref.lifecycle?.acceptedAt : undefined;
 		out.push({

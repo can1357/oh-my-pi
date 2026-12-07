@@ -28,6 +28,7 @@ import {
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
 import {
+	forgetAgentArtifactsOwnerForSession,
 	rememberAgentArtifactsOwner,
 	resetAgentOutputOwnersForTests,
 } from "@oh-my-pi/pi-coding-agent/task/runtime/output-owners";
@@ -3563,6 +3564,9 @@ describe("agent output ownership", () => {
 		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-a")).toBe(true);
 		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-b")).toBe(true);
 		expect(ownsAgentOutputPath(path.join(dirB, "ReviewReused.md"), "session-a")).toBe(false);
+		rememberAgentArtifactsOwner(dirA, "session-a", "owner-a");
+		forgetAgentArtifactsOwnerForSession("owner-a");
+		expect(ownsAgentOutputPath(path.join(dirA, "ReviewReused.md"), "session-b")).toBe(true);
 	});
 
 	it("releases retained external artifacts when the live handle retires", async () => {
@@ -3712,13 +3716,25 @@ describe("agent output ownership", () => {
 			deliver: async () => ({ outcome: "injected" }),
 			dispose: async () => {},
 		});
+		registry.register({
+			id: "NativeOther",
+			displayName: "NativeOther",
+			kind: "sub",
+			parentId: "Main",
+			sessionKey: "session-b",
+			status: "running",
+			session: null,
+		});
 		try {
 			const sessionA = Object.assign(session({}, []), {
 				agentRegistry: registry,
 				getRootSessionId: () => "session-a",
 				getSessionId: () => "session-a",
 			});
-			expect(runningAgentsOutsideJobs(sessionA)).toEqual([expect.objectContaining({ id: "StatusA", live: true })]);
+			expect(runningAgentsOutsideJobs(sessionA)).toEqual([
+				expect.objectContaining({ id: "StatusA", live: true }),
+				expect.objectContaining({ id: "NativeOther", live: false }),
+			]);
 		} finally {
 			releaseA();
 			releaseB();

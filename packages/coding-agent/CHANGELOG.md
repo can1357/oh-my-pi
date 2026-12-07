@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a transport-neutral external task runtime API for extension-provided agents, including `task.runtimes`, `task.agentRuntimeOverrides`, `runtime`/`runtimeModel` agent frontmatter, same-session `agent://` / `proc://` control, and the `registerTaskRuntime` extension hook ([#22141](https://github.com/can1357/oh-my-pi/pull/22141) by [@lz37](https://github.com/lz37)).
+
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))

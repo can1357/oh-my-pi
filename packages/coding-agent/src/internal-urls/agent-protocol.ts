@@ -353,10 +353,18 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	);
 }
 
-/** A live/progress fallback is readable only from the caller's root (unknown owner stays readable). */
-function refBelongsToRoot(ref: { sessionKey?: string } | undefined, rootSessionId: string | undefined): boolean {
+/** A live external fallback is readable only from the caller's root; native refs stay unchanged. */
+function refBelongsToRoot(
+	ref: { id: string; sessionKey?: string; generation: number } | undefined,
+	rootSessionId: string | undefined,
+): boolean {
 	if (!ref) return false;
 	if (rootSessionId === undefined) return true;
+	const external = getLiveExternalAgent(ref.id, {
+		sessionKey: ref.sessionKey,
+		refGeneration: ref.generation,
+	});
+	if (!external) return true;
 	return ref.sessionKey === undefined || ref.sessionKey === rootSessionId;
 }
 
