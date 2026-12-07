@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { indirectEval } from "../../src/eval/js/shared/indirect-eval";
 import { JsRuntime, type RuntimeHooks } from "../../src/eval/js/shared/runtime";
 import {
 	bindRunFacade,
@@ -218,6 +219,86 @@ describe("browser run cancellation", () => {
 		delayed.resolve("element");
 		await expect(pending).rejects.toThrow();
 		expect(received).toEqual([]);
+	});
+
+	it("keeps native promises recognizable without exposing a frozen browser constructor to a sibling", async () => {
+		const release = Promise.withResolvers<void>();
+		const work = (async () => "complete")();
+		const browserRun = runFixture().track(async () => {
+			class BrowserSubclass<T> extends Promise<T> {}
+			Object.freeze(Promise);
+			expect(work instanceof Promise).toBe(true);
+			expect(work instanceof BrowserSubclass).toBe(false);
+			await release.promise;
+		});
+		try {
+			expect(Object.isFrozen(Promise)).toBe(false);
+			expect(Promise.resolve(work)).toBe(work);
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
+	});
+
+	it("gives an object that inherits from the global its own Promise during a browser run", async () => {
+		const NativePromise = Promise;
+		class LocalPromise<T> extends NativePromise<T> {}
+		const release = Promise.withResolvers<void>();
+		let insideRun: object = {};
+		const browserRun = runFixture().track(async () => {
+			const own = Promise;
+			insideRun = Object.assign(Object.create(globalThis), { Promise: LocalPromise });
+			expect(Promise).toBe(own);
+			await release.promise;
+		});
+		try {
+			const outsideRun = Object.assign(Object.create(globalThis), { Promise: LocalPromise });
+			expect(Promise).toBe(NativePromise);
+			for (const local of [insideRun, outsideRun]) {
+				expect(Object.getOwnPropertyDescriptor(local, "Promise")?.value).toBe(LocalPromise);
+			}
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
+		expect(Promise).toBe(NativePromise);
+	});
+
+	it("keeps a second browser run on its own Promise while an earlier run that froze and replaced its own is open", async () => {
+		vi.useRealTimers();
+		const NativePromise = Promise;
+		const first = runFixture();
+		const second = runFixture();
+		const firstConstructors = Promise.withResolvers<PromiseConstructor[]>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const firstRun = first.track(async () => {
+			const own = Promise;
+			Object.freeze(Promise);
+			// Guest cells run through indirect eval, where a bare assignment reaches the global's setter.
+			indirectEval("Promise = class Replaced extends Promise {}");
+			firstConstructors.resolve([own, Promise]);
+			await releaseFirst.promise;
+		});
+		const reported = Promise.withResolvers<unknown>();
+		const facade = second.bind({ fail: () => Promise.reject(second.failure) }, reported.resolve);
+		try {
+			const [firstOwn, firstReplaced] = await firstConstructors.promise;
+			expect(firstReplaced).not.toBe(firstOwn);
+			await second.track(async () => {
+				expect([firstOwn, firstReplaced, NativePromise]).not.toContain(Promise);
+				expect(Object.isFrozen(Promise)).toBe(false);
+				void Promise.all([facade.fail()]).catch(reason => {
+					throw reason;
+				});
+				expect(await reported.promise).toBe(second.failure);
+			}, reported.resolve);
+		} finally {
+			releaseFirst.resolve();
+			await firstRun;
+		}
+		expect(first.reports).toEqual([]);
+		expect(Promise).toBe(NativePromise);
+		expect(Object.isFrozen(Promise)).toBe(false);
 	});
 
 	it.each(["all", "race", "allSettled", "any"] as const)(
