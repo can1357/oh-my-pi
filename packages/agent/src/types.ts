@@ -1209,6 +1209,10 @@ export interface AgentTool<
 	 * Rewrites arguments written in a shape the tool reads but does not advertise (another harness's names
 	 * or layout for the same call) into the shape `execute` takes. Runs before validation on every path that
 	 * validates a call; `undefined` validates the arguments as sent.
+	 *
+	 * After a call fails validation, the agent loop may offer back the harness intent it stripped, as `i`.
+	 * The adapter must leave `i` in the result unless `i` holds the call's missing argument, which it then
+	 * moves into that argument; the loop runs the call with `i` only when the adapter consumed it.
 	 */
 	adaptArguments?(args: Record<string, unknown>): AdaptedToolArguments | undefined;
 
