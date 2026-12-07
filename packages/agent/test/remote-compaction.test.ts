@@ -1090,6 +1090,47 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
+	test.each([
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline }) => {
+		const model = v2Model({ id, baseUrl, preferWebsockets: false });
+		const systemPrompt = ["base instructions", " ", "workspace instructions"];
+		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai.streamSimple(model, { systemPrompt, messages }, { apiKey: "test-key", fetch }).result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(v2.instructions).toBeUndefined();
+		if (inline) {
+			expect(main.instructions).toBeUndefined();
+			expect(main.input?.slice(0, 2)).toEqual([
+				{ role: "developer", content: systemPrompt[0] },
+				{ role: "developer", content: systemPrompt[2] },
+			]);
+			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
+		} else {
+			expect(main.instructions).toBe("base instructions\n\nworkspace instructions");
+			expect(v2.input?.[0]).toEqual({
+				type: "message",
+				role: "developer",
+				content: [{ type: "input_text", text: systemPrompt.join("\n\n") }],
+				internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+			});
+		}
+	});
+
 	test("posts a compaction_trigger Responses stream and installs Codex-style replacement history", async () => {
 		const userItem = userInput();
 		const compactionItem = { type: "compaction", encrypted_content: "enc_123" };
