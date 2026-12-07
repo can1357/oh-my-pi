@@ -7,6 +7,7 @@ export * from "./sources/files";
 export * from "./sources/git";
 export * from "./sources/mcp";
 export * from "./sources/models";
+export * from "./sources/secrets";
 export * from "./sources/ssh";
 export * from "./style";
 export * from "./types";

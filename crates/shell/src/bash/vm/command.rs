@@ -5340,8 +5340,9 @@ fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {
 
 /// The environment of a command: exported variables as the vproc sees them
 /// (prefix assignments are in its innermost scope), plus exported
-/// functions as `BASH_FUNC_name%%`. Built per external (and nested shell
-/// or tool call): only the exported entries are read and copied.
+/// functions as `BASH_FUNC_name%%` and `BASH_FUNC_name()` spellings.
+/// Built per external (and nested shell or tool call): only the
+/// exported entries are read and copied.
 fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreError> {
 	let mut pairs: Vec<(BString, BString)> = Vec::new();
 	state::exported(&k.root, cx.store, vp, &mut pairs)?;
@@ -5359,18 +5360,22 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 	}
 	let vars = pairs.len();
 	state::exported_funcs(cx.store, vp, &mut pairs)?;
-	for (name, source) in &mut pairs[vars..] {
+	let funcs = pairs.split_off(vars);
+	for (name, source) in funcs {
 		let body = source
 			.strip_prefix(name.as_slice())
 			.and_then(|s| s.strip_prefix(b" () \n"))
 			.unwrap_or(source.as_slice());
 		let mut value = BString::from("() ");
 		value.extend_from_slice(body);
-		let mut key = BString::from("BASH_FUNC_");
-		key.extend_from_slice(name.as_slice());
-		key.extend_from_slice(b"%%");
-		*name = key;
-		*source = value;
+		let mut prefix = BString::from("BASH_FUNC_");
+		prefix.extend_from_slice(name.as_slice());
+		// Readers differ in which spelling they import, so emit both.
+		for suffix in [b"%%".as_slice(), b"()".as_slice()] {
+			let mut key = prefix.clone();
+			key.extend_from_slice(suffix);
+			pairs.push((key, value.clone()));
+		}
 	}
 	// Prefix assignments of the current command shadow everything else.
 	if let Some(e) = vp

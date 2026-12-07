@@ -3,7 +3,7 @@ import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { transaction } from "../../db";
 import { toUtcIso } from "../../util/datetime";
 import { generateId } from "../../util/ids";
-import { currentEmbeddingModel, embed, embeddingsDisabled } from "../embeddings";
+import { currentEmbeddingModel, EMBEDDING_PROBE_TEXT, embed, embeddingsDisabled } from "../embeddings";
 import { EpisodicGraph } from "../episodic-graph";
 import { countExtractedFactCategories, extractFactCategoriesSafe } from "../extraction";
 import { getMnemopiRuntimeOptions, withMnemopiRuntimeOptions } from "../runtime-options";
@@ -11,7 +11,9 @@ import { storeExtractedFactCategories } from "./consolidate";
 import {
 	authorFilter,
 	type EmbedItem,
+	embeddedTextDigest,
 	insertLiveEmbeddings,
+	recordRefusedEmbeddings,
 	type StagedEmbedding,
 	scheduleEmbedding,
 	vecAvailable,
@@ -303,6 +305,23 @@ function addTemporalAnnotations(beam: BeamMemoryState, memoryId: string, timesta
 	}
 }
 
+/** Budget of the link cleanup slice each write runs; see {@link compactGraphLinks}. */
+const WRITE_LINK_COMPACTION_MS = 20;
+
+/**
+ * Runs a slice of the one-time cleanup that caps links written before ingest limited them (#22061). Bounded by
+ * `budgetMs` so a write never stalls on it; a store whose cleanup finished pays one key lookup.
+ */
+export function compactGraphLinks(beam: BeamMemoryState, budgetMs: number): void {
+	if (!(beam.episodicGraph instanceof EpisodicGraph)) return;
+	try {
+		beam.episodicGraph.compactLinks(budgetMs);
+	} catch (error) {
+		// Maintenance only: a busy store resumes from its cursor on a later write.
+		logger.debug("Mnemopi: link compaction slice failed", { error: String(error) });
+	}
+}
+
 function proactiveLinkingAllowed(beam: BeamMemoryState): boolean {
 	const override = process.env.MNEMOPI_PROACTIVE_LINKING;
 	return override === undefined ? beam.config.proactiveLinking === true : override === "1";
@@ -448,8 +467,10 @@ function sqliteStorageClass(value: unknown): string {
  * it answers we embed the whole corpus under the new model in memory. Only when every
  * batch comes back do we replace the stored vectors (the `memory_embeddings` table, the
  * `episodic_memory.binary_vector` column, and the sqlite-vec `vec_episodes` index) in one
- * transaction, so a rejected batch leaves the old vectors in place. The work runs as a
- * tracked background task on `beam.pendingExtractions`, so `flushExtractions()` drains it.
+ * transaction, so a rejected batch leaves the old vectors in place. An input the provider
+ * refuses on its own does not hold the switch back: it stays unembedded under the new model. The
+ * work runs as a tracked background task on `beam.pendingExtractions`, so `flushExtractions()`
+ * drains it.
  *
  * Runs once per store open; a fresh store (no embeddings) or an already-current
  * store is a no-op. The destructive wipe is skipped whenever it could not be
@@ -481,8 +502,8 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
 			try {
-				const probe = await embed(["mnemopi embedding probe"]);
-				if (probe === null || probe.length !== 1) {
+				const probe = await embed([EMBEDDING_PROBE_TEXT]);
+				if (probe?.length !== 1 || probe[0] === null) {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
 				}
@@ -506,6 +527,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				// per-request cap; a rejected chunk abandons the rebuild and leaves the stored vectors alone.
 				const toEmbed = live.filter(item => item.content.trim() !== "");
 				const staged: StagedEmbedding[] = [];
+				const refused: EmbedItem[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
 					const vectors = await embed(chunk.map(item => item.content));
@@ -519,7 +541,9 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					}
 					chunk.forEach((item, index) => {
 						const vector = vectors[index];
-						if (vector !== undefined) {
+						if (vector === null) {
+							refused.push(item);
+						} else if (vector !== undefined) {
 							staged.push({
 								memoryId: item.memoryId,
 								content: item.content,
@@ -542,6 +566,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 						}
 					}
 					insertLiveEmbeddings(beam.db, staged, active);
+					recordRefusedEmbeddings(beam.db, refused, active);
 				});
 				beam.caches.queryCache?.invalidate();
 
@@ -549,6 +574,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 					from: staleModels.map(row => row.model ?? "(unstamped)"),
 					to: active,
 					count: staged.length,
+					refused: refused.length,
 				});
 			} catch (error) {
 				// A store closed during shutdown lands here; the next open resumes from the stamps.
@@ -571,25 +597,54 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	// `x NOT IN (subquery)` is NULL, never true, when x is NULL and the subquery returns a row, or
 	// when the subquery returns a NULL. It would drop a row with no id before embeddableRows()
 	// reports it, and one active-model vector with no memory_id would hide every missing memory.
-	const missing = embeddableRows(
+	// A text the provider already refused under the active model is not re-sent on every open.
+	const unembedded = embeddableRows(
 		beam.db
 			.query(`
 				SELECT 'working_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId,
 					COALESCE(m.embed_text, m.content) AS content
 				FROM working_memory AS m
 				WHERE m.superseded_by IS NULL
-					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?)
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
 				UNION ALL
 				SELECT 'episodic_memory' AS tableName, CAST(m.rowid AS TEXT) AS rowid, m.id AS memoryId, m.content
 				FROM episodic_memory AS m
 				WHERE m.superseded_by IS NULL
-					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?)
+					AND NOT EXISTS (SELECT 1 FROM memory_embeddings AS e WHERE e.memory_id = m.id AND e.model = ?1)
 			`)
-			.all(active, active) as LiveMemoryRow[],
+			.all(active) as LiveMemoryRow[],
 	);
+	const refusals = liveRefusals(beam, active);
+	const missing =
+		refusals.size === 0
+			? unembedded
+			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
 	rebuild(missing);
+}
+
+/**
+ * The active model's refusals by memory id, after dropping the rows that can no longer apply: another
+ * model's, and those of memories deleted or superseded since. The table holds only refused texts, so
+ * the sweep stays small.
+ */
+function liveRefusals(beam: BeamMemoryState, active: string): Map<string, string> {
+	beam.db
+		.query(`
+			DELETE FROM embedding_refusals
+			WHERE model IS NOT ?1
+				OR (
+					NOT EXISTS (SELECT 1 FROM working_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+					AND NOT EXISTS (SELECT 1 FROM episodic_memory AS m WHERE m.id = memory_id AND m.superseded_by IS NULL)
+				)
+		`)
+		.run(active);
+	const rows = beam.db.query("SELECT memory_id, content_digest FROM embedding_refusals").all() as {
+		memory_id: string;
+		content_digest: string;
+	}[];
+	return new Map(rows.map(row => [row.memory_id, row.content_digest]));
 }
 
 export function remember(beam: BeamMemoryState, content: string, options: StoreRememberOptions = {}): string {
@@ -694,6 +749,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 		Boolean(options.extractEntities ?? options.extract_entities),
 	);
 	trimWorkingMemory(beam);
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	emitEvent(beam, "MEMORY_ADDED", {
 		memoryId,
 		content,
@@ -780,6 +836,7 @@ export function rememberBatch(
 			scheduleFactExtraction(beam, id, item.content);
 		}
 	});
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	return ids;
 }
 

@@ -25,10 +25,14 @@ interface RetainedHost {
 	host: AgyHost;
 	account: string;
 	idle?: NodeJS.Timeout;
+	/** When the host first started waiting with an unresolved turn; bounded by MAX_PENDING_MS. */
+	idleSince?: number;
 }
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+// Abandoned tool boundaries otherwise reschedule retirement forever.
+const MAX_PENDING_MS = 30 * 60_000;
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -74,6 +78,20 @@ async function runStep(
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
 		if (host !== existing) sessions.set(key, host);
+		// Account rotation or a helper stream must not leave the previous account's
+		// ACP process resident for this session; close() kills the process but keeps
+		// the on-disk history forkable for a later restore.
+		for (const [candidate, state] of sessions) {
+			if (
+				candidate !== key &&
+				candidate.startsWith("antigravity-acp:") &&
+				candidate.endsWith(`:${options.sessionId ?? "default"}`) &&
+				state instanceof AgyHost
+			) {
+				sessions.delete(candidate);
+				state.close();
+			}
+		}
 		await host.step(model, context, stepOptions, writer);
 		return;
 	}
@@ -94,6 +112,8 @@ async function runStep(
 	}
 	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host, account };
 	// A rejected overlapping step does not own the host's idle deadline. In
@@ -126,8 +146,14 @@ async function runStep(
  * conversation artifacts; a later result replays the supplied transcript.
  */
 function retireWhenIdle(key: string, entry: RetainedHost): void {
+	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {
 		if (implicitSessions.get(key) !== entry) return;
+		if (entry.host.hasPendingTurn && Date.now() - idleSince < MAX_PENDING_MS) {
+			retireWhenIdle(key, entry);
+			return;
+		}
+		entry.host.close();
 		implicitSessions.delete(key);
 		void entry.host.dispose().catch(error => {
 			logger.warn("Antigravity CLI idle session disposal failed", {

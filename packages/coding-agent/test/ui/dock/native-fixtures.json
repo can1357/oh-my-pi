@@ -478,7 +478,8 @@
 						"k": "icon",
 						"key": "icon",
 						"p": {
-							"name": "corner-down-right"
+							"name": "send",
+							"role": "omp.queue.icon.steering"
 						}
 					},
 					{
@@ -543,7 +544,8 @@
 						"k": "icon",
 						"key": "icon",
 						"p": {
-							"name": "corner-down-right"
+							"name": "clock",
+							"role": "omp.queue.icon.follow-up"
 						}
 					},
 					{
@@ -608,7 +610,8 @@
 						"k": "icon",
 						"key": "icon",
 						"p": {
-							"name": "corner-down-right"
+							"name": "send",
+							"role": "omp.queue.icon.steering"
 						}
 					},
 					{
@@ -1333,6 +1336,7 @@
 		"key": "1wqf036wuz9ox",
 		"p": {
 			"aria": "2 finished agents",
+			"count": 3,
 			"item": "done",
 			"ref": "done",
 			"role": "omp.tray.card",
