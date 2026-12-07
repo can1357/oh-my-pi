@@ -795,6 +795,30 @@ describe("RPC select, input, and dialog requests", () => {
 		expect(dialog.pendingRequests.size).toBe(0);
 	});
 
+	it.each([
+		["explicit undefined", { toolCallId: undefined }, false],
+		["empty string", { toolCallId: "" }, true],
+	] as const)(
+		"approval select handles %s toolCallId consistently with !== undefined",
+		async (_label, dialogOptions, expectedPresent) => {
+			const dialog = dialogHarness();
+			const result = requestRpcApproval(
+				dialog.pendingRequests,
+				dialog.output,
+				{ full: "Allow tool: bash", compact: "Allow tool: bash" },
+				dialogOptions,
+			);
+			expect(Object.hasOwn(dialog.frame(), "toolCallId")).toBe(expectedPresent);
+			if (expectedPresent) {
+				expect(dialog.wire()).toMatchObject({ approval: true, toolCallId: dialogOptions.toolCallId });
+			} else {
+				expect(Object.hasOwn(dialog.wire(), "toolCallId")).toBe(false);
+			}
+			dialog.respond({ value: "Approve" });
+			expect(await result).toBe("once");
+		},
+	);
+
 	it.each([undefined, true, false])("input carries secret=%p on the wire only when given", async secret => {
 		const dialog = dialogHarness();
 		const result = requestRpcInput(

@@ -1185,6 +1185,7 @@ export function requestRpcSelect(
 	title: string,
 	options: ExtensionUISelectItem[],
 	dialogOptions?: ExtensionUIDialogOptions,
+	extra?: { readonly approval?: true; readonly toolCallId?: string },
 ): Promise<string | undefined> {
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const labels = new Array<string>(options.length);
@@ -1214,6 +1215,8 @@ export function requestRpcSelect(
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
 			timeout: dialogOptions?.timeout,
+			...(extra?.approval ? { approval: true } : {}),
+			...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
 		},
 		response => parseValueDialogResponse(response, dialogOptions),
 	);
@@ -1226,22 +1229,13 @@ export async function requestRpcApproval(
 	prompt: ExtensionApprovalPrompt,
 	dialogOptions?: ExtensionApprovalDialogOptions,
 ): Promise<ExtensionApprovalAnswer> {
-	const choice = await requestRpcDialog(
-		pendingRequests,
-		output,
-		dialogOptions,
-		undefined,
-		{
-			method: "select",
-			title: prompt.full,
-			options: approvalChoiceLabels(prompt),
+	return approvalAnswerForChoice(
+		prompt,
+		await requestRpcSelect(pendingRequests, output, prompt.full, approvalChoiceLabels(prompt), dialogOptions, {
 			approval: true,
-			...(dialogOptions?.toolCallId ? { toolCallId: dialogOptions.toolCallId } : {}),
-			...(dialogOptions?.timeout !== undefined ? { timeout: dialogOptions.timeout } : {}),
-		},
-		response => parseValueDialogResponse(response, dialogOptions),
+			toolCallId: dialogOptions?.toolCallId,
+		}),
 	);
-	return approvalAnswerForChoice(prompt, choice);
 }
 
 /** Sends an RPC input request, passing optional secret masking and timeout metadata. */

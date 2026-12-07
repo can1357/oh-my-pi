@@ -944,25 +944,24 @@ export async function buildApprovalPrompt(
 
 /**
  * Show `prompt` to the user: the host's approval dialog when it has one, else a select with the full
- * prompt (RPC, ACP, extension hosts). `signal` closes the prompt. Anything but an explicit approval
- * the prompt offers is `deny`.
+ * prompt (ACP, extension hosts). `options?.signal` closes the prompt. Anything but an explicit
+ * approval the prompt offers is `deny`.
  */
 export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
-	signal?: AbortSignal,
-	toolCallId?: string,
+	options?: ExtensionApprovalDialogOptions,
 ): Promise<ExtensionApprovalAnswer> {
 	if (ui.approve) {
-		const dialogOptions: ExtensionApprovalDialogOptions | undefined =
-			signal || toolCallId !== undefined
-				? { ...(signal ? { signal } : {}), ...(toolCallId !== undefined ? { toolCallId } : {}) }
-				: undefined;
-		return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
+		return acceptedApprovalAnswer(prompt, await ui.approve(prompt, options)) ?? "deny";
 	}
 	return approvalAnswerForChoice(
 		prompt,
-		await ui.select(prompt.full, approvalChoiceLabels(prompt), signal ? { signal } : undefined),
+		await ui.select(
+			prompt.full,
+			approvalChoiceLabels(prompt),
+			options?.signal !== undefined ? { signal: options.signal } : undefined,
+		),
 	);
 }
 
@@ -1163,7 +1162,10 @@ export class ApprovalBroker {
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal, subject.toolCallId), by: "local" });
+			finish({
+				answer: await presentApproval(ui, prompt, { signal: dialog.signal, toolCallId: subject.toolCallId }),
+				by: "local",
+			});
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);
@@ -1224,7 +1226,7 @@ export async function requestApproval(
 	const { broker, signal, sanitizeText, toolCallId } = options;
 	if (!broker) {
 		const answer = ui
-			? await presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal, toolCallId)
+			? await presentApproval(ui, await buildApprovalPrompt(tool, args, options), { signal, toolCallId })
 			: "deny";
 		return { answer, by: "local" };
 	}

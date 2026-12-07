@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC tool-approval `select` requests now include `approval: true` and, when known, `toolCallId` so RPC clients can distinguish tool approvals from ordinary selects and correlate them with `tool_approval_requested` journal entries ([#22046](https://github.com/can1357/oh-my-pi/issues/22046), [#22135](https://github.com/can1357/oh-my-pi/pull/22135) by [@kvnloo](https://github.com/kvnloo)).
+
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
