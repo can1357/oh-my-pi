@@ -30,6 +30,7 @@ import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils"
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 
 /** Tool that keys and names `args.path` like read/write/edit do. */
 function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
@@ -284,11 +285,22 @@ describe("grant choices in the prompt", () => {
 		]);
 	});
 
-	it("shows the arguments of a tool without its own approval details", async () => {
+	it("shows the arguments of a tool without its own approval details, collapsed onto the compact row", async () => {
 		const { ui, prompts } = recordingUi();
 		const tool = { ...pathTool("probe", "write", freshAgentDir()), formatApprovalDetails: undefined };
 		await requestApproval(ui, tool, { repo: "acme/app" }, { broker: null });
+		await requestApproval(ui, tool, { body: "x".repeat(300) }, { broker: null });
 		expect(prompts[0]!.full).toBe('Allow tool: probe\nArguments:\n{\n  "repo": "acme/app"\n}');
+		expect(prompts[0]!.compact).toBe('Allow tool: probe\nArguments: { "repo": "acme/app" }');
+		// A long payload keeps its opening values and marks the cut.
+		expect(prompts[1]!.compact).toMatch(/^Allow tool: probe\nArguments: \{ "body": "x{140,} …$/);
+	});
+
+	it("names the query of a web_search", async () => {
+		const { ui, prompts } = recordingUi();
+		const search = new WebSearchTool({ cwd: freshAgentDir() } as ToolSession);
+		await requestApproval(ui, search, { query: "bun 1.4 release notes" }, { broker: null });
+		expect(prompts[0]!.compact).toBe("Allow tool: web_search\nQuery: bun 1.4 release notes");
 	});
 
 	it("keeps plain Approve/Deny without grants, and denies a grant the prompt never offered", async () => {

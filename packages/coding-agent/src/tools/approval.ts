@@ -804,12 +804,16 @@ function summarizeCompoundCommandDetails(details: readonly string[]): string {
 	return rows.join("\n");
 }
 
+/** Characters of a collapsed argument payload the compact prompt keeps before it ends in `…`. */
+const APPROVAL_SUMMARY_PAYLOAD_CHARS = 160;
+
 /**
  * The details as one row for a prompt that must stay small: each detail's first line, joined
  * by ` · `, ending in `…` when any detail has more lines. A label alone (`Code:`, its body on
- * the following lines) takes the body's first line after it. Compound bash `Command:` segment
- * rows stay on their own lines (with excess leading allowed rows elided so the first prompted
- * segment is visible on mount).
+ * the following lines) takes the body's first line after it; an argument payload
+ * ({@link formatApprovalArguments}) is collapsed onto that row instead, so the compact prompt
+ * still shows its values. Compound bash `Command:` segment rows stay on their own lines (with
+ * excess leading allowed rows elided so the first prompted segment is visible on mount).
  */
 function approvalSummary(details: readonly string[]): string | undefined {
 	if (details.length === 0) return undefined;
@@ -821,8 +825,19 @@ function approvalSummary(details: readonly string[]): string | undefined {
 		const lines = detail.split("\n", 3);
 		const head = lines[0]!.trimEnd();
 		const labelOnly = head.endsWith(":") && lines.length > 1;
+		const body = labelOnly ? lines[1]!.trim() : undefined;
+		if (body === "{" || body === "[") {
+			const payload = detail
+				.slice(lines[0]!.length + 1)
+				.split("\n")
+				.map(line => line.trim())
+				.join(" ");
+			if (payload.length <= APPROVAL_SUMMARY_PAYLOAD_CHARS) return `${head} ${payload}`;
+			omitted = true;
+			return `${head} ${payload.slice(0, APPROVAL_SUMMARY_PAYLOAD_CHARS).trimEnd()}`;
+		}
 		if (lines.length > (labelOnly ? 2 : 1)) omitted = true;
-		return labelOnly ? `${head} ${lines[1]!.trim()}` : head;
+		return labelOnly ? `${head} ${body}` : head;
 	});
 	const row = heads.join(" · ");
 	return omitted ? `${row} …` : row;
