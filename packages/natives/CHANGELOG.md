@@ -28,6 +28,7 @@
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
 - Fixed the bash tool's built-in `grep`, `sed` and `nl` taking a back-reference to a group closed in another alternative of the pattern, such as `\1` in `\(a\)\|\(b\)\1` or in `(a)|(b)\1`: `grep` and `sed` now refuse it with `Invalid back reference`, as GNU grep and sed do, and `nl -bp`, `-hp` and `-fp` refuse such a pattern, as GNU nl does ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar))
+- Fixed background scrolls on iPhone Mirroring moving nothing after a takeover tap, a regression since v19.1.1 ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
