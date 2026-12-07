@@ -5511,6 +5511,14 @@
 				},
 				"timeout": {
 					"type": "integer"
+				},
+				"approval": {
+					"type": "boolean",
+					"description": "True when the select asks for a tool approval rather than a regular user choice."
+				},
+				"toolCallId": {
+					"type": "string",
+					"description": "Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."
 				}
 			},
 			"required": [

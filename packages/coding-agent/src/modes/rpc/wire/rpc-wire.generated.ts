@@ -1392,6 +1392,10 @@ export interface SelectUiRequest {
 	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
 	timeout?: number;
+	/** True when the select asks for a tool approval rather than a regular user choice. */
+	approval?: boolean;
+	/** Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known. */
+	toolCallId?: string;
 }
 
 export interface ConfirmUiRequest {

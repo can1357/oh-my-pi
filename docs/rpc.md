@@ -1375,6 +1375,8 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      list) and `markableCount?: number` (leading options that get a marker;
      trailing ones are actions; absent means every option when
      `selectionMarker` is set). `checkedIndices` is the authoritative checked state.
+     Tool-approval prompts also set `approval: true` and, when known,
+     `toolCallId: string` matching the session's `tool_approval_requested` entry.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support

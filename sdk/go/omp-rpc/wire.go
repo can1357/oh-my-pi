@@ -5930,6 +5930,10 @@ type SelectUiRequest struct {
 	// Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.
 	MarkableCount *int64 `json:"markableCount,omitempty"`
 	Timeout       *int64 `json:"timeout,omitempty"`
+	// True when the select asks for a tool approval rather than a regular user choice.
+	Approval *bool `json:"approval,omitempty"`
+	// Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known.
+	ToolCallID *string `json:"toolCallId,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -5950,6 +5954,8 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("checkedIndices", &out.CheckedIndices)
 	d.optional("markableCount", &out.MarkableCount)
 	d.optional("timeout", &out.Timeout)
+	d.optional("approval", &out.Approval)
+	d.optional("toolCallId", &out.ToolCallID)
 	if d.err != nil {
 		return d.err
 	}

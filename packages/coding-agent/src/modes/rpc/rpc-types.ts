@@ -858,6 +858,10 @@ export type RpcExtensionUIRequest =
 			/** Leading options that get a marker; trailing ones are actions. */
 			markableCount?: number;
 			timeout?: number;
+			/** True when the select asks for a tool approval rather than a regular user choice. */
+			approval?: boolean;
+			/** Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known. */
+			toolCallId?: string;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }
 	| {

@@ -289,6 +289,12 @@ export interface ExtensionUIDialogOptions {
 	acceptImages?: boolean;
 }
 
+/** Dialog options for `ExtensionUIContext.approve()`. */
+export interface ExtensionApprovalDialogOptions extends ExtensionUIDialogOptions {
+	/** Tool call awaiting approval when known, matching `tool_approval_requested`. */
+	toolCallId?: string;
+}
+
 /** Raw terminal input listener for extensions. */
 export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
 
@@ -464,7 +470,7 @@ export interface ExtensionUIContext {
 	 */
 	approve?(
 		prompt: ExtensionApprovalPrompt,
-		dialogOptions?: ExtensionUIDialogOptions,
+		dialogOptions?: ExtensionApprovalDialogOptions,
 	): Promise<ExtensionApprovalAnswer>;
 
 	/** Show a notification to the user. */

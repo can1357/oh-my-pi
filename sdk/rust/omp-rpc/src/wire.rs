@@ -4704,6 +4704,12 @@ pub struct SelectUiRequest {
 	pub markable_count: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
+	/// True when the select asks for a tool approval rather than a regular user choice.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub approval: Option<bool>,
+	/// Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known.
+	#[serde(rename = "toolCallId", default, skip_serializing_if = "Option::is_none")]
+	pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1617,6 +1617,10 @@ class SelectUiRequest:
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     timeout: int | None = None
+    approval: bool | None = None
+    """True when the select asks for a tool approval rather than a regular user choice."""
+    tool_call_id: str | None = None
+    """Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1752,6 +1756,10 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     timeout: int | None = None
+    approval: bool | None = None
+    """True when the select asks for a tool approval rather than a regular user choice."""
+    tool_call_id: str | None = None
+    """Tool call awaiting approval, matching the session's `tool_approval_requested` entry when known."""
     message: str | None = None
     placeholder: str | None = None
     secret: bool | None = None
@@ -3209,6 +3217,8 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         timeout=optional(payload, "timeout", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
     )
 
 
@@ -3361,6 +3371,8 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         timeout=optional(payload, "timeout", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
         secret=optional(payload, "secret", decode_bool, path),

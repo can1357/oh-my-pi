@@ -22,6 +22,7 @@ import * as path from "node:path";
 import type { Settings } from "../config/settings";
 import type {
 	ExtensionApprovalAnswer,
+	ExtensionApprovalDialogOptions,
 	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionUIContext,
@@ -950,10 +951,19 @@ export async function presentApproval(
 	ui: Pick<ExtensionUIContext, "select" | "approve">,
 	prompt: ExtensionApprovalPrompt,
 	signal?: AbortSignal,
+	toolCallId?: string,
 ): Promise<ExtensionApprovalAnswer> {
-	const dialogOptions = signal ? { signal } : undefined;
-	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), dialogOptions));
+	if (ui.approve) {
+		const dialogOptions: ExtensionApprovalDialogOptions | undefined =
+			signal || toolCallId !== undefined
+				? { ...(signal ? { signal } : {}), ...(toolCallId !== undefined ? { toolCallId } : {}) }
+				: undefined;
+		return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? "deny";
+	}
+	return approvalAnswerForChoice(
+		prompt,
+		await ui.select(prompt.full, approvalChoiceLabels(prompt), signal ? { signal } : undefined),
+	);
 }
 
 /**
@@ -1153,7 +1163,7 @@ export class ApprovalBroker {
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
 			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+			finish({ answer: await presentApproval(ui, prompt, dialog.signal, subject.toolCallId), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);
@@ -1207,12 +1217,15 @@ export async function requestApproval(
 		grants?: boolean;
 		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
+		toolCallId?: string;
 		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;
 	},
 ): Promise<ApprovalOutcome> {
-	const { broker, signal, sanitizeText } = options;
+	const { broker, signal, sanitizeText, toolCallId } = options;
 	if (!broker) {
-		const answer = ui ? await presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal) : "deny";
+		const answer = ui
+			? await presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal, toolCallId)
+			: "deny";
 		return { answer, by: "local" };
 	}
 	return broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {

@@ -246,4 +246,14 @@ describe("ApprovalBroker", () => {
 		expect(broker.resolve("c", "once")).toBe(false);
 		expect(broker.list()).toEqual([]);
 	});
+
+	it("forwards the subject's toolCallId to ui.approve so hosts can correlate with tool_approval_requested", async () => {
+		const broker = newBroker();
+		const { ui, opened, answer } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("corr"), answerable: true });
+		await opened;
+		answer.resolve("once");
+		expect(await outcome).toEqual({ answer: "once", by: "local" });
+		expect(ui.approve).toHaveBeenCalledWith(prompt, expect.objectContaining({ toolCallId: "call-corr" }));
+	});
 });
