@@ -121,6 +121,15 @@ describe("monitor create", () => {
 		});
 	});
 
+	it("names the missing webhook when only an Exa key is configured", async () => {
+		process.env.EXA_API_KEY = "exa-key";
+		const harness = setup(() => Response.json({}));
+		await expect(harness.run({ op: "create", query: "Bun releases" })).rejects.toThrow(
+			"Only an Exa key is configured, and Exa monitors require a public HTTPS `webhook_url`.",
+		);
+		expect(harness.fetch).not.toHaveBeenCalled();
+	});
+
 	it("refuses an Exa monitor without a webhook before calling the API", async () => {
 		process.env.EXA_API_KEY = "exa-key";
 		const harness = setup(() => Response.json({}));
@@ -223,7 +232,7 @@ describe("monitor events", () => {
 		expect(details.events?.[1]).toMatchObject({ id: "chk-same", links: [] });
 	});
 
-	it("reports every changed Firecrawl page of a check, past the first batch of page results", async () => {
+	it("reports a check's changed Firecrawl pages up to the per-check cap and counts the rest", async () => {
 		process.env.FIRECRAWL_API_KEY = "fc-key";
 		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
 		const pages = [
@@ -252,11 +261,36 @@ describe("monitor events", () => {
 		});
 		const { details } = await harness.run({ op: "events", id: monitorId });
 		const event = details.events?.[0];
-		expect(event?.text).toBe("1 new, 101 changed");
+		expect(event?.text).toBe("1 new, 101 changed\n\n2 more pages not shown.");
 		expect(event?.links.map(link => link.url)).toEqual([
 			"https://example.com/new",
-			...Array.from({ length: 101 }, (_, i) => `https://example.com/changed-${i}`),
+			...Array.from({ length: 99 }, (_, i) => `https://example.com/changed-${i}`),
 		]);
+	});
+
+	it("stops following Firecrawl page cursors that cycle", async () => {
+		process.env.FIRECRAWL_API_KEY = "fc-key";
+		const monitorId = "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f";
+		const harness = setup(url => {
+			if (url.pathname.endsWith("/checks")) {
+				return Response.json({
+					success: true,
+					data: [{ id: "chk-1", status: "running", summary: { changed: 50 } }],
+				});
+			}
+			// A running check whose cursor alternates between two pages (A -> B -> A).
+			const skip = url.searchParams.get("skip") === "1" ? "0" : "1";
+			const next = new URL(url);
+			next.searchParams.set("skip", skip);
+			return Response.json({
+				success: true,
+				next: next.toString(),
+				data: { pages: [{ url: `https://example.com/p${skip}`, status: "changed" }] },
+			});
+		});
+		const { details } = await harness.run({ op: "events", id: monitorId });
+		expect(harness.calls().length).toBeLessThanOrEqual(4);
+		expect(details.events?.[0]?.text).toContain("more pages not shown.");
 	});
 
 	it("returns Exa runs with their results", async () => {
@@ -333,6 +367,18 @@ describe("monitor delete and list", () => {
 		expect(details.monitors?.map(monitor => monitor.id)).toEqual(["monitor_abc"]);
 		expect(details.errors).toEqual(["exa: exa monitor API error (401): invalid key"]);
 		expect(text).toContain("Failed: exa");
+	});
+
+	it("tells how to page a provider that has more monitors when listing all providers", async () => {
+		process.env.PARALLEL_API_KEY = "par-key";
+		process.env.EXA_API_KEY = "exa-key";
+		const harness = setup(url =>
+			url.hostname === "api.parallel.ai"
+				? Response.json({ monitors: [parallelMonitor], next_cursor: "par-2" })
+				: Response.json({ data: [], hasMore: false, nextCursor: null }),
+		);
+		const { text } = await harness.run({ op: "list" });
+		expect(text).toContain('parallel has more: pass provider "parallel" and cursor "par-2".');
 	});
 });
 

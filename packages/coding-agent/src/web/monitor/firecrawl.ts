@@ -21,6 +21,10 @@ import {
 const DIFF_CHARS_PER_PAGE = 1_200;
 /** Largest page-result batch `GET /monitor/{id}/checks/{checkId}` returns per request. */
 const PAGE_RESULTS_LIMIT = 100;
+/** Changed pages reported per check; the rest are counted, not fetched. */
+const MAX_PAGES_PER_CHECK = 100;
+/** Diff text across one `events` result, so a busy crawl monitor cannot flood the context. */
+const MAX_DIFF_CHARS_TOTAL = 20_000;
 const CHANGE_KEYS = ["new", "changed", "removed", "error"] as const;
 
 function headers(ctx: MonitorRequestContext): Record<string, string> {
@@ -89,26 +93,28 @@ function changeCounts(summary: Record<string, unknown> | null): { status: string
 	return counts;
 }
 
-/** Every page result of a check with `status`, following `next` past one batch. */
+/** Page results of a check with `status`, following `next` until `budget` pages or a repeated cursor. */
 async function checkPages(
 	checkUrl: string,
 	status: string,
+	budget: number,
 	ctx: MonitorRequestContext,
 ): Promise<Record<string, unknown>[]> {
 	const first = new URL(checkUrl);
 	first.searchParams.set("status", status);
-	first.searchParams.set("limit", String(PAGE_RESULTS_LIMIT));
+	first.searchParams.set("limit", String(Math.min(PAGE_RESULTS_LIMIT, budget)));
 	const pages: Record<string, unknown>[] = [];
+	// A running check's cursor can point back at an earlier page until more pages land.
+	const seen = new Set<string>();
 	let next: string | undefined = first.toString();
-	while (next) {
+	while (next && !seen.has(next) && pages.length < budget) {
+		seen.add(next);
 		const payload = asRecord(await monitorRequest("firecrawl", ctx, "GET", next, headers(ctx)));
 		const data = asRecord(payload?.data);
 		pages.push(...records(data?.pages));
-		const following = str(payload?.next) ?? str(data?.next);
-		// A running check's cursor can point back at itself until more pages land.
-		next = following === next ? undefined : following;
+		next = str(payload?.next) ?? str(data?.next);
 	}
-	return pages;
+	return pages.slice(0, budget);
 }
 
 function pageEvent(page: Record<string, unknown>): { link: MonitorLink; diff?: string } | undefined {
@@ -166,35 +172,44 @@ export const firecrawlMonitorBackend: MonitorBackend = {
 		url.searchParams.set("offset", String(offset));
 		const payload = asRecord(await monitorRequest("firecrawl", ctx, "GET", url.toString(), headers(ctx)));
 		const checks = records(payload?.data);
-		const items = await Promise.all(
-			checks.map(async (check): Promise<MonitorEvent> => {
-				const checkId = str(check.id) ?? "";
-				const counts = changeCounts(asRecord(check.summary));
-				const event: MonitorEvent = {
-					id: checkId,
-					date: str(check.finishedAt) ?? str(check.startedAt) ?? str(check.scheduledFor),
-					status: str(check.status),
-					text:
-						str(check.error) ??
-						(counts.length ? counts.map(({ status, count }) => `${count} ${status}`).join(", ") : undefined),
-					links: [],
-				};
-				if (!counts.length || !checkId) return event;
-				// Only checks that found something are worth more calls, and only for the statuses they counted:
-				// `same` pages would use up the page batches.
-				const checkUrl = `${base}/${encodeURIComponent(checkId)}`;
-				const pagesByStatus = await Promise.all(counts.map(({ status }) => checkPages(checkUrl, status, ctx)));
-				const diffs: string[] = [];
-				for (const page of pagesByStatus.flat()) {
+		const items: MonitorEvent[] = [];
+		let diffBudget = MAX_DIFF_CHARS_TOTAL;
+		// Sequential on purpose: one tool call must not fan out into hundreds of concurrent requests.
+		for (const check of checks) {
+			const checkId = str(check.id) ?? "";
+			const counts = changeCounts(asRecord(check.summary));
+			const event: MonitorEvent = {
+				id: checkId,
+				date: str(check.finishedAt) ?? str(check.startedAt) ?? str(check.scheduledFor),
+				status: str(check.status),
+				text:
+					str(check.error) ??
+					(counts.length ? counts.map(({ status, count }) => `${count} ${status}`).join(", ") : undefined),
+				links: [],
+			};
+			items.push(event);
+			if (!counts.length || !checkId) continue;
+			// Only checks that found something are worth more calls, and only for the statuses they counted:
+			// `same` pages would use up the page batches.
+			const checkUrl = `${base}/${encodeURIComponent(checkId)}`;
+			const diffs: string[] = [];
+			for (const { status } of counts) {
+				const budget = MAX_PAGES_PER_CHECK - event.links.length;
+				if (budget <= 0) break;
+				for (const page of await checkPages(checkUrl, status, budget, ctx)) {
 					const changed = pageEvent(page);
 					if (!changed) continue;
 					event.links.push(changed.link);
-					if (changed.diff) diffs.push(`${changed.link.url}\n${changed.diff}`);
+					if (changed.diff && changed.diff.length <= diffBudget) {
+						diffBudget -= changed.diff.length;
+						diffs.push(`${changed.link.url}\n${changed.diff}`);
+					}
 				}
-				if (diffs.length) event.text = [event.text, ...diffs].filter(Boolean).join("\n\n");
-				return event;
-			}),
-		);
+			}
+			const total = counts.reduce((sum, { count }) => sum + count, 0);
+			if (total > event.links.length) diffs.push(`${total - event.links.length} more pages not shown.`);
+			if (diffs.length) event.text = [event.text, ...diffs].filter(Boolean).join("\n\n");
+		}
 		return { items, nextCursor: checks.length === page.limit ? String(offset + page.limit) : undefined };
 	},
 

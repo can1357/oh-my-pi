@@ -125,7 +125,13 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 						? ["firecrawl"]
 						: ["parallel", "firecrawl", ...(params.webhook_url ? (["exa"] as const) : [])];
 				const provider = candidates.find(candidate => keys[candidate]);
-				if (!provider) throw new ToolError(`No API key is configured for ${candidates.join(" or ")} monitors.`);
+				if (!provider) {
+					throw new ToolError(
+						keys.exa && !params.provider && !params.urls?.length
+							? "Only an Exa key is configured, and Exa monitors require a public HTTPS `webhook_url`."
+							: `No API key is configured for ${candidates.join(" or ")} monitors.`,
+					);
+				}
 				let frequency: MonitorFrequency;
 				try {
 					frequency = parseMonitorFrequency(params.frequency);
@@ -167,20 +173,27 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 				const monitors: MonitorSummary[] = [];
 				const errors: string[] = [];
 				let nextCursor: string | undefined;
+				const more: string[] = [];
 				results.forEach((result, index) => {
+					const provider = providers[index]!;
 					if (result.status === "fulfilled") {
 						monitors.push(...result.value.items);
 						if (params.provider) nextCursor = result.value.nextCursor;
+						else if (result.value.nextCursor) {
+							more.push(
+								`${provider} has more: pass provider "${provider}" and cursor "${result.value.nextCursor}".`,
+							);
+						}
 					} else {
 						const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
-						errors.push(`${providers[index]}: ${reason}`);
+						errors.push(`${provider}: ${reason}`);
 					}
 				});
 				if (params.provider && errors.length) throw new ToolError(errors[0]!);
 				const body = monitors.length
 					? monitors.map(formatMonitor).join("\n")
 					: `No monitors on ${providers.join(", ")}.`;
-				const text = errors.length ? `${body}\n\nFailed: ${errors.join("; ")}` : body;
+				const text = [body, ...more, ...(errors.length ? [`Failed: ${errors.join("; ")}`] : [])].join("\n\n");
 				return {
 					content: [{ type: "text", text: withCursor(text, nextCursor) }],
 					details: { op: "list", provider: params.provider, monitors, nextCursor, errors },

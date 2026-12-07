@@ -41,8 +41,8 @@
    - Parallel: `event_stream` monitor on `query`, `lite` processor, `frequency` passed through.
    - Firecrawl: `scrape` target for `urls`, else a `search` target for `query` with a search window that covers one interval. The schedule becomes a UTC cron, and cron steps restart every day and month, so only `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, `12h`, `1d` and `1w` repeat at an even interval; other values are rejected before the API call.
    - Exa: scheduled search on `query` with an `interval` trigger. The webhook secret Exa returns is not shown.
-- `list`: all configured providers unless `provider` is set; a failing provider is reported next to the others' results. `cursor` applies only with `provider`.
-- `events`: newest first. Parallel returns one item per detected change with its citations; Firecrawl one item per check, with changed/new/removed pages, judge reasons and diff excerpts; Exa one item per run with its results.
+- `list`: all configured providers unless `provider` is set; a failing provider is reported next to the others' results. `cursor` applies only with `provider`; a provider with more monitors than `limit` gets a line naming the `provider` and `cursor` to page it.
+- `events`: newest first. Parallel returns one item per detected change with its citations; Firecrawl one item per check, with changed/new/removed pages, judge reasons and diff excerpts (checks are read one at a time, at most 100 pages per check and 20,000 diff characters per call; the rest are counted); Exa one item per run with its results.
 - `delete`: provider is inferred from the id (Parallel `monitor_…`, Firecrawl UUIDs, Exa 26-character ids). Parallel has no delete, so the monitor is cancelled, which is permanent.
 
 ## Outputs
