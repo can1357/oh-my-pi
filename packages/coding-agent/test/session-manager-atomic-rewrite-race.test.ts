@@ -488,6 +488,24 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	it("does not recreate a journal deleted together with its directory, as `/delete` removes a parent's subagent journals", async () => {
+		using tempDir = TempDir.createSync("@omp-session-tree-removed-");
+		// A subagent journal lives in its parent session's artifacts directory, which a session delete removes whole.
+		const dir = path.join(tempDir.path(), "deleted-parent-artifacts");
+		const { file } = await createSession(dir);
+		const ours = await openFile(file, dir);
+		const { notices, errors } = watch(ours);
+		ours.appendMessage(userTurn("our turn before the delete"));
+
+		await fs.rm(dir, { recursive: true });
+		ours.appendMessage(userTurn("our turn after the delete"));
+		await ours.close();
+
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(notices).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
 	/** Reports session `ownedElsewhere` as held by another live process. */
 	class OwnedElsewhereStorage extends FileSessionStorage {
 		constructor(readonly ownedElsewhere: string) {
