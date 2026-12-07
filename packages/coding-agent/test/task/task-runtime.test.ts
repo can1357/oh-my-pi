@@ -3319,6 +3319,28 @@ describe("task tool external identity", () => {
 		}
 	});
 
+	it("fails closed when external selection appears after the task id was allocated", async () => {
+		let spawned = false;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: () => {
+					spawned = true;
+				},
+			}),
+			"ext",
+		);
+		await expect(
+			runStructuredSubagent({
+				session: session(),
+				invocationKind: "task",
+				assignment: "Runtime changed after publication.",
+				agent: "remote",
+				identity: { id: "PublishedId" },
+			}),
+		).rejects.toThrow(/runtime changed to external after task identity/);
+		expect(spawned).toBe(false);
+	});
+
 	it("publishes one id when an existing job owns the base name", async () => {
 		const manager = new AsyncJobManager({ maxRunningJobs: 3, onJobComplete: () => {} });
 		const dummyGate = Promise.withResolvers<void>();

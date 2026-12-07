@@ -1230,6 +1230,12 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		if (externalReservation) {
 			id = externalReservation.id;
 		} else if (policy.external) {
+			if (request.identity?.id !== undefined) {
+				throw new StructuredSubagentError(
+					"preflight",
+					`Task runtime changed to external after task identity "${id}" was allocated; retry the task call.`,
+				);
+			}
 			externalReservation = reserveExternalAgentId(id);
 			id = externalReservation.id;
 		}
