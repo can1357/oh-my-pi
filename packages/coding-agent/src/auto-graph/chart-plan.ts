@@ -35,7 +35,8 @@ export type Rivals = "rows" | "columns";
  * - `heatmap`: a matrix of same-unit values.
  * - `multiples`: measures in different units, each scaled on its own; transposed when each row is its own metric.
  * - `scorecard`: named rivals by mixed-unit measures, with each cell's figure above a bar scaled within its column.
- * - `share`: parts of a whole in one bar: percentages summing to 100, or counts splitting one total (items by status).
+ * - `share`: a few parts of one whole in a single bar (items by status).
+ * - `treemap`: many parts of one whole as tiles whose area shows each part's share (disk usage by location).
  * - `diverging`: signed changes around zero.
  * - `scatter`: two continuous measures per item.
  * - `change`: metrics in different units against a baseline column (before/after), as factors.
@@ -74,6 +75,7 @@ export type ChartKind =
 	| "multiples"
 	| "scorecard"
 	| "share"
+	| "treemap"
 	| "diverging"
 	| "scatter"
 	| "change"
@@ -925,7 +927,8 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	// build up as the amounts: a waterfall prints each step's share itself.
 	const flowing =
 		rows.length > MAX_SHARE_PARTS ? measures.map(column => amountBehind(table, column) ?? column) : measures;
-	const flow = guessFlow(table, label, flowing);
+	const share = !order || rows.length < MIN_LINE_ROWS ? shareColumn(table, label, measures) : undefined;
+	const flow = guessFlow(table, label, flowing, share !== undefined);
 	if (flow)
 		return {
 			...plan(flow.kind, [flow.column]),
@@ -981,17 +984,7 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		);
 		if (delta) return plan("diverging", [delta]);
 	}
-	const share = measures.find(column => column.dim === "percent" && !column.scores);
-	if (
-		share &&
-		rows.length <= MAX_SHARE_SEGMENTS &&
-		(measures.length === 1 || (measures.length === 2 && dims.size === 2))
-	) {
-		const values = columnValues(share, rows);
-		const sum = values.reduce((total, value) => total + value, 0);
-		if (values.every(value => value >= 0) && sum >= 97 && sum <= 103) return plan("share", [share]);
-	}
-	if (measures.length === 1 && splitsTotal(table, label, measures[0]!)) return plan("share", measures);
+	if (share) return plan(rows.length > MAX_SHARE_PARTS ? "treemap" : "share", [share]);
 	if (dotsFit(measures, rows)) return plan("dots", measures);
 	if (dims.size === 1 && measures.length >= 4 && rows.length >= 3)
 		return { ...plan("heatmap", measures), shading: guessShading(measures, rows) };
@@ -1011,11 +1004,45 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 /** Label headers saying each row is a metric of its own (`Metric`, `Stat`, `Measure`). */
 const METRIC_HEADER = /^(?:metrics?|measures?|stats?|statistics?|quantit(?:y|ies))$/i;
 
-/** Most parts a count column may split its total into and still draw as one bar. */
+/** Most parts one share bar keeps legible; beyond this a treemap gives the parts room. */
 const MAX_SHARE_PARTS = 6;
 
-/** Most segments one share bar keeps legible; more parts read as bars (a planner's `share` pick included). */
-export const MAX_SHARE_SEGMENTS = 10;
+/** Most tiles that still compare at a glance. */
+const MAX_TREEMAP_PARTS = 40;
+
+/** Whether a row collects all unlisted parts of a whole. */
+export function isRemainder(name: string): boolean {
+	return /^(?:rest|others?|remainder|remaining|everything else|all others?)(?:\s*\([^)]*\))?$/i.test(name.trim());
+}
+
+/** The measure whose rows divide one whole: written shares near 100%, or amounts with evidence they add up. */
+function shareColumn(
+	table: TableAnalysis,
+	label: TableColumn | undefined,
+	measures: readonly TableColumn[],
+): TableColumn | undefined {
+	const { rows } = table;
+	if (rows.length < 3 || rows.length > MAX_TREEMAP_PARTS) return undefined;
+	const [first, second] = measures;
+	if (!first || (second && (measures.length > 2 || first.dim === second.dim))) return undefined;
+	const share = measures.find(column => column.dim === "percent" && !column.scores);
+	if (share) {
+		let positive = 0;
+		let sum = 0;
+		for (const row of rows) {
+			const value = plainValue(share, row)?.value ?? -1;
+			if (value < 0) return undefined;
+			if (value > 0) positive++;
+			sum += value;
+		}
+		if (sum >= 97 && sum <= 103 && positive >= 2) {
+			if (rows.length <= MAX_SHARE_PARTS) return share;
+			const amount = amountBehind(table, share) ?? (share === first ? second : first);
+			return amount && matchesShare(amount, share, rows) ? amount : share;
+		}
+	}
+	return !second && splitsTotal(table, label, first) ? first : undefined;
+}
 
 /**
  * The amount column a share column restates (`Lines of Rust` behind `Share`, dropped from the measures in
@@ -1026,6 +1053,38 @@ function amountBehind(table: TableAnalysis, share: TableColumn): TableColumn | u
 	return table.columns.find(
 		column => column.restates === share.index && column.dim !== undefined && FLOW_DIMS[column.dim],
 	);
+}
+
+/** A non-rate measure that can make up parts of a whole. */
+function partAmount(column: TableColumn): boolean {
+	const { dim } = column;
+	return (
+		(dim === "count" || dim === "bytes" || dim === "currency") &&
+		!column.scores &&
+		!column.mixed &&
+		!PER_UNIT.test(column.header)
+	);
+}
+
+/** `amount` gives the original figures for `share`, even where coarse rounding leaves both measures in the table. */
+function matchesShare(amount: TableColumn, share: TableColumn, rows: readonly number[]): boolean {
+	if (!partAmount(amount)) return false;
+	let positive = 0;
+	let total = 0;
+	for (const row of rows) {
+		const cell = plainValue(amount, row);
+		if (!cell || cell.value < 0) return false;
+		if (cell.value > 0) positive++;
+		total += cell.value;
+	}
+	if (positive < 2 || !Number.isFinite(total)) return false;
+	return rows.every(row => {
+		const cell = plainValue(amount, row)!;
+		const percent = plainValue(share, row)!;
+		const expected = (cell.value / total) * 100;
+		const slack = writtenSlack(percent) + (writtenSlack(cell) / total) * 100;
+		return Math.abs(expected - percent.value) <= slack + 1e-9;
+	});
 }
 
 /** Relative slack between a total row and its parts' sum where either is written as an estimate (`~3900`). */
@@ -1039,32 +1098,43 @@ const BUCKET_HEADER =
 	/^(?:status|state|verdict|outcome|result|severity|priority|bucket|cohort|category|class|type|kind|tier|level|grade|cause|reason|disposition|resolution)$/i;
 
 /**
- * Whether `column`'s counts split one total among its rows, so their shares of
- * it are the point (`ported 248 | redesigned 125 | … | missing 786`): 3 to
- * {@link MAX_SHARE_PARTS} rows of whole counts, and either a total row the
- * counts add up to (exactly, or within {@link APPROX_SUM} where one is written
- * `~`), or a label header naming buckets ({@link BUCKET_HEADER}, or none)
- * beside a count header ({@link COUNT_HEADER}, or none).
+ * Whether `column`'s rows are amounts splitting one total: a total they match,
+ * counts classified into buckets, or amounts listed as parts or with a remainder.
+ * Independent values such as prices do not form a whole just because they can be added.
  */
 function splitsTotal(table: TableAnalysis, label: TableColumn | undefined, column: TableColumn): boolean {
 	const { rows } = table;
-	if (label?.role !== "label" || column.dim !== "count" || column.unit || column.scores) return false;
-	if (rows.length < 3 || rows.length > MAX_SHARE_PARTS) return false;
-	const values = columnValues(column, rows);
-	if (values.length !== rows.length || values.some(value => value < 0 || !Number.isInteger(value))) return false;
-	if (values.filter(value => value > 0).length < 2) return false;
-	const sum = values.reduce((total, value) => total + value, 0);
-	const approx = rows.some(row => {
-		const cell = column.cells[row];
-		return isNumber(cell) && cell.approx;
-	});
-	const totalled = table.totals.some(row => {
-		const cell = column.cells[row];
-		return isNumber(cell) && Math.abs(cell.value - sum) <= (approx || cell.approx ? APPROX_SUM * sum : 0.5);
-	});
+	if (label?.role !== "label" || !partAmount(column)) return false;
+	const cells: NumberCell[] = [];
+	let positive = 0;
+	let sum = 0;
+	for (const row of rows) {
+		const cell = plainValue(column, row);
+		if (!cell || cell.value < 0) return false;
+		if (cell.value > 0) positive++;
+		sum += cell.value;
+		cells.push(cell);
+	}
+	if (positive < 2 || !Number.isFinite(sum)) return false;
+	const names = rows.map(row => label.cells[row]!.text);
+	if (names.some(name => TOTAL_NAME.test(name)) || nested(cells, names)) return false;
+	for (const row of table.totals) {
+		if (!TOTAL_NAME.test(label.cells[row]!.text)) continue;
+		const total = plainValue(column, row);
+		if (total)
+			return (
+				addsUp(cells, total) ||
+				((total.approx || cells.some(cell => cell.approx)) && Math.abs(total.value - sum) <= APPROX_SUM * sum)
+			);
+	}
+	if (column.dim === "count" && !column.unit && (!column.header || COUNT_HEADER.test(column.header)))
+		return (
+			(!label.header || BUCKET_HEADER.test(label.header) || names.some(isRemainder)) &&
+			cells.every(cell => Number.isInteger(cell.value))
+		);
 	return (
-		totalled ||
-		((!label.header || BUCKET_HEADER.test(label.header)) && (!column.header || COUNT_HEADER.test(column.header)))
+		(column.dim !== "count" || buildsUp(column) || column.unit !== "") &&
+		(PART_HEADER.test(label.header) || BUCKET_HEADER.test(label.header) || names.some(isRemainder))
 	);
 }
 
@@ -1124,6 +1194,7 @@ function guessFlow(
 	table: TableAnalysis,
 	label: TableColumn | undefined,
 	measures: readonly TableColumn[],
+	hasShare: boolean,
 ): Flow | undefined {
 	const { rows } = table;
 	if (label?.role !== "label" || rows.length < 3) return undefined;
@@ -1189,6 +1260,8 @@ function guessFlow(
 	}
 	// Amounts that build up: money, sizes, and counts of a quantity (tokens, lines), not of things (issues, PRs).
 	if (!buildsUp(column)) return undefined;
+	// A ranked breakdown is not a sequence of steps unless something actually orders it.
+	if (hasShare && !capped && !running && !STEP_HEADER.test(label.header)) return undefined;
 	// Listed parts alone (`Bucket | Amount`) in descending order (one rise in eight steps allowed) are a
 	// ranking: bars read it.
 	const rises = values.filter((value, at) => at > 0 && value > values[at - 1]!).length;
@@ -1563,7 +1636,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	// Steps of a timeline or waterfall keep table order: regrouping would reorder the run.
 	const flowing = plan.kind === "timeline" || plan.kind === "waterfall";
 	const group =
-		plan.kind === "line" || flowing || plan.transpose || !namers.some(column => column !== grouper)
+		plan.kind === "line" ||
+		plan.kind === "treemap" ||
+		flowing ||
+		plan.transpose ||
+		!namers.some(column => column !== grouper)
 			? undefined
 			: grouper;
 	// Each row against its own target; without a target column (or two rows reaching it) the measure draws as bars.
@@ -1642,7 +1719,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const skipped =
 		rows === listed ? undefined : `Not plotted: ${nameRows(namers, undefined, unplotted).names.join(", ")}`;
 	// Names nest by their leading part where the chart lists rows down a label column.
-	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "scatter";
+	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "scatter" && plan.kind !== "treemap";
 	const naming = nameRows(namers, group, rows, nest);
 
 	let categories: readonly string[];
@@ -1799,7 +1876,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		(plan.normalize ?? (series.length >= 2 && Math.max(...totals) >= MIX_SPREAD * Math.min(...totals)));
 	if (shares) series = asShares(series);
 	// A share or a delta reads one series (a delta the first going negative); the rest would overdraw it.
-	if (kind === "share") series = series.slice(0, 1);
+	if ((kind === "share" || kind === "treemap") && series.length > 1) series = series.slice(0, 1);
 	if (kind === "diverging")
 		series = [series.find(entry => entry.points.some(point => point && point.value < 0)) ?? series[0]!];
 	const wholeColumn = plan.whole === undefined ? undefined : table.columns[plan.whole];
@@ -1836,6 +1913,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		kind !== "paired" &&
 		kind !== "stat" &&
 		kind !== "share" &&
+		kind !== "treemap" &&
 		kind !== "stacked" &&
 		kind !== "timeline" &&
 		kind !== "waterfall" &&
@@ -3393,7 +3471,7 @@ function chartFacts(spec: ChartSpec): Fact[] {
 		facts.push(...histogramFacts(spec));
 	} else if (spec.kind === "butterfly" && series.length === 2) {
 		facts.push(...butterflyFacts(spec));
-	} else if (spec.kind === "share") {
+	} else if (spec.kind === "share" || spec.kind === "treemap") {
 		const top = byValue(series[0]!.points)[0];
 		const total = series[0]!.points.reduce((sum, point) => sum + Math.max(0, point?.value ?? 0), 0);
 		// Counts gain the share the table never wrote.
@@ -4322,6 +4400,8 @@ export function worthCharting(spec: ChartSpec): boolean {
 				entry.points.some(point => point && Math.abs(Math.log(point.value)) >= Math.log(NOTABLE_FACTOR)),
 			)
 		);
+	// A treemap shows how many parts make up a whole even when they are roughly equal.
+	if (kind === "treemap") return true;
 	// Counts splitting a total gain the shares the table never wrote: three parts are worth a bar.
 	if (kind === "share" && series[0]!.dim !== "percent") return categories.length >= 3;
 	// Rows held to targets: three say at a glance which meet theirs and by how much.
@@ -4405,9 +4485,20 @@ function fitKind(kind: ChartKind, series: readonly ChartSeries[], hasX: boolean)
 	if (kind === "scatter" && hasX) return kind;
 	// Intervals band by unit, each band on its own axis ({@link buildChart} checks they are mostly intervals).
 	if (kind === "range") return kind;
-	// A share draws one series ({@link buildChart} keeps the first): a `%` column beside its counts restates them.
-	// Past {@link MAX_SHARE_SEGMENTS} parts its slivers stop reading; bars rank them instead.
-	if (kind === "share") return (series[0]?.points.length ?? 0) <= MAX_SHARE_SEGMENTS ? kind : "bar";
+	// A share bar and a treemap both draw one whole; enough parts make a strip of slivers hard to read.
+	if (kind === "share" || kind === "treemap") {
+		const points = series[0]!.points;
+		if (points.length <= MAX_SHARE_PARTS) return "share";
+		if (points.length > MAX_TREEMAP_PARTS) return "bar";
+		let positive = 0;
+		let sum = 0;
+		for (const point of points) {
+			if (!point || point.value < 0) return "bar";
+			if (point.value > 0) positive++;
+			sum += point.value;
+		}
+		return positive >= 2 && Number.isFinite(sum) ? "treemap" : "bar";
+	}
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return "multiples";
 	// A ladder without quantiles to read ({@link buildChart} draws real ones before fitting) compares as dots.
 	if (kind === "ladder") return fitKind("dots", series, hasX);

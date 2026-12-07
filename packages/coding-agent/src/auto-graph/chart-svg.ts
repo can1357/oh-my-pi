@@ -49,6 +49,7 @@ import {
 	type ChartTarget,
 	intervalMiddle,
 	isConditionPair,
+	isRemainder,
 	type Polarity,
 	percentText,
 	referenceFactors,
@@ -456,6 +457,8 @@ function drawChart(spec: ChartSpec): Layer {
 			return drawChange(spec);
 		case "share":
 			return drawShare(spec);
+		case "treemap":
+			return drawTreemap(spec);
 		case "scatter":
 			return drawScatter(spec);
 		case "stacked":
@@ -3624,6 +3627,112 @@ function drawShare(spec: ChartSpec): Layer {
 	// The whole the counts split, unless the caption already prints the table's total row.
 	const notes = counts && !spec.caption ? [`100% = ${total.toLocaleString("en-US")}`] : [];
 	return { height: 42 + perColumn * 20 - 6, body: parts.join(""), notes };
+}
+
+/** One part of the whole; its area is scaled to the drawing's area before layout. */
+interface TreemapTile {
+	readonly point: ChartPoint;
+	readonly name: string;
+	area: number;
+}
+
+/** Worst width-to-height ratio in a strip across `side`, bounded by its largest and smallest tile. */
+function stripAspect(side: number, area: number, largest: number, smallest: number): number {
+	const breadth = area / side;
+	return Math.max(largest / breadth ** 2, breadth ** 2 / smallest);
+}
+
+/** A breakdown in descending area, starting each strip across the shorter side of the remaining plot. */
+function drawTreemap(spec: ChartSpec): Layer {
+	const entry = spec.series[0]!;
+	const tiles: TreemapTile[] = [];
+	let total = 0;
+	for (const [at, point] of entry.points.entries()) {
+		if (!point || point.value <= 0) continue;
+		total += point.value;
+		tiles.push({ point, name: spec.categories[at]!, area: point.value });
+	}
+	tiles.sort((a, b) => b.area - a.area);
+	const height = Math.min(400, 280 + 6 * tiles.length);
+	const right = WIDTH - PAD;
+	const plotArea = (right - PAD) * height;
+	for (const tile of tiles) tile.area = (tile.area / total) * plotArea;
+
+	const marks: string[] = [];
+	const labels: string[] = [];
+	let x = PAD;
+	let y = 0;
+	let hue = 0;
+	for (let start = 0; start < tiles.length && x < right && y < height;) {
+		const across = right - x <= height - y;
+		const side = across ? right - x : height - y;
+		const span = across ? height - y : right - x;
+		// Reuse the strip only while adding the next tile makes its worst aspect ratio better.
+		const largest = tiles[start]!.area;
+		let area = largest;
+		let aspect = stripAspect(side, area, largest, largest);
+		let end = start + 1;
+		for (; end < tiles.length; end++) {
+			const next = tiles[end]!.area;
+			const extended = stripAspect(side, area + next, largest, next);
+			if (extended > aspect) break;
+			area += next;
+			aspect = extended;
+		}
+		const breadth = end === tiles.length ? span : Math.min(span, area / side);
+		if (breadth <= 0) break;
+		let offset = across ? x : y;
+		const edge = across ? right : height;
+		for (let at = start; at < end; at++) {
+			const tile = tiles[at]!;
+			const length = at === end - 1 ? edge - offset : Math.min(edge - offset, tile.area / breadth);
+			const [tx, ty] = across ? [offset, y] : [x, offset];
+			const [w, h] = across ? [length, breadth] : [breadth, length];
+			const color = isRemainder(tile.name) ? "border" : SERIES[hue++ % SERIES.length]!;
+			marks.push(rect(tx, ty, w, h, color, 1, 4));
+			const share = percentText((tile.point.value / total) * 100);
+			labels.push(treemapLabel(tile, share, entry.dim === "percent", tx, ty, w, h, color));
+			offset += length;
+		}
+		if (across) y += breadth;
+		else x += breadth;
+		start = end;
+	}
+	// Stroke the shared seams instead of subtracting a fixed gap from each dimension: small tiles keep their share of area.
+	const body = `<g stroke="${token("surface")}" stroke-width="2">${marks.join("")}</g>${labels.join("")}`;
+	return { height, body, notes: [`tile area = share of ${entry.name}`] };
+}
+
+/** Put the original figure and its share on the second line; tight tiles keep only the part that fits. */
+function treemapLabel(
+	tile: TreemapTile,
+	share: string,
+	writtenShare: boolean,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	color: string,
+): string {
+	const { name, point } = tile;
+	const write = color === "border" ? text : ink;
+	const figure = writtenShare ? point.text : `${point.text} · ${share}`;
+	if (height >= 44 && Math.max(measure(name, LABEL_SIZE * SEMIBOLD_WIDTH), measure(figure, TICK_SIZE)) + 20 <= width)
+		return (
+			write(x + 10, y + 18, name, { fill: "fg", weight: 600 }) +
+			write(x + 10, y + 34, figure, { fill: "fg", size: TICK_SIZE })
+		);
+	const room = width - 6;
+	if (height < 18 || room <= 0) return "";
+	const size = TICK_SIZE * SEMIBOLD_WIDTH;
+	const short = fitText(name, room, size);
+	const value = [figure, point.text, share].find(candidate => measure(candidate, TICK_SIZE) <= room);
+	const two = height >= 36 && value;
+	const style: TextStyle = { fill: "fg", size: TICK_SIZE, anchor: "middle" };
+	const cx = x + width / 2;
+	const label =
+		measure(short, size) <= room ? write(cx, y + (two ? 15 : height / 2), short, { ...style, weight: 600 }) : "";
+	return two ? label + write(cx, y + 29, value, style) : label;
 }
 
 // ── Line over an ordered axis ────────────────────────────────────────────────

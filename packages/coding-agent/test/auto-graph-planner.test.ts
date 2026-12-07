@@ -188,6 +188,25 @@ describe("candidateCharts", () => {
 	});
 });
 
+describe("treemap candidates", () => {
+	it("offers the judge an area chart for a token spend breakdown, using the original amounts", () => {
+		const spend = request([
+			["Agent", "Tokens spent", "Share"],
+			["Explore", "31k", "31%"],
+			["Review", "20k", "20%"],
+			["Plan", "16k", "16%"],
+			["Code", "12k", "12%"],
+			["Docs", "10k", "10%"],
+			["Check", "7k", "7%"],
+			["Other", "4k", "4%"],
+		]);
+		const candidates = candidateCharts(spend, {});
+		expect(candidates[0]?.plan.kind).toBe("treemap");
+		const { chart } = chartQuestions(candidates);
+		expect(chart?.type === "choice" && chart.criteria.A).toContain('share of the total of "Tokens spent"');
+	});
+});
+
 describe("pickTableChart", () => {
 	it("asks an on-device judge only which chart, over the charts of the local reading", async () => {
 		const asked: Questions[] = [];
