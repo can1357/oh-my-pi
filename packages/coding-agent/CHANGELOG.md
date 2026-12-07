@@ -21,6 +21,8 @@
 - Added `relocateForeignReasoning` (Model → Thinking, off by default) to keep code blocks and technical notes from other models' reasoning in their tool results after switching to Claude, instead of dropping that reasoning.
 - `omp auth-gateway serve` accepts role selectors such as `@smol` as the request `model`, resolving to the first served model of the role's `modelRoles` value, then its `retry.fallbackChains` entry, else its built-in priority list.
 - Added `task.pendingJobs` to choose what happens when a subagent finishes with background jobs still running: `handoff` (default) returns its result at once and passes its running bash jobs to the parent, naming them in the result; `block` keeps reminding the subagent to wait for or cancel its jobs before it may end a turn.
+- A reply that shows no progress now shows what its request is doing: waiting for a response, a provider retry counting down (`529 · retry 3/10 in 18s`), waiting for the first event, or how long no data has arrived. Expand it for the request id, timeline, event rate and retries, and (in Tern) to open the raw stream, copy diagnostics, or abort and retry.
+- Replies whose request was retried by the provider, went silent for a minute or more, or took a minute to its first token keep a note saying so; the turn's usage line hover shows the request's first-token time, duration and request id.
 
 ### Changed
 
@@ -31,6 +33,7 @@
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
 - Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+- F5 (Alt+R) during a request aborts it and lets automatic retry send it again, instead of reporting "Nothing to retry".
 
 ### Fixed
 

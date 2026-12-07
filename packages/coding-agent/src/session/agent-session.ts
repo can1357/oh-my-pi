@@ -177,6 +177,7 @@ import {
 import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
+import { RequestMonitor } from "./request-trace";
 import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
@@ -1743,6 +1744,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
+	/** The main loop's provider request in flight, traced for the transcript's connection line. */
+	readonly requests = new RequestMonitor();
 
 	#resetPromptMaintenanceState(): void {
 		this.#recovery.resetForNewPrompt();
@@ -5658,9 +5661,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// request start. Persisted with the message and read on rebuild.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
+			this.requests.finish(event.message);
 			this.#tools.bindReplyToCapturedPrompt(event.message);
 		}
-		if (event.type === "agent_end") this.#tools.releaseCapturedPrompt();
+		if (event.type === "agent_end") {
+			this.#tools.releaseCapturedPrompt();
+			this.requests.release();
+		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
@@ -8085,6 +8092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.releaseRestoredTranscript();
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
+		this.requests.dispose();
 		this.sessionManager.releaseRetainedEntries();
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
