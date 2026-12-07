@@ -309,6 +309,7 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 	it("demotes omp-launched persist tabs on a conversation boundary, keeping relay pages", () => {
 		const tabs = getTabsMapForTest();
 		const owned = stubTab("persist-owned");
+		const cloud = stubTab("persist-cloud", { backend: "worker", kindTag: "cloud" });
 		const relay = stubTab("persist-relay", { kindTag: "relay" });
 		const adopted = stubTab("persist-tern", {
 			backend: "tern",
@@ -317,10 +318,12 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 		});
 		const otherOwner = stubTab("persist-other", { ownerSessionId: "session-B" });
 		const plain = stubTab("persist-plain", { persist: false });
-		for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.set(tab.name, tab);
+		const all = [owned, cloud, relay, adopted, otherOwner, plain];
+		for (const tab of all) tabs.set(tab.name, tab);
 		try {
-			expect(demotePersistTabsForOwner("session-A")).toBe(1);
+			expect(demotePersistTabsForOwner("session-A")).toBe(2);
 			expect(owned.persist).toBe(false);
+			expect(cloud.persist).toBe(false);
 			expect(relay.persist).toBe(true);
 			expect(adopted.persist).toBe(true);
 			expect(otherOwner.persist).toBe(true);
@@ -328,9 +331,11 @@ describe("browser lifecycle — persist is scoped to its conversation", () => {
 			expect(demotePersistTabsForOwner("")).toBe(0);
 			// A demoted tab returns to the idle-close sweep instead of staying exempt.
 			expect(isIdleCloseCandidate(owned, "session-A", 60_000, 30_000)).toBe(true);
+			// A cloud vendor bills its session until the last tab closes, so it must reach idle close too.
+			expect(isIdleCloseCandidate(cloud, "session-A", 60_000, 30_000)).toBe(true);
 			expect(isIdleCloseCandidate(relay, "session-A", 60_000, 30_000)).toBe(false);
 		} finally {
-			for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.delete(tab.name);
+			for (const tab of all) tabs.delete(tab.name);
 		}
 	});
 });

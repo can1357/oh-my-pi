@@ -2232,8 +2232,8 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
  * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
  * another session and `/clear` leave the conversation that opted a tab out of turn settle
  * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
- * and network processes — for the rest of the process. Forks and branches continue the
- * conversation and keep the flag. Clears the flag instead of
+ * and network processes, or a cloud vendor's billed session — for the rest of the process.
+ * Forks and branches continue the conversation and keep the flag. Clears the flag instead of
  * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
  * reuse by the same owner can opt back in. A persist page omp opened in the user's
  * Chrome through the relay is the user's: it is left as it is.
@@ -2243,7 +2243,8 @@ export function demotePersistTabsForOwner(ownerId: string): number {
 	let demoted = 0;
 	for (const tab of tabs.values()) {
 		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
-		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern" && tab.kindTag !== "cloud")
+			continue;
 		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
 		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
 		tab.persist = false;
