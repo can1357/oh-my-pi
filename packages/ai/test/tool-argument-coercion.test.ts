@@ -810,10 +810,37 @@ describe("In-band arg spill healing", () => {
 			{ op: "done", task: "original" },
 		],
 		[
+			// Observed in the wild (task tool): the model dropped `</arg_value><arg_key>` between pairs, so
+			// `tasks` and the pair after it ran into `context` and the call failed with "Missing `tasks`".
+			"heals pairs whose <arg_key> opener is missing",
+			type({
+				context: type("string"),
+				tasks: type({ task: type("string") }).array(),
+				summary: type("string").optional(),
+			}),
+			{
+				context:
+					'Make surgical edits to three files.\n\ntasks</arg_key><arg_value>[{"task": "Edit config.go"}]\n\nsummary</arg_key><arg_value>Edit three files',
+			},
+			{
+				context: "Make surgical edits to three files.",
+				tasks: [{ task: "Edit config.go" }],
+				summary: "Edit three files",
+			},
+		],
+		[
 			"leaves valid calls with tag-like string content untouched",
 			type({ content: type("string") }),
 			{ content },
 			{ content },
 		],
 	]);
+
+	it.each([
+		["a name that does not open a line", "done task</arg_key><arg_value>Unify history column property"],
+		// Opener-less names are split only at a line start; a preceding closer keeps main's behaviour.
+		["a name delimited only by a preceding closer", "done</arg_key>task</arg_key><arg_value>Unify history"],
+	])("leaves %s in the value, where it has no <arg_key> opener", (_label, op) => {
+		expect(() => run(todoSchema, { op })).toThrow('Validation failed for tool "t"');
+	});
 });
