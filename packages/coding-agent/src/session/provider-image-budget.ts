@@ -85,7 +85,7 @@ function inlineImageBytes(image: ImageContent, model: Model): number {
  * it on a model without native computer use), except Codex without native computer use, which unrolls the result to its
  * content. Every other wire sends only the content. Factory Droid sends each model over its registry wire.
  */
-function sendsComputerScreenshotMetadata(model: Model): boolean {
+export function sendsComputerScreenshotMetadata(model: Model): boolean {
 	const api = model.api === "factory-droid-agent" ? resolveFactoryDroidPolicy(model)?.wire : model.api;
 	switch (api) {
 		case "openai-responses":
