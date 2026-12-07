@@ -331,6 +331,7 @@ function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
 		...(item.item === "agent" ? { acted: item.acted } : {}),
 		...(item.item === "agent" && item.waiting ? { waiting: true } : {}),
 		...(item.look ? {} : { look: false }),
+		...(item.item === "done" ? { count: item.count } : {}),
 		...(menu.length > 0 ? { actions: { menu } } : {}),
 		aria: item.aria,
 	} as const;

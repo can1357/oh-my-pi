@@ -5933,27 +5933,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(msg.stopReason === "length" ||
 						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
 				const speculationCompletion = requiresSpeculativeRecovery ? skippedSpeculationCompletion : undefined;
-				if (!speculationCompletion) {
+				if (speculationCompletion) {
+					const promptSequence = this.#promptSequence;
+					const promptGeneration = this.#promptGeneration;
+					maintenanceRoute("await-speculative-compaction");
+					await speculationCompletion;
+					if (
+						this.#isDisposed ||
+						this.#abortInProgress ||
+						this.#promptGeneration !== promptGeneration ||
+						this.#promptSequence !== promptSequence
+					) {
+						maintenanceRoute("skip-superseded-speculative-maintenance");
+						endLoop();
+						return;
+					}
+					maintenanceRoute("resume-post-turn-maintenance");
+				} else if (msg.stopReason !== "error") {
 					maintenanceRoute("skip-post-turn-maintenance");
 					endLoop();
 					return;
 				}
-
-				const promptSequence = this.#promptSequence;
-				const promptGeneration = this.#promptGeneration;
-				maintenanceRoute("await-speculative-compaction");
-				await speculationCompletion;
-				if (
-					this.#isDisposed ||
-					this.#abortInProgress ||
-					this.#promptGeneration !== promptGeneration ||
-					this.#promptSequence !== promptSequence
-				) {
-					maintenanceRoute("skip-superseded-speculative-maintenance");
-					endLoop();
-					return;
-				}
-				maintenanceRoute("resume-post-turn-maintenance");
+				// Provider failures that don't need compaction can recover while the handoff is still generating.
 			}
 
 			const activeGoal = this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active";

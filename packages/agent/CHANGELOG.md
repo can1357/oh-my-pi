@@ -6,9 +6,11 @@
 
 - Added the `AgentTool.onArgumentsRejected` hook: a tool can observe calls the loop answers with an argument error instead of running (schema mismatch or malformed JSON) and append text to that error ([#21973](https://github.com/can1357/oh-my-pi/pull/21973) by [@abilliontokens](https://github.com/abilliontokens))
 
+## [19.4.8] - 2026-12-07
+
 ### Fixed
 
-- Fixed background-job completions and other asides being silently lost when a queued follow-up failed to load (for example, pressing Esc while it was being prepared) as the agent was about to stop ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose))
+- Fixed an issue where background job completion notifications and other updates could be lost if a queued follow-up failed to load or was canceled as the agent was stopping ([#22050](https://github.com/can1357/oh-my-pi/pull/22050) by [@jorgoose](https://github.com/jorgoose)).
 
 ## [19.4.7] - 2026-12-06
 
