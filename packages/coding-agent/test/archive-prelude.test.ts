@@ -19,6 +19,8 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { SessionProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/session-protocol";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import {
 	closeSessionIndex,
@@ -536,5 +538,89 @@ describe("archive activity", () => {
 			const recent = await call<ArchiveTranscript>({ action: "transcript", id, since: at(36) });
 			expect(recent.text).toStartWith("Transcript · turn 12 of 12");
 		});
+	});
+});
+
+describe("persisted collab prompts", () => {
+	const hostText = "collab fixture host prompt";
+	const guestText = `${"context ".repeat(32)}collab fixture guest prompt\nGuest continuation.`;
+	const guestImageText = "collab fixture image prompt";
+	const guestImageTail = "Guest text after the attachment.";
+	let id: string;
+	let hostId: string;
+
+	beforeEach(() => {
+		id = `collab-${crypto.randomUUID()}`;
+		const host = user(at(0), hostText);
+		hostId = host.id;
+		const guest = {
+			type: "custom_message",
+			customType: "collab-prompt",
+			attribution: "user",
+			display: true,
+			details: { from: "Guest" },
+		};
+		const entries = [
+			host,
+			assistant(at(1), [{ type: "text", text: "Host answer." }]),
+			{ ...guest, id: "guest-text", timestamp: at(2), content: guestText },
+			assistant(at(3), [{ type: "text", text: "Guest answer." }]),
+			{ ...guest, id: "notice", timestamp: at(4), customType: "notice", content: "collab fixture notice" },
+			{ ...guest, id: "agent", timestamp: at(5), attribution: "agent", content: "collab fixture agent note" },
+			{
+				...guest,
+				id: "guest-image",
+				timestamp: at(6),
+				content: [
+					{ type: "text", text: guestImageText },
+					{ type: "image", mimeType: "image/png", data: "YQ==" },
+					{ type: "text", text: guestImageTail },
+				],
+			},
+			assistant(at(7), [{ type: "text", text: "Image answer." }]),
+		];
+		writeTranscript(
+			path.join(sessionDirForCwd(app), `2024-06-01T10-00-00-000Z_${id}.jsonl`),
+			id,
+			app,
+			entries.map((record, index) => ({ ...record, parentId: entries[index - 1]?.id ?? null })),
+		);
+		HistoryStorage.open().add(hostText, app, id);
+	});
+
+	it("classifies and greps only actual guest prompts as user records, without adding editor history", async () => {
+		const messages = await call<ArchiveMessage[]>({ action: "messages", id, kinds: ["user"] });
+		expect(messages.map(message => [message.kind, message.entry, message.at, message.text])).toEqual([
+			["user", hostId, at(0), hostText],
+			["user", "guest-text", at(2), guestText],
+			["user", "guest-image", at(6), `${guestImageText}\n${guestImageTail}`],
+		]);
+		const hits = await call<ArchiveGrepHit[]>({ action: "grep", pattern: "collab fixture \\w+", sources: ["user"] });
+		expect(hits.map(hit => [hit.source, hit.entry, hit.at, hit.match])).toEqual([
+			["user", "guest-image", at(6), "collab fixture image"],
+			["user", "guest-text", at(2), "collab fixture guest"],
+			["user", hostId, at(0), "collab fixture host"],
+		]);
+		const prompts = await call<ArchivePrompt[]>({ action: "prompts" });
+		expect(prompts.map(prompt => prompt.text)).toEqual([hostText]);
+	});
+
+	it("keeps guest replies in their own archive transcript turns", async () => {
+		const second = await call<ArchiveTranscript>({ action: "transcript", id, turns: 2, detail: { user: "full" } });
+		expect([second.turns, second.records]).toEqual([3, 2]);
+		expect(second.text).toContain(`user: ${guestText.replace("\n", "\n  ")}`);
+		expect(second.text).toContain("assistant: Guest answer.");
+		expect(second.text).not.toContain("Host answer.");
+		expect(second.text).not.toContain("Image answer.");
+	});
+
+	it("renders the full guest prompt as a user turn when reading the session URL", async () => {
+		const url = parseInternalUrl(`session://${id}?detail=user:full&turns=2`);
+		const { content } = await new SessionProtocolHandler().resolve(url, { cwd: app });
+		expect(content).toMatch(/^#2 · .* · user: context /m);
+		expect(content).toContain(`user: ${guestText.replace("\n", "\n  ")}`);
+		expect(content).toContain("assistant: Guest answer.");
+		expect(content).not.toContain("Host answer.");
+		expect(content).not.toContain("Image answer.");
 	});
 });

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Collab guest prompts now appear as user messages in `archive.messages`, open turns in `archive.transcript` and `read session://`, and match `archive.grep` searches of user text ([#21792](https://github.com/can1357/oh-my-pi/issues/21792))
 
 ## [19.4.5] - 2026-12-05
 
