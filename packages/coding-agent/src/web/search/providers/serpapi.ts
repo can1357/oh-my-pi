@@ -6,9 +6,6 @@
  * recency filter or more than ten requested results switch to the full `google`
  * engine, the one that honors `tbs` and `num`. Every request sends a
  * `json_restrictor` so SerpApi returns only the fields omp reads.
- *
- * The transport ({@link requestSerpApi}) is shared with the `lookup` backend,
- * which reaches SerpApi's vertical engines (Maps, Shopping, Flights, Hotels, …).
  */
 import { type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { asRecord, tryParseJson } from "@oh-my-pi/pi-utils";
@@ -25,7 +22,7 @@ import {
 	withHardTimeout,
 } from "./utils";
 
-export const SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
+const SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 20;
 /** `google_light` returns one page of ten results and ignores `num`/`tbs`. */
@@ -52,11 +49,10 @@ const GOOGLE_JSON_RESTRICTOR = [
 ].join(",");
 
 /** Query parameters of one SerpApi request; `undefined` values are dropped. */
-export type SerpApiQuery = Record<string, string | number | boolean | undefined>;
+type SerpApiQuery = Record<string, string | number | boolean | undefined>;
 
-export interface SerpApiRequest {
-	/** SerpApi `engine` (`google`, `google_maps`, `amazon`, …). */
-	engine: string;
+interface SerpApiRequest {
+	engine: "google" | "google_light";
 	query: SerpApiQuery;
 	/** SerpApi `json_restrictor`: comma-separated fields to keep in the reply. */
 	jsonRestrictor?: string;
@@ -66,12 +62,12 @@ export interface SerpApiRequest {
 }
 
 /** Whether `authStorage` or the environment holds a SerpApi key. */
-export function hasSerpApiKey(authStorage: AuthStorage): boolean {
+function hasSerpApiKey(authStorage: AuthStorage): boolean {
 	return authStorage.keys.source("serpapi") !== undefined || !!getEnvApiKey("serpapi");
 }
 
 /** Run `call` with the session's SerpApi key; fails with setup instructions when none is configured. */
-export function withSerpApiKey<T>(
+function withSerpApiKey<T>(
 	authStorage: AuthStorage,
 	options: { sessionId?: string; signal?: AbortSignal },
 	call: (apiKey: string) => Promise<T>,
@@ -92,11 +88,8 @@ function errorMessage(body: string): string {
 	return normalizeSearchText(parsed?.error) ?? (normalizeSearchText(body) || "empty response");
 }
 
-/** Exported for testing. The request URL; `api_key` is the only credential SerpApi accepts. */
-export function buildSerpApiUrl(
-	apiKey: string,
-	request: Pick<SerpApiRequest, "engine" | "query" | "jsonRestrictor">,
-): URL {
+/** The request URL; `api_key` is the only credential SerpApi accepts. */
+function buildSerpApiUrl(apiKey: string, request: Pick<SerpApiRequest, "engine" | "query" | "jsonRestrictor">): URL {
 	const url = new URL(SERPAPI_SEARCH_URL);
 	url.searchParams.set("engine", request.engine);
 	for (const [name, value] of Object.entries(request.query)) {
@@ -117,7 +110,7 @@ export function buildSerpApiUrl(
  * failures named as such), an error field in a 200 reply, or invalid JSON.
  * Messages never include the request URL, which carries the key.
  */
-export async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
+async function requestSerpApi(apiKey: string, request: SerpApiRequest): Promise<Record<string, unknown>> {
 	const response = await (request.fetch ?? fetch)(buildSerpApiUrl(apiKey, request), {
 		headers: { Accept: "application/json" },
 		signal: withHardTimeout(request.signal, request.timeoutMs),
@@ -147,7 +140,7 @@ export async function requestSerpApi(apiKey: string, request: SerpApiRequest): P
 }
 
 /** Records of an array-valued field, skipping non-objects. */
-export function serpApiRecords(value: unknown): Record<string, unknown>[] {
+function serpApiRecords(value: unknown): Record<string, unknown>[] {
 	if (!Array.isArray(value)) return [];
 	const records: Record<string, unknown>[] = [];
 	for (const entry of value) {
@@ -159,7 +152,7 @@ export function serpApiRecords(value: unknown): Record<string, unknown>[] {
 
 /** Exported for testing. Maps unified search params onto a SerpApi Google request. */
 export function buildSerpApiSearchRequest(params: SearchParams): {
-	engine: "google" | "google_light";
+	engine: SerpApiRequest["engine"];
 	query: SerpApiQuery;
 	jsonRestrictor: string;
 	numResults: number;
