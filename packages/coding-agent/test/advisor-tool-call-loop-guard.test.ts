@@ -126,7 +126,7 @@ describe("advisor tool-call loop guard", () => {
 
 	/**
 	 * Live advisor agent built through the real `SessionAdvisors` path, driven by
-	 * a stream that repeats one identical failing tool call `repeats` times. Each
+	 * a stream that repeats a failing tool call `repeats` times. Each
 	 * review start (a request ending on the Session-update user message) first
 	 * raises the next `advice` note instead, if any.
 	 */
@@ -134,12 +134,13 @@ describe("advisor tool-call loop guard", () => {
 		options: {
 			settings?: Record<string, unknown>;
 			repeats?: number;
+			readPath?: (turn: number) => string;
 			configs?: AdvisorConfig[];
 			primaryToolSteps?: number;
 			advice?: AdviceArgs[] | ((context: Context) => AdviceArgs | undefined);
 		} = {},
 	): { advisor: Agent; contexts: Context[]; reviewStarts: Context[] } {
-		const { repeats = 8, primaryToolSteps = 0, advice } = options;
+		const { repeats = 8, primaryToolSteps = 0, advice, readPath } = options;
 		const primaryMock = createMockModel({
 			provider: "anthropic",
 			responses: [
@@ -168,7 +169,11 @@ describe("advisor tool-call loop guard", () => {
 					? [
 							note
 								? { type: "toolCall", id: `tc-${turn}`, name: "advise", arguments: note }
-								: { ...READ_MISSING, id: `tc-${turn}` },
+								: {
+										...READ_MISSING,
+										id: `tc-${turn}`,
+										arguments: { path: readPath?.(turn) ?? READ_MISSING.arguments.path },
+									},
 						]
 					: [{ type: "text", text: "Stopped repeating." }],
 				repeating ? "toolUse" : "stop",
@@ -320,6 +325,116 @@ describe("advisor tool-call loop guard", () => {
 		expect(redirects).toHaveLength(1);
 		expect(advisor.state.messages.filter(message => message.role === "custom")).toHaveLength(0);
 		expect(advisor.state.error).toBeUndefined();
+	});
+
+	it.each([
+		{ label: "enabled", settings: {}, requests: 3, stops: true },
+		{ label: "disabled", settings: { "model.toolCallLoopGuard.enabled": false }, requests: 9, stops: false },
+		{
+			label: "exempt read",
+			settings: { "model.toolCallLoopGuard.exemptTools": ["read"] },
+			requests: 9,
+			stops: false,
+		},
+	])("bounds varied failing reads with the advisor guard $label", async ({ settings, requests, stops }) => {
+		const { advisor, contexts } = createAdvisor({
+			settings: { "model.toolCallLoopGuard.threshold": 3, ...settings },
+			readPath: turn => `missing-${turn}.ts`,
+		});
+		const abort = spyOn(advisor, "abort");
+
+		await promptAndCatchUp("review the current update");
+
+		expect(contexts).toHaveLength(requests);
+		if (stops) {
+			expect(abort).toHaveBeenCalledWith(new Error("Advisor review stopped after 3 consecutive tool errors"));
+		} else {
+			expect(abort).not.toHaveBeenCalled();
+		}
+		expect(advisor.state.error).toBeUndefined();
+		expect(completions()).toBe(1);
+	});
+
+	it("counts a batch of distinct errors without requiring another model request", async () => {
+		const { advisor } = createAdvisor({ settings: { "model.toolCallLoopGuard.threshold": 3 } });
+		const mock = createMockModel({
+			provider: "anthropic",
+			responses: [
+				{
+					content: ["a", "b", "c"].map(path => ({ ...READ_MISSING, id: `read-${path}`, arguments: { path } })),
+				},
+				{ content: ["Should not reach this request."] },
+			],
+		});
+		advisor.streamFn = mock.stream;
+
+		await promptAndCatchUp("review in one batch");
+
+		expect(mock.calls).toHaveLength(1);
+		expect(advisor.state.messages.filter(message => message.role === "toolResult" && message.isError)).toHaveLength(
+			3,
+		);
+	});
+
+	it("clears the error streak on success and between reviews", async () => {
+		const { advisor } = createAdvisor({ settings: { "model.toolCallLoopGuard.threshold": 3 } });
+		const readResponse = (path: string) => ({
+			content: [{ ...READ_MISSING, id: `read-${path}`, arguments: { path } }],
+		});
+		const mock = createMockModel({
+			provider: "anthropic",
+			responses: [
+				readResponse("a"),
+				readResponse("b"),
+				{ content: ["First review done."] },
+				readResponse("c"),
+				readResponse("existing"),
+				readResponse("d"),
+				readResponse("e"),
+				{ content: ["Second review done."] },
+			],
+		});
+		advisor.streamFn = mock.stream;
+		advisor.setTools([
+			{
+				...failingReadTool,
+				execute: (id, args) =>
+					args && typeof args === "object" && "path" in args && args.path === "existing"
+						? Promise.resolve({ content: [{ type: "text", text: "Found it" }] })
+						: failingReadTool.execute(id, args),
+			},
+		]);
+
+		await promptAndCatchUp("first review");
+		expect(mock.calls).toHaveLength(3);
+		await promptAndCatchUp("second review");
+		expect(mock.calls).toHaveLength(8);
+	});
+
+	it("lets a successful result break a streak in the same tool batch", () => {
+		const aborts: string[] = [];
+		const { guard, messages } = loopGuard(2, [], error => aborts.push(error.message));
+		function turn(...paths: string[]) {
+			const calls = paths.map(path => ({ ...READ_MISSING, id: path, arguments: { path } }));
+			guard.recordTurn(messages, {
+				message: assistant(TEST_MODEL, calls),
+				toolResults: calls.map(call => ({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: call.name,
+					isError: call.id !== "found",
+					content: [],
+					timestamp: Date.now(),
+				})),
+				willContinue: true,
+			});
+		}
+
+		turn("missing-a", "missing-b", "found");
+		turn("missing-c");
+		expect(aborts).toEqual([]);
+		turn("missing-d");
+		expect(aborts).toEqual(["Advisor review stopped after 2 consecutive tool errors"]);
 	});
 
 	it("leaves the advisor unbounded when the shared loop guard is disabled", async () => {

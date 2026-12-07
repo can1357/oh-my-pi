@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed advisor reviews running indefinitely on consecutive tool errors when the call arguments kept changing ([#14877](https://github.com/can1357/oh-my-pi/issues/14877))
 
 ## [19.4.5] - 2026-12-05
 
