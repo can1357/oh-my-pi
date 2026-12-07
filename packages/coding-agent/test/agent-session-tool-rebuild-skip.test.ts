@@ -139,7 +139,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 
 	interface SessionOptions extends Pick<
 		AgentSessionConfig,
-		"getMcpServerInstructions" | "createVibeTools" | "skills" | "reconcileSettingsGatedTools"
+		"getMcpServerInstructions" | "canInspectMcpServer" | "createVibeTools" | "skills" | "reconcileSettingsGatedTools"
 	> {
 		/** Rebuild stub; defaults to `tools:<names>`. Every call is counted by `rebuilds()`. */
 		rebuild?: (
@@ -164,6 +164,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		prefixBound?: boolean;
 		/** Built-in tools registered and active from the start. */
 		extraTools?: AgentTool[];
+		/** Extra settings overrides for the isolated session. */
+		settings?: Record<string, unknown>;
 	}
 
 	function newSession(options: SessionOptions = {}) {
@@ -225,7 +227,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		const session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 			modelRegistry: { getApiKey: async () => "test-key" } as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,
@@ -255,6 +257,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				};
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
+			canInspectMcpServer: options.canInspectMcpServer,
 			toolCommands,
 			skills: options.skills,
 			reconcileSettingsGatedTools: options.reconcileSettingsGatedTools,
@@ -516,7 +519,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	});
 
 	it("skips rebuilds for omitted route mappings but keeps their capped summaries in the notice", async () => {
-		const { session, contexts, rebuilds } = newSession({ toolCommands: true, responses: 1 });
+		const { session, contexts, rebuilds } = newSession({
+			toolCommands: true,
+			responses: 1,
+			settings: { "tools.mcpLazyThreshold": 0 },
+		});
 		// Route guidance lists at most 64 mappings; zero-padded names keep name order equal to index order.
 		const tools = Array.from({ length: 65 }, (_, index) =>
 			mcp(
@@ -707,6 +714,124 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(rest).toEqual([]);
 		expect(notice).toContain("nucleus v2");
 		expect(notice).toContain("Withdrawn; those servers' earlier instructions no longer apply:\n- `glean`");
+	});
+
+	it("tracks collapsed server instruction revisions across initial point, refetch, withdrawal, and re-expand", async () => {
+		const instructions = new Map<string, string>();
+		const { session, contexts, rebuilds } = newSession({
+			toolCommands: true,
+			getMcpServerInstructions: () => instructions,
+			canInspectMcpServer: () => true,
+			settings: { "tools.mcpLazyThreshold": 3 },
+			responses: 8,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
+		const built = rebuilds();
+
+		// A server with spaces in its name connecting mid-conversation lands above the threshold:
+		// its tools collapse, and the notice shell-quotes the `o2ctl mcp help` argument.
+		const bulkServer = "MaaS Slack";
+		const bulkTools = ["a", "b", "c", "d"].map(tool =>
+			mcp(tool, `Bulk ${tool}`, bulkServer, `mcp__maas_slack_${tool}`),
+		);
+		instructions.set(bulkServer, "Bulk v1 instructions.");
+		await session.refreshMCPTools([SEARCH, ...bulkTools]);
+		expect(rebuilds()).toBe(built);
+		await session.prompt("two");
+		const [initialNotice, ...initialRest] = instructionNoticesIn(addedIn(contexts, 1));
+		expect(initialRest).toEqual([]);
+		expect(initialNotice).toContain("run `o2ctl mcp help <server>` for a server's instructions");
+		expect(initialNotice).toContain("- `MaaS Slack`: run `o2ctl mcp help 'MaaS Slack'`");
+		expect(initialNotice).not.toContain("supersedes");
+		expect(initialNotice).not.toContain("Bulk v1 instructions.");
+
+		// Unchanged v1 stays silent.
+		await session.prompt("three");
+		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
+
+		// Reconnect updating v1 -> v2 while still collapsed emits a refetch notice without inlining v2.
+		instructions.set(bulkServer, "Bulk v2 instructions.");
+		await session.prompt("four");
+		const [refetchNotice, ...refetchRest] = instructionNoticesIn(addedIn(contexts, 3));
+		expect(refetchRest).toEqual([]);
+		expect(refetchNotice).toContain("- `MaaS Slack`: updated; re-run `o2ctl mcp help 'MaaS Slack'`");
+		expect(refetchNotice).not.toContain("Bulk v2 instructions.");
+
+		// Unchanged v2 stays silent.
+		await session.prompt("five");
+		expect(instructionNoticesIn(addedIn(contexts, 4))).toEqual([]);
+
+		// Reconnect withdrawing instructions while still collapsed emits a withdrawal notice.
+		instructions.delete(bulkServer);
+		await session.prompt("six");
+		const [withdrawnNotice, ...withdrawnRest] = instructionNoticesIn(addedIn(contexts, 5));
+		expect(withdrawnRest).toEqual([]);
+		expect(withdrawnNotice).toContain(
+			"Withdrawn; those servers' earlier instructions no longer apply:\n- `MaaS Slack`",
+		);
+
+		// Expanding back to inline with v3 inlines instructions and clears pointed state,
+		// so re-collapsing later with v4 supersedes cleanly.
+		instructions.set(bulkServer, "Bulk v3 instructions.");
+		await session.refreshMCPTools([SEARCH, bulkTools[0]!]);
+		await session.prompt("seven");
+		const [expandedNotice, ...expandedRest] = instructionNoticesIn(addedIn(contexts, 6));
+		expect(expandedRest).toEqual([]);
+		expect(expandedNotice).toContain("### MaaS Slack\nBulk v3 instructions.");
+
+		instructions.set(bulkServer, "Bulk v4 instructions.");
+		await session.refreshMCPTools([SEARCH, ...bulkTools]);
+		await session.prompt("eight");
+		const [recollapsedNotice, ...recollapsedRest] = instructionNoticesIn(addedIn(contexts, 7));
+		expect(recollapsedRest).toEqual([]);
+		expect(recollapsedNotice).toContain(
+			"- `MaaS Slack`: updated; supersedes its earlier inline instructions — re-run `o2ctl mcp help 'MaaS Slack'`",
+		);
+		expect(recollapsedNotice).not.toContain("Bulk v4 instructions.");
+	});
+
+	it("marks inline instructions superseded when a reconnect collapses their server with updated instructions", async () => {
+		const instructions = new Map([["nucleus", "nucleus v1"]]);
+		const { session, contexts, rebuilds } = newSession({
+			toolCommands: true,
+			getMcpServerInstructions: () => instructions,
+			canInspectMcpServer: () => true,
+			settings: { "tools.mcpLazyThreshold": 3 },
+			responses: 3,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
+		const built = rebuilds();
+
+		instructions.set("nucleus", "nucleus v2");
+		await session.refreshMCPTools([SEARCH, FETCH, mcp("list"), mcp("read")]);
+		expect(rebuilds()).toBe(built);
+		await session.prompt("two");
+		const [notice, ...rest] = instructionNoticesIn(addedIn(contexts, 1));
+		expect(rest).toEqual([]);
+		expect(notice).toContain("run `o2ctl mcp help <server>` for a server's instructions");
+		expect(notice).toContain("- `nucleus`: updated; supersedes its earlier inline instructions");
+		expect(notice).not.toContain("nucleus v2");
+
+		await session.prompt("three");
+		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
+	});
+
+	it("sends no notice when a server collapses with the inline instructions the model already holds", async () => {
+		const instructions = new Map([["nucleus", "nucleus v1"]]);
+		const { session, contexts } = newSession({
+			toolCommands: true,
+			getMcpServerInstructions: () => instructions,
+			canInspectMcpServer: () => true,
+			settings: { "tools.mcpLazyThreshold": 3 },
+			responses: 2,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
+		await session.refreshMCPTools([SEARCH, FETCH, mcp("list"), mcp("read")]);
+		await session.prompt("two");
+		expect(instructionNoticesIn(addedIn(contexts, 1))).toEqual([]);
 	});
 
 	it("announces a server mounted by a tool call before the run's next model call", async () => {

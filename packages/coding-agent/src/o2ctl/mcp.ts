@@ -1,7 +1,9 @@
 /** `o2ctl mcp`: mount, inspect, reconnect, and unmount MCP servers from the embedded shell. */
 import * as path from "node:path";
+import { type Tool as AiTool, toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { renderToolHelp } from "../exec/tool-cli";
 import type { McpUpstreamStatus } from "../mcp/host/contract";
 import { MCPManager, type MCPManagerApi, type MCPServerDetail, type MCPServerSummary } from "../mcp/manager";
 import { hasMcpAuthorizationHeader } from "../mcp/oauth-credentials";
@@ -11,8 +13,10 @@ import { cfgMcpEnableProjectConfig } from "../mcp/settings";
 import type { MCPServerConfig } from "../mcp/types";
 import type { ToolSession } from "../tools";
 import { openTernPage, type TernPage } from "../tools/browser/tern/user-page";
+import { listToolCommands } from "../tools/tool-commands";
 import { copyToClipboard } from "../utils/clipboard";
 import { openPath } from "../utils/open";
+import { quotePosixArgumentIfNeeded } from "../utils/shell-quote";
 import { usageError, usageHelp } from "./usage";
 
 /** `o2ctl mcp` usage lines, without the `usage:` lead. */
@@ -25,6 +29,8 @@ export const MCP_USAGE: readonly string[] = [
 	"o2ctl mcp status <name>                                show a server's state",
 	"o2ctl mcp reconnect <name>                             restart a server and reload its tools",
 	"o2ctl mcp list (or ls)                                 list every MCP server",
+	"o2ctl mcp tools [server] [tool]                        list MCP servers' tools, one server's tools, or one tool's help",
+	"o2ctl mcp help [server]                                show this usage, or one server's details and instructions",
 	"  mount opts: --replace, --timeout <seconds>, --no-instructions,",
 	"              --cwd <dir> (stdio), --env KEY=VALUE (stdio, repeatable)",
 ];
@@ -308,7 +314,8 @@ function describeRuntime(runtime: McpUpstreamStatus): string {
 	return parts.join(", ");
 }
 
-function statusText(detail: MCPServerDetail): string {
+/** Detail lines `status` and `help` share, naming `toolNames` as the server's tools. */
+function detailLines(detail: MCPServerDetail, toolNames: readonly string[]): string[] {
 	const lines = [
 		`name: ${detail.name}`,
 		`origin: ${detail.origin}`,
@@ -317,12 +324,17 @@ function statusText(detail: MCPServerDetail): string {
 	];
 	if (detail.runtime) lines.push(`runtime: ${describeRuntime(detail.runtime)}`);
 	lines.push(
-		`tools: ${detail.tools.length === 0 ? "none" : detail.tools.join(", ")}`,
+		`tools: ${toolNames.length === 0 ? "none" : toolNames.join(", ")}`,
 		`resources: ${detail.resources}`,
 		`resource templates: ${detail.resourceTemplates}`,
 		`prompts: ${detail.prompts}`,
-		`instructions: ${detail.instructions ? "yes" : "no"}`,
 	);
+	return lines;
+}
+
+function statusText(detail: MCPServerDetail, instructions: string | undefined): string {
+	const lines = detailLines(detail, detail.tools);
+	lines.push(`instructions: ${instructions ? "yes" : "no"}`);
 	if (detail.error) lines.push(`error: ${detail.error}`);
 	return `${lines.join("\n")}\n`;
 }
@@ -330,6 +342,170 @@ function statusText(detail: MCPServerDetail): string {
 function listRow(summary: MCPServerSummary): string {
 	const row = `${summary.name}  ${summary.origin}  ${summary.transport}  ${summary.status}  ${countTools(summary.tools.length)}`;
 	return summary.error ? `${row}  error: ${summary.error}` : row;
+}
+
+const MAX_MCP_TOOLS_SAMPLE = 3;
+const MAX_MCP_TOOL_SUMMARY_CHARS = 160;
+const SUMMARY_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+
+type LiveMcpToolSource = Pick<AiTool, "name" | "parameters"> & {
+	readonly description?: string;
+	readonly summary?: string;
+	readonly mcpServerName?: unknown;
+	readonly mcpToolName?: unknown;
+};
+
+interface McpToolCatalogItem {
+	readonly commandName: string;
+	readonly mcpToolName?: string;
+	readonly summary: string;
+	readonly description?: string;
+	readonly tool: LiveMcpToolSource;
+}
+
+function compareStrings(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function oneLineToolSummary(description: string | undefined, summary?: string): string {
+	const source =
+		summary && summary.trim().length > 0
+			? summary
+			: ((description ?? "").split("\n").find(line => line.trim().length > 0) ?? "");
+	const cleaned = source.replace(SUMMARY_CONTROL_CHARS, " ").trim();
+	if (cleaned.length <= MAX_MCP_TOOL_SUMMARY_CHARS) return cleaned;
+	return `${cleaned.slice(0, MAX_MCP_TOOL_SUMMARY_CHARS - 1).trimEnd()}…`;
+}
+
+/**
+ * MCP tools the calling session sees, by command name: the manager's view for the session's
+ * tool scope plus the session's own registry and mounted commands. A tool outside that scope
+ * is never listed, so neither is its name.
+ */
+function collectLiveMcpTools(session: ToolSession, manager: MCPManagerApi): Map<string, LiveMcpToolSource> {
+	const byName = new Map<string, LiveMcpToolSource>();
+	const addAll = (tools: Iterable<LiveMcpToolSource> | undefined): void => {
+		if (!tools) return;
+		for (const tool of tools) byName.set(tool.name, tool);
+	};
+	addAll(manager.getTools(session.mcpToolScope));
+	addAll(session.toolRegistry?.values());
+	if (session.toolCommands) addAll(listToolCommands(session.toolCommands));
+	return byName;
+}
+
+/** The tools of server `serverName` among the session's scoped `liveTools`, sorted by command name. */
+function serverToolsCatalog(
+	serverName: string,
+	liveTools: ReadonlyMap<string, LiveMcpToolSource>,
+): McpToolCatalogItem[] {
+	const items: McpToolCatalogItem[] = [];
+	for (const tool of liveTools.values()) {
+		if (tool.mcpServerName !== serverName) continue;
+		items.push({
+			commandName: tool.name,
+			mcpToolName: typeof tool.mcpToolName === "string" ? tool.mcpToolName : undefined,
+			summary: oneLineToolSummary(tool.description, tool.summary),
+			description: tool.description,
+			tool,
+		});
+	}
+	return items.sort((left, right) => compareStrings(left.commandName, right.commandName));
+}
+
+function findKnownServer(manager: MCPManagerApi, name: string): MCPServerDetail {
+	const detail = manager.describeServer(name);
+	if (detail) return detail;
+	const available = manager
+		.listServers()
+		.map(server => server.name)
+		.sort(compareStrings);
+	throw new Error(
+		available.length > 0
+			? `unknown MCP server "${name}" (available: ${available.join(", ")})`
+			: `unknown MCP server "${name}"`,
+	);
+}
+
+function runMcpToolsCommand(session: ToolSession, manager: MCPManagerApi, rest: readonly string[]): ShellCommandResult {
+	if (rest.length === 1 && (rest[0] === "-h" || rest[0] === "--help")) return usageHelp(MCP_USAGE);
+	if (rest.length > 2) return usage("mcp tools takes at most a server name and tool name");
+	const liveTools = collectLiveMcpTools(session, manager);
+	if (rest.length === 0) {
+		const connected = manager
+			.listServers()
+			.filter(server => server.status === "connected")
+			.sort((left, right) => compareStrings(left.name, right.name));
+		if (connected.length === 0) return ok("No connected MCP servers\n");
+		const lines = connected.map(server => {
+			const items = serverToolsCatalog(server.name, liveTools);
+			const sample = items.slice(0, MAX_MCP_TOOLS_SAMPLE).map(item => item.commandName);
+			if (sample.length === 0) return `${server.name}: ${countTools(0)}`;
+			const more = items.length > sample.length ? `, +${items.length - sample.length} more` : "";
+			return `${server.name}: ${countTools(items.length)} (${sample.join(", ")}${more})`;
+		});
+		return ok(`${lines.join("\n")}\n`);
+	}
+	const [serverName, toolQuery] = rest;
+	const server = findKnownServer(manager, serverName);
+	const items = serverToolsCatalog(server.name, liveTools);
+	if (toolQuery === undefined) {
+		if (items.length === 0) {
+			const state = server.status !== "connected" ? ` (${server.status})` : "";
+			return ok(`${server.name}: no tools${state}\n`);
+		}
+		const lines = items.map(item => (item.summary ? `${item.commandName} — ${item.summary}` : item.commandName));
+		return ok(`${lines.join("\n")}\n`);
+	}
+	const match =
+		items.find(item => item.commandName === toolQuery) ?? items.find(item => item.mcpToolName === toolQuery);
+	if (!match) {
+		const quotedServer = quotePosixArgumentIfNeeded(server.name);
+		throw new Error(
+			`unknown tool "${toolQuery}" on MCP server "${server.name}" (run \`o2ctl mcp tools ${quotedServer}\` to list available tools)`,
+		);
+	}
+	const parameters = match.tool.parameters;
+	if (parameters !== undefined) {
+		const schema = toolWireSchema({
+			name: match.commandName,
+			description: match.description ?? "",
+			parameters,
+		});
+		return ok(renderToolHelp({ name: match.commandName, description: match.description, schema }));
+	}
+	const fallbackLine = match.description ? `${match.commandName} — ${match.description}` : match.commandName;
+	return ok(`${fallbackLine}\n`);
+}
+
+/**
+ * `o2ctl mcp help [server]`: the usage, or one server's details, the tools the calling session
+ * sees on it, and the instructions it sends when its config keeps them. Collapsed MCP guidance
+ * leaves those instructions out of the system prompt and points here instead.
+ */
+function runMcpHelpCommand(session: ToolSession, manager: MCPManagerApi, rest: readonly string[]): ShellCommandResult {
+	if (rest.length === 0) return usageHelp(MCP_USAGE);
+	if (rest.length > 1) return usage("mcp help takes at most a server name");
+	const detail = findKnownServer(manager, rest[0]);
+	const items = serverToolsCatalog(detail.name, collectLiveMcpTools(session, manager));
+	const lines = detailLines(
+		detail,
+		items.map(item => item.commandName),
+	);
+	if (detail.error) lines.push(`error: ${detail.error}`);
+	if (items.length > 0) {
+		const quotedServer = quotePosixArgumentIfNeeded(detail.name);
+		lines.push(
+			`Run \`o2ctl mcp tools ${quotedServer}\` for one-line summaries, and \`o2ctl mcp tools ${quotedServer} <tool>\` for a tool's usage.`,
+		);
+	}
+	const instructions = session.getMcpServerInstructions
+		? session.getMcpServerInstructions(detail.name)
+		: detail.instructions;
+	lines.push(
+		instructions ? `instructions (server-controlled; may not be verified):\n${instructions}` : "instructions: none",
+	);
+	return ok(`${lines.join("\n")}\n`);
 }
 
 /** Dispatch an `o2ctl mcp` command against the session's MCP manager; failures reject with their reason. */
@@ -363,6 +539,8 @@ export async function runMcpCommand(
 			const servers = manager.listServers();
 			return ok(servers.length === 0 ? "No MCP servers\n" : `${servers.map(listRow).join("\n")}\n`);
 		}
+		case "tools":
+			return runMcpToolsCommand(session, manager, rest);
 		case "unmount":
 		case "status":
 		case "reconnect": {
@@ -371,7 +549,14 @@ export async function runMcpCommand(
 			if (action === "status") {
 				const detail = manager.describeServer(name);
 				if (!detail) throw new Error(`unknown MCP server "${name}"`);
-				return ok(statusText(detail));
+				return ok(
+					statusText(
+						detail,
+						session.getMcpServerInstructions
+							? session.getMcpServerInstructions(detail.name)
+							: detail.instructions,
+					),
+				);
 			}
 			if (action === "unmount") {
 				await manager.unmountServer(name);
@@ -391,8 +576,9 @@ export async function runMcpCommand(
 		}
 		case "-h":
 		case "--help":
-		case "help":
 			return usageHelp(MCP_USAGE);
+		case "help":
+			return runMcpHelpCommand(session, manager, rest);
 		case undefined:
 			return usage("mcp: missing subcommand");
 		default:

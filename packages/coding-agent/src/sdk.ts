@@ -126,6 +126,7 @@ import {
 } from "./extensibility/custom-commands";
 import { createAnnotationsAPI } from "./extensibility/custom-commands/bundled/annotate/api";
 import { discoverCustomToolPaths, loadCustomTools, type ToolPathWithSource } from "./extensibility/custom-tools";
+import { toolCommandNames } from "./exec/tool-command-host";
 import type {
 	CustomTool,
 	CustomToolContext,
@@ -208,6 +209,7 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
+import { isO2ctlMcpAvailable } from "./o2ctl";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
@@ -295,6 +297,8 @@ import {
 } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
+	inlinedMcpServerInstructions,
+	mcpToolCommandGuidanceOptions,
 	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
@@ -4678,9 +4682,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const own = mcpManager?.getServerInstructions();
 			const hosted = hostMcpServerInstructions?.();
 			if (!hosted || hosted.size === 0) return own;
-			if (!own || own.size === 0) return hosted;
-			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
+			const merged = new Map<string, string>(own ?? undefined);
+			for (const [name, text] of hosted) {
+				if (text.length > 0) merged.set(name, text);
+				else merged.delete(name);
+			}
+			if (merged.size === 0) return undefined;
+			return new Map([...merged].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		toolSession.getMcpServerInstructions = (serverName: string): string | undefined => {
+			const hosted = hostMcpServerInstructions?.();
+			if (hosted?.has(serverName)) return hosted.get(serverName) || undefined;
+			const own = mcpManager?.getServerInstructions();
+			if (own?.has(serverName)) return own.get(serverName) || undefined;
+			return toolSession.mcpManager?.describeServer(serverName)?.instructions;
+		};
+		/**
+		 * Whether `o2ctl mcp help <server>` can serve `serverName`: the bash tool serves `o2ctl mcp`
+		 * (MCP enabled, bash active, `o2ctl` not shadowed by a mounted command) and the session's own
+		 * manager knows the server. Servers a host supplies from elsewhere keep their tools listed and
+		 * their instructions inline.
+		 */
+		const canInspectMcpServerFor = (
+			serverName: string,
+			bashActive: boolean,
+			mountedCommandNames: Iterable<string>,
+		): boolean =>
+			bashActive &&
+			isO2ctlMcpAvailable(
+				toolSession.mcpManager !== undefined && toolSession.enableMCP !== false,
+				mountedCommandNames,
+			) &&
+			toolSession.mcpManager?.describeServer(serverName) !== undefined;
+		const canInspectMcpServer = (serverName: string): boolean =>
+			canInspectMcpServerFor(serverName, toolSession.isToolActive?.("bash") ?? true, toolCommandNames(toolSession));
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
@@ -4780,7 +4815,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `getServerInstructions()` are empty until the background connect
 			// completes; the rebuild that `refreshMCPTools` triggers post-discovery
 			// then picks up the mounted routes and any connected-server instructions.
-			const serverInstructions = readMcpServerInstructions();
+			const liveServerInstructions = readMcpServerInstructions();
 			// Drive guidance off the auto-learn BUILTINS currently registered (provenance,
 			// not just an active name): a custom/extension tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
@@ -4807,15 +4842,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						cfgToolsCommandInline.get(settings),
 					)
 				: undefined;
+			const canInspectForPrompt = (serverName: string): boolean =>
+				canInspectMcpServerFor(
+					serverName,
+					toolNames.includes("bash"),
+					toolCommands ? toolCommands.mountedNames : [],
+				);
 			const projection = projectMountedMCPToolCommandGuidance(
-				collectMountedMCPToolRoutes(toolCommands ? listToolCommands(toolCommands) : []),
+				toolCommands ? collectMountedMCPToolRoutes(listToolCommands(toolCommands)) : [],
+				mcpToolCommandGuidanceOptions(settings, canInspectForPrompt),
 			);
+			const isCollapsed = projection.collapsedServerNames.size > 0;
 			const routedCatalogNames = new Set(
-				projection.mappings
-					.filter(mapping => toolCommandPromptDocs?.catalog.has(mapping.name))
-					.map(mapping => mapping.name),
+				projection.coveredRoutes
+					.filter(route => toolCommandPromptDocs?.catalog.has(route.name))
+					.map(route => route.name),
 			);
-			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
+			if (projection.mappings.length > 0 || isCollapsed || projection.hasOmittedMappings) {
 				appendParts.push(
 					prompt
 						.render(mcpToolCommandGuidanceTemplate, {
@@ -4824,12 +4867,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								path: mapping.path,
 								summary: toolCommandPromptDocs?.catalog.get(mapping.name),
 							})),
-							hasCatalogOnlyTools: routedCatalogNames.size > 0,
+							collapsed: isCollapsed,
+							collapsedServers: projection.collapsedServers,
+							omittedServerCount: projection.omittedServerCount,
+							hasCatalogOnlyTools: projection.mappings.some(mapping => routedCatalogNames.has(mapping.name)),
 							hasOmittedTools: projection.hasOmittedMappings,
 						})
 						.trim(),
 				);
 			}
+			// Servers whose tools collapse into server-level guidance keep their instructions
+			// behind `o2ctl mcp help <server>`, which the guidance above names.
+			const serverInstructions = isCollapsed
+				? inlinedMcpServerInstructions(liveServerInstructions, projection.collapsedServerNames)
+				: liveServerInstructions;
 			if (serverInstructions && serverInstructions.size > 0) {
 				appendParts.push(
 					"## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
@@ -5990,6 +6041,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return out;
 			},
+			canInspectMcpServer,
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},

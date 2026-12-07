@@ -8,6 +8,22 @@ import { usageError, usageHelp } from "./usage";
 /** Name of the embedded shell's control command. */
 export const O2CTL_COMMAND = "o2ctl";
 
+/** Whether `o2ctl` is not shadowed by a mounted tool command of the same name. */
+export function isO2ctlCommandUnshadowed(mountedCommandNames: Iterable<string>): boolean {
+	for (const name of mountedCommandNames) {
+		if (name === O2CTL_COMMAND) return false;
+	}
+	return true;
+}
+
+/**
+ * Whether `o2ctl mcp` is served in the embedded shell: MCP is enabled on the session and no
+ * mounted tool command shadows `o2ctl`. Shared between `BashTool` and MCP prompt collapsing.
+ */
+export function isO2ctlMcpAvailable(mcpEnabled: boolean, mountedCommandNames: Iterable<string>): boolean {
+	return mcpEnabled && isO2ctlCommandUnshadowed(mountedCommandNames);
+}
+
 /** Which `o2ctl` namespaces a session serves; a disabled one answers like an unknown one. */
 export interface O2ctlNamespaces {
 	/** `o2ctl services`: while services can launch. */

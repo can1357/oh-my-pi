@@ -410,6 +410,8 @@ export interface AgentSessionConfig {
 	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Whether `o2ctl mcp help <server>` can serve the named server; only such servers' MCP routes collapse. */
+	canInspectMcpServer?: (serverName: string) => boolean;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
 	setMcpServerInstructionsSource?: (source: (() => Map<string, string> | undefined) | undefined) => void;
 	/** Time-traveling stream-rule manager. */
