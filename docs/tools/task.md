@@ -248,3 +248,13 @@ Artifacts and side channels:
 - **`on`:** a split into two or more subtasks adds a hidden reminder to the prompt listing the subtasks, the shared context, and the wrap-up items, and tells the agent to settle cross-subtask contracts, then delegate the subtasks in one parallel `task` call. A prompt that does not split gets nothing.
 
 Like auto-prewalk, it fails open: a missing native judge, a judge error or malformed answer, the 4-second timeout, an abort, or a superseded prompt leave the turn unchanged. Judgments are journaled as model usage under the purpose `auto-parallel`.
+
+
+## External runtimes
+
+An agent whose definition declares `runtime` (or a `task.agentRuntimeOverrides`
+entry) runs on an extension-registered external runtime instead of the
+in-process executor. The agent then owns its prompt, tools, history, and model;
+`model` on the task item is an opaque remote selector, not an OMP model. The
+runtime API, capability flags, and the scoped agent-control plane are described
+in [Task runtimes](../task-runtimes.md).

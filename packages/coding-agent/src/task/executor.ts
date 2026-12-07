@@ -598,6 +598,8 @@ export interface ExecutorOptions {
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
+	/** Called after the child's registry ref is admitted (before its first turn); remote spawns resolve `spawned` here. */
+	onAgentRegistered?: () => void;
 	/**
 	 * Receives the async job of each later turn of this kept-alive agent (a
 	 * parent message or IRC wake after the run ended): its progress, then its
@@ -702,6 +704,13 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * True when this subagent descends from an external task runtime. Its own
+	 * spawns must stay native-only, enforced when the spawn policy resolves.
+	 */
+	externalOrigin?: boolean;
+	/** Agent names from the task-tree root through the spawner, for nested cycle checks. */
+	agentAncestry?: readonly string[];
 	/** Runtime identity of the spawning session; names alone can collide across roots. */
 	parentSessionKey?: string;
 	/**
@@ -5856,6 +5865,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
+					externalOrigin: options.externalOrigin === true,
+					agentAncestry: options.agentAncestry,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.
@@ -5938,6 +5949,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				options.onAgentRegistered?.();
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -6069,6 +6081,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				systemPrompt: session.agent.state.systemPrompt,
 				task,
 				tools: persistedSubagentTools,
+				...(options.externalOrigin ? { externalOrigin: true } : {}),
+				...(options.agentAncestry ? { agentAncestry: options.agentAncestry } : {}),
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
 				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),

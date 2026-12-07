@@ -40,6 +40,8 @@ export interface SpawnRunBody {
 export interface SpawnIdentity {
 	agentId?: string;
 	detached: boolean;
+	/** Caller-held external id reservation whose `id` is {@link agentId}. */
+	externalIdReservation?: { readonly id: string; release(): void };
 }
 
 /** Owner bindings applied when a run is adopted. */
@@ -103,8 +105,11 @@ export class SpawnRun {
 		// Close the tap once the run settles. The rejection handler also keeps an
 		// unadopted run quiet: owners await `result` only after adoption, and a
 		// discarded run is never awaited.
-		const closeTools = () => this.tools.close();
-		void this.result.then(closeTools, closeTools);
+		const settle = () => {
+			this.tools.close();
+			this.identity.externalIdReservation?.release();
+		};
+		void this.result.then(settle, settle);
 	}
 
 	/** Bind the adopting owner: its abort cancels the run, and buffered progress/artifacts flush to it. */
@@ -138,6 +143,7 @@ export class SpawnRun {
 	discard(reason: string): void {
 		if (this.#discarded) return;
 		this.#discarded = true;
+		this.identity.externalIdReservation?.release();
 		this.#controller.abort(new Error(reason));
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;

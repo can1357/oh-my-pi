@@ -475,6 +475,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
+			externalOrigin: init.externalOrigin === true,
+			agentAncestry: init.agentAncestry,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).

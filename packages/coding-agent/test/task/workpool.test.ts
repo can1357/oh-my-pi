@@ -7,6 +7,7 @@ import type { AgentSession } from "../../src/session/agent-session";
 import { WaitTool } from "../../src/tools/wait";
 import type { CustomMessage } from "../../src/session/messages";
 import * as executor from "../../src/task/executor";
+import { NATIVE_TASK_RUNTIME_CAPABILITIES } from "../../src/task/runtime/types";
 import type {
 	EffectiveSubagentPolicy,
 	StructuredSubagentRequest,
@@ -38,6 +39,11 @@ const POLICY = {
 	applyChanges: true,
 	enableLsp: false,
 	enableIrc: true,
+	runtimeId: "omp",
+	runtimeCapabilities: NATIVE_TASK_RUNTIME_CAPABILITIES,
+	external: false,
+	runtimeGeneration: 0,
+	runtimeSignal: new AbortController().signal,
 } satisfies EffectiveSubagentPolicy;
 
 const managers = new Set<AsyncJobManager>();

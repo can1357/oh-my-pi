@@ -58,6 +58,7 @@ export function sessionResolveContext(
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),
+		rootSessionId: session.getRootSessionId?.() ?? owningSessionId(session),
 		agentRegistry: session.agentRegistry,
 		localProtocolOptions: contextLocalProtocolOptions(session),
 		skills: session.skills,

@@ -39,6 +39,8 @@ import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/leg
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
+import { TaskRuntimeRegistry, type TaskRuntimeCheckpoint } from "../../task/runtime/registry";
+import type { TaskRuntime } from "../../task/runtime/types";
 import { type ComposerShape, isBuiltinComposerShape } from "../../ui/styles/composer/shapes";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import { notifyTranscriptPresentersChanged } from "../../session/transcript/transcript-presentation";
@@ -128,6 +130,17 @@ export class ExtensionRuntimeNotInitializedError extends Error {
 export class ExtensionRuntime implements IExtensionRuntime {
 	flagValues = new Map<string, boolean | string>();
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }> = [];
+	taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
+	/** Session-owned runtime view: other sessions' extensions are not visible here. */
+	readonly taskRuntimeRegistry = new TaskRuntimeRegistry();
+	/** Who owns runtime disposal: the session, or a caller that preloaded this runtime. */
+	#taskRuntimeOwnership: "session" | "caller" = "session";
+	/** Every session-owned runtime ever registered, including suspended/unloaded ones. */
+	readonly #sessionTaskRuntimes = new Set<TaskRuntime>();
+	/** Nested extension-factory transactions; aborts and disposals fire only at the outermost commit. */
+	readonly #taskRuntimeTransactions: Array<{ readonly pendingDisposals: Set<TaskRuntime> }> = [];
+	/** Runtimes already disposed, so teardown and unload cannot double-dispose one. */
+	readonly #disposedTaskRuntimes = new Set<TaskRuntime>();
 
 	registerProvider(name: string, config: ProviderConfig, sourceId: string): void {
 		this.pendingProviderRegistrations.push({ name, config, sourceId });
@@ -136,6 +149,137 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		const remaining = this.pendingProviderRegistrations.filter(registration => registration.name !== name);
 		this.pendingProviderRegistrations.splice(0, this.pendingProviderRegistrations.length, ...remaining);
+	}
+
+	/** Mark who owns runtime disposal; set by the session host after it knows whether it preloaded the runtime. */
+	setTaskRuntimeOwnership(ownership: "session" | "caller"): void {
+		this.#taskRuntimeOwnership = ownership;
+	}
+
+	registerTaskRuntime(runtime: TaskRuntime, sourceId: string): void {
+		this.taskRuntimeRegistry.register(runtime, sourceId, {
+			deferPreviousAbort: this.#taskRuntimeTransactions.length > 0,
+		});
+		this.taskRuntimeRegistrations.push({ runtime, sourceId });
+		if (this.#taskRuntimeOwnership === "session") this.#sessionTaskRuntimes.add(runtime);
+	}
+
+	unregisterTaskRuntime(id: string, sourceId: string): void {
+		const transaction = this.#taskRuntimeTransactions.at(-1);
+		this.taskRuntimeRegistry.unregister(id, sourceId, { deferAbort: transaction !== undefined });
+		const removed = new Set<TaskRuntime>();
+		const remaining = this.taskRuntimeRegistrations.filter(registration => {
+			if (registration.runtime.id === id && registration.sourceId === sourceId) {
+				removed.add(registration.runtime);
+				return false;
+			}
+			return true;
+		});
+		this.taskRuntimeRegistrations.splice(0, this.taskRuntimeRegistrations.length, ...remaining);
+		// Explicit unload is terminal for that runtime instance; suspension below
+		// keeps it registered in {@link #sessionTaskRuntimes} for resume/teardown.
+		if (this.#taskRuntimeOwnership === "session") {
+			for (const runtime of removed) {
+				if (remaining.some(registration => registration.runtime === runtime)) continue;
+				if (transaction) transaction.pendingDisposals.add(runtime);
+				else this.#disposeTaskRuntime(runtime);
+			}
+		}
+	}
+
+	/** Snapshot exact runtime rows for a failed factory rollback. */
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
+		return this.taskRuntimeRegistry.checkpoint();
+	}
+
+	beginTaskRuntimeTransaction(): void {
+		this.#taskRuntimeTransactions.push({ pendingDisposals: new Set() });
+	}
+
+	commitTaskRuntimeTransaction(): void {
+		const transaction = this.#taskRuntimeTransactions.pop();
+		if (!transaction) return;
+		const parent = this.#taskRuntimeTransactions.at(-1);
+		if (parent) {
+			for (const runtime of transaction.pendingDisposals) parent.pendingDisposals.add(runtime);
+			return;
+		}
+		this.taskRuntimeRegistry.commitPendingLifetimeAborts();
+		const current = new Set(this.taskRuntimeRegistry.list());
+		for (const runtime of transaction.pendingDisposals) {
+			if (!current.has(runtime)) this.#disposeTaskRuntime(runtime);
+		}
+	}
+
+	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void {
+		const transaction = this.#taskRuntimeTransactions.pop();
+		const outermost = this.#taskRuntimeTransactions.length === 0;
+		this.taskRuntimeRegistry.restore(checkpoint);
+		if (outermost) this.taskRuntimeRegistry.abortPendingLifetimeAborts();
+		if (!transaction) return;
+		const checkpointRuntimes = new Set(checkpoint.entries.map(entry => entry.runtime));
+		const current = new Set(this.taskRuntimeRegistry.list());
+		for (const runtime of transaction.pendingDisposals) {
+			if (!checkpointRuntimes.has(runtime) && !current.has(runtime)) this.#disposeTaskRuntime(runtime);
+		}
+	}
+
+	/**
+	 * Reconcile the selectable set with the loaded extensions. Suspending a
+	 * source deactivates its runtimes and aborts their live lifetimes, so a
+	 * running remote task cannot keep spending after the user unloads the
+	 * extension. Other sources keep their registrations and in-flight work.
+	 */
+	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
+		this.taskRuntimeRegistry.setActiveForOwners(owner => activeSources.has(owner));
+		// Reconcile only the latest registration per (runtime id, owner). A
+		// successful same-id replacement leaves the superseded row in history for
+		// rollback, but replaying it here would abort the replacement it lost to.
+		const latest = new Map<string, { runtime: TaskRuntime; sourceId: string }>();
+		for (const registration of this.taskRuntimeRegistrations) {
+			latest.set(`${registration.sourceId}\0${registration.runtime.id}`, registration);
+		}
+		for (const { runtime, sourceId } of latest.values()) {
+			if (!activeSources.has(sourceId)) continue;
+			const binding = this.taskRuntimeRegistry.binding(runtime.id);
+			if (binding?.owner === sourceId && binding.runtime === runtime) continue;
+			this.taskRuntimeRegistry.register(runtime, sourceId);
+		}
+		// Suspended runtimes stay in #sessionTaskRuntimes so they can resume and
+		// so session teardown still disposes them; unloaded ones are disposed above.
+	}
+
+	/** Dispose one runtime exactly once. */
+	#disposeTaskRuntime(runtime: TaskRuntime): void {
+		if (this.#disposedTaskRuntimes.has(runtime)) return;
+		this.#disposedTaskRuntimes.add(runtime);
+		try {
+			const disposal = runtime.dispose?.();
+			if (disposal) {
+				void disposal.catch(error =>
+					logger.debug("Task runtime dispose failed", {
+						id: runtime.id,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			}
+		} catch (error) {
+			logger.debug("Task runtime dispose failed", {
+				id: runtime.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/** Session teardown: drop every extension runtime and release each session-owned runtime once. */
+	disposeTaskRuntimes(): void {
+		// A caller that preloaded this runtime owns its lifetime; leave both the
+		// selectable entries and the runtime instances for that caller.
+		if (this.#taskRuntimeOwnership !== "session") return;
+		this.taskRuntimeRegistry.clearExtensions();
+		this.taskRuntimeRegistrations.length = 0;
+		for (const runtime of this.#sessionTaskRuntimes) this.#disposeTaskRuntime(runtime);
+		this.#sessionTaskRuntimes.clear();
 	}
 
 	getShortcutConflict(): ShortcutConflict | undefined {
@@ -219,6 +363,39 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		config: ProviderConfig;
 		sourceId: string;
 	}> = [];
+	readonly taskRuntimeRegistrations: Array<{ runtime: TaskRuntime; sourceId: string }> = [];
+
+	get taskRuntimeRegistry() {
+		return this.runtime.taskRuntimeRegistry;
+	}
+
+	setTaskRuntimeOwnership(ownership: "session" | "caller"): void {
+		this.runtime.setTaskRuntimeOwnership(ownership);
+	}
+
+	checkpointTaskRuntimes(): TaskRuntimeCheckpoint {
+		return this.runtime.checkpointTaskRuntimes();
+	}
+
+	beginTaskRuntimeTransaction(): void {
+		this.runtime.beginTaskRuntimeTransaction();
+	}
+
+	commitTaskRuntimeTransaction(): void {
+		this.runtime.commitTaskRuntimeTransaction();
+	}
+
+	rollbackTaskRuntimeTransaction(checkpoint: TaskRuntimeCheckpoint): void {
+		this.runtime.rollbackTaskRuntimeTransaction(checkpoint);
+	}
+
+	syncTaskRuntimes(activeSources: ReadonlySet<string>): void {
+		this.runtime.syncTaskRuntimes(activeSources);
+	}
+
+	disposeTaskRuntimes(): void {
+		this.runtime.disposeTaskRuntimes();
+	}
 
 	get pi() {
 		return getCodingAgentApi();
@@ -481,6 +658,14 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
 	}
+
+	registerTaskRuntime(runtime: TaskRuntime): void {
+		this.runtime.registerTaskRuntime(runtime, this.extension.path);
+	}
+
+	unregisterTaskRuntime(id: string): void {
+		this.runtime.unregisterTaskRuntime(id, this.extension.path);
+	}
 }
 
 /**
@@ -518,15 +703,38 @@ async function runExtensionFactory(
 	runtime: IExtensionRuntime,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
+	const taskRuntimeRegistrationsCheckpoint = [...(runtime.taskRuntimeRegistrations ?? [])];
+	runtime.beginTaskRuntimeTransaction?.();
+	const taskRuntimeRegistryCheckpoint = runtime.checkpointTaskRuntimes?.();
 
 	try {
 		await factory(api);
+		runtime.commitTaskRuntimeTransaction?.();
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,
 			runtime.pendingProviderRegistrations.length,
 			...providerRegistrationCheckpoint,
 		);
+		// A failed factory must not leave half its runtimes selectable, and a
+		// replaced earlier registration must come back. Restore the exact
+		// registry rows: re-registering would reactivate a suspended runtime and
+		// abort the lifetime unrelated in-flight runs hold.
+		const taskRuntimeRegistrations = runtime.taskRuntimeRegistrations;
+		if (taskRuntimeRegistrations) {
+			const checkpointRuntimes = new Set(
+				taskRuntimeRegistryCheckpoint?.entries.map(entry => entry.runtime) ??
+					taskRuntimeRegistrationsCheckpoint.map(entry => entry.runtime),
+			);
+			for (const added of taskRuntimeRegistrations.slice(taskRuntimeRegistrationsCheckpoint.length)) {
+				if (checkpointRuntimes.has(added.runtime)) continue;
+				runtime.unregisterTaskRuntime(added.runtime.id, added.sourceId);
+			}
+			if (taskRuntimeRegistryCheckpoint) {
+				runtime.rollbackTaskRuntimeTransaction?.(taskRuntimeRegistryCheckpoint);
+			}
+			taskRuntimeRegistrations.splice(0, taskRuntimeRegistrations.length, ...taskRuntimeRegistrationsCheckpoint);
+		}
 		throw error;
 	}
 }

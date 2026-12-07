@@ -330,6 +330,7 @@ import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
+import { disposeLiveExternalAgentsForSession } from "./task/runtime/live-handles";
 import { isScoutSpawnable } from "./task/spawn-policy";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
@@ -1015,6 +1016,18 @@ export interface CreateAgentSessionOptions {
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
+	/**
+	 * True when this subagent descends from an external task runtime. Its own
+	 * `task` spawns may then start only native OMP agents (no external
+	 * re-entry), enforced at policy resolution.
+	 */
+	externalOrigin?: boolean;
+	/**
+	 * Agent names from the task-tree root through this session's own agent.
+	 * Forwarded to its `ToolSession` so nested spawns can refuse a target
+	 * already in the chain.
+	 */
+	agentAncestry?: readonly string[];
 	/**
 	 * Mark the session as a `/tan` fork: an idle wait then steers the fork to
 	 * wait again while its assignment is blocked.
@@ -2897,6 +2910,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			agentName: resolvedAgentName,
+			externalOrigin: options.externalOrigin === true,
+			agentAncestry: options.agentAncestry,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -3461,6 +3477,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
 		toolSession.preparedExtensions = extensionsResult.preparedExtensions;
+		toolSession.taskRuntimeRegistry = extensionsResult.runtime.taskRuntimeRegistry;
 		// Every extension source this session forwards, suspended ones included: the
 		// project-scope reconcile republishes the active subset into the forwarded lists.
 		const forwardableExtensionPaths = [...extensionPaths];
@@ -4157,6 +4174,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			createAnnotationsAPI,
 		);
+		// Task runtimes are session-owned executable configuration: rebuild the
+		// selectable set whenever an extension is suspended or resumed. A caller
+		// that preloaded the runtime keeps ownership of its lifetime.
+		const ownsTaskRuntimes = !options.preloadedExtensions || restrictToolNames;
+		extensionsResult.runtime.setTaskRuntimeOwnership?.(ownsTaskRuntimes ? "session" : "caller");
+		const syncTaskRuntimes = () =>
+			extensionsResult.runtime.syncTaskRuntimes?.(new Set(extensionRunner.getExtensionPaths()));
+		syncTaskRuntimes();
+		const unsubscribeTaskRuntimeSync = extensionRunner.onSuspensionChange(syncTaskRuntimes);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
@@ -5020,6 +5046,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
+			// The top-level session tree every ref in it shares: a subagent's
+			// recorded root, else this main session's own id.
+			sessionKey: options.rootSessionId ?? sessionManager.getSessionId(),
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
@@ -6002,6 +6031,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// closed and a late call records nothing. Each advisor's store closes when
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
+		// Session teardown releases this session's task runtimes; another session's
+		// extensions were never in its registry. A preloaded runtime shared by a
+		// caller (CLI/ACP) keeps its registrations for the next session that reuses
+		// it; that owner is responsible for the final disposal.
+		session.addDisposer(unsubscribeTaskRuntimeSync);
+		// An idle external handle outlives its initial turn. Closing the exact
+		// spawning AgentSession must dispose only that owner's handles, even
+		// when a preloaded extension runtime itself is left for a caller.
+		session.addDisposer(() => disposeLiveExternalAgentsForSession(session.instanceKey, "Owner session closed"));
+		if (ownsTaskRuntimes) {
+			session.addDisposer(() => extensionsResult.runtime.disposeTaskRuntimes?.());
+		}
 		if (hintStore) {
 			// Let in-flight compressions land before releasing the file, if a hint opened it.
 			session.addDisposer(() => {
