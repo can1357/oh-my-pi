@@ -58,7 +58,7 @@ export interface JobSnapshot {
 	 * Running task only: the automatic retry the agent is waiting on, with the
 	 * wait left when the snapshot was taken; see `AgentProgress.retryState`.
 	 */
-	retry?: { attempt: number; maxAttempts: number; remainingMs: number; errorMessage?: string };
+	retry?: { attempt: number; maxAttempts: number; remainingMs: number };
 	/** The job's live widget, while one is being drawn; frozen at its last state once the job settles. */
 	widget?: JobWidgetView;
 	resultText?: string;

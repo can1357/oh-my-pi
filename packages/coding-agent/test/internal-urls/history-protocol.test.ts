@@ -148,7 +148,7 @@ describe("history:// protocol", () => {
 		expect(resource.notes).toContain("Source: live session");
 	});
 
-	it("history://<id> narrows and compacts by query like archive.transcript", async () => {
+	it("history://<id> can select a turn and explicitly include thinking", async () => {
 		registerLive("HubAgent", [
 			userMessage("first ask"),
 			userMessage("second ask", 2),
@@ -166,6 +166,50 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=loud")).rejects.toThrow(
 			"history:// detail takes",
 		);
+	});
+
+	it("history query options don't opt into thinking implicitly", async () => {
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([
+				{ type: "thinking", thinking: "private implementation plan" },
+				{ type: "text", text: "read the headers" },
+			]),
+			{
+				role: "toolResult",
+				toolName: "read",
+				toolCallId: "headers",
+				content: [{ type: "text", text: "header contents" }],
+				isError: false,
+				timestamp: 3,
+			},
+		]);
+		const read = (query: string) => InternalUrlRouter.instance().resolve(`history://Worker?${query}`);
+		for (const query of ["turns=1&detail=user:full", "budget=4000", "detail=full"]) {
+			const resource = await read(query);
+			expect(resource.content).toContain("Implement the overlay engine");
+			expect(resource.content).toContain("read the headers");
+			expect(resource.content).not.toContain("private implementation plan");
+		}
+		expect((await read("detail=user:full")).content).not.toContain("header contents");
+		expect((await read("detail=result:full")).content).toContain("header contents");
+	});
+
+	it("does not quote a sibling's thinking back to Claude even when requested", async () => {
+		using dir = TempDir.createSync("@history-reader-");
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([{ type: "thinking", thinking: "private implementation plan" }]),
+		]);
+		const sessionFile = dir.join("session.jsonl");
+		const tool = new ReadTool(
+			makeToolSession(dir.path(), sessionFile, {
+				getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+			}),
+		);
+		const result = await tool.execute("sibling-thinking", { path: "history://Worker?detail=thinking:full" });
+		expect(readText(result)).toContain("Implement the overlay engine");
+		expect(readText(result)).not.toContain("private implementation plan");
 	});
 
 	it("preserves the existing bare history://current named-agent route", async () => {
