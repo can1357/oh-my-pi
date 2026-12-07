@@ -76,7 +76,7 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 		const parent = await createParent(dir, auth, settings);
 		try {
 			await mnemopiStarts[0]!.promise;
-			getMnemopiSessionState(parent)!.rememberScoped(MEMORY);
+			await getMnemopiSessionState(parent)!.rememberScoped(MEMORY);
 			await parent.prompt("Where is the deploy host?");
 			await parent.prompt("And which host serves staging?");
 			const parentPrompt = systemPrompts.at(-1)!;
