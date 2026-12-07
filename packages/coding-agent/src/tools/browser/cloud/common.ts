@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { errorMessage, getAgentDir, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { writeFileAtomically } from "../../../utils/atomic-file";
 import { ToolError } from "../../tool-errors";
 
 /** Cloud browser vendors `browser.provider` can name. */
@@ -19,6 +20,11 @@ export interface CloudProfileStore {
 	get(key: string): Promise<readonly string[]>;
 	/** Records `id` for `key` as the most recently used, keeping the others. */
 	add(key: string, id: string): Promise<void>;
+	/**
+	 * Runs `allocate` while no other omp process allocates a profile: looking an id up, creating one at the vendor and
+	 * recording it is one step, or two processes opening a new profile at once would each create one.
+	 */
+	exclusive<T>(allocate: () => Promise<T>): Promise<T>;
 }
 
 /** What a vendor needs to create one session. */
@@ -31,6 +37,8 @@ export interface CloudSessionRequest {
 	profiles: CloudProfileStore;
 	fetch: CloudFetch;
 	env: Record<string, string | undefined>;
+	/** How long to wait between checks of a profile the vendor is still saving. */
+	pollIntervalMs: number;
 }
 
 /** A vendor session omp created and must release: until then the vendor bills it. */
@@ -38,8 +46,11 @@ export interface CreatedCloudSession {
 	id: string;
 	/** CDP endpoint: a browser websocket, or an HTTP discovery endpoint. */
 	cdpUrl: string;
-	/** The vendor's live view, where a person can watch the session and take over (sign-in, 2FA, a captcha). */
-	liveViewUrl?: string;
+	/**
+	 * The vendor's live view of the page `targetId` (a CDP target id), where a person can watch it and take over
+	 * (sign-in, 2FA, a captcha); undefined when the vendor has none for it.
+	 */
+	liveView(targetId: string | undefined): Promise<string | undefined>;
 	release(): Promise<void>;
 }
 
@@ -58,6 +69,8 @@ export class CloudApiError extends ToolError {
 	constructor(
 		message: string,
 		readonly status: number,
+		/** The vendor's machine-readable error code (`code` in the body), when it sent one. */
+		readonly code?: string,
 	) {
 		super(message);
 		this.name = "CloudApiError";
@@ -65,20 +78,29 @@ export class CloudApiError extends ToolError {
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const ERROR_DETAIL_CHARS = 300;
 
-/** The vendor's own error text from an error body: `message`, `error.message`, `error` or `detail`, else the raw text. */
-function errorDetail(text: string): string {
+/**
+ * The vendor's own error text from an error body: `message`, `error.message`, `error` or `detail`, else the raw text.
+ * `scrub` runs before the text is cut to length, so a secret straddling the cut cannot leave its prefix behind.
+ */
+function errorDetail(body: unknown, text: string, scrub: (text: string) => string): string {
 	let detail = text;
+	if (isRecord(body)) {
+		const nested = isRecord(body.error) ? body.error.message : body.error;
+		const picked = [body.message, nested, body.detail].find(value => typeof value === "string" && value);
+		if (typeof picked === "string") detail = picked;
+	}
+	detail = scrub(detail).trim().replace(/\s+/g, " ");
+	return detail.length > ERROR_DETAIL_CHARS ? `${detail.slice(0, ERROR_DETAIL_CHARS)}…` : detail;
+}
+
+function parseJson(text: string): unknown {
 	try {
-		const body: unknown = JSON.parse(text);
-		if (isRecord(body)) {
-			const nested = isRecord(body.error) ? body.error.message : body.error;
-			const picked = [body.message, nested, body.detail].find(value => typeof value === "string" && value);
-			if (typeof picked === "string") detail = picked;
-		}
-	} catch {}
-	detail = detail.trim().replace(/\s+/g, " ");
-	return detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
+		return JSON.parse(text) as unknown;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -108,18 +130,19 @@ export async function cloudRequest(
 	}
 	const text = await response.text();
 	if (!response.ok) {
-		const detail = scrub(errorDetail(text)) || response.statusText;
+		const body = parseJson(text);
+		const detail = errorDetail(body, text, scrub) || response.statusText;
 		throw new CloudApiError(
 			`${label} API ${method} ${route} failed with HTTP ${response.status}: ${detail}`,
 			response.status,
+			optionalString(body, "code"),
 		);
 	}
 	if (!text.trim()) return undefined;
-	try {
-		return JSON.parse(text) as unknown;
-	} catch {
+	const body = parseJson(text);
+	if (body === undefined)
 		throw new ToolError(`${label} API ${method} ${route} answered with something other than JSON`);
-	}
+	return body;
 }
 
 /** `body[field]` as a non-empty string, else a ToolError naming what the vendor left out. */
@@ -157,11 +180,20 @@ export function profileKey(provider: CloudBrowserProviderId, profile: string): s
 }
 
 /**
- * The first id omp recorded for `key` that the current API key reaches. Ids another account created answer 404, as
- * do ones deleted in the vendor's dashboard or expired (Steel drops a profile unused for 30 days); none reachable
- * reads as none, so the caller creates a new one and records it beside them instead of failing every later open. A
- * 404 cannot tell another account's id from a dead one, so none is dropped: switching back to an earlier account's
- * key, or rotating it, finds that account's id again.
+ * What a stored profile id's vendor record says: `ready` to load, `pending` while the vendor still saves it (check
+ * again shortly), or `unusable` (a failed save, another project's context): skipped like a missing one.
+ */
+export type StoredProfileState = "ready" | "pending" | "unusable";
+
+/** How long a profile the vendor is still saving is waited for before the open fails. */
+const PROFILE_PENDING_LIMIT_MS = 30_000;
+
+/**
+ * The first id omp recorded for `key` that the current API key reaches and `state` reads as ready (default: any
+ * record). Ids another account created answer 404, as do ones deleted in the vendor's dashboard or expired (Steel
+ * drops a profile unused for 30 days); none usable reads as none, so the caller creates a new one and records it
+ * beside them instead of failing every later open. A 404 cannot tell another account's id from a dead one, so none is
+ * dropped: switching back to an earlier account's key, or rotating it, finds that account's id again.
  */
 export async function liveStoredId(
 	request: CloudSessionRequest,
@@ -169,41 +201,57 @@ export async function liveStoredId(
 	key: string,
 	route: (id: string) => string,
 	headers: Record<string, string>,
+	state: (body: unknown) => StoredProfileState = () => "ready",
 ): Promise<string | undefined> {
 	const ids = await request.profiles.get(key);
 	for (const [index, id] of ids.entries()) {
-		const live = await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers }).then(
-			() => true,
-			(err: unknown) => {
-				if (err instanceof CloudApiError && err.status === 404) return false;
-				throw err;
-			},
-		);
-		if (!live) continue;
+		const deadline = Date.now() + PROFILE_PENDING_LIMIT_MS;
+		let found: StoredProfileState | undefined;
+		for (;;) {
+			found = await cloudRequest(request, label, "GET", route(encodeURIComponent(id)), { headers }).then(
+				body => state(body),
+				(err: unknown) => {
+					if (err instanceof CloudApiError && err.status === 404) return undefined;
+					throw err;
+				},
+			);
+			if (found !== "pending") break;
+			if (Date.now() >= deadline) {
+				throw new ToolError(
+					`${label} is still saving the profile for browser.cloud.profile ${JSON.stringify(key.slice(key.indexOf(":") + 1))}; open again once it is saved.`,
+				);
+			}
+			await Bun.sleep(request.pollIntervalMs);
+		}
+		if (found !== "ready") continue;
 		// The account in use usually stays, so its id is checked first next time.
 		if (index > 0) await request.profiles.add(key, id);
 		return id;
 	}
 	if (ids.length)
-		logger.debug(`No ${label} profile omp recorded is on this account; creating a new one`, { key, ids });
+		logger.debug(`No ${label} profile omp recorded is usable on this account; creating a new one`, { key, ids });
 	return undefined;
 }
+
+/** How long first-use allocation waits for another omp process allocating a profile: up to a minute. */
+const ALLOCATE_LOCK = { retries: 600, retryDelayMs: 100 };
 
 /** The default store: `browser-cloud-profiles.json` in omp's agent directory. */
 export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-profiles.json")): CloudProfileStore {
 	const read = async (): Promise<Record<string, string[]>> => {
+		let parsed: unknown;
 		try {
-			const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-			if (!isRecord(parsed)) return {};
-			return Object.fromEntries(
-				Object.entries(parsed).flatMap(([key, ids]): [string, string[]][] =>
-					Array.isArray(ids) ? [[key, ids.filter((id): id is string => typeof id === "string")]] : [],
-				),
-			);
+			parsed = await Bun.file(file).json();
 		} catch (err) {
 			if (isEnoent(err)) return {};
 			throw new ToolError(`Cannot read the cloud browser profile ids in ${file}: ${errorMessage(err)}`);
 		}
+		if (!isRecord(parsed)) return {};
+		return Object.fromEntries(
+			Object.entries(parsed).flatMap(([key, ids]): [string, string[]][] =>
+				Array.isArray(ids) ? [[key, ids.filter((id): id is string => typeof id === "string")]] : [],
+			),
+		);
 	};
 	return {
 		async get(key) {
@@ -215,10 +263,13 @@ export function fileProfileStore(file = path.join(getAgentDir(), "browser-cloud-
 			await withFileLock(file, async () => {
 				const ids = await read();
 				ids[key] = [id, ...(ids[key] ?? []).filter(known => known !== id)];
-				const temp = `${file}.${process.pid}.tmp`;
-				await fs.writeFile(temp, `${JSON.stringify(ids, null, "\t")}\n`, { mode: 0o600 });
-				await fs.rename(temp, file);
+				await writeFileAtomically(file, `${JSON.stringify(ids, null, "\t")}\n`);
 			});
+		},
+		async exclusive(allocate) {
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			// A lock of its own: `add` inside `allocate` takes the file's.
+			return await withFileLock(`${file}.allocate`, allocate, ALLOCATE_LOCK);
 		},
 	};
 }

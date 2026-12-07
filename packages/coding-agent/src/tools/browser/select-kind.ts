@@ -13,15 +13,15 @@ import { resolveTernKind } from "./tern/kind";
 import { resolveWebKitKind } from "./webkit/kind";
 import {
 	cfgBrowserCdpUrl,
-	cfgBrowserCloudProfile,
 	cfgBrowserCmux,
 	cfgBrowserHeadless,
-	cfgBrowserProvider,
 	cfgBrowserRelay,
 	cfgBrowserRelayUrl,
 	cfgBrowserTern,
 	cfgBrowserWebKit,
 	cfgBrowserWebKitPath,
+	cfgOperatorBrowserCloudProfile,
+	cfgOperatorBrowserProvider,
 } from "./settings";
 
 /** Browsers `app` names by keyword; any other `app` is a CDP endpoint URL or an executable path. */
@@ -108,10 +108,12 @@ export function selectBrowserKind(
 		if (relayKind) return relayKind;
 	}
 	// A cloud vendor is as deliberate a choice as the relay, and outranks the standing cdpUrl fallback; subagents use
-	// it too, since it is not a surface in anyone's terminal.
-	const provider = cfgBrowserProvider.get(session.settings);
+	// it too, since it is not a surface in anyone's terminal. Only the operator's settings choose it: it bills their
+	// key and keeps their logins, so a project layer naming a vendor or profile is ignored.
+	const provider = cfgOperatorBrowserProvider.get(session.settings);
 	if (provider !== "local") {
-		return { kind: "cloud", provider, profile: cfgBrowserCloudProfile.get(session.settings)?.trim() || undefined };
+		const profile = cfgOperatorBrowserCloudProfile.get(session.settings)?.trim() || undefined;
+		return { kind: "cloud", provider, profile };
 	}
 	const configuredCdpUrl = cfgBrowserCdpUrl.get(session.settings)?.trim();
 	if (configuredCdpUrl) return { kind: "connected", cdpUrl: configuredCdpUrl.replace(/\/+$/, "") };

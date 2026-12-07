@@ -10,29 +10,55 @@ import {
 	requireString,
 } from "./common";
 
+const PAGE_SIZE = 100;
+
+/**
+ * The id of the profile named exactly `profile`, searching every page of the list: its `query` also matches user ids
+ * and other names containing it.
+ */
+async function findProfile(request: CloudSessionRequest, profile: string, headers: Record<string, string>) {
+	let seen = 0;
+	for (let page = 1; ; page++) {
+		const listed = await cloudRequest(
+			request,
+			"Browser Use",
+			"GET",
+			`/profiles?query=${encodeURIComponent(profile)}&pageSize=${PAGE_SIZE}&pageNumber=${page}`,
+			{ headers },
+		);
+		const items = isRecord(listed) && Array.isArray(listed.items) ? listed.items : [];
+		const id = optionalString(
+			items.find(item => isRecord(item) && item.name === profile),
+			"id",
+		);
+		if (id) return id;
+		seen += items.length;
+		const total = isRecord(listed) && typeof listed.totalItems === "number" ? listed.totalItems : seen;
+		if (!items.length || seen >= total) return undefined;
+	}
+}
+
 /**
  * The profile for `browser.cloud.profile`: the id omp recorded while it still exists, else the profile of that exact
- * name (the list searches names), else a new profile with that name.
+ * name, else a new profile with that name. Lookup, create and record run under the profile store's lock, so two
+ * processes opening a new profile at once make one.
  */
 async function profileId(request: CloudSessionRequest, profile: string, headers: Record<string, string>) {
 	const key = profileKey("browser-use", profile);
-	const known = await liveStoredId(request, "Browser Use", key, id => `/profiles/${id}`, headers);
-	if (known) return known;
-	const listed = await cloudRequest(request, "Browser Use", "GET", `/profiles?query=${encodeURIComponent(profile)}`, {
-		headers,
+	return await request.profiles.exclusive(async () => {
+		const known = await liveStoredId(request, "Browser Use", key, id => `/profiles/${id}`, headers);
+		if (known) return known;
+		const id =
+			(await findProfile(request, profile, headers)) ??
+			requireString(
+				await cloudRequest(request, "Browser Use", "POST", "/profiles", { headers, body: { name: profile } }),
+				"id",
+				"Browser Use",
+				"profile",
+			);
+		await request.profiles.add(key, id);
+		return id;
 	});
-	const items = isRecord(listed) && Array.isArray(listed.items) ? listed.items : [];
-	const match = items.find(item => isRecord(item) && item.name === profile);
-	const id =
-		optionalString(match, "id") ??
-		requireString(
-			await cloudRequest(request, "Browser Use", "POST", "/profiles", { headers, body: { name: profile } }),
-			"id",
-			"Browser Use",
-			"profile",
-		);
-	await request.profiles.add(key, id);
-	return id;
 }
 
 /**
@@ -58,11 +84,10 @@ export const browserUseProvider: CloudBrowserProvider = {
 				timeoutMs: 10_000,
 			});
 		};
-		return await releaseOnFailure("Browser Use", release, async () => ({
-			id,
-			cdpUrl: requireString(browser, "cdpUrl", "Browser Use", "browser"),
-			liveViewUrl: optionalString(browser, "liveUrl"),
-			release,
-		}));
+		return await releaseOnFailure("Browser Use", release, async () => {
+			const cdpUrl = requireString(browser, "cdpUrl", "Browser Use", "browser");
+			const liveViewUrl = optionalString(browser, "liveUrl");
+			return { id, cdpUrl, liveView: async () => liveViewUrl, release };
+		});
 	},
 };

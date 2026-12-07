@@ -15,7 +15,13 @@ import {
 	normalizeAppArgs,
 	waitForCdp,
 } from "./attach";
-import { type CloudBrowserProviderId, type CloudBrowserSession, openCloudBrowserSession } from "./cloud";
+import {
+	type CloudBrowserProviderId,
+	type CloudBrowserSession,
+	type CloudCredential,
+	openCloudBrowserSession,
+	resolveCloudCredential,
+} from "./cloud";
 import { type CmuxKind, CmuxUnavailableError } from "./cmux/rpc";
 import { CmuxSocketClient } from "./cmux/socket-client";
 import {
@@ -263,7 +269,13 @@ function isConnected(handle: BrowserHandle): boolean {
 
 export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
 	if (kind.kind === "spawned") kind = { ...kind, args: normalizeAppArgs(kind.path, kind.args, opts.cwd) };
-	const key = browserKey(kind);
+	// A cloud session belongs to the account whose key created it: the handle cache and the single flight are keyed by
+	// that account, so a caller with another key (or none: resolving throws) never receives it.
+	const cloud =
+		kind.kind === "cloud"
+			? await resolveCloudCredential(kind.provider, { authStorage: opts.authStorage, signal: opts.signal })
+			: undefined;
+	const key = cloud ? `${browserKey(kind)}:${cloud.scope}` : browserKey(kind);
 	for (;;) {
 		const existing = browsers.get(key);
 		if (existing) {
@@ -282,7 +294,7 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 			await untilAborted(opts.signal, () => pending.settled);
 			continue;
 		}
-		const open = openBrowserHandle(kind, opts);
+		const open = openBrowserHandle(kind, opts, cloud && { credential: cloud, key });
 		const settled = Promise.withResolvers<void>();
 		const entry = { settled: settled.promise };
 		// An open whose caller aborted stops being this key's single flight at once, so waiters start a fresh attempt
@@ -364,29 +376,46 @@ async function connectCdpEndpoint(cdpUrl: string, signal?: AbortSignal): Promise
 /**
  * Create a session at the cloud vendor and attach to it as a connected endpoint. A failed or aborted attach releases
  * the session (billing stops); errors name the vendor session, never its CDP URL, which carries the session's token.
+ * The handle carries `key`, which names the account (`credential`) the session belongs to.
  */
 async function openCloudHandle(
 	kind: Extract<PuppeteerBrowserKind, { kind: "cloud" }>,
 	opts: AcquireBrowserOptions,
+	scoped: { credential: CloudCredential; key: string } | undefined,
 ): Promise<PuppeteerBrowserHandle> {
 	const cloud = await openCloudBrowserSession(kind.provider, kind.profile, {
 		authStorage: opts.authStorage,
 		signal: opts.signal,
+		credential: scoped?.credential,
 	});
 	try {
 		return puppeteerHandle(kind, await connectCdpEndpoint(cloud.cdpUrl, opts.signal), {
+			key: scoped?.key ?? browserKey(kind),
 			cdpUrl: cloud.cdpUrl,
 			cloud,
 		});
 	} catch (err) {
 		await cloud.release();
 		if (err instanceof ToolAbortError) throw err;
-		const session = `${cloud.label} session ${cloud.id}`;
-		const reason = errorMessage(err)
-			.replaceAll(cloud.cdpUrl, session)
-			.replaceAll(displayCdpUrl(cloud.cdpUrl), session);
-		throw new ToolError(`Cannot attach to the ${cloud.label} cloud browser: ${reason}`);
+		throw new ToolError(
+			`Cannot attach to the ${cloud.label} cloud browser: ${cloudEndpointRedactor(cloud)(errorMessage(err))}`,
+		);
 	}
+}
+
+/**
+ * Replaces a cloud session's CDP URL (it carries the session's token), and any of `endpoints` derived from it, raw or
+ * as {@link displayCdpUrl} shows them, with the session's name.
+ */
+export function cloudEndpointRedactor(
+	cloud: CloudBrowserSession,
+	endpoints: readonly string[] = [],
+): (text: string) => string {
+	const session = `${cloud.label} session ${cloud.id}`;
+	const secrets = [...new Set([cloud.cdpUrl, ...endpoints].flatMap(url => (url ? [url, displayCdpUrl(url)] : [])))]
+		// The longest first, so a URL is never left half replaced by a shorter one it contains.
+		.sort((a, b) => b.length - a.length);
+	return text => secrets.reduce((redacted, secret) => redacted.replaceAll(secret, session), text);
 }
 
 /** Connect puppeteer to a CDP endpoint with omp's protocol timeout and no viewport override. */
@@ -523,7 +552,11 @@ async function openSpawnedHandle(
 	return puppeteerHandle(kind, browser, { cdpUrl, pid, subprocess });
 }
 
-async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions): Promise<BrowserHandle> {
+async function openBrowserHandle(
+	kind: BrowserKind,
+	opts: AcquireBrowserOptions,
+	cloud?: { credential: CloudCredential; key: string },
+): Promise<BrowserHandle> {
 	const key = browserKey(kind);
 	switch (kind.kind) {
 		case "cmux": {
@@ -560,7 +593,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 			return puppeteerHandle(kind, await connectCdpEndpoint(cdpUrl, opts.signal), { cdpUrl });
 		}
 		case "cloud":
-			return await openCloudHandle(kind, opts);
+			return await openCloudHandle(kind, opts, cloud);
 		case "relay":
 			return await openRelayHandle(kind, opts);
 		case "spawned":

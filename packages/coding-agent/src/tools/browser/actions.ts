@@ -8,6 +8,7 @@ import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { cloudProviderLabel } from "./cloud";
+import { BROWSER_LIVE_VIEW_EVENT_CHANNEL, type BrowserLiveViewEvent } from "./cloud/live-view";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
 import {
 	type CdpTarget,
@@ -844,10 +845,23 @@ async function openOnKind(
 		if (!params.url || !sameAddress(params.url, url)) opened += `, at ${details.url}`;
 		if (title) opened += `, titled ${JSON.stringify(title)}`;
 		const cloud = "browser" in tab.browser ? tab.browser.cloud : undefined;
+		// The live view link grants control of a session that may be signed in: it goes to the user's UI, and the
+		// model only learns whether the user has it.
+		let liveView: string | undefined;
+		if (cloud && result.created) {
+			const ui = session.eventBus?.hasListeners(BROWSER_LIVE_VIEW_EVENT_CHANNEL) ? session.eventBus : undefined;
+			const link = await cloud.liveView(tab.targetId);
+			if (link && ui) {
+				const event: BrowserLiveViewEvent = { tab: name, vendor: cloud.label, session: cloud.id, url: link };
+				ui.emit(BROWSER_LIVE_VIEW_EVENT_CHANNEL, event);
+				liveView = `The user has the ${cloud.label} live view of this tab, to watch or take over (sign-in, 2FA, a captcha): ask them when a page needs them.`;
+			} else if (link) {
+				liveView = `The ${cloud.label} live view link is not shown: it grants control of the session, and no user interface is attached to hand it to.`;
+			}
+		}
 		const lines = [
 			opened,
-			cloud?.liveViewUrl &&
-				`Live view of the ${cloud.label} session, for a person to watch or take over (sign-in, 2FA, a captcha); the link grants control of the session: ${cloud.liveViewUrl}`,
+			liveView,
 			...(tab.backend === "tern" ? ternNotes(tab, params.viewport) : []),
 			...notes,
 			result.note,

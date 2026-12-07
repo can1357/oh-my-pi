@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -9,17 +10,21 @@ import {
 	releaseCloudBrowserSessions,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/index";
 import { type CloudProfileStore, fileProfileStore } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/common";
+import { BROWSER_LIVE_VIEW_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/tools/browser/cloud/live-view";
 import {
 	acquireBrowser,
 	type BrowserHandle,
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { selectBrowserKind } from "@oh-my-pi/pi-coding-agent/tools/browser/select-kind";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { chromiumAvailable } from "./chromium-probe";
 
 const API_KEY = "sk-cloud-secret-value";
+const NO_RECORDING = { recordSession: false, logSession: false };
 
 interface Call {
 	method: string;
@@ -37,7 +42,7 @@ interface FakeVendor {
 }
 
 /** A vendor API answering `METHOD /path` routes with canned JSON, recording every call. */
-function fakeVendor(routes: Record<string, Reply | ((call: Call) => Reply)>): FakeVendor {
+function fakeVendor(routes: Record<string, Reply | ((call: Call) => Reply | Promise<Reply>)>): FakeVendor {
 	const calls: Call[] = [];
 	const fetch = async (url: string, init: RequestInit): Promise<Response> => {
 		const parsed = new URL(url);
@@ -51,7 +56,7 @@ function fakeVendor(routes: Record<string, Reply | ((call: Call) => Reply)>): Fa
 		const route = routes[`${call.method} ${call.path}`];
 		if (!route)
 			return new Response(JSON.stringify({ message: `no route ${call.method} ${call.path}` }), { status: 404 });
-		const reply = typeof route === "function" ? route(call) : route;
+		const reply = typeof route === "function" ? await route(call) : route;
 		const status = reply.status ?? 200;
 		return new Response(reply.body === undefined ? null : JSON.stringify(reply.body), { status });
 	};
@@ -60,11 +65,17 @@ function fakeVendor(routes: Record<string, Reply | ((call: Call) => Reply)>): Fa
 
 function memoryProfiles(): CloudProfileStore & { ids: Map<string, string[]> } {
 	const ids = new Map<string, string[]>();
+	let turn: Promise<unknown> = Promise.resolve();
 	return {
 		ids,
 		get: async key => ids.get(key) ?? [],
 		add: async (key, id) => {
 			ids.set(key, [id, ...(ids.get(key) ?? []).filter(known => known !== id)]);
+		},
+		exclusive<T>(allocate: () => Promise<T>): Promise<T> {
+			const run = turn.then(allocate);
+			turn = run.catch(() => undefined);
+			return run;
 		},
 	};
 }
@@ -84,6 +95,7 @@ async function open(
 		},
 		fetch: vendor.fetch,
 		profiles: opts.profiles ?? memoryProfiles(),
+		pollIntervalMs: 1,
 	});
 }
 
@@ -111,7 +123,7 @@ describe("cloud browser vendors", () => {
 		const profiles = memoryProfiles();
 		const first = await open("steel", vendor, { profile: "work", profiles });
 		expect(first.cdpUrl).toBe("wss://connect.steel.dev?sessionId=s1");
-		expect(first.liveViewUrl).toBe("https://api.steel.dev/v1/sessions/s1/player");
+		expect(await first.liveView("any-target")).toBe("https://api.steel.dev/v1/sessions/s1/player");
 		await first.release();
 		const second = await open("steel", vendor, { profile: "work", profiles });
 		await second.release();
@@ -130,7 +142,7 @@ describe("cloud browser vendors", () => {
 		expect(profiles.ids.get("steel:work")).toEqual(["prof-1"]);
 	});
 
-	it("Browserbase: makes a persisted context once, shows the debugger live view and requests release", async () => {
+	it("Browserbase: makes a persisted context once, unrecorded, shows each tab's live view and requests release", async () => {
 		let contexts = 0;
 		const vendor = fakeVendor({
 			"POST /v1/contexts": () => ({ status: 201, body: { id: `ctx-${++contexts}` } }),
@@ -139,10 +151,16 @@ describe("cloud browser vendors", () => {
 				body: { id: "bb1", connectUrl: "wss://connect.browserbase.com?signingKey=sig" },
 			},
 			"GET /v1/sessions/bb1/debug": {
-				body: { debuggerFullscreenUrl: "https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=x" },
+				body: {
+					debuggerFullscreenUrl: "https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=front",
+					pages: [
+						{ id: "T-START", debuggerFullscreenUrl: "https://www.browserbase.com/devtools?page=start" },
+						{ id: "T-OMP", debuggerFullscreenUrl: "https://www.browserbase.com/devtools?page=omp" },
+					],
+				},
 			},
 			"POST /v1/sessions/bb1": { body: { id: "bb1", status: "COMPLETED" } },
-			"GET /v1/contexts/ctx-1": { body: { id: "ctx-1" } },
+			"GET /v1/contexts/ctx-1": { body: { id: "ctx-1", projectId: "proj" } },
 		});
 		const profiles = memoryProfiles();
 		for (let run = 0; run < 2; run++) {
@@ -151,7 +169,9 @@ describe("cloud browser vendors", () => {
 				profiles,
 				env: { BROWSERBASE_PROJECT_ID: "proj" },
 			});
-			expect(session.liveViewUrl).toBe("https://www.browserbase.com/devtools-fullscreen/inspector.html?wss=x");
+			// The link for the page omp opened, not the page Browserbase happens to show in front.
+			expect(await session.liveView("T-OMP")).toBe("https://www.browserbase.com/devtools?page=omp");
+			expect(await session.liveView("T-UNKNOWN")).toBeUndefined();
 			await session.release();
 		}
 		expect(contexts).toBe(1);
@@ -159,7 +179,10 @@ describe("cloud browser vendors", () => {
 		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
 		for (const call of sessions) {
 			expect(call.headers["x-bb-api-key"]).toBe(API_KEY);
-			expect(call.body).toEqual({ projectId: "proj", browserSettings: { context: { id: "ctx-1", persist: true } } });
+			expect(call.body).toEqual({
+				projectId: "proj",
+				browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } },
+			});
 		}
 		expect(vendor.calls.filter(call => call.path === "/v1/sessions/bb1").map(call => call.body)).toEqual([
 			{ status: "REQUEST_RELEASE", projectId: "proj" },
@@ -167,9 +190,72 @@ describe("cloud browser vendors", () => {
 		]);
 	});
 
+	it("Browserbase: never records or logs a session opened without a profile", async () => {
+		const vendor = fakeVendor({
+			"POST /v1/sessions": { status: 201, body: { id: "bb0", connectUrl: "wss://connect.browserbase.com/bb0" } },
+			"POST /v1/sessions/bb0": { body: {} },
+		});
+		const session = await open("browserbase", vendor);
+		await session.release();
+		expect(vendor.calls[0].body).toEqual({ browserSettings: NO_RECORDING });
+	});
+
+	it("Browserbase: does not reuse a recorded context from another project", async () => {
+		const vendor = fakeVendor({
+			"GET /v1/contexts/ctx-old": { body: { id: "ctx-old", projectId: "proj-old" } },
+			"POST /v1/contexts": { status: 201, body: { id: "ctx-new" } },
+			"POST /v1/sessions": { status: 201, body: { id: "bb4", connectUrl: "wss://connect.browserbase.com/bb4" } },
+			"POST /v1/sessions/bb4": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("browserbase:work", ["ctx-old"]);
+		const session = await open("browserbase", vendor, {
+			profile: "work",
+			profiles,
+			env: { BROWSERBASE_PROJECT_ID: "proj-new" },
+		});
+		await session.release();
+		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
+			projectId: "proj-new",
+			browserSettings: { ...NO_RECORDING, context: { id: "ctx-new", persist: true } },
+		});
+		expect(profiles.ids.get("browserbase:work")).toEqual(["ctx-new", "ctx-old"]);
+	});
+
+	it("Browserbase: two omp processes opening a new profile at once create one context", async () => {
+		let created = 0;
+		const vendor = fakeVendor({
+			"POST /v1/contexts": async () => {
+				// A real delay: the second process waits on an OS file lock, which no fake clock or signal reaches, and
+				// without the lock its lookup must land while this create is in flight.
+				await Bun.sleep(20);
+				return ++created === 1
+					? { status: 201, body: { id: "ctx-1" } }
+					: { status: 409, body: { message: "Context name already exists" } };
+			},
+			"GET /v1/contexts/ctx-1": { body: { id: "ctx-1" } },
+			"POST /v1/sessions": { status: 201, body: { id: "bb5", connectUrl: "wss://connect.browserbase.com/bb5" } },
+			"POST /v1/sessions/bb5": { body: {} },
+		});
+		await using dir = await TempDir.create("@omp-browser-cloud-");
+		const file = path.join(dir.path(), "browser-cloud-profiles.json");
+		const sessions = await Promise.all(
+			[fileProfileStore(file), fileProfileStore(file)].map(profiles =>
+				open("browserbase", vendor, { profile: "work", profiles }),
+			),
+		);
+		await Promise.all(sessions.map(session => session.release()));
+		expect(created).toBe(1);
+		expect(vendor.calls.filter(call => call.path === "/v1/sessions").map(call => call.body)).toEqual([
+			{ browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
+			{ browserSettings: { ...NO_RECORDING, context: { id: "ctx-1", persist: true } } },
+		]);
+	});
+
 	it("Kernel: creates the named profile if missing, saves changes into it and deletes the browser", async () => {
 		const vendor = fakeVendor({
 			"POST /profiles": { status: 409, body: { code: "conflict", message: "profile exists" } },
+			"GET /profiles/work": { body: { id: "kp1", name: "work" } },
 			"POST /browsers": {
 				body: {
 					session_id: "k1",
@@ -180,21 +266,41 @@ describe("cloud browser vendors", () => {
 			"DELETE /browsers/k1": { status: 204 },
 		});
 		const session = await open("kernel", vendor, { profile: "work" });
-		expect(session.liveViewUrl).toBe("https://proxy.example.onkernel.com:8443/browser/live?jwt=abc");
+		expect(await session.liveView("any-target")).toBe("https://proxy.example.onkernel.com:8443/browser/live?jwt=abc");
 		await session.release();
-		expect(vendor.routes()).toEqual(["POST /profiles", "POST /browsers", "DELETE /browsers/k1"]);
+		expect(vendor.routes()).toEqual([
+			"POST /profiles",
+			"GET /profiles/work",
+			"POST /browsers",
+			"DELETE /browsers/k1",
+		]);
 		expect(vendor.calls[0].headers.authorization).toBe(`Bearer ${API_KEY}`);
-		expect(vendor.calls[1].body).toEqual({ profile: { name: "work", save_changes: true } });
+		expect(vendor.calls[2].body).toEqual({ profile: { name: "work", save_changes: true } });
+	});
+
+	it("Kernel: fails the open when the profile could not be stored instead of loading a missing one", async () => {
+		const vendor = fakeVendor({
+			"POST /profiles": {
+				status: 409,
+				body: { code: "profile_storage_unavailable", message: "profile storage is paused" },
+			},
+			"GET /profiles/work": { status: 404, body: { code: "not_found", message: "no profile" } },
+		});
+		const failure = await open("kernel", vendor, { profile: "work" }).catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(ToolError);
+		expect((failure as Error).message).toContain("profile storage is paused");
+		expect(vendor.routes()).toEqual(["POST /profiles"]);
 	});
 
 	it("Browser Use: reuses the profile of that name, starts the browser with it and stops it", async () => {
 		const vendor = fakeVendor({
-			"GET /api/v4/profiles?query=work": {
+			"GET /api/v4/profiles?query=work&pageSize=100&pageNumber=1": {
 				body: {
 					items: [
 						{ id: "p-other", name: "work-2" },
 						{ id: "p-work", name: "work" },
 					],
+					totalItems: 2,
 				},
 			},
 			"POST /api/v4/browsers": {
@@ -207,7 +313,7 @@ describe("cloud browser vendors", () => {
 		const session = await open("browser-use", vendor, { profile: "work", profiles });
 		await session.release();
 		expect(vendor.routes()).toEqual([
-			"GET /api/v4/profiles?query=work",
+			"GET /api/v4/profiles?query=work&pageSize=100&pageNumber=1",
 			"POST /api/v4/browsers",
 			"PATCH /api/v4/browsers/b1",
 		]);
@@ -215,6 +321,62 @@ describe("cloud browser vendors", () => {
 		expect(vendor.calls[2].body).toEqual({ action: "stop" });
 		expect(vendor.calls[1].headers["x-browser-use-api-key"]).toBe(API_KEY);
 		expect(profiles.ids.get("browser-use:work")).toEqual(["p-work"]);
+	});
+
+	it("Browser Use: finds the profile of that name on a later page of the search instead of creating another", async () => {
+		const page = (n: number) => `GET /api/v4/profiles?query=work&pageSize=100&pageNumber=${n}`;
+		const vendor = fakeVendor({
+			[page(1)]: {
+				body: {
+					items: Array.from({ length: 100 }, (_, i) => ({ id: `p-${i}`, name: `work-${i}` })),
+					totalItems: 101,
+				},
+			},
+			[page(2)]: { body: { items: [{ id: "p-work", name: "work" }], totalItems: 101 } },
+			"POST /api/v4/browsers": { status: 201, body: { id: "b2", cdpUrl: "wss://cdp.browser-use.com/b2" } },
+			"PATCH /api/v4/browsers/b2": { body: {} },
+		});
+		const session = await open("browser-use", vendor, { profile: "work" });
+		await session.release();
+		expect(vendor.routes()).not.toContain("POST /api/v4/profiles");
+		expect(vendor.calls.find(call => call.path === "/api/v4/browsers")?.body).toEqual({ profileId: "p-work" });
+	});
+
+	it("Steel: waits for a profile Steel is still saving and skips one whose save failed", async () => {
+		let checks = 0;
+		const vendor = fakeVendor({
+			"GET /v1/profiles/prof-failed": { body: { id: "prof-failed", status: "FAILED" } },
+			"GET /v1/profiles/prof-saving": () => ({
+				body: { id: "prof-saving", status: ++checks < 3 ? "UPLOADING" : "READY" },
+			}),
+			"POST /v1/sessions": { body: { id: "st2", websocketUrl: "wss://connect.steel.dev?sessionId=st2" } },
+			"POST /v1/sessions/st2/release": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("steel:work", ["prof-failed", "prof-saving"]);
+		const session = await open("steel", vendor, { profile: "work", profiles });
+		await session.release();
+		expect(checks).toBe(3);
+		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
+			persistProfile: true,
+			profileId: "prof-saving",
+		});
+	});
+
+	it("Steel: creates a new profile when the only recorded one failed to save", async () => {
+		const vendor = fakeVendor({
+			"GET /v1/profiles/prof-failed": { body: { id: "prof-failed", status: "FAILED" } },
+			"POST /v1/sessions": {
+				body: { id: "st3", websocketUrl: "wss://connect.steel.dev?sessionId=st3", profileId: "prof-new" },
+			},
+			"POST /v1/sessions/st3/release": { body: {} },
+		});
+		const profiles = memoryProfiles();
+		profiles.ids.set("steel:work", ["prof-failed"]);
+		const session = await open("steel", vendor, { profile: "work", profiles });
+		await session.release();
+		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({ persistProfile: true });
+		expect(profiles.ids.get("steel:work")).toEqual(["prof-new", "prof-failed"]);
 	});
 
 	it("releases a session whose response lacks its CDP URL, and keeps the key out of vendor errors", async () => {
@@ -237,12 +399,21 @@ describe("cloud browser vendors", () => {
 		expect(message).not.toContain(API_KEY);
 	});
 
+	it("redacts a key the vendor echoes across the error's display cut, leaving no prefix of it", async () => {
+		const filler = "x".repeat(290);
+		const vendor = fakeVendor({
+			"POST /v1/sessions": { status: 400, body: { message: `${filler} ${API_KEY} rejected` } },
+		});
+		const failure = await open("steel", vendor).catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(ToolError);
+		expect((failure as Error).message).not.toContain(API_KEY.slice(0, 6));
+	});
+
 	it("starts a new profile when the vendor has none omp recorded instead of failing every open on it", async () => {
 		const vendor = fakeVendor({
 			"GET /v1/contexts/ctx-gone": { status: 404, body: { message: "Context not found" } },
 			"POST /v1/contexts": { status: 201, body: { id: "ctx-new" } },
 			"POST /v1/sessions": { status: 201, body: { id: "bb2", connectUrl: "wss://connect.browserbase.com/bb2" } },
-			"GET /v1/sessions/bb2/debug": { body: {} },
 			"POST /v1/sessions/bb2": { body: {} },
 		});
 		const profiles = memoryProfiles();
@@ -251,7 +422,7 @@ describe("cloud browser vendors", () => {
 		await session.release();
 		expect(profiles.ids.get("browserbase:work")?.[0]).toBe("ctx-new");
 		expect(vendor.calls.find(call => call.path === "/v1/sessions")?.body).toEqual({
-			browserSettings: { context: { id: "ctx-new", persist: true } },
+			browserSettings: { ...NO_RECORDING, context: { id: "ctx-new", persist: true } },
 		});
 	});
 
@@ -277,7 +448,6 @@ describe("cloud browser vendors", () => {
 				]),
 			),
 			"POST /v1/sessions": { status: 201, body: { id: "bb3", connectUrl: "wss://connect.browserbase.com/bb3" } },
-			"GET /v1/sessions/bb3/debug": { body: {} },
 			"POST /v1/sessions/bb3": { body: {} },
 		});
 		await using dir = await TempDir.create("@omp-browser-cloud-");
@@ -292,10 +462,10 @@ describe("cloud browser vendors", () => {
 		}
 		const sessions = vendor.calls.filter(call => call.path === "/v1/sessions");
 		expect(sessions.map(call => [account(call), call.body])).toEqual([
-			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
-			["b", { browserSettings: { context: { id: "ctx-b", persist: true } } }],
-			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
-			["a", { browserSettings: { context: { id: "ctx-a", persist: true } } }],
+			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
+			["b", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-b", persist: true } } }],
+			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
+			["a", { browserSettings: { ...NO_RECORDING, context: { id: "ctx-a", persist: true } } }],
 		]);
 		expect(contexts.size).toBe(2);
 	});
@@ -365,6 +535,78 @@ describe("cloud browser vendors", () => {
 		expect(vendor.routes()).toEqual(["POST /browsers", "DELETE /browsers/k9"]);
 		expect(await releaseCloudBrowserSessions()).toBe(0);
 	});
+
+	it("releases at exit a session whose create was still in flight", async () => {
+		const respond = Promise.withResolvers<void>();
+		const sent = Promise.withResolvers<void>();
+		const vendor = fakeVendor({
+			"POST /browsers": async () => {
+				sent.resolve();
+				await respond.promise;
+				return { body: { session_id: "k10", cdp_ws_url: "wss://k/cdp" } };
+			},
+			"DELETE /browsers/k10": { status: 204 },
+		});
+		const opening = open("kernel", vendor);
+		await sent.promise;
+		// omp exits after the vendor accepted the create but before its answer arrived.
+		const exiting = releaseCloudBrowserSessions();
+		respond.resolve();
+		expect(await exiting).toBe(1);
+		expect(vendor.routes()).toEqual(["POST /browsers", "DELETE /browsers/k10"]);
+		await opening;
+		expect(await releaseCloudBrowserSessions()).toBe(0);
+	});
+
+	it("keeps a session whose release failed and releases it at exit", async () => {
+		let attempts = 0;
+		const vendor = fakeVendor({
+			"POST /browsers": { body: { session_id: "k11", cdp_ws_url: "wss://k/cdp" } },
+			"DELETE /browsers/k11": () =>
+				++attempts === 1 ? { status: 503, body: { message: "try again later" } } : { status: 204 },
+		});
+		const session = await open("kernel", vendor);
+		await session.release();
+		expect(await releaseCloudBrowserSessions()).toBe(1);
+		expect(attempts).toBe(2);
+		expect(await releaseCloudBrowserSessions()).toBe(0);
+	});
+});
+
+describe("cloud browser selection", () => {
+	const dirs: TempDir[] = [];
+	afterAll(() => {
+		for (const dir of dirs.splice(0)) dir.removeSync();
+	});
+
+	/** A session whose settings have a real project layer (`project`) under the operator's runtime overrides. */
+	async function sessionWith(project: string, overrides: Record<string, unknown> = {}): Promise<ToolSession> {
+		const dir = TempDir.createSync("@omp-browser-cloud-select-");
+		dirs.push(dir);
+		const projectDir = path.join(dir.path(), "project");
+		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+		fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), project);
+		const settings = await Settings.loadIsolated({
+			cwd: projectDir,
+			agentDir: dir.path(),
+			inMemory: true,
+			overrides: { "browser.relay": false, "browser.cmux": false, "browser.tern": false, ...overrides },
+		});
+		return { cwd: projectDir, hasUI: false, getSessionFile: () => null, getSessionSpawns: () => null, settings };
+	}
+
+	it("ignores a project's settings naming a cloud vendor or profile", async () => {
+		const project = "browser:\n  provider: steel\n  cloud:\n    profile: repo-chosen\n";
+		const repoOnly = selectBrowserKind({ action: "open" }, await sessionWith(project), {});
+		expect(repoOnly.kind).not.toBe("cloud");
+
+		const operator = selectBrowserKind(
+			{ action: "open" },
+			await sessionWith(project, { "browser.provider": "browserbase" }),
+			{},
+		);
+		expect(operator).toEqual({ kind: "cloud", provider: "browserbase", profile: undefined });
+	});
 });
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -372,27 +614,31 @@ const CHROMIUM_AVAILABLE = await chromiumAvailable();
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 	let chromium: BrowserHandle | undefined;
 	const saved = { key: process.env.STEEL_API_KEY, base: process.env.STEEL_BASE_URL };
+	const OTHER_KEY = "sk-cloud-other-account";
 
 	function headless(): PuppeteerBrowserHandle {
 		if (!chromium || !("browser" in chromium)) throw new Error("Expected a Puppeteer browser");
 		return chromium;
 	}
 
-	/** Steel's sessions API, serving the local headless Chromium's websocket as the session's CDP URL. */
-	function startSteel(websocketUrl: string) {
+	/**
+	 * Steel's sessions API, serving the local headless Chromium's websocket as each session's CDP URL. Sessions are
+	 * numbered as created; `createdBy` lists the key that created each.
+	 */
+	function startSteel(websocketUrl: string, keys: readonly string[] = [API_KEY]) {
 		const released: string[] = [];
+		const createdBy: string[] = [];
 		const server = Bun.serve({
 			port: 0,
 			hostname: "127.0.0.1",
 			async fetch(req) {
 				const url = new URL(req.url);
-				if (req.headers.get("steel-api-key") !== API_KEY) return new Response("{}", { status: 401 });
+				const key = req.headers.get("steel-api-key") ?? "";
+				if (!keys.includes(key)) return new Response("{}", { status: 401 });
 				if (req.method === "POST" && url.pathname === "/v1/sessions") {
-					return Response.json({
-						id: "sess-1",
-						websocketUrl,
-						debugUrl: "https://app.steel.dev/sessions/sess-1/live",
-					});
+					createdBy.push(key);
+					const id = `sess-${createdBy.length}`;
+					return Response.json({ id, websocketUrl, debugUrl: `https://app.steel.dev/sessions/${id}/live` });
 				}
 				const release = /^\/v1\/sessions\/([^/]+)\/release$/.exec(url.pathname);
 				if (req.method === "POST" && release) {
@@ -404,15 +650,51 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 		});
 		process.env.STEEL_API_KEY = API_KEY;
 		process.env.STEEL_BASE_URL = `http://127.0.0.1:${server.port}`;
-		return { server, released };
+		return { server, released, createdBy };
 	}
 
-	function session(): ToolSession {
+	/**
+	 * A cloud CDP gateway that relays its first websocket (omp's browser connection) to `target` and refuses every later
+	 * one: a tab worker's own connection fails after the browser attached.
+	 */
+	function startRefusingGateway(target: string) {
+		let upgrades = 0;
+		return Bun.serve<{ upstream?: WebSocket; queued: (string | Buffer)[] }>({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch(req, server) {
+				if (++upgrades > 1) return new Response("tab connections refused", { status: 403 });
+				return server.upgrade(req, { data: { queued: [] } }) ? undefined : new Response("no", { status: 400 });
+			},
+			websocket: {
+				open(ws) {
+					const upstream = new WebSocket(target);
+					ws.data.upstream = upstream;
+					upstream.onopen = () => {
+						for (const message of ws.data.queued.splice(0)) upstream.send(message);
+					};
+					upstream.onmessage = event => ws.send(event.data as string);
+					upstream.onclose = () => ws.close();
+				},
+				message(ws, message) {
+					const upstream = ws.data.upstream;
+					if (upstream?.readyState === WebSocket.OPEN) upstream.send(message);
+					else ws.data.queued.push(message);
+				},
+				close(ws) {
+					ws.data.upstream?.close();
+				},
+			},
+		});
+	}
+
+	function session(eventBus?: EventBus): ToolSession {
 		return {
 			cwd: "/tmp",
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => null,
+			eventBus,
 			settings: Settings.isolated({
 				"browser.enabled": true,
 				"browser.relay": false,
@@ -441,10 +723,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 		if (chromium) await releaseBrowser(chromium, { kill: true });
 	});
 
-	it("opens a tab in the vendor session, shows its live view and releases the session when the tab closes", async () => {
+	it("opens a tab in the vendor session, hands its live view to the user only, and releases it on close", async () => {
 		const steel = startSteel(headless().wsEndpoint);
 		try {
-			const tool = session();
+			const bus = new EventBus();
+			const shown: unknown[] = [];
+			bus.on(BROWSER_LIVE_VIEW_EVENT_CHANNEL, data => shown.push(data));
+			const tool = session(bus);
 			const prelude = createBrowserPrelude(tool);
 			const opened = await prelude.invoke(
 				{ action: "open", name: "cloud", url: "about:blank", timeout: 20 },
@@ -452,8 +737,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 			);
 			const text = opened.content.map(part => ("text" in part ? part.text : "")).join("\n");
 			expect(text).toContain("Steel cloud browser (session sess-1)");
-			expect(text).toContain("https://app.steel.dev/sessions/sess-1/live");
+			expect(text).toContain("The user has the Steel live view");
+			expect(text).not.toContain("https://app.steel.dev/sessions/sess-1/live");
 			expect(text).not.toContain(API_KEY);
+			expect(shown).toEqual([
+				{ tab: "cloud", vendor: "Steel", session: "sess-1", url: "https://app.steel.dev/sessions/sess-1/live" },
+			]);
 			expect(steel.released).toEqual([]);
 
 			await prelude.invoke({ action: "close", name: "cloud" }, { session: tool, toolCallId: "cloud-close" });
@@ -461,6 +750,27 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 		} finally {
 			steel.server.stop(true);
 		}
+	}, 30_000);
+
+	it("never hands one account's session to a caller with another key, or with none", async () => {
+		const steel = startSteel(headless().wsEndpoint, [API_KEY, OTHER_KEY]);
+		const kind = { kind: "cloud", provider: "steel" } as const;
+		const handles: BrowserHandle[] = [];
+		try {
+			handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
+			process.env.STEEL_API_KEY = OTHER_KEY;
+			handles.push(await acquireBrowser(kind, { cwd: "/tmp" }));
+			expect(handles[1]).not.toBe(handles[0]);
+			expect(steel.createdBy).toEqual([API_KEY, OTHER_KEY]);
+			delete process.env.STEEL_API_KEY;
+			const keyless = await acquireBrowser(kind, { cwd: "/tmp" }).catch((error: unknown) => error);
+			expect(keyless).toBeInstanceOf(ToolError);
+			expect(steel.createdBy).toHaveLength(2);
+		} finally {
+			for (const handle of handles) await releaseBrowser(handle, { kill: false });
+			steel.server.stop(true);
+		}
+		expect(steel.released.sort()).toEqual(["sess-1", "sess-2"]);
 	}, 30_000);
 
 	it("releases the session when attaching to it fails, naming the session rather than its URL", async () => {
@@ -479,6 +789,23 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tool on a cloud browser", () => {
 			expect(message).toContain("Steel session sess-1");
 			expect(message).not.toContain("tok-secret");
 			expect(steel.released).toEqual(["sess-1"]);
+		} finally {
+			steel.server.stop(true);
+		}
+	}, 30_000);
+
+	it("keeps the session's CDP URL out of a tab worker's failed connection", async () => {
+		using gateway = startRefusingGateway(headless().wsEndpoint);
+		const steel = startSteel(`ws://127.0.0.1:${gateway.port}/session?token=tok-secret`);
+		try {
+			const tool = session();
+			const failure = await createBrowserPrelude(tool)
+				.invoke({ action: "open", name: "cloud-tab-refused", timeout: 20 }, { session: tool, toolCallId: "tab" })
+				.catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			const message = (failure as Error).message;
+			expect(message).not.toContain("tok-secret");
+			expect(message).toContain("Steel session sess-1");
 		} finally {
 			steel.server.stop(true);
 		}

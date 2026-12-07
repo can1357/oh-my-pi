@@ -123,7 +123,7 @@ selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… pl
 Browser choice:
 - No `app` → the first that applies:
   1. the user's Chrome through the relay (`browser.relay` setting; `PI_BROWSER_RELAY=1`/`=0` overrides it)
-  2. a cloud browser (`browser.provider`: Steel, Browserbase, Kernel or Browser Use); its open result carries the vendor's live view link: give it to the user when a page needs them (sign-in, 2FA, a captcha)
+  2. a cloud browser (`browser.provider`: Steel, Browserbase, Kernel or Browser Use); the user's UI gets each new tab's live view, and the open result says so: when a page needs them (sign-in, 2FA, a captcha), ask them to take over there. Downloads land in the vendor's browser, not on this machine: use `tab.fetchFile()` for a file the page can read
   3. `browser.cdpUrl`
   4. Tern inside a Tern pane
   5. cmux

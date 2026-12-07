@@ -40,6 +40,7 @@ import {
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
+	cloudEndpointRedactor,
 	type BrowserHandle,
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
@@ -880,7 +881,7 @@ async function acquireTabImpl(
 	const initBudgetMs = opts.timeoutMs + GRACE_MS;
 	let info: ReadyInfo;
 	try {
-		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
+		info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, undefined, browser);
 	} catch (error) {
 		// `BuildMessage`-class failures arrive asynchronously via the worker's `error` event,
 		// after `spawnTabWorker`'s synchronous try/catch has already returned. Fall back to
@@ -905,7 +906,7 @@ async function acquireTabImpl(
 		});
 		worker = await spawnInlineWorker();
 		try {
-			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt);
+			info = await initializeTabWorker(worker, initPayload, initBudgetMs, startedAt, undefined, browser);
 		} catch (inlineError) {
 			await worker.terminate().catch(() => undefined);
 			closeAbandonedWorkerPage(browser, worker);
@@ -3085,7 +3086,10 @@ async function recycleTimedOutWorkerTab(
 	};
 	let worker = await spawnTabWorker();
 	try {
-		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
+		return await publish(
+			worker,
+			await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, tab.browser),
+		);
 	} catch (error) {
 		await worker.terminate().catch(() => undefined);
 		if (opts.signal?.aborted) throw error;
@@ -3099,7 +3103,10 @@ async function recycleTimedOutWorkerTab(
 		}
 		worker = await spawnInlineWorker();
 		try {
-			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
+			return await publish(
+				worker,
+				await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal, tab.browser),
+			);
 		} catch (inlineError) {
 			await worker.terminate().catch(() => undefined);
 			const finalError = new ToolError(
@@ -3547,7 +3554,9 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
  * on microtasks, so a `ready` or `init-failed` emitted right after `setup`
  * (e.g. a fast page-creation failure) could otherwise reach the
  * already-settled setup listener before a phase switch re-listens and be
- * dropped.
+ * dropped. On a cloud `browser` the session's CDP URL (it carries the
+ * session's token) is replaced by the session's name in startup failures and
+ * worker logs: the worker reports the endpoint it failed to reach.
  */
 async function initializeTabWorker(
 	worker: WorkerHandle,
@@ -3555,7 +3564,12 @@ async function initializeTabWorker(
 	timeoutMs: number,
 	deadlineStart: number = performance.now(),
 	signal?: AbortSignal,
+	browser?: BrowserHandle,
 ): Promise<ReadyInfo> {
+	const redact =
+		browser && "cloud" in browser && browser.cloud
+			? cloudEndpointRedactor(browser.cloud, [browser.wsEndpoint, payload.browserWSEndpoint])
+			: undefined;
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.
 	// The floors keep the budgets positive when the remaining time is tiny;
@@ -3582,11 +3596,23 @@ async function initializeTabWorker(
 			setupDone = true;
 			setup.resolve();
 		} else if (msg.type === "ready") ready.resolve(msg.info);
-		else if (msg.type === "init-failed") failStartup(markReportedInitFailure(errorFromPayload(msg.error)));
-		else if (msg.type === "log") logWorkerMessage(msg);
+		else if (msg.type === "init-failed") {
+			const error = errorFromPayload(msg.error);
+			if (redact) {
+				error.message = redact(error.message);
+				if (error.stack) error.stack = redact(error.stack);
+			}
+			failStartup(markReportedInitFailure(error));
+		} else if (msg.type === "log") {
+			logWorkerMessage(
+				redact
+					? { ...msg, msg: redact(msg.msg), meta: msg.meta && JSON.parse(redact(JSON.stringify(msg.meta))) }
+					: msg,
+			);
+		}
 	});
 	const unlistenError = worker.onError(error => {
-		failStartup(new ToolError(`Tab worker failed during startup: ${error.message}`));
+		failStartup(new ToolError(`Tab worker failed during startup: ${redact ? redact(error.message) : error.message}`));
 	});
 	try {
 		worker.send({ type: "init", payload });

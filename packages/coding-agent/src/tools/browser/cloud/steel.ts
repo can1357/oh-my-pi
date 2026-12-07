@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type CloudBrowserProvider,
 	cloudRequest,
@@ -6,7 +7,18 @@ import {
 	profileKey,
 	releaseOnFailure,
 	requireString,
+	type StoredProfileState,
 } from "./common";
+
+/**
+ * A Steel profile loads only once `READY`: the first session's save returns its id while the upload still runs
+ * (`UPLOADING`), and an upload can end `FAILED`.
+ */
+function profileState(body: unknown): StoredProfileState {
+	const status = isRecord(body) ? body.status : undefined;
+	if (status === undefined || status === "READY") return "ready";
+	return status === "FAILED" ? "unusable" : "pending";
+}
 
 /**
  * Steel (https://steel.dev/docs/sessions): `POST /v1/sessions` returns the session's `websocketUrl` (it carries a
@@ -25,7 +37,7 @@ export const steelProvider: CloudBrowserProvider = {
 		const headers = { "steel-api-key": request.apiKey };
 		const key = request.profile ? profileKey("steel", request.profile) : undefined;
 		const profileId = key
-			? await liveStoredId(request, "Steel", key, id => `/v1/profiles/${id}`, headers)
+			? await liveStoredId(request, "Steel", key, id => `/v1/profiles/${id}`, headers, profileState)
 			: undefined;
 		const body: Record<string, unknown> = {};
 		if (key) {
@@ -44,7 +56,8 @@ export const steelProvider: CloudBrowserProvider = {
 			const cdpUrl = requireString(session, "websocketUrl", "Steel");
 			const createdProfile = optionalString(session, "profileId");
 			if (key && !profileId && createdProfile) await request.profiles.add(key, createdProfile);
-			return { id, cdpUrl, liveViewUrl: optionalString(session, "debugUrl"), release };
+			const liveViewUrl = optionalString(session, "debugUrl");
+			return { id, cdpUrl, liveView: async () => liveViewUrl, release };
 		});
 	},
 };
