@@ -16,11 +16,14 @@ import {
 } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_WORKER_ARG,
+	type DaemonClient,
 	type DaemonCompletionEvent,
 	type DaemonResults,
 	GLOBAL_SCOPE,
 	type ProcSpec,
 } from "../../src/daemon/protocol";
+import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess/worker-client";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
@@ -54,10 +57,41 @@ function shProc(script: string): ProcSpec {
 	return { application: SHELL, args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty: false };
 }
 
+/**
+ * Start the harness's daemon as a client does and wait until it answers. A client gives a daemon it
+ * spawns 10 s to answer, and a loaded machine can take longer to start one: a test whose subject is
+ * not the start waits here instead, bounded by its own timeout, and fails at once if the daemon
+ * exits first. The returned connection keeps the daemon from idling out until it is closed.
+ */
+async function startDaemon(): Promise<DaemonClient> {
+	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
+	const daemon = Bun.spawn(spawn.cmd, {
+		cwd: spawn.cwd ?? harness.dir,
+		env: workerEnvFromParent(),
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	harness.track(daemon.pid);
+	for (;;) {
+		const probe = await probeDaemon();
+		if (probe) return probe;
+		if (daemon.exitCode !== null || daemon.signalCode !== null) {
+			throw new Error(`The daemon exited (${daemon.exitCode ?? daemon.signalCode}) before it answered`);
+		}
+		await Bun.sleep(25);
+	}
+}
+
 async function client() {
-	const connected = await daemonClient();
-	harness.track(connected.welcome.daemon.pid);
-	return connected;
+	const keep = await startDaemon();
+	try {
+		const connected = await daemonClient();
+		harness.track(connected.welcome.daemon.pid);
+		return connected;
+	} finally {
+		keep.close();
+	}
 }
 
 /** Collects a child's stdout and resolves lines as they arrive. */
