@@ -43,10 +43,10 @@ import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 const RECAP = "Fixed the login form validation; its tests pass.";
-const dirs = useTempAgentDir("omp-recap-journal-");
 let sqliteClient: SQL | undefined;
 
 beforeEach(() => HistoryStorage.close());
+// Registered before `useTempAgentDir` so history.db closes before its temp dir is removed.
 afterEach(async () => {
 	vi.restoreAllMocks();
 	HistoryStorage.close();
@@ -62,6 +62,8 @@ async function sqliteStore(): Promise<SessionStorage> {
 	sqliteClient = new SQL(`sqlite://${path.join(dirs.dir, "s.db")}`);
 	return SqlSessionStorage.create({ client: sqliteClient });
 }
+
+const dirs = useTempAgentDir("omp-recap-journal-");
 
 const STORES: ReadonlyArray<{ name: string; open: () => Promise<SessionStorage> }> = [
 	{ name: "file storage", open: async () => new FileSessionStorage() },
