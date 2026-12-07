@@ -144,6 +144,7 @@ import {
 	withOpenAIPromptCacheBreakpoint,
 	openAIRawSseObserver,
 	withStainlessTimeout,
+	wrapToolResultAsJson,
 } from "./openai-shared";
 import {
 	collectDeclaredToolNames,
@@ -2568,7 +2569,9 @@ function buildParams(
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools);
+	const messages = convertMessages(model, context, compat, emittedTools, {
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+	});
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2799,6 +2802,7 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
+	options?: { omitDemotedReasoning?: boolean },
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2818,6 +2822,7 @@ export function convertMessages(
 			duplicateToolCallIdSuffixPrefix,
 			targetCompat: compat,
 			declaredToolNames,
+			omitDemotedReasoning: options?.omitDemotedReasoning,
 		},
 	);
 
@@ -3261,9 +3266,12 @@ export function convertMessages(
 						: hasImages
 							? "(see attached image)"
 							: "";
+				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
 					role: "tool",
-					content: toolResultContent.toWellFormed(),
+					content: compat.wrapToolResultJson
+						? wrapToolResultAsJson(rawToolContent, toolMsg.isError)
+						: rawToolContent,
 					tool_call_id: normalizeMistralToolId(resolvedToolCallId, compat.requiresMistralToolIds),
 				};
 				if (compat.requiresToolResultName && toolMsg.toolName) {

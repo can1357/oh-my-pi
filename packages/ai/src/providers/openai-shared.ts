@@ -1795,7 +1795,7 @@ const ORPHAN_TOOL_CALL_PLACEHOLDER =
  * can recover (e.g. re-issue the call). Symmetric to
  * {@link repairOrphanResponsesToolOutputs}.
  */
-export function repairOrphanResponsesToolCalls(input: ResponseInput): ResponseInput {
+export function repairOrphanResponsesToolCalls(input: ResponseInput, wrapToolResultJson = false): ResponseInput {
 	const laterOutputs = new Set<string>();
 	const orphanIndexes = new Set<number>();
 	for (let index = input.length - 1; index >= 0; index--) {
@@ -1834,7 +1834,9 @@ export function repairOrphanResponsesToolCalls(input: ResponseInput): ResponseIn
 		repaired.push({
 			type: kind === "custom" ? "custom_tool_call_output" : "function_call_output",
 			call_id: callId,
-			output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			output: wrapToolResultJson
+				? wrapToolResultAsJson(ORPHAN_TOOL_CALL_PLACEHOLDER, false)
+				: ORPHAN_TOOL_CALL_PLACEHOLDER,
 		} as ResponseInput[number]);
 	}
 	return repaired;
@@ -2162,6 +2164,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
 	 */
 	dropEncryptedReasoning?: boolean;
+	/** Drop demoted foreign reasoning instead of replaying or relocating it. */
+	omitDemotedReasoning?: boolean;
 }
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
@@ -2416,7 +2420,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
-		{ targetCompat: filteredCompat },
+		{ targetCompat: filteredCompat, omitDemotedReasoning: options.omitDemotedReasoning },
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning
@@ -2644,7 +2648,11 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	// any wedged message — model-streamed or repair-injected — out of the batch,
 	// preserving the Responses call→output pairing (#11473, extends #8789).
 	const withRepairedOutputs = options.repairOrphanOutputs ? repairOrphanResponsesToolOutputs(messages) : messages;
-	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs);
+	const wrapToolResultJson =
+		options.model.compat !== undefined &&
+		"wrapToolResultJson" in options.model.compat &&
+		options.model.compat.wrapToolResultJson;
+	const withRepairedCalls = repairOrphanResponsesToolCalls(withRepairedOutputs, wrapToolResultJson);
 	const hoisted = hoistInterleavedResponsesToolBatchMessages(withRepairedCalls);
 	return stripUnpairedOpenAIResponsesComputerReasoningIdsForReplay(hoisted);
 }
@@ -2969,6 +2977,16 @@ export interface ResponsesToolResultOutputEncoding {
 }
 
 /**
+ * Wrap tool result text as a JSON object string (`{"output":…}` / `{"error":…}`)
+ * so gateways translating string tool outputs into Gemini's `functionResponse.response`
+ * Struct parse it directly via `JSON.parse` instead of falling back to a lossy
+ * brace/key-value scraper.
+ */
+export function wrapToolResultAsJson(text: string, isError: boolean): string {
+	return JSON.stringify(isError ? { error: text } : { output: text });
+}
+
+/**
  * Encodes one canonical tool result for OpenAI Responses replay.
  *
  * Image-capable models receive an ordered native content array; text-only
@@ -3000,17 +3018,22 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	// data; escape the transport copy so a grep/read result cannot poison the
 	// session (#6913). Covers every downstream branch that consumes `output`.
 	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
+	const wrapJson =
+		model.compat !== undefined && "wrapToolResultJson" in model.compat && model.compat.wrapToolResultJson;
 	const output: string | ResponseInputContent[] =
 		hasImages && supportsImages
 			? toolResult.content.map((block): ResponseInputContent => {
 					if (block.type === "image") return convertResponsesInputImage(block, supportsImageDetailOriginal);
-					const text = block.text.toWellFormed();
+					const rawText = block.text.toWellFormed();
+					const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
 					return {
 						type: "input_text",
-						text: escapeControlTokens ? escapeHarmonyControlTokens(text) : text,
+						text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text,
 					};
 				})
-			: outputText;
+			: wrapJson
+				? wrapToolResultAsJson(outputText, toolResult.isError)
+				: outputText;
 	return { output, outputText };
 }
 
