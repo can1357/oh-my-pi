@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Programs run through the bash tool on Linux 6.6 or newer now wait less on file-change tracking each time they create, rename or delete a file ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed
