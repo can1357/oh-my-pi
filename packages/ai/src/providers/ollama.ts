@@ -27,6 +27,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -608,6 +609,7 @@ const streamOllamaOnce = (
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
+					onRetry: retry => notifyProviderRetry(options, model, retry),
 					headers: {
 						...model.headers,
 						...options.headers,

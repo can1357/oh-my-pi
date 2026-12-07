@@ -39,6 +39,7 @@ import type {
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
@@ -341,6 +342,7 @@ export class TranscriptPresenter {
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
+			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
 		const sessionManager = this.#host.viewSession.sessionManager;
@@ -370,6 +372,8 @@ export class TranscriptPresenter {
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
 			rewound: signals.rewound,
+			request: signals.request,
+			requestExpanded: display.toolOutputExpanded,
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,

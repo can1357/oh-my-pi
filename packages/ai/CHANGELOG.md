@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `onProviderRetry` to `StreamOptions`, reporting each provider-internal retry (attempt, HTTP status, reason, backoff) before it waits, and `stallSignal`, which fails an in-flight request as a retriable stall when aborted
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed
@@ -12,11 +13,15 @@
 
 ### Fixed
 
+- Antigravity CLI keeps its live conversation when the model plans several tool calls in one response, running them as consecutive steps instead of replaying the whole history into a new conversation ([#22176](https://github.com/can1357/oh-my-pi/issues/22176))
+- Fixed concurrent omp sessions signing out locally stored OAuth accounts when an auth broker is configured and one session has already spent the refresh token.
+- Antigravity CLI keeps the live conversation across `/shake` elisions and rejects an oversized history replay instead of silently losing the latest prompt ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
 - Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - Anthropic OAuth requests now recover from HTTP 400 rejections of unsupported Claude Code `anthropic-beta` values (such as `tool-provenance-2026-10-26` on Workload Identity Federation tokens) by retrying once without the rejected betas and remembering them until credential rotation ([#22196](https://github.com/can1357/oh-my-pi/pull/22196) by [@titaniumcloudwalk](https://github.com/titaniumcloudwalk))
+- Antigravity CLI models now see the full result of tools whose output exceeds agy's ~10 KB MCP limit instead of a truncated preview pointing at a file they cannot open, which made them re-run the same `read` ([#22175](https://github.com/can1357/oh-my-pi/issues/22175))
 
 ## [19.4.8] - 2026-12-07
 

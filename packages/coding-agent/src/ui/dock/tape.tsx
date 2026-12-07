@@ -3,7 +3,8 @@
  * The Tape (`omp.tape`, native only): the fleet over time. One lane per tray
  * item in glance order, each holding spans of what the item did — its tool
  * calls, the asks it waited on, its result, a job's lifetime — with when they
- * began and ended. Tern draws the axis, the cursor and the inspector; omp
+ * began and ended; a shell call's or job's span holds the programs its run
+ * started (`omp.tape.cmd`). Tern draws the axis, the cursor and the inspector; omp
  * only says what happened and when (the `TrayFeed` records it).
  *
  * Mounted in a full-size modal sheet (`omp.overlay.tape`). Its actions arrive
@@ -12,7 +13,7 @@
  * `tray.allow=<ref>:once` from the inspector.
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import type { TspFleetKind, TspFleetTarget, TspTapeState, TspTrayStatus } from "@oh-my-pi/pi-wire";
+import type { TspFleetKind, TspFleetTarget, TspTapeCommand, TspTapeState, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { trayKey } from "./tray";
 
 /** One thing an item did, from `t0` to `t1` (open while it goes on). */
@@ -25,6 +26,8 @@ export interface TapeSpan {
 	readonly target: TspFleetTarget | undefined;
 	/** The tool the call ran (`read`, `bash`); undefined for a result or a job's life. */
 	readonly tool: string | undefined;
+	/** The programs a shell call or job ran, oldest first; undefined without a shell trace. */
+	readonly commands: readonly TspTapeCommand[] | undefined;
 }
 
 /** One fleet item over time. */
@@ -88,7 +91,19 @@ export function Tape(props: {
 								label={span.label}
 								{...(span.target ? { target: span.target } : {})}
 								{...(span.tool ? { tool: span.tool } : {})}
-							/>
+							>
+								{span.commands?.map((command, at) => (
+									<row
+										key={String(at)}
+										role="omp.tape.cmd"
+										t0={command.t0}
+										{...(command.t1 !== undefined ? { t1: command.t1 } : {})}
+										state={command.state}
+										label={command.label}
+										{...(command.runs ? { runs: command.runs } : {})}
+									/>
+								))}
+							</row>
 						))}
 					</col>
 				))}

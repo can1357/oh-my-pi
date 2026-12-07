@@ -15,6 +15,7 @@
 import * as path from "node:path";
 import {
 	type TspFleetTarget,
+	type TspTapeCommand,
 	type TspTapeState,
 	type TspTrayMain,
 	type TspTrayStatus,
@@ -51,6 +52,7 @@ import {
 import { replaceTabs } from "../utils/text-width";
 import { jobWidgetGlance } from "../ui/tools/jobs/widget";
 import { type JobWidgetView } from "../tools/details/job-widget";
+import { traceCommands } from "../tools/shell-commands";
 import { jobDisplayLabel } from "../async/job-label";
 import { type AgentProgress, isWaitingOnOwnWork } from "../task/task-details";
 import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -245,7 +247,13 @@ interface TapeLog {
 	readonly spans: TapeSpan[];
 	/** The call it runs now, open. */
 	call:
-		| { readonly tool: string; readonly t0: number; readonly label: string; readonly target?: TspFleetTarget }
+		| {
+				readonly tool: string;
+				readonly t0: number;
+				readonly label: string;
+				readonly target?: TspFleetTarget;
+				readonly commands?: readonly TspTapeCommand[];
+		  }
 		| undefined;
 	/** When the newest recorded call ended (a call seen only once it ended began no earlier). */
 	lastEnd: number;
@@ -635,9 +643,41 @@ function callTarget(args: string | undefined, argsKey: string | undefined): TspF
 	return undefined;
 }
 
+/** Programs a shell call's label names before the rest count as `+N`. */
+const LABEL_PROGRAMS = 4;
+
+/**
+ * A shell call's label by the programs it ran (`Bash cargo · tail · cargo`), consecutive runs of one program
+ * counted (`rg ×3`); undefined unless it ran two named programs in turn, leaving the label its command gives.
+ */
+function programsLabel(tool: string, commands: readonly TspTapeCommand[] | undefined): string | undefined {
+	const parts: { name: string; runs: number }[] = [];
+	for (const command of commands ?? []) {
+		if (!command.name) continue;
+		const last = parts.at(-1);
+		if (last?.name === command.name) last.runs += command.runs ?? 1;
+		else parts.push({ name: command.name, runs: command.runs ?? 1 });
+	}
+	if (parts.length < 2) return undefined;
+	const named = parts.map(part => (part.runs > 1 ? `${part.name} ×${part.runs}` : part.name));
+	const shown =
+		named.length > LABEL_PROGRAMS
+			? [...named.slice(0, LABEL_PROGRAMS - 1), `+${named.length - LABEL_PROGRAMS + 1}`]
+			: named;
+	return `${callVerbs.get(tool)} ${line(shown.join(" · "))}`;
+}
+
 /** An open call closed at `t1`. */
 function callSpan(call: NonNullable<TapeLog["call"]>, t1: number, state: TspTapeState): TapeSpan {
-	return { t0: call.t0, t1, state, label: call.label, target: call.target, tool: call.tool };
+	return {
+		t0: call.t0,
+		t1,
+		state,
+		label: programsLabel(call.tool, call.commands) ?? call.label,
+		target: call.target,
+		tool: call.tool,
+		commands: call.commands,
+	};
 }
 
 /** Close a span into `log`, keeping the newest {@link TAPE_SPAN_LIMIT}. */
@@ -679,9 +719,11 @@ function recordAgent(
 				t0: open?.t0 ?? Math.min(call.endMs, Math.max(log.lastEnd, run.start)),
 				t1: call.endMs,
 				state: call.isError ? "err" : "ok",
-				label: open?.label ?? callLabel(call.tool, call.args, call.argsKey),
+				label:
+					programsLabel(call.tool, call.commands) ?? open?.label ?? callLabel(call.tool, call.args, call.argsKey),
 				target: open?.target ?? callTarget(call.args, call.argsKey),
 				tool: call.tool,
+				commands: call.commands,
 			});
 			log.lastEnd = call.endMs;
 		}
@@ -699,7 +741,11 @@ function recordAgent(
 				t0: startMs,
 				label: callLabel(current, progress.currentToolArgs, progress.currentToolArgsKey),
 				...(target ? { target } : {}),
+				commands: progress.currentToolCommands,
 			};
+		} else if (current && log.call && log.call.commands !== progress.currentToolCommands) {
+			// The programs a running shell call has started so far.
+			log.call = { ...log.call, commands: progress.currentToolCommands };
 		}
 	}
 	if (isActive(status)) {
@@ -726,6 +772,7 @@ function recordAgent(
 		label,
 		target: undefined,
 		tool: undefined,
+		commands: undefined,
 	});
 	log.lastEnd = end;
 }
@@ -1242,9 +1289,10 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 				t0: log.call.t0,
 				t1: undefined,
 				state: "run",
-				label: log.call.label,
+				label: programsLabel(log.call.tool, log.call.commands) ?? log.call.label,
 				target: log.call.target,
 				tool: log.call.tool,
+				commands: log.call.commands,
 			});
 		spans.sort((a, b) => a.t0 - b.t0);
 		if (spans[0]) start = Math.min(start, spans[0].t0);
@@ -1262,6 +1310,8 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 			const job = input.jobs.find(candidate => candidate.id === item.ref);
 			const state: TspTapeState = item.status === "failed" ? "err" : isActive(item.status) ? "run" : "ok";
 			const end = item.duration !== undefined ? item.start + item.duration : undefined;
+			// A bash job's run starts with the job: its trace's clock runs from there.
+			const trace = job?.process?.trace?.();
 			lanes.push({
 				ref: item.ref,
 				name: item.name,
@@ -1279,6 +1329,7 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 								: item.command || item.name,
 						target: undefined,
 						tool: undefined,
+						commands: trace && traceCommands(trace, item.start),
 					},
 				],
 			});

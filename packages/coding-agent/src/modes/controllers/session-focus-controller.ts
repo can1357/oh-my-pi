@@ -287,6 +287,7 @@ export class SessionFocusController {
 					await this.ctx.eventController.handleEvent(event);
 				});
 			});
+			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
 				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);

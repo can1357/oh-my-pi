@@ -341,6 +341,20 @@ function unitToMs(unit: string): number | undefined {
 	}
 }
 
+/** One retry `fetchWithRetry` is about to wait for, reported to {@link FetchWithRetryOptions.onRetry}. */
+export interface FetchRetry {
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Total attempt budget (initial + retries). */
+	maxAttempts: number;
+	/** HTTP status of the retried response; absent for network errors. */
+	status?: number;
+	/** Network error message, or the response's `statusText` when non-empty. */
+	reason?: string;
+	/** Backoff before the next attempt. */
+	delayMs: number;
+}
+
 export interface FetchWithRetryOptions extends RequestInit {
 	/** Total fetch attempts (initial + retries). Default `5`. */
 	maxAttempts?: number;
@@ -382,6 +396,11 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 * number sets a custom ceiling in ms. Bare browser/Node fetch ignores it.
 	 */
 	timeout?: number | false;
+	/**
+	 * Observer called right before each retry backoff wait (network error or
+	 * retryable status). Diagnostic only; never forwarded to `fetch`.
+	 */
+	onRetry?: (retry: FetchRetry) => void;
 }
 
 const DEFAULT_MAX_DELAY_MS = 60_000;
@@ -408,6 +427,7 @@ export async function fetchWithRetry(
 		shouldRetryResponse,
 		fetch: fetchImpl = fetch,
 		timeout = false,
+		onRetry,
 		...baseInit
 	} = options;
 	const signal = baseInit.signal as AbortSignal | undefined;
@@ -435,7 +455,9 @@ export async function fetchWithRetry(
 			if (signal?.aborted) throw new Error("Request was aborted");
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
-			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
+			const delayMs = resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs);
+			onRetry?.({ attempt: attempt + 1, maxAttempts, reason: wrapped.message, delayMs });
+			await waitForRetry(delayMs, signal);
 			continue;
 		}
 
@@ -451,6 +473,13 @@ export async function fetchWithRetry(
 		const delayMs = Math.min(hint ?? resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), maxDelayMs);
 		// The retried response is discarded; release its unread tee branch.
 		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
+		onRetry?.({
+			attempt: attempt + 1,
+			maxAttempts,
+			status: response.status,
+			reason: response.statusText || undefined,
+			delayMs,
+		});
 		await waitForRetry(delayMs, signal);
 	}
 }

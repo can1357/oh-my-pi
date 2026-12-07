@@ -26,7 +26,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
@@ -2731,6 +2731,12 @@ const streamAnthropicOnce = (
 								model: model.id,
 								attempt: fallbackCreditTransientRetries,
 							});
+							notifyProviderRetry(options, model, {
+								attempt: fallbackCreditTransientRetries,
+								maxAttempts: 3,
+								reason: "fallback credit redemption temporarily unavailable",
+								delayMs: 500,
+							});
 							await waitForRetry(options?.providerRetryWait, 500, options?.signal);
 							resetStreamOutputState();
 							continue;
@@ -2934,6 +2940,12 @@ const streamAnthropicOnce = (
 								attempt: slowWaitAttempts,
 							});
 							if (slowRetry.delayMs > 0) {
+								notifyProviderRetry(options, model, {
+									attempt: Math.max(1, slowWaitAttempts),
+									status: httpStatus,
+									reason: `slow mode: ${streamFailureMessage}`,
+									delayMs: slowRetry.delayMs,
+								});
 								await waitForRetry(options?.providerRetryWait, slowRetry.delayMs, options?.signal);
 							}
 							resetStreamOutputState();
@@ -2978,6 +2990,13 @@ const streamAnthropicOnce = (
 						throw streamFailure;
 					}
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
+					notifyProviderRetry(options, model, {
+						attempt: providerRetryAttempt,
+						maxAttempts: PROVIDER_MAX_RETRIES + 1,
+						status: AIError.status(streamFailure),
+						reason: streamFailureMessage,
+						delayMs,
+					});
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
 					resetStreamOutputState("transient");
 				}
