@@ -13,6 +13,7 @@
  */
 import {
 	type Accessor,
+	effect,
 	type JSXNode,
 	type KeyEvent,
 	type PasteEvent,
@@ -141,6 +142,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Navigating while drafting lifts that: the highlight follows the selection and
 	// Enter confirms it, so arrows reach the choices instead of a forced deny.
 	const navigated = signal(false);
+	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
+	// must not turn this draft's Enter into an approval instead of a steer.
+	effect(() => {
+		if (drafting()) navigated.set(false);
+	});
 	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
@@ -248,7 +254,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 						move(-1);
 						return true;
 					}
-					if (bindings.matches(key, "tui.select.down")) {
+					if (!strict && bindings.matches(key, "tui.select.down")) {
 						move(1);
 						return true;
 					}
