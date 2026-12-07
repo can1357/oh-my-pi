@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Mistral requests to `api.mistral.ai` now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) so calls bill against the account's Vibe & Studio monthly allowance instead of the smaller API allowance (set `PI_MISTRAL_API_BILLING=1` to opt out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget`.
+
 ### Fixed
 
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
