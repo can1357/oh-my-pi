@@ -6,6 +6,10 @@
 
 - `validateToolArguments` now fills a required argument a call is missing from the name another harness uses for it (`file_path`, `filePath`, `filename`, `file`, `absolute_path` → `path`; `cmd` → `command`; `old_text`, `original` → `old_string`; `new_text` → `new_string`), and missing-argument errors list the tool's expected parameters ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
+### Fixed
+
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.8] - 2026-12-07
 
 ### Added

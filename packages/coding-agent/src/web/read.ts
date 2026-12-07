@@ -68,8 +68,7 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 			response = await browse(target, signal ?? new AbortController().signal, timeoutMs);
 			pageStatus = response.status;
 		} else {
-			// A compressed refetch repeats the caller's own request.
-			const initial = step.purpose === "page" || step.purpose === "refetch";
+			const initial = step.purpose === "page";
 			let requestHeaders = step.headers;
 			if (initial && callerHeaders.entries().next().done !== true) {
 				const merged = new Headers(step.headers?.map(({ name, value }) => [name, value]));
