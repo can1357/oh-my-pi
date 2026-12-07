@@ -170,7 +170,7 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
-import { applyFinalizeResult } from "./assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage } from "./assistant-stream";
 import {
 	injectedClientBaseUrl,
 	resolvesToOfficialAnthropicEndpoint,
@@ -1443,16 +1443,11 @@ const streamAnthropicOnce = (
 		let firstTokenTime: number | undefined;
 
 		const sourceModel = transport?.sourceModel ?? model;
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: sourceModel.api,
-			provider: sourceModel.provider,
-			model: sourceModel.id,
-			usage: createEmptyUsage(),
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
+		const output: AssistantMessage = createInitialAssistantMessage(
+			sourceModel.api,
+			sourceModel.provider,
+			sourceModel.id,
+		);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let transportPayload: unknown;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);

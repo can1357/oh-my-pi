@@ -9,7 +9,6 @@ import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
 import * as AIError from "../error";
 import type {
-	Api,
 	AssistantMessage,
 	Context,
 	FetchImpl,
@@ -1148,7 +1147,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = createInitialAssistantMessage(api as Api, model.provider, model.id);
+		const output: AssistantMessage = createInitialAssistantMessage(api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let skipOuterProviderRetry = false;
 

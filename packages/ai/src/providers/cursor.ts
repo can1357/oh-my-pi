@@ -830,7 +830,7 @@ function streamCursorWithWireMode(
 
 		let output =
 			retryContext?.output ??
-			createInitialAssistantMessage("cursor-agent", model.provider, model.id, timing?.timestamp ?? Date.now());
+			createInitialAssistantMessage("cursor-agent", model.provider, model.id, timing?.timestamp);
 
 		// Declared outside the `try` because BOTH exits must drain it: an exec handler decoded from the last chunk can
 		// still be running when the transport fails, and the error path finalizes the synthesized call just like the
