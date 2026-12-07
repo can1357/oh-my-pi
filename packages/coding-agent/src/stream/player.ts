@@ -15,17 +15,11 @@ import type { Recording } from "./recording";
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 const OSC8_CLOSE = "\x1b]8;;\x1b\\";
-const IGNORABLE_TTY_ERRORS: Record<string, true> = {
-	EPIPE: true,
-	EIO: true,
-	EBADF: true,
-	ENXIO: true,
-	ENOTTY: true,
-};
+const IGNORABLE_TTY_ERRORS = new Set(["EPIPE", "EIO", "EBADF", "ENXIO", "ENOTTY"]);
 
 function isIgnorableTtyError(error: unknown): boolean {
 	if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "string") return false;
-	return error.code in IGNORABLE_TTY_ERRORS;
+	return IGNORABLE_TTY_ERRORS.has(error.code);
 }
 
 export interface PlayOptions {
@@ -92,7 +86,7 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 		try {
 			out.write(bytes, finish);
 		} catch (error) {
-			finish(error as Error);
+			finish(error instanceof Error ? error : new Error(String(error)));
 		}
 		return promise;
 	};
