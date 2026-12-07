@@ -30,13 +30,15 @@
  * terminal and reports `edit` events), then to `options.onKey`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { TspEvent, TspFrame, TspOp, TspOpen } from "@oh-my-pi/pi-wire";
+import type { TspEvent, TspFrame, TspOp, TspOpen, TspStylesheet } from "@oh-my-pi/pi-wire";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { InputEvent } from "../driver/contract";
 import type { KeyEvent, UiEvent } from "../events";
 import type { UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
+import { stringifyTspJson } from "./apc";
+import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
@@ -188,6 +190,8 @@ export class NativeBackend {
 	/** Input is being routed: whatever it changes is an echo. */
 	#echoing = false;
 	#unsubscribe: (() => void)[] = [];
+	/** Program stylesheets this surface has, as last sent: the open surface keeps them. */
+	#sheets = new Map<string, string>();
 
 	constructor(options: NativeBackendOptions) {
 		this.#options = options;
@@ -322,7 +326,18 @@ export class NativeBackend {
 		};
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
+		if (!adopt) this.#sheets.clear();
 		this.#connection!.sendJson("o", open);
+	}
+
+	/** Send the registered program stylesheets the surface lacks, ahead of a frame whose `el` nodes use them. */
+	#sendStylesheets(connection: TspConnection): void {
+		if (!connection.hasFeature("styles")) return;
+		for (const [name, css] of nativeStylesheets()) {
+			if (this.#sheets.get(name) === css) continue;
+			connection.sendJson("s", { sf: this.id, name, css } satisfies TspStylesheet);
+			this.#sheets.set(name, css);
+		}
 	}
 
 	/**
@@ -384,6 +399,7 @@ export class NativeBackend {
 				connection.ensureBlobs(blobs);
 				if (!this.#pending) break; // Input on the write stack can invalidate the batch.
 			}
+			this.#sendStylesheets(connection);
 			this.#writeFrame(connection, this.#pending);
 			sent = true;
 		} while (
@@ -407,7 +423,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? JSON.stringify(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.

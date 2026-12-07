@@ -144,7 +144,7 @@ export class CleanseCommandController {
 		if (this.#active !== run) return;
 		this.#active = undefined;
 		run.panel.close();
-		this.ctx.shell.dock.slot("cleanse").clear();
+		this.ctx.shell.dismissDock("cleanse");
 	}
 }
 

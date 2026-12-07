@@ -35,6 +35,7 @@ import {
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
 import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
@@ -100,7 +101,7 @@ import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
-import type { ConfigError, ConfigFile, LoadResult } from "./config-file";
+import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
 	buildCustomModelOverlay,
 	type CustomModelDefinitionLike,
@@ -178,6 +179,8 @@ import {
 	getUnknownCompatKeys,
 	ModelsConfigFile,
 	type ProviderValidationModel,
+	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
+	skippedModelsConfigEntries,
 	validateProviderConfiguration,
 } from "./models-config";
 import { probeEndpointType } from "./endpoint-type-probe";
@@ -2610,7 +2613,11 @@ export class ModelRegistry {
 				startup.observed.set(providerId, `${cacheProviderId}:${member}:${hasKey}`);
 			}
 			const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-			const additiveSharedCatalogProvider = ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			// A pi-native provider's cache holds its gateway's authoritative roster
+			// (`piNativeModelManagerOptions`), never an additive models.dev layer.
+			const piNativeGateway = this.#piNativeGateway(providerId) !== undefined;
+			const additiveSharedCatalogProvider =
+				!piNativeGateway && ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
 			// An enabled, authenticated special provider runs its own discovery after startup.
 			const specialDiscovery =
 				SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true &&
@@ -2648,15 +2655,16 @@ export class ModelRegistry {
 			const unrestorableHeaderIds = new Set(cache.unrestorableHeaderModelIds);
 			const bundledModels =
 				omittedHeaderIds.size > 0 || sharedCatalogProvider ? getBundledModelSlice(providerId) : undefined;
-			// Every shared-catalog manager layers the catalog additively
-			// (`#collectBuiltInModelManagerOptions`), authoritative or not.
-			// Only compute the bundled fingerprint for shared-catalog providers (not
-			// header-only restoration, which never reads it).
+			// Mirror the writer's cache policy: a direct shared-catalog manager
+			// layers the catalog additively (`#collectBuiltInModelManagerOptions`),
+			// authoritative or not; a pi-native gateway manager is authoritative
+			// without a models.dev layer. Only compute the bundled fingerprint for
+			// shared-catalog providers (not header-only restoration, which never reads it).
 			const bundledFingerprint =
 				sharedCatalogProvider && bundledModels
 					? fingerprintStaticModels(bundledModels, {
 							authoritative: !additiveSharedCatalogProvider,
-							additive: true,
+							additive: !piNativeGateway,
 						})
 					: undefined;
 			// A matching cache may contain provider-endpoint overrides. Strip
@@ -3023,6 +3031,7 @@ export class ModelRegistry {
 			};
 		} else if (status === "not-found") {
 			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
+			setFallbackProviderImageBudget(undefined);
 			return {
 				models: [],
 				overrides: new Map(),
@@ -3047,6 +3056,7 @@ export class ModelRegistry {
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
 		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
+		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -3161,6 +3171,15 @@ export class ModelRegistry {
 			if (commandConfigs.size > 0) this.#commandConfigsByProvider.set(providerName, commandConfigs);
 		}
 
+		// Skipped entries stay an error, so it reaches the user where a rejected file's does;
+		// the entries that passed still load.
+		const skipped = skippedModelsConfigEntries(value);
+		let skippedError: ConfigError | undefined;
+		if (skipped.length > 0) {
+			const err = new Error(skipped.join("\n"));
+			const stage = SKIPPED_MODELS_CONFIG_ENTRIES_STAGE;
+			skippedError = new ConfigError(this.#modelsConfigFile.id, undefined, { err, stage });
+		}
 		return {
 			models: this.#parseModels(value),
 			overrides,
@@ -3168,6 +3187,7 @@ export class ModelRegistry {
 			keylessProviders,
 			discoverableProviders,
 			configuredProviders,
+			error: skippedError,
 			found: true,
 		};
 	}
@@ -3567,11 +3587,15 @@ export class ModelRegistry {
 			// context-v9 invalidates rows cached before the OpenRouter-style
 			// `reasoning: { supported_efforts, default_effort, mandatory }` object
 			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
+			// context-v10 invalidates rows cached before a row's flat `context_window`
+			// was read (warm v9 rows kept the 128K default for ids absent from the
+			// bundled catalog) and rows that borrowed another provider's
+			// `supportsReasoningEffort` pin.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v9`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3581,15 +3605,22 @@ export class ModelRegistry {
 			// `offline` strategy nothing else would refetch the other mode's rows.
 			// context-v7 invalidates rows cached before the `reasoning` object
 			// ladder was read, as context-v9 does for openai-models-list above.
-			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v7`;
+			// context-v8 invalidates rows cached before a row's flat
+			// `context_window` was read or that borrowed another provider's
+			// effort pin, as context-v10 does for openai-models-list above.
+			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v8`;
 		}
 		if (providerConfig.discovery.type === "lm-studio") {
-			// LM Studio rows go through the openai-models-list parser. context-v1
-			// leaves the bare provider id, where pre-fix builds cached rows without
-			// the `reasoning` object ladder; the opt-out splits off as above.
-			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
+			// LM Studio rows go through the openai-models-list parser. context-v2
+			// invalidates rows cached before a row's flat `context_window` was
+			// read or that borrowed another provider's effort pin; the opt-out
+			// splits off as above.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v11 invalidates rows that borrowed another provider's
+			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
+			// flat `context_window` was read or that borrowed its effort map.
 			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
 			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
@@ -3602,7 +3633,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v10`;
+			return `${providerConfig.provider}:litellm-rich-v11`;
 		}
 		return providerConfig.provider;
 	}

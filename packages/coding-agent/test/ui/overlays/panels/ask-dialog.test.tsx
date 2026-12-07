@@ -6,7 +6,11 @@ import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
 } from "../../../../src/modes/view-model/overlays/ask-dialog";
+import { parseHtmlForm } from "../../../../src/tools/html-form/parse";
+import { HtmlFormDialog, HtmlFormModel } from "../../../../src/ui/forms/html-form";
 import { AskDialog, AskDialogModel, type AskDialogOptions } from "../../../../src/ui/overlays/panels/ask-dialog";
+import "../../../../src/ui/styles/panels/ask-dialog";
+import { keyGlyph } from "../../../../src/ui/styles/panels/common";
 import { type Driver, panelSuite } from "./harness";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
@@ -127,7 +131,7 @@ test("Submit sends with an earlier multi-select left empty instead of reopening 
 
 test.each([
 	["stays the transcript's when the open question shows in full (#7837)", CASES.single!(), false],
-	["expands and collapses a cut question", questions(), true],
+	["expands and collapses a cut question, named under it (#21743)", questions(), true],
 ])("Ctrl+O %s", (_label, asked, cut) => {
 	const model = new AskDialogModel(
 		asked,
@@ -135,13 +139,39 @@ test.each([
 		{ terminalRows: () => 30 },
 	);
 	const term = createTestTerminal(() => ({ main: [<AskDialog model={model} />] }), { columns: 80, rows: 30 });
+	const key = keyGlyph("ctrl+o");
 	for (const expanded of [true, false]) {
 		term.render();
+		const screen = term.screen().join("\n");
+		if (cut) expect(screen).toContain(`${key} ${expanded ? "expand" : "collapse"}`);
+		else expect(screen).not.toContain(key);
 		expect(model.key("ctrl+o", undefined)).toBe(cut);
 		expect(model.expanded).toBe(cut && expanded);
 		if (!cut) break;
 	}
 	term.dispose();
+});
+
+const HTML_FORM = `<form><p>Which approach?</p><fieldset><legend>Approach</legend><label><input type="radio" name="approach" value="a" checked> Rewrite</label><label><input type="radio" name="approach" value="b"> Patch</label></fieldset><button type="submit">Send</button></form>`;
+
+test("an HTML-form ask in a two-row dock keeps the composer on the last row", () => {
+	const model = new HtmlFormModel(parseHtmlForm(HTML_FORM), { onSubmit() {}, onCancel() {} });
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<HtmlFormDialog key="ask" model={model} terminalRows={() => 2} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
 });
 
 test("a dialog above other dock rows keeps its title on the screen", () => {
@@ -161,6 +191,54 @@ test("a dialog above other dock rows keeps its title on the screen", () => {
 		const visible = term.screen().slice(-24);
 		expect(visible.some(row => row.includes("Ask · 0 of 3 answered"))).toBe(true);
 		expect(visible.some(row => row.includes("widget 10"))).toBe(true);
+	} finally {
+		term.dispose();
+	}
+});
+
+test.each([
+	[1, undefined],
+	[2, "Ask"],
+])("an ask in a dock of %i rows leaves the composer under its title row", (rows, title) => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => rows },
+	);
+	// The composer is the dock's one row below the ask; the ask gets the rows the rest of the dock leaves it.
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(rows);
+		if (title) expect(term.screen().at(-2)).toContain(title);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("a two-row dock already full of a widget and a composer shows no ask title", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 2 },
+	);
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<AskDialog key="ask" model={model} />,
+				<text key="widget" spans={[{ t: "widget" }]} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().some(row => row.includes("Ask"))).toBe(false);
+		expect(term.screen().at(-1)).toBe(">");
 	} finally {
 		term.dispose();
 	}

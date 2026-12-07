@@ -33,7 +33,18 @@ export const TSP_DEFAULT_APC_LIMIT = 65_536;
 export const TSP_DEFAULT_CREDITS = 2;
 
 /** One-letter message verb. */
-export type TspVerb = "q" | "o" | "f" | "b" | "x" | "r" | "e";
+export type TspVerb = "q" | "o" | "f" | "b" | "s" | "x" | "r" | "e";
+
+/**
+ * Body of an `s` message (feature `styles`): installs or replaces program stylesheet `name` (1–64 of
+ * `A–Z a–z 0–9 _ -`) of surface `sf`, the live surface when absent. A null or empty `css` removes it. Selectors
+ * are confined to the surface; a surface holds at most 256 KiB of CSS over all its sheets.
+ */
+export interface TspStylesheet {
+	sf?: string;
+	name: string;
+	css: string | null;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Vocabulary
@@ -92,6 +103,7 @@ export const TSP_KINDS = [
 	"meter",
 	"effort",
 	"shell",
+	"el",
 ] as const;
 
 export type TspKind = (typeof TSP_KINDS)[number];
@@ -236,10 +248,18 @@ export interface TspCommonProps {
 	 * same one so it resizes instead of swapping.
 	 */
 	motionKey?: string;
+	/**
+	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * block before it: it folds into that block's work run without counting as a step.
+	 */
+	chatPart?: TspChatPart;
 }
 
 /** A {@link TspCommonProps.mark}. */
 export type TspMark = "pick" | "drop";
+
+/** A {@link TspCommonProps.chatPart}. */
+export type TspChatPart = "prompt" | "reply" | "thought" | "note" | "working" | "hud" | "queue" | "welcome" | "notice";
 
 export type TspWrap = "word" | "char" | "none";
 export type TspTruncate = "end" | "start" | "middle";
@@ -293,6 +313,8 @@ export interface TspColProps {
 	acted?: number;
 	/** On `omp.tray.card`: `false` when its closer look would add nothing to its face (`tray.peek` on it is ignored). */
 	look?: boolean;
+	/** On the done `omp.tray.card`: how many finished agents it stands for (the host's counts per state add it up). */
+	count?: number;
 	/** On `omp.tape`: epoch ms the time axis starts at (the first item's start). */
 	start?: number;
 	/** On `omp.tape`: epoch ms of the live edge, when the node was built. */
@@ -362,6 +384,10 @@ export interface TspRowProps {
 export interface TspCardProps {
 	/** Header content, inline. */
 	head?: TspText;
+	/** Head icon by name, over the one the role implies. */
+	icon?: string;
+	/** Muted text after the head content: a count, a version. */
+	meta?: TspText;
 	status?: TspCardStatus;
 	collapsible?: boolean;
 	collapsed?: boolean;
@@ -406,7 +432,10 @@ export interface TspMarkdownProps {
 	text?: string;
 	/** The tail is still arriving. */
 	stream?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
+	/**
+	 * Inline marks (a sent prompt's chip tokens, fleet mentions): each drawn over its `from`/`to` range
+	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
+	 */
 	marks?: readonly TspSpan[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
@@ -1402,6 +1431,21 @@ export interface TspChartProps {
 	selected?: string;
 }
 
+/**
+ * A plain HTML element of an allowed tag (`div`, `span`, `p`, `ul`, `li`, `table`, `button`, …; no `svg`),
+ * drawn as `<tag class="sf sf-el …class">`: its `text`, then its children. Only the tag's user-agent defaults
+ * apply; the look comes from the program's stylesheets (`s`, feature `styles`).
+ */
+export interface TspElProps {
+	tag?: string;
+	/** Space-separated class names for the program's stylesheets (`sf` and `sf-*` are Tern's and dropped). */
+	class?: string;
+	/** Plain text drawn before the children. */
+	text?: string;
+	/** `data-*`, `aria-*`, `role`, `colspan`, `rowspan`. */
+	attrs?: Readonly<Record<string, string | number | boolean>>;
+}
+
 /** Engine-produced shell presentation; hosts render rows and forward controls, never syntax or history. */
 export interface TspShellProps {
 	/** Canonical semantic presentation, shared with the ANSI inspector. */
@@ -1490,6 +1534,7 @@ export interface TspPropsByKind {
 	meter: TspMeterProps;
 	effort: TspEffortProps;
 	shell: TspShellProps;
+	el: TspElProps;
 }
 
 /**

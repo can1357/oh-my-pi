@@ -228,6 +228,13 @@ describe("provider secret stream", () => {
 		}
 		expect(events[end]).toMatchObject({ toolCall: { arguments: masked } });
 		expect(JSON.stringify(events)).not.toContain("synthetic-stream");
+		// Until its end, every partial marks the call as streaming: without streamed JSON, the
+		// transcript takes `{}` at `toolcall_start` for final arguments and draws a card too early.
+		const streamed = events.slice(0, end).flatMap(event => ("partial" in event ? event.partial.content : []));
+		expect(streamed.length).toBeGreaterThan(deltas.length);
+		for (const block of streamed) expect(getStreamingPartialJson(block as ToolCall)).toBeDefined();
+		const ended = events[end];
+		expect(ended?.type === "toolcall_end" && getStreamingPartialJson(ended.toolCall)).toBeUndefined();
 	});
 
 	it("holds a private key block until its armor closes", async () => {

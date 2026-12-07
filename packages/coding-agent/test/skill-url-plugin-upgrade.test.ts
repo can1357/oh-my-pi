@@ -245,6 +245,24 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		expect(await readText(child, "skill://kept-skill")).toContain("Parent's copy.");
 	});
 
+	// If this regresses, a skill a subagent's creator hid (an extension-hidden or allowlist-omitted autoload skill)
+	// reappears in the subagent's prompt once a plugin upgrade re-points it.
+	it("a fixed list keeps a re-pointed skill unlisted when its creator hid it", async () => {
+		const parent = await startSession();
+		const child = await startSession({
+			skills: parent.skills.map(entry => (entry.name === SKILL ? { ...entry, hide: true } : entry)),
+		});
+		const listing = `- ${SKILL}: `;
+		expect(parent.systemPrompt.join("\n")).toContain(listing);
+		expect(child.systemPrompt.join("\n")).not.toContain(listing);
+
+		installPluginVersion("2.0.0", "1.0.0");
+
+		await expectVersion(child, "2.0.0");
+		expect(skillEntry(child).hide).toBe(true);
+		expect(child.systemPrompt.join("\n")).not.toContain(listing);
+	});
+
 	it("a fixed list re-points a skill whose file is gone only to an install of the same plugin", async () => {
 		// The plugin is installed for the parent's project only; the worktree subagent's own discovery
 		// cannot see it, but finds a same-named project skill with other instructions.

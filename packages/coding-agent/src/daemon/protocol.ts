@@ -187,9 +187,21 @@ export interface DaemonResults {
 	register: { unit: UnitSnapshot };
 	unregister: { removed: boolean };
 	subscribe: Record<string, never>;
-	upgrade: { reexec: boolean };
+	/**
+	 * `reason` explains a refusal. Daemons before it was added send none; clients only ask a daemon
+	 * older than themselves with an `exe`, so for those a missing reason means `busy`.
+	 */
+	upgrade: { reexec: true } | { reexec: false; reason?: DaemonUpgradeRefusal };
 	shutdown: Record<string, never>;
 }
+
+/**
+ * Why a daemon stayed on its build after `upgrade`:
+ * - `no-exe`: the hello carried no command to re-exec.
+ * - `not-newer`: the client's build is not newer than the daemon's.
+ * - `busy`: open touch routes pin the current image; ask again later.
+ */
+export type DaemonUpgradeRefusal = "no-exe" | "not-newer" | "busy";
 
 export type DaemonResult<O extends DaemonOp["op"]> = DaemonResults[O];
 
