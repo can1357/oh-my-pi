@@ -1,7 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { validateAgentCacheRetentionOverrides as validate } from "@oh-my-pi/pi-coding-agent/config/cache-retention";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -31,21 +29,22 @@ describe(OVERRIDES, () => {
 	});
 
 	it("rejects a malformed value on settings load", async () => {
-		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cache-retention-"));
+		const tempDir = TempDir.createSync("@pi-cache-retention-");
+		const agentDir = tempDir.path();
 		try {
 			await Bun.write(
-				path.join(agentDir, "config.yml"),
+				tempDir.join("config.yml"),
 				JSON.stringify({ task: { agentCacheRetentionOverrides: { reviewer: "1h" } } }),
 			);
 			await expect(Settings.loadReadOnly({ agentDir, cwd: agentDir })).rejects.toThrow(OVERRIDES);
 			await Bun.write(
-				path.join(agentDir, "config.yml"),
+				tempDir.join("config.yml"),
 				JSON.stringify({ task: { agentCacheRetentionOverrides: { reviewer: "short" } } }),
 			);
 			const settings = await Settings.loadReadOnly({ agentDir, cwd: agentDir });
 			expect(validate(agentOverrides.get(settings))).toEqual({ reviewer: "short" });
 		} finally {
-			await fs.rm(agentDir, { recursive: true, force: true });
+			tempDir.removeSync();
 		}
 	});
 
