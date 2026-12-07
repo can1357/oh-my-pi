@@ -2231,13 +2231,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		? Promise.resolve(pinnedContextFiles)
 		: logger.time("discoverContextFiles", discoverContextFiles, cwd, agentDir).then(contextFileFilter);
 	contextFilesPromise.catch(() => {});
+	// The lookup stats `.git` in every child of the cwd. A child that is a dead network mount
+	// (an NFS mount whose server exited, e.g. a stale ovnfs checkout in /tmp) blocks that stat
+	// forever, and every caller awaits this: session start and each prompt rebuild. Past the
+	// deadline, go on without a repo context; the stuck stat stays parked in the background.
 	const resolveRepoContext = async (repoCwd: string) => {
 		if (!cfgGitChildRepoDiscovery.get(settings)) return null;
-		try {
-			return await resolveActiveRepoContext(repoCwd);
-		} catch (err) {
+		const lookup = resolveActiveRepoContext(repoCwd).catch(err => {
 			logger.debug("Failed to resolve active repo context", { err: String(err) });
 			return null;
+		});
+		const { promise: deadline, resolve } = Promise.withResolvers<"timeout">();
+		const timer = setTimeout(() => resolve("timeout"), STARTUP_SCAN_DEADLINE_MS);
+		try {
+			const result = await Promise.race([lookup, deadline]);
+			if (result !== "timeout") return result;
+			logger.warn("Active repo lookup exceeded deadline; continuing without it", {
+				cwd: repoCwd,
+				timeoutMs: STARTUP_SCAN_DEADLINE_MS,
+			});
+			return null;
+		} finally {
+			clearTimeout(timer);
 		}
 	};
 	const activeRepoContextPromise = logger.time("resolveActiveRepoContext", resolveRepoContext, cwd);
