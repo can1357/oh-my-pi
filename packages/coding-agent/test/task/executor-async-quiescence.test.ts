@@ -111,6 +111,7 @@ function createAsyncSession(
 		get isRunActive() {
 			return pendingAsync;
 		},
+		hasQueuedSteering: () => false,
 		get wakeSources() {
 			if (!pendingAsync) return undefined;
 			const agents = options.childAgent ? [options.childAgent] : [];

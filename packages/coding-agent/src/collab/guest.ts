@@ -255,7 +255,7 @@ export class CollabGuestLink {
 			if (this.#rejectReadOnly()) return;
 			this.#socket?.send({ t: "agent-cmd", cmd: "revive", agentId: id });
 		},
-		readTranscript: (id, fromByte) => {
+		readTranscript: (id, fromByte, options) => {
 			const socket = this.#socket;
 			if (!socket || this.#agentHasTranscript.get(id) === false) {
 				return Promise.resolve(null);
@@ -270,7 +270,14 @@ export class CollabGuestLink {
 				clearTimeout(timer);
 				resolve(result);
 			});
-			socket.send({ t: "fetch-transcript", reqId, agentId: id, fromByte });
+			socket.send({
+				t: "fetch-transcript",
+				reqId,
+				agentId: id,
+				fromByte,
+				atRecordStart: options?.atRecordStart ? true : undefined,
+				file: options?.file,
+			});
 			return promise;
 		},
 	};
@@ -522,6 +529,7 @@ export class CollabGuestLink {
 			...pending.header,
 			id: this.#replicaId,
 			parentSession: pending.header.id,
+			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
 		const lines = [header, ...pending.entries].map(entry => JSON.stringify(entry)).join("\n");
@@ -692,7 +700,7 @@ export class CollabGuestLink {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
 					this.#pendingTranscripts.delete(frame.reqId);
-					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error });
+					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error, file: frame.file });
 				}
 				break;
 			}

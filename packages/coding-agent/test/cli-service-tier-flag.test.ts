@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -101,5 +102,51 @@ describe("--service-tier", () => {
 		} finally {
 			auth.close();
 		}
+	});
+
+	describe("--model speed suffix", () => {
+		const opus = "anthropic/claude-opus-4-5";
+		afterEach(() => vi.restoreAllMocks());
+
+		async function startup(model: string, config: Record<string, string> = {}) {
+			const { auth, registry } = await fixture();
+			auth.keys.setRuntime("anthropic", "test-key");
+			const settings = Settings.isolated(config);
+			try {
+				const options = await buildSessionOptions(
+					parseArgs(["--model", model]),
+					[],
+					SessionManager.inMemory(),
+					registry,
+					settings,
+				);
+				const tiers = await readTiers(process.cwd(), { ...options, modelRegistry: registry, settings });
+				return { id: options.model?.id, thinking: options.thinkingLevel, tiers };
+			} finally {
+				auth.close();
+			}
+		}
+
+		it.each([
+			["after a level", `${opus}:low:fast`, {}, ThinkingLevel.Low, { anthropic: "priority" }],
+			["abbreviated, before a level", `${opus}:fa:low`, {}, ThinkingLevel.Low, { anthropic: "priority" }],
+			[
+				"std clears only the model's family",
+				`${opus}:std`,
+				{ "tier.anthropic": "priority", "tier.openai": "flex" },
+				undefined,
+				{ openai: "flex" },
+			],
+		] as const)("sets the startup model's family tier: %s", async (_name, model, config, thinking, tiers) => {
+			expect(await startup(model, config)).toEqual({ id: "claude-opus-4-5", thinking, tiers });
+		});
+
+		it("refuses a speed the model cannot run", async () => {
+			vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+				throw new Error(`exited with ${code}`);
+			});
+			vi.spyOn(console, "error").mockImplementation(() => {});
+			await expect(startup(`${opus}:ultrafast`)).rejects.toThrow("exited with 1");
+		});
 	});
 });

@@ -12,6 +12,8 @@ import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
+import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
 import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
@@ -166,7 +168,10 @@ export function renderProviderModels(
 				);
 	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
-	const configWarning = "Warning: models.yml validation failed — custom providers disabled";
+	const configWarning =
+		configError?.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
+			? "Warning: models.yml validation failed — the entries named below were skipped"
+			: "Warning: models.yml validation failed — custom providers disabled";
 
 	if (json) {
 		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
@@ -291,9 +296,12 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles: flags.config });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const refresh = action === "refresh";
+	// Listing is metadata-only: never run `!command` API keys or headers. Only an
+	// explicit `refresh` may mint command-backed credentials for live discovery.
+	if (!refresh) setCommandConfigValuesEnabled(false);
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
-		const refresh = action === "refresh";
 		if (refresh && !flags.json && process.stderr.isTTY) {
 			process.stderr.write("Refreshing models from all providers…\n");
 		}
@@ -314,6 +322,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 			disableExtensionDiscovery: Boolean(flags.noExtensions),
 		});
 	} finally {
+		setCommandConfigValuesEnabled(true);
 		authStorage.close();
 	}
 }
