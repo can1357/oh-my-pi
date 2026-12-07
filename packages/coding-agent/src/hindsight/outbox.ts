@@ -24,11 +24,22 @@ export interface RetainInput {
 	scope?: MemoryWriteScope;
 }
 
+export interface TranscriptRetain {
+	documentId: string;
+	sessionId: string;
+	content: string;
+	context: string;
+	tags?: string[];
+	timestamp: Date;
+}
+
 /** A published event file, never rewritten: its mtime is its enqueue time, which its TTL counts from. */
 export interface OutboxEvent {
 	version: 1;
-	/** Also the server `document_id`, so a resend replaces instead of duplicating. */
+	/** File identity; also the server document ID for tool memories. */
 	id: string;
+	/** Transcript retains keep their existing document ID, independent of the spool filename. */
+	documentId?: string;
 	/**
 	 * Its place in the destination's publication order: one past the highest pending event's when it
 	 * was published, under the queue lock. Delivery within a tag set follows it, never a file time:
@@ -70,7 +81,7 @@ export interface HindsightOutboxOptions {
 	bankId: string;
 	apiToken: string | null;
 	client: HindsightClientApi;
-	ensureBank: () => Promise<void>;
+	ensureBank: (signal?: AbortSignal) => Promise<void>;
 }
 
 interface Pending {
@@ -83,7 +94,7 @@ interface Pending {
 type SendOutcome = "accepted" | "rejected" | { error: string };
 
 /**
- * Durable queue of tool-initiated retains: one immutable file per memory under
+ * Durable queue of retains: one immutable file per event under
  * `<agentDir>/hindsight-outbox/<destination>/`. A 2xx response deletes the event; it
  * means server acceptance, not completed extraction.
  * Each tag set's events go out in the order they were published, which each one's `sequence`
@@ -119,6 +130,31 @@ export class HindsightOutbox {
 	async enqueue(call: RetainCall, items: RetainInput[]): Promise<number> {
 		if (!call.sessionId || !call.toolCallId) throw new Error("Hindsight retain requires a session and tool call id.");
 		const events = items.map((item, index) => this.#event(call, item, index));
+		return this.#enqueueEvents(events);
+	}
+
+	/** Publishes a transcript snapshot independently of network delivery. */
+	async enqueueTranscript(snapshot: TranscriptRetain): Promise<void> {
+		const content = this.#clean(snapshot.content);
+		const context = this.#clean(snapshot.context);
+		const tags = snapshot.tags?.map(tag => this.#clean(tag)) ?? [];
+		const timestamp = snapshot.timestamp.toISOString();
+		await this.#enqueueEvents([
+			{
+				version: 1,
+				id: `omp-retain-${crypto.randomUUID().replaceAll("-", "")}`,
+				documentId: snapshot.documentId,
+				scope: "project",
+				content,
+				context,
+				tags,
+				timestamp,
+				sessionId: this.#clean(snapshot.sessionId),
+			},
+		]);
+	}
+
+	async #enqueueEvents(events: OutboxEvent[]): Promise<number> {
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		return withFileLock(path.join(this.#dir, "queue"), async () => {
 			const names = await eventFiles(this.#dir);
@@ -158,7 +194,7 @@ export class HindsightOutbox {
 	 * ones, then prunes quarantine. Stops at the first retryable failure; events stay
 	 * on disk for the next drain. Pruning is best-effort and never fails delivery.
 	 */
-	async drain(): Promise<DrainResult> {
+	async drain(signal?: AbortSignal): Promise<DrainResult> {
 		const result: DrainResult = { busy: false, delivered: 0, quarantined: 0, kept: 0 };
 		let destinations: string[];
 		try {
@@ -170,13 +206,14 @@ export class HindsightOutbox {
 			throw error;
 		}
 		for (const dir of destinations) {
+			if (signal?.aborted) break;
 			const lease = tryAcquireFileLock(path.join(dir, "drain"));
 			if (!lease) {
 				if (dir === this.#dir) result.busy = true;
 				continue;
 			}
 			try {
-				if (dir === this.#dir) await this.#deliver(result);
+				if (dir === this.#dir) await this.#deliver(result, signal);
 				else await this.#expire(dir, result);
 			} finally {
 				lease.release();
@@ -217,7 +254,7 @@ export class HindsightOutbox {
 		return redactMemorySecrets(sanitizeText(token ? text.replaceAll(token, "[REDACTED]") : text));
 	}
 
-	async #deliver(result: DrainResult): Promise<void> {
+	async #deliver(result: DrainResult, signal?: AbortSignal): Promise<void> {
 		// The snapshot must land between batches, never inside one: an enqueue that
 		// fails midway rolls its files back, and what a drain already sent cannot be
 		// unsent. The queue lock enqueue holds across publication and rollback keeps
@@ -243,19 +280,40 @@ export class HindsightOutbox {
 		}
 		// Hindsight unions a request's item tags onto its document(s): one request per tag set, so
 		// untagged global memories never share a request with project-tagged ones.
+		const transcripts = new Map<string, Pending>();
+		const superseded: string[] = [];
 		const groups = new Map<string, Pending[]>();
 		for (const entry of pending.sort(byPublication)) {
+			const { documentId } = entry.event;
+			if (documentId !== undefined) {
+				const older = transcripts.get(documentId);
+				if (older) superseded.push(older.file);
+				transcripts.set(documentId, entry);
+				continue;
+			}
 			const key = JSON.stringify(entry.event.tags.toSorted());
 			const group = groups.get(key);
 			if (group) group.push(entry);
 			else groups.set(key, [entry]);
 		}
 		result.quarantined += await this.#quarantine(invalid);
-		if (groups.size === 0) return;
-		await this.#options.ensureBank();
+		// Coalesce whole-document replacements even when their tags changed. Remove
+		// stale copies before sending so an interruption cannot resurrect them.
+		if (superseded.length > 0) {
+			await Promise.all(superseded.map(file => fs.rm(file, { force: true })));
+			await syncDirectory(this.#dir);
+		}
+		if ((groups.size === 0 && transcripts.size === 0) || signal?.aborted) return;
+		await this.#options.ensureBank(signal);
+		for (const entry of transcripts.values()) {
+			if (!(await this.#deliverBatch([entry], result, signal))) {
+				result.kept = (await eventFiles(this.#dir)).length;
+				return;
+			}
+		}
 		for (const group of groups.values()) {
 			for (let start = 0; start < group.length; start += BATCH_SIZE) {
-				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result))) {
+				if (!(await this.#deliverBatch(group.slice(start, start + BATCH_SIZE), result, signal))) {
 					result.kept = (await eventFiles(this.#dir)).length;
 					return;
 				}
@@ -264,8 +322,8 @@ export class HindsightOutbox {
 	}
 
 	/** Returns false when a retryable failure should stop this drain. */
-	async #deliverBatch(batch: Pending[], result: DrainResult): Promise<boolean> {
-		const outcome = await this.#send(batch);
+	async #deliverBatch(batch: Pending[], result: DrainResult, signal?: AbortSignal): Promise<boolean> {
+		const outcome = await this.#send(batch, signal);
 		if (outcome === "accepted") {
 			await Promise.all(batch.map(({ file }) => fs.rm(file, { force: true })));
 			result.delivered += batch.length;
@@ -281,26 +339,40 @@ export class HindsightOutbox {
 		}
 		// One refused item fails the whole request; resend singly so only refused items are quarantined.
 		for (const pending of batch) {
-			if (!(await this.#deliverBatch([pending], result))) return false;
+			if (!(await this.#deliverBatch([pending], result, signal))) return false;
 		}
 		return true;
 	}
 
-	async #send(batch: Pending[]): Promise<SendOutcome> {
+	async #send(batch: Pending[], signal?: AbortSignal): Promise<SendOutcome> {
 		try {
-			await this.#options.client.retainBatch(
-				this.#options.bankId,
-				batch.map(({ event }) => ({
-					content: event.content,
+			signal?.throwIfAborted();
+			const { event } = batch[0];
+			if (event.documentId !== undefined) {
+				await this.#options.client.retain(this.#options.bankId, event.content, {
 					context: event.context,
 					timestamp: new Date(event.timestamp),
 					metadata: { session_id: event.sessionId },
 					tags: event.tags.length > 0 ? event.tags : undefined,
-					documentId: event.id,
-					updateMode: "replace",
-				})),
-				{ async: true },
-			);
+					documentId: event.documentId,
+					async: true,
+					signal,
+				});
+			} else {
+				await this.#options.client.retainBatch(
+					this.#options.bankId,
+					batch.map(({ event }) => ({
+						content: event.content,
+						context: event.context,
+						timestamp: new Date(event.timestamp),
+						metadata: { session_id: event.sessionId },
+						tags: event.tags.length > 0 ? event.tags : undefined,
+						documentId: event.id,
+						updateMode: "replace",
+					})),
+					{ async: true, signal },
+				);
+			}
 			return "accepted";
 		} catch (error) {
 			if (error instanceof HindsightError && REJECTED_PAYLOAD_STATUSES.has(error.statusCode ?? 0)) return "rejected";
@@ -413,7 +485,7 @@ function byPublication(a: Pending, b: Pending): number {
 }
 
 /** Credential-free: query, fragment, and userinfo never reach the directory name. */
-function destinationKey(apiUrl: string, bankId: string): string {
+export function destinationKey(apiUrl: string, bankId: string): string {
 	const url = new URL(apiUrl);
 	const identity = `${url.origin}${url.pathname.replace(/\/+$/, "")}\0${bankId}`;
 	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 16);
@@ -428,6 +500,7 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 		const valid =
 			event.version === 1 &&
 			eventFile(event.id) === path.basename(file) &&
+			(event.documentId === undefined || (typeof event.documentId === "string" && event.documentId.length > 0)) &&
 			(event.scope === "project" || event.scope === "global") &&
 			Array.isArray(event.tags) &&
 			event.tags.every(tag => typeof tag === "string") &&

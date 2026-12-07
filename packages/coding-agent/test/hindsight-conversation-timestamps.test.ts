@@ -4,11 +4,12 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { hindsightConfig } from "./helpers/Ucodingagen27";
 
-function retainHarness(timestamp: string) {
+function retainHarness(temp: TempDir, timestamp: string) {
 	const items: { content: string; timestamp: string }[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (_url, init) => {
@@ -20,6 +21,7 @@ function retainHarness(timestamp: string) {
 	const sessionId = "sess-ts";
 	const entries = conversationEntries();
 	const state = new HindsightSessionState({
+		agentDir: temp.path(),
 		sessionId,
 		client: new HindsightApi({ baseUrl: "http://hindsight.local" }),
 		bankId: "personal",
@@ -128,7 +130,8 @@ describe("Hindsight conversation source timestamps", () => {
 	});
 
 	it("uses the same session-start timestamp as the conversation grows", async () => {
-		const { entries, items, retain } = retainHarness(SESSION_START);
+		using temp = TempDir.createSync("@hindsight-timestamps-");
+		const { entries, items, retain } = retainHarness(temp, SESSION_START);
 		await retain();
 		const timestamp = "2026-08-21T15:00:00.000Z";
 		entries.push({
@@ -148,7 +151,8 @@ describe("Hindsight conversation source timestamps", () => {
 	});
 
 	it("falls back to retain time for an invalid session header timestamp", async () => {
-		const { items, retain } = retainHarness("not-a-date");
+		using temp = TempDir.createSync("@hindsight-timestamps-");
+		const { items, retain } = retainHarness(temp, "not-a-date");
 		const before = Date.now();
 		await retain();
 		expect(items).toHaveLength(1);

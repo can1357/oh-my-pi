@@ -3,12 +3,13 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { hindsightConfig } from "./helpers/ucodingagen25";
 
 const sessionId = "test-session";
 const bankId = "test-bank";
 
-function sessionState(stored: HindsightMessage[] = []) {
+function sessionState(temp: TempDir, stored: HindsightMessage[] = []) {
 	const client = new HindsightApi({ baseUrl: "http://localhost" });
 	spyOn(client, "createBank").mockResolvedValue({});
 	const retain = spyOn(client, "retain").mockResolvedValue({});
@@ -20,9 +21,11 @@ function sessionState(stored: HindsightMessage[] = []) {
 					type: "message",
 					message: { role, content: role === "assistant" ? [{ type: "text", text: content }] : content },
 				})),
+			appendCustomEntry: () => {},
 		},
 	} as unknown as AgentSession;
 	const state = new HindsightSessionState({
+		agentDir: temp.path(),
 		sessionId,
 		client,
 		bankId,
@@ -72,7 +75,8 @@ describe("Hindsight incremental full-session retention cache", () => {
 			blocks: [u("changed"), firstBlocks[1], u("next")],
 		},
 	])("retains the current branch after $name", async ({ before, after, blocks }) => {
-		const { state, retain } = sessionState();
+		using temp = TempDir.createSync("@hindsight-cache-");
+		const { state, retain } = sessionState(temp);
 		await state.retainSession(before);
 		expect(retain).toHaveBeenCalledTimes(1);
 		await state.retainSession(after);
@@ -85,7 +89,8 @@ describe("Hindsight incremental full-session retention cache", () => {
 	});
 
 	it("resends the same transcript on forced retention with no new messages", async () => {
-		const { state, retain } = sessionState(first);
+		using temp = TempDir.createSync("@hindsight-cache-");
+		const { state, retain } = sessionState(temp, first);
 		await state.retainSession(first);
 		await state.forceRetainCurrentSession();
 		expect(retain.mock.calls.map(([id, transcript]) => [id, transcript])).toEqual([
@@ -95,7 +100,8 @@ describe("Hindsight incremental full-session retention cache", () => {
 	});
 
 	it("rebuilds when only the retained prefix timestamp changes", async () => {
-		const { state, retain } = sessionState();
+		using temp = TempDir.createSync("@hindsight-cache-");
+		const { state, retain } = sessionState(temp);
 		const original = "2026-08-17T10:00:00.000Z";
 		const revised = "2026-08-17T09:00:00.000Z";
 		const [question, answer] = first;

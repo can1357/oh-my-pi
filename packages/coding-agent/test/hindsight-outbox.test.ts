@@ -9,6 +9,7 @@ import { loadHindsightConfig } from "../src/hindsight/config";
 import type { OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
+import { SessionManager } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
 import { MemoryRetainTool } from "../src/tools/memory-retain";
 import * as atomicFile from "../src/utils/atomic-file";
@@ -63,7 +64,7 @@ afterEach(async () => {
 	await temp.remove();
 });
 
-function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a") {
+function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a", manager?: SessionManager) {
 	const settings = Settings.isolated({
 		"memory.backend": "hindsight",
 		"hindsight.apiUrl": server.url.origin,
@@ -80,7 +81,7 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	const session = {
 		sessionId,
 		settings,
-		sessionManager: { getCwd: () => "/projects/alpha", getEntries: () => [] },
+		sessionManager: manager ?? { getCwd: () => "/projects/alpha", getEntries: () => [] },
 		getHindsightSessionState: () => current,
 		setHindsightSessionState: (next: HindsightSessionState | undefined) => {
 			const previous = current;
@@ -183,6 +184,58 @@ describe("Hindsight retain outbox", () => {
 			expect((await fs.stat(path.dirname(file))).mode & 0o777).toBe(0o700);
 			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
 		}
+	});
+
+	it("replays only the newer final transcript after aborting an older retain and the final POST", async () => {
+		const manager = SessionManager.inMemory("/projects/alpha");
+		manager.appendMessage({ role: "user", content: "old transcript", timestamp: Date.now() });
+		const first = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 3 }, "session-a", manager);
+		const firstRequest = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		gate = held.promise;
+		onRequest = firstRequest.resolve;
+		status = items => (items[0].content.includes("final answer") ? 202 : 503);
+		const old = first.state.forceRetainCurrentSession();
+		await firstRequest.promise;
+		expect(requests[0][0].content).not.toContain("final answer");
+
+		// Teardown interrupts the live drain. The final snapshot must become durable
+		// even though the server still has the earlier request.
+		first.state.dispose();
+		manager.appendMessage({ role: "user", content: "final answer", timestamp: Date.now() });
+		const finalRequest = Promise.withResolvers<void>();
+		const cancel = new AbortController();
+		onRequest = finalRequest.resolve;
+		const final = first.state.retainRemainingTurns(cancel.signal);
+		await finalRequest.promise;
+		const [queued] = await events();
+		expect(queued).toMatchObject({ documentId: "session-a", tags: ["project:alpha"] });
+		expect(queued.content).toContain("final answer");
+		expect(queued.timestamp).toBe(manager.getHeader()!.timestamp);
+
+		cancel.abort();
+		await Promise.all([old, final]);
+		expect(await eventFiles()).toHaveLength(1);
+		gate = undefined;
+		onRequest = undefined;
+		const next = fixture({}, "session-b");
+		await hindsightBackend.start({
+			session: next.session as unknown as AgentSession,
+			settings: next.settings,
+			taskDepth: 0,
+		});
+		await next.session.getHindsightSessionState()!.flushRetainQueue();
+		expect(requests.slice(2).map(items => items[0])).toEqual([
+			expect.objectContaining({
+				content: expect.stringContaining("old transcript"),
+				document_id: "session-a",
+				tags: ["project:alpha"],
+				timestamp: requests[0][0].timestamp,
+			}),
+		]);
+		expect(requests[2][0].content).toContain("final answer");
+		expect(await eventFiles()).toEqual([]);
+		held.resolve();
 	});
 
 	it("keeps a failed delivery and sends it from the next primary session with its document id and time", async () => {
