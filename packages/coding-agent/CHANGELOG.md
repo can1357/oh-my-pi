@@ -12,10 +12,12 @@
 
 ### Changed
 
+- `session_stop` hooks now also run when a main-session turn ends after a successful `yield`, a trailing tool call, blocked compaction, or failed maintenance. On these paths, every handler runs, but neither `continue` nor `block` can restart the turn ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
 
 ### Fixed
 
+- Fixed skipped `session_stop` extension hooks at the end of main-session turns, including when a speculative handoff is still generating. If a stop-hook continuation never starts, the turn emits one terminal `agent_end` and its continuation text stays out of later prompts ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
 - The browser relay's "Another debugger is already attached" error now names the actual cause, another omp session holding the tab through an outdated omp extension, instead of blaming other extensions.
 - Web reads now accept compressed responses on the first request instead of fetching binary-looking pages twice.
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.

@@ -132,7 +132,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		expect(t.extensionEnds[0]).not.toHaveProperty("awaitingAsyncWork");
 	});
 
-	it("defers session_stop while an owned job runs, then invokes it once after the delivery drains", async () => {
+	it("defers session_stop while an owned job runs, then invokes it once when the wait ends and once on the next stop", async () => {
 		// No todos: the stop reaches the session_stop pass directly, and only the async-wake gate can defer it.
 		const t = setup(false);
 		const drain = t.startJob("Main");
@@ -140,8 +140,12 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		await t.stop();
 		expect(t.extensionRunner.emitSessionStop).not.toHaveBeenCalled();
 
+		// The wait ends without resuming the run, so the deferred stop pass runs then.
 		await drain();
-		await t.stop();
+		await t.session.waitForIdle();
 		expect(t.extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
+
+		await t.stop();
+		expect(t.extensionRunner.emitSessionStop).toHaveBeenCalledTimes(2);
 	});
 });
