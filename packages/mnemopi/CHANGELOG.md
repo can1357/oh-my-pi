@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the memory graph growing without bound and freezing the terminal for up to a minute during recall and retain: each memory now keeps at most 8 links of each type, graph reads no longer scan every edge of a type, and links already over the limit are trimmed a little at a time as you keep using memory ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
