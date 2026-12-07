@@ -1,0 +1,1 @@
+ `data` is a string of malformed JSON: {% if trailingPreview %}the value is complete after {{ trailingOffset }} characters, but more follow: {{ trailingPreview }}{% else %}{{ parseError }}{% endif %}. Send `data` as the {% if expectedShape %}{{ expectedShape }}{% else %}object or array{% endif %} itself, not a JSON string.

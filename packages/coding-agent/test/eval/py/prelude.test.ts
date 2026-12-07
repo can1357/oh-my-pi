@@ -199,6 +199,15 @@ describe("python prelude", () => {
 		);
 	});
 
+	it("runs functions.<name> as the same host tool call as tool.<name>", async () => {
+		const { output, requests } = await withBridge(
+			"print(await functions.read({'path': 'a.ts'}))",
+			request => `read ${request.args.path}`,
+		);
+		expect(output).toBe("read a.ts\n");
+		expect(requests).toEqual([{ session: "test-session", run: "run", name: "read", args: { path: "a.ts" } }]);
+	});
+
 	it("forwards an exact workpool model selector and preserves omission through the real Python bridge", async () => {
 		const { output, requests } = await withBridge(
 			'_ = workpool("scout", model="p/chosen:high")\n_ = workpool("scout")',

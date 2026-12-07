@@ -353,11 +353,8 @@ fn missing_program_fails_with_not_found_on_both_paths() {
 /// kernel's ENOEXEC intact, so the host can run it in-engine as bash does.
 #[test]
 fn shebang_less_script_fails_with_enoexec_on_both_paths() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let path = std::env::temp_dir().join(format!("obash-noexec-{}", std::process::id()));
-	std::fs::write(&path, b"echo inscript $1\n").unwrap();
-	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+	crate::testkit::program::write(&path, "echo inscript $1\n", 0o755);
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let a = vec![BString::from(path.as_os_str().as_encoded_bytes()), BString::from("arg")];
@@ -652,7 +649,13 @@ fn stop_and_cont_reach_every_member_of_the_group() {
 	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
-	until("three members", || live_group(group).len() == 3);
+	// Both sleeps run `sleep` before the stop: gVisor's `execve` discards a
+	// stop signal still pending when it replaces the image (Linux keeps it),
+	// so a member stopped during its exec would run on.
+	until("three members, both sleeps exec'd", || {
+		let members = live_group(group);
+		members.len() == 3 && members.iter().filter(|m| m.name == "sleep").count() == 2
+	});
 	p.stop().unwrap();
 	until("all stopped", || {
 		live_group(group)

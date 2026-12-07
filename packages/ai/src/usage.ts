@@ -28,6 +28,13 @@ export interface UsageWindow {
 	resetLabel?: string;
 }
 
+/**
+ * {@link UsageWindow.id} of limits read off a provider's retry-after refusals
+ * instead of a usage endpoint. All-or-nothing: a blocked account reads
+ * exhausted until the stated reset, its unblocked siblings read 0%.
+ */
+export const RETRY_AFTER_WINDOW_ID = "retry-after";
+
 /** Quantitative usage data. */
 export interface UsageAmount {
 	/** Amount used in the given unit. */
@@ -249,6 +256,11 @@ export interface ClientUsageReport {
 	hostname?: string;
 	/** Application label for the process that burned the tokens (e.g. `omp`, `robomp`). */
 	app?: string;
+	/**
+	 * omp version of the process that sent its own report (never a gateway-relayed one). Stored
+	 * per install, so apps sharing a config root leave the last version any of them reported.
+	 */
+	version?: string;
 	entries: ObservedUsageEntry[];
 }
 

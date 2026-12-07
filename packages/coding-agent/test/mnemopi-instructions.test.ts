@@ -4,6 +4,7 @@
  * prompt before its Mnemopi state exists, so these tests read the prompt each real request carries.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -133,7 +134,8 @@ async function promptAndRetain(session: AgentSession, text: string): Promise<voi
 function transcriptRowSessions(session: AgentSession): string[] {
 	const state = getMnemopiSessionState(session);
 	if (!state) throw new Error("the session has no Mnemopi state");
-	return state.memory.beam.db
+	using db = new Database(state.memory.dbPath!);
+	return db
 		.prepare<{ sessionId: string }, []>(
 			"SELECT json_extract(metadata_json, '$.session_id') AS sessionId FROM working_memory WHERE source = 'coding-agent-transcript' ORDER BY rowid",
 		)

@@ -3,11 +3,12 @@
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashSet},
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read, Write},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
+	sync::OnceLock,
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -546,7 +547,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, start)?;
 		let full = format!("refs/heads/{name}");
-		if force && branch_is_checked_out(&self.info().common_dir, &full) {
+		if force && self.branch_is_checked_out(&full)? {
 			return Err(Error::backend(
 				"git branch",
 				format!(
@@ -579,7 +580,7 @@ impl GitRepo {
 	pub fn delete_branch(&self, name: &str, force: bool) -> Result<bool> {
 		let repo = self.gix()?;
 		let full = format!("refs/heads/{name}");
-		if branch_is_checked_out(&self.info().common_dir, &full) {
+		if self.branch_is_checked_out(&full)? {
 			return Ok(false);
 		}
 		let Ok(mut reference) = repo.find_reference(&full) else {
@@ -857,6 +858,12 @@ impl GitRepo {
 			));
 		}
 		if options.keep_changes {
+			if !self.has_worktree() {
+				return Err(Error::backend(
+					"git worktree add",
+					"keeping uncommitted changes needs a source work tree",
+				));
+			}
 			let source_head = repo
 				.head_id()
 				.map_err(|e| Error::backend("git worktree add", e))?
@@ -876,7 +883,7 @@ impl GitRepo {
 			} else {
 				format!("refs/heads/{ref_name}")
 			};
-			if branch_is_checked_out(&self.info().common_dir, &full) {
+			if self.branch_is_checked_out(&full)? {
 				return Err(Error::backend(
 					"git worktree add",
 					format!("'{full}' is already checked out"),
@@ -900,7 +907,9 @@ impl GitRepo {
 			format!("ref: {full}")
 		};
 
+		// Without a work tree there is no checkout to clone from.
 		let preferred = match options.clone {
+			_ if !self.has_worktree() => None,
 			WorktreeClone::Off => None,
 			WorktreeClone::Auto => Some(None),
 			WorktreeClone::Prefer(kind) => Some(Some(kind)),
@@ -1346,7 +1355,11 @@ fn run_commit_hook(
 	let configured = hook_configured(repo, name);
 	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
-		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
+		Some(hook) if !configured && !cfg!(windows) => {
+			let mut command = Command::new(hook);
+			export_git_exec_path(&mut command, repository.root());
+			command
+		},
 		None if !configured => return Ok(()),
 		// Only git runs config-defined hooks, together with the hooks-directory
 		// file in its own order, and through its own shell on Windows, exactly
@@ -1404,6 +1417,46 @@ fn run_commit_hook(
 		stdout:    String::new(),
 		stderr:    String::from_utf8_lossy_owned(output),
 	})
+}
+
+/// Give a hook the helper executes itself what git's `setup_path()` exports to
+/// every hook `git commit` runs: `GIT_EXEC_PATH`, and that directory first on
+/// `PATH`. Formatters test the variable to detect hook mode and otherwise stage
+/// the whole worktree diff. Both stay inherited when [`git_exec_path`] has no
+/// answer.
+fn export_git_exec_path(command: &mut Command, cwd: &Path) {
+	let Some(exec_path) = git_exec_path(cwd) else {
+		return;
+	};
+	// Git keeps the exported value verbatim, but anchors the PATH entry
+	// before starting the hook so it survives a change of directory.
+	let mut path = cwd.join(&exec_path).into_os_string();
+	if let Some(inherited) = std::env::var_os("PATH") {
+		path.push(if cfg!(windows) { ";" } else { ":" });
+		path.push(inherited);
+	}
+	command.env("GIT_EXEC_PATH", exec_path).env("PATH", path);
+}
+
+/// Git's exec directory as `git --exec-path` resolves it: a non-empty
+/// `GIT_EXEC_PATH` verbatim, bytes intact, else the installation's built-in
+/// directory. `None` when git cannot report the built-in directory or reports
+/// one that is not UTF-8, which the captured output can only hold lossily.
+fn git_exec_path(cwd: &Path) -> Option<OsString> {
+	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
+		return Some(path);
+	}
+	static BUILT_IN: OnceLock<Option<String>> = OnceLock::new();
+	BUILT_IN
+		.get_or_init(|| {
+			let args = ["--exec-path".to_owned()];
+			let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
+			let path = out.stdout.trim_end_matches(['\r', '\n']);
+			(out.exit_code == 0 && !path.is_empty() && !path.contains(char::REPLACEMENT_CHARACTER))
+				.then(|| path.to_owned())
+		})
+		.as_ref()
+		.map(OsString::from)
 }
 
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
@@ -2674,17 +2727,25 @@ fn worktree_admin_name(common: &Path, path: &Path) -> String {
 	name
 }
 
-fn branch_is_checked_out(common: &Path, full_ref: &str) -> bool {
-	let expected = format!("ref: {full_ref}");
-	if fs::read_to_string(common.join("HEAD")).is_ok_and(|head| head.trim() == expected) {
-		return true;
+impl GitRepo {
+	/// Whether a worktree of the repository has `full_ref` checked out. A bare
+	/// repository's own `HEAD` checks nothing out, as git's `is_shared_symref`
+	/// skips a bare main worktree.
+	fn branch_is_checked_out(&self, full_ref: &str) -> Result<bool> {
+		let common = &self.info().common_dir;
+		let expected = format!("ref: {full_ref}");
+		let points_at =
+			|head: &Path| fs::read_to_string(head).is_ok_and(|head| head.trim() == expected);
+		if points_at(&common.join("HEAD")) && !self.is_common_repo_bare()? {
+			return Ok(true);
+		}
+		let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+			return Ok(false);
+		};
+		Ok(entries
+			.filter_map(std::result::Result::ok)
+			.any(|entry| points_at(&entry.path().join("HEAD"))))
 	}
-	let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-		return false;
-	};
-	entries.filter_map(std::result::Result::ok).any(|entry| {
-		fs::read_to_string(entry.path().join("HEAD")).is_ok_and(|head| head.trim() == expected)
-	})
 }
 
 fn tracked_worktree_dirty(repo: &GitRepo) -> Result<bool> {
@@ -3177,6 +3238,65 @@ mod tests {
 			.map(|name| format!("{name} sess : 1 1\n"))
 			.collect();
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+	}
+
+	/// Compare native and helper hook environments with an unset, relative, or
+	/// non-UTF-8 `GIT_EXEC_PATH`. The PATH entry must work even after the hook
+	/// changes directories, and the exported bytes must stay intact.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_see_git_exec_path_like_git_commit() {
+		use std::os::unix::ffi::OsStrExt;
+		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
+		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
+			let relative = OsStr::new("relative-git-exec");
+			let non_utf8 = OsStr::from_bytes(b"/tmp/git-exec-\xff");
+			for exec_path in [None, Some(relative), Some(non_utf8)] {
+				let mut command = Command::new(std::env::current_exe().unwrap());
+				command
+					.args(["--exact", TEST])
+					.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
+					.env_remove("GIT_EXEC_PATH");
+				if let Some(exec_path) = exec_path {
+					command.env("GIT_EXEC_PATH", exec_path);
+				}
+				let output = command.output().unwrap();
+				let stdout = String::from_utf8_lossy(&output.stdout);
+				// A renamed test would run nothing and pass.
+				assert!(
+					output.status.success() && stdout.contains(" 1 passed;"),
+					"GIT_EXEC_PATH={exec_path:?}: {stdout}{}",
+					String::from_utf8_lossy(&output.stderr)
+				);
+			}
+			return;
+		}
+		let (temp, _) = fixture();
+		// Git can spell a symlinked temp root (such as /var on macOS)
+		// differently.
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let repo = GitRepo::require(&root).unwrap();
+		let log = temp.path().join(".git").join("env");
+		install_hook(
+			&temp,
+			"pre-commit",
+			&format!(
+				"printf '%s\\n%s\\n' \"${{GIT_EXEC_PATH-unset}}\" \"$PATH\" > '{}'",
+				log.display()
+			),
+		);
+		git(&root, &["commit", "-q", "--allow-empty", "-m", "native"]);
+		let native = fs::read(&log).unwrap();
+		assert!(!native.starts_with(b"unset\n"), "{}", String::from_utf8_lossy(&native));
+		let alt = alternate_index(&temp);
+		repo
+			.commit_create("helper", &CommitOptions {
+				allow_empty: true,
+				index_path: Some(alt),
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(fs::read(&log).unwrap(), native);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
@@ -4405,6 +4525,38 @@ mod tests {
 		assert_eq!(git(&linked, &["rev-parse", "HEAD"]), git(temp.path(), &["rev-parse", "HEAD"]));
 		assert_eq!(git(&linked, &["status", "--porcelain"]), "");
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	// `git -C <bare> worktree add` must use the bare repository even when it is
+	// nested in a checkout, and the bare `HEAD` checks out nothing (git's rule).
+	#[test]
+	fn worktree_add_from_a_bare_repository_nested_in_a_checkout() {
+		let (temp, _) = fixture();
+		let bare = temp.path().join("mirrors").join("bare.git");
+		git(temp.path(), &["clone", "-q", "--bare", ".", &bare.to_string_lossy()]);
+		git(&bare, &["config", "core.autocrlf", "false"]);
+
+		let enclosing = GitRepo::discover(&bare).unwrap().unwrap();
+		assert_eq!(enclosing.root(), temp.path(), "plain discovery climbs to the checkout");
+		let repo = GitRepo::discover_with_git_dirs(&bare.join("refs"))
+			.unwrap()
+			.unwrap();
+		assert_eq!(repo.root(), bare);
+		assert!(!repo.has_worktree());
+
+		let out = tempfile::tempdir().unwrap();
+		let linked = out.path().join("wt");
+		let result = repo
+			.worktree_add(&linked, "main", WorktreeAddOptions {
+				detach:       false,
+				clone:        WorktreeClone::Auto,
+				keep_changes: false,
+			})
+			.unwrap();
+		assert_eq!(result.cloned_with, None);
+		assert_eq!(git(&linked, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+		assert_eq!(fs::read_to_string(linked.join("a")).unwrap(), "one\n");
+		assert!(git(&bare, &["worktree", "list"]).contains("[main]"));
 	}
 
 	#[test]

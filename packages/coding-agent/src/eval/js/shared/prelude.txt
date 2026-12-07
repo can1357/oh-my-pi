@@ -686,8 +686,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			"workpool",
 			opts,
 			rest,
-			["name", "context", "tools", "model"],
-			"{ name, context, tools, model }",
+			["name", "context", "tools", "model", "freshAgents"],
+			"{ name, context, tools, model, freshAgents }",
 		);
 		// `op` goes last so a caller-supplied `op` cannot turn create into close/push on an existing pool.
 		const result = await globalThis.__omp_call_tool__("__workpool__", {
@@ -792,6 +792,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	globalThis.console = consoleBridge;
 	globalThis.print = consoleBridge.log;
 	globalThis.tool = tool;
+	// OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
+	globalThis.functions = tool;
 	globalThis.completion = completion;
 	globalThis.output = output;
 	globalThis.agent = agent;

@@ -295,6 +295,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
 			storage.usage.setProvider(provider, usageProvider, apiKey),
+		"usage.setRefreshInterval": (storage, intervalMs) => storage.usage.setRefreshInterval(intervalMs),
 		"usage.removeProvider": (storage, provider) => storage.usage.removeProvider(provider),
 		"usage.replaceConfiguredProviders": (storage, providers) =>
 			storage.usage.replaceConfiguredProviders(new Map(providers)),
