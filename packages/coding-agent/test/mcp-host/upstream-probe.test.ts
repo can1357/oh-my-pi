@@ -59,6 +59,16 @@ describe("era probe of a subprocess server", () => {
 		expect(deps.pids.some(isAlive)).toBe(false);
 	});
 
+	it("retries discover-first when the late server/discover is refused as an invalid request (Python SDK 2.x)", async () => {
+		const deps = realDeps();
+		const result = await mcpUpstreams.probe(stdioSpec(path.join(FIXTURES, "dual-era-mcp.ts"), ["-32600"]), deps);
+
+		expect(result.era).toBe("modern");
+		expect(result.discover?.instructions).toBe(DUAL_ERA_INSTRUCTIONS);
+		expect(deps.pids).toHaveLength(2);
+		expect(deps.pids.some(isAlive)).toBe(false);
+	});
+
 	it("treats an ordinary method-not-found answer to server/discover as legacy", async () => {
 		const deps = realDeps();
 		const log = path.join(import.meta.dir, `.probe-frames-${process.pid}.log`);

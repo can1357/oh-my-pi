@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 /**
  * Test fixture: a stdio MCP server of both eras that pins each connection to
- * the era of its first request, as the TypeScript SDK v2's `serveStdio` does.
- * Opened with `initialize`, it is handshake-era and refuses `server/discover`
- * as an unknown method; opened with `server/discover`, it is 2026-07-28.
+ * the era of its first request. Opened with `initialize`, it is handshake-era
+ * and refuses `server/discover` with the JSON-RPC code given as its first
+ * argument: `-32601` (default) as the TypeScript SDK v2's `serveStdio` does,
+ * `-32600` as the Python SDK 2.x does. Opened with `server/discover`, it is
+ * 2026-07-28.
  *
  * Used by `upstream-probe.test.ts` to prove such a server is classified
- * modern (#21673).
+ * modern (#21673, #22041).
  *
  * Speaks newline-delimited JSON-RPC 2.0. Notifications are dropped.
  */
@@ -20,11 +22,12 @@ function reply(id: Id, result: unknown): void {
 	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
 }
 
-function fail(id: Id, message: string): void {
-	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } })}\n`);
+function fail(id: Id, message: string, code = -32601): void {
+	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
 }
 
 if (import.meta.main) {
+	const lateDiscoverCode = Number(process.argv[2] ?? -32601);
 	let era: "legacy" | "modern" | undefined;
 	const line = readline.createInterface({ input: process.stdin });
 	line.on("line", raw => {
@@ -42,6 +45,10 @@ if (import.meta.main) {
 				capabilities: { tools: {} },
 				serverInfo: { name: "dual-era-fixture", version: "1.0.0" },
 			});
+			return;
+		}
+		if (era === "legacy" && message.method === "server/discover") {
+			fail(message.id, "this connection serves the handshake protocol era", lateDiscoverCode);
 			return;
 		}
 		if (era === "modern" && message.method === "server/discover") {
