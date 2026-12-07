@@ -7,6 +7,15 @@
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)
+- Apple Universal Clipboard content pastes its plain text into the composer instead of the staged RTFD path ([#21382](https://github.com/can1357/oh-my-pi/pull/21382) by [@SenCha930511](https://github.com/SenCha930511)).
+- Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
+- `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
+- An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
+- ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
+- In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
+- Home and End in `/resume` jump to the first and last session
+- `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
 - Added `persist: true` for named `bash` services: the service keeps running after the omp process that started it exits, until stopped ([#21971](https://github.com/can1357/oh-my-pi/pull/21971) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
@@ -15,10 +24,42 @@
 
 ### Fixed
 
+- Fixed `tab.id(n)` and `tab.ref(id)` inside `tab.run` returning a value without the element methods, so `tab.id(n).click()` failed with `tab.id(...).click is not a function` ([#22073](https://github.com/can1357/oh-my-pi/issues/22073))
+- Bash `pgrep -f`, `pkill -f` and `pidwait -f` match a process with no command line, such as a zombie, by its name as the system tools do: `[name]` on Linux (`[name] <defunct>` for a zombie), which `pgrep -a` prints, and the kernel name on macOS, which `pgrep -lf` prints ([#21335](https://github.com/can1357/oh-my-pi/pull/21335) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the status line usage segment staying blank for a full refresh interval after switching model or account while a usage fetch was still running ([#22039](https://github.com/can1357/oh-my-pi/pull/22039) by [@jorgoose](https://github.com/jorgoose))
+- Fixed an extension shortcut whose async handler rejects crashing omp with an unhandled rejection; the failure is now reported like any other extension error ([#22052](https://github.com/can1357/oh-my-pi/pull/22052) by [@jorgoose](https://github.com/jorgoose))
+- Fixed `--mode json`, RPC and ACP output lines splitting for readers that split lines like Python's `str.splitlines()`: U+0085, U+2028 and U+2029 in tool output are now written as `\u` escapes ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens))
+- Fixed quitting right after an idle goal-mode prompt sometimes sending a hidden goal-continuation turn into the closing session ([#22040](https://github.com/can1357/oh-my-pi/pull/22040) by [@jorgoose](https://github.com/jorgoose))
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 - Fixed the bash trace view repeating a variable once per run of the same assignment (a command prefix in a loop, a function called in many subshells); each row now shows its latest value ([#22057](https://github.com/can1357/oh-my-pi/pull/22057) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran ([#22055](https://github.com/can1357/oh-my-pi/pull/22055) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed the startup "What's New" notes showing in Tern as monospace terminal rows marked `fallback`; they now show as a card with a foldable section per category
+- Fixed exiting omp right after cancelling an eval `sh()` or `/loop` condition command possibly leaving a process that ignores SIGTERM running ([#22048](https://github.com/can1357/oh-my-pi/pull/22048) by [@jorgoose](https://github.com/jorgoose))
+- Fixed Esc or the cell timeout interrupting a Python cell that runs several `agent()` calls concurrently while one of them was still merging its isolated changes ([#22051](https://github.com/can1357/oh-my-pi/pull/22051) by [@jorgoose](https://github.com/jorgoose))
+- Fixed Esc not cancelling a `!` command while an extension's `user_bash` hook was still running; the command no longer runs after the hook returns ([#22049](https://github.com/can1357/oh-my-pi/pull/22049) by [@jorgoose](https://github.com/jorgoose))
+- Fixed the leftover-process reminder listing what a running async `bash` job (a watcher loop's `sleep`, for example) started while the reminder was being prepared ([#21942](https://github.com/can1357/oh-my-pi/pull/21942) by [@itskaism](https://github.com/itskaism))
+- Fixed one invalid entry in `models.yml` (such as a declared model with no `api` under a built-in provider) discarding the whole file: every provider lost its `baseUrl`, key and headers and fell back to its vendor endpoint. Only the invalid entry is skipped now, and the error names it ([#21837](https://github.com/can1357/oh-my-pi/pull/21837) by [@sjawhar](https://github.com/sjawhar))
+- `conflict://` writes to one file in the same message no longer lose every resolve but the last while each reports success, and a `conflict://` write that changes nothing now fails ([#22018](https://github.com/can1357/oh-my-pi/pull/22018) by [@STRML](https://github.com/STRML))
+- Surface host-specific `glab auth login --hostname <host>` guidance when `mr://` or the `gitlab` tool fails with OAuth `invalid_grant` or expired-token errors ([#21798](https://github.com/can1357/oh-my-pi/pull/21798) by [@asuffield](https://github.com/asuffield))
+- Fixed a subagent worker thread ending, and every agent on it failing, when the main thread was slow to answer a `wait` card's job listing ([#21680](https://github.com/can1357/oh-my-pi/issues/21680), [#21833](https://github.com/can1357/oh-my-pi/pull/21833) by [@itskaism](https://github.com/itskaism))
+- Deleting a SQL- or Redis-backed session whose removal fails after the transcript is already gone now still purges its `history.db` and `stats.db` rows while reporting the error, instead of leaving orphaned rows behind ([#21804](https://github.com/can1357/oh-my-pi/pull/21804) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `ask` forms showing the column header as every option's label in a table that lists one radio or checkbox per row (a "Pick" column made every option read "Pick"): each option now reads as its own label, if it has one, followed by its row's text, and the row's text no longer shows as stray lines around the options ([#21849](https://github.com/can1357/oh-my-pi/pull/21849) by [@tuschla](https://github.com/tuschla))
+- Fixed another omp process being able to take over the session still open here after a failed or refused session switch (malformed target header, rejected project change, or unrestorable saved model) or a reload of that session ([#21811](https://github.com/can1357/oh-my-pi/pull/21811) by [@sjawhar](https://github.com/sjawhar))
+- Changing tool-gating settings that do not affect the active session's tools (such as raising `task.maxRecursionDepth` at depth 0) no longer rebuilds the system prompt or invalidates the prompt cache ([#21793](https://github.com/can1357/oh-my-pi/pull/21793) by [@pedropaulovc](https://github.com/pedropaulovc))
+- Fixed terminal prompt navigation (OSC 133) losing earlier prompts after a display reset (Alt+L, Ctrl+T, Ctrl+Shift+O, theme change, compaction); VS Code is unchanged ([#21752](https://github.com/can1357/oh-my-pi/pull/21752) by [@rafi](https://github.com/rafi))
+- Fixed model requests failing with `iterable should have an iterator symbol` while another agent was running browser code in the same process ([#21736](https://github.com/can1357/oh-my-pi/pull/21736) by [@joswha](https://github.com/joswha))
+- A subagent's final `yield` no longer cancels writes or other tools called before it in the same message ([#21685](https://github.com/can1357/oh-my-pi/pull/21685) by [@Epiphany-Leave](https://github.com/Epiphany-Leave))
+- Fixed hashline edits under a tag from earlier in the session being rejected as "not from this session" once the file had four or more later edits; the reply now says the file changed since the read ([#21848](https://github.com/can1357/oh-my-pi/pull/21848) by [@tuschla](https://github.com/tuschla))
+- Fixed an RPC prompt whose own run an `abort` ended, while a follow-up stayed queued, never getting its `prompt_result` or getting a later run's; and a prompt queued with `streamingBehavior` now reports `aborted` when `remove_queued_message` or `abort_and_restore_queue` takes its message back ([#21801](https://github.com/can1357/oh-my-pi/pull/21801) by [@sjawhar](https://github.com/sjawhar))
+- Fixed RPC `waitForSettled()` waiting until its timeout when the session went quiet without a run, for example after a prompt was dropped before its turn started, and resolving while a session change was still running; every `false` from `get_state.isSettled` or `prompt_result.sessionSettled` is now followed by `session_settled`, and both answer `false` while a session change runs ([#21770](https://github.com/can1357/oh-my-pi/pull/21770) by [@sjawhar](https://github.com/sjawhar))
+- A subagent spawned with an `effort` hint and revived from its saved session, for example after a restart, stays at or below `task.maxEffort` / `task.maxEffortByModel`: a level raised with `agent://<id>/effort` or by a retry fallback entry stops at the ceiling, as it did before the revive, and a revive onto a model with no effort at or below the ceiling fails, as the spawn does ([#21688](https://github.com/can1357/oh-my-pi/pull/21688) by [@sjawhar](https://github.com/sjawhar))
+- In RPC mode, a session change refused while a goal continuation turn runs (for example a new session in vibe mode) keeps that turn counted as a continuation, so a turn without progress still stops the goal loop instead of starting another ([#21760](https://github.com/can1357/oh-my-pi/pull/21760) by [@sjawhar](https://github.com/sjawhar))
+- Fixed an RPC prompt that an `abort` drops before dispatch reporting the result of a later run; its `prompt_result` now reads `aborted`, or `error` with code `cost_cap` when the cost gate refused it ([#21681](https://github.com/can1357/oh-my-pi/pull/21681) by [@sjawhar](https://github.com/sjawhar))
+- Fixed oversized OpenAI remote-compaction state being truncated when sessions were saved, causing `invalid_encrypted_content` errors after reload ([#21619](https://github.com/can1357/oh-my-pi/pull/21619) by [@sjawhar](https://github.com/sjawhar)).
+- Native judgments that Bifrost routes to another model are priced at the served model's catalog rates instead of the configured judge's when the response reports no cost, and are no longer cached under the configured judge ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
+- A subagent's live task card keeps the real `[exit code 0]`, `[took 2.5s]` and `[Showing …]` lines it wrote instead of deleting them as if they were runner notices ([#21405](https://github.com/can1357/oh-my-pi/pull/21405) by [@jchanghong023](https://github.com/jchanghong023))
+- A collaboration guest's Agent Hub transcript viewer no longer loses records after pruning rewrites a subagent's transcript ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar))
+- An SDK session given its own `agentDir` now journals its idle recaps in that directory's history.db, and its `archive` prelude's `recaps()` and its resumed recap line read them from there, never from the default journal. Deleting such a session removes its recaps from that journal ([#20743](https://github.com/can1357/oh-my-pi/pull/20743) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.7] - 2026-12-06
 
@@ -1281,127 +1322,4 @@
 - Fixed RPC login for providers that require an at-your-own-risk confirmation; the confirmation is now presented to the host and login proceeds only after approval.
 - On Linux, language-server file watching no longer consumes excessive inotify watches in `node_modules` and `.git/objects`.
 
-## [18.22.0] - 2026-11-16
-
-### Breaking Changes
-
-- Moved binary analysis from the standalone `ida` and `ghidra` tools into the backend-neutral `dsm` namespace (`xd://eval/dsm`).
-- Replaced the `ida.enabled`, `ida.maxOpen`, and `ida.idleCloseSec` settings with `disassembler.backend`, `disassembler.maxOpen`, and `disassembler.idleCloseSec`; shared disassembler database APIs are now available under `@oh-my-pi/pi-coding-agent/disasm`.
-
-### Added
-
-- Added Tern plan review editing and comments: double-click plans to edit them, select text to add Google Docs-style comments, and send comments to Refine.
-- Added Ghidra support with automatic setup of Ghidra, JDK, and PyGhidra when analysis is explicitly requested; Auto mode uses an installed IDA Pro when available and otherwise falls back to Ghidra.
-- Added support for sharing live analysis databases with child agents through `db.handle()` and `dsm.open(handle)`.
-- Added a `Force Remove` option to `worktree.onExit` that removes session-created worktrees without prompting, including worktrees with uncommitted changes; new commits remain on the worktree branch.
-
-### Changed
-
-- Updated Tern plan review with a single Approve control, comment-aware Refine option, model selection, and a Save action that writes the plan while keeping review open and plan mode active.
-- Plain executable reads now display Mach-O, ELF, and PE metadata without opening an analysis database or downloading a backend; request an overview, function details, or `dsm.open()` to begin analysis.
-- Improved the model switcher (`Alt+P` / `/switch`) with provider filtering and per-switch thinking-level selection. In Tern, it now opens above the composer with integrated search, provider and Task/Main filters, and a thinking-level slider.
-
-### Fixed
-
-- Deleting or moving large directory trees inside a project no longer stalls language-server file watching ([#19490](https://github.com/can1357/oh-my-pi/pull/19490) by [@H4vC](https://github.com/H4vC)).
-- Reduced CPU and memory usage for long-running subagents as their sessions grow ([#19486](https://github.com/can1357/oh-my-pi/pull/19486) by [@H4vC](https://github.com/H4vC)).
-- Fixed `commit.draft()` incorrectly classifying files deleted or renamed through bash or eval as “Not yours”; they now appear under Review.
-
-### Removed
-
-- Removed the legacy standalone disassembler tools and their associated prompt instructions.
-- Removed the Copy and Edit-in-editor buttons from the Tern plan review sheet; use selection copying and double-click editing instead.
-
-## [18.21.0] - 2026-11-16
-
-### Breaking Changes
-
-- Updated the `AgentSession` run lifecycle API: `agent_end` is emitted once when a run can no longer resume, and `agent_pause` reports runs that stop while awaiting work. Replaced `hasPendingAsyncWork()`, `settleAsyncWork()`, and `suppressAutoResumeUntilPrompt()` with `isRunActive`, `wakeSources`, and `waitForRunEnd()`. Calling `abort()` now also ends runs paused on background work; RPC, JSON print, collaboration, and extension streams retain their existing per-loop `agent_end` behavior.
-
-### Added
-
-- Added configurable automatic subagent prewalk through `task.agentPrewalkAuto`, allowing per-agent `on`/`off` settings or model patterns while preserving unconditional subagent prewalk.
-- Unknown custom and discovered models now automatically detect reasoning support and remember supported reasoning effort levels for future sessions.
-- Added inline image and web-page replies: supported terminals can display local, data, and HTTP(S) images and embedded pages, while other terminals receive linked fallbacks. Added `tui.renderEmbeds` to disable this rendering.
-- Added interactive embedded pages in Tern replies, including click-to-visit and Escape-to-return navigation; common host, path, and `file:` URL forms are accepted.
-- Bash redirects can now write to all writable internal URLs, including job cancellation endpoints and handler-backed `agent://`, `cfg://`, `ssh://`, and `xd://` URLs.
-- Added image pasting to `ask` form notes and `ui.formDialog` options via `acceptImages`; pasted images are returned with `[Image #N]` markers and described for text-only models. Unsupported prompts now clearly reject image pastes.
-
-### Changed
-
-- Changed the default local text-to-speech model to Phonon 31M for faster synthesis, smaller downloads, and additional voices. Existing Kokoro voice settings migrate automatically; speaking rates now range from 0.8× to 1.3×.
-- Tern `/btw` responses now appear as folded, interactive notes at the point where they were requested, with follow-up, copy, branch, inject, and stop actions; `/btw` without a prompt still opens the history view.
-- Overlapping Bash calls now share shell state, including variables, functions, aliases, options, and traps, and background jobs started by those calls continue running independently.
-- Extensions enabled or reconfigured through `extensions` or `disabledExtensions` now load into the active session without requiring a restart.
-- Rich-text pastes made during approval steering or in dialogs now preserve Markdown formatting and images when inserted into the chat editor.
-- Moving a task or resuming a session in another project now switches its agents, extensions, custom tools, and MCP servers to match the destination project without a restart.
-
-### Fixed
-
-- Fixed status indicators incorrectly showing the agent as idle while subagents or background work could still resume the run.
-- Fixed subagents and security scans completing while child agents were still running or queued peer messages remained.
-- Fixed conflict-region resolution when a selected side is empty or shares edge lines with surrounding code.
-- MCP stdio server failures before a response now report the process exit code or terminating signal instead of only reporting closed stdout.
-- Fixed prewalk handoffs so model and reasoning-effort changes are preserved, and automatic handoffs return to the planning model when automatic prewalk is changed or disabled.
-
-## [18.20.3] - 2026-11-16
-
-### Breaking Changes
-
-- Renamed the browser `tab.clickAt()` option from `clickCount` to `count`, matching `tab.click()`.
-- Browser viewport screenshot coordinates now use the displayed image coordinates when the screenshot is scaled for the model; pass `css: true` (or `{ x, y, css: true }` for drag points) to provide viewport CSS pixels explicitly.
-- Added opt-in `mnemopi.recallRelevance` (`off`, `auto`, or `on`; default `off`) to filter automatic memory recall for task relevance using the `judge` role.
-- Added path-scoped entries for `bash.patterns` and `bashInterceptor.patterns`, resolved per working directory. Project and `--config` overlays now prepend these rules to global rules instead of replacing them.
-- Added `bash.allowedEnvVars` and per-rule `env` lists to permit explicitly named environment-variable prefixes on matching `allow` rules.
-- Subagents now preserve `@upstream` provider pinning on inherited models.
-- Added `--no-judge`, `--no-spotlight`, and `--offline` options to restrict auxiliary services to the active model's provider or disable cross-provider services.
-- Added per-rule TTSR `repeatMode` frontmatter (`once`, `after-gap`, or `always`) to override the global repeat policy.
-- Compound bash approval prompts now show each command segment separately, distinguishing allowed segments from those requiring approval.
-- Removed the `seance` agent, `/seance` command, and the task tool's `sourceSession` parameter.
-
-### Added
-
-- Added `mnemopi.embeddingQueryPrefix` and `mnemopi.embeddingInputType` configuration for asymmetric and instruction-tuned embedding models, including providers that require an `input_type`.
-
-### Changed
-
-- Browser screenshots are delivered to the model in CSS pixels up to the supported unscaled size, making viewport screenshot coordinates directly usable with browser actions; scaling guidance remains for scaled full-page and element captures.
-- Browser `waitForUrl`, `waitForResponse`, and `requests({ filter })` now support `*` glob patterns in URL strings, while other strings retain substring matching.
-- The WebKit browser engine now automatically installs and updates to the newest stable ABKit release, with versioned installations that allow updates without waiting for existing browser hosts to exit.
-- Improved browser responsiveness and recovery: unresponsive WebKit pages fail fast with actionable errors, navigation can recover busy pages, and browser operations provide clearer diagnostics for timeouts, closed tabs, unsupported event listeners, invalid routes, cookie data, and viewport changes.
-- Pressing Delete at the end of the Ctrl+R search field removes the selected prompt from history.
-- `/copy` now works while viewing a subagent and copies from that subagent's transcript.
-- `find` now returns unranked literal keyword matches when all judge requests fail.
-- `take()` and `drop()` now reject nonexistent hunk units with a clear error.
-- `edit` rejection messages now suggest the file's current tag, and edits made before conflict resolution carry over to the resolved file.
-- `/marketplace` and marketplace install/uninstall commands now report picker and catalog-load errors without exiting the session.
-- ACP sessions honor `mcp.startupTimeoutMs` for MCP servers declared by the client, and ACP form elicitations no longer repeat field labels unnecessarily.
-- Task progress from every `task.steps` subagent step is now preserved, rather than only the final step's report.
-- Pasting HTML into the composer now preserves spaces from whitespace-only inline elements and indentation inside `<pre>` blocks.
-- Queued follow-ups edited with Alt+Up are restored as queued messages instead of being sent into the active turn.
-
-### Fixed
-
-- Fixed `ida` `exec` output on IDA 9.5+ by suppressing helper deprecation warnings and preserving the updated function metadata API.
-- Expired Perplexity logins and cookies no longer return an error page as a search answer; the provider is reported as expired and the search chain continues.
-- Fixed browser WebMCP discovery and invocation on Chrome and Chromium 157 and later.
-- Private hosts written with a trailing dot are now correctly handled by Ask and `always-ask-cached` before file tools access them.
-- Fixed the TUI freezing when switching sessions from an open tool-approval prompt.
-- Fixed `/commit` and eval `commit` dropping UTF-8 BOMs or mishandling quoted and Unicode filenames during change tracking and selective commits.
-- Fixed misleading Wayland clipboard warnings when pasting an image or when the clipboard is empty.
-- Fixed JavaScript evaluation after an in-place Linux upgrade by keeping session workers tied to the session's build.
-- Deleting a session that cannot be removed no longer deletes its prompt history and statistics.
-- Fixed `read` and `write` handling of line selectors on `xd://` device URLs.
-- Fixed `eval wait()` rejecting or mishandling numeric delays; browser waits now direct users to the appropriate wait helpers.
-- Fixed browser `open` with an existing Arch Chromium profile, Tern navigation, closed external Tern blocks, and docked Tern viewport emulation.
-- Fixed Tern and WebKit browser calls that incorrectly exposed unsupported page event-listener APIs; errors now identify the supported alternatives.
-- Fixed browser timeout and busy-page errors to include the current URL, affected tab, and actionable recovery guidance.
-- Fixed Mnemopi embedding failures being silently downgraded to keyword search; provider errors now produce a warning, including in print mode on stderr.
-
-## [18.20.2] - 2026-11-14
-
-### Added
-
-- Added the `antigravity-cli` provider for Google Antigravity over ACP, with managed binary installation, `/login antigravity-cli` Google sign-in, host tool execution, and retained conversations across tool steps and history changes.
-
-Older entries are archived in [packages/coding-agent/CHANGELOG.md@be7f6fec4c6b](https://github.com/can1357/oh-my-pi/blob/be7f6fec4c6b9bc417fc78f3406cf8bd30c4c651/packages/coding-agent/CHANGELOG.md).
+Older entries are archived in [packages/coding-agent/CHANGELOG.md@0343ba7ee817](https://github.com/can1357/oh-my-pi/blob/0343ba7ee817276c054e554ddf062702e64af4fe/packages/coding-agent/CHANGELOG.md).
