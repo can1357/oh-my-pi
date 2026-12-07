@@ -12,6 +12,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -45,6 +46,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
@@ -101,6 +103,7 @@ const TEST_MODELS: Model[] = [
 	testModel("claude-sonnet-4-20250514", "Claude Sonnet", "anthropic-messages", "anthropic"),
 	testModel("gpt-5.4", "GPT-5.4", "openai-responses", "openai"),
 ];
+const MODEL_A = `${TEST_MODELS[0]!.provider}/${TEST_MODELS[0]!.id}`;
 const MODEL_B = `${TEST_MODELS[1]!.provider}/${TEST_MODELS[1]!.id}`;
 
 function makeAssistantMessage(text: string, thinking?: string) {
@@ -162,7 +165,7 @@ class FakeAgentSession {
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
-	thinkingLevel: string | undefined;
+	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
@@ -281,7 +284,15 @@ class FakeAgentSession {
 		return true;
 	}
 
-	setThinkingLevel(level: string | undefined): void {
+	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.thinkingLevel;
+	}
+
+	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
+	}
+
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
@@ -291,6 +302,11 @@ class FakeAgentSession {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
+	}
+
+	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+		await this.setModel(model);
+		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
 	}
 
 	async retry(): Promise<boolean> {
@@ -852,11 +868,64 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 	});
 
-	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession({
-			elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+	it("reports the configured plan model and restores the active model and effort on Default", async () => {
+		const { harness, sessionId } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
 		});
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "auto" });
+		const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+		expect([configValue(entered, "mode"), configValue(entered, "model"), configValue(entered, "thinking")]).toEqual([
+			"plan",
+			MODEL_B,
+			"high",
+		]);
+		const planUpdate = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(planUpdate, "model"), configValue(planUpdate, "thinking")]).toEqual([MODEL_B, "high"]);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([
+			configValue(restored, "mode"),
+			configValue(restored, "model"),
+			configValue(restored, "thinking"),
+		]).toEqual(["default", MODEL_A, "auto"]);
+	});
+
+	it("defers the plan model switch until the current ACP turn ends", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		try {
+			const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+			expect([configValue(entered, "mode"), configValue(entered, "model")]).toEqual(["plan", MODEL_A]);
+			session.isStreaming = false;
+			const nextTurn = promptText(harness, sessionId, "Draft a plan");
+			expect(await settlesThisTick(nextTurn)).toBe(false);
+			idle.resolve();
+			expect((await nextTurn).stopReason).toBe("end_turn");
+		} finally {
+			session.isStreaming = false;
+			idle.resolve();
+		}
+
+		const applied = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(applied, "model"), configValue(applied, "thinking")]).toEqual([MODEL_B, "high"]);
+	});
+
+	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
+		const { harness, session, writePlan } = await openPlanSession(
+			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
+			() => Settings.instance.setModelRole("plan", `${MODEL_A}:high`),
+		);
 		const planPath = await writePlan("words-counter-plan.md");
+		const entered = updatesOf(harness, "config_option_update").at(-1)!;
+		expect(configValue(entered, "thinking")).toBe("high");
 		const before = harness.updates.length;
 		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
 
@@ -871,7 +940,8 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
 		expect(modeIds(harness, before)).toContain("default");
-		expect(configValue(updatesOf(harness, "config_option_update", undefined, before)[0]!, "mode")).toBe("default");
+		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
+		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
 	});
 
 	it("plan-proposal without elicitation form does not exit plan mode", async () => {
