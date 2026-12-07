@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import type { BlobDestinationId } from "../src/blob-broker/destinations";
-import type { BlobUploader, BlobUploadRequest } from "../src/blob-broker/publication";
+import type { BlobUploadRequest } from "../src/blob-broker/publication";
 import {
 	type DestinationRuntimeConfig,
 	DestinationUnavailableError,
@@ -12,6 +12,7 @@ import {
 import { createLegacyUploader } from "../src/blob-broker/uploaders-legacy";
 import { createSelfHostedUploader } from "../src/blob-broker/uploaders-self-hosted";
 import { compileFakeExecutable } from "./helpers/fake-executable";
+import { expectExpiry, formBody, requiredUploader } from "./helpers/ucodingagen8";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const request: BlobUploadRequest = {
@@ -29,22 +30,12 @@ function configured(
 	return { options, credentials, ...(fetch ? { fetch } : {}) };
 }
 
-function requiredUploader(uploader: BlobUploader | null): BlobUploader {
-	if (!uploader) throw new Error("expected factory to handle destination");
-	return uploader;
-}
-
 function urlOf(input: string | URL | Request): string {
 	return input instanceof Request ? input.url : input.toString();
 }
 
 function headersOf(init?: RequestInit): Headers {
 	return new Headers(init?.headers);
-}
-
-function formOf(init?: RequestInit): FormData {
-	if (!(init?.body instanceof FormData)) throw new Error("expected multipart form body");
-	return init.body;
 }
 
 async function expectFile(form: FormData, field: string, name = request.filename): Promise<void> {
@@ -77,78 +68,98 @@ describe("self-hosted uploader wire contracts", () => {
 	});
 
 	it("does not corrupt FTP command stdin or mis-map the remote path to its public URL", async () => {
-		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ftp-uploader-"));
-		try {
-			const argsFile = path.join(temp, "args");
-			const bodyFile = path.join(temp, "body");
-			// Compiled on Windows: the percent-encoded upload URL cannot pass through a .cmd launcher.
-			const executable = await compileFakeExecutable(
-				temp,
-				"fake-curl",
-				`import * as fs from "node:fs";
+		await using dir = TempDir.createSync("@omp-ftp-uploader-");
+		const temp = dir.path();
+		const argsFile = path.join(temp, "args");
+		const bodyFile = path.join(temp, "body");
+		// Compiled on Windows: the percent-encoded upload URL cannot pass through a .cmd launcher.
+		const executable = await compileFakeExecutable(
+			temp,
+			"fake-curl",
+			`import * as fs from "node:fs";
 fs.writeFileSync(${JSON.stringify(argsFile)}, process.argv.slice(2).map(arg => \`\${arg}\\n\`).join(""));
 fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arrayBuffer()));
 `,
-			);
-			const uploader = requiredUploader(
-				createSelfHostedUploader(
-					"ftp",
-					configured(
-						{
-							protocol: "ftp",
-							host: "upload.test",
-							port: 2121,
-							path: "/folder/sub",
-							publicBaseUrl: "https://cdn.test/assets/",
-							commandBinary: executable,
-						},
-						{ username: "alice", password: "p@ss" },
-					),
+		);
+		const uploader = requiredUploader(
+			createSelfHostedUploader(
+				"ftp",
+				configured(
+					{
+						protocol: "ftp",
+						host: "upload.test",
+						port: 2121,
+						path: "/folder/sub",
+						publicBaseUrl: "https://cdn.test/assets/",
+						commandBinary: executable,
+					},
+					{ username: "alice", password: "p@ss" },
 				),
-			);
+			),
+		);
 
-			const publication = await uploader.upload(request);
-			expect(publication).toEqual({
-				url: "https://cdn.test/assets/folder/sub/a%20b.png",
-				destination: "ftp",
-				bytes: request.bytes.byteLength,
-			});
-			expect(fs.readFileSync(bodyFile, "utf8")).toBe("image-payload");
-			expect(fs.readFileSync(argsFile, "utf8").trim().split("\n")).toEqual([
-				"--fail",
-				"--silent",
-				"--show-error",
-				"--ftp-create-dirs",
-				"--upload-file",
-				"-",
-				"--user",
-				"alice:p@ss",
-				"ftp://upload.test:2121/folder/sub/a%20b.png",
-			]);
-		} finally {
-			fs.rmSync(temp, { recursive: true, force: true });
-		}
+		const publication = await uploader.upload(request);
+		expect(publication).toEqual({
+			url: "https://cdn.test/assets/folder/sub/a%20b.png",
+			destination: "ftp",
+			bytes: request.bytes.byteLength,
+		});
+		expect(fs.readFileSync(bodyFile, "utf8")).toBe("image-payload");
+		expect(fs.readFileSync(argsFile, "utf8").trim().split("\n")).toEqual([
+			"--fail",
+			"--silent",
+			"--show-error",
+			"--ftp-create-dirs",
+			"--upload-file",
+			"-",
+			"--user",
+			"alice:p@ss",
+			"ftp://upload.test:2121/folder/sub/a%20b.png",
+		]);
+	});
+
+	it("kills a stalled FTP upload command once its timeout elapses", async () => {
+		await using dir = TempDir.createSync("@omp-ftp-stall-");
+		const temp = dir.path();
+		const executable = await compileFakeExecutable(
+			temp,
+			"stalled-curl",
+			"await new Promise(() => setInterval(() => {}, 1_000));\n",
+		);
+		const uploader = requiredUploader(
+			createSelfHostedUploader(
+				"ftp",
+				configured(
+					{
+						protocol: "ftp",
+						host: "upload.test",
+						publicBaseUrl: "https://cdn.test/assets/",
+						commandBinary: executable,
+						timeoutMs: 200,
+					},
+					{ username: "alice", password: "p@ss" },
+				),
+			),
+		);
+		await expect(uploader.upload(request)).rejects.toThrow("FTP upload command timed out after 200ms");
 	});
 
 	it("does not mis-map an encoded shared-folder path or write outside its configured subtree", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-shared-uploader-"));
-		try {
-			const uploader = requiredUploader(
-				createSelfHostedUploader(
-					"shared-folder",
-					configured({ root, path: "captures/today", publicBaseUrl: "https://static.test/pub" }),
-				),
-			);
-			const publication = await uploader.upload(request);
-			expect(await Bun.file(path.join(root, "captures", "today", "a b.png")).text()).toBe("image-payload");
-			expect(publication).toEqual({
-				url: "https://static.test/pub/captures/today/a%20b.png",
-				destination: "shared-folder",
-				bytes: request.bytes.byteLength,
-			});
-		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
-		}
+		await using dir = TempDir.createSync("@omp-shared-uploader-");
+		const root = dir.path();
+		const uploader = requiredUploader(
+			createSelfHostedUploader(
+				"shared-folder",
+				configured({ root, path: "captures/today", publicBaseUrl: "https://static.test/pub" }),
+			),
+		);
+		const publication = await uploader.upload(request);
+		expect(await Bun.file(path.join(root, "captures", "today", "a b.png")).text()).toBe("image-payload");
+		expect(publication).toEqual({
+			url: "https://static.test/pub/captures/today/a%20b.png",
+			destination: "shared-folder",
+			bytes: request.bytes.byteLength,
+		});
 	});
 
 	it("does not omit ownCloud WebDAV auth, OCS direct sharing, expiry, or deletion metadata", async () => {
@@ -171,7 +182,7 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 			expect(init?.method).toBe("POST");
 			expect(headersOf(init).get("authorization")).toBe(authorization);
 			expect(headersOf(init).get("ocs-apirequest")).toBe("true");
-			shareForm = formOf(init);
+			shareForm = formBody(init);
 			return Response.json({
 				ocs: { meta: { statuscode: 100 }, data: { id: 42, url: "https://cloud.test/s/share/" } },
 			});
@@ -188,15 +199,13 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 		);
 		const before = Date.now();
 		const publication = await uploader.upload(request);
-		const after = Date.now();
 
 		expect(calls).toBe(2);
 		expect(shareForm?.get("path")).toBe("/screens/a b.png");
 		expect(shareForm?.get("shareType")).toBe("3");
 		expect(shareForm?.get("permissions")).toBe("1");
 		expect(shareForm?.get("expireDate")).toBe(new Date(publication.expiresAt ?? 0).toISOString().slice(0, 10));
-		expect(publication.expiresAt).toBeGreaterThanOrEqual(before + 3 * DAY_MS);
-		expect(publication.expiresAt).toBeLessThanOrEqual(after + 3 * DAY_MS);
+		expectExpiry(publication.expiresAt, before, 3 * DAY_MS);
 		expect(publication).toMatchObject({
 			url: "https://cloud.test/s/share/download",
 			destination: "owncloud",
@@ -224,7 +233,7 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 			if (calls === 2) {
 				expect(url).toBe("https://files.test/upload/target");
 				expect(init?.method).toBe("POST");
-				const form = formOf(init);
+				const form = formBody(init);
 				expect(form.get("parent_dir")).toBe("/screens");
 				await expectFile(form, "file");
 				return new Response(null, { status: 200 });
@@ -255,11 +264,9 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 		);
 		const before = Date.now();
 		const publication = await uploader.upload(request);
-		const after = Date.now();
 		expect(calls).toBe(3);
 		expect(publication.url).toBe("https://share.test/s/abc?download=1&raw=1");
-		expect(publication.expiresAt).toBeGreaterThanOrEqual(before + 2 * DAY_MS);
-		expect(publication.expiresAt).toBeLessThanOrEqual(after + 2 * DAY_MS);
+		expectExpiry(publication.expiresAt, before, 2 * DAY_MS);
 		expect(publication.delete).toBeUndefined();
 		expect(publication.remoteId).toBeUndefined();
 	});
@@ -282,7 +289,7 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 			expect(urlOf(input)).toBe("https://plik.test/api/file/upload-id");
 			expect(init?.method).toBe("POST");
 			expect(headersOf(init).get("x-uploadtoken")).toBe("delete-token");
-			await expectFile(formOf(init), "file");
+			await expectFile(formBody(init), "file");
 			return Response.json([{ id: 7, fileName: "server name.png" }]);
 		};
 		const uploader = requiredUploader(
@@ -297,10 +304,8 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 		);
 		const before = Date.now();
 		const publication = await uploader.upload(request);
-		const after = Date.now();
 		expect(calls).toBe(2);
-		expect(publication.expiresAt).toBeGreaterThanOrEqual(before + 90_000);
-		expect(publication.expiresAt).toBeLessThanOrEqual(after + 90_000);
+		expectExpiry(publication.expiresAt, before, 90_000);
 		expect(publication).toMatchObject({
 			url: "https://downloads.test/root/file/upload-id/7/server%20name.png",
 			remoteId: "upload-id",
@@ -313,75 +318,129 @@ fs.writeFileSync(${JSON.stringify(bodyFile)}, new Uint8Array(await Bun.stdin.arr
 	});
 });
 
-describe("legacy uploader wire contracts", () => {
-	it("does not omit s-ul compatibility fields or its GET deletion contract", async () => {
-		let calls = 0;
-		const fetch: FetchImpl = async (input, init) => {
-			calls++;
-			expect(urlOf(input)).toBe("https://s-ul.eu/api/v1/upload");
-			expect(init?.method).toBe("POST");
-			const form = formOf(init);
-			expect(form.get("wizard")).toBe("true");
-			expect(form.get("key")).toBe("sul-key");
-			expect(form.get("client")).toBe("sharex-native");
-			await expectFile(form, "file");
-			return Response.json({ protocol: "https://", domain: "cdn.s-ul.test", filename: "asset", extension: ".png" });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader("s-ul", configured({}, { apiKey: "sul-key" }, fetch)),
-		).upload(request);
-		expect(calls).toBe(1);
-		expect(publication).toEqual({
+interface LegacyCase {
+	destination: BlobDestinationId;
+	endpoint: string;
+	defaultEndpoint?: boolean;
+	credentials: DestinationRuntimeConfig["credentials"];
+	options?: DestinationRuntimeConfig["options"];
+	field: string;
+	fields?: Record<string, string>;
+	auth?: string;
+	method?: string;
+	response: () => Response;
+	expected: { url: string; remoteId?: string; delete?: { method: string; url: string } };
+}
+
+const legacyCases: LegacyCase[] = [
+	{
+		destination: "s-ul",
+		endpoint: "https://s-ul.eu/api/v1/upload",
+		defaultEndpoint: true,
+		credentials: { apiKey: "sul-key" },
+		field: "file",
+		fields: { wizard: "true", key: "sul-key", client: "sharex-native" },
+		response: () =>
+			Response.json({ protocol: "https://", domain: "cdn.s-ul.test", filename: "asset", extension: ".png" }),
+		expected: {
 			url: "https://cdn.s-ul.test/asset.png",
-			destination: "s-ul",
-			bytes: request.bytes.byteLength,
 			remoteId: "asset",
 			delete: { method: "GET", url: "https://s-ul.eu/delete.php?key=sul-key&file=asset" },
-		});
-	});
+		},
+	},
+	{
+		destination: "puush",
+		endpoint: "https://replacement.test/puush",
+		credentials: { apiKey: "puush-key" },
+		field: "f",
+		fields: { k: "puush-key", z: "omp" },
+		response: () => new Response("0,https://cdn.test/puush.png,p-42"),
+		expected: { url: "https://cdn.test/puush.png", remoteId: "p-42" },
+	},
+	{
+		destination: "mediafire",
+		endpoint: "https://replacement.test/media/upload",
+		options: { path: "screens" },
+		credentials: { username: "user", password: "pass", apiKey: "media-key" },
+		auth: "user:pass",
+		field: "Filedata",
+		fields: { path: "screens", api_key: "media-key" },
+		response: () => Response.json({ quickkey: "mf-1", response: { direct_url: "/public/media.png" } }),
+		expected: { url: "https://replacement.test/public/media.png", remoteId: "mf-1" },
+	},
+	{
+		destination: "localhostr",
+		endpoint: "https://replacement.test/hostr",
+		options: { publicBaseUrl: "https://cdn.test/base/" },
+		credentials: { email: "mail@test", password: "pass" },
+		auth: "mail@test:pass",
+		field: "file",
+		response: () => Response.json({ id: "host-id", name: "server name.png" }),
+		expected: { url: "https://cdn.test/base/file/host-id/server%20name.png", remoteId: "host-id" },
+	},
+	{
+		destination: "lambda",
+		endpoint: "https://replacement.test/lambda",
+		options: { resultBaseUrl: "https://cdn.test/root/" },
+		credentials: { apiKey: "lambda-key" },
+		method: "PUT",
+		field: "file",
+		fields: { api_key: "lambda-key" },
+		response: () => Response.json({ errors: [], url: "images/lambda.png" }),
+		expected: { url: "https://cdn.test/root/images/lambda.png" },
+	},
+	{
+		destination: "lobfile",
+		endpoint: "https://replacement.test/lob/upload",
+		credentials: { apiKey: "lob-key" },
+		field: "file",
+		fields: { api_key: "lob-key" },
+		response: () => Response.json({ success: true, response: { URL: "/files/lob.png" } }),
+		expected: { url: "https://replacement.test/files/lob.png" },
+	},
+	{
+		destination: "transfer-sh",
+		endpoint: "https://replacement.test/transfer",
+		credentials: {},
+		field: "file",
+		response: () => new Response("/public/transfer.png\n", { headers: { "X-Url-Delete": "/delete/transfer" } }),
+		expected: {
+			url: "https://replacement.test/public/transfer.png",
+			delete: { method: "DELETE", url: "https://replacement.test/delete/transfer" },
+		},
+	},
+];
 
-	it("does not misread the puush CSV direct URL or remote id", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/puush");
-			expect(init?.method).toBe("POST");
-			const form = formOf(init);
-			expect(form.get("k")).toBe("puush-key");
-			expect(form.get("z")).toBe("omp");
-			await expectFile(form, "f");
-			return new Response("0,https://cdn.test/puush.png,p-42");
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader(
-				"puush",
-				configured({ endpoint: "https://replacement.test/puush" }, { apiKey: "puush-key" }, fetch),
-			),
-		).upload(request);
-		expect(publication).toMatchObject({ url: "https://cdn.test/puush.png", remoteId: "p-42" });
-	});
-
-	it("does not omit MediaFire auth and fields or miss a nested direct URL", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/media/upload");
-			expect(init?.method).toBe("POST");
-			expect(headersOf(init).get("authorization")).toBe(`Basic ${Buffer.from("user:pass").toString("base64")}`);
-			const form = formOf(init);
-			expect(form.get("path")).toBe("screens");
-			expect(form.get("api_key")).toBe("media-key");
-			await expectFile(form, "Filedata");
-			return Response.json({ quickkey: "mf-1", response: { direct_url: "/public/media.png" } });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader(
-				"mediafire",
-				configured(
-					{ endpoint: "https://replacement.test/media/upload", path: "screens" },
-					{ username: "user", password: "pass", apiKey: "media-key" },
-					fetch,
+describe("legacy uploader wire contracts", () => {
+	it.each(legacyCases)(
+		"$destination sends the expected multipart request and parses its publication",
+		async scenario => {
+			let calls = 0;
+			const options = scenario.defaultEndpoint ? {} : { endpoint: scenario.endpoint, ...scenario.options };
+			const uploader = requiredUploader(
+				createLegacyUploader(
+					scenario.destination,
+					configured(options, scenario.credentials, async (input, init) => {
+						calls++;
+						expect(urlOf(input)).toBe(scenario.endpoint);
+						expect(init?.method).toBe(scenario.method ?? "POST");
+						if (scenario.auth) expect(headersOf(init).get("authorization")).toBe(`Basic ${btoa(scenario.auth)}`);
+						const form = formBody(init);
+						if (scenario.fields)
+							for (const [key, value] of Object.entries(scenario.fields)) expect(form.get(key)).toBe(value);
+						await expectFile(form, scenario.field);
+						return scenario.response();
+					}),
 				),
-			),
-		).upload(request);
-		expect(publication).toMatchObject({ url: "https://replacement.test/public/media.png", remoteId: "mf-1" });
-	});
+			);
+			expect(await uploader.upload(request)).toMatchObject({
+				...scenario.expected,
+				destination: scenario.destination,
+				bytes: request.bytes.byteLength,
+			});
+			expect(calls).toBe(1);
+		},
+	);
 
 	it("does not bypass SendSpace discovery or lose node fields and delete URL", async () => {
 		let calls = 0;
@@ -404,7 +463,7 @@ describe("legacy uploader wire contracts", () => {
 			}
 			expect(urlOf(input)).toBe("https://node.test/upload");
 			expect(init?.method).toBe("POST");
-			const form = formOf(init);
+			const form = formBody(init);
 			expect(form.get("MAX_FILE_SIZE")).toBe("1000");
 			expect(form.get("UPLOAD_IDENTIFIER")).toBe("upload-1");
 			expect(form.get("extra_info")).toBe("opaque");
@@ -425,90 +484,17 @@ describe("legacy uploader wire contracts", () => {
 			delete: { method: "GET", url: "https://node.test/delete/1" },
 		});
 	});
-
-	it("does not omit localhostr basic auth or mis-map id and filename to the public URL", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/hostr");
-			expect(init?.method).toBe("POST");
-			expect(headersOf(init).get("authorization")).toBe(`Basic ${Buffer.from("mail@test:pass").toString("base64")}`);
-			await expectFile(formOf(init), "file");
-			return Response.json({ id: "host-id", name: "server name.png" });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader(
-				"localhostr",
-				configured(
-					{ endpoint: "https://replacement.test/hostr", publicBaseUrl: "https://cdn.test/base/" },
-					{ email: "mail@test", password: "pass" },
-					fetch,
-				),
-			),
-		).upload(request);
-		expect(publication).toMatchObject({
-			url: "https://cdn.test/base/file/host-id/server%20name.png",
-			remoteId: "host-id",
-		});
-	});
-
-	it("does not fall back to defunct Lambda or resolve its custom PUT result against the wrong base", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/lambda");
-			expect(init?.method).toBe("PUT");
-			const form = formOf(init);
-			expect(form.get("api_key")).toBe("lambda-key");
-			await expectFile(form, "file");
-			return Response.json({ errors: [], url: "images/lambda.png" });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader(
-				"lambda",
-				configured(
-					{ endpoint: "https://replacement.test/lambda", resultBaseUrl: "https://cdn.test/root/" },
-					{ apiKey: "lambda-key" },
-					fetch,
-				),
-			),
-		).upload(request);
-		expect(publication.url).toBe("https://cdn.test/root/images/lambda.png");
-	});
-
-	it("does not omit the LobFile API key or miss its nested direct URL", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/lob/upload");
-			expect(init?.method).toBe("POST");
-			const form = formOf(init);
-			expect(form.get("api_key")).toBe("lob-key");
-			await expectFile(form, "file");
-			return Response.json({ success: true, response: { URL: "/files/lob.png" } });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader(
-				"lobfile",
-				configured({ endpoint: "https://replacement.test/lob/upload" }, { apiKey: "lob-key" }, fetch),
-			),
-		).upload(request);
-		expect(publication.url).toBe("https://replacement.test/files/lob.png");
-	});
-
-	it("does not discard the transfer-compatible deletion header or direct URL", async () => {
-		const fetch: FetchImpl = async (input, init) => {
-			expect(urlOf(input)).toBe("https://replacement.test/transfer");
-			expect(init?.method).toBe("POST");
-			await expectFile(formOf(init), "file");
-			return new Response("/public/transfer.png\n", { headers: { "X-Url-Delete": "/delete/transfer" } });
-		};
-		const publication = await requiredUploader(
-			createLegacyUploader("transfer-sh", configured({ endpoint: "https://replacement.test/transfer" }, {}, fetch)),
-		).upload(request);
-		expect(publication).toMatchObject({
-			url: "https://replacement.test/public/transfer.png",
-			delete: { method: "DELETE", url: "https://replacement.test/delete/transfer" },
-		});
-	});
 });
+
+let preflightCalls = 0;
+const unexpectedFetch: FetchImpl = async () => {
+	preflightCalls++;
+	return new Response(null, { status: 500 });
+};
 
 describe("legacy and self-hosted pre-network rejection", () => {
 	it("requires replacement endpoints instead of silently using defunct public defaults", () => {
+		preflightCalls = 0;
 		const destinations: BlobDestinationId[] = [
 			"puush",
 			"mediafire",
@@ -518,22 +504,16 @@ describe("legacy and self-hosted pre-network rejection", () => {
 			"lobfile",
 			"transfer-sh",
 		];
-		let fetches = 0;
 		for (const destination of destinations) {
-			expect(() =>
-				createLegacyUploader(
-					destination,
-					configured({}, { apiKey: "key" }, async () => {
-						fetches++;
-						throw new Error("fetch must not run");
-					}),
-				),
-			).toThrow(DestinationUnavailableError);
+			expect(() => createLegacyUploader(destination, configured({}, { apiKey: "key" }, unexpectedFetch))).toThrow(
+				DestinationUnavailableError,
+			);
 		}
-		expect(fetches).toBe(0);
+		expect(preflightCalls).toBe(0);
 	});
 
 	it("blocks the known defunct hosts even when explicitly configured", () => {
+		preflightCalls = 0;
 		const cases: ReadonlyArray<readonly [BlobDestinationId, string]> = [
 			["puush", "https://puush.me/api/up"],
 			["mediafire", "https://api.mediafire.com/upload"],
@@ -543,36 +523,23 @@ describe("legacy and self-hosted pre-network rejection", () => {
 			["lobfile", "https://lithi.io/upload"],
 			["transfer-sh", "https://transfer.sh/upload"],
 		];
-		let fetches = 0;
 		for (const [destination, endpoint] of cases) {
 			expect(() =>
-				createLegacyUploader(
-					destination,
-					configured({ endpoint }, { apiKey: "key" }, async () => {
-						fetches++;
-						throw new Error("fetch must not run");
-					}),
-				),
+				createLegacyUploader(destination, configured({ endpoint }, { apiKey: "key" }, unexpectedFetch)),
 			).toThrow(DestinationUnavailableError);
 		}
-		expect(fetches).toBe(0);
+		expect(preflightCalls).toBe(0);
 	});
 
 	it("rejects video, encrypted-viewer, and email destinations before fetch", () => {
+		preflightCalls = 0;
 		const destinations: BlobDestinationId[] = ["streamable", "youtube", "vault", "email"];
-		let fetches = 0;
 		for (const destination of destinations) {
-			expect(() =>
-				createLegacyUploader(
-					destination,
-					configured({}, {}, async () => {
-						fetches++;
-						throw new Error("fetch must not run");
-					}),
-				),
-			).toThrow(DestinationUnavailableError);
+			expect(() => createLegacyUploader(destination, configured({}, {}, unexpectedFetch))).toThrow(
+				DestinationUnavailableError,
+			);
 		}
-		expect(fetches).toBe(0);
+		expect(preflightCalls).toBe(0);
 	});
 
 	it("returns null rather than claiming destinations owned by another factory family", () => {

@@ -8,7 +8,7 @@
  * opt-in continuation driver keyed to agent lifecycle events instead of an
  * editor idle window.
  */
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal } from "../../tools/details/goal";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
@@ -38,6 +38,7 @@ export type RpcGoalSession = Pick<
 	| "getGoalModeState"
 	| "setGoalModeState"
 	| "getPlanModeState"
+	| "restrictToolNames"
 	| "getEnabledToolNames"
 	| "setActiveToolsByName"
 	| "sendGoalModeContext"
@@ -45,6 +46,7 @@ export type RpcGoalSession = Pick<
 	| "promptCustomMessage"
 	| "waitForIdle"
 	| "isStreaming"
+	| "isRunActive"
 	| "isDisposed"
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
@@ -53,8 +55,8 @@ export type RpcGoalSession = Pick<
 
 export class RpcGoalController {
 	readonly #session: RpcGoalSession;
-	/** Active tool set before goal mode added `goal`; restored when the goal ends. */
-	#previousTools: string[] | undefined;
+	/** Whether goal mode added `goal` to the live roster; exit strips only that tool. */
+	#goalToolAddedByMode = false;
 	/** Continuation turns submitted whose run has not reached its `agent_end`. */
 	#pendingContinuationTurns = 0;
 	#previousContinuationActivity: string | undefined;
@@ -235,6 +237,9 @@ export class RpcGoalController {
 		if (this.#session.getPlanModeState()?.enabled) {
 			throw new Error("Exit plan mode before starting a goal.");
 		}
+		if (this.#session.restrictToolNames) {
+			throw new Error("Goal mode is unavailable in a --no-tools session.");
+		}
 	}
 
 	async #create(command: RpcGoalCommand): Promise<RpcGoalResult> {
@@ -264,13 +269,12 @@ export class RpcGoalController {
 	}
 
 	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
-		// The pre-goal tool set is captured once, when this controller first adds `goal`
-		// (a reattached paused goal already holds it). A `goal` tool the host enabled
-		// before the goal stays enabled afterwards.
-		const previousTools = this.#previousTools ?? this.#session.getEnabledToolNames();
+		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
+		// enabled beforehand stays enabled when the goal ends.
+		const enabledTools = this.#session.getEnabledToolNames();
 		const state = await start();
-		this.#previousTools = previousTools;
-		await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
+		this.#goalToolAddedByMode = !enabledTools.includes("goal");
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
 		if (this.#session.isStreaming) {
@@ -280,12 +284,17 @@ export class RpcGoalController {
 		this.#scheduleContinuation();
 	}
 
-	/** Restore the pre-goal tool set. Idempotent. */
+	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
 	async #exit(): Promise<void> {
-		const previousTools = this.#previousTools;
-		this.#previousTools = undefined;
+		const ownedGoalTool = this.#goalToolAddedByMode;
+		this.#goalToolAddedByMode = false;
 		this.#resetContinuation();
-		if (previousTools) await this.#session.setActiveToolsByName(previousTools);
+		if (ownedGoalTool) {
+			const liveTools = this.#session.getEnabledToolNames();
+			if (liveTools.includes("goal")) {
+				await this.#session.setActiveToolsByName(liveTools.filter(name => name !== "goal"));
+			}
+		}
 	}
 
 	/** Write the completion records into the current transcript and clear goal state. Synchronous. */
@@ -346,12 +355,17 @@ export class RpcGoalController {
 			this.#session.sessionManager.appendModeChange("none");
 			return;
 		}
+		// A --no-tools session cannot run the goal; leave it journaled for a session that can.
+		if (this.#session.restrictToolNames) {
+			runtime.clearAccounting();
+			return;
+		}
 		this.#session.setGoalModeState({ enabled: context.mode === "goal", mode: "active", goal });
 		const restored = await runtime.onThreadResumed({ preserveActiveGoal: options?.preserveActiveGoal });
 		if (!restored?.goal) return;
-		const previousTools = this.#session.getEnabledToolNames();
-		this.#previousTools = previousTools;
-		await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
+		const enabledTools = this.#session.getEnabledToolNames();
+		this.#goalToolAddedByMode = !enabledTools.includes("goal");
+		await this.#session.setActiveToolsByName([...new Set([...enabledTools, "goal"])]);
 	}
 
 	/**
@@ -365,12 +379,8 @@ export class RpcGoalController {
 			return;
 		}
 		if (event.type === "goal_updated") {
-			const status = event.state?.goal.status;
-			if (status === "dropped") {
+			if (event.state?.goal.status === "dropped") {
 				this.#queueExit(() => this.#exit());
-			} else if (event.state?.enabled && this.#previousTools === undefined) {
-				// Created by the agent's `goal` tool rather than this controller.
-				this.#previousTools = this.#session.getEnabledToolNames();
 			}
 			return;
 		}
@@ -437,8 +447,11 @@ export class RpcGoalController {
 			}
 			this.#continuationScheduled = false;
 			const session = this.#session;
+			// An open run counts even while it is paused on background jobs or subagents and nothing streams: it still
+			// ends with its own agent_end, which counts the turn off and schedules the next continuation.
 			const idle =
 				!session.isStreaming &&
+				!session.isRunActive &&
 				!session.hasAdmittedSubmission &&
 				session.queuedMessageCount === 0 &&
 				!session.isSessionTransitioning;

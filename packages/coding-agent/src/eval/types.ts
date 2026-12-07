@@ -1,5 +1,5 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { EvalLanguage, EvalStatusEvent, EvalView } from "@oh-my-pi/pi-tui/tools/eval";
+import type { EvalLanguage, EvalStatusEvent, EvalView } from "../tools/details/eval";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
 /** Kernel-defined tool metadata exposed to task subagents. */
@@ -8,6 +8,25 @@ export interface EvalToolDescriptor {
 	description: string;
 	parameters: Record<string, unknown>;
 	language: EvalLanguage;
+}
+
+/** Valid tool descriptors and missing names from a kernel's `describe` reply; shared by the JS and Python kernels. */
+export function parseEvalToolDescriptors(
+	envelope: Record<string, unknown>,
+	language: EvalLanguage,
+): { tools: EvalToolDescriptor[]; missing: string[] } {
+	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
+	const tools: EvalToolDescriptor[] = [];
+	for (const rawTool of rawTools) {
+		if (!isRecord(rawTool)) continue;
+		const { name, description, parameters } = rawTool;
+		if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) continue;
+		tools.push({ name, description, parameters, language });
+	}
+	const missing = Array.isArray(envelope.missing)
+		? envelope.missing.filter((name): name is string => typeof name === "string")
+		: [];
+	return { tools, missing };
 }
 
 /** Result of invoking a kernel-defined tool. */

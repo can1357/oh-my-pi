@@ -7,7 +7,6 @@ import {
 	formatEstimatedCost,
 	formatFolder,
 	formatInteger,
-	formatMessageCost,
 	formatRelativeTime,
 	formatTimestamp,
 } from "../data/formatters";
@@ -15,6 +14,7 @@ import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
 import { type RequestStatus, requestStatus, summarizeRequests } from "../data/view-models";
 import { REQUEST_STATUS } from "../ui/RequestDrawer";
+import { REQUEST_COST_COLUMN, RequestTable } from "../ui/RequestTable";
 import type { MessageStats, TimeRange } from "../types";
 import {
 	Card,
@@ -29,7 +29,6 @@ import {
 	Skeleton,
 	Stat,
 	StatGrid,
-	Table,
 	TableSkeleton,
 } from "../ui";
 
@@ -192,14 +191,11 @@ export function RequestsRoute({ active, range, onRequestClick }: RequestsRoutePr
 			>
 				<QueryView query={log} skeleton={<TableSkeleton rows={12} />}>
 					{() => (
-						<Table
+						<RequestTable
 							rows={filtered}
-							rowKey={row => row.id ?? `${row.sessionFile}:${row.entryId}`}
-							onRowClick={row => row.id !== undefined && onRequestClick(row.id)}
 							columns={REQUEST_COLUMNS}
-							initialSort={{ key: "time", dir: "desc" }}
 							limit={100}
-							dense
+							onRequestClick={onRequestClick}
 							empty={
 								<EmptyState
 									title={summary.requests === 0 ? `No requests in ${meta.windowLabel}` : "No requests match"}
@@ -268,14 +264,7 @@ const REQUEST_COLUMNS: readonly Column<MessageStats>[] = [
 		sort: row => row.usage.output,
 		render: row => <span className="num">{formatCompact(row.usage.output)}</span>,
 	},
-	{
-		key: "cost",
-		header: "Cost",
-		title: "API-equivalent estimate",
-		align: "right",
-		sort: row => row.usage.cost.total,
-		render: row => <span className="num">{formatMessageCost(row, 4)}</span>,
-	},
+	REQUEST_COST_COLUMN,
 	{
 		key: "duration",
 		header: "Duration",

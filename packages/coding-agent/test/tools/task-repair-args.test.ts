@@ -1,72 +1,83 @@
-import { describe, expect, it } from "bun:test";
-import { repairDoubleEncodedJsonString, repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
-import type { TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isReadOnlyAgent, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { repairDoubleEncodedJsonString, repairTaskParams } from "@oh-my-pi/pi-coding-agent/task/repair-args";
+import { parseFindingDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { toolSession } from "../helpers/tcodingagen12";
+
+const ENC = "one\\ntwo\\nthree";
+const DEC = "one\ntwo\nthree";
 
 describe("repairDoubleEncodedJsonString", () => {
-	it("decodes a uniformly double-encoded prose value", () => {
-		// One JSON decode already applied by the provider; the value still
-		// carries literal `\n`, `\"`, and `\u2014` because the model escaped twice.
-		const doubled = '# Role\\nYou are a judge \\"describe this\\" return \\u2014';
-		expect(repairDoubleEncodedJsonString(doubled)).toBe('# Role\nYou are a judge "describe this" return —');
+	it("decodes a uniformly double-encoded value (one decode already applied by the provider)", () => {
+		expect(repairDoubleEncodedJsonString(ENC)).toBe(DEC);
+		expect(repairDoubleEncodedJsonString('a \\"judge\\" \\u2014')).toBe('a "judge" —');
 	});
 
-	it("decodes a double-encoded multi-line plain-text value", () => {
-		expect(repairDoubleEncodedJsonString("line one\\nline two\\nline three")).toBe("line one\nline two\nline three");
-	});
-
-	it("preserves a Windows path (bare backslashes are not valid escapes)", () => {
-		expect(repairDoubleEncodedJsonString("C:\\Users\\me")).toBe("C:\\Users\\me");
-	});
-
-	it("preserves text containing a bare double quote", () => {
-		expect(repairDoubleEncodedJsonString('she said "hi" loudly')).toBe('she said "hi" loudly');
-	});
-
-	it("leaves a lone literal \\n mention alone (no double-encode signature)", () => {
-		expect(repairDoubleEncodedJsonString("split lines on \\n then count")).toBe("split lines on \\n then count");
-	});
-
-	it("leaves a partially-decoded value (real newline mixed with literal escape) untouched", () => {
-		// A real newline cannot appear inside a JSON string literal unescaped, so
-		// the round-trip parse throws and the value is preserved as-is.
-		const mixed = "real\nnewline with \\t tab";
-		expect(repairDoubleEncodedJsonString(mixed)).toBe(mixed);
+	it("preserves values without a uniform double-encode signature", () => {
+		// A Windows path (bare backslashes are not valid escapes), a bare quote, a lone literal `\\n`, and a
+		// partially-decoded value whose real newline breaks the JSON round-trip.
+		const values = ["C:\\Users\\me", 'say "hi" loudly', "split on \\n then count", "real\nnewline \\t tab"];
+		for (const value of values) expect(repairDoubleEncodedJsonString(value)).toBe(value);
 	});
 });
 
-describe("repairTaskParams", () => {
-	it("repairs task and context, leaving agent/name intact", () => {
-		const params: TaskParams = {
-			agent: "task",
-			// Carries the double-encode signature (two escapes) — a prose field
-			// with this value WOULD be repaired; identifiers never are.
-			name: "First\\nTask\\nCrew",
-			context: 'judge \\"sketch\\" accuracy',
-			task: "Score 0-100.\\nUse the full range.\\nNo bunching.",
-		};
+it("repairTaskParams repairs prose fields (task, context, batch tasks) and never identifiers", () => {
+	// `name` carries the double-encode signature: a prose field with this value WOULD be repaired.
+	expect(repairTaskParams({ agent: "task", name: ENC, context: ENC, task: ENC })).toEqual({
+		agent: "task",
+		name: ENC,
+		context: DEC,
+		task: DEC,
+	});
+	const untouched = { name: "Beta", task: "plain instructions" };
+	const batch = repairTaskParams({ context: ENC, tasks: [{ name: ENC, agent: "task", task: ENC }, untouched] });
+	expect(batch).toEqual({ context: DEC, tasks: [{ name: ENC, agent: "task", task: DEC }, untouched] });
+	expect(batch.tasks?.[1]).toBe(untouched);
+});
 
-		const repaired = repairTaskParams(params);
-		expect(repaired.agent).toBe("task");
-		expect(repaired.name).toBe("First\\nTask\\nCrew");
-		expect(repaired.context).toBe('judge "sketch" accuracy');
-		expect(repaired.task).toBe("Score 0-100.\nUse the full range.\nNo bunching.");
+describe("task review findings and agents", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("parseFindingDetails parses a complete finding, coercing numeric priority, and rejects malformed ones", () => {
+		const finding = { title: "[P1] Example", body: "Body", confidence: 0.9, line_start: 10, line_end: 12 };
+		const parsed = parseFindingDetails({ ...finding, priority: 1, file_path: "/tmp/x.ts" });
+		expect(parsed).toEqual({ ...finding, priority: "P1", file_path: "/tmp/x.ts" });
+		expect(parseFindingDetails({})).toBeUndefined();
+		expect(parseFindingDetails({ ...finding, priority: "P1" })).toBeUndefined();
 	});
 
-	it("repairs each batch item's task, leaving item name/agent intact", () => {
-		const params: TaskParams = {
-			context: "shared\\nbackground\\nnotes",
-			tasks: [
-				{ name: "Alpha\\nOne\\nTwo", agent: "task", task: "line one\\nline two\\nline three" },
-				{ name: "Beta", task: "plain instructions" },
-			],
-		};
+	it("isReadOnlyAgent: bundled scout is the only read-only agent; `wait` keeps it, any exec-tier tool loses it", () => {
+		const agents = loadBundledAgents();
+		const scout = agents.find(agent => agent.name === "scout")!;
+		expect(isReadOnlyAgent(scout)).toBe(true);
+		for (const name of ["task", "sonic", "reviewer"]) {
+			expect(isReadOnlyAgent(agents.find(agent => agent.name === name)!)).toBe(false);
+		}
+		expect(isReadOnlyAgent({ ...scout, tools: ["read", "grep", "wait", "yield"] })).toBe(true);
+		expect(isReadOnlyAgent({ ...scout, tools: ["read", "grep", "wait", "bash"] })).toBe(false);
+	});
 
-		const repaired = repairTaskParams(params);
-		expect(repaired.context).toBe("shared\nbackground\nnotes");
-		expect(repaired.tasks?.[0]?.task).toBe("line one\nline two\nline three");
-		expect(repaired.tasks?.[0]?.name).toBe("Alpha\\nOne\\nTwo");
-		expect(repaired.tasks?.[0]?.agent).toBe("task");
-		// Untouched items keep their identity.
-		expect(repaired.tasks?.[1]).toBe(params.tasks![1]!);
+	// Only the sync path re-discovers agents (async uses the create-time snapshot and returns a job stub),
+	// so an empty second discovery surfacing "Unknown agent" proves the missing job manager forced sync.
+	it("TaskTool falls back to sync execution when the session has no job manager", async () => {
+		const discoverSpy = vi.spyOn(discoveryModule, "discoverAgents");
+		const task = {
+			name: "task",
+			description: "General",
+			systemPrompt: "You are a task agent.",
+			source: "bundled" as const,
+		};
+		discoverSpy.mockResolvedValueOnce({ agents: [task], projectAgentsDir: null });
+		discoverSpy.mockResolvedValue({ agents: [], projectAgentsDir: null });
+		const tool = await TaskTool.create(toolSession({ settings: Settings.isolated({ "async.enabled": true }) }));
+
+		const result = await tool.execute("tool-1", { agent: "task", name: "One", task: "Do the thing." });
+		const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+		expect(text).toContain('Unknown agent "task"');
+		expect(text).toContain("Available: none");
+		expect(discoverSpy).toHaveBeenCalledTimes(2);
 	});
 });

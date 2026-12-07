@@ -21,15 +21,6 @@ const CWD_B = "/projects/beta";
 const STAGE1_KIND = "memory_stage1";
 const GLOBAL_KIND = "memory_consolidate_global";
 
-async function fileExists(filePath: string): Promise<boolean> {
-	try {
-		await fs.stat(filePath);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 describe("memory clear project scope", () => {
 	let tempDir: TempDir;
 	let agentDir: string;
@@ -61,34 +52,20 @@ describe("memory clear project scope", () => {
 		enqueueGlobalWatermark(db, 101, CWD_B, { forceDirtyWhenNotAdvanced: true });
 		closeMemoryDb(db);
 
-		const rootA = getMemoryRoot(agentDir, CWD_A);
-		const rootB = getMemoryRoot(agentDir, CWD_B);
-		await fs.mkdir(rootA, { recursive: true });
-		await fs.mkdir(rootB, { recursive: true });
-		await Bun.write(path.join(rootA, "MEMORY.md"), "# alpha memory\n");
-		await Bun.write(path.join(rootB, "MEMORY.md"), "# beta memory\n");
+		const memoryFiles = [CWD_A, CWD_B].map(cwd => path.join(getMemoryRoot(agentDir, cwd), "MEMORY.md"));
+		for (const file of memoryFiles) await Bun.write(file, "# memory\n");
 
 		await clearMemoryData(agentDir, CWD_A);
 
-		expect(await fileExists(path.join(rootA, "MEMORY.md"))).toBe(false);
-		expect(await fileExists(path.join(rootB, "MEMORY.md"))).toBe(true);
-
+		expect(await Promise.all(memoryFiles.map(file => Bun.file(file).exists()))).toEqual([false, true]);
 		const check = openMemoryDb(getAgentDbPath(agentDir));
-		const threads = check.query("SELECT id FROM threads ORDER BY id").all() as { id: string }[];
-		const outputs = check.query("SELECT thread_id FROM stage1_outputs ORDER BY thread_id").all() as {
-			thread_id: string;
-		}[];
-		const jobs = check.query("SELECT kind, job_key FROM jobs ORDER BY kind, job_key").all() as {
-			kind: string;
-			job_key: string;
-		}[];
-		closeMemoryDb(check);
-
-		expect(threads).toEqual([{ id: "thread-b" }]);
-		expect(outputs).toEqual([{ thread_id: "thread-b" }]);
-		expect(jobs).toEqual([
+		const rows = (sql: string) => check.query(sql).all();
+		expect(rows("SELECT id FROM threads ORDER BY id")).toEqual([{ id: "thread-b" }]);
+		expect(rows("SELECT thread_id FROM stage1_outputs ORDER BY thread_id")).toEqual([{ thread_id: "thread-b" }]);
+		expect(rows("SELECT kind, job_key FROM jobs ORDER BY kind, job_key")).toEqual([
 			{ kind: GLOBAL_KIND, job_key: `global:${CWD_B}` },
 			{ kind: STAGE1_KIND, job_key: "thread-b" },
 		]);
+		closeMemoryDb(check);
 	});
 });

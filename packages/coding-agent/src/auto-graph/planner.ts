@@ -35,6 +35,7 @@ import {
 	guessMeaning,
 	guessNaming,
 	guessShading,
+	hasEnoughValues,
 	histogramColumns,
 	isConditionPair,
 	isTransition,
@@ -52,19 +53,14 @@ import {
 	type RowOrder,
 	rangeColumns,
 	rowsAreMetrics,
+	sankeyShape,
 	stageColumns,
 	type Takeaway,
 	tableLadders,
 	tableTakeaways,
-} from "@oh-my-pi/pi-tui/charts/chart-plan";
-import {
-	isMonotonic,
-	isNumber,
-	type TableAnalysis,
-	type TableColumn,
-	withMeasures,
-} from "@oh-my-pi/pi-tui/charts/table-data";
-import type { TableChartRequest } from "@oh-my-pi/pi-tui/chat/table-chart";
+} from "./chart-plan";
+import { isMonotonic, isNumber, type TableAnalysis, type TableColumn, withMeasures } from "./table-data";
+import type { TableChartRequest } from "../session/transcript/table-chart";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { ChainJudge } from "../judgment";
 import questionFile from "../prompts/judge/auto-graph.json" with { type: "json" };
@@ -186,11 +182,14 @@ const MAX_REFERENCE_CHARS = 48;
 /** Kinds that keep a row order of their own (an x axis, factors in table order, parts of a whole). */
 const OWN_FRAME: Partial<Record<ChartKind, true>> = {
 	line: true,
+	calendar: true,
 	scatter: true,
 	change: true,
 	stacked: true,
+	treemap: true,
 	timeline: true,
 	waterfall: true,
+	sankey: true,
 	slope: true,
 	bullet: true,
 	histogram: true,
@@ -355,7 +354,7 @@ export function readingQuestions(request: TableChartRequest): Questions {
 		questions[`n${column.index}`] = renderQuestion(QUESTIONS.name, { column: column.header, label: label?.header });
 	for (const column of groupers)
 		questions[`g${column.index}`] = renderQuestion(QUESTIONS.group, { column: column.header });
-	if (heatCapable(table, guess, measures)) questions.shading = QUESTIONS.shading;
+	if (heatCapable(guess, measures)) questions.shading = QUESTIONS.shading;
 	const lead = rankable(table, guess);
 	if (lead) questions.order = renderQuestion(QUESTIONS.order, { column: lead.header });
 	const reference = referenceCandidates(table, guess);
@@ -588,7 +587,12 @@ function comparesLike(
  * shape decides it (an x axis found among the measures).
  */
 type Shape = Pick<ChartPlan, "kind" | "series"> &
-	Partial<Pick<ChartPlan, "label" | "transpose" | "shading" | "whole" | "baselines" | "target" | "offsets" | "limit">>;
+	Partial<
+		Pick<
+			ChartPlan,
+			"label" | "transpose" | "shading" | "whole" | "baselines" | "target" | "offsets" | "limit" | "destination"
+		>
+	>;
 
 /**
  * The charts of `kind` the table's data can draw under `reading`, each over
@@ -597,21 +601,24 @@ type Shape = Pick<ChartPlan, "kind" | "series"> &
  * that leaves the others out says less than one of them all, so the general
  * kinds draw every result or nothing:
  * - one column (`bar`, `diverging`): the only result; a `diverging` one holds signed changes.
+ * - a daily calendar (`calendar`): the only result, a count whose rows each name one calendar day.
  * - one axis (`grouped`, `dots`, `heatmap`, `line`, `progress` for scores): the results where one
  *   axis holds them all ({@link Reading.shared}); a heatmap of metric rows shades each row on its own.
  * - `multiples`: every result in its own panel, and each row in its own across the results on one
  *   axis (the rows being metrics of their own).
+ * - `scorecard`: mixed-unit results, as named rows with a figure and a bar on each column's own scale.
  *
  * The kinds a table's structure decides draw what that structure names:
  * - one quantity under several conditions (as the judge reads the columns, {@link comparesLike}; else
  *   what the headers say): `paired` for two of them, `change` against their baseline
  *   ({@link baselineOf}), `slope` across stages.
  * - `a → b` cells: `paired` for one column in one unit, `change` for several or for rows in units of their own.
+ * - `sankey`: one amount flowing between the states named by the rows ({@link sankeyShape}).
  * - `stacked`: the parts of a composition the values show, or outcome counts.
  * - `range`, `butterfly`, `bullet`, `ladder`, `histogram`: the columns {@link rangeColumns},
  *   {@link opposedColumns}, {@link findTarget}, {@link tableLadders} and {@link histogramColumns} find.
  * - a share of one total, a cloud of points, a run of steps or a comparison of two conditions
- *   (`share`, `scatter`, `timeline`, `waterfall`, `stat`): the guess's, which the values alone decide.
+ *   (`share`, `treemap`, `scatter`, `timeline`, `waterfall`, `stat`): the guess's, which the values alone decide.
  */
 function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind: ChartKind): Shape[] {
 	const { label, measures, results, lead, shared, metricRows = 0, conditions } = reading;
@@ -652,11 +659,22 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 			return over(shared, metricRows >= 0.5 ? { shading: "row" } : undefined);
 		case "line":
 			return whole ? over(capped(shared, MAX_LINES, lead)) : [];
+		case "calendar":
+			return results.length === 1 ? over(results) : [];
 		case "stacked": {
 			const composition = table.composition;
 			if (composition && !composition.parts.includes(label?.index ?? -1))
 				return [{ kind, series: composition.parts, whole: composition.whole }];
 			return over(outcomeColumns(results));
+		}
+		case "scorecard": {
+			const different = results.find(column => column.dim !== lead.dim);
+			if (!different) return [];
+			const kept = capped(results, MAX_PANELS, lead);
+			// Keep the mixed units even when the first six results share a dimension.
+			if (kept.some(column => column.dim !== lead.dim)) return over(kept);
+			const last = kept.findLast(column => column !== lead);
+			return over(results.filter(column => column === different || (column !== last && kept.includes(column))));
 		}
 		case "multiples":
 			return [
@@ -694,7 +712,12 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 		}
 		case "histogram":
 			return over(histogramColumns(table, measures)?.counts);
+		case "sankey": {
+			const flow = sankeyShape(table);
+			return flow ? [planShape(flow)] : [];
+		}
 		case "share":
+		case "treemap":
 		case "scatter":
 		case "timeline":
 		case "waterfall":
@@ -705,8 +728,8 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 
 /** `plan`'s {@link Shape}: what it plots, without how its rows are named, ranked or read. */
 function planShape(plan: ChartPlan): Shape {
-	const { kind, series, label, transpose, whole, baselines, target, offsets, limit } = plan;
-	return { kind, series, label, transpose, whole, baselines, target, offsets, limit };
+	const { kind, series, label, transpose, whole, baselines, target, offsets, limit, destination } = plan;
+	return { kind, series, label, transpose, whole, baselines, target, offsets, limit, destination };
 }
 
 /** At most `max` of `columns`, in order, `lead` among them. */
@@ -842,7 +865,7 @@ export function candidateCharts(request: TableChartRequest, answers: Answers): C
 		const plan = judgedMeaning(request, answers, shaped);
 		const spec = buildChart(table, plan);
 		const conditions = judgedConditions(request, answers, table.columns[plan.series[0] ?? -1]);
-		if (!spec || !comparesLike(table, plan, spec, reading.metricRows, conditions)) continue;
+		if (!spec || !hasEnoughValues(spec) || !comparesLike(table, plan, spec, reading.metricRows, conditions)) continue;
 		const description = describeChart(spec);
 		if (candidates.has(description)) continue;
 		const contests = conditions === undefined || conditions >= SURE_CONDITIONS ? CONTESTS : ROW_CONTEST;
@@ -876,6 +899,8 @@ function describeChart(spec: ChartSpec): string {
 		reference: spec.reference?.map(at => spec.categories[at]).join(", "),
 		whole: spec.whole?.name,
 		target: spec.targetName ?? "target",
+		sankeySource: spec.sankey?.sourceName,
+		sankeyTarget: spec.sankey?.targetName,
 		normalized: spec.normalized,
 		transition: spec.transition,
 		transposed: spec.transposed,
@@ -1000,7 +1025,7 @@ function judgedMeaning(request: TableChartRequest, answers: Answers, plan: Chart
  * {@link MIN_HEAT_COLUMNS} same-unit measures — so the shading answer can
  * change a chart.
  */
-function heatCapable(table: TableAnalysis, guess: ChartPlan, measures: readonly TableColumn[]): boolean {
+function heatCapable(guess: ChartPlan, measures: readonly TableColumn[]): boolean {
 	if (guess.kind === "heatmap") return true;
 	const sizes = new Map<string, number>();
 	for (const column of measures) {

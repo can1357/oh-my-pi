@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
+import { beforeAll, describe, expect, it } from "bun:test";
+import { collectHooks, sharedJsRuntime } from "../helpers/codingagen-11";
 
-// `xd://eval/agents` and `xd://eval/judge` tell JS sessions that `workpool()`, `judgeBatch()`,
+// `help://eval/agents` and `help://eval/judge` tell JS sessions that `workpool()`, `judgeBatch()`,
 // `judgeBatch.attach()` and every handle, pool and batch method except `drainIter` return
 // Promises, and that `.id`/`.handle` live on the result of `await agent(…)`. A method that stops
 // returning a Promise (or a new synchronous one) makes that rule wrong, so every method the
@@ -17,12 +17,7 @@ const bridge: Record<string, (args: { op?: string }) => unknown> = {
 };
 
 describe("JS eval handle, pool and batch calls", () => {
-	const hooks: RuntimeHooks = {
-		onText: () => {},
-		onDisplay: () => {},
-		callTool: async (name, args) => bridge[name]?.(args as { op?: string }),
-	};
-	let runtime: JsRuntime;
+	const rt = sharedJsRuntime("js-handle-promises");
 	let observed: {
 		methods: Record<string, boolean | string>;
 		factories: Record<string, boolean | string>;
@@ -32,9 +27,8 @@ describe("JS eval handle, pool and batch calls", () => {
 	};
 
 	beforeAll(async () => {
-		runtime = new JsRuntime({ initialCwd: process.cwd(), sessionId: "js-handle-promises" });
 		observed = JSON.parse(
-			(await runtime.run(
+			(await rt().run(
 				`
 				const returnsPromise = call => {
 					let value;
@@ -79,22 +73,16 @@ describe("JS eval handle, pool and batch calls", () => {
 				});
 				`,
 				undefined,
-				hooks,
+				collectHooks(async (name, args) => bridge[name]?.(args as { op?: string })).hooks,
 			)) as string,
 		);
 	});
 
-	afterAll(() => {
-		runtime.dispose();
-	});
-
-	it("returns a Promise from every handle, pool and batch method except drainIter", () => {
+	it("returns a Promise from every method except drainIter, and .id/.handle only after await agent(…)", () => {
 		expect(Object.keys(observed.methods)).toContain("AgentHandle.status");
 		expect(Object.entries(observed.methods).filter(([, returnsPromise]) => returnsPromise !== true)).toEqual([]);
+		expect(observed.factories).toEqual({ workpool: true, judgeBatch: true, "judgeBatch.attach": true });
 		expect(observed.drainIter).toBe(false);
-	});
-
-	it("exposes .id/.handle only on the result of await agent(…)", () => {
 		expect(observed.pending).toEqual({ id: null, handle: null });
 		expect(observed.awaitedHandle).toBe("agent://agent-1");
 	});

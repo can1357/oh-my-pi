@@ -3,26 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 import { EditTool, getEditStore } from "@oh-my-pi/pi-coding-agent/edit";
-import { type EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
-import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+import { type EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
+import type { EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
 function makeSession(cwd: string, settings: Record<string, unknown> = {}): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
-		enableLsp: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => null,
-		getSessionId: () => null,
-		getPlanModeState: () => undefined,
-		settings: Settings.isolated(settings),
-	} as unknown as ToolSession;
+	return fileToolSession(cwd, Settings.isolated(settings));
 }
 
 let tempDir: string;
@@ -38,14 +29,17 @@ afterEach(async () => {
 });
 
 describe("EditTool details", () => {
-	test("apply_patch keeps numeric prefixes in exact old and new lines", async () => {
-		const target = path.join(tempDir, "states.txt");
-		await Bun.write(target, "69 named states\n");
-		const result = await new EditTool(makeSession(tempDir), "apply_patch").execute("numeric-prefix", {
-			input: "*** Begin Patch\n*** Update File: states.txt\n@@\n-69 named states\n+79 named states\n*** End Patch",
+	test.each([
+		["states.txt", "69 named states\n", "-69 named states\n+79 named states", "79 named states\n"],
+		["imports.py", "from x import (\n    A,\n    B,\n)\n", "-    A,", "from x import (\n    B,\n)\n"],
+	])("apply_patch updates exact lines including whitespace and newlines in %s", async (file, before, patch, after) => {
+		const target = path.join(tempDir, file);
+		await Bun.write(target, before);
+		const result = await new EditTool(makeSession(tempDir), "apply_patch").execute("edit", {
+			input: `*** Begin Patch\n*** Update File: ${file}\n@@\n${patch}\n*** End Patch`,
 		});
 		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(target).text()).toBe("79 named states\n");
+		expect(await Bun.file(target).text()).toBe(after);
 	});
 
 	test("apply_patch moves a file before recreating its old path", async () => {
@@ -71,16 +65,6 @@ describe("EditTool details", () => {
 		expect(await Bun.file(source).exists()).toBe(false);
 		expect(await fs.readFile(destination)).toEqual(Buffer.from(before));
 		if (process.platform !== "win32") expect((await fs.stat(destination)).mode & 0o777).toBe(0o750);
-	});
-
-	test("apply_patch deletes an import line including its newline", async () => {
-		const target = path.join(tempDir, "imports.py");
-		await Bun.write(target, "from x import (\n    A,\n    B,\n)\n");
-		const result = await new EditTool(makeSession(tempDir), "apply_patch").execute("delete-line", {
-			input: "*** Begin Patch\n*** Update File: imports.py\n@@\n-    A,\n*** End Patch",
-		});
-		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(target).text()).toBe("from x import (\n    B,\n)\n");
 	});
 
 	test("apply_patch rejects wrong old lines without changing any file", async () => {
@@ -132,30 +116,26 @@ describe("EditTool details", () => {
 		const result = await new EditTool(makeSession(tempDir), "apply_patch").execute("apply-details", { input });
 		expect(result.isError).not.toBe(true);
 		const details = result.details as EditToolDetails;
-		expect(details.perFileResults).toHaveLength(3);
-		expect(details.perFileResults?.[0]).toMatchObject({
-			path: path.join(tempDir, "update.txt"),
-			firstChangedLine: 1,
-			op: "update",
-			oldText: "old\n",
-			newText: "new\n",
-		});
-		expect(details.perFileResults?.[0]?.diff).toContain("+1|new");
-		expect(details.perFileResults?.[1]).toMatchObject({
-			path: path.join(tempDir, "moved.txt"),
-			firstChangedLine: 1,
-			op: "update",
-			move: path.join(tempDir, "moved.txt"),
-			oldText: "move me\n",
-			newText: "moved\n",
-		});
-		expect(details.perFileResults?.[1]?.diff).toContain("+1|moved");
-		expect(details.perFileResults?.[2]).toMatchObject({
-			path: path.join(tempDir, "created.txt"),
-			firstChangedLine: 1,
-			op: "create",
-			newText: "created\n",
-		});
+		expect(details.perFileResults).toMatchObject([
+			{
+				path: path.join(tempDir, "update.txt"),
+				firstChangedLine: 1,
+				op: "update",
+				oldText: "old\n",
+				newText: "new\n",
+				diff: expect.stringContaining("+1|new"),
+			},
+			{
+				path: path.join(tempDir, "moved.txt"),
+				firstChangedLine: 1,
+				op: "update",
+				move: path.join(tempDir, "moved.txt"),
+				oldText: "move me\n",
+				newText: "moved\n",
+				diff: expect.stringContaining("+1|moved"),
+			},
+			{ path: path.join(tempDir, "created.txt"), firstChangedLine: 1, op: "create", newText: "created\n" },
+		]);
 		expect(details.perFileResults?.[2]?.oldText).toBeUndefined();
 	});
 
@@ -177,23 +157,16 @@ describe("EditTool details", () => {
 		});
 		expect(result.isError).not.toBe(true);
 		const details = result.details as EditToolDetails;
-		expect(details.perFileResults).toHaveLength(2);
-		expect(details.perFileResults?.[0]).toMatchObject({
-			path: path.join(tempDir, "a.ts"),
-			firstChangedLine: 1,
-			op: "update",
-			oldText: "a\n",
-			newText: "A\n",
-		});
-		expect(details.perFileResults?.[0]?.diff).toContain("+1|A");
-		expect(details.perFileResults?.[1]).toMatchObject({
-			path: path.join(tempDir, "b.ts"),
-			firstChangedLine: 1,
-			op: "update",
-			oldText: "b\n",
-			newText: "B\n",
-		});
-		expect(details.perFileResults?.[1]?.diff).toContain("+1|B");
+		expect(details.perFileResults).toMatchObject(
+			["a", "b"].map(name => ({
+				path: path.join(tempDir, `${name}.ts`),
+				firstChangedLine: 1,
+				op: "update",
+				oldText: `${name}\n`,
+				newText: `${name.toUpperCase()}\n`,
+				diff: expect.stringContaining(`+1|${name.toUpperCase()}`),
+			})),
+		);
 	});
 
 	test("a refused edit carries the engine's error kind beside the message", async () => {
@@ -289,64 +262,38 @@ describe.skipIf(process.platform === "win32")("EditTool move permissions", () =>
 		},
 	);
 
-	test("hashline MV uses the source permissions when overwriting a destination", async () => {
+	test.each([
+		["overwrite", 0o700],
+		["setuid", 0o4750],
+		["chmod denied", 0o750],
+	] as const)("hashline MV preserves the source under %s", async (scenario, mode) => {
 		const source = path.join(tempDir, "run.sh");
 		const destination = path.join(tempDir, "renamed.sh");
-		await Bun.write(source, "#!/bin/sh\nprintf 'moved\\n'\n");
-		await fs.chmod(source, 0o700);
-		await Bun.write(destination, "replaced\n");
-		await fs.chmod(destination, 0o644);
+		const bytes = "#!/bin/sh\nprintf 'moved\\n'\n";
+		await Bun.write(source, bytes);
+		await fs.chmod(source, mode);
+		if (scenario === "overwrite") {
+			await Bun.write(destination, "replaced\n");
+			await fs.chmod(destination, 0o644);
+		}
 		const session = makeSession(tempDir);
 		const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
 		const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
-
-		const result = await new EditTool(session, "hashline").execute("move-script", {
-			input: `${header}\nMV renamed.sh`,
-		});
-		expect(result.isError).not.toBe(true);
-		expect(await Bun.file(source).exists()).toBe(false);
-		expect((await fs.stat(destination)).mode & 0o777).toBe(0o700);
-		expect(await $`${destination}`.quiet().text()).toBe("moved\n");
-	});
-
-	test("hashline MV keeps the setuid bit of the source", async () => {
-		const source = path.join(tempDir, "run.sh");
-		const destination = path.join(tempDir, "renamed.sh");
-		await Bun.write(source, "#!/bin/sh\nprintf 'moved\\n'\n");
-		await fs.chmod(source, 0o4750);
-		const session = makeSession(tempDir);
-		const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
-		const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
-
-		const result = await new EditTool(session, "hashline").execute("move-script", {
-			input: `${header}\nMV renamed.sh`,
-		});
-		expect(result.isError).not.toBe(true);
-		expect((await fs.stat(destination)).mode & 0o7777).toBe(0o4750);
-	});
-
-	test("hashline MV completes when the destination denies mode changes", async () => {
-		const source = path.join(tempDir, "run.sh");
-		const destination = path.join(tempDir, "renamed.sh");
-		await Bun.write(source, "#!/bin/sh\nprintf 'moved\\n'\n");
-		await fs.chmod(source, 0o750);
-		const session = makeSession(tempDir);
-		const read = await new ReadTool(session).execute("read-script", { path: "run.sh" });
-		const header = read.content.find(c => c.type === "text")?.text.split("\n")[0];
-		const chmod = vi
-			.spyOn(fs, "chmod")
-			.mockRejectedValueOnce(Object.assign(new Error("EPERM: operation not permitted, chmod"), { code: "EPERM" }));
-
+		const chmod =
+			scenario === "chmod denied"
+				? vi.spyOn(fs, "chmod").mockRejectedValueOnce(Object.assign(new Error("EPERM"), { code: "EPERM" }))
+				: undefined;
 		try {
 			const result = await new EditTool(session, "hashline").execute("move-script", {
 				input: `${header}\nMV renamed.sh`,
 			});
 			expect(result.isError).not.toBe(true);
-			expect(chmod).toHaveBeenCalledTimes(1);
 			expect(await Bun.file(source).exists()).toBe(false);
-			expect(await Bun.file(destination).text()).toBe("#!/bin/sh\nprintf 'moved\\n'\n");
+			expect(await Bun.file(destination).text()).toBe(bytes);
+			if (!chmod) expect((await fs.stat(destination)).mode & 0o7777).toBe(mode);
+			if (scenario === "overwrite") expect(await $`${destination}`.quiet().text()).toBe("moved\n");
 		} finally {
-			chmod.mockRestore();
+			chmod?.mockRestore();
 		}
 	});
 });

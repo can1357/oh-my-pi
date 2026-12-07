@@ -1,4 +1,10 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import {
+	discoverGitHubCopilotAccount,
+	parseGitHubCopilotApiKey,
+	rememberCopilotTokenBilling,
+	resolveCopilotTokenBilling,
+} from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $pickenv, logger } from "@oh-my-pi/pi-utils";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
@@ -19,6 +25,7 @@ import type {
 	UsageProvider,
 	UsageReport,
 } from "../usage";
+import { githubApiBaseUrlFor } from "../usage/github-copilot";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
@@ -35,12 +42,13 @@ import {
 import type { UsageCache, UsageRequestDescriptor } from "./usage-cache";
 import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
-import { mergeRefreshedOrganizationScope, OAUTH_REFRESH_SKEW_MS } from "./refresh";
+import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
 import {
+	blockUsageReports,
 	dedupeUsageReports,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
@@ -65,6 +73,7 @@ export function buildRefreshableOauthCredential(credential: UsageCredential): OA
 		orgName: credential.orgName,
 		enterpriseUrl: credential.enterpriseUrl,
 		apiEndpoint: credential.apiEndpoint,
+		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
 		inferenceRegion: credential.inferenceRegion,
 		activeOrganizationId: credential.activeOrganizationId,
@@ -86,6 +95,7 @@ export function mergeRefreshedUsageCredential(
 		email: refreshed.email ?? credential.email,
 		enterpriseUrl: refreshed.enterpriseUrl ?? credential.enterpriseUrl,
 		apiEndpoint: refreshed.apiEndpoint ?? credential.apiEndpoint,
+		kiroProfileArn: refreshed.kiroProfileArn ?? credential.kiroProfileArn,
 		...mergeRefreshedOrganizationScope(credential, refreshed),
 	};
 }
@@ -114,6 +124,20 @@ type UsageReportsOptions = {
 	signal?: AbortSignal;
 };
 
+/**
+ * Copy of `report` carrying the durable row id of the stored credential the
+ * probe ran as (`metadata.credentialId`). API-key accounts have no OAuth
+ * identity, so the row id is the only attribute that ties a report to the
+ * account the session router actually serves from; consumers that don't read
+ * it are unaffected. Returns cached objects untouched for unattributed
+ * requests (env/runtime keys, broker aggregates).
+ */
+function tagReportCredentialId(report: UsageReport | null, request: UsageRequestDescriptor): UsageReport | null {
+	if (!report || request.credentialId === undefined) return report;
+	if (report.metadata?.credentialId === request.credentialId) return report;
+	return { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
+}
+
 /** Usage reports: per-credential cached fetches, aggregate reports, header ingestion, history. */
 export class UsageService implements UsageApi {
 	#deps: UsageServiceDeps;
@@ -125,6 +149,14 @@ export class UsageService implements UsageApi {
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
+	/** Background Copilot billing-mode probes, one per token hash for the life of the process. */
+	#billingModeProbes: Map<string, Promise<void>> = new Map();
+	/** Resolved failure-cache key for each stored row in the latest poll, including cache hits. */
+	#rowFailureKeys = new Map<string, string>();
+	/** How long a fetched report stays fresh; `null` turns polling off (see {@link #offProbeDue}). */
+	#refreshIntervalMs: number | null = USAGE_REPORT_TTL_MS;
+	/** Polling off: the cache refresh epoch each report key last probed under. */
+	#offProbedEpochs = new Map<string, number>();
 	readonly fetch: typeof fetch;
 	readonly logger: UsageLogger;
 	readonly requestTimeoutMs: number;
@@ -134,6 +166,15 @@ export class UsageService implements UsageApi {
 		this.fetch = deps.fetch;
 		this.logger = deps.logger;
 		this.requestTimeoutMs = deps.requestTimeoutMs;
+	}
+
+	authRejection(provider: Provider, credentialId: number): number | undefined {
+		const key = this.#rowFailureKeys.get(`${provider}:${credentialId}`);
+		if (!key) return undefined;
+		const failure = this.#deps.cache.get<number | null>(key);
+		return failure && failure.expiresAt > Date.now() && (failure.value === 401 || failure.value === 403)
+			? failure.value
+			: undefined;
 	}
 
 	/** Whether OAuth usage can be fetched via a provider or the store hook. */
@@ -164,18 +205,33 @@ export class UsageService implements UsageApi {
 	 *
 	 * Runtime overrides are checked before the configured resolver, including its
 	 * built-in fallback. Removing the override restores that resolver unchanged.
+	 *
+	 * Cached reports are invalidated when the override replaces another adapter,
+	 * like {@link replaceConfiguredProviders}. A provider gaining its first
+	 * adapter keeps them: an extension registers on every startup, and the
+	 * persisted reports were written by another process with that same
+	 * registration, under the same cache version.
 	 */
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void {
+		const before =
+			this.#runtimeUsageProviderOverrides.get(provider)?.provider ??
+			this.#configuredUsageProviders.get(provider) ??
+			this.#deps.usageProviders(provider);
 		this.#runtimeUsageProviderOverrides.set(provider, {
 			provider: usageProvider,
 			apiKey,
 		});
-		this.#deps.cache.invalidateForProvider(provider);
+		if (before !== undefined && before !== usageProvider) this.#deps.cache.invalidateForProvider(provider);
 	}
 	/** Carry runtime and configured registrations over from the service this one replaces (store swap). */
 	adoptRegistrations(previous: UsageService): void {
 		this.#runtimeUsageProviderOverrides = previous.#runtimeUsageProviderOverrides;
 		this.#configuredUsageProviders = previous.#configuredUsageProviders;
+		this.#refreshIntervalMs = previous.#refreshIntervalMs;
+	}
+
+	setRefreshInterval(intervalMs: number | null): void {
+		this.#refreshIntervalMs = intervalMs;
 	}
 
 	/**
@@ -223,6 +279,7 @@ export class UsageService implements UsageApi {
 			email: next.email ?? entry.credential.email,
 			enterpriseUrl: next.enterpriseUrl ?? entry.credential.enterpriseUrl,
 			apiEndpoint: next.apiEndpoint ?? entry.credential.apiEndpoint,
+			kiroProfileArn: next.kiroProfileArn ?? entry.credential.kiroProfileArn,
 			orgId: next.orgId,
 			orgName: next.orgName,
 			region: next.region,
@@ -231,8 +288,75 @@ export class UsageService implements UsageApi {
 		});
 	}
 
+	/**
+	 * Copy a report's account billing mode (`metadata.tokenBasedBilling`) onto
+	 * the stored OAuth row, so request keys built from it carry the mode. Writes
+	 * only when the mode changes. A report without the flag leaves a recorded
+	 * mode alone: GitHub omitting it says nothing, so it never clears a `true`.
+	 * Env and API-key Copilot tokens have no row; their mode is remembered for
+	 * this process instead.
+	 */
+	#recordBillingMode(provider: Provider, credential: UsageCredential, report: UsageReport): void {
+		const tokenBasedBilling = report.metadata?.tokenBasedBilling;
+		if (typeof tokenBasedBilling !== "boolean") return;
+		const token = credential.type === "oauth" ? credential.accessToken : credential.apiKey;
+		if (provider === "github-copilot" && token) {
+			rememberCopilotTokenBilling(parseGitHubCopilotApiKey(token).accessToken, tokenBasedBilling);
+		}
+		if (credential.type !== "oauth") return;
+		const credentialId = this.#deps.pool.findIdForUsageCredential(provider, credential);
+		if (credentialId === undefined) return;
+		const entry = this.#deps.pool.entries(provider).find(candidate => candidate.id === credentialId);
+		if (entry?.credential.type !== "oauth" || entry.credential.tokenBasedBilling === tokenBasedBilling) return;
+		this.#deps.pool.replaceById(provider, credentialId, { ...entry.credential, tokenBasedBilling });
+	}
+
+	/**
+	 * Learn a GitHub Copilot request key's unknown billing mode in the background,
+	 * once per token per process. Logins from before the mode was recorded and raw
+	 * `COPILOT_GITHUB_TOKEN`s otherwise keep the premium-request estimate until a
+	 * quota fetch happens to run, which a lone login in print/RPC/SDK runs never
+	 * triggers. A stored login's row keeps the result. Never fails: a failed probe
+	 * leaves the mode unknown. GitHub Enterprise logins are probed on their own
+	 * API host (as the usage provider does), never on public github.com.
+	 */
+	learnCopilotBillingMode(provider: string, resolved: { apiKey: string; credentialId?: number }): Promise<void> {
+		if (provider !== "github-copilot") return Promise.resolve();
+		const apiKey = parseGitHubCopilotApiKey(resolved.apiKey);
+		if (!apiKey.accessToken || resolveCopilotTokenBilling(apiKey) !== undefined) return Promise.resolve();
+		const probeKey = Bun.hash(apiKey.accessToken).toString(36);
+		const existing = this.#billingModeProbes.get(probeKey);
+		if (existing) return existing;
+		const { credentialId } = resolved;
+		const probe = (async () => {
+			const signal = AbortSignal.timeout(this.requestTimeoutMs);
+			const { tokenBasedBilling } = await discoverGitHubCopilotAccount(
+				apiKey.accessToken,
+				this.fetch,
+				signal,
+				githubApiBaseUrlFor(apiKey.enterpriseUrl),
+			);
+			if (tokenBasedBilling === undefined || credentialId === undefined) return;
+			const entry = this.#deps.pool.entries(provider).find(candidate => candidate.id === credentialId);
+			// The row may have been re-logged into another account while the probe ran.
+			if (
+				entry?.credential.type !== "oauth" ||
+				entry.credential.access !== apiKey.accessToken ||
+				entry.credential.tokenBasedBilling !== undefined
+			) {
+				return;
+			}
+			this.#deps.pool.replaceById(provider, credentialId, { ...entry.credential, tokenBasedBilling });
+		})().catch(error => this.logger.debug("Copilot billing mode probe failed", { error: String(error) }));
+		this.#billingModeProbes.set(probeKey, probe);
+		return probe;
+	}
+
 	/** Probe a provider endpoint, refreshing near-expiry OAuth tokens when possible. */
-	async #fetchUsageUncached(request: UsageRequestDescriptor, timeoutMs?: number): Promise<UsageReport | null> {
+	async #fetchUsageUncached(
+		request: UsageRequestDescriptor,
+		timeoutMs?: number,
+	): Promise<UsageReport | 401 | 403 | null> {
 		const providerImpl = this.providerFor(request.provider);
 		if (!providerImpl) return null;
 
@@ -249,7 +373,7 @@ export class UsageService implements UsageApi {
 		if (
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
-			Date.now() + OAUTH_REFRESH_SKEW_MS >= request.credential.expiresAt
+			Date.now() + oauthRefreshSkewMs(request.provider) >= request.credential.expiresAt
 		) {
 			const refreshableCredential = buildRefreshableOauthCredential(request.credential);
 			if (refreshableCredential) {
@@ -280,7 +404,7 @@ export class UsageService implements UsageApi {
 					};
 				} catch (error) {
 					const errorMsg = String(error);
-					if (request.credential.expiresAt <= Date.now() && AIError.isDefinitiveOAuthFailure(errorMsg)) {
+					if (request.credential.expiresAt <= Date.now() && AIError.isDefinitiveOAuthFailure(error)) {
 						// The current access token is unusable, so don't replay an
 						// old usage report after its rotating refresh token is revoked.
 						// This changes cache state only; usage polling remains
@@ -310,6 +434,7 @@ export class UsageService implements UsageApi {
 			const report = await providerImpl.fetchUsage(params, {
 				fetch: this.fetch,
 				logger: this.logger,
+				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
 			});
 			// Attribute the report to the credential's organization. The orgId and
@@ -330,8 +455,13 @@ export class UsageService implements UsageApi {
 					};
 				}
 			}
+			if (report) this.#recordBillingMode(request.provider, params.credential, report);
 			return report;
 		} catch (error) {
+			logger.debug("AuthStorage usage fetch failed", {
+				provider: request.provider,
+				error: String(error),
+			});
 			if (error instanceof AIError.ProviderHttpError && (error.status === 401 || error.status === 403)) {
 				// Definitive auth failure (revoked key, lapsed subscription): purge
 				// the last-good report so #fetchUsageCached's failure branch can't
@@ -341,13 +471,44 @@ export class UsageService implements UsageApi {
 					value: null,
 					expiresAt: 0,
 				});
+				return error.status;
 			}
-			logger.debug("AuthStorage usage fetch failed", {
-				provider: request.provider,
-				error: String(error),
-			});
 			return null;
 		}
+	}
+
+	/**
+	 * Hold every account on the endpoint for the provider's failure backoff, or the server's
+	 * `Retry-After` when longer. The hold lives in the shared cache, so other sessions stop probing too.
+	 */
+	#recordRateLimit(request: UsageRequestDescriptor, retryAfter: string | null): void {
+		const key = this.#deps.cache.throttleKey(request);
+		const now = Date.now();
+		const seconds = Number(retryAfter ?? Number.NaN);
+		const headerUntil = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retryAfter ?? "");
+		const expiresAt = Math.max(
+			now + (this.providerFor(request.provider)?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS),
+			Number.isFinite(headerUntil) ? headerUntil : 0,
+			this.#deps.cache.get<null>(key)?.expiresAt ?? 0,
+		);
+		this.#deps.cache.set(key, { value: null, expiresAt });
+	}
+
+	/**
+	 * Polling off: whether this read may still reach the endpoint. It may once per report key after
+	 * each cache refresh epoch bump (user refresh, confirmed reset, adapter swap), when a probe is
+	 * already in flight, and when the last report holds an exhausted window whose reset has passed —
+	 * that report would keep blocking the account, which gets no fresher headers while blocked.
+	 */
+	#offProbeDue(provider: Provider, cacheKey: string, lastGood: UsageReport | null, now: number): boolean {
+		if (this.#usageRequestInFlight.has(cacheKey)) return true;
+		if (lastGood?.limits.some(limit => isUsageLimitExhausted(limit) && (limit.window?.resetsAt ?? now) < now)) {
+			return true;
+		}
+		const epoch = this.#deps.cache.refreshEpoch(provider);
+		if ((this.#offProbedEpochs.get(cacheKey) ?? 0) >= epoch) return false;
+		this.#offProbedEpochs.set(cacheKey, epoch);
+		return true;
 	}
 
 	/** Cache a credential report with jitter and failure cooldown. */
@@ -358,15 +519,29 @@ export class UsageService implements UsageApi {
 		const timeoutMs = options.timeoutMs;
 		const cacheKey = this.#deps.cache.reportKey(request);
 		const failureKey = this.#deps.cache.failureKey(cacheKey);
+		if (request.credentialId !== undefined) {
+			this.#rowFailureKeys.set(`${request.provider}:${request.credentialId}`, failureKey);
+		}
 		const now = Date.now();
 		const cached = this.#deps.cache.get<UsageReport | null>(cacheKey);
-		// Fresh cache hit: return whatever's there (success or null fallback).
-		if (cached && cached.expiresAt > now) {
+		// Fresh cache hit: return whatever's there (success or null fallback). An entry
+		// written under a longer interval than the current one counts as stale.
+		const interval = this.#refreshIntervalMs;
+		if (cached && cached.expiresAt > now && (interval === null || cached.expiresAt - now <= interval)) {
 			return cached.value;
 		}
 
-		const failure = this.#deps.cache.get<null>(failureKey);
+		if (interval === null) {
+			const lastGood = this.#deps.cache.lastGood(cacheKey);
+			if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) return lastGood;
+		}
+
+		const failure = this.#deps.cache.get<number | null>(failureKey);
 		if (failure && failure.expiresAt > now) {
+			return this.#deps.cache.lastGood(cacheKey);
+		}
+		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+		if (throttle && throttle.expiresAt > now) {
 			return this.#deps.cache.lastGood(cacheKey);
 		}
 
@@ -384,23 +559,25 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
-			const report = await this.#fetchUsageUncached(request, timeoutMs);
+			const result = await this.#fetchUsageUncached(request, timeoutMs);
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
 			const invalidated = usageCacheEpoch !== this.#deps.cache.epoch;
-			if (report !== null) {
+			if (result !== null && typeof result !== "number") {
+				const report = result;
 				if (invalidated) return report;
 				this.#deps.blocks.reconcileRequest(request, report);
-				const ttlJitter = USAGE_REPORT_TTL_MS * (Math.random() * 0.5 - 0.25);
 				// Success: stagger per-credential cache expiry so all accounts don't
 				// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 				// per source IP regardless of account, and synchronized 5-credential
-				// fan-out trips 429s every cycle. With ±25% jitter on TTL the refresh
-				// times decorrelate within a few cycles.
+				// fan-out trips 429s every cycle. Expiry falls in the last quarter
+				// before the interval, so refresh times decorrelate within a few cycles
+				// and a poller on that interval always finds the report stale.
+				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
 				this.#deps.cache.set(cacheKey, {
 					value: report,
-					expiresAt: Date.now() + USAGE_REPORT_TTL_MS + ttlJitter,
+					expiresAt: Date.now() + ttlMs * (1 - Math.random() * 0.25),
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -420,7 +597,9 @@ export class UsageService implements UsageApi {
 			// A confirmed reset is the exception: the old failure cannot suppress
 			// the first post-reset probe.
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
-				this.#deps.cache.set(failureKey, { value: null, expiresAt: coolDown });
+				// The cooldown owns its reason. A subsequent process can explain a cached
+				// rejection without resolving the stored reference again for display.
+				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
 			}
 			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
@@ -639,11 +818,30 @@ export class UsageService implements UsageApi {
 				}
 				if (!apiKey) continue;
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+				// Attribute the probe to the stored row the resolved key belongs
+				// to (literal material or a resolved reference), so a session
+				// pinned to that row can match its report. Runtime, config, and
+				// env keys match no row and stay untagged — the sticky gate
+				// already treats those as unknown attribution.
+				for (const entry of this.#deps.pool.entries(providerId)) {
+					if (entry.credential.type !== "api_key") continue;
+					const storedMaterial = await this.#deps.overrides.resolve(entry.credential.key);
+					if (entry.credential.key === apiKey || storedMaterial === apiKey) {
+						request.credentialId = entry.id;
+						break;
+					}
+				}
 				if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				continue;
 			}
+			// Probe with the key requests send (KeyCascade): a runtime or models.yml
+			// key outranks stored rows, extension keys and env keys, and an
+			// unresolvable one fails closed instead of exposing an ambient env key.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const configKey = this.#deps.overrides.configKey(providerId);
+			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
-			if (entries.length > 0) {
+			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
 					this.#deps.pool.replace(providerId, dedupedEntries);
@@ -651,16 +849,47 @@ export class UsageService implements UsageApi {
 				entries = dedupedEntries;
 			}
 
+			if (runtimeKey || configKey !== undefined || (!oauthTokenEnv && entries.length === 0)) {
+				// A models.yml key belongs to its gateway, not necessarily to the public
+				// provider sharing its id. Only use it with an explicitly registered usage
+				// adapter. Built-in adapters can ignore baseUrl and call a fixed public host.
+				if (
+					configKey !== undefined &&
+					!this.#runtimeUsageProviderOverrides.has(provider) &&
+					!this.#configuredUsageProviders.has(provider)
+				)
+					continue;
+				let apiKey: string | undefined;
+				if (runtimeKey) {
+					apiKey = runtimeKey;
+				} else if (configKey !== undefined) {
+					apiKey = await this.#deps.overrides.resolve(configKey);
+				} else {
+					const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey;
+					const extensionUsageKey = extensionUsageKeyConfig
+						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
+						: undefined;
+					apiKey = extensionUsageKey ?? getEnvApiKey(providerId);
+				}
+				if (!apiKey) continue;
+				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
+				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				requests.push(request);
+				continue;
+			}
+
 			// A declared OAuth bearer env list means usage probes must ignore stored
 			// API keys and borrowed API-key env aliases. Even when an API-key row
 			// exists, fall back to the provider's own OAuth env bearer.
-			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			if (oauthTokenEnv) {
 				let hasUsableStoredOAuthCredential = false;
 				for (const entry of entries) {
 					if (entry.credential.type !== "oauth") continue;
 					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
 					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					// Same stored-row attribution contract as the generic loop
+					// below (e.g. xai-oauth probes take this path).
+					request.credentialId = entry.id;
 					requests.push(request);
 					hasUsableStoredOAuthCredential = true;
 				}
@@ -669,21 +898,6 @@ export class UsageService implements UsageApi {
 					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
 					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				}
-				continue;
-			}
-
-			if (entries.length === 0) {
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey,
-					extensionUsageKey = extensionUsageKeyConfig
-						? await this.#deps.overrides.resolve(extensionUsageKeyConfig)
-						: undefined,
-					envKey = getEnvApiKey(providerId);
-				const apiKey = runtimeKey ?? extensionUsageKey ?? envKey;
-				if (!apiKey) continue;
-				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
-				if (providerImpl.supports && !providerImpl.supports(request)) continue;
-				requests.push(request);
 				continue;
 			}
 
@@ -703,6 +917,7 @@ export class UsageService implements UsageApi {
 					request = oauthUsageRequest(provider, credential, baseUrl);
 				}
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
+				request.credentialId = entry.id;
 				requests.push(request);
 			}
 		}
@@ -821,11 +1036,38 @@ export class UsageService implements UsageApi {
 				);
 				return current;
 			}),
-		);
+		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
 	}
 
-	/** Fetch all providers’ current usage reports, sharing concurrent polls. */
+	/**
+	 * Fetch all providers’ current usage reports, sharing concurrent polls.
+	 * Stored providers without a usage endpoint report what their retry-after
+	 * blocks say ({@link blockUsageReports}).
+	 */
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
+		const reports = await this.#fetchReports(options);
+		const derived = this.#blockReports(reports, options?.provider);
+		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+	}
+
+	/**
+	 * Block-derived reports for stored providers with no usage provider. A
+	 * provider already in `reports` is skipped: a broker derives its own.
+	 */
+	#blockReports(reports: readonly UsageReport[] | null, only: Provider | undefined): UsageReport[] {
+		const reported = new Set(reports?.map(report => report.provider));
+		const nowMs = Date.now();
+		const derived: UsageReport[] = [];
+		for (const provider of this.#deps.pool.providers()) {
+			if ((only !== undefined && provider !== only) || reported.has(provider) || this.providerFor(provider))
+				continue;
+			const blocks = this.#deps.blocks.usageLimitBlocks(provider);
+			derived.push(...blockUsageReports(provider, this.#deps.pool.entries(provider), blocks, nowMs));
+		}
+		return derived;
+	}
+
+	async #fetchReports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
 		// The broker owns its providers' reports; runtime providers registered
 		// only in this process still need local per-credential probes.
 		const storeOverride = this.#deps.store.fetchUsageReports?.bind(this.#deps.store);

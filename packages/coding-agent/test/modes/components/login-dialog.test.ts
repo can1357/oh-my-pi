@@ -1,48 +1,191 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { LoginDialogComponent } from "@oh-my-pi/pi-tui/overlays/login-dialog";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
-import type { TUI } from "@oh-my-pi/pi-tui";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as oauth from "@oh-my-pi/pi-ai/oauth";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { signal } from "@oh-my-pi/pi-tui";
+import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { LoginDialog, LoginDialogState } from "../../../src/ui/overlays/panels/login-dialog";
+import { signInScene } from "../../../src/ui/setup/scenes/sign-in";
+import { fakeHost, sceneContext } from "../../ui/setup/host";
 
-import { cfgTuiHyperlinks } from "@oh-my-pi/pi-coding-agent/modes/settings";
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
-});
-
-afterEach(() => {
-	cfgTuiHyperlinks.clearOverride(settings);
 });
 
 afterAll(() => {
 	resetSettingsForTest();
 });
 
-describe("LoginDialogComponent", () => {
-	it("links every wrapped authorization URL row to the complete URL", () => {
-		cfgTuiHyperlinks.override(settings, "always");
-		const openSpy = spyOn(openModule, "openPath").mockImplementation(() => {});
+describe("login dialog", () => {
+	it("uses a grouped method's sign-in title and keeps its browser link usable", async () => {
+		const opened: string[] = [];
+		const title = "Sign in to Example with your subscription";
+		const providers = spyOn(oauth, "getOAuthProviders").mockReturnValue([
+			{
+				id: "example-subscription",
+				name: title,
+				available: true,
+				loginGroup: { title: "Example", label: "Choose an Example sign-in method", order: 1 },
+			},
+		]);
+		let state: LoginDialogState;
 		try {
-			const tui = { requestRender() {} } as unknown as TUI;
-			const dialog = new LoginDialogComponent(tui, "google-antigravity", () => {}, openModule.openPath);
-			const authorizationUrl =
-				"https://accounts.google.com/o/oauth2/v2/auth?client_id=x&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51121%2Foauth-callback&scope=cloud-platform&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+			state = new LoginDialogState(
+				"example-subscription",
+				() => {},
+				url => opened.push(url),
+			);
+		} finally {
+			providers.mockRestore();
+		}
+		const url = "https://accounts.example.com/authorize?client_id=test";
+		const prompt = "Paste the address from your browser (or the code it shows):";
+		state.showAuth(url);
+		const answer = state.showManualInput(prompt);
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 80,
+			rows: 24,
+			theme: loadThemeSync("dark"),
+			capabilities: { hyperlinks: true },
+		});
+		try {
+			const screen = term.screen().join("\n");
+			expect(screen).toContain(title);
+			expect(screen).not.toContain(`Login to ${title}`);
+			expect(screen).not.toContain("client_id");
+			expect(screen).toContain(prompt);
+			expect(cellGrid(term.rows()).some(row => row.some(cell => cell.link === url))).toBe(true);
+			expect(opened).toEqual([url]);
 
-			dialog.showAuth(authorizationUrl);
-			const linkTarget = `${authorizationUrl}\x07`;
-			const urlRows = dialog
-				.renderContent(40)
-				.filter(line => line.includes(linkTarget) && !Bun.stripANSI(line).includes("click to open"));
+			const pastedAddress = "http://127.0.0.1:3210/oauth2callback?code=example";
+			state.paste(pastedAddress);
+			state.submit();
+			expect(await answer).toBe(pastedAddress);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("opens the authorization URL and links every wrapped URL row to the complete URL", () => {
+		const opened: string[] = [];
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			url => opened.push(url),
+		);
+		const authorizationUrl =
+			"https://accounts.google.com/o/oauth2/v2/auth?client_id=x&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51121%2Foauth-callback&scope=cloud-platform&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+		state.showAuth(authorizationUrl);
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 40,
+			rows: 40,
+			theme: loadThemeSync("dark"),
+			capabilities: { hyperlinks: true },
+		});
+		try {
+			// The URL rows: unframed under the box, linked from their first cell on.
+			const grid = cellGrid(term.rows());
+			const urlRows = grid
+				.filter(row => row[0]?.link === authorizationUrl)
+				.map(row =>
+					row
+						.filter(cell => cell.link === authorizationUrl)
+						.map(cell => cell.ch)
+						.join(""),
+				);
 
 			expect(urlRows.length).toBeGreaterThan(1);
-			expect(urlRows.map(line => Bun.stripANSI(line).trim()).join("")).toBe(authorizationUrl);
-			expect(urlRows.every(line => line.includes(linkTarget))).toBe(true);
-			expect(openSpy).toHaveBeenCalledWith(authorizationUrl);
+			expect(urlRows.map(text => text.trim()).join("")).toBe(authorizationUrl);
+			expect(opened).toEqual([authorizationUrl]);
 		} finally {
-			openSpy.mockRestore();
+			term.dispose();
+		}
+	});
+
+	it("lets a terminal selection of the wrapped URL copy only the URL", () => {
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			() => {},
+		);
+		const authorizationUrl =
+			"https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		state.showAuth(authorizationUrl, undefined, "http://localhost:1455/start");
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 60,
+			rows: 40,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			// A drag from the URL's first character to its last: the rest of the first row, then whole rows,
+			// with each row's trailing blanks dropped and line breaks removed (as browsers do on paste).
+			const screen = term.screen();
+			const top = screen.findIndex(row => row.includes("https://auth.openai.com"));
+			expect(top).not.toBe(-1);
+			let copied = screen[top]!.slice(screen[top]!.indexOf("https://")).trimEnd();
+			for (let row = top + 1; copied.length < authorizationUrl.length && row < screen.length; row++) {
+				copied += screen[row]!.trimEnd();
+			}
+			expect(copied).toBe(authorizationUrl);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("keeps the setup code prompt and input visible when the wrapped URL cannot fit", async () => {
+		const providers = spyOn(oauth, "getOAuthProviders").mockReturnValue([
+			{ id: "openai-codex", name: "ChatGPT subscription", available: true },
+		]);
+		const host = fakeHost();
+		const url = `https://accounts.example.com/authorize?state=${"a".repeat(280)}`;
+		let submitted: string | undefined;
+		const login = spyOn(host.authStorage.oauth, "login").mockImplementation(async (_provider, callbacks) => {
+			callbacks.onAuth({ url });
+			const answer = callbacks.onManualCodeInput!(callbacks.signal);
+			callbacks.onProgress?.("Waiting for the callback");
+			submitted = await answer;
+			return undefined;
+		});
+		const budget = signal(6);
+		const view = signInScene.mount({ ...sceneContext(host, undefined), maxLines: budget });
+		const theme = loadThemeSync("dark");
+		const term = createTestTerminal(() => ({ layer: view.body }), { columns: 48, rows: 24, theme });
+		const focus = () => term.focus(view.focusTarget?.(term.surface.layer()[0]!) ?? null);
+		try {
+			focus();
+			term.press("enter");
+			focus();
+			term.paste("example-code");
+
+			const prompt = "Paste the address from your browser";
+			const compact = term.screen().join("\n");
+			expect(compact).toContain(prompt);
+			expect(compact).toContain("> example-code");
+			expect(compact).toContain(theme.symbols.box.bottomRight);
+			expect(compact).not.toContain("https://accounts.example.com");
+
+			budget.set(14);
+			term.render();
+			const expanded = term.screen();
+			const firstLink = expanded.findIndex(row => row.startsWith("https://accounts.example.com"));
+			expect(firstLink).toBeGreaterThan(0);
+			expect(expanded.slice(firstLink).join("")).toBe(url);
+			expect(expanded.join("\n")).toContain("> example-code");
+			term.press("enter");
+			await Promise.resolve();
+			expect(submitted).toBe("example-code");
+		} finally {
+			term.dispose();
+			view.dispose?.();
+			login.mockRestore();
+			providers.mockRestore();
 		}
 	});
 });

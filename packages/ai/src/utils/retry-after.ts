@@ -3,19 +3,26 @@ import { extractRetryHint } from "@oh-my-pi/pi-utils";
 
 export type HeadersLike = Headers | Record<string, string | undefined> | undefined | null;
 
-/** Extracts retry timing using the provider's catalog-declared timestamp timezone. */
+/** Extracts retry timing using the provider or its upstream's declared timestamp timezone. */
 export function extractProviderRetryHint(
 	provider: string | undefined,
 	message: string | undefined,
+	baseUrl?: string,
 ): number | undefined {
-	const naiveResetTimezoneOffset = provider === undefined ? undefined : retryResetTimezoneOffsetFor(provider);
+	const naiveResetTimezoneOffset = provider === undefined ? undefined : retryResetTimezoneOffsetFor(provider, baseUrl);
 	return extractRetryHint(undefined, message, { naiveResetTimezoneOffset });
 }
 
 const RETRY_AFTER_HINT = "retry-after-ms=";
 
 export function errorMessageText(error: unknown): string {
+	if (error == null) return "";
 	return error instanceof Error ? error.message : JSON.stringify(error);
+}
+
+/** `message` without the hint {@link appendRetryAfterHint} adds at its end. */
+export function stripRetryAfterHint(message: string): string {
+	return message.replace(/ retry-after-ms=\d+(?:\.\d+)?$/, "");
 }
 
 export function appendRetryAfterHint(message: string, headers: HeadersLike): string {

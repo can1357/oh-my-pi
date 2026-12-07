@@ -18,6 +18,10 @@ import { isRecord } from "../utils";
 
 /** Beta enabling preserved-thinking block controls and transformation reports. */
 export const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
+/** Gates `thinking.display: "updates"`. */
+export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
+/** Lets a paused reply carry a resumption token (see `anthropic-resumption.ts`). */
+export const RESUMPTION_BETA = "resumption-2026-10-08";
 
 /** Ephemeral prefix-cache breakpoint marker. */
 export type CacheControlEphemeral = {
@@ -255,11 +259,18 @@ export type ThinkingBlockBinding = {
 	prefix_mismatch_behavior: "drop_block" | "error";
 };
 
+/**
+ * Reasoning display: `summarized` text, `omitted` (empty), or `updates`
+ * (beta {@link THINKING_DISPLAY_UPDATES_BETA}): reasoning empty, progress
+ * updates between tool calls as text.
+ */
+export type ThinkingDisplay = "summarized" | "omitted" | "updates";
+
 export type ThinkingConfigEnabled = {
 	type: "enabled";
 	budget_tokens: number;
 	/** Opus 4.7+ reasoning display mode. */
-	display?: "summarized" | "omitted";
+	display?: ThinkingDisplay;
 	/** Preserved-thinking prefix mismatch policy. */
 	block_binding?: ThinkingBlockBinding;
 };
@@ -269,7 +280,7 @@ export type ThinkingConfigDisabled = { type: "disabled" };
 export type ThinkingConfigAdaptive = {
 	type: "adaptive";
 	/** Opus 4.7+ reasoning display mode. */
-	display?: "summarized" | "omitted";
+	display?: ThinkingDisplay;
 	/** Preserved-thinking prefix mismatch policy. */
 	block_binding?: ThinkingBlockBinding;
 };
@@ -366,6 +377,13 @@ export type MessageCreateParams = {
 	fallback_credit_token?: string;
 	/** Message threads beta: start or continue a server-held conversation. */
 	thread?: ThreadParam;
+	/**
+	 * Resumption beta ({@link RESUMPTION_BETA}): `{type: "enabled"}` opts a reply
+	 * into resumption tokens; with `token`, the request continues that paused reply.
+	 */
+	resumption?: { type: "enabled"; token?: string };
+	/** Cache-diagnosis beta (`cache-diagnosis-2026-04-07`): the response this request follows. */
+	diagnostics?: { previous_message_id: string | null };
 };
 
 export type MessageCreateParamsStreaming = MessageCreateParams & { stream: true };
@@ -378,6 +396,7 @@ export type StopReason =
 	| "stop_sequence"
 	| "tool_use"
 	| "pause_turn"
+	| "server_timeout"
 	| "refusal"
 	| "sensitive"
 	| "model_context_window_exceeded"
@@ -411,6 +430,11 @@ export type UsageIteration = {
 	cache_creation_input_tokens?: number | null;
 };
 
+export type OutputTokensDetails = {
+	thinking_tokens?: number | null;
+	reasoning_tokens?: number | null;
+};
+
 export type Usage = {
 	input_tokens?: number | null;
 	output_tokens?: number | null;
@@ -418,6 +442,7 @@ export type Usage = {
 	cache_creation_input_tokens?: number | null;
 	cache_creation?: CacheCreation | null;
 	server_tool_use?: ServerToolUsage | null;
+	output_tokens_details?: OutputTokensDetails | null;
 	iterations?: UsageIteration[] | null;
 };
 
@@ -484,6 +509,8 @@ export type StopDetails = {
 	explanation?: string | null;
 	fallback_credit_token?: string | null;
 	fallback_has_prefill_claim?: boolean | null;
+	/** Resumption beta: `available` carries the token that continues this paused reply. */
+	resumption?: { type: string; token?: string | null } | null;
 };
 
 export type MessageDelta = {
@@ -498,8 +525,19 @@ export type RawContentBlockStartEvent = {
 	index: number;
 	content_block: ResponseContentBlock;
 };
-export type RawContentBlockDeltaEvent = { type: "content_block_delta"; index: number; delta: ContentBlockDelta };
-export type RawContentBlockStopEvent = { type: "content_block_stop"; index: number };
+export type RawContentBlockDeltaEvent = {
+	type: "content_block_delta";
+	index: number;
+	delta: ContentBlockDelta;
+	/** Resumption beta: a resumed reply re-sends content the paused reply already delivered. */
+	replayed?: boolean;
+};
+export type RawContentBlockStopEvent = {
+	type: "content_block_stop";
+	index: number;
+	/** Resumption beta: the pause cut this block; a resumed reply continues it. */
+	incomplete?: boolean;
+};
 export type RawMessageDeltaEvent = {
 	type: "message_delta";
 	delta: MessageDelta;
@@ -515,3 +553,6 @@ export type RawMessageStreamEvent =
 	| RawContentBlockStopEvent
 	| RawMessageDeltaEvent
 	| RawMessageStopEvent;
+export type RawMessagePingEvent = { type: "ping" };
+/** Every event a Messages SSE stream carries. */
+export type AnthropicStreamEvent = RawMessageStreamEvent | RawMessagePingEvent;

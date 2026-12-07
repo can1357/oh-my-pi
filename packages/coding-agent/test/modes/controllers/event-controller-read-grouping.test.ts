@@ -1,269 +1,283 @@
 /**
- * Read-group accretion across assistant completions.
- *
- * Reasoning models (and codex-style providers) frequently emit one `read` per
- * completion as `[thinking?, toolCall]` rather than batching parallel calls.
- * The transcript should still collapse an uninterrupted run of those reads into
- * a single {@link ReadToolGroupComponent}; a completion that renders visible
- * content (non-empty text/thinking) is the only thing that breaks the run, so a
- * fresh group starts after it.
- *
- * Regression: every completion used to reset the active group at `message_start`,
- * so consecutive single-read completions never grouped (each rendered as its own
- * one-entry block).
+ * Read-group accretion across assistant completions: reasoning models emit one `read` per completion
+ * (`[thinking?, toolCall]`), and an uninterrupted run of those still collapses into one read group.
+ * Only a completion rendering visible content (non-empty text/thinking) breaks the run.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type Component, Image, ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
+import {
+	cfgDisplayShowTokenUsage,
+	cfgTerminalShowImages,
+	cfgTuiMaxInlineImageRows,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { AssistantView, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import { isSettled } from "@oh-my-pi/pi-tui";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TSP_KINDS } from "@oh-my-pi/pi-wire";
+import { initTheme } from "../../../src/ui/theme/service";
+import { followInlineImageLimits } from "../../../src/ui/transcript/messages/image";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { nativeShell } from "../../helpers/native-shell";
+import { assistantMessage, feed, zeroUsage } from "../../helpers/tcodingagen17";
+import { blockText } from "../../helpers/transcript-text";
 
-import { cfgDisplayShowTokenUsage, cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
-beforeAll(async () => {
-	await initTheme(false, undefined, undefined, "dark", "light");
-});
-
-const originalImageProtocol = TERMINAL.imageProtocol;
-
+beforeAll(() => initTheme());
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 });
-
 afterEach(() => {
 	resetSettingsForTest();
-	setTerminalImageProtocol(originalImageProtocol);
 	vi.restoreAllMocks();
 });
 
 type Block = AssistantMessage["content"][number];
 
-function read(path: string): Block {
-	return { type: "toolCall", id: `read-${path}`, name: "read", arguments: { path } } as Block;
-}
-
-function toolCall(name: string, id: string, args: Record<string, unknown>): Block {
-	return { type: "toolCall", id, name, arguments: args } as Block;
-}
-
-function thinking(text: string): Block {
-	return { type: "thinking", thinking: text } as Block;
-}
-
-function assistantMessage(content: Block[]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
+const toolCall = (name: string, id: string, args: Record<string, unknown>): Block => ({
+	type: "toolCall",
+	id,
+	name,
+	arguments: args,
+});
+const read = (path: string) => toolCall("read", `read-${path}`, { path });
+const thinking = (text: string): Block => ({ type: "thinking", thinking: text });
+const codex = (content: Block[]) =>
+	assistantMessage(content, {
 		api: "openai-codex-responses",
 		provider: "openai-codex",
 		model: "gpt-5.5",
 		stopReason: "toolUse",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
+	});
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const image: ImageContent = { type: "image", data: PNG, mimeType: "image/png" };
+
+function setup() {
+	const ctx = createInteractiveModeContext();
+	const controller = new EventController(ctx);
+	const entries = () => ctx.shell.transcript.blocks().map(block => ctx.transcriptEntry(block));
+	return {
+		ctx,
+		controller,
+		/** One completion: message_start then a single full message_update (plus message_end when `end`). */
+		stream: (content: Block[], end = false, message = codex(content)) =>
+			feed(
+				controller,
+				{ type: "message_start", message },
+				{ type: "message_update", message },
+				...(end ? [{ type: "message_end", message }] : []),
+			),
+		readGroups: (): PendingTool[] =>
+			entries().flatMap(entry => (entry?.kind === "tool" && entry.tool.group ? [entry.tool] : [])),
+		assistants: (): AssistantView[] => entries().flatMap(entry => (entry?.kind === "assistant" ? [entry.view] : [])),
+		/** Blocks drawing the usage of a {@link usageTurn} (1234 in → `1.2K`). */
+		usageBlocks: () => ctx.shell.transcript.blocks().filter(block => blockText(block).includes("1.2K")),
 	};
 }
 
-function createFixture() {
-	const ctx = createInteractiveModeContext();
-	return { controller: new EventController(ctx), chatContainer: ctx.chatContainer };
-}
+const header = (group: PendingTool | undefined) =>
+	blockText(group!.block)
+		.split("\n")
+		.find(line => line.trim() !== "") ?? "";
 
-/** Drive one assistant completion: message_start then a single full message_update. */
-async function streamCompletion(controller: EventController, content: Block[]): Promise<void> {
-	const message = assistantMessage(content);
-	await controller.handleEvent({ type: "message_start", message } as AgentSessionEvent);
-	await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
-}
-
-function readGroups(chatContainer: TranscriptContainer): ReadToolGroupComponent[] {
-	return chatContainer.children.filter((c): c is ReadToolGroupComponent => c instanceof ReadToolGroupComponent);
-}
-
-function header(group: ReadToolGroupComponent): string {
-	return Bun.stripANSI(group.render(120).join("\n")).split("\n")[0] ?? "";
-}
-
-function hasImageComponent(component: Component): boolean {
-	if (component instanceof Image) return true;
-	if (!("children" in component) || !Array.isArray(component.children)) return false;
-	return component.children.some(child => hasImageComponent(child));
+/** A completed turn with token usage shown. */
+async function usageTurn(content: Block[]) {
+	cfgDisplayShowTokenUsage.set(settings, true);
+	const fixture = setup();
+	const message = codex(content);
+	message.usage = { ...zeroUsage, input: 1234, output: 7, totalTokens: 1241 };
+	await fixture.stream(content, true, message);
+	return fixture;
 }
 
 describe("EventController read-group accretion", () => {
-	it("collapses a run of single-read completions into one group (mixed/empty thinking)", async () => {
-		const { controller, chatContainer } = createFixture();
+	it("collapses single-read completions with empty/absent thinking into one group; visible reasoning starts a new one", async () => {
+		const { stream, readGroups } = setup();
+		await stream([thinking("Considering performance optimizations"), read("a.ts:180-250")]);
+		await stream([thinking(""), read("b.ts:1-120")]);
+		await stream([read("c.ts:1-220")]);
+		await stream([thinking("Now let me check the other files"), read("d.ts:1-40")]);
+		await stream([read("e.ts:1-40")]);
 
-		// Mirrors the reported session: first read carries reasoning, the rest have
-		// empty or absent thinking. None of them should break the run. Distinct files
-		// keep one aggregated row per read so the count reflects the run size.
-		await streamCompletion(controller, [thinking("Considering performance optimizations"), read("a.ts:180-250")]);
-		await streamCompletion(controller, [thinking(""), read("b.ts:1-120")]);
-		await streamCompletion(controller, [read("c.ts:1-220")]);
-		await streamCompletion(controller, [read("d.ts:450-535")]);
-
-		const groups = readGroups(chatContainer);
-		expect(groups.length).toBe(1);
-		expect(header(groups[0]!)).toContain("Read (4)");
+		const groups = readGroups();
+		expect(groups).toHaveLength(2);
+		expect(header(groups[0])).toContain("Read (3)");
+		expect(header(groups[1])).toContain("Read (2)");
 	});
 
 	it("nests a read-only completion's usage inside the active group", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
-		const { controller, chatContainer } = createFixture();
-		const message = assistantMessage([thinking("Reviewing the target"), read("usage.ts:1-50")]);
-		message.usage = {
-			input: 1234,
-			output: 7,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 1241,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		message.timestamp = new Date(2026, 0, 2, 3, 4, 5).getTime();
-
-		await controller.handleEvent({ type: "message_start", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_end", message } as AgentSessionEvent);
-
-		const [group] = readGroups(chatContainer);
-		expect(group).toBeDefined();
-		const usageBlocks = chatContainer.children.filter(component =>
-			Bun.stripANSI(component.render(120).join("\n")).includes("2026-01-02 03:04:05"),
-		);
-		expect(usageBlocks).toEqual([group!]);
+		const { readGroups, usageBlocks } = await usageTurn([thinking("Reviewing the target"), read("usage.ts:1-50")]);
+		expect(usageBlocks()).toEqual([readGroups()[0]!.block]);
 	});
 
 	it("keeps usage standalone when visible content follows a read", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
-		const { controller, chatContainer } = createFixture();
-		const message = assistantMessage([read("usage.ts:1-50"), thinking("Read complete")]);
-		message.usage = {
-			input: 1234,
-			output: 7,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 1241,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		message.timestamp = new Date(2026, 0, 2, 3, 4, 5).getTime();
-
-		await controller.handleEvent({ type: "message_start", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_end", message } as AgentSessionEvent);
-
-		const [group] = readGroups(chatContainer);
-		expect(group).toBeDefined();
-		const usageBlocks = chatContainer.children.filter(component =>
-			Bun.stripANSI(component.render(120).join("\n")).includes("2026-01-02 03:04:05"),
-		);
-		expect(usageBlocks).toHaveLength(1);
-		expect(usageBlocks[0]).not.toBe(group!);
+		const { readGroups, usageBlocks } = await usageTurn([read("usage.ts:1-50"), thinking("Read complete")]);
+		const usage = usageBlocks();
+		expect(usage).toHaveLength(1);
+		expect(usage[0]).not.toBe(readGroups()[0]!.block);
 	});
 
 	it("starts a fresh group after standalone usage for a mixed-tool turn ending in read", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
-		const { controller, chatContainer } = createFixture();
-		const message = assistantMessage([toolCall("bash", "bash-mixed", { command: "true" }), read("first.ts:1-50")]);
-		message.usage = {
-			input: 1234,
-			output: 7,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 1241,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		message.timestamp = new Date(2026, 0, 2, 3, 4, 5).getTime();
-
-		await controller.handleEvent({ type: "message_start", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_update", message } as AgentSessionEvent);
-		await controller.handleEvent({ type: "message_end", message } as AgentSessionEvent);
-		await streamCompletion(controller, [read("second.ts:1-50")]);
-
-		const groups = readGroups(chatContainer);
-		expect(groups).toHaveLength(2);
-		const firstGroupIndex = chatContainer.children.indexOf(groups[0]!);
-		const usageIndex = chatContainer.children.findIndex(component =>
-			Bun.stripANSI(component.render(120).join("\n")).includes("2026-01-02 03:04:05"),
-		);
-		const secondGroupIndex = chatContainer.children.indexOf(groups[1]!);
-		expect(firstGroupIndex).toBeLessThan(usageIndex);
-		expect(usageIndex).toBeLessThan(secondGroupIndex);
-	});
-
-	it("starts a new group after a completion that renders visible reasoning", async () => {
-		const { controller, chatContainer } = createFixture();
-
-		await streamCompletion(controller, [read("a.ts:1-50")]);
-		await streamCompletion(controller, [read("b.ts:1-50")]);
-		// Visible reasoning is a separator: the next reads form a distinct group.
-		await streamCompletion(controller, [thinking("Now let me check the other files"), read("c.ts:1-40")]);
-		await streamCompletion(controller, [read("d.ts:1-40")]);
-
-		const groups = readGroups(chatContainer);
-		expect(groups.length).toBe(2);
-		expect(header(groups[0]!)).toContain("Read (2)");
-		expect(header(groups[1]!)).toContain("Read (2)");
+		const fixture = await usageTurn([toolCall("bash", "bash-mixed", { command: "true" }), read("first.ts:1-50")]);
+		await fixture.stream([read("second.ts:1-50")]);
+		const [first, second] = fixture.readGroups();
+		const blocks = fixture.ctx.shell.transcript.blocks();
+		expect(fixture.readGroups()).toHaveLength(2);
+		const order = [first!.block, fixture.usageBlocks()[0]!, second!.block].map(block => blocks.indexOf(block));
+		expect(order).toEqual([...order].sort((a, b) => a - b));
 	});
 
 	it("keeps the active group repaintable until it is finalized", async () => {
-		const { controller, chatContainer } = createFixture();
-
-		await streamCompletion(controller, [read("a.ts:1-50")]);
-		const [group] = readGroups(chatContainer);
-		// While it is the active run the block must stay in the live region so its
-		// header can re-layout from `Read <path>` to `Read (N)` on risk terminals.
-		expect(group!.isTranscriptBlockFinalized()).toBe(false);
-
-		// Settle the read so the group has no in-flight result. A finalized group
-		// only commits to native scrollback once its pending entries resolve, so an
-		// unsettled read would keep it live even after the run breaks.
-		group!.updateResult({ content: [{ type: "text", text: "x" }], isError: false }, false, "read-a.ts:1-50");
-		expect(group!.isTranscriptBlockFinalized()).toBe(false);
-
-		// A visible-reasoning completion breaks the run and finalizes the prior group.
-		await streamCompletion(controller, [thinking("done exploring"), read("b.ts:1-50")]);
-		expect(group!.isTranscriptBlockFinalized()).toBe(true);
+		const { controller, stream, readGroups } = setup();
+		await stream([read("a.ts:1-50")]);
+		const [group] = readGroups();
+		// The active run stays live so its header can re-layout from `Read <path>` to `Read (N)`.
+		expect(isSettled(group!.block.node)).toBe(false);
+		// Settled reads alone do not commit it: only a finalized group with no in-flight results does.
+		await feed(controller, {
+			type: "tool_execution_end",
+			toolCallId: "read-a.ts:1-50",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "x" }], isError: false },
+			isError: false,
+		});
+		expect(isSettled(group!.block.node)).toBe(false);
+		await stream([thinking("done exploring"), read("b.ts:1-50")]);
+		expect(isSettled(group!.block.node)).toBe(true);
 	});
 
-	it("retains live read images while hidden so the visibility toggle can reveal them", async () => {
-		cfgTerminalShowImages.override(Settings.instance, false);
-		setTerminalImageProtocol(ImageProtocol.Sixel);
-		const { controller, chatContainer } = createFixture();
-		const toolCall = read("hidden.png");
-		await streamCompletion(controller, [toolCall]);
-		const image: ImageContent = {
-			type: "image",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
-			mimeType: "image/png",
-		};
+	it("sends the same deduplicated read gallery live and on replay, its files as chips, else previews by path", async () => {
+		const picture = "/tmp/grouped picture.png";
+		const pdf = "/tmp/grouped document.pdf";
+		const reads: readonly Pick<ToolResultMessage, "toolCallId" | "content" | "details">[] = [
+			{ toolCallId: "first", content: [image], details: { mediaPath: picture } },
+			{ toolCallId: "second", content: [image], details: { mediaPath: picture } },
+			{ toolCallId: "pdf", content: [{ type: "text", text: "Extracted page" }], details: { mediaPath: pdf } },
+			{ toolCallId: "blob", content: [image], details: {} },
+		];
+		const results = reads.map((result): ToolResultMessage => ({
+			role: "toolResult",
+			toolName: "read",
+			isError: false,
+			timestamp: 2,
+			...result,
+		}));
+		const content = results.map(result => toolCall("read", result.toolCallId, { path: `${result.toolCallId}.bin` }));
+		const env = staticEnvironment(currentTheme());
+		const gallery = (fixture: { assistants(): AssistantView[] }) =>
+			fixture
+				.assistants()[0]!
+				.block.native()
+				.flatMap(node => node.children().filter(child => child.key() === "reads"))
+				.map(child => describeTree(child, env));
+		const blob = expect.any(String);
+		// One tile per file, however often it was read; a nameless image is "Image" and opens nothing.
+		const tile = (key: string, alt: string, file?: string) => ({
+			k: "image",
+			key,
+			p: {
+				role: "omp.reads.image",
+				blob,
+				w: 1,
+				h: 1,
+				alt,
+				...(file ? { href: Bun.pathToFileURL(file).href, actions: { menu: ["open"] } } : {}),
+				hovercard: {
+					k: "col",
+					p: { role: "omp.reads.peek" },
+					c: [
+						{ k: "image", p: { blob, w: 1, h: 1, alt } },
+						{ k: "text", p: { text: file ?? alt, truncate: "middle" } },
+					],
+				},
+			},
+			c: [{ k: "text", key: "name", p: { text: alt, truncate: "middle" } }],
+		});
+		const galleryTree = (files?: object) => ({
+			k: "col",
+			key: "reads",
+			p: { role: "omp.reads", gap: "sm" },
+			c: [
+				{
+					k: "row",
+					key: "images",
+					p: { role: "omp.reads.images", wrap: true },
+					c: [tile("first:0", "grouped picture.png", picture), tile("blob:0", "Image")],
+				},
+				...(files
+					? [{ k: "row", key: "files", p: { role: "omp.reads.files", gap: "sm", wrap: true }, c: [files] }]
+					: []),
+			],
+		});
+		const hosts = [
+			{
+				kinds: TSP_KINDS,
+				shown: galleryTree({ k: "attachment", key: "pdf", p: { name: "grouped document.pdf", path: pdf } }),
+			},
+			{
+				kinds: TSP_KINDS.filter(kind => kind !== "attachment"),
+				shown: galleryTree({ k: "media", key: "pdf", p: { path: pdf, max: { h: "10lines" } } }),
+			},
+			{ kinds: TSP_KINDS.filter(kind => kind !== "attachment" && kind !== "media"), shown: galleryTree() },
+		];
 
-		await controller.handleEvent({
+		cfgTuiMaxInlineImageRows.override(settings, 10);
+		const stopSizing = followInlineImageLimits(() => 50);
+		try {
+			for (const { kinds, shown } of hosts) {
+				const live = setup();
+				await using _host = await nativeShell(live.ctx.shell, { kinds });
+				await live.stream(content);
+				for (const result of results) {
+					await feed(live.controller, {
+						type: "tool_execution_end",
+						toolCallId: result.toolCallId,
+						toolName: "read",
+						result,
+						isError: false,
+					});
+				}
+
+				const rebuilt = setup();
+				try {
+					new UiHelpers(rebuilt.ctx).renderSessionContext({
+						messages: [codex(content), ...results],
+						thinkingLevel: "off",
+						serviceTier: undefined,
+						models: {},
+						injectedTtsrRules: [],
+						mode: "none",
+					});
+					const liveTree = gallery(live);
+					expect(gallery(rebuilt)).toEqual(liveTree);
+					expect(liveTree).toEqual([shown]);
+				} finally {
+					rebuilt.ctx.shell.transcript.clear();
+					rebuilt.ctx.shell.surface.dispose();
+				}
+			}
+		} finally {
+			stopSizing();
+		}
+	});
+
+	it("keeps live read images on the reply that issued the read, shown or not", async () => {
+		cfgTerminalShowImages.override(Settings.instance, false);
+		const { controller, stream, assistants } = setup();
+		const id = "read-hidden.png";
+		await stream([read("hidden.png")]);
+		await feed(controller, {
 			type: "tool_execution_end",
-			toolCallId: toolCall.type === "toolCall" ? toolCall.id : "",
+			toolCallId: id,
 			toolName: "read",
 			result: { content: [image], isError: false },
 			isError: false,
-		} as AgentSessionEvent);
-
-		const assistant = chatContainer.children.find(
-			(child): child is AssistantMessageComponent => child instanceof AssistantMessageComponent,
-		);
-		expect(assistant).toBeDefined();
-		expect(hasImageComponent(assistant!)).toBe(false);
-		assistant?.setImagesVisible(true);
-		expect(hasImageComponent(assistant!)).toBe(true);
+		});
+		// The reply holds the image whatever the visibility; the display flag decides whether it draws.
+		expect(assistants()[0]!.toolResultMedia.peek().get(id)?.images).toEqual([image]);
 	});
 });

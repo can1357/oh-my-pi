@@ -13,14 +13,14 @@ Rust client for the omp RPC protocol: JSON lines over the stdio of `omp --mode r
    - shut down with `close` (or by dropping the client)
 
    Every other frame reaches you through the event receiver as an `Event`.
+- `src/launch.rs` holds `LaunchOptions`: typed `omp --mode rpc` startup flags (`session_id`, `model`, …) that `process()` turns into the command for `Client::spawn`.
 
 ```rust
-use std::process::Command as Process;
 use omp_rpc::*;
 
-let mut process = Process::new("omp");
-process.args(["--mode", "rpc", "--no-session"]);
-let (client, events) = Client::spawn(process, ClientOptions::default())?; // waits for `ready`, negotiates v2
+// Opens the session with this id, or starts one under it; `process()` builds `omp --mode rpc ...`.
+let options = LaunchOptions { session_id: Some(host_id), ..LaunchOptions::default() };
+let (client, events) = Client::spawn(options.process(), ClientOptions::default())?; // waits for `ready`, negotiates v2
 let state = client.call(&GetStateCommand {})?;
 let turn = client.prompt_and_wait(
     &PromptCommand { message: "say hi".into(), images: None, streaming_behavior: None },
@@ -89,7 +89,7 @@ The client answers `host_tool_call` frames itself and never delivers host tool f
 
 A handler returns text or a `HostToolResultPayload`. If it returns an error or panics, the result is sent with `isError: true`. Once the server sends `host_tool_cancel`, nothing more is sent for that call: the writer checks the call's cancellation right before it writes each update or result, so even a reply already in the queue is dropped. Closing the client cancels every running call.
 
-Host tools may be mounted as `xd://` devices and invoked through `write`. The `tool_execution_update` and `tool_execution_end` events of those calls are renamed to the host tool's name.
+Host tools may be mounted as tool commands and invoked inside `bash` calls. The `tool_execution_update` and `tool_execution_end` events of those calls are renamed to the host tool's name.
 
 ## Host URIs
 

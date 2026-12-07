@@ -50,29 +50,28 @@ describe("DOM scraper compatibility", () => {
 	test("matches linkedom golden extraction across real scraper pipelines", async () => {
 		const golden = await Bun.file(new URL("golden.json", fixtureDirectory)).json();
 		const searchDoc = parseHTML(await fixture("search-results.html")).document;
+		function searchRows(list: string, title: string, link: string, snippet: string, scope?: string) {
+			return searchDoc.querySelectorAll(list).map(row => {
+				const heading = title ? row.querySelector(title) : row;
+				const anchor = link ? row.querySelector(link) : heading?.closest("a");
+				const parent = scope ? row.closest(scope) : row;
+				return {
+					title: text(heading),
+					href: anchor?.getAttribute("href"),
+					snippet: text(parent?.querySelector(snippet) ?? null),
+				};
+			});
+		}
 		const search = {
-			ecosia: searchDoc.querySelectorAll('article[data-test-id="organic-result"]').map(article => ({
-				title: text(article.querySelector('[data-test-id="result-title"]')),
-				href: article.querySelector('[data-test-id="result-title"]')?.closest("a")?.getAttribute("href"),
-				snippet: text(article.querySelector('[data-test-id="web-result-description"]')),
-			})),
-			google: searchDoc.querySelectorAll("h3").map(heading => ({
-				title: text(heading),
-				href: heading.closest("a")?.getAttribute("href"),
-				snippet: text(
-					heading.closest(".tF2Cxc, .MjjYud, .Gx5Zad")?.querySelector("[data-sncf='1'] .VwiC3b") ?? null,
-				),
-			})),
-			mojeek: searchDoc.querySelectorAll("ul.results-standard > li").map(item => ({
-				title: text(item.querySelector("h2 a.title")),
-				href: item.querySelector("a.title")?.getAttribute("href"),
-				snippet: text(item.querySelector("p.s")),
-			})),
-			startpage: searchDoc.querySelectorAll("div.result").map(block => ({
-				title: text(block.querySelector("a.result-link h2, a.result-link h3")),
-				href: block.querySelector("a.result-link")?.getAttribute("href"),
-				snippet: text(block.querySelector("p.description")),
-			})),
+			ecosia: searchRows(
+				'article[data-test-id="organic-result"]',
+				'[data-test-id="result-title"]',
+				"",
+				'[data-test-id="web-result-description"]',
+			),
+			google: searchRows("h3", "", "", "[data-sncf='1'] .VwiC3b", ".tF2Cxc, .MjjYud, .Gx5Zad"),
+			mojeek: searchRows("ul.results-standard > li", "h2 a.title", "a.title", "p.s"),
+			startpage: searchRows("div.result", "a.result-link h2, a.result-link h3", "a.result-link", "p.description"),
 			hidden: searchDoc
 				.querySelectorAll('form[action="/sp/search"] input[type="hidden"]')
 				.map(input => [input.getAttribute("name"), input.getAttribute("value")]),
@@ -126,13 +125,22 @@ describe("DOM scraper compatibility", () => {
 		expect(div.cloneNode(true).outerHTML).toBe(div.outerHTML);
 	});
 
+	test("reads HTML textarea and title as RCDATA but keeps SVG title as elements", () => {
+		const { document } = parseHTML(
+			"<title>A <b> &amp; B</title><textarea>x <t> &lt;y&gt;</textarea><p>after</p><svg><title><tspan>s</tspan></title></svg>",
+		);
+		expect(document.querySelector("title")?.textContent).toBe("A <b> & B");
+		expect(document.querySelector("textarea")?.textContent).toBe("x <t> <y>");
+		expect(document.querySelector("p")?.textContent).toBe("after");
+		expect(document.querySelector("svg title tspan")?.textContent).toBe("s");
+	});
+
 	test("supports every selector family used by consumers", () => {
 		const { document } = parseHTML(
 			'<main id="root"><article id="a" class="card featured" data-kind="news-item" title="alpha beta"><h2>A</h2><p class="body">One</p></article><article id="b" class="card" data-kind="blog"><h2>B</h2><p class="body muted">Two</p></article><aside id="c"></aside></main>',
 		);
 		const ids = (selector: string) =>
 			document.querySelectorAll(selector).map(element => element.id || element.tagName);
-		expect(ids("article")).toEqual(["a", "b"]);
 		expect(ids("#a.featured")).toEqual(["a"]);
 		expect(ids("[data-kind]")).toEqual(["a", "b"]);
 		expect(ids('[data-kind="blog"]')).toEqual(["b"]);

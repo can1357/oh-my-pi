@@ -1,301 +1,178 @@
 /**
- * Images attached during compaction must survive the compaction queue.
- *
- * Previously, typing a steer/follow-up message with a pending clipboard image
- * while the session was compacting was rejected outright ("Retry after it
- * completes to send images"). Now `queueCompactionMessage` carries the images,
- * and `flushCompactionQueue` forwards them to the session on delivery.
- *
- * Contracts defended here:
- *   - `queueCompactionMessage(text, mode, images)` stores the images on the
- *     queued entry and consumes the pending-image state (so the next message
- *     does not resend them).
- *   - On flush, the first queued prompt forwards its images via `session.prompt`.
- *   - On a `willRetry` flush, a queued follow-up forwards its images via
- *     `session.followUp` (the `#deliverQueuedMessage` path).
- *   - When `restoreQueuedMessagesToEditor` reinjects queued image-messages
- *     into a draft that already holds pending image(s), the merged text's
- *     `[Image #N]` markers stay aligned with the merged `pendingImages` order
- *     (#2531). Bug-by-design before that fix: queued markers (1..K) collided
- *     with the draft's leading markers and submit picked the wrong images.
+ * Images attached during compaction survive the compaction queue:
+ * `queueCompactionMessage` carries them (consuming the pending-image state) and
+ * `flushCompactionQueue` forwards them on delivery. Restoring queued
+ * image-messages into a draft that already holds images keeps the merged
+ * `[Image #N]` markers aligned with the merged `pendingImages` order (#2531).
  */
-
-import { beforeAll, describe, expect, mock, test } from "bun:test";
+import { beforeAll, describe, expect, test, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { Composer } from "../src/ui/composer/composer";
+import { initTheme } from "../src/ui/theme/service";
+import { pngImage as img } from "./helpers/tcodingagen16";
 
 beforeAll(() => {
 	initTheme();
 });
 
-type PromptOpts = { streamingBehavior?: "steer" | "followUp"; images?: ImageContent[] } | undefined;
-
-function makeCtx(initialQueue: CompactionQueuedMessage[] = []) {
-	const promptCalls: Array<{ text: string; opts: PromptOpts }> = [];
-	const steerCalls: Array<{ text: string; images?: ImageContent[] }> = [];
-	const followUpCalls: Array<{ text: string; images?: ImageContent[] }> = [];
-
+function makeCtx(
+	queue: CompactionQueuedMessage[] = [],
+	sessionQueue: RestoredQueuedMessage[][] = [[], []],
+	draft?: { text: string; images: ImageContent[] },
+) {
+	const composer = new Composer({ text: draft?.text ?? "" });
+	composer.pendingImages.push(...(draft?.images ?? []));
+	composer.pendingImageLinks.push(...(draft?.images ?? []).map(() => undefined));
 	const session = {
 		isStreaming: false,
 		isCompacting: false,
 		extensionRunner: undefined,
-		customCommands: [] as Array<{ command: { name: string } }>,
-		getQueuedMessages: () => ({ steering: [] as string[], followUp: [] as string[] }),
-		clearQueue: () => ({ steering: [] as RestoredQueuedMessage[], followUp: [] as RestoredQueuedMessage[] }),
+		customCommands: [],
+		getQueuedMessages: () => ({ steering: [], followUp: [] }),
+		clearQueue: () => ({ steering: sessionQueue[0], followUp: sessionQueue[1] }),
 		dropQueuedMessages: () => {},
-		prompt: mock(async (text: string, opts?: PromptOpts): Promise<void> => {
-			promptCalls.push({ text, opts });
-		}),
-		steer: mock(async (text: string, images?: ImageContent[]): Promise<void> => {
-			steerCalls.push({ text, images });
-		}),
-		followUp: mock(async (text: string, images?: ImageContent[]): Promise<void> => {
-			followUpCalls.push({ text, images });
-		}),
+		prompt: vi.fn(
+			async (_text: string, _options?: { images?: ImageContent[]; richText?: readonly RichTextPart[] }) => {},
+		),
+		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 	};
-
-	let editorText = "";
-
 	const ctx = {
 		session,
-		compactionQueuedMessages: [...initialQueue],
-		pendingMessagesContainer: { clear: () => {}, addChild: () => {}, removeChild: () => {} },
-		editor: {
-			addToHistory: () => {},
-			clearDraft: (_historyText?: string) => {
-				editorText = "";
-				ctx.editor.pendingImages = [];
-				ctx.editor.pendingImageLinks = [];
-				ctx.editor.imageLinks = undefined;
-			},
-			setText: (text: string) => {
-				editorText = text;
-			},
-			// The stub skips chip collapsing so assertions read the wire-format text.
-			setCollapsedText: (text: string) => {
-				editorText = text;
-			},
-			getText: () => editorText,
-			imageLinks: undefined as (string | undefined)[] | undefined,
-			pendingImages: [] as ImageContent[],
-			pendingImageLinks: [] as (string | undefined)[],
-		},
-		keybindings: { getKeys: () => ["alt+up"] },
+		compactionQueuedMessages: [...queue],
+		composer,
 		fileSlashCommands: new Set<string>(),
 		locallySubmittedUserSignatures: new Set<string>(),
 		isKnownSlashCommand: (text: string) => text.startsWith("/"),
 		recordLocalSubmission: () => () => {},
-		async withLocalSubmission<T>(_text: string, fn: () => Promise<T>): Promise<T> {
-			return await fn();
-		},
+		withLocalSubmission: async <T>(_text: string, run: () => Promise<T>) => run(),
 		updatePendingMessagesDisplay: () => {},
 		showError: () => {},
 		showStatus: () => {},
 	} as unknown as InteractiveModeContext;
-
-	return { ctx, session, promptCalls, steerCalls, followUpCalls };
+	const restore = () => new InputController(ctx).restoreQueuedMessagesToEditor();
+	return { ctx, session, composer, restore };
 }
 
-const img = (data: string): ImageContent => ({ type: "image", mimeType: "image/png", data });
-
 describe("compaction queue image forwarding", () => {
-	test("queueCompactionMessage stores images and consumes pending-image state", () => {
+	test("queueCompactionMessage stores images, consumes pending-image state, and normalizes [] to undefined", () => {
 		const image = img("aGVsbG8=");
-		const { ctx } = makeCtx();
-		ctx.editor.pendingImages = [image];
-		ctx.editor.pendingImageLinks = ["clipboard"];
-		ctx.editor.imageLinks = ["clipboard"];
-
-		new UiHelpers(ctx).queueCompactionMessage("look at this screenshot", "steer", [image]);
+		const { ctx, composer } = makeCtx();
+		composer.pendingImages.push(image);
+		composer.pendingImageLinks.push("clipboard");
+		const helpers = new UiHelpers(ctx);
+		helpers.queueCompactionMessage("look at this screenshot", "steer", [image]);
+		helpers.queueCompactionMessage("no images here", "followUp", []);
 
 		expect(ctx.compactionQueuedMessages).toEqual([
 			{ text: "look at this screenshot", mode: "steer", images: [image] },
+			{ text: "no images here", mode: "followUp", images: undefined },
 		]);
 		// Pending state is consumed so the next message does not resend the image.
-		expect(ctx.editor.pendingImages).toEqual([]);
-		expect(ctx.editor.pendingImageLinks).toEqual([]);
-		expect(ctx.editor.imageLinks).toBeUndefined();
+		expect(composer.pendingImages).toEqual([]);
+		expect(composer.pendingImageLinks).toEqual([]);
 	});
 
-	test("empty image list is normalized to undefined on the queued entry", () => {
-		const { ctx } = makeCtx();
-		new UiHelpers(ctx).queueCompactionMessage("no images here", "followUp", []);
-		expect(ctx.compactionQueuedMessages).toEqual([{ text: "no images here", mode: "followUp", images: undefined }]);
+	test("queues safe text and still delivers an anonymous secret atom after compaction", async () => {
+		const { ctx, session } = makeCtx();
+		const richText = ["use ", { type: "secret", id: "", ref: "opaque-token" }] as const;
+		const helpers = new UiHelpers(ctx);
+		helpers.queueCompactionMessage("use $$opaque-token$$", "steer", undefined, { richText });
+
+		expect(ctx.compactionQueuedMessages[0]?.text).toBe("use ");
+		await helpers.flushCompactionQueue();
+		expect(session.prompt.mock.calls[0]?.[0]).toBe("use ");
+		expect(session.prompt.mock.calls[0]?.[1]?.richText).toEqual(richText);
 	});
 
-	test("flush forwards the first queued prompt's images via session.prompt", async () => {
+	test("flush forwards images via session.prompt, or session.followUp on a willRetry flush", async () => {
 		const image = img("d29ybGQ=");
-		const { ctx, promptCalls } = makeCtx([{ text: "describe this", mode: "steer", images: [image] }]);
-
-		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		const first = makeCtx([{ text: "describe this", mode: "steer", images: [image] }]);
+		await new UiHelpers(first.ctx).flushCompactionQueue({ willRetry: false });
 		await Promise.resolve();
 		await Promise.resolve();
+		expect(first.session.prompt).toHaveBeenCalledTimes(1);
+		expect(first.session.prompt.mock.calls[0]?.[0]).toBe("describe this");
+		expect(first.session.prompt.mock.calls[0]?.[1]?.images).toEqual([image]);
 
-		expect(promptCalls).toHaveLength(1);
-		expect(promptCalls[0].text).toBe("describe this");
-		expect(promptCalls[0].opts?.images).toEqual([image]);
-	});
-
-	test("willRetry flush forwards a follow-up's images via session.followUp", async () => {
-		const image = img("Zm9v");
-		const { ctx, followUpCalls } = makeCtx([{ text: "and this one", mode: "followUp", images: [image] }]);
-
-		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
-
-		expect(followUpCalls).toEqual([{ text: "and this one", images: [image] }]);
+		const retry = makeCtx([{ text: "and this one", mode: "followUp", images: [image] }]);
+		await new UiHelpers(retry.ctx).flushCompactionQueue({ willRetry: true });
+		expect(retry.session.followUp.mock.calls.map(call => call.slice(0, 2))).toEqual([["and this one", [image]]]);
 	});
 });
 
 describe("compaction queue Alt+Up restore", () => {
-	test("restoreQueuedMessagesToEditor drains a compaction-queued skill", () => {
-		const { ctx } = makeCtx([{ text: "/skill:foo bar", mode: "followUp", images: undefined }]);
-		const restored = new InputController(ctx).restoreQueuedMessagesToEditor();
-		expect(restored).toBe(1);
-		expect(ctx.editor.getText()).toBe("/skill:foo bar");
-		expect(ctx.compactionQueuedMessages).toEqual([]);
-	});
-
-	test("restored compaction images return to the pending-image buffer", () => {
+	test("drains a compaction-queued skill and returns its images to the pending buffer", () => {
 		const image = img("YmF6");
-		const { ctx } = makeCtx([{ text: "look", mode: "steer", images: [image] }]);
-		const restored = new InputController(ctx).restoreQueuedMessagesToEditor();
-		expect(restored).toBe(1);
-		expect(ctx.editor.pendingImages).toEqual([image]);
+		const t = makeCtx([
+			{ text: "/skill:foo bar", mode: "followUp", images: undefined },
+			{ text: "look", mode: "steer", images: [image] },
+		]);
+		expect(t.restore()).toBe(2);
+		expect(t.composer.expandedText()).toBe("look\n\n/skill:foo bar");
+		expect(t.composer.pendingImages).toEqual([image]);
+		expect(t.ctx.compactionQueuedMessages).toEqual([]);
 	});
 
 	test("session and compaction queues restore in pending-bar order", () => {
-		const { ctx, session } = makeCtx([
-			{ text: "compaction steer", mode: "steer", images: undefined },
-			{ text: "compaction followup", mode: "followUp", images: undefined },
-		]);
-		session.clearQueue = () => ({
-			steering: [{ text: "session steer" }],
-			followUp: [{ text: "session followup" }],
-		});
-		const restored = new InputController(ctx).restoreQueuedMessagesToEditor();
-		expect(restored).toBe(4);
-		expect(ctx.editor.getText()).toBe("session steer\n\ncompaction steer\n\nsession followup\n\ncompaction followup");
+		const t = makeCtx(
+			[
+				{ text: "compaction steer", mode: "steer", images: undefined },
+				{ text: "compaction followup", mode: "followUp", images: undefined },
+			],
+			[[{ text: "session steer" }], [{ text: "session followup" }]],
+		);
+		expect(t.restore()).toBe(4);
+		expect(t.composer.expandedText()).toBe(
+			"session steer\n\ncompaction steer\n\nsession followup\n\ncompaction followup",
+		);
 	});
 });
 
-/**
- * Restore path: when the editor draft already holds pending image(s) and a
- * queued image-message is restored (Alt+Up, Esc-abort, …), the merged text's
- * `[Image #N]` markers must still map positionally to `pendingImages`. The
- * old code prepended queued text but appended queued images, so the queued
- * markers (1..K) collided with the draft markers (1..M) and resolved to the
- * wrong images at submit time.
- */
 describe("restoreQueuedMessagesToEditor image marker alignment", () => {
-	function makeRestoreCtx(opts: {
-		draftText?: string;
-		draftImages?: ImageContent[];
-		queued?: { text: string; images?: ImageContent[] }[];
-	}) {
-		let editorText = opts.draftText ?? "";
-		const editor = {
-			setText: (text: string) => {
-				editorText = text;
-			},
-			// The stub skips chip collapsing so assertions read the wire-format text.
-			setCollapsedText: (text: string) => {
-				editorText = text;
-			},
-			getText: () => editorText,
-			addToHistory: () => {},
-			clearDraft: (_historyText?: string) => {
-				editorText = "";
-				editor.pendingImages = [];
-				editor.pendingImageLinks = [];
-				editor.imageLinks = undefined;
-			},
-			imageLinks: undefined as (string | undefined)[] | undefined,
-			pendingImages: opts.draftImages ? [...opts.draftImages] : ([] as ImageContent[]),
-			pendingImageLinks: opts.draftImages ? opts.draftImages.map(() => undefined) : ([] as (string | undefined)[]),
-		};
-		const session = {
-			clearQueue: mock(() => ({ steering: opts.queued ?? [], followUp: [] })),
-			abort: mock(async () => {}),
-		};
-		const ctx = {
-			session,
-			editor,
-			compactionQueuedMessages: [],
-			locallySubmittedUserSignatures: new Set<string>(),
-			updatePendingMessagesDisplay: () => {},
-		} as unknown as InteractiveModeContext;
-		return { ctx, editor };
-	}
+	const draftImg = img("ZHJhZnQ=");
+	const restoreOver = (draftText: string, draftImages: ImageContent[], queued: RestoredQueuedMessage[]) => {
+		const t = makeCtx([], [queued, []], { text: draftText, images: draftImages });
+		t.restore();
+		return t.composer;
+	};
 
-	test("renumbers queued markers when the draft already holds a pending image", () => {
-		const draftImg = img("ZHJhZnQ=");
+	test("renumbers queued markers past the draft's pending images, keeping WxH metadata", () => {
 		const queuedImg = img("cXVldWVk");
-		const { ctx, editor } = makeRestoreCtx({
-			draftText: "[Image #1] draft text",
-			draftImages: [draftImg],
-			queued: [{ text: "[Image #1] queued text", images: [queuedImg] }],
-		});
-
-		const restored = new InputController(ctx).restoreQueuedMessagesToEditor();
-
-		// The draft marker stays at #1 (its image kept slot 0); the queued
-		// marker is bumped to #2 because the queued image is appended at slot 1.
-		expect(restored).toBe(1);
-		expect(editor.getText()).toBe("[Image #2] queued text\n\n[Image #1] draft text");
-		expect(ctx.editor.pendingImages).toEqual([draftImg, queuedImg]);
-		// Marker → image positional mapping after restore.
-		expect(ctx.editor.pendingImages[0]).toBe(draftImg); // matches [Image #1]
-		expect(ctx.editor.pendingImages[1]).toBe(queuedImg); // matches [Image #2]
-	});
-
-	test("preserves the WxH metadata tail when renumbering", () => {
-		const draftImg = img("ZHJhZnQ=");
-		const queuedImg = img("cXVldWVk");
-		const { ctx, editor } = makeRestoreCtx({
-			draftText: "[Image #1, 100x100]",
-			draftImages: [draftImg],
-			queued: [{ text: "look [Image #1, 800x600] now", images: [queuedImg] }],
-		});
-
-		new InputController(ctx).restoreQueuedMessagesToEditor();
-
-		expect(editor.getText()).toBe("look [Image #2, 800x600] now\n\n[Image #1, 100x100]");
+		const composer = restoreOver(
+			"[Image #1, 100x100] draft",
+			[draftImg],
+			[{ text: "look [Image #1, 800x600] now", images: [queuedImg] }],
+		);
+		// The draft image keeps slot 0; the queued image is appended at slot 1, so its marker becomes #2.
+		expect(composer.expandedText()).toBe('look <IMG id="2" size="800x600"/> now\n\n[Image #1, 100x100] draft');
+		expect(composer.pendingImages).toEqual([draftImg, queuedImg]);
 	});
 
 	test("accumulates the offset across multiple queued image-messages", () => {
-		const draftImg = img("ZHJhZnQ=");
-		const queued1 = img("cTE=");
-		const queued2a = img("cTJh");
-		const queued2b = img("cTJi");
-		const { ctx, editor } = makeRestoreCtx({
-			draftText: "see [Image #1]",
-			draftImages: [draftImg],
-			queued: [
-				{ text: "first [Image #1]", images: [queued1] },
-				{ text: "second [Image #1] and [Image #2]", images: [queued2a, queued2b] },
+		const [q1, q2a, q2b] = [img("cTE="), img("cTJh"), img("cTJi")];
+		const composer = restoreOver(
+			"see [Image #1]",
+			[draftImg],
+			[
+				{ text: "first [Image #1]", images: [q1] },
+				{ text: "second [Image #1] and [Image #2]", images: [q2a, q2b] },
 			],
-		});
-
-		new InputController(ctx).restoreQueuedMessagesToEditor();
-
-		// msg1 markers shift by 1 (draft images), msg2 markers shift by 1+1=2.
-		expect(editor.getText()).toBe("first [Image #2]\n\nsecond [Image #3] and [Image #4]\n\nsee [Image #1]");
-		expect(ctx.editor.pendingImages).toEqual([draftImg, queued1, queued2a, queued2b]);
+		);
+		expect(composer.expandedText()).toBe(
+			'first <IMG id="2"/>\n\nsecond <IMG id="3"/> and <IMG id="4"/>\n\nsee [Image #1]',
+		);
+		expect(composer.pendingImages).toEqual([draftImg, q1, q2a, q2b]);
 	});
 
 	test("leaves the queued text untouched when the draft has no pending images", () => {
 		const queuedImg = img("cXVldWVk");
-		const { ctx, editor } = makeRestoreCtx({
-			queued: [{ text: "[Image #1] queued", images: [queuedImg] }],
-		});
-
-		new InputController(ctx).restoreQueuedMessagesToEditor();
-
-		expect(editor.getText()).toBe("[Image #1] queued");
-		expect(ctx.editor.pendingImages).toEqual([queuedImg]);
+		const composer = restoreOver("", [], [{ text: "[Image #1] queued", images: [queuedImg] }]);
+		expect(composer.expandedText()).toBe('<IMG id="1"/> queued');
+		expect(composer.pendingImages).toEqual([queuedImg]);
 	});
 });

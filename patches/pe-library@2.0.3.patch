@@ -1,0 +1,8 @@
+diff --git a/dist/util/functions.d.ts b/dist/util/functions.d.ts
+--- a/dist/util/functions.d.ts
++++ b/dist/util/functions.d.ts
+@@ -1,4 +1,3 @@
+-/// <reference lib="dom" />
+ export declare function cloneObject<T extends object>(object: Readonly<T>): T;
+ export declare function cloneObject<T extends object>(object: T): T;
+ export declare function createDataView(bin: ArrayBuffer | ArrayBufferView, byteOffset?: number, byteLength?: number): DataView;

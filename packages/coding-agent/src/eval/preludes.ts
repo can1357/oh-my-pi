@@ -4,6 +4,7 @@ import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
 	denyError,
+	extensionAnswerable,
 	requestApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -15,6 +16,8 @@ export interface EvalPreludeContext {
 	session: ToolSession;
 	/** Tool-call-shaped identifier assigned to this individual host invocation. */
 	toolCallId: string;
+	/** The eval call whose cell made this invocation; journal approval records point at it, as `toolCallId` is synthetic. */
+	parentToolCallId?: string;
 	/** Cancellation signal for the active eval cell. */
 	signal?: AbortSignal;
 	/**
@@ -26,6 +29,30 @@ export interface EvalPreludeContext {
 	context?: AgentToolContext;
 	/** Progress receiver shared with the active eval call. */
 	onUpdate?: AgentToolUpdateCallback<unknown>;
+	/**
+	 * Write `text` into the calling cell's output now, ahead of the call's own result: a call that later fails,
+	 * times out or loses its kernel keeps it. Absent when the call comes from no cell.
+	 */
+	print?: (text: string) => void;
+	/**
+	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
+	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
+	 */
+	syncFileChanges?: () => Promise<void>;
+}
+
+/** One host call of a prelude, as {@link EvalPreludeDefinition.describeCall} names and bounds it. */
+export interface EvalPreludeCallInfo {
+	/** The call as the cell wrote it (`tab.waitForDownload() on tab "main"`), for its stall error and a stopped cell's notice. */
+	call: string;
+	/**
+	 * The call's own budget in ms. The eval bridge stops waiting once the call has run this long plus
+	 * {@link cleanupMs}: it aborts the call and fails it inside the cell with a named error, the runtime left running.
+	 * Absent: the bridge never gives up on the call.
+	 */
+	budgetMs?: number;
+	/** How long the call may take past its budget to report and clean up after its own timeout. */
+	cleanupMs?: number;
 }
 
 /**
@@ -40,10 +67,23 @@ export interface EvalPreludeDefinition {
 	/** Static Markdown documentation shown only while this prelude is enabled. */
 	documentation: string;
 	/**
+	 * One-line listing summary, replacing the first `documentation` line; `""` lists
+	 * the global by name alone. MCP eval namespaces set a model-written hint here.
+	 */
+	summary?: string;
+	/**
 	 * Render `documentation` in the eval tool description instead of linking it
-	 * as an `xd://eval/<name>` topic, so the first call needs no `read`.
+	 * as an `help://eval/<name>` topic, so the first call needs no `read`.
 	 */
 	inlineDocumentation?: boolean;
+	/**
+	 * Short guide the session sends as a hidden message after the tool batch
+	 * holding this prelude's first call, so the model can start without reading
+	 * the `help://eval/<name>` topic (which keeps `documentation`) while the
+	 * always-on tool description keeps one line. Sent again once the context no
+	 * longer holds it. Sessions that cannot send it list the prelude as read-first.
+	 */
+	firstCallDocumentation?: string;
 	/** JavaScript source installed into an ordinary JavaScript eval realm. */
 	javascript: string;
 	/** Python source installed into a Python eval kernel. */
@@ -60,8 +100,11 @@ export interface EvalPreludeDefinition {
 	approval?: ToolApproval;
 	/** Live availability predicate. Omission means enabled. */
 	enabled?: () => boolean;
-	/** Execute a host call outside the language VM. */
-	invoke(parameters: unknown, context: EvalPreludeContext): Promise<AgentToolResult<unknown>>;
+	/**
+	 * Execute a host call outside the language VM. Omitted by preludes whose snippets
+	 * only call session tools (`__omp_call_tool__`), which carry their own approval.
+	 */
+	invoke?(parameters: unknown, context: EvalPreludeContext): Promise<AgentToolResult<unknown>>;
 	/**
 	 * One-line description of a successful host call for the eval status tree
 	 * (`main.goto("https://…")`). `undefined` records nothing; omit the hook
@@ -69,6 +112,16 @@ export interface EvalPreludeDefinition {
 	 * bridge regardless.
 	 */
 	status?(parameters: unknown, result: AgentToolResult<unknown>): string | undefined;
+	/**
+	 * Name and budget of one host call before it runs. `cellTimeoutMs` is the calling cell's
+	 * ({@link EvalPreludeContext.cellTimeoutMs}). Omitted: calls are named after the prelude and never bounded by the bridge.
+	 */
+	describeCall?(parameters: unknown, cellTimeoutMs: number | undefined): EvalPreludeCallInfo;
+}
+
+/** A prelude whose snippets call back into its own host handler through `__omp_prelude__`. */
+export interface HostEvalPreludeDefinition extends EvalPreludeDefinition {
+	invoke(parameters: unknown, context: EvalPreludeContext): Promise<AgentToolResult<unknown>>;
 }
 
 /**
@@ -84,8 +137,14 @@ export function getEnabledEvalPreludes(definitions: readonly EvalPreludeDefiniti
 	return Array.from(enabledByName.values());
 }
 
-/** First documentation line, advertised as the prelude's one-line summary; undefined when undocumented. */
-export function evalPreludeSummary(definition: Pick<EvalPreludeDefinition, "documentation">): string | undefined {
+/**
+ * The prelude's one-line listing summary: `summary` when set (possibly `""`), else the
+ * first documentation line; undefined when undocumented.
+ */
+export function evalPreludeSummary(
+	definition: Pick<EvalPreludeDefinition, "documentation" | "summary">,
+): string | undefined {
+	if (definition.summary !== undefined) return definition.summary;
 	const doc = definition.documentation.trim();
 	return doc ? doc.split("\n", 1)[0] : undefined;
 }
@@ -94,6 +153,29 @@ export function evalPreludeSummary(definition: Pick<EvalPreludeDefinition, "docu
 export function findEnabledEvalPrelude(session: ToolSession, name: string): EvalPreludeDefinition | undefined {
 	const definition = session.getEvalPreludes?.().find(candidate => candidate.name === name);
 	return definition?.enabled?.() === false ? undefined : definition;
+}
+
+/** Strings and comments per cell language: `#` starts a comment only in Python, `//` only in JS. */
+const STRINGS_AND_COMMENTS = {
+	py: /("""|''')[\s\S]*?\1|(["'])(?:\\.|(?!\2)[^\\])*\2|#.*/g,
+	js: /(["'`])(?:\\.|(?!\1)[^\\])*\1|\/\/.*|\/\*[\s\S]*?\*\//g,
+} as const;
+
+/**
+ * Notes each guide-bearing prelude whose global a cell's code names outside strings, comments, other objects'
+ * members and object keys. A first cell often only probes the global (`browser.list?.()`, `Object.keys(browser)`):
+ * no host call, so no guide would follow.
+ */
+export function noteEvalPreludesNamed(code: string, language: "py" | "js", session: ToolSession): void {
+	if (!session.noteEvalPreludeCall) return;
+	const bare = code.replace(STRINGS_AND_COMMENTS[language], '""');
+	for (const definition of getEnabledEvalPreludes(session.getEvalPreludes?.() ?? [])) {
+		if (!definition.firstCallDocumentation?.trim()) continue;
+		const named =
+			new RegExp(`(?<![\\w$./-])(?:globalThis\\s*\\.\\s*)?${definition.name}(?![\\w$/-]|\\s*:)`).test(bare) ||
+			new RegExp(`\\{[^{}]*\\b${definition.name}\\s*[:,}=][^{}]*\\}\\s*=\\s*globalThis\\b`).test(bare);
+		if (named) session.noteEvalPreludeCall(definition.name);
+	}
 }
 
 async function approvePreludeInvocation(
@@ -123,17 +205,41 @@ async function approvePreludeInvocation(
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
-	const ui = context.context?.ui;
-	if (!ui || context.context?.hasUI === false) {
+	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
+	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
+	// may answer it; a context without one (no extension runner) shows the dialog alone.
+	const broker = context.context?.approvalBroker;
+	const { answer, by } = await untilAborted(context.signal, () =>
+		requestApproval(ui, subject, parameters, {
+			reason: resolved.reason,
+			signal: context.signal,
+			broker: broker
+				? {
+						broker,
+						subject: {
+							sessionId: context.session.getSessionId?.() ?? "",
+							approvalId: crypto.randomUUID(),
+							toolCallId: context.toolCallId,
+							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+							toolName: definition.name,
+							...(resolved.reason ? { reason: resolved.reason } : {}),
+							approvalMode: mode,
+							safetyChecks: false,
+						},
+						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+					}
+				: null,
+		}),
+	);
+	if (!ui) {
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	const answer = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, { reason: resolved.reason, signal: context.signal }),
-	);
-	if (answer === "deny") throw new Error(`Eval prelude call denied by user: ${definition.name}`);
+	if (answer === "deny") {
+		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	}
 }
 
 /**
@@ -150,6 +256,7 @@ export async function invokeEvalPrelude(
 	context.signal?.throwIfAborted();
 	let definition = findEnabledEvalPrelude(context.session, name);
 	if (!definition) throw new Error(`Eval prelude "${name}" is not enabled in the current session.`);
+	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 
 	await approvePreludeInvocation(definition, parameters, context);
 	context.signal?.throwIfAborted();
@@ -163,5 +270,8 @@ export async function invokeEvalPrelude(
 			throw new Error(`Eval prelude "${name}" changed while authorizing the call.`);
 		}
 	}
+	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
+	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
+	if (definition.firstCallDocumentation?.trim()) context.session.noteEvalPreludeCall?.(definition.name);
 	return definition.invoke(parameters, context);
 }

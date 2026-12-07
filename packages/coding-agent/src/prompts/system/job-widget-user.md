@@ -1,62 +1,62 @@
 <job>
-{{#if command}}
+{% if command %}
 Background bash job. Command:
 ```
-{{command}}
+{{ command }}
 ```
-{{/if}}
-{{#if task}}
+{% endif %}
+{% if task %}
 Background subagent. Its assignment (excerpt):
 ```
-{{task}}
+{{ task }}
 ```
-{{/if}}
-{{#if intent}}
-Why it was started: {{intent}}
-{{/if}}
-{{#if watch}}
-What the subagent says to watch: {{watch}}
-{{/if}}
-{{#if stage}}
-Its current stage: {{stage}}
-{{/if}}
+{% endif %}
+{% if intent %}
+Why it was started: {{ intent }}
+{% endif %}
+{% if watch %}
+What the subagent says to watch: {{ watch }}
+{% endif %}
+{% if stage %}
+Its current stage: {{ stage }}
+{% endif %}
 </job>
 
 <sources>
-{{#each sources}}
-## `{{id}}` — {{label}}
-{{lines}} lines so far ({{size}}).{{#if omitted}} {{omitted}} not shown: the middle, and repeats of a line that differ only in numbers.{{/if}}
+{% for source in sources %}
+## `{{ source.id }}` — {{ source.label }}
+{{ source.lines }} lines so far ({{ source.size }}).{% if source.omitted %} {{ source.omitted }} not shown: the middle, and repeats of a line that differ only in numbers.{% endif %}
 ```
-{{#each head}}
-{{this}}
-{{/each}}
-{{#if tail.length}}
-{{#if omitted}}
+{% for line in source.head %}
+{{ line }}
+{% endfor %}
+{% if source.tail %}
+{% if source.omitted %}
 […]
-{{/if}}
-{{#each tail}}
-{{this}}
-{{/each}}
-{{/if}}
+{% endif %}
+{% for line in source.tail %}
+{{ line }}
+{% endfor %}
+{% endif %}
 ```
-{{/each}}
+{% endfor %}
 </sources>
-{{#if previous}}
+{% if previous %}
 
-A spec is already in place, but {{previous.reason}}. Write a replacement that matches the lines above:
+A spec is already in place, but {{ previous.reason }}. Write a replacement that matches the lines above:
 ```json
-{{previous.spec}}
+{{ previous.spec }}
 ```
-{{/if}}
-{{#if rejected}}
+{% endif %}
+{% if rejected %}
 
 Your previous answer was rejected:
 ```json
-{{rejected.answer}}
+{{ rejected.answer }}
 ```
 Problems:
-{{#each rejected.errors}}
-- {{this}}
-{{/each}}
+{% for error in rejected.errors %}
+- {{ error }}
+{% endfor %}
 Fix every problem and call `respond` again.
-{{/if}}
+{% endif %}

@@ -1,99 +1,81 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
-import { __rewriteLegacyExtensionSourceForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import {
+	__resetLegacyPiResolutionCache,
+	__rewriteLegacyExtensionSourceForTests,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-const tempRoots: string[] = [];
-
-afterEach(async () => {
+afterEach(() => {
+	__resetLegacyPiResolutionCache();
+	clearClaudePluginRootsCache();
 	mock.restore();
-	for (const root of tempRoots.splice(0)) {
-		await removeWithRetries(root);
-	}
 });
 
-async function writeJson(filePath: string, value: unknown): Promise<void> {
-	await Bun.write(filePath, `${JSON.stringify(value)}\n`);
+const workspace = "@monorepo/contracts";
+const writeJson = (path: string, data: object) => Bun.write(path, JSON.stringify(data));
+
+async function source(dir: string, entry: string): Promise<string> {
+	const file = path.join(dir, entry);
+	await Bun.write(file, "export {};");
+	return file;
 }
 
-/**
- * Regression: an extension inside an installed git-dep monorepo (full
- * workspace tree, no node_modules links for `workspace:*` siblings) must
- * resolve bare imports of workspace members through the workspace root's
- * `workspaces` globs, honoring the member's exports conditions.
- */
-test("bare workspace-member imports resolve through the workspace root manifest", async () => {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-workspace-resolve-"));
-	tempRoots.push(root);
-	const repoRoot = path.join(root, "plugins", "node_modules", "monorepo-plugin");
-	const importer = path.join(repoRoot, "packages", "extension", "extensions", "entry.ts");
-	const memberRoot = path.join(repoRoot, "packages", "contracts");
-	await fs.mkdir(path.dirname(importer), { recursive: true });
-	await fs.mkdir(path.join(memberRoot, "src"), { recursive: true });
-	await Bun.write(importer, "export {};\n");
-	await writeJson(path.join(repoRoot, "package.json"), {
-		name: "monorepo-plugin",
-		version: "1.0.0",
-		workspaces: ["packages/*"],
+function rewrite(importer: string, dependency: string) {
+	return __rewriteLegacyExtensionSourceForTests(`import value from ${JSON.stringify(dependency)};`, importer);
+}
+
+function useCompiledFallback(): void {
+	spyOn(Bun, "resolveSync").mockImplementation(() => {
+		throw new Error("compiled fallback");
 	});
-	await writeJson(path.join(memberRoot, "package.json"), {
-		name: "@monorepo/contracts",
-		version: "1.0.0",
+}
+
+test.each([false, true])("resolves workspace exports unless an installed copy shadows them (%s)", async installed => {
+	await using temp = await TempDir.create("@omp-workspace-resolve-");
+	const repo = temp.join("plugins", "node_modules", "monorepo-plugin");
+	const member = path.join(repo, "packages", "contracts");
+	const alternate = path.join(repo, "alternate", "contracts");
+	const importer = await source(repo, "packages/extension/extensions/entry.ts");
+	await writeJson(path.join(repo, "package.json"), {
+		name: "monorepo-plugin",
+		workspaces: ["packages/*", "alternate/*"],
+	});
+	await writeJson(path.join(member, "package.json"), {
+		name: workspace,
 		main: "dist/index.js",
 		exports: { ".": { bun: "./src/index.ts", default: "./dist/index.js" } },
 	});
-	await Bun.write(path.join(memberRoot, "src", "index.ts"), "export const marker = 1;\n");
-
-	spyOn(Bun, "resolveSync").mockImplementation(() => {
-		throw new Error("compiled fallback");
-	});
-
-	const rewritten = await __rewriteLegacyExtensionSourceForTests(
-		'import { marker } from "@monorepo/contracts";',
-		importer,
+	await source(member, "src/index.ts");
+	await writeJson(path.join(alternate, "package.json"), { name: workspace, main: "index.ts" });
+	await source(alternate, "index.ts");
+	if (installed) {
+		const folder = path.join(repo, "node_modules", workspace);
+		await writeJson(path.join(folder, "package.json"), { name: workspace, main: "installed.js" });
+		await source(folder, "installed.js");
+	}
+	useCompiledFallback();
+	const output = await rewrite(importer, workspace);
+	expect(output).toContain(
+		installed ? "/node_modules/@monorepo/contracts/installed.js" : "/packages/contracts/src/index.ts",
 	);
-
-	// The rewrite emits a `file://` URL, whose separators are `/` on every platform.
-	expect(rewritten).toContain("/packages/contracts/src/index.ts");
 });
 
-test("installed node_modules copies shadow workspace members at the same level", async () => {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-workspace-shadow-"));
-	tempRoots.push(root);
-	const repoRoot = path.join(root, "monorepo-plugin");
-	const importer = path.join(repoRoot, "packages", "extension", "entry.ts");
-	const memberRoot = path.join(repoRoot, "packages", "dep");
-	const installedRoot = path.join(repoRoot, "node_modules", "@monorepo", "dep");
-	await fs.mkdir(path.dirname(importer), { recursive: true });
-	await fs.mkdir(memberRoot, { recursive: true });
-	await fs.mkdir(installedRoot, { recursive: true });
-	await Bun.write(importer, "export {};\n");
-	await writeJson(path.join(repoRoot, "package.json"), {
-		name: "monorepo-plugin",
-		version: "1.0.0",
-		workspaces: ["packages/*"],
-	});
-	await writeJson(path.join(memberRoot, "package.json"), {
-		name: "@monorepo/dep",
-		version: "1.0.0",
-		main: "member.js",
-	});
-	await Bun.write(path.join(memberRoot, "member.js"), "export default 1;\n");
-	await writeJson(path.join(installedRoot, "package.json"), {
-		name: "@monorepo/dep",
-		version: "2.0.0",
-		main: "installed.js",
-	});
-	await Bun.write(path.join(installedRoot, "installed.js"), "export default 2;\n");
+test("caches fallback entry points until plugin discovery clears its caches", async () => {
+	await using root = await TempDir.create("@omp-legacy-cache-");
+	const importer = await source(root.path(), "extension/src/entry.ts");
+	const dep = root.join("extension", "node_modules", "left-pad");
+	const update = (main: string) => writeJson(path.join(dep, "package.json"), { name: "left-pad", main });
+	await source(dep, "index.js");
+	await source(dep, "alt.js");
+	await update("index.js");
+	useCompiledFallback();
 
-	spyOn(Bun, "resolveSync").mockImplementation(() => {
-		throw new Error("compiled fallback");
-	});
-
-	const rewritten = await __rewriteLegacyExtensionSourceForTests('import dep from "@monorepo/dep";', importer);
-
-	expect(rewritten).toContain("installed.js");
-	expect(rewritten).not.toContain("member.js");
+	const first = await rewrite(importer, "left-pad");
+	expect(first).toContain("index.js");
+	await update("alt.js");
+	expect(await rewrite(importer, "left-pad")).toBe(first);
+	clearClaudePluginRootsCache();
+	expect(await rewrite(importer, "left-pad")).toContain("alt.js");
 });

@@ -5,7 +5,7 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import * as path from "node:path";
-import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
@@ -15,6 +15,7 @@ import {
 	type SessionConfigOption,
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
+import { ProviderHttpError } from "../../error/classes";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -24,8 +25,8 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "../../types";
-import { normalizeSchemaForCCA, toolWireSchema } from "../../utils/schema";
-import { validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
+import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
+import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import agentDefinition from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
@@ -36,8 +37,18 @@ import {
 } from "./conversation-store";
 import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
-import { inputBlocks, type Ledger, lateToolResultPrompt, planTurn, replayPrompt, transcriptDigest } from "./reconcile";
+import {
+	inputBlocks,
+	type Ledger,
+	lateToolResultPrompt,
+	ledgerEntries,
+	planTurn,
+	replayPrompt,
+	toolResultImagesPrompt,
+	transcriptDigest,
+} from "./reconcile";
 import type { StepWriter } from "./step-writer";
+import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
 const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
@@ -45,7 +56,19 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// An idle, turn-free ACP process can always be relaunched and reload its disk history.
+const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
+// agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
+const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
+// agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line.
+const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
+// A trailing warning line, withheld until the turn either continues or ends on it.
+const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
+const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
+const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
+const NOTICE_HEAD = "API error (attempt ";
+const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
@@ -101,6 +124,8 @@ export interface AgyHostOptions {
 	cancelTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
+	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
+	idleStopMs?: number;
 	schedule?: AgyScheduler;
 }
 
@@ -117,7 +142,12 @@ interface Conversation {
 	id: string;
 	systemKey: string;
 	loaded: boolean;
+	/** omp model id the conversation was last configured for. */
 	model?: string;
+	/** `model` value last sent to agy; differs from `model` for effort-suffixed rosters. */
+	agyModel?: string;
+	/** `model` values agy advertises; undefined when it reported none. */
+	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
 	requestedEffort?: string;
@@ -162,7 +192,10 @@ export class AgyHost implements ProviderSessionState {
 	#turn: Turn | undefined;
 	readonly #turns = new Set<Turn>();
 	#loading: object | undefined;
+	#idleStop: AgyTimer | undefined;
 	#contextTokens = 0;
+	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
+	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
@@ -175,6 +208,7 @@ export class AgyHost implements ProviderSessionState {
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
+			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
 		};
 		if (
@@ -199,6 +233,7 @@ export class AgyHost implements ProviderSessionState {
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
+		this.#cancelIdleStop();
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
@@ -223,13 +258,14 @@ export class AgyHost implements ProviderSessionState {
 			const toolsKey = stableStringifyJson(tools);
 			const system = (context.systemPrompt ?? []).join("\n\n");
 			const systemKey = system;
+			const agy = this.#process;
+			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			let plan = planTurn(context.messages, this.#ledger);
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
-				(this.#process?.toolsKey !== toolsKey ||
-					this.#process.cwd !== cwd ||
-					this.#process.credentialVersion !== options.credentialVersion ||
+				(processMoves ||
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
@@ -240,11 +276,13 @@ export class AgyHost implements ProviderSessionState {
 				plan = planTurn(context.messages, undefined);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
-			if (
-				this.#process?.toolsKey !== toolsKey ||
-				this.#process.cwd !== cwd ||
-				this.#process.credentialVersion !== options.credentialVersion
-			) {
+			if (!this.#process || processMoves || credentialChanged) {
+				// A credential-only restart can load the same native conversation once its prompt settles.
+				const pending = this.#pending;
+				if (pending) {
+					this.#detach(pending);
+					if (pending.drain) await this.#setup(pending.drain);
+				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
@@ -286,11 +324,12 @@ export class AgyHost implements ProviderSessionState {
 					id: created.sessionId,
 					systemKey,
 					loaded: true,
+					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
 				this.#contextTokens = 0;
 			}
-			await this.#setup(this.#configure(model.id, options.reasoning));
+			await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
@@ -300,9 +339,13 @@ export class AgyHost implements ProviderSessionState {
 					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
 					pending?.expiry.cancel();
-					if (plan.input.length > 0) {
+					const steer = [
+						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
+						...plan.input.flatMap(inputBlocks),
+					];
+					if (steer.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(plan.input.flatMap(inputBlocks));
+						this.#prompt(steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous)
 							await this.#setup(
@@ -333,11 +376,13 @@ export class AgyHost implements ProviderSessionState {
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
+			this.#armIdleStop();
 		}
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
 	close(): void {
+		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
 	}
@@ -369,6 +414,21 @@ export class AgyHost implements ProviderSessionState {
 	#requireProcess(): AgyProcess {
 		if (!this.#process) throw new Error("Antigravity CLI process is unavailable");
 		return this.#process;
+	}
+
+	#cancelIdleStop(): void {
+		this.#idleStop?.cancel();
+		this.#idleStop = undefined;
+	}
+
+	/** Park an idle, turn-free ACP process briefly before stopping it; the next turn reloads the disk history. */
+	#armIdleStop(): void {
+		this.#cancelIdleStop();
+		if (!this.#process || this.hasPendingTurn) return;
+		this.#idleStop = this.#options.schedule(this.#options.idleStopMs, () => {
+			this.#idleStop = undefined;
+			if (this.#process && !this.hasPendingTurn) this.#stopProcess();
+		});
 	}
 
 	async #startProcess(
@@ -496,28 +556,38 @@ export class AgyHost implements ProviderSessionState {
 			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
-			this.#conversation = { id, systemKey, loaded: true, defaultEffort: thoughtLevel(loaded.configOptions) };
+			this.#conversation = {
+				id,
+				systemKey,
+				loaded: true,
+				agyModels: modelValues(loaded.configOptions),
+				defaultEffort: thoughtLevel(loaded.configOptions),
+			};
 			this.#contextTokens = 0;
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
 		}
 	}
 
-	async #configure(modelId: string, effort: string | undefined): Promise<void> {
+	async #configure(model: Model, effort: string | undefined): Promise<void> {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const connection = this.#requireProcess().connection;
-		if (conversation.model !== modelId) {
+		const agyModel = agyModelValue(model, effort, conversation.agyModels);
+		if (conversation.agyModel !== agyModel) {
 			const response = await connection.setSessionConfigOption({
 				sessionId: conversation.id,
 				configId: "model",
-				value: modelId,
+				value: agyModel,
 			});
-			conversation.model = modelId;
+			conversation.agyModel = agyModel;
+			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
 			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
 			conversation.effort = thoughtLevel(response.configOptions);
 		}
-		const desired = effort ?? conversation.defaultEffort;
+		conversation.model = model.id;
+		// An effort-suffixed model value already pins the thought level.
+		const desired = agyModel === model.id ? (effort ?? conversation.defaultEffort) : undefined;
 		if (desired && conversation.effort !== desired) {
 			await connection.setSessionConfigOption({
 				sessionId: conversation.id,
@@ -539,6 +609,7 @@ export class AgyHost implements ProviderSessionState {
 			cancelling: false,
 		};
 		turn.stopped.promise.catch(() => undefined);
+		this.#held = undefined;
 		this.#turn = turn;
 		this.#turns.add(turn);
 		void turn.response.promise
@@ -571,6 +642,7 @@ export class AgyHost implements ProviderSessionState {
 
 	#detach(pending: PendingCall): void {
 		if (this.#pending !== pending || pending.state !== "parked") return;
+		pending.expiry.cancel();
 		pending.state = "cancelling";
 		pending.drain = this.#cancelTurn().then(() => {
 			if (this.#pending !== pending)
@@ -623,18 +695,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
-	async #onToolCall(
-		token: object,
-		name: string,
-		args: Record<string, unknown>,
-		callerId: string | undefined,
-	): Promise<McpToolOutput> {
+	async #onToolCall(token: object, name: string, args: unknown, callerId: string | undefined): Promise<McpToolOutput> {
 		const agy = this.#process;
 		if (!agy || agy.token !== token) return errorOutput("Tool call belongs to a stopped process.");
 		const tool = agy.tools.get(name);
-		if (!tool || !validateJsonSchemaValue(tool.inputSchema, args).success) {
-			this.#fail(new Error("Antigravity CLI requested an unknown tool or invalid arguments"));
-			return errorOutput("Unknown tool or invalid arguments; no execution occurred.");
+		if (!tool) {
+			const shownName = name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME);
+			this.#fail(new Error(`Antigravity CLI requested an unknown tool: ${shownName}`));
+			return errorOutput(`Unknown tool: ${shownName}; no execution occurred.`);
 		}
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
@@ -654,6 +722,9 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#process === agy) this.#fail(new Error("Antigravity CLI requested a tool outside the active step"));
 			return errorOutput("Tool call rejected; no execution occurred.");
 		}
+		const validation = validateJsonSchemaValue(tool.inputSchema, args);
+		if (!validation.success) return errorOutput(describeToolArguments(tool, args, validation));
+		if (!isRecord(args)) return errorOutput(describeToolArguments(tool, args));
 		const id = `agy_${crypto.randomUUID().replaceAll("-", "")}`;
 		const result = Promise.withResolvers<McpToolOutput>();
 		const pending: PendingCall = {
@@ -663,11 +734,14 @@ export class AgyHost implements ProviderSessionState {
 			expiry: this.#options.schedule(this.#options.holdLimitMs, () => this.#detach(pending)),
 		};
 		this.#pending = pending;
+		this.#releaseHeld(step.writer);
 		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
 		step.writer.usage(this.#contextTokens);
-		const digest = transcriptDigest([...step.messages, step.writer.output]);
+		const transcript = [...step.messages, step.writer.output];
+		const digest = transcriptDigest(transcript);
+		const entries = ledgerEntries(transcript);
 		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#ledger = { count: step.messages.length + 1, digest, pendingToolCallId: id };
+		this.#ledger = { entries, pendingToolCallId: id };
 		step.done.resolve();
 		return result.promise;
 	}
@@ -699,11 +773,15 @@ export class AgyHost implements ProviderSessionState {
 		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
-				if (update.content.type === "text") writer?.text(update.content.text);
+			case "agent_thought_chunk": {
+				if (update.content.type !== "text") return;
+				this.#stream(
+					update.sessionUpdate === "agent_message_chunk" ? "text" : "thinking",
+					update.content.text,
+					writer,
+				);
 				return;
-			case "agent_thought_chunk":
-				if (update.content.type === "text") writer?.thinking(update.content.text);
-				return;
+			}
 			case "usage_update":
 				this.#contextTokens = update.used;
 				return;
@@ -716,6 +794,43 @@ export class AgyHost implements ProviderSessionState {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * ACP may split a retry notice across chunks, so the unfinished last line is withheld
+	 * until it either reads as a quota notice or can no longer become one. A trailing
+	 * warning line is withheld until the turn continues past it or ends on it.
+	 */
+	#stream(kind: "text" | "thinking", chunk: string, writer: StepWriter | undefined): void {
+		if (this.#held?.kind !== kind) this.#releaseHeld(writer);
+		const text = (this.#held?.text ?? "") + chunk;
+		this.#held = undefined;
+		const exhausted = quotaNotice(RETRY_NOTICE, text);
+		if (exhausted) {
+			this.#rateLimited(exhausted);
+			return;
+		}
+		const lineStart = text.lastIndexOf("\n") + 1;
+		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
+		const visible = text.slice(0, Math.min(retryStart, TRAILING_WARNING.exec(text)?.index ?? text.length));
+		if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) };
+		if (visible) emit(writer, kind, visible);
+	}
+
+	#releaseHeld(writer: StepWriter | undefined): void {
+		const held = this.#held;
+		this.#held = undefined;
+		if (held) emit(writer, held.kind, held.text);
+	}
+
+	/**
+	 * agy <1.5.14 retries quota failures itself and only reports each attempt as message text.
+	 * Stop its retry loop and surface a 429 so omp can rotate credentials or fall back.
+	 */
+	#rateLimited(detail: string): void {
+		const error = rateLimitError(detail);
+		const fail = () => this.#fail(error);
+		this.#cancelTurn().then(fail, fail);
 	}
 
 	#turnEnded(turn: Turn, response: PromptResponse): void {
@@ -731,6 +846,12 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		const writer = step.writer;
+		const exhausted = this.#held && quotaNotice(FINAL_NOTICE, this.#held.text);
+		if (exhausted) {
+			this.#fail(rateLimitError(exhausted));
+			return;
+		}
+		this.#releaseHeld(writer);
 		if (
 			!writer.output.content.some(
 				block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
@@ -740,7 +861,9 @@ export class AgyHost implements ProviderSessionState {
 			return;
 		}
 		writer.usage(this.#contextTokens, response.usage);
-		const digest = transcriptDigest([...step.messages, writer.output]);
+		const transcript = [...step.messages, writer.output];
+		const digest = transcriptDigest(transcript);
+		const entries = ledgerEntries(transcript);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
@@ -755,7 +878,7 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			checkpoint,
 		});
-		this.#ledger = { count: step.messages.length + 1, digest };
+		this.#ledger = { entries };
 		step.done.resolve();
 	}
 
@@ -852,25 +975,128 @@ function thoughtLevel(options: SessionConfigOption[] | null | undefined): string
 	return option?.type === "select" ? option.currentValue : undefined;
 }
 
+function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
+	const option = options?.find(candidate => candidate.id === "model");
+	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
+}
+
+/**
+ * agy's `model` value for an omp model. Depending on sign-in, agy advertises
+ * either bare ids with a separate `thought_level` or only effort-suffixed ids
+ * such as `gemini-4-hydrogen-high` (#19638). The bare id is kept when agy offers
+ * it; otherwise the requested effort's suffix, then the model's default level's,
+ * and the bare id only when agy advertises neither.
+ */
+function agyModelValue(model: Model, effort: string | undefined, advertised: string[] | undefined): string {
+	if (!advertised || advertised.includes(model.id)) return model.id;
+	for (const level of [effort, model.thinking?.defaultLevel]) {
+		if (level && advertised.includes(`${model.id}-${level}`)) return `${model.id}-${level}`;
+	}
+	return model.id;
+}
+
+/** Project a tool onto MCP `tools/list`; the official CLI owns any provider-specific schema conversion. */
 function toMcpTool(tool: Tool): McpToolDefinition {
-	const schema: unknown = normalizeSchemaForCCA(toolWireSchema(tool));
+	const schema: unknown = normalizeSchemaForMCP(toolWireSchema(tool));
 	if (!isRecord(schema)) throw new Error(`Invalid schema for Antigravity CLI tool ${tool.name}`);
 	return { name: tool.name, description: tool.description, inputSchema: schema };
 }
 
 function toMcpOutput(result: ToolResultMessage): McpToolOutput {
+	const content = result.content.flatMap(part =>
+		part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
+	);
+	if (result.content.some(part => part.type === "image")) {
+		content.push({
+			type: "text",
+			text: prompt.render(toolResultImageReferenceTemplate, {
+				toolCallId: result.toolCallId,
+				toolName: result.toolName,
+				isError: result.isError,
+			}),
+		});
+	}
 	return {
-		content: result.content.map(part =>
-			part.type === "text"
-				? { type: "text", text: part.text }
-				: { type: "image", data: part.data, mimeType: part.mimeType },
-		),
+		content,
 		isError: result.isError,
 	};
 }
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * The quota detail of an agy notice matched by `notice`: a RETRY_NOTICE such as
+ * "⚠ API error (attempt 7): RESOURCE_EXHAUSTED (code 429): …" or a FINAL_NOTICE such as
+ * "⚠ Individual quota reached. … Resets in 124h22m23s.".
+ */
+function quotaNotice(notice: RegExp, text: string): string | undefined {
+	const detail = notice.exec(text)?.[1]?.trim();
+	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
+}
+
+/** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
+function rateLimitError(detail: string): ProviderHttpError {
+	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
+}
+
+/** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */
+function mayBecomeRetryNotice(line: string): boolean {
+	const rest = line.replace(NOTICE_MARK, "");
+	if (rest.length < NOTICE_HEAD.length) return NOTICE_HEAD.startsWith(rest);
+	return rest.startsWith(NOTICE_HEAD) && NOTICE_ATTEMPT.test(rest.slice(NOTICE_HEAD.length));
+}
+
+function emit(writer: StepWriter | undefined, kind: "text" | "thinking", text: string): void {
+	if (kind === "text") writer?.text(text);
+	else writer?.thinking(text);
+}
+
+const MAX_DIAGNOSTIC_ISSUES = 8;
+const MAX_DIAGNOSTIC_PATH_SEGMENTS = 8;
+const MAX_DIAGNOSTIC_PATH_SEGMENT = 64;
+const MAX_DIAGNOSTIC_TOOL_NAME = 128;
+const MAX_DIAGNOSTIC_SCHEMA = 8_192;
+const MAX_DIAGNOSTIC_MESSAGE = 16_384;
+
+/** Explains rejected arguments with the failing paths and the tool's expected schema. */
+export function describeToolArguments(
+	tool: McpToolDefinition,
+	args: unknown,
+	validation?: JsonSchemaValidationResult,
+): string {
+	const name = tool.name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME);
+	const schema = JSON.stringify(tool.inputSchema);
+	const boundedSchema =
+		schema.length > MAX_DIAGNOSTIC_SCHEMA ? `${schema.slice(0, MAX_DIAGNOSTIC_SCHEMA)}...` : schema;
+	let problem: string;
+	if (!isRecord(args)) problem = "expected an object";
+	else {
+		const result = validation ?? validateJsonSchemaValue(tool.inputSchema, args);
+		if (result.success) problem = "arguments are valid";
+		else {
+			const shown = result.issues.slice(0, MAX_DIAGNOSTIC_ISSUES);
+			const issues = shown
+				.map(issue => {
+					const path = issue.path
+						.slice(0, MAX_DIAGNOSTIC_PATH_SEGMENTS)
+						.map(segment => {
+							const text = String(segment);
+							return text.length > MAX_DIAGNOSTIC_PATH_SEGMENT
+								? `${text.slice(0, MAX_DIAGNOSTIC_PATH_SEGMENT)}...`
+								: text;
+						})
+						.join(".");
+					return `${path.length === 0 ? "(root)" : path}: ${issue.message}`;
+				})
+				.join("; ");
+			const remaining = result.issues.length - shown.length;
+			problem = remaining > 0 ? `${issues}; and ${remaining} more` : issues;
+		}
+	}
+	const message = `Invalid arguments for tool ${name}: ${problem}. Expected schema: ${boundedSchema}`;
+	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
 }
 
 function mapAgyError(error: unknown): Error {

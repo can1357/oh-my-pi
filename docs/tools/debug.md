@@ -14,15 +14,15 @@
    - `packages/coding-agent/src/dap/types.ts` — request/response/capability shapes
    - `packages/coding-agent/src/tools/tool-timeouts.ts` — per-tool timeout clamp
    - `packages/coding-agent/src/debug/index.ts` — interactive debug selector menu
-   - `packages/tui/src/apps/debug/log-viewer.ts` — recent-log TUI viewer
-   - `packages/tui/src/apps/debug/raw-sse.ts` — raw SSE TUI viewer
-   - `packages/tui/src/apps/debug/raw-sse-buffer.ts` — bounded SSE capture buffer
+   - `packages/coding-agent/src/ui/apps/log-viewer/log-viewer.tsx` — recent-log TUI viewer
+   - `packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx` — raw SSE TUI viewer
+   - `packages/coding-agent/src/debug/raw-sse-buffer.ts` — bounded SSE capture buffer
    - `packages/coding-agent/src/debug/remote-debugger.ts` — one-shot JavaScriptCore remote inspector socket
    - `packages/coding-agent/src/debug/profiler.ts` — CPU/heap profiling helpers
    - `packages/coding-agent/src/debug/report-bundle.ts` — `.tar.gz` report bundling, log source, cache cleanup
    - `packages/coding-agent/src/debug/system-info.ts` — system snapshot collection and env redaction
-   - `packages/tui/src/apps/debug/terminal-info.ts` — terminal state collection/formatting
-   - `packages/tui/src/apps/debug/protocol-probe.ts` — terminal protocol probe panel and sample image
+   - `packages/coding-agent/src/modes/view-model/apps/debug/terminal-info.ts` — terminal state collection/formatting
+   - `packages/coding-agent/src/ui/apps/protocol-probe/protocol-probe.tsx` — terminal protocol probe panel and sample image
 
 ## Inputs
 
@@ -158,20 +158,20 @@ Side-channel artifacts outside the model tool result:
 - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
 - `open-artifacts`: open the current session artifact directory if it exists
 - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-- `clear-cache`: show confirmation, then remove artifact directories older than 30 days with `clearArtifactCache()`
+- `clear-cache`: The confirmation shows the count and size of the saved tool outputs in the folders of sessions in the sessions folder, and the oldest last use among those sessions. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files. Neither reads `%TEMP%/omp-local`, so on Windows the saved tool outputs that a session with a long path keeps there stay.
 
 ## Modes / Variants
 
 - **Availability gate**
-   - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and exclusive concurrency.
+   - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and waits for every earlier call of its batch before running.
 - **Adapter selection**
    - Built-in adapter ids are `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `js-debug-adapter`, `netcoredbg`, `kotlin-debug-adapter`, `rdbg`, `php-debug-adapter`, `bash-debug-adapter`, `dart-debug-adapter`, `flutter-debug-adapter`, and `elixir-ls-debugger`.
    - `launch`: explicit `adapter` wins. Otherwise extension-matching adapters are tried first; if configured matches exist but none resolve, the tool reports their installation/configuration failure rather than silently choosing an unrelated debugger. Root markers are checked up the target's ancestry. Package directories prefer matching directory-capable adapters; remaining candidates rank by extension match, root match, then native-debugger preference (`gdb`, `lldb-dap`).
    - Delve uses `mode: "debug"` for directories and `.go` sources, and `mode: "exec"` for existing compiled binaries, overriding its static launch default.
-   - `attach`: explicit `adapter` wins; otherwise remote `port` prefers `debugpy`, then native debuggers, then first available adapter.
+   - `attach`: explicit `adapter` wins. A `pid` selects the runtime adapter by the live process's executable image (not its display name). A `port` serving a V8 inspector prefers `js-debug-adapter`; other ports prefer `debugpy`. If none match, native debuggers then the first available adapter are tried.
 - **Custom adapter config**
    - Debug adapters can be added or overridden with `dap.json`, `.dap.json`, `dap.yaml`, `.dap.yaml`, `dap.yml`, or `.dap.yml`.
-   - Search order: selected cwd, its project config dirs (`.omp/`, `.claude/`, `.codex/`, `.gemini/`), enabled user config dirs (`~/.omp/agent/`, Claude's active config directory, `~/.codex/`, `~/.gemini/`), plugin roots, then home-root fallback. `CLAUDE_CONFIG_DIR` overrides Claude's user directory. Files are merged from lowest to highest priority.
+   - Search order: selected cwd, its project config dir (`.omp/`), the user config dir (`~/.omp/agent/`), plugin roots, then home-root fallback. Files are merged from lowest to highest priority.
    - Config shape may be either `{ "adapters": { ... } }` or a top-level adapter map.
    - Adapter fields:
       - `command`: executable name or path. Required.
@@ -263,7 +263,7 @@ GDB example for an OpenOCD remote target:
    - `system` — formatted OS/arch/CPU/memory/version/cwd/shell/terminal dump.
    - `terminal` — formatted terminal subprotocol/geometry/scrollback state dump.
    - `protocols` — terminal protocol test: desktop-notification side effect plus a probe panel sampling special protocols.
-   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, artifact-cache pruning.
+   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, removal of saved tool outputs from sessions unused for 30 days.
 
 ## Side Effects
 
@@ -274,7 +274,7 @@ GDB example for an OpenOCD remote target:
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
-   - Artifact-cache cleanup removes session artifact directories older than the cutoff.
+   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
    - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
@@ -291,9 +291,9 @@ GDB example for an OpenOCD remote target:
    - Active-session id is global to the singleton `dapSessionManager`.
    - `RawSseDebugBuffer` stores recent SSE events per owner/session.
    - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
-   - The tool is `exclusive`; concurrent debug tool calls are blocked by the scheduler.
+   - Each call waits for every earlier call of its batch, so the debug calls of one message run in order.
 - User-visible prompts / interactive UI
-   - Debug selector shows confirmation before cache deletion.
+   - The debug selector asks for confirmation before removing saved tool outputs from sessions unused for 30 days. Transcripts and other session files stay.
    - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
    - Log/raw-SSE viewers replace the editor pane with custom components.
 - Background work / cancellation
@@ -311,13 +311,12 @@ GDB example for an OpenOCD remote target:
 - Output capture cap: `MAX_OUTPUT_BYTES = 128 * 1024`; whole chunks are dropped from the front (then the front chunk is byte-sliced so exactly the cap remains) and `outputTruncated` is recorded.
 - Initial stop capture timeout after launch/attach: `STOP_CAPTURE_TIMEOUT_MS = 5_000`.
 - Socket-mode adapter readiness timeout: `10_000` ms in `waitForCondition()` and TCP connect timeout logic in `packages/coding-agent/src/dap/client.ts`.
-- Raw SSE buffer caps in `packages/tui/src/apps/debug/raw-sse-buffer.ts`:
+- Raw SSE buffer caps in `packages/coding-agent/src/debug/raw-sse-buffer.ts`:
    - `MAX_RAW_SSE_EVENTS = 1_000`
    - `MAX_RAW_SSE_CHARS = 512_000`
    - `MAX_RAW_SSE_EVENT_CHARS = 64_000` per event; over-budget events first compact long `tools` schemas/descriptions to 200-character previews (name/type retained), then, if still oversized, use head+tail trimming with `: omp-debug-elided chars=...`. Trimmed events end with `: omp-debug-truncated originalChars=...`.
-- Log viewer window in `packages/tui/src/apps/debug/log-viewer.ts`:
-   - `INITIAL_LOG_CHUNK = 50`
-   - `LOAD_OLDER_CHUNK = 50`
+- Log viewer window in `packages/coding-agent/src/ui/apps/log-viewer/entries.ts`:
+   - `LOG_CHUNK = 50` (initial window and each older-chunk load)
 - Report/log ingestion caps in `packages/coding-agent/src/debug/report-bundle.ts`:
    - `MAX_LOG_LINES = 5000` for interactive log reading
    - `MAX_LOG_BYTES = 2 * 1024 * 1024` tail-read ceiling
@@ -325,7 +324,7 @@ GDB example for an OpenOCD remote target:
    - `session-logs.txt` holds the last `MAX_LOG_LINES` same-day records whose `sessionId` is the bundled session's or one of its bundled subagent transcripts', read from whole files, not tails
    - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
 - Interactive profiling windows in `packages/coding-agent/src/debug/index.ts`: both performance and work reports request `getWorkProfile(30)`.
-- Artifact cache pruning default: `30` days in `clearArtifactCache()` and the selector confirmation text.
+- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation text names the same 30 days, and the clear keeps transcripts and other session files.
 
 ## Errors
 
@@ -385,7 +384,7 @@ GDB example for an OpenOCD remote target:
 - `RawSseDebugBuffer.recordEvent()` increments `totalEvents` before bounded retention. A snapshot can therefore show fewer retained records than total observed events.
 - Raw SSE buffer listener failures are swallowed so viewer bugs do not break capture.
 - `createDebugLogSource()` starts with the current process's log and orders other PID-qualified/rotated logs by day newest-first; `loadOlderLogs()` reverses each requested slice before concatenation.
-- `clearArtifactCache()` deletes directories by directory mtime, not per-file age.
+- `clearArtifactCache()` removes only saved tool outputs, their staging files, and their replacement backups from sessions unused for 30 days. It checks the session folder, each nested spill root (`<x>/` beside a regular `<x>.jsonl` transcript in a spill root), and each spill root's `local/` child. It compares names exactly. A folder named `local`, in any case, is never a spill root, so a clone or subagent with that name keeps its outputs, and the session's `local://` root loses only its `<N>.log` spills. It keeps all other files, including transcripts, subagent transcripts, drafts, and `/btw` conversations. It removes only folders that the clear leaves empty. Session age uses the newest modification time of the session folder, its transcript, and each regular transcript directly in a spill root of the session (so a resumed subagent or clone keeps the whole session fresh), not the age of individual outputs. A child folder is a nested spill root only beside a transcript that subagent discovery (`listSubSessionFiles()`) reads, so an advisor transcript (`__advisor.jsonl`, `__advisor.<slug>.jsonl`) or a transcript whose name holds `.bak` does not make its sibling folder a spill root. The clear and the stats (`getArtifactCacheStats()`) read only the folders of sessions in the sessions folder, read no transcript header and nothing outside the sessions folder; on Windows, when `<session>/local` reaches 180 characters, `resolveLocalRoot()` puts the `local://` root at `%TEMP%/omp-local/<session id>`, and the saved tool outputs there stay.
 - `addDirectoryToArchive()` reads artifact files as text with `Bun.file(...).text()`. Binary artifact contents are not preserved byte-for-byte in the report bundle.
 - The tool renderer truncates displayed output for the TUI preview, but the underlying text result still contains the full returned string.
 - The UI-only JavaScriptCore remote debugger is idempotent after startup and cannot be stopped because `bun:jsc` returns no handle. It binds only to `127.0.0.1`; a loopback readiness probe determines success because Bun may throw a spurious bind error on macOS even when the socket came up.

@@ -250,7 +250,7 @@ async function resolveProfileChain(
 	}
 
 	if (merged.sso_account_id && merged.sso_role_name) {
-		return readSsoCredentials(merged, ctx.configIni, ctx.region, ctx.signal, ctx.fetchImpl);
+		return readSsoCredentials(merged, ctx.configIni, ctx.signal, ctx.fetchImpl);
 	}
 
 	if (merged.credential_process) {
@@ -304,7 +304,7 @@ async function assumeRoleFromProfile(
 			);
 		}
 	} else if (merged.credential_source) {
-		base = await resolveCredentialSource(merged.credential_source, region, ctx.signal, ctx.fetchImpl);
+		base = await resolveCredentialSource(merged.credential_source, ctx.signal, ctx.fetchImpl);
 		if (!base) {
 			throw new AIError.AwsCredentialsError(
 				`AWS profile '${profile}' credential_source '${merged.credential_source}' produced no credentials.`,
@@ -335,7 +335,6 @@ async function assumeRoleFromProfile(
 /** Resolve the base credentials named by a profile `credential_source` directive. */
 async function resolveCredentialSource(
 	source: string,
-	_region: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -427,7 +426,6 @@ const SSO_TOKEN_REFRESH_SKEW_MS = 60_000;
 async function readSsoCredentials(
 	profileCfg: Record<string, string>,
 	configIni: AwsIniFile | undefined,
-	defaultRegion: string,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 ): Promise<ResolvedCredentials | undefined> {
@@ -496,10 +494,6 @@ async function readSsoCredentials(
 			"AWS SSO GetRoleCredentials: missing roleCredentials in response",
 			"sso-role",
 		);
-
-	// region is honored at the caller; we only consume defaultRegion to keep the
-	// param wired for symmetry with other resolution paths.
-	void defaultRegion;
 
 	return {
 		accessKeyId: role.accessKeyId,

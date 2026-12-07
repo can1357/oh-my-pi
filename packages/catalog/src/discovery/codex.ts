@@ -4,9 +4,11 @@ import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, parseServiceTierIds } from "../utils";
-import { CODEX_BASE_URL, CODEX_CLIENT_VERSION, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
+import { CODEX_BASE_URL, isOfficialCodexApiUrl, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
+import { getCodexClientVersion } from "../wire/codex-version";
 
-const DEFAULT_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
+const OFFICIAL_MODEL_LIST_PATHS = ["/codex/models"] as const;
+const CUSTOM_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
 const DEFAULT_CONTEXT_WINDOW = 272_000;
 const DEFAULT_MAX_TOKENS = 128_000;
 /**
@@ -96,7 +98,7 @@ export interface CodexModelDiscoveryOptions {
 	baseUrl?: string;
 	/** Optional client version attached as `client_version` query parameter. */
 	clientVersion?: string;
-	/** Optional endpoint path candidates. Defaults to `/codex/models`, then `/models`. */
+	/** Optional endpoint path candidates. Defaults to `/codex/models` on the official ChatGPT backend, or `/codex/models` then `/models` for custom base URLs. */
 	paths?: readonly string[];
 	/** Additional headers merged on top of required Codex headers. */
 	headers?: Record<string, string>;
@@ -129,12 +131,15 @@ export interface CodexModelDiscoveryResult {
 export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Promise<CodexModelDiscoveryResult | null> {
 	const fetchFn = discoveryFetch(options.fetchFn);
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
-	const paths = normalizePaths(options.paths);
-	const clientVersion = normalizeClientVersion(options.clientVersion) ?? CODEX_CLIENT_VERSION;
+	const paths = normalizePaths(options.paths, baseUrl);
+	const clientVersion = normalizeClientVersion(options.clientVersion) ?? getCodexClientVersion();
 	const headers = buildCodexHeaders(options, clientVersion);
 
 	let sawSuccessfulResponse = false;
 	for (const path of paths) {
+		if (options.signal?.aborted) {
+			return null;
+		}
 		const requestUrl = buildModelsUrl(baseUrl, path, clientVersion);
 		let response: Response;
 		try {
@@ -144,6 +149,9 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 				signal: options.signal,
 			});
 		} catch {
+			if (options.signal?.aborted) {
+				return null;
+			}
 			continue;
 		}
 
@@ -158,6 +166,9 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 		try {
 			payload = await response.json();
 		} catch {
+			if (options.signal?.aborted) {
+				return null;
+			}
 			continue;
 		}
 
@@ -180,15 +191,19 @@ function normalizeBaseUrl(baseUrl: string | undefined): string {
 	return raw.replace(/\/+$/, "");
 }
 
-function normalizePaths(paths: readonly string[] | undefined): string[] {
+function normalizePaths(paths: readonly string[] | undefined, baseUrl: string): string[] {
+	// The official ChatGPT `/models` route returns the ChatGPT Web roster (`-wm`,
+	// `research`, alpha gates) rather than Codex SKUs; caching it as authoritative
+	// hides new plain Codex models whenever `/codex/models` transiently fails.
+	const defaultPaths = isOfficialCodexApiUrl(baseUrl) ? OFFICIAL_MODEL_LIST_PATHS : CUSTOM_MODEL_LIST_PATHS;
 	if (!paths || paths.length === 0) {
-		return [...DEFAULT_MODEL_LIST_PATHS];
+		return [...defaultPaths];
 	}
 	const normalized = paths
 		.map(path => path.trim())
 		.filter(path => path.length > 0)
 		.map(path => (path.startsWith("/") ? path : `/${path}`));
-	return normalized.length > 0 ? normalized : [...DEFAULT_MODEL_LIST_PATHS];
+	return normalized.length > 0 ? normalized : [...defaultPaths];
 }
 
 function buildModelsUrl(baseUrl: string, path: string, clientVersion: string | undefined): string {
@@ -250,13 +265,22 @@ function normalizeCodexModels(
 	// model.
 	const advertisedSlugs = new Set(parsedEntries.map(parsed => parsed.slug));
 	const bundledCodexModelIds = getBundledCodexModelIds();
+	// Codex's `display_name` is a title-cased slug (`GPT-6.2-Sol`); the same
+	// model's first-party OpenAI row carries the spelling every other surface
+	// uses (`GPT-6.2 Sol`). `keep-bundled-names` only covers ids already in the
+	// bundled Codex catalog, so models Codex lists ahead of it need this.
+	const referenceNames = new Map(getBundledModels("openai").map(model => [model.id, model.name]));
 	const normalized: NormalizedCodexModel[] = [];
 	for (const parsed of parsedEntries) {
 		const canonicalSlug = plainCounterpartForWorkerSlug(parsed.slug, bundledCodexModelIds) ?? parsed.slug;
-		normalized.push(buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, accountId));
+		normalized.push(
+			buildNormalizedCodexModel(parsed, parsed.slug, canonicalSlug, baseUrl, accountId, referenceNames),
+		);
 		const plainSlug = canonicalSlug !== parsed.slug ? canonicalSlug : null;
 		if (plainSlug && !advertisedSlugs.has(plainSlug)) {
-			normalized.push(buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, accountId));
+			normalized.push(
+				buildNormalizedCodexModel(parsed, plainSlug, canonicalSlug, baseUrl, accountId, referenceNames),
+			);
 		}
 	}
 
@@ -356,6 +380,8 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
  * the model's bundled SKU (`slug` itself for plain/unknown rows, the plain
  * counterpart for a safe `-wm` row) and owns the base-model metadata derivation
  * so both listings of a model report the same context window and pricing.
+ * The display name comes from `referenceNames[slug]` when OpenAI ships that
+ * id, else from Codex's `display_name`.
  */
 function buildNormalizedCodexModel(
 	parsed: ParsedCodexModelEntry,
@@ -363,6 +389,7 @@ function buildNormalizedCodexModel(
 	canonicalSlug: string,
 	baseUrl: string,
 	accountId: string | undefined,
+	referenceNames: ReadonlyMap<string, string>,
 ): NormalizedCodexModel {
 	// Codex discovery historically omitted `context_window` for GPT-5.6-family
 	// SKUs (#5705); luna/sol/terra additionally floor the reported value because
@@ -388,14 +415,17 @@ function buildNormalizedCodexModel(
 		priority: parsed.priority,
 		model: {
 			id: slug,
-			name: parsed.name,
+			name: referenceNames.get(slug) ?? parsed.name,
 			api: "openai-codex-responses",
 			provider: "openai-codex",
 			baseUrl,
 			...(accountId && accountId.trim().length > 0
 				? {
 						accountAccess: {
-							[accountId]: parsed.cyberPrograms === undefined ? {} : { cyberPrograms: parsed.cyberPrograms },
+							[accountId]: {
+								...(parsed.cyberPrograms !== undefined ? { cyberPrograms: parsed.cyberPrograms } : {}),
+								...(parsed.serviceTiers !== undefined ? { serviceTiers: parsed.serviceTiers } : {}),
+							},
 						},
 					}
 				: {}),

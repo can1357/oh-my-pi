@@ -3,6 +3,8 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import type { Settings } from "../config/settings";
+import type { EnvPassthrough } from "./py/runtime";
 
 // Eval (per-backend toggles; add more as new backends ship, e.g. eval.ts)
 export const cfgEvalPy = register({
@@ -46,7 +48,7 @@ export const cfgEvalAutoProvision = register({
 export const cfgEvalToolsEnabled = register({
 	id: "eval.tools.enabled",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "shell",
 		group: "Eval & Runtimes",
@@ -87,6 +89,30 @@ export const cfgEvalAutoBackgroundThresholdMs = register({
 	type: "number",
 	default: 60_000,
 });
+
+const EMPTY_STRING_ARRAY: string[] = [];
+
+/** Extra variable names Python kernels (and Python-hosted tool runtimes) inherit; provider API keys stay blocked. */
+export const cfgEvalEnvPassthroughNames = register({
+	id: "eval.envPassthrough.names",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
+/** Extra variable-name prefixes Python kernels inherit; blank prefixes are ignored. */
+export const cfgEvalEnvPassthroughPrefixes = register({
+	id: "eval.envPassthrough.prefixes",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
+/** User-configured env passthrough for `filterEnv`. */
+export function evalEnvPassthrough(settings: Settings): EnvPassthrough {
+	return {
+		names: cfgEvalEnvPassthroughNames.get(settings),
+		prefixes: cfgEvalEnvPassthroughPrefixes.get(settings),
+	};
+}
 
 // Runtime knobs (consumed by eval backends and the /python slash command)
 export const cfgPythonKernelMode = register({

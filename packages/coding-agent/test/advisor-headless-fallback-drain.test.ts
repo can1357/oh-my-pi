@@ -12,7 +12,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -49,11 +49,7 @@ describe("headless advisor drain with a fallback reviewer", () => {
 	});
 
 	async function startSessionWithFailingAdvisor(backupDelayMs = 0) {
-		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!primaryModel) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
-		if (!getBundledModel("anthropic", BACKUP_ADVISOR))
-			throw new Error(`Expected bundled anthropic/${BACKUP_ADVISOR}`);
-
+		const primaryModel = getBundledModel("anthropic", PRIMARY_ADVISOR)!;
 		const primary = createMockModel({ responses: [{ content: ["primary answer"], stopReason: "stop" }] });
 		// The configured advisor endpoint is down: every call fails like an outage.
 		const unavailableAdvisor = createMockModel({
@@ -61,20 +57,6 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		});
 		const backupAdvisor = createMockModel({
 			handler: () => ({ content: [], stopReason: "stop", delayMs: backupDelayMs }),
-		});
-		const advisorStreamFn = (
-			model: Model<Api>,
-			context: Context,
-			options?: SimpleStreamOptions,
-		): AssistantMessageEventStream =>
-			model.id === BACKUP_ADVISOR
-				? backupAdvisor.stream(model, context, options)
-				: unavailableAdvisor.stream(model, context, options);
-
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [] },
-			streamFn: primary.stream,
 		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -85,11 +67,16 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const advised = new AgentSession({
-			agent,
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [] },
+				streamFn: primary.stream,
+			}),
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			advisorStreamFn,
+			advisorStreamFn: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) =>
+				(model.id === BACKUP_ADVISOR ? backupAdvisor : unavailableAdvisor).stream(model, context, options),
 		});
 		session = advised;
 		expect(advised.setAdvisorEnabled(true)).toBe(true);

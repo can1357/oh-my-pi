@@ -1,23 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "@oh-my-pi/pi-catalog/identity/metrics";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
-function model(provider: string, id: string, metrics?: { int?: number; tps?: number }): Model<Api> {
-	return buildModel({
-		id,
-		name: id,
-		provider,
-		api: "openai-completions",
-		baseUrl: "https://example.test/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-		...metrics,
-	} as ModelSpec<Api>);
-}
+const model = (provider: string, id: string, metrics?: { int?: number; tps?: number }): Model<Api> =>
+	buildModel(spec("openai-completions", provider, id, metrics));
 
 const scored = new CatalogMetricsIndex([
 	model("anthropic", "claude-fable-5-1", { int: 65.7, tps: 66.2 }),
@@ -38,22 +26,73 @@ describe("CatalogMetricsIndex", () => {
 			"us.anthropic.claude-opus-4-1-20250805-v1:0",
 			50.2,
 		],
+		[
+			"dated snapshot never strips to a sibling revision",
+			"amazon-bedrock",
+			"anthropic.claude-opus-4-1-20250805-v1:0",
+			50.2,
+		],
+		["bare id inherits its sole dated snapshot", "anthropic", "claude-opus-4-1", 50.2],
+		["no sibling-revision fallback", "anthropic", "claude-opus-4-5", undefined],
+		["no crossing product lines sharing a revision", "openai", "gpt-5.6-luna", undefined],
+		["no crossing to a pro line", "openai", "gpt-5.5-pro", undefined],
 		["mantle vendor prefix with dotted revision", "bedrock-mantle", "openai.gpt-5.5", 56.3],
 		["effort lane collapses to its base id", "cursor", "claude-fable-5-1-high", 65.7],
 		["namespaced gateway id", "openrouter", "openai/gpt-5.6-terra", 56.6],
-	])("resolves %s", (_label, provider, id, int) => {
+	] as const)("resolves %s", (_label, provider, id, int) => {
 		expect(scored.resolve(model(provider, id))?.int).toBe(int);
 	});
 
-	test("does not cross product lines that share a revision", () => {
-		expect(scored.resolve(model("openai", "gpt-5.6-luna"))).toBeUndefined();
-		expect(scored.resolve(model("openai", "gpt-5.5-pro"))).toBeUndefined();
+	test("an incompatible first canonical key falls through to wire candidates before the logical id", () => {
+		const base = model("openai", "gpt-5.5", { int: 10 });
+		const logical = "gpt-5.5-logical";
+		const id = "gateway/gpt-5.5:cloud";
+		const query = { ...base, id, identity: { ...base.identity, logicalId: logical } };
+		const index = new CatalogMetricsIndex([
+			{ ...base, id: "gpt-5.5-cloud", identity: { ...base.identity, thinkingVariant: true }, int: 20 },
+			{ ...base, id: logical, int: 30 },
+			base,
+		]);
+		expect(index.resolve(query)?.int).toBe(10);
+		// The same wire id's expanded keys may be reused, not its identity-specific winner.
+		expect(index.resolve({ ...query, identity: { ...query.identity, thinkingVariant: true } })?.int).toBe(20);
 	});
 
-	test("does not strip a dated snapshot down to a sibling revision", () => {
-		// `claude-opus-4-1-...` must never fall through to `claude-opus-4`.
-		expect(scored.resolve(model("amazon-bedrock", "anthropic.claude-opus-4-1-20250805-v1:0"))?.int).toBe(50.2);
-		expect(scored.resolve(model("anthropic", "claude-opus-4-1"))).toBeUndefined();
+	test("an unscored class can acquire a canonical match on add; unknown still matches only by exact id", () => {
+		const row = model("openai", "gpt-5.5", { int: 10 });
+		const query = { ...row, id: " proxy/gpt-5.5 " };
+		const index = new CatalogMetricsIndex([{ ...row, id: "opaque", identity: { class: "unknown" } }]);
+		expect(index.resolve(query)).toBeUndefined();
+		index.add([row]);
+		expect(index.resolve(query)?.int).toBe(10);
+		expect(index.resolve({ ...row, id: "proxy/opaque", identity: { class: "unknown" } })).toBeUndefined();
+		expect(index.resolve({ ...row, id: "opaque", identity: { class: "unknown" } })?.int).toBe(10);
+	});
+
+	test("a dated snapshot fills only fields the bare id lacks, and two snapshots fill nothing", () => {
+		const index = new CatalogMetricsIndex([
+			model("deepseek", "deepseek-v4.1-flash", { tps: 204.3 }),
+			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+			model("openai", "gpt-5.5-0423", { int: 50 }),
+			model("openai", "gpt-5.5-0813", { int: 56 }),
+		]);
+		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
+		expect(index.resolve(model("openrouter", "openai/gpt-5.5"))).toBeUndefined();
+		// A different revision never borrows the snapshot.
+		expect(index.resolve(model("deepseek", "deepseek-v4-flash"))).toBeUndefined();
+	});
+
+	test("an explicitly dated id never inherits a different dated snapshot's metrics", () => {
+		const index = new CatalogMetricsIndex([
+			model("openai", "gpt-5.5-0423", { int: 50, tps: 70 }),
+			model("anthropic", "claude-opus-4-1-20250805", { int: 40 }),
+		]);
+		expect(index.resolve(model("openai", "gpt-5.5-0813"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250901-v1:0"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250805-v1:0"))?.int).toBe(40);
+		const alias = model("openai", "gpt-5.5");
+		expect(index.resolve(alias)).toEqual({ int: 50, tps: 70 });
+		expect(index.resolve({ ...alias, identity: { ...alias.identity, logicalId: "gpt-5.5-0813" } })).toBeUndefined();
 	});
 
 	test("exact id wins over dialect matching and merges partial rows", () => {

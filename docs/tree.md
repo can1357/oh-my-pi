@@ -17,7 +17,7 @@ Primary implementation:
 - `packages/coding-agent/src/slash-commands/builtin-session.ts` (`/tree`, `/branch` command routing)
 - `packages/coding-agent/src/modes/controllers/input-controller.ts` (keybinding wiring, double-escape behavior)
 - `packages/coding-agent/src/modes/controllers/selector-controller.ts` (tree UI launch + summary prompt flow)
-- `packages/tui/src/overlays/tree-selector.ts` (navigation, filters, search, labels, rendering)
+- `packages/coding-agent/src/ui/overlays/pickers/tree-selector.tsx` (navigation, filters, search, labels, rendering)
 - `packages/coding-agent/src/session/agent-session.ts` (`navigateTree` leaf switching + optional summary)
 - `packages/coding-agent/src/session/session-manager.ts` (`getTree`, `branch`, `branchWithSummary`, `resetLeaf`, label persistence)
 
@@ -28,10 +28,10 @@ Any of the following opens the same selector:
 - `/tree`
 - configured keybinding for the `app.session.tree` action
 
-Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind calls `navigateTree(..., { summarize: false })` for every target and stays in the current session file. User-request drafts replace the editor text.
+Double-escape on an empty editor follows `doubleEscapeAction`: `rewind` (default) opens the fullscreen transcript rewind selector, `tree` opens this tree selector, and `none` disables the shortcut. Transcript rewind (also `/branch` or `/rewind`) creates a new session from the selected point, leaving the original session file unchanged. Selecting a user request restores its draft in the editor and keeps only the conversation before that request in the new session. If the original session is saved on disk, the rewind status toast offers an **Undo** action to return to it (also restoring the pre-rewind editor draft for user-request targets). Use `/resume` to reopen the original session later.
 
 Rewind opens on the latest ~600 entries, keeping whole user turns (which may exceed the limit). Press `a` for all earlier history without changing the selected point or branch.
-Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip when available. These controls belong to transcript rewind, not the tree selector below.
+Press `f` to filter the replayed transcript (loading the whole branch); Left/Right navigate the rewind selector's sibling-branch strip within the current session tree when available. These controls belong to transcript rewind, not the tree selector below.
 
 ## Tree UI model
 
@@ -76,16 +76,22 @@ The selector recenters around current selection and shows up to:
 - `Ctrl+O`: cycle filter forward
 - `Shift+Ctrl+O`: cycle filter backward
 - `Alt+D/T/U/L/A`: jump directly to a filter
+- `app.tree.graph` (default `Alt+B`): swap between the Branches graph and the entry list; the selected entry's branch row takes the selection into the graph, and the list comes back under its last filter
 
 ## Filters and search semantics
 
-Initial mode comes from `treeFilterMode` (default `default`). Modes cycle in this order:
+Initial mode comes from `treeFilterMode` (default `branches`; a session that never branched opens on `default` instead). Modes cycle in this order:
 
-1. `default`
-2. `no-tools`
-3. `user-only`
-4. `labeled-only`
-5. `all`
+1. `branches`
+2. `default`
+3. `no-tools`
+4. `user-only`
+5. `labeled-only`
+6. `all`
+
+### `branches`
+
+The conversation's branches as a lane graph: one row per split (where branches part, after the prompt above it) and per branch end (named by the prompt it went on with, and where it ended). Enter on a split switches to it; on an end, to that branch's last entry. Search matches the row text and labels. In Tern the same graph also stands above the preview on every tab, following the selection.
 
 ### `default`
 
@@ -228,14 +234,14 @@ Label edits in tree UI call `appendLabelChange(targetId, label)`.
 
 ## `/tree` vs adjacent operations
 
-| Operation                   | Scope                 | Result                                                                            |
-| --------------------------- | --------------------- | --------------------------------------------------------------------------------- |
-| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                          |
-| `/branch` (alias `/rewind`) | Current session file  | Opens transcript rewind; moves the leaf in place and restores user-request drafts |
-| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                              |
-| `/resume`                   | Session list          | Switches to another session file                                                  |
+| Operation                   | Scope                 | Result                                                                                                                             |
+| --------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `/tree`                     | Current session file  | Moves leaf to selected point (same file)                                                                                           |
+| `/branch` (alias `/rewind`) | New session file      | Opens transcript rewind (also Esc Esc); branches the conversation up to the pick into a new session, restoring user-request drafts |
+| `/fork`                     | Whole current session | Duplicates session into a new persisted session file                                                                               |
+| `/resume`                   | Session list          | Switches to another session file                                                                                                   |
 
-Key distinction: `/tree` and `/branch` navigate inside one session file. `/fork` duplicates the file; `/resume` switches files. The programmatic `AgentSession.branch()` API still creates a separate branched session.
+Key distinction: `/tree` navigates inside one session file. `/branch` moves onto a new file holding the path up to the pick and leaves the current file unchanged; `/fork` duplicates the file; `/resume` switches files.
 
 ## Operator workflows
 

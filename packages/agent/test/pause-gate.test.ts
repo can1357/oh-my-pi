@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, agentLoop, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { createUserMessage } from "./helpers";
@@ -10,34 +10,16 @@ function identityConverter(messages: AgentMessage[]): Message[] {
 	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
 }
 
-function makeEchoTool(executed: string[]): AgentTool {
-	const toolSchema = type({ msg: "string" });
-	const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
+const echoSchema = type({ msg: "string" });
+/** An echo tool recording each executed message, optionally awaiting `beforeExecute` first. */
+function makeEchoTool(executed: string[], beforeExecute?: (message: string) => void | Promise<void>): AgentTool {
+	const echoTool: AgentTool<typeof echoSchema, { msg: string }> = {
 		name: "echo",
 		label: "Echo",
 		description: "Echo a message back",
-		parameters: toolSchema,
+		parameters: echoSchema,
 		async execute(_toolCallId, params) {
-			executed.push(params.msg);
-			return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
-		},
-	};
-	return echoTool as AgentTool;
-}
-
-function makeConcurrentEchoTool(
-	executed: string[],
-	beforeExecute: (message: string) => void | Promise<void>,
-): AgentTool {
-	const toolSchema = type({ msg: "string" });
-	const echoTool: AgentTool<typeof toolSchema, { msg: string }> = {
-		name: "echo",
-		label: "Echo",
-		description: "Echo a message back",
-		parameters: toolSchema,
-		concurrency: "shared",
-		async execute(_toolCallId, params) {
-			await beforeExecute(params.msg);
+			await beforeExecute?.(params.msg);
 			executed.push(params.msg);
 			return { content: [{ type: "text", text: `echoed:${params.msg}` }], details: params };
 		},
@@ -58,7 +40,12 @@ function runLoop(mock: MockModel, tools: AgentTool[] = [], options: LoopOptions 
 	).result();
 }
 
-function observeGateWait() {
+interface GateWait {
+	parked: Promise<void>;
+	restore(): void;
+}
+
+function observeGateWait(): GateWait {
 	const parked = Promise.withResolvers<void>();
 	const originalWait = agentPauseGate.waitUntilResumed;
 	agentPauseGate.waitUntilResumed = (signal?: AbortSignal) => {
@@ -79,112 +66,67 @@ describe("agentPauseGate", () => {
 		agentPauseGate.resume();
 	});
 
+	// Signals exactly when the loop parks on the gate: a test-local manual patch (not vi.spyOn)
+	// so a sibling file's restoreAllMocks cannot remove it, and a gate regression that never
+	// parks hangs the await (test timeout) instead of racing past a vacuous assertion.
+	let gateWait: GateWait;
+	beforeEach(() => {
+		gateWait = observeGateWait();
+	});
+	afterEach(() => {
+		gateWait.restore();
+	});
+
 	it("holds the next model call while paused and releases it on resume", async () => {
 		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const parked = Promise.withResolvers<void>();
-		const originalWait = agentPauseGate.waitUntilResumed;
-		agentPauseGate.waitUntilResumed = (signal?: AbortSignal) => {
-			parked.resolve();
-			return originalWait.call(agentPauseGate, signal);
-		};
 		expect(agentPauseGate.pause()).toBe(true);
 		expect(agentPauseGate.pause()).toBe(false); // already engaged
 
-		const result = agentLoop([createUserMessage("hi")], context, config, undefined, mock.stream).result();
-		await parked.promise;
-		expect(mock.calls.length).toBe(0); // parked before the first provider call
+		const result = runLoop(mock);
+		await gateWait.parked;
+		expect(mock.calls).toHaveLength(0); // parked before the first provider call
 
-		try {
-			expect(agentPauseGate.resume()).toBeGreaterThanOrEqual(0);
-			const messages = await result;
-			expect(mock.calls.length).toBe(1);
-			expect(messages[messages.length - 1].role).toBe("assistant");
-		} finally {
-			agentPauseGate.waitUntilResumed = originalWait;
-		}
+		expect(agentPauseGate.resume()).toBeGreaterThanOrEqual(0);
+		expect((await result).at(-1)?.role).toBe("assistant");
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("holds tool execution at the tool boundary when paused mid-turn", async () => {
 		const executed: string[] = [];
-		// Signal exactly when the loop parks on the gate. A test-local manual
-		// patch (not vi.spyOn) so a sibling file's restoreAllMocks cannot remove
-		// it, and a gate regression that never parks hangs this await (test
-		// timeout) instead of racing past a vacuous assertion.
-		const toolBoundary = Promise.withResolvers<void>();
-		const originalWait = agentPauseGate.waitUntilResumed;
-		agentPauseGate.waitUntilResumed = (signal?: AbortSignal) => {
-			toolBoundary.resolve();
-			return originalWait.call(agentPauseGate, signal);
-		};
 		const mock = createMockModel({
 			responses: [
 				() => {
-					// Engage the gate while the model response is being produced: the
-					// turn's tool batch must park before the tool starts.
+					// Engage the gate while the response is produced: the tool batch must park before the tool starts.
 					agentPauseGate.pause();
-					return { content: [{ type: "toolCall" as const, name: "echo", arguments: { msg: "frozen" } }] };
+					return { content: [echoCall("frozen")] };
 				},
 				{ content: ["done"] },
 			],
 		});
-		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [makeEchoTool(executed)] };
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
 
-		try {
-			const result = agentLoop([createUserMessage("run echo")], context, config, undefined, mock.stream).result();
-			await toolBoundary.promise;
-			expect(executed).toEqual([]); // tool parked, not started
-			expect(mock.calls.length).toBe(1); // and no follow-up model call either
+		const result = runLoop(mock, [makeEchoTool(executed)]);
+		await gateWait.parked;
+		expect(executed).toEqual([]); // tool parked, not started
+		expect(mock.calls).toHaveLength(1); // and no follow-up model call either
 
-			agentPauseGate.resume();
-			await result;
-			expect(executed).toEqual(["frozen"]);
-			expect(mock.calls.length).toBe(2);
-		} finally {
-			agentPauseGate.waitUntilResumed = originalWait;
-		}
+		agentPauseGate.resume();
+		await result;
+		expect(executed).toEqual(["frozen"]);
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("lets an external abort unwind a parked run without releasing the gate", async () => {
 		const mock = createMockModel({ responses: [{ content: ["never sent"] }] });
-		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
 		const abortController = new AbortController();
-
-		const parked = Promise.withResolvers<void>();
-		const originalWait = agentPauseGate.waitUntilResumed;
-		agentPauseGate.waitUntilResumed = (signal?: AbortSignal) => {
-			parked.resolve();
-			return originalWait.call(agentPauseGate, signal);
-		};
 		agentPauseGate.pause();
-		const result = agentLoop(
-			[createUserMessage("hi")],
-			context,
-			config,
-			abortController.signal,
-			mock.stream,
-		).result();
-		await parked.promise;
+		const result = runLoop(mock, [], {}, abortController.signal);
+		await gateWait.parked;
 		abortController.abort("user interrupt");
 
-		// The run must terminate as aborted promptly (not stay parked until
-		// resume). The provider request itself carries the aborted signal, so
-		// whether the transport is entered at all is an implementation detail.
-		try {
-			const messages = await result;
-			const last = messages[messages.length - 1];
-			expect(last.role).toBe("assistant");
-			if (last.role === "assistant") {
-				expect(last.stopReason).toBe("aborted");
-			}
-			expect(agentPauseGate.paused).toBe(true); // aborting one run never resumes the process
-		} finally {
-			agentPauseGate.waitUntilResumed = originalWait;
-		}
+		// The run terminates as aborted promptly instead of staying parked until resume; whether
+		// the transport is entered with the aborted signal is an implementation detail.
+		expect((await result).at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		expect(agentPauseGate.paused).toBe(true); // aborting one run never resumes the process
 	});
 
 	it("re-parks a waiter when the gate is re-engaged in the same tick as resume", async () => {
@@ -267,41 +209,36 @@ describe("agentPauseGate", () => {
 		const mock = createMockModel({
 			responses: [{ content: [echoCall("first"), echoCall("second")] }, { content: ["done"] }],
 		});
-		const gateWait = observeGateWait();
-		try {
-			const result = runLoop(
-				mock,
-				[
-					makeConcurrentEchoTool(executed, async msg => {
-						if (msg === "first") {
-							agentPauseGate.pause();
-							started.resolve();
-							await release.promise;
-						}
-					}),
-				],
-				{
-					onPauseChange: value => {
-						transitions.push(value);
-						if (value) paused.resolve();
-					},
+		const result = runLoop(
+			mock,
+			[
+				makeEchoTool(executed, async msg => {
+					if (msg === "first") {
+						agentPauseGate.pause();
+						started.resolve();
+						await release.promise;
+					}
+				}),
+			],
+			{
+				onPauseChange: value => {
+					transitions.push(value);
+					if (value) paused.resolve();
 				},
-			);
-			await started.promise;
-			await gateWait.parked;
-			expect(transitions).not.toContain(true);
-			expect(executed).toEqual([]);
-			release.resolve();
-			await paused.promise;
-			expect(transitions).toContain(true);
-			expect(executed).toEqual(["first"]);
-			agentPauseGate.resume();
-			await result;
-			expect(executed).toEqual(["first", "second"]);
-			expect(mock.calls).toHaveLength(2);
-		} finally {
-			gateWait.restore();
-		}
+			},
+		);
+		await started.promise;
+		await gateWait.parked;
+		expect(transitions).not.toContain(true);
+		expect(executed).toEqual([]);
+		release.resolve();
+		await paused.promise;
+		expect(transitions).toContain(true);
+		expect(executed).toEqual(["first"]);
+		agentPauseGate.resume();
+		await result;
+		expect(executed).toEqual(["first", "second"]);
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("pauses after asynchronous beforeModelCall preparation and before the provider call", async () => {
@@ -329,51 +266,41 @@ describe("agentPauseGate", () => {
 	});
 
 	it("clears Agent pause acknowledgement on re-pause and abort", async () => {
-		const gateWait = observeGateWait();
-		try {
-			const mock = createMockModel({ responses: [{ content: ["never sent"] }] });
-			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
-			agentPauseGate.pause();
-			const prompt = agent.prompt("hi");
-			await gateWait.parked;
-			expect(agent.isPaused).toBe(true);
-			expect(agent.state.isStreaming).toBe(true);
-			agentPauseGate.resume();
-			expect(agent.isPaused).toBe(false);
-			agentPauseGate.pause();
-			expect(agent.isPaused).toBe(true);
-			await Promise.resolve();
-			expect(agent.isPaused).toBe(true);
-			agent.abort();
-			expect(agent.isPaused).toBe(false);
-			await prompt;
-			expect(agent.state.isStreaming).toBe(false);
-		} finally {
-			gateWait.restore();
-		}
+		const mock = createMockModel({ responses: [{ content: ["never sent"] }] });
+		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+		agentPauseGate.pause();
+		const prompt = agent.prompt("hi");
+		await gateWait.parked;
+		expect(agent.isPaused).toBe(true);
+		expect(agent.state.isStreaming).toBe(true);
+		agentPauseGate.resume();
+		expect(agent.isPaused).toBe(false);
+		agentPauseGate.pause();
+		expect(agent.isPaused).toBe(true);
+		await Promise.resolve();
+		expect(agent.isPaused).toBe(true);
+		agent.abort();
+		expect(agent.isPaused).toBe(false);
+		await prompt;
+		expect(agent.state.isStreaming).toBe(false);
 	});
 
 	it("keeps a parked prompt running when a pause listener throws", async () => {
-		const gateWait = observeGateWait();
-		try {
-			const mock = createMockModel({ responses: [{ content: ["done"] }] });
-			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
-			const transitions: boolean[] = [];
-			agent.onPauseChange(paused => {
-				transitions.push(paused);
-				throw new Error("observer failed");
-			});
-			agentPauseGate.pause();
-			const prompt = agent.prompt("hi");
-			await gateWait.parked;
-			expect(agent.isPaused).toBe(true);
-			agentPauseGate.resume();
-			await prompt;
-			expect(transitions).toEqual([true, false]);
-			expect(agent.state.error).toBeUndefined();
-			expect(mock.calls).toHaveLength(1);
-		} finally {
-			gateWait.restore();
-		}
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+		const transitions: boolean[] = [];
+		agent.onPauseChange(paused => {
+			transitions.push(paused);
+			throw new Error("observer failed");
+		});
+		agentPauseGate.pause();
+		const prompt = agent.prompt("hi");
+		await gateWait.parked;
+		expect(agent.isPaused).toBe(true);
+		agentPauseGate.resume();
+		await prompt;
+		expect(transitions).toEqual([true, false]);
+		expect(agent.state.error).toBeUndefined();
+		expect(mock.calls).toHaveLength(1);
 	});
 });

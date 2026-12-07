@@ -1,27 +1,29 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionList } from "@oh-my-pi/pi-tui/overlays/extensions/extension-list";
-import type { Extension } from "@oh-my-pi/pi-tui/overlays/extensions/types";
-import { HistorySearchComponent } from "@oh-my-pi/pi-tui/overlays/history-search";
-import { RewindSelectorComponent } from "@oh-my-pi/pi-tui/overlays/rewind-selector";
-import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import type { SessionMessageEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ExtensionListModel } from "../src/ui/overlays/panels/extension-list-model";
+import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
+import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
+import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
+import { TreeSelector } from "../src/ui/overlays/pickers/tree-selector";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const CTRL_N = "\x0e";
 const CTRL_P = "\x10";
-const TEST_KEYBINDINGS = KeybindingsManager.inMemory({
-	"tui.select.up": "ctrl+p",
-	"tui.select.down": "ctrl+n",
-});
-
+const ALT_UP = "\x1b[1;3A";
+const ALT_DOWN = "\x1b[1;3B";
+const SHIFT_LEFT = "\x1b[1;2D";
+const SHIFT_RIGHT = "\x1b[1;2C";
+const HOME = "\x1b[H";
+const END = "\x1b[F";
+const PAGE_UP = "\x1b[5~";
+const PAGE_DOWN = "\x1b[6~";
+const TEST_KEYBINDINGS = KeybindingsManager.inMemory({ "tui.select.up": "ctrl+p", "tui.select.down": "ctrl+n" });
 // Branch navigation ships unbound; traversal tests opt into the documented Shift+arrow bindings.
 const BRANCH_KEYBINDINGS = KeybindingsManager.inMemory({
 	"app.tree.previousBranch": "shift+left",
@@ -29,99 +31,85 @@ const BRANCH_KEYBINDINGS = KeybindingsManager.inMemory({
 });
 
 const tempDirs: TempDir[] = [];
+const mounted: LayerTerminal[] = [];
 
 beforeAll(() => {
-	initTheme();
 	// The default registry is TUI-only; the app registry carries the `app.tree.*` branch bindings.
 	setKeybindings(KeybindingsManager.inMemory());
 });
 
 afterEach(async () => {
+	for (const selector of mounted.splice(0)) selector.dispose();
 	setKeybindings(KeybindingsManager.inMemory());
 	HistoryStorage.close();
 	await Bun.sleep(0);
 	await Promise.all(tempDirs.splice(0).map(tempDir => tempDir.remove().catch(() => {})));
 });
 
-function createSession(id: string, title: string): SessionInfo {
+/** Mounts a selector whose `onSelect` records into the returned list; `press` sends each key then Enter. */
+function mount(render: (onSelect: (value: string) => void) => unknown, fullscreen = false) {
+	const selected: string[] = [];
+	const layer = mountLayer(() => render(value => selected.push(value)) as never, { fullscreen });
+	mounted.push(layer);
+	const press = (...keys: string[]) => {
+		for (const key of keys) {
+			layer.handleInput(key);
+			layer.handleInput("\n");
+		}
+		return selected;
+	};
+	return { layer, selected, press };
+}
+
+const mountTree = (roots: SessionTreeNode[], currentLeafId: string) =>
+	mount(onSelect => TreeSelector({ roots, currentLeafId, terminalHeight: 40, onSelect, onCancel: () => {} }), true);
+
+const toolResult = (text: string): AgentMessage => ({
+	role: "toolResult",
+	toolCallId: `call-${text}`,
+	toolName: "read",
+	content: [{ type: "text", text }],
+	isError: false,
+	timestamp: 2,
+});
+
+/** A tree node; a `model` node is a model_change entry the default filter hides. */
+function node(
+	id: string,
+	children: SessionTreeNode[] = [],
+	message: AgentMessage | "model" = { role: "user", content: id, timestamp: 1 },
+): SessionTreeNode {
+	const base = { id, parentId: null, timestamp: "2024-01-01T00:00:00Z" };
+	for (const child of children) child.entry.parentId = id;
 	return {
-		path: `/tmp/${id}.jsonl`,
-		id,
-		cwd: "/tmp",
-		title,
-		created: new Date("2024-01-01T00:00:00Z"),
-		modified: new Date("2024-01-02T00:00:00Z"),
-		messageCount: 1,
-		size: 0,
-		firstMessage: `${title} first message`,
-		allMessagesText: `${title} first message`,
+		entry:
+			message === "model"
+				? { ...base, type: "model_change", model: "test/model" }
+				: { ...base, type: "message", message },
+		children,
 	};
 }
 
-function createMessageNode(id: string, parentId: string | null, content: string): SessionTreeNode {
-	const message: AgentMessage = { role: "user", content, timestamp: 1 };
-	return {
-		entry: {
-			type: "message",
-			id,
-			parentId,
-			timestamp: "2024-01-01T00:00:00Z",
-			message,
-		},
-		children: [],
-	};
-}
-function createAgentMessageNode(id: string, parentId: string | null, message: AgentMessage): SessionTreeNode {
-	return {
-		entry: {
-			type: "message",
-			id,
-			parentId,
-			timestamp: "2024-01-01T00:00:00Z",
-			message,
-		},
-		children: [],
-	};
-}
-
-function createModelNode(id: string, parentId: string | null): SessionTreeNode {
-	return {
-		entry: {
-			type: "model_change",
-			id,
-			parentId,
-			timestamp: "2024-01-01T00:00:00Z",
-			model: "test/model",
-		},
-		children: [],
-	};
-}
-
-function createExtension(id: string, displayName: string): Extension {
+function createExtension(id: string): Extension {
 	return {
 		id,
 		kind: "tool",
 		name: id,
-		displayName,
-		description: displayName,
+		displayName: id,
+		description: id,
 		path: `/tmp/${id}.md`,
-		source: {
-			provider: "test-provider",
-			providerName: "Test Provider",
-			level: "project",
-		},
+		source: { provider: "test-provider", providerName: "Test Provider", level: "project" },
 		state: "active",
 		raw: {},
 	};
 }
 
-async function createHistoryStorage(prompts: string[]): Promise<HistoryStorage> {
+async function mountHistory(prompts: string[]) {
 	const dir = TempDir.createSync("@omp-history-nav-");
 	tempDirs.push(dir);
 	HistoryStorage.close();
 	const storage = HistoryStorage.open(dir.join("history.db"));
-	// add() batches writes behind a 100ms AsyncDrain timer. Drive that timer with
-	// fake timers so the flush is instant instead of waiting real wall-clock time.
+	// add() batches writes behind a 100ms timer; fake timers make the flush instant.
 	vi.useFakeTimers();
 	try {
 		const writes = prompts.map(prompt => storage.add(prompt));
@@ -130,47 +118,37 @@ async function createHistoryStorage(prompts: string[]): Promise<HistoryStorage> 
 	} finally {
 		vi.useRealTimers();
 	}
-	return storage;
+	return mount(onSelect => HistorySearch({ source: storage, onSelect, onCancel: () => {} }));
 }
 
 describe("selector navigation keybindings", () => {
-	it("uses tui.select.down in the session selector", () => {
+	it("uses tui.select.down in the session selector and session tree", () => {
 		setKeybindings(TEST_KEYBINDINGS);
-		const selected: string[] = [];
-		const selector = new SessionSelectorComponent(
-			[createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
-			session => selected.push(session.path),
-			() => {},
-			() => {},
+		const session = (id: string) => ({
+			path: `/tmp/${id}.jsonl`,
+			id,
+			cwd: "/tmp",
+			title: id,
+			created: new Date("2024-01-01T00:00:00Z"),
+			modified: new Date("2024-01-02T00:00:00Z"),
+			messageCount: 1,
+			size: 0,
+			firstMessage: `${id} first message`,
+			allMessagesText: `${id} first message`,
+		});
+		const sessions = mount(onSelect =>
+			SessionSelector({
+				sessions: [session("session-a"), session("session-b")],
+				onSelect: info => onSelect(info.path),
+				onCancel: () => {},
+			}),
 		);
-
-		selector.handleInput(CTRL_N);
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["/tmp/session-b.jsonl"]);
+		expect(sessions.press(CTRL_N)).toEqual(["/tmp/session-b.jsonl"]);
+		expect(mountTree([node("root", [node("child")])], "root").press(CTRL_N)).toEqual(["child"]);
 	});
 
-	it("uses tui.select.down in the session tree", () => {
-		setKeybindings(TEST_KEYBINDINGS);
-		const root = createMessageNode("root", null, "Root");
-		const child = createMessageNode("child", "root", "Child");
-		root.children.push(child);
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"root",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-		selector.handleInput(CTRL_N);
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["child"]);
-	});
 	it("traverses actual turns and jumps to first/last visible tree items", () => {
-		const firstUser = createMessageNode("first-user", null, "First question");
-		const assistant = createAgentMessageNode("assistant", "first-user", {
+		const assistant: AgentMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: "Working on it" }],
 			api: "anthropic-messages",
@@ -186,52 +164,23 @@ describe("selector navigation keybindings", () => {
 			},
 			stopReason: "toolUse",
 			timestamp: 2,
-		});
-		const firstToolResult = createAgentMessageNode("first-tool-result", "assistant", {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [{ type: "text", text: "first file contents" }],
-			isError: false,
-			timestamp: 3,
-		});
-		const secondUser = createMessageNode("second-user", "first-tool-result", "Second question");
-		const trailingToolResult = createAgentMessageNode("trailing-tool-result", "second-user", {
-			role: "toolResult",
-			toolCallId: "call-2",
-			toolName: "read",
-			content: [{ type: "text", text: "second file contents" }],
-			isError: false,
-			timestamp: 5,
-		});
-		firstUser.children.push(assistant);
-		assistant.children.push(firstToolResult);
-		firstToolResult.children.push(secondUser);
-		secondUser.children.push(trailingToolResult);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[firstUser],
-			"trailing-tool-result",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[1;3A");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;3A");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;3A");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;3B");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[F");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[H");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual([
+		};
+		const roots = [
+			node("first-user", [
+				node(
+					"assistant",
+					[
+						node(
+							"first-tool-result",
+							[node("second-user", [node("trailing-tool-result", [], toolResult("second"))])],
+							toolResult("first"),
+						),
+					],
+					assistant,
+				),
+			]),
+		];
+		expect(mountTree(roots, "trailing-tool-result").press(ALT_UP, ALT_UP, ALT_UP, ALT_DOWN, END, HOME)).toEqual([
 			"second-user",
 			"assistant",
 			"first-user",
@@ -242,234 +191,87 @@ describe("selector navigation keybindings", () => {
 	});
 
 	it("honors configured row bindings before Alt+Up and Alt+Down turn traversal", () => {
-		setKeybindings(
-			KeybindingsManager.inMemory({
-				"tui.select.up": "alt+up",
-				"tui.select.down": "alt+down",
-			}),
-		);
-		const firstUser = createMessageNode("first-user", null, "First question");
-		const toolResult = createAgentMessageNode("tool-result", "first-user", {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [{ type: "text", text: "file contents" }],
-			isError: false,
-			timestamp: 2,
-		});
-		const secondUser = createMessageNode("second-user", "tool-result", "Second question");
-		firstUser.children.push(toolResult);
-		toolResult.children.push(secondUser);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[firstUser],
-			"first-user",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[1;3B");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;3A");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["tool-result", "first-user"]);
+		setKeybindings(KeybindingsManager.inMemory({ "tui.select.up": "alt+up", "tui.select.down": "alt+down" }));
+		const roots = [node("first-user", [node("tool-result", [node("second-user")], toolResult("file"))])];
+		expect(mountTree(roots, "first-user").press(ALT_DOWN, ALT_UP)).toEqual(["tool-result", "first-user"]);
 	});
 
 	it("uses rendered tree order for Home and End across branches", () => {
-		const root = createMessageNode("root", null, "Root");
-		const activeBranch = createMessageNode("active-branch", "root", "Active branch");
-		const inactiveBranch = createMessageNode("inactive-branch", "root", "Inactive branch");
-		root.children.push(activeBranch, inactiveBranch);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"active-branch",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[F");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[H");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["inactive-branch", "root"]);
-	});
-
-	it("uses Shift+Left and Shift+Right to cycle visible branches through filtered heads", () => {
-		setKeybindings(BRANCH_KEYBINDINGS);
-		const root = createMessageNode("root", null, "Root");
-		const activeBranch = createMessageNode("active-branch", "root", "Active branch");
-		const filteredBranch = createModelNode("filtered-branch", "root");
-		const promotedHead = createModelNode("promoted-head", "root");
-		const promotedMessage = createMessageNode("promoted-message", "promoted-head", "Promoted branch");
-		promotedHead.children.push(promotedMessage);
-		root.children.push(activeBranch, filteredBranch, promotedHead);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"active-branch",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[1;2C");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;2D");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["promoted-message", "active-branch"]);
-	});
-
-	it("wraps Shift+Left past a branch head that is itself a fork", () => {
-		setKeybindings(BRANCH_KEYBINDINGS);
-		const root = createMessageNode("root", null, "Root");
-		const forkA = createMessageNode("a", "root", "Branch A");
-		const a1 = createMessageNode("a1", "a", "Branch A1");
-		const a2 = createMessageNode("a2", "a", "Branch A2");
-		const branchB = createMessageNode("b", "root", "Branch B");
-		forkA.children.push(a1, a2);
-		root.children.push(forkA, branchB);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"a1",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-		for (let press = 0; press < 5; press++) {
-			selector.handleInput("\x1b[1;2D");
-			selector.handleInput("\n");
-		}
-
-		expect(selected).toEqual(["a", "b", "a2", "a1", "a"]);
+		const roots = [node("root", [node("active-branch"), node("inactive-branch")])];
+		expect(mountTree(roots, "active-branch").press(END, HOME)).toEqual(["inactive-branch", "root"]);
 	});
 
 	it("leaves branch navigation unbound by default and follows configured bindings", () => {
-		const root = createMessageNode("root", null, "Root");
-		const activeBranch = createMessageNode("active-branch", "root", "Active branch");
-		const siblingBranch = createMessageNode("sibling-branch", "root", "Sibling branch");
-		root.children.push(activeBranch, siblingBranch);
-		const navigate = (keys: string[]) => {
-			const selected: string[] = [];
-			const selector = new TreeSelectorComponent(
-				[root],
-				"active-branch",
-				40,
-				id => selected.push(id),
-				() => {},
-			);
-			for (const key of keys) {
-				selector.handleInput(key);
-				selector.handleInput("\n");
-			}
-			return selected;
-		};
-
+		const roots = () => [node("root", [node("active-branch"), node("sibling-branch")])];
 		// Default registry: Shift+arrows do nothing, so Enter re-selects the starting row.
-		expect(navigate(["\x1b[1;2C", "\x1b[1;2D"])).toEqual(["active-branch", "active-branch"]);
-
+		expect(mountTree(roots(), "active-branch").press(SHIFT_RIGHT, SHIFT_LEFT)).toEqual([
+			"active-branch",
+			"active-branch",
+		]);
 		setKeybindings(KeybindingsManager.inMemory({ "app.tree.nextBranch": "ctrl+n" }));
-		expect(navigate([CTRL_N])).toEqual(["sibling-branch"]);
+		expect(mountTree(roots(), "active-branch").press(CTRL_N)).toEqual(["sibling-branch"]);
+	});
+
+	it.each([
+		[
+			"cycles visible branches through filtered heads",
+			[
+				node("root", [
+					node("active-branch"),
+					node("filtered-branch", [], "model"),
+					node("promoted-head", [node("promoted-message")], "model"),
+				]),
+			],
+			"active-branch",
+			[SHIFT_RIGHT, SHIFT_LEFT],
+			["promoted-message", "active-branch"],
+		],
+		[
+			"wraps Shift+Left past a branch head that is itself a fork",
+			[node("root", [node("a", [node("a1"), node("a2")]), node("b")])],
+			"a1",
+			Array(5).fill(SHIFT_LEFT),
+			["a", "b", "a2", "a1", "a"],
+		],
+		[
+			"continues across nested fork depths",
+			[
+				node("root", [
+					node("outer-active", [node("inner-active", [node("inner-leaf")]), node("inner-sibling")]),
+					node("outer-sibling"),
+				]),
+			],
+			"inner-leaf",
+			[SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_LEFT],
+			["inner-sibling", "outer-sibling", "inner-sibling"],
+		],
+	])("branch navigation %s", (_name, roots, leaf, keys, expected) => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		expect(mountTree(roots, leaf).press(...keys)).toEqual(expected);
 	});
 
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
-		const root = createMessageNode("root", null, "Root");
-		const activeBranch = createMessageNode("active-branch", "root", "Active branch");
-		const modelBranch = createModelNode("model-branch", "root");
-		root.children.push(activeBranch, modelBranch);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
+		const tree = mountTree(
+			[node("root", [node("active-branch"), node("model-branch", [], "model")])],
 			"active-branch",
-			40,
-			id => selected.push(id),
-			() => {},
 		);
-
-		selector.handleInput("\x1b[1;2C");
-		selector.handleInput("\n");
+		tree.press(SHIFT_RIGHT);
 		// Alt+A reveals the model-change branch hidden by the default filter.
-		selector.handleInput("\x1ba");
-		selector.handleInput("\x1b[1;2C");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["active-branch", "model-branch"]);
-	});
-
-	it("continues branch navigation across nested fork depths", () => {
-		setKeybindings(BRANCH_KEYBINDINGS);
-		const root = createMessageNode("root", null, "Root");
-		const outerActive = createMessageNode("outer-active", "root", "Outer active branch");
-		const outerSibling = createMessageNode("outer-sibling", "root", "Outer sibling branch");
-		const innerActive = createMessageNode("inner-active", "outer-active", "Inner active branch");
-		const innerLeaf = createMessageNode("inner-leaf", "inner-active", "Inner active leaf");
-		const innerSibling = createMessageNode("inner-sibling", "outer-active", "Inner sibling branch");
-		innerActive.children.push(innerLeaf);
-		outerActive.children.push(innerActive, innerSibling);
-		root.children.push(outerActive, outerSibling);
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"inner-leaf",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[1;2C");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;2C");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[1;2D");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["inner-sibling", "outer-sibling", "inner-sibling"]);
+		tree.layer.handleInput("\x1ba");
+		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "model-branch"]);
 	});
 
 	it("uses PageUp and PageDown to move by a visible page in the session tree", () => {
-		const root = createMessageNode("node-0", null, "Message 0");
-		let parent = root;
-		for (let index = 1; index <= 25; index++) {
-			const child = createMessageNode(`node-${index}`, parent.entry.id, `Message ${index}`);
-			parent.children.push(child);
-			parent = child;
-		}
-
-		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			[root],
-			"node-0",
-			40,
-			id => selected.push(id),
-			() => {},
-		);
-
-		selector.handleInput("\x1b[6~");
-		selector.handleInput("\n");
-		selector.handleInput("\x1b[5~");
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["node-20", "node-0"]);
+		let chain = node("node-25");
+		for (let index = 24; index >= 0; index--) chain = node(`node-${index}`, [chain]);
+		expect(mountTree([chain], "node-0").press(PAGE_DOWN, PAGE_UP)).toEqual(["node-20", "node-0"]);
 	});
 
 	it("uses tui.select.up in the esc-esc rewind selector", async () => {
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
 		try {
 			setKeybindings(TEST_KEYBINDINGS);
-			const selected: string[] = [];
 			const ids = ["first", "second", "third"];
 			const entries: SessionMessageEntry[] = ids.map((id, index) => ({
 				type: "message",
@@ -478,85 +280,33 @@ describe("selector navigation keybindings", () => {
 				timestamp: "2024-01-01T00:00:00Z",
 				message: { role: "user", content: `${id} prompt`, timestamp: 1 },
 			}));
-			const selector = new RewindSelectorComponent(entries, {
-				ui: { requestRender: () => {}, requestComponentRender: () => {} } as unknown as TUI,
-				cwd: "/tmp",
-				requestRender: () => {},
-				onSelect: id => selected.push(id),
-				onCancel: () => {},
-			});
-
-			selector.handleInput(CTRL_P);
-			selector.handleInput("\n");
-
-			expect(selected).toEqual(["second"]);
+			const rewind = mount(onSelect => RewindSelector({ entries, onSelect, onCancel: () => {} }), true);
+			expect(rewind.press(CTRL_P)).toEqual(["second"]);
 		} finally {
 			resetSettingsForTest();
 		}
 	});
 
-	it("uses tui.select.down in the extension list", () => {
+	it("navigates the extension list with tui.select.down while bare j/k feed the search filter", () => {
 		setKeybindings(TEST_KEYBINDINGS);
-		const list = new ExtensionList([createExtension("tool-a", "Tool A"), createExtension("tool-b", "Tool B")]);
-
-		list.handleInput(CTRL_N);
-
-		expect(list.getSelectedExtension()?.id).toBe("tool-a");
-	});
-
-	it("appends bare j/k to the extension search filter instead of navigating", () => {
-		setKeybindings(TEST_KEYBINDINGS);
-		const list = new ExtensionList([
-			createExtension("jira", "Jira"),
-			createExtension("json", "JSON"),
-			createExtension("apple", "Apple"),
-		]);
-
-		for (const ch of "jira") list.handleInput(ch);
-
-		expect(list.getSearchQuery()).toBe("jira");
+		const list = new ExtensionListModel(["tool-a", "tool-b"].map(createExtension));
+		list.key("ctrl+n", undefined);
+		expect(list.selectedExtension()?.id).toBe("tool-a");
+		const search = new ExtensionListModel(["jira", "json", "apple"].map(createExtension));
+		for (const ch of "jira") search.key(ch, ch);
+		expect(search.search.text).toBe("jira");
 	});
 
 	it("uses tui.select.down in history search", async () => {
 		setKeybindings(TEST_KEYBINDINGS);
-		const selected: string[] = [];
-		const storage = await createHistoryStorage(["old prompt", "middle prompt", "new prompt"]);
-		const selector = new HistorySearchComponent(
-			storage,
-			prompt => selected.push(prompt),
-			() => {},
-		);
-		selector.handleInput(CTRL_N);
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["middle prompt"]);
+		const history = await mountHistory(["old prompt", "middle prompt", "new prompt"]);
+		expect(history.press(CTRL_N)).toEqual(["middle prompt"]);
 	});
 
 	it("supports page and home/end navigation in history search", async () => {
-		setKeybindings(KeybindingsManager.inMemory());
-		const selected: string[] = [];
-		// Added oldest-first; getRecent returns newest-first, so index 0 is "p14", index 14 is "p0".
-		const storage = await createHistoryStorage(Array.from({ length: 15 }, (_, i) => `p${i}`));
-		const selector = new HistorySearchComponent(
-			storage,
-			prompt => selected.push(prompt),
-			() => {},
-		);
-
-		const PAGE_UP = "\x1b[5~";
-		const PAGE_DOWN = "\x1b[6~";
-		const HOME = "\x1b[H";
-		const END = "\x1b[F";
-
-		selector.handleInput(PAGE_DOWN); // index 0 -> 10  (p4)
-		selector.handleInput("\n");
-		selector.handleInput(END); // -> 14, last  (p0)
-		selector.handleInput("\n");
-		selector.handleInput(PAGE_UP); // index 14 -> 4  (p10)
-		selector.handleInput("\n");
-		selector.handleInput(HOME); // -> 0, first  (p14)
-		selector.handleInput("\n");
-
-		expect(selected).toEqual(["p4", "p0", "p10", "p14"]);
+		// getRecent returns newest-first, so index 0 is "p14" and index 14 is "p0".
+		const history = await mountHistory(Array.from({ length: 15 }, (_, i) => `p${i}`));
+		// 0 → 10 (p4), End → 14 (p0), 14 → 4 (p10), Home → 0 (p14).
+		expect(history.press(PAGE_DOWN, END, PAGE_UP, HOME)).toEqual(["p4", "p0", "p10", "p14"]);
 	});
 });

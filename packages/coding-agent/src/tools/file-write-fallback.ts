@@ -173,7 +173,7 @@ export interface FileWriteFallbackRequest {
 export type FileWriteFallbackHandler = (req: FileWriteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
 
 /** A handler already bound to its owning extension's live context. */
-type BoundFileWriteFallbackHandler = (req: FileWriteFallbackRequest) => Promise<boolean>;
+export type BoundFileWriteFallbackHandler = (req: FileWriteFallbackRequest) => Promise<boolean>;
 
 /** A denied unlink, captured for a registered fallback to perform through a privileged channel. */
 export interface FileDeleteFallbackRequest {
@@ -210,7 +210,7 @@ export interface FileDeleteFallbackRequest {
 export type FileDeleteFallbackHandler = (req: FileDeleteFallbackRequest, ctx: ExtensionContext) => Promise<boolean>;
 
 /** A handler already bound to its owning extension's live context. */
-type BoundFileDeleteFallbackHandler = (req: FileDeleteFallbackRequest) => Promise<boolean>;
+export type BoundFileDeleteFallbackHandler = (req: FileDeleteFallbackRequest) => Promise<boolean>;
 
 const PERMISSION_DENIED_CODES: Record<string, true> = { EPERM: true, EACCES: true, EROFS: true };
 const PERMISSION_DENIED_MESSAGE = /\b(EPERM|EACCES|EROFS)\b/;

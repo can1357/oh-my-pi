@@ -13,7 +13,7 @@
  * `name: "Probe"` → `PLACEHOLDER_7` and `agent://Probe` → `agent://seg7`.
  */
 import { editErrorKinds } from "@oh-my-pi/pi-natives";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getBundledAgentsMap } from "../task/agents";
 import { BUILTIN_TOOL_NAMES, isMCPToolName } from "../tools/builtin-names";
 import { lexShellCommand } from "../tools/shell-tokenize";
@@ -41,6 +41,10 @@ export const ANONYMIZED_REVIEW_NOTE =
  * - `args`/`details`/`data`: tool-call args, tool-result details, custom-entry data — walked only
  *   for built-in tools / omp's own entries, otherwise opaque.
  * - `runtime`: the build stamp; version and commit kept, branch/diff/label tokenized.
+ * - `judgment`: a journaled judge query; probabilities and counts kept, the state hash,
+ *   question ids, and choice labels tokenized.
+ * - `fallback`: a retry fallback's cause; `from` keeps its identity like `model`, `trigger` is an
+ *   enum, and `reason` is redacted like an error.
  * - `opaque`: replaced whole by a marker.
  */
 type Rule =
@@ -67,7 +71,11 @@ type Rule =
 	| "opaque"
 	| "transforms"
 	| "sessionPath"
-	| "runtime";
+	| "runtime"
+	| "judgment"
+	| "fallback";
+
+const FALLBACK_CAUSE_RULES: Record<string, Rule> = { from: "identity", trigger: "enum", reason: "error" };
 
 function fields(rule: Rule, keys: readonly string[]): Record<string, Rule> {
 	return Object.fromEntries(keys.map(key => [key, rule]));
@@ -79,6 +87,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"version",
 		"resolvedModelIsFallback",
 		"perCallModel",
+		"taskEffortCeiling",
 		"display",
 		"synthetic",
 		"steering",
@@ -87,6 +96,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"credentialId",
 		"isError",
 		"useless",
+		"noop",
 		"prunedAt",
 		"exitCode",
 		"cancelled",
@@ -98,11 +108,13 @@ const FIELD_RULES: Record<string, Rule> = {
 		"readOnly",
 		"restrictToolNames",
 		"readSummarize",
+		"memory",
 		"isolated",
 		"streamIndex",
 		"errorStatus",
 		"errorId",
 		"requestBodyReadTimeoutFullReplay",
+		"errorFromAgentLoop",
 		"duration",
 		"ttft",
 		"dt",
@@ -114,6 +126,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"nonMessageTokens",
 		"historyRewriteTokensRemoved",
 		"elidedOutputTokens",
+		"demotedReasoningBlocks",
 		"compactionEpoch",
 		"lastMessageTimestamp",
 		"historyRewriteAt",
@@ -205,6 +218,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"type",
 		"role",
 		"titleSource",
+		"forkTrigger",
 		"thinkingLevel",
 		"perCallThinkingLevel",
 		"configured",
@@ -267,11 +281,14 @@ const FIELD_RULES: Record<string, Rule> = {
 		"id",
 		"parentId",
 		"continuationOf",
+		"forkedAt",
+		"branchOf",
 		"toolCallId",
 		"call_id",
 		"responseId",
 		"firstKeptEntryId",
 		"providerReplayThroughEntryId",
+		"inheritedThroughEntryId",
 		"fromId",
 		"targetId",
 		"sourceEntryId",
@@ -333,8 +350,20 @@ const FIELD_RULES: Record<string, Rule> = {
 		"log",
 		"messages",
 		"body",
+		"prompt",
+		"reply",
 	]),
-	...fields("label", ["title", "previousTitle", "label", "injectedRules", "intent", "emoji", "nf"]),
+	...fields("label", [
+		"title",
+		"previousTitle",
+		"label",
+		"injectedRules",
+		"intent",
+		"emoji",
+		"nf",
+		"skills",
+		"hiddenSkills",
+	]),
 	...fields("error", ["errorMessage", "explanation", "errorClassificationMessage", "upstreamError"]),
 	...fields("tool", ["toolName", "tools", "mountedTools", "declared", "deferred", "active"]),
 	name: "name",
@@ -343,9 +372,12 @@ const FIELD_RULES: Record<string, Rule> = {
 	parentSession: "sessionPath",
 	previousSessionFiles: "sessionPath",
 	runtime: "runtime",
+	judgment: "judgment",
+	fallback: "fallback",
 	content: "content",
 	...fields("struct", [
 		"message",
+		"completion",
 		"parentIrc",
 		"usage",
 		"cost",
@@ -414,7 +446,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		// Eval cell pretty views: printed tables/JSON/Markdown of user data.
 		"views",
 		"structured",
-		"xdev",
+		"toolCommands",
 		"response",
 		"results",
 		"projectAgentsDir",
@@ -1114,7 +1146,6 @@ const KNOWN_SCHEMES = new Set([
 	"ws",
 	"wss",
 	"agent",
-	"artifact",
 	"attachment",
 	"cfg",
 	"conflict",
@@ -1131,7 +1162,6 @@ const KNOWN_SCHEMES = new Set([
 	"security",
 	"skill",
 	"vault",
-	"xd",
 ]);
 
 /** File extensions kept on mock names; `.test`/`.spec`/`.d` qualify a known final extension. */
@@ -1252,10 +1282,6 @@ const ENV_REF = /^\$\{?\w+\}?$/;
 const ENV_ASSIGN = /^([A-Za-z_]\w*)=([\s\S]*)$/;
 const MAX_PLACEHOLDER_LENGTH = 120;
 
-function isObject(value: unknown): value is JsonObject {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isBuiltinTool(name: unknown): boolean {
 	return typeof name === "string" && (BUILTIN_TOOL_NAMES as readonly string[]).includes(name);
 }
@@ -1324,7 +1350,7 @@ export class SessionAnonymizer {
 
 	/** Anonymize one session record (header or entry). */
 	entry(value: unknown): unknown {
-		return isObject(value) ? this.#struct(value) : this.#opaque(value);
+		return isRecord(value) ? this.#struct(value) : this.#opaque(value);
 	}
 
 	#name(value: string): string {
@@ -1472,6 +1498,50 @@ export class SessionAnonymizer {
 		return out;
 	}
 
+	/**
+	 * A journaled judge query. Probabilities, scores, and counts are measurements; the state hash,
+	 * question ids, and choice labels derive from user content, so only their equality survives.
+	 */
+	#judgmentRecord(record: JsonObject): JsonObject {
+		const out: JsonObject = {};
+		for (const key in record) {
+			const value = record[key];
+			if (key === "state" && typeof value === "string") out[key] = this.placeholder(value);
+			else if (key === "cached" && typeof value === "number") out[key] = value;
+			else if (key === "answers" && isRecord(value)) {
+				const answers: JsonObject = {};
+				for (const id in value) {
+					const answer = value[id];
+					answers[this.placeholder(id)] =
+						typeof answer === "number"
+							? answer
+							: Array.isArray(answer)
+								? answer.map(part =>
+										typeof part === "number"
+											? part
+											: typeof part === "string"
+												? this.#literal(part, false)
+												: this.#opaque(part),
+									)
+								: this.#opaque(answer);
+				}
+				out[key] = answers;
+			} else out[this.placeholder(key)] = this.#opaque(value);
+		}
+		return out;
+	}
+
+	/** A retry fallback's cause: the model it left is named like `model`, and its reason can echo a provider error. */
+	#fallbackCause(cause: JsonObject, fromTool: boolean): JsonObject {
+		const out: JsonObject = {};
+		for (const key in cause) {
+			const rule = Object.hasOwn(FALLBACK_CAUSE_RULES, key) ? FALLBACK_CAUSE_RULES[key] : undefined;
+			if (rule === undefined) out[this.placeholder(key)] = this.#opaque(cause[key]);
+			else out[key] = this.#field(rule, cause[key], cause, key, fromTool);
+		}
+		return out;
+	}
+
 	#field(rule: Rule, value: unknown, parent: JsonObject, key: string, fromTool: boolean): unknown {
 		// Payload scopes come first: a primitive inside an untrusted payload is still untrusted.
 		switch (rule) {
@@ -1485,16 +1555,20 @@ export class SessionAnonymizer {
 				break;
 			case "details":
 				// Built-in tools write their own details; anything else is an extension payload.
-				return parent.role === "toolResult" && isBuiltinTool(parent.toolName) && isObject(value)
+				return parent.role === "toolResult" && isBuiltinTool(parent.toolName) && isRecord(value)
 					? this.#struct(value, true)
 					: this.#opaque(value);
 			case "data":
 				// omp's execution log mirrors the tool call; every other custom entry is extension state.
-				return parent.type === "custom" && parent.customType === "tool_execution_start" && isObject(value)
+				return parent.type === "custom" && parent.customType === "tool_execution_start" && isRecord(value)
 					? this.#executionLog(value)
 					: this.#opaque(value);
 			case "runtime":
-				return isObject(value) ? this.#runtimeStamp(value) : this.#opaque(value);
+				return isRecord(value) ? this.#runtimeStamp(value) : this.#opaque(value);
+			case "judgment":
+				return isRecord(value) ? this.#judgmentRecord(value) : this.#opaque(value);
+			case "fallback":
+				return isRecord(value) ? this.#fallbackCause(value, fromTool) : this.#opaque(value);
 			case "name":
 				return this.#field(
 					TOOL_CALL_TYPES[String(parent.type)] === true ? "tool" : "label",
@@ -1508,7 +1582,7 @@ export class SessionAnonymizer {
 			return rule === "label" ? this.placeholder(String(value)) : value;
 		}
 		if (Array.isArray(value)) return value.map(item => this.#field(rule, item, parent, key, fromTool));
-		if (isObject(value)) {
+		if (isRecord(value)) {
 			if (rule === "content") {
 				// Tool results and extension messages carry tool-built blocks: their enum fields are untrusted.
 				const untrusted =
@@ -1615,7 +1689,7 @@ export class SessionAnonymizer {
 			return key !== undefined && schema.numeric.has(key) ? value : this.placeholder(String(value));
 		}
 		if (Array.isArray(value)) return value.map(item => this.#argValue(item, key, schema));
-		if (isObject(value)) {
+		if (isRecord(value)) {
 			const out: JsonObject = {};
 			for (const [childKey, child] of Object.entries(value)) {
 				if (OPAQUE_ARG_KEYS[childKey] === true) out[childKey] = this.#opaque(child);

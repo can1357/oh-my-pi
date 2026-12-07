@@ -9,36 +9,18 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
-
-const baseAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
-
-function assistantStopMessage(text: string, totalTokens = 0): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "openai-responses",
-		provider: "openai",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: totalTokens,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
+import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
+import {
+	assistantStop,
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
 
 interface AsyncQuiescenceHarness {
 	session: AgentSession;
@@ -48,6 +30,10 @@ interface AsyncQuiescenceHarness {
 	emitTerminalYield: (data: unknown) => void;
 	emitAssistant: (text: string, totalTokens?: number) => void;
 	finishJob: () => void;
+	/** The model cancels the job: it settles without a delivery and the run ends. */
+	cancelJob: () => void;
+	/** Owners `handOffBashJobs` handed the running jobs to, in call order. */
+	handOffs: string[];
 }
 
 interface AsyncSessionOptions {
@@ -69,7 +55,7 @@ function createAsyncSession(
 	onPrompt: (params: { text: string; promptIndex: number; harness: AsyncQuiescenceHarness }) => void,
 	options: AsyncSessionOptions = {},
 ): AsyncQuiescenceHarness {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const { emit, subscribe } = sessionEvents();
 	const state = { messages: [] as AssistantMessage[] };
 	const prompts: string[] = [];
 	let abortCount = 0;
@@ -80,23 +66,7 @@ function createAsyncSession(
 		: [{ id: "job-1", label: "background build" }];
 	let toolCallSeq = 0;
 
-	const emit = (event: AgentSessionEvent) => {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
-		for (const listener of [...listeners]) listener(event);
-	};
-
-	const emitTerminalYield = (data: unknown) => {
-		toolCallSeq += 1;
-		emit({
-			type: "tool_execution_end",
-			toolCallId: `yield-${toolCallSeq}`,
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: { status: "success", data },
-			},
-		} as AgentSessionEvent);
-	};
+	const emitTerminalYield = (data: unknown) => emit(yieldEnd(data, `yield-${++toolCallSeq}`));
 
 	const finishJob = () => {
 		pendingAsync = false;
@@ -114,15 +84,20 @@ function createAsyncSession(
 				timestamp: Date.now(),
 			},
 		} as AgentSessionEvent);
-		const reaction = assistantStopMessage("The background build failed after I yielded.");
+		const reaction = assistantStop("The background build failed after I yielded.");
 		state.messages.push(reaction);
 		emit({ type: "message_end", message: reaction } as AgentSessionEvent);
 	};
 	const emitAssistant = (text: string, totalTokens = 0) => {
-		const message = assistantStopMessage(text, totalTokens);
+		const message = assistantStop(text, totalTokens);
 		state.messages.push(message);
 		emit({ type: "message_end", message } as AgentSessionEvent);
 	};
+	const cancelJob = () => {
+		pendingAsync = false;
+		runningJobs = [];
+	};
+	const handOffs: string[] = [];
 
 	const harness: AsyncQuiescenceHarness = {
 		session: undefined as unknown as AgentSession,
@@ -132,25 +107,14 @@ function createAsyncSession(
 		emitTerminalYield,
 		emitAssistant,
 		finishJob,
+		cancelJob,
+		handOffs,
 	};
 
 	const session = {
-		...createSessionDefaults(),
+		...childSessionDefaults(),
 		state,
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		getMountedXdevToolNames: () => [],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
+		subscribe,
 		prompt: async (text: string) => {
 			prompts.push(text);
 			onPrompt({ text, promptIndex: prompts.length, harness });
@@ -160,12 +124,19 @@ function createAsyncSession(
 		get isRunActive() {
 			return pendingAsync;
 		},
+		hasQueuedSteering: () => false,
 		get wakeSources() {
 			if (!pendingAsync) return undefined;
 			const agents = options.childAgent ? [options.childAgent] : [];
 			return { jobs: runningJobs.map(job => job.id), agents, queued: false };
 		},
 		getAsyncJobSnapshot: () => ({ running: runningJobs, recent: [] }),
+		handOffBashJobs: (ownerId: string) => {
+			handOffs.push(ownerId);
+			const jobs = runningJobs.map(job => ({ id: job.id, label: job.label ?? "" }));
+			cancelJob();
+			return jobs;
+		},
 		waitForRunEnd: async () => {
 			runEndWaitCount += 1;
 			if (!pendingAsync) return;
@@ -183,13 +154,9 @@ function createAsyncSession(
 	return harness;
 }
 
-function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} as CreateAgentSessionResult);
+function runChild(harness: AsyncQuiescenceHarness, id: string, overrides?: Partial<ExecutorOptions>) {
+	mockCreateAgentSession(harness.session);
+	return runSubprocess(executorOptions(id, { outputSchema: {}, ...overrides }));
 }
 
 describe("runSubprocess async quiescence fresh-yield contract", () => {
@@ -214,15 +181,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			// submit the fresh yield that accounts for the job outcome.
 			h.emitTerminalYield({ report: "FRESH: build failed, see job-1" });
 		});
-		mockCreateAgentSession(harness.session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "quiescence-fresh-yield",
-		});
+		const result = await runChild(harness, "quiescence-fresh-yield");
 
 		// Run did not terminate on the parked yield: the barrier noticed, the
 		// run ended once the job delivered, and the ladder demanded exactly one
@@ -245,15 +205,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			}
 			h.emitTerminalYield({ report: "Build failed; job-1 delivered its result." });
 		});
-		mockCreateAgentSession(harness.session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "verify the build",
-			index: 0,
-			id: "quiescence-wait-before-yield",
-		});
+		const result = await runChild(harness, "quiescence-wait-before-yield");
 
 		expect(harness.runEndWaits()).toBe(1);
 		expect(harness.prompts).toHaveLength(2);
@@ -268,15 +221,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			}
 			// Notice and every reminder: the model never yields again.
 		});
-		mockCreateAgentSession(harness.session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "quiescence-stale-refusal",
-		});
+		const result = await runChild(harness, "quiescence-stale-refusal");
 
 		// task + notice + full reminder ladder (3).
 		expect(harness.prompts).toHaveLength(5);
@@ -294,15 +240,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			},
 			{ childAgent: "Child" },
 		);
-		mockCreateAgentSession(harness.session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "quiescence-child-agent",
-		});
+		const result = await runChild(harness, "quiescence-child-agent");
 
 		// The yield parked behind the barrier, which waited for the run to end
 		// instead of completing while the child could still wake it. No job is
@@ -314,6 +253,79 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(result.output).toContain("REPORT: child reviewed");
 	});
 
+	it("hands a still-running job to the parent and returns the yield without waiting", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: build started" });
+		});
+
+		const result = await runChild(harness, "pending-jobs-handoff", { parentAgentId: "Main" });
+
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(harness.prompts).toHaveLength(1);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("REPORT: build started");
+		expect(result.handedOffJobs).toEqual([{ id: "job-1", label: "background build" }]);
+		expect(formatTaskResultSummary(result, { totalDurationMs: 0 })).toMatch(
+			/<handed-off-jobs>[\s\S]*job-1[\s\S]*<\/handed-off-jobs>/,
+		);
+	});
+
+	it("hands jobs off when a message-result run ends its turn", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitAssistant("Report: tests are running in job-1.");
+		});
+
+		const result = await runChild(harness, "pending-jobs-handoff-message", {
+			parentAgentId: "Main",
+			outputSchema: undefined,
+		});
+
+		expect(harness.handOffs).toEqual(["Main"]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("Report: tests are running in job-1.");
+		expect(result.handedOffJobs?.map(job => job.id)).toEqual(["job-1"]);
+	});
+
+	it("keeps waiting on the job when an isolated run cannot hand it off", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "STALE" });
+			else h.emitTerminalYield({ report: "FRESH" });
+		});
+
+		const result = await runChild(harness, "pending-jobs-isolated", {
+			parentAgentId: "Main",
+			worktree: "/tmp/pending-jobs-isolated",
+		});
+
+		expect(harness.handOffs).toEqual([]);
+		expect(harness.runEndWaits()).toBe(1);
+		expect(result.handedOffJobs).toBeUndefined();
+	});
+
+	it("reminds a blocked run on every turn end until its jobs settle", async () => {
+		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
+			if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: done" });
+			// Second prompt (first reminder): the model stands by and ends its turn.
+			if (promptIndex === 3) h.cancelJob();
+		});
+
+		const result = await runChild(harness, "pending-jobs-block", {
+			parentAgentId: "Main",
+			settings: Settings.isolated({ "task.pendingJobs": "block" }),
+		});
+
+		expect(harness.prompts).toHaveLength(3);
+		expect(harness.prompts[1]).toContain("job-1");
+		expect(harness.prompts[2]).toContain("job-1");
+		expect(harness.handOffs).toEqual([]);
+		expect(harness.runEndWaits()).toBe(0);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("REPORT: done");
+		expect(result.handedOffJobs).toBeUndefined();
+	});
+
 	it("terminates immediately on yield when nothing can wake the run", async () => {
 		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
 			if (promptIndex === 1) {
@@ -321,15 +333,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 				h.emitTerminalYield({ report: "done" });
 			}
 		});
-		mockCreateAgentSession(harness.session);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "quiescence-no-async",
-		});
+		const result = await runChild(harness, "quiescence-no-async");
 
 		expect(harness.prompts).toHaveLength(1);
 		expect(result.exitCode).toBe(0);
@@ -351,15 +356,8 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 			idleStarted.resolve();
 			await releaseIdle.promise;
 		};
-		mockCreateAgentSession(harness.session);
 
-		const run = runSubprocess({
-			cwd: "/tmp",
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "quiescence-no-second-idle",
-		});
+		const run = runChild(harness, "quiescence-no-second-idle");
 		const outcome = await Promise.race([
 			run.then(() => "completed" as const),
 			idleStarted.promise.then(() => "blocked" as const),
@@ -408,15 +406,9 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 				},
 			},
 		);
-		mockCreateAgentSession(harness.session);
 
-		const run = runSubprocess({
-			cwd: "/tmp",
+		const run = runChild(harness, "cleanup-timeout", {
 			asyncJobManager: manager,
-			agent: baseAgent,
-			task: "do the work",
-			index: 0,
-			id: "cleanup-timeout",
 			keepAlive: false,
 			cleanupGraceMs,
 			onCleanupDeferred: completion => {

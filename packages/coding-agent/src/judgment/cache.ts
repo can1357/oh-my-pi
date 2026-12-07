@@ -19,7 +19,14 @@
 import type { Database, Statement } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Answer, JudgmentRequest, JudgmentResult, Question, Questions } from "@oh-my-pi/pi-ai";
+import {
+	type Answer,
+	idMap,
+	type JudgmentRequest,
+	type JudgmentResult,
+	type Question,
+	type Questions,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import {
@@ -113,6 +120,21 @@ function cacheStateIdentity(request: JudgmentRequest): string {
 	return `multimodal-judgment-cache-v1:${stableStringifyJson({ state, images })}`;
 }
 
+/** `request`'s state identity text and its `sha256`, the `states.id` its answers are cached under. */
+function stateKey(request: JudgmentRequest): Pick<CachedAnswers, "state" | "stateId"> {
+	const state = cacheStateIdentity(request);
+	return { state, stateId: new Bun.CryptoHasher("sha256").update(state).digest("hex") };
+}
+
+/**
+ * The `states.id` `request`'s answers are cached under: the reference a journaled judgment keeps
+ * instead of the state text.
+ * @throws {AIError.ValidationError} when an image is not valid embedded image content.
+ */
+export function judgmentStateId(request: JudgmentRequest): string {
+	return stateKey(request).stateId;
+}
+
 function unixSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
@@ -182,9 +204,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 	 * input is rejected before the best-effort database lookup.
 	 */
 	lookup(model: string, request: JudgmentRequest): CachedAnswers {
-		const state = cacheStateIdentity(request);
-		const stateId = new Bun.CryptoHasher("sha256").update(state).digest("hex");
-		const answers: Record<string, Answer> = {};
+		const { state, stateId } = stateKey(request);
+		const answers: Record<string, Answer> = idMap();
 		try {
 			for (const name in request.questions) {
 				const key = questionKey(name, request.questions[name]);
@@ -193,7 +214,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 			}
 		} catch (error) {
 			logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: {} };
+			return { stateId, state, answers: idMap() };
 		}
 		return { stateId, state, answers };
 	}

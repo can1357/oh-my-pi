@@ -16,18 +16,8 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 
-import {
-	type OutputSummary,
-	type TruncationResult,
-	truncateMiddle,
-	truncateTail,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
-import {
-	formatOutputNotice,
-	type MinimizedMeta,
-	type OutputMeta,
-	type TruncationMeta,
-} from "@oh-my-pi/pi-tui/tools/output-meta";
+import { type OutputSummary, type TruncationResult, truncateMiddle, truncateTail } from "./streaming-output";
+import { formatOutputNotice, type MinimizedMeta, type OutputMeta, type TruncationMeta } from "./output-meta-format";
 import { renderError } from "./tool-errors";
 import {
 	cfgToolsArtifactHeadBytes,
@@ -44,8 +34,8 @@ const MIDDLE_ELISION_MARKER = /^\[…\d+(?:ln|B) elided…\]$/;
 /** Input for {@link OutputMetaBuilder.limits}. `columnUnit` defaults to `chars`. */
 export interface LimitsInput {
 	matchLimit?: number;
-	/** A bare number doubles as its suggestion; an object may pass `suggestion: null` to suppress the advice when the tool is already at its hard cap (#13263). */
-	resultLimit?: number | { reached: number; suggestion?: number | null };
+	/** A bare number doubles as its suggestion; an object may pass `suggestion: null` to suppress the advice when the tool is already at its hard cap (#13263), and `requested` to report a caller `limit` clamped to that cap. */
+	resultLimit?: number | { reached: number; suggestion?: number | null; requested?: number };
 	headLimit?: number;
 	columnMax?: number;
 	columnUnit?: "bytes" | "chars";
@@ -77,13 +67,6 @@ export interface TruncationSummaryOptions {
 	direction: "head" | "tail" | "middle";
 	startLine?: number;
 	totalFileLines?: number;
-}
-
-export interface TruncationTextOptions {
-	direction: "head" | "tail" | "middle";
-	totalLines?: number;
-	totalBytes?: number;
-	maxBytes?: number;
 }
 
 /**
@@ -286,51 +269,6 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add truncation info from truncated output text. No-op if truncation not detected. */
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		const outputLines = text.length > 0 ? text.split("\n").length : 0;
-		const outputBytes = Buffer.byteLength(text, "utf-8");
-		const totalLines = options.totalLines ?? outputLines;
-		const totalBytes = options.totalBytes ?? outputBytes;
-
-		const truncated = totalLines > outputLines || totalBytes > outputBytes || false;
-		if (!truncated) return this;
-
-		const truncatedBy: "lines" | "bytes" =
-			options.maxBytes && outputBytes >= options.maxBytes
-				? "bytes"
-				: totalBytes > outputBytes
-					? "bytes"
-					: totalLines > outputLines
-						? "lines"
-						: "bytes";
-
-		let shownStart: number;
-		let shownEnd: number;
-
-		if (options.direction === "tail") {
-			shownStart = totalLines - outputLines + 1;
-			shownEnd = totalLines;
-		} else {
-			shownStart = 1;
-			shownEnd = outputLines;
-		}
-
-		this.#meta.truncation = {
-			direction: options.direction,
-			truncatedBy,
-			totalLines,
-			totalBytes,
-			outputLines,
-			outputBytes,
-			maxBytes: options.maxBytes,
-			shownRange: { start: shownStart, end: shownEnd },
-			nextOffset: options.direction === "head" ? shownEnd + 1 : undefined,
-		};
-
-		return this;
-	}
-
 	/** Add match limit notice. No-op if reached <= 0. */
 	matchLimit(reached: number, suggestion = reached * 2): this {
 		if (reached <= 0) return this;
@@ -347,7 +285,7 @@ export class OutputMetaBuilder {
 			if (typeof limits.resultLimit === "number") {
 				this.resultLimit(limits.resultLimit);
 			} else {
-				this.resultLimit(limits.resultLimit.reached, limits.resultLimit.suggestion);
+				this.resultLimit(limits.resultLimit.reached, limits.resultLimit.suggestion, limits.resultLimit.requested);
 			}
 		}
 		if (limits.headLimit !== undefined) {
@@ -363,13 +301,17 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add result limit notice. No-op if reached <= 0. `suggestion: null` omits the "Use limit=" advice (hard cap reached); omitted suggestion defaults to doubling. */
-	resultLimit(reached: number, suggestion?: number | null): this {
+	/** Add result limit notice. No-op if reached <= 0. `suggestion: null` omits the "Use limit=" advice (hard cap reached); omitted suggestion defaults to doubling. `requested` reports a caller limit clamped to `reached`. */
+	resultLimit(reached: number, suggestion?: number | null, requested?: number): this {
 		if (reached <= 0) return this;
 		const resolved = suggestion === null ? undefined : (suggestion ?? reached * 2);
 		this.#meta.limits = {
 			...this.#meta.limits,
-			resultLimit: { reached, ...(resolved !== undefined ? { suggestion: resolved } : {}) },
+			resultLimit: {
+				reached,
+				...(resolved !== undefined ? { suggestion: resolved } : {}),
+				...(requested !== undefined ? { requested } : {}),
+			},
 		};
 		return this;
 	}
@@ -392,7 +334,7 @@ export class OutputMetaBuilder {
 	 * `artifactElidedBytes` marks an artifact the size cap cut to a head/tail sample.
 	 * `recovery.lines` (first to last cut line) lets the notice name the
 	 * `<selectorBase>:raw:<first>-<last>` read that returns those lines whole;
-	 * the base defaults to `artifact://<artifactId>`.
+	 * the base defaults to `local://<artifactId>.log`.
 	 */
 	columnTruncated(
 		maxColumn: number,
@@ -431,7 +373,7 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add internal URL source info (skill://, agent://, artifact://). */
+	/** Add internal URL source info (skill://, agent://, local://). */
 	sourceInternal(value: string): this {
 		this.#meta.source = { type: "internal", value };
 		return this;
@@ -528,11 +470,11 @@ export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
  * Slack on top of the configured spill threshold before the final-defense
  * inline byte cap fires. The OutputSink already bounds inline bodies to the
  * threshold; only notice slop (wall time, exit code, elision marker,
- * `[raw output: artifact://N]` footer) rides above it. The slack keeps the
+ * `[raw output: local://N.log]` footer) rides above it. The slack keeps the
  * cap a genuine last resort for paths that bypass the sink (e.g. ACP
  * client-bridge terminals) instead of re-truncating — and re-saving — every
- * sink-elided result (the double-artifact `Artifact: N+1` vs `artifact://N`
- * mismatch).
+ * sink-elided result (a second spill `N+1` while the footer still names
+ * `local://N.log`).
  */
 const INLINE_CAP_SLACK_BYTES = 2 * 1024;
 
@@ -616,7 +558,9 @@ async function spillLargeResultToArtifact(
 		for (const part of textParts) totalBytes += Buffer.byteLength(part, "utf-8");
 		if (totalBytes <= threshold) return result;
 	}
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const joined = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	// This join can reconstruct a multiline secret split across content blocks.
+	const fullText = context?.toolSecrets?.sanitizeText(joined) ?? joined;
 
 	// Save the full output as an artifact so the elided bytes stay recoverable.
 	// In a persistent session this hits `Bun.write`, which can throw (disk full,
@@ -624,13 +568,13 @@ async function spillLargeResultToArtifact(
 	// RPC-host); a save failure must never convert a successful call into an
 	// error, nor re-expose the full (possibly context-blowing) output. Mirror
 	// `enforceInlineByteCap`: always truncate past the threshold, and only
-	// attach the `artifact://` recovery link when the save actually succeeded.
+	// attach the `local://N.log` recovery link when the save actually succeeded.
 	let artifactId: string | undefined;
 	// A failed stream capture only left a preview here. Saving that preview
 	// would invent a misleading full-output recovery link, not recover the log.
 	if (!existingMeta?.artifactError) {
 		try {
-			artifactId = await sessionManager.saveArtifact(fullText, toolName);
+			artifactId = await sessionManager.saveArtifact(fullText);
 		} catch (error) {
 			logger.warn("Failed to spill large tool result to artifact", {
 				tool: toolName,
@@ -763,7 +707,8 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	const processed = await spillLargeResultToArtifact(safe, toolName, context);
 	const meta: OutputMeta | undefined = processed.details?.meta;
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
@@ -781,7 +726,11 @@ async function wrappedExecute(
 	let own: AgentToolResult;
 	let result: AgentToolResult;
 	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
+		// A program parses the result: elision markers and notices would corrupt its payload, so it
+		// gets the tool's own result with truncation left structured in `details.meta`.
+		if (context?.programmatic) return own;
 
 		// Spill large results to artifact, truncate to tail
 		result = await spillLargeResultToArtifact(own, this.name, context);
@@ -804,7 +753,7 @@ async function wrappedExecute(
 		result = await shape({
 			tool: this.name,
 			toolCallId,
-			args: params,
+			args: context.toolSecrets?.sanitizeArguments(params, this.name) ?? params,
 			own,
 			result,
 			signal,
@@ -815,7 +764,7 @@ async function wrappedExecute(
 
 /**
  * Whether call `toolCallId` of `tool` is one the agent made: the loop's batch lists it under this tool's name. Calls
- * dispatched under another tool's call (an `xd://` device behind `write`) or outside the loop (eval's tool bridge, an
+ * dispatched under another tool's call (a tool command inside `bash`) or outside the loop (eval's tool bridge, an
  * advisor) are not.
  */
 function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolContext): boolean {

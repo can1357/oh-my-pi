@@ -10,7 +10,7 @@ import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
-import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { parseModelString } from "./model-selector";
 import type { ModelOverride, ProviderAuthMode } from "./models-config-schema";
 export interface CustomModelDefinitionLike extends ModelPatch {
 	id: string;
@@ -30,6 +30,8 @@ export interface CustomModelOverlay extends ModelPatch {
 	baseUrl: string;
 	cost?: Model<Api>["cost"];
 	isOAuth?: boolean;
+	/** Provider endpoint type whose catalog rules the model resolves. */
+	providerType?: string;
 }
 
 function mergeCustomModelHeaders(
@@ -74,6 +76,7 @@ export function buildCustomModelOverlay(
 	providerAuth: ProviderAuthMode | undefined,
 	providerRemoteCompaction: RemoteCompactionConfig<Api> | undefined,
 	modelDef: CustomModelDefinitionLike,
+	providerType: string | undefined,
 ): CustomModelOverlay | undefined {
 	const api = modelDef.api ?? providerApi;
 	if (!api) return undefined;
@@ -89,6 +92,7 @@ export function buildCustomModelOverlay(
 		input: modelDef.input,
 		imageInputDecoder: modelDef.imageInputDecoder,
 		imageCountBudget: modelDef.imageCountBudget,
+		snapcompactShape: modelDef.snapcompactShape,
 		tokenizer: modelDef.tokenizer,
 		supportsTools: modelDef.supportsTools,
 		cost: modelDef.cost,
@@ -104,8 +108,30 @@ export function buildCustomModelOverlay(
 		compactionModel: modelDef.compactionModel,
 		remoteCompaction: mergeRemoteCompactionConfig(providerRemoteCompaction, modelDef.remoteCompaction),
 		premiumMultiplier: modelDef.premiumMultiplier,
+		voice: modelDef.voice,
+		speechFormats: modelDef.speechFormats,
 		isOAuth: resolveCustomModelIsOAuth(api, providerAuth),
+		providerType,
 	};
+}
+
+/**
+ * Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+ * are host contracts, not model facts: the global reference may belong to
+ * another provider, so only a same-provider reference lends them, as with its
+ * thinking.
+ */
+function referenceCompatForProvider(
+	reference: Model<Api> | undefined,
+	provider: string,
+): Model<Api>["compatConfig"] | undefined {
+	const compat = reference?.compatConfig;
+	if (!compat || reference.provider === provider) return compat;
+	const lent: Record<string, unknown> = { ...compat };
+	delete lent.supportsReasoningEffort;
+	delete lent.omitReasoningEffort;
+	delete lent.reasoningEffortMap;
+	return lent as Model<Api>["compatConfig"];
 }
 
 export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: CustomModelBuildOptions): Model<Api> {
@@ -124,28 +150,40 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		api: resolvedModel.api,
 		kindConfig: resolvedModel.kind,
 		provider: resolvedModel.provider,
+		providerType: resolvedModel.providerType,
 		baseUrl: resolvedModel.baseUrl,
 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
-		thinking: inheritReferenceThinking(resolvedModel.thinking, reference, resolvedModel.provider),
+		thinking: inheritReferenceThinking(
+			resolvedModel.thinking,
+			reference,
+			resolvedModel.providerType ?? resolvedModel.provider,
+		),
 		input: input as ("text" | "image")[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
+		snapcompactShape: resolvedModel.snapcompactShape,
 		...(supportsTools !== undefined ? { supportsTools } : {}),
 		cost,
 		promptCache: resolvedModel.promptCache,
 		promptCacheConfig: resolvedModel.promptCache,
 		contextWindow: resolvedModel.contextWindow ?? reference?.contextWindow ?? (options.useDefaults ? 128000 : null),
+		maxContextWindow: resolvedModel.maxContextWindow,
 		maxTokens: resolvedModel.maxTokens ?? reference?.maxTokens ?? (options.useDefaults ? 16384 : null),
 		headers: resolvedModel.headers,
 		resolveHeaders: resolvedModel.resolveHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
 		preferWebsockets: resolvedModel.preferWebsockets,
-		compat: mergeCompat(reference?.compatConfig, resolvedModel.compat),
+		compat: mergeCompat(
+			referenceCompatForProvider(reference, resolvedModel.providerType ?? resolvedModel.provider),
+			resolvedModel.compat,
+		),
 		tokenizer: resolvedModel.tokenizer,
 		contextPromotionTarget: resolvedModel.contextPromotionTarget,
 		compactionModel: resolvedModel.compactionModel,
 		remoteCompaction: resolvedModel.remoteCompaction,
 		premiumMultiplier: resolvedModel.premiumMultiplier,
+		voice: resolvedModel.voice,
+		speechFormats: resolvedModel.speechFormats,
 		isOAuth: resolvedModel.isOAuth,
 	} as ModelSpec<Api>);
 	if (resolvedModel.cost) {

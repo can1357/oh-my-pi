@@ -1,8 +1,8 @@
 // Adapted from markit-ai (MIT). See ../NOTICE.
 
-import { XMLParser } from "@oh-my-pi/pi-utils/xml";
-import { createTurndown, normalizeTablesHtml } from "../../utils/turndown";
-import type { ConversionResult, Converter, StreamInfo } from "../types";
+import { renderHtml } from "@oh-my-pi/pi-natives";
+import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../types";
+import { createConverterXmlParser } from "./xml";
 import { ZipPackage } from "@oh-my-pi/pi-utils/ar";
 
 const EXTENSIONS = [".epub"];
@@ -47,19 +47,12 @@ export class EpubConverter implements Converter {
 	name = "epub";
 
 	accepts(streamInfo: StreamInfo): boolean {
-		if (streamInfo.extension && EXTENSIONS.includes(streamInfo.extension)) return true;
-		if (streamInfo.mimetype && MIMETYPES.some(m => streamInfo.mimetype?.startsWith(m))) return true;
-		return false;
+		return streamMatches(streamInfo, EXTENSIONS, MIMETYPES);
 	}
 
 	async convert(input: Buffer, _streamInfo: StreamInfo): Promise<ConversionResult> {
 		const zip = await ZipPackage.open(input);
-		const parser = new XMLParser({
-			ignoreAttributes: false,
-			attributeNamePrefix: "@_",
-			textNodeName: "#text",
-			processEntities: { maxTotalExpansions: 1_000_000 },
-		});
+		const parser = createConverterXmlParser();
 		// Find content.opf path from container.xml
 		const containerXml = await zip.readText("META-INF/container.xml");
 		if (!containerXml) throw new Error("Invalid EPUB: missing container.xml");
@@ -94,7 +87,6 @@ export class EpubConverter implements Converter {
 		const spineOrder = spineList.map(s => s["@_idref"]);
 		// Resolve file paths
 		const basePath = opfPath.includes("/") ? opfPath.substring(0, opfPath.lastIndexOf("/")) : "";
-		const turndown = createTurndown();
 		const sections: string[] = [];
 		// Add metadata header
 		const metaLines: string[] = [];
@@ -112,7 +104,7 @@ export class EpubConverter implements Converter {
 			if (!html) continue;
 			// Strip script/style, convert to markdown
 			const cleaned = html.replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<style[\s\S]*?<\/style>/gi, "");
-			const md = turndown.turndown(normalizeTablesHtml(cleaned)).trim();
+			const md = (await renderHtml(cleaned, { mode: "full" })).trim();
 			if (md) sections.push(md);
 		}
 		return {
