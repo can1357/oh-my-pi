@@ -67,6 +67,7 @@ import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
+import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -651,6 +652,8 @@ export interface ExecutorOptions {
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers the spawning session is limited to (absent = every server); the child's `mcp:` narrows it further. */
+	mcpServers?: readonly string[];
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
 	/** Secret tokens the spawning session has authorized for this child. */
@@ -5181,7 +5184,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
 			? followMCPTools(
-					mcpManager,
+					scopeMCPManager(mcpManager, capture.spec.options.mcpServers),
 					{
 						scope: reopened.getSessionId(),
 						grants: expectedAgentRef.history?.mcpToolGrants,
@@ -5273,6 +5276,13 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
+	if (options.mcpManager) {
+		const { manager, servers } = unscopeMCPManager(options.mcpManager);
+		if (servers !== undefined) {
+			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
+		}
+	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -5862,7 +5872,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 
-			const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+			const mcpServers = intersectMCPServers(options.mcpServers, agent.mcp);
+			const parentMcp = options.mcpManager;
+			if (agent.mcp?.length && parentMcp) {
+				// Looks up only the declared names: `listServers()` would summarize every server's tools per spawn.
+				const unknown = agent.mcp.filter(name => parentMcp.describeServer(name) === undefined);
+				if (unknown.length > 0) {
+					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
+				}
+			}
+			const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 			const mcpManager = enableMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -5960,6 +5979,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
+					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
 					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
@@ -5997,7 +6017,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session startup is replayed on bind instead of lost.
 			const mcpFollower = mcpManager
 				? followMCPTools(
-						mcpManager,
+						scopeMCPManager(mcpManager, mcpServers),
 						{
 							scope: sessionManager.getSessionId(),
 							seed: options.mcpToolScope,
@@ -6181,6 +6201,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.
