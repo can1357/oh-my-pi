@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import type { Api, ModelSpec, WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -39,5 +41,16 @@ describe("hosted web search follows model lineage and transport", () => {
 		["mistral", "mistral-medium-latest", "openai-completions", "mistral"],
 	])("a %s model %s on %s grants %p", (provider, id, api, grounding) => {
 		expect(buildModel(spec(api, provider, id)).webSearch).toBe(grounding);
+	});
+
+	it("bundled rows carry the grounding their rules grant, since runtime never rebuilds them", () => {
+		const unbaked: string[] = [];
+		for (const provider of getBundledProviders()) {
+			for (const model of getBundledModels(provider)) {
+				const grounding = buildModel(toModelSpec(model)).webSearch;
+				if (grounding !== model.webSearch) unbaked.push(`${provider}/${model.id}: ${grounding}`);
+			}
+		}
+		expect(unbaked).toEqual([]);
 	});
 });
