@@ -13,6 +13,7 @@ import {
 } from "../../src/tools/run-scope";
 import { ToolAbortError } from "../../src/tools/tool-errors";
 import { rejectionOf } from "../helpers/rejection";
+import { pendingElement } from "../../src/tools/browser/tab-arguments";
 
 const runScopeModuleUrl = new URL("../../src/tools/run-scope.ts", import.meta.url).href;
 
@@ -219,6 +220,14 @@ describe("browser run cancellation", () => {
 		delayed.resolve("element");
 		await expect(pending).rejects.toThrow();
 		expect(received).toEqual([]);
+	});
+
+	it("keeps a pending tab.id(n) element's methods on the run's tab (issue #22073)", async () => {
+		const run = runFixture();
+		const button = { click: async () => "clicked" };
+		const tab = run.bind({ id: (_n: number) => pendingElement(Promise.resolve(button)) });
+		expect(await tab.id(1).click()).toBe("clicked");
+		expect(await tab.id(1)).toBe(button);
 	});
 
 	it("keeps native promises recognizable without exposing a frozen browser constructor to a sibling", async () => {
