@@ -1,83 +1,35 @@
 /**
- * HTTP + WebSocket server for the browser relay.
- *
- * Impersonates Chrome's CDP discovery endpoint so the omp browser tool (and
- * any puppeteer client) can connect with a plain `browserURL`:
- * - `GET /json/version` → 200 with `webSocketDebuggerUrl` once the extension
- *   is connected, 503 with a {@link RelayUnavailableInfo} body before that
- *   (`waitForRelayExtension` decides from it whether polling is worthwhile).
- * - `GET /json` / `/json/list` → attachable page targets (debugging aid).
- * - `WS /cdp` → downstream CDP clients (puppeteer); an omp tab worker adds `?claim=<targetId>` for the tab it drives.
- * - `WS /ext` → the Chrome extension (token-gated when configured).
- *
- * Binds loopback only: anything that can reach this port can drive the
- * user's logged-in browser.
+ * HTTP + WebSocket server for the browser relay, bound to loopback only (whatever reaches it drives the user's browser).
+ * Impersonates Chrome's CDP discovery so clients connect with a plain `browserURL`:
+ * - `GET /json/version` → 200 with `webSocketDebuggerUrl` once an extension said hello, else 503; both name
+ *   `ompRelayInstance`. `GET /json` / `/json/list` → page targets.
+ * - `WS /cdp` → CDP clients (`?claim=<targetId>` from an omp tab worker); `WS /ext` → other browsers' native hosts.
+ * - `POST /omp/extensions/recheck`, `POST /omp/relay/restart` → install-sync and upgrade hooks for the omp CLI.
  */
 import { macOSFrontApp } from "@oh-my-pi/pi-natives";
 import { parseFlag } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { RelayBridge, type RelayBridgeExtensionUpdater } from "./bridge";
-import {
-	defaultRelayExtensionDir,
-	installedRelayExtensionVersion,
-	unpackedExtensionId,
-	writeRelayExtension,
-} from "./extension-files";
-import { isOlderOmpVersion } from "./protocol";
+import { RelayBridge } from "./bridge";
+import { extensionIdForPath, installedRelayExtensionStamp } from "./extension-files";
+import { readRelayInstalls, registeredRelayExtensionIds, syncRelayInstalls } from "./installs";
+import { RELAY_RECHECK_PATH, RELAY_RESTART_PATH } from "./protocol";
 
 /** Options for {@link startRelayServer}. */
 export interface RelayServerOptions {
 	port: number;
-	/** Shared secret the extension must present as `?token=`; unset disables the check. */
-	token?: string;
+	/** Accept the browser only over its chat native messaging port. */
+	chatOnly?: boolean;
+	/** A `POST /omp/relay/restart`; returns whether the server is going away. Absent, every restart is refused. */
+	onRestart?(request: { version: string; idleOnly: boolean }): boolean;
 	/** Group tabs the agent actively drives under one per-window Chrome tab group (default on); `false` disables. */
 	group?: boolean | { title: string; color: string };
-	/**
-	 * The extension copy this relay keeps current: an older extension Chrome loaded from here is rewritten and
-	 * reloaded (default: `omp browser-relay install`'s directory).
-	 */
-	extensionDir?: string;
+	/** Override the shared extension install registry, for isolated relays. */
+	installRegistryFile?: string;
 	log?: (message: string, data?: Record<string, unknown>) => void;
 }
 
-/**
- * Updates the extension when Chrome loaded it from `dir`: an extension loaded from elsewhere (`install --dir`, a
- * development build) is not this relay's to rewrite, and files a newer omp wrote are left for that omp's relay.
- * Calls run one at a time: Chrome profiles that load the same folder share its files, and a later call finds them
- * already current.
- */
-function extensionUpdaterFor(dir: string): RelayBridgeExtensionUpdater {
-	let queue: Promise<unknown> = Promise.resolve();
-	const update = async (extensionId: string) => {
-		if ((await unpackedExtensionId(dir)) !== extensionId) return false;
-		if (isOlderOmpVersion(VERSION, await installedRelayExtensionVersion(dir))) return false;
-		await writeRelayExtension(dir, VERSION);
-		return true;
-	};
-	return extensionId => {
-		const result = queue.then(() => update(extensionId));
-		queue = result.catch(() => {});
-		return result;
-	};
-}
-
-/** `chrome-extension://<id>` → `<id>`; anything else → undefined. */
+/** `chrome-extension://<id>` → `<id>`. */
 const EXTENSION_ORIGIN = /^chrome-extension:\/\/([a-p]{32})$/;
-
-/** Body of the 503 `/json/version` answer while no extension is connected. */
-export interface RelayUnavailableInfo {
-	/** Version of the OMP binary serving this relay. */
-	ompRelayVersion: string;
-	error: string;
-	/** An extension completed the hello handshake at least once in this server's lifetime. */
-	extensionSeen: boolean;
-	/** Milliseconds this server has been listening. */
-	uptimeMs: number;
-	/** Downstream CDP clients connected to this relay. */
-	ompRelayCdpClients: number;
-	/** Milliseconds since the last connected extension went away; absent if none has connected yet. */
-	disconnectedMs?: number;
-}
 
 /** A running relay server. */
 export interface RelayServer {
@@ -86,12 +38,11 @@ export interface RelayServer {
 	stop(): void;
 }
 
+/** `extensionId`: what an `ext` upgrade's `Origin` named; `claim`: the target an omp tab worker drives. */
 interface SocketData {
 	role: "cdp" | "ext";
 	connId?: number;
-	/** The Chrome extension id an `ext` upgrade's `Origin` named. */
 	extensionId?: string;
-	/** The target a connecting omp tab worker drives (`/cdp?claim=`). */
 	claim?: string;
 }
 
@@ -100,10 +51,9 @@ type RelayWebSocket = Bun.ServerWebSocket<SocketData>;
 const WS_KEEPALIVE_MS = 30_000;
 /** Screenshots travel base64-encoded through both websocket legs. */
 const MAX_PAYLOAD_BYTES = 256 * 1024 * 1024;
-/** Default appearance of the omp tab group. */
 const DEFAULT_GROUP = { title: "omp", color: "cyan" } as const;
-/** True when `raw` can serve as the authority of a `ws://` URL: no whitespace,
- *  slashes, userinfo, fragments, or control characters, and URL-parseable. */
+
+/** True when `raw` is a URL-parseable `ws://` authority without whitespace, slashes, userinfo, fragments or controls. */
 function isWsAuthority(raw: string): boolean {
 	if (/[\s/\\@#?]|[\x00-\x1f]/.test(raw)) return false;
 	try {
@@ -116,12 +66,31 @@ function isWsAuthority(raw: string): boolean {
 /** Start the relay server on 127.0.0.1. Throws if the port is taken. */
 export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	const log = opts.log ?? (() => {});
-	const group =
-		opts.group === false ? null : opts.group === true || opts.group === undefined ? DEFAULT_GROUP : opts.group;
-	const updateExtension = extensionUpdaterFor(opts.extensionDir ?? defaultRelayExtensionDir());
-	const bridge = new RelayBridge({ log, group, updateExtension });
+	const registry = { registryFile: opts.installRegistryFile };
+	const bridge = new RelayBridge({
+		log,
+		group: opts.group === false ? null : typeof opts.group === "object" ? opts.group : DEFAULT_GROUP,
+		async installedStamp(extensionId) {
+			if (opts.chatOnly) return null;
+			const installs = await readRelayInstalls(registry);
+			const install = installs.find(row => !row.missing && extensionIdForPath(row.dir) === extensionId);
+			return install ? installedRelayExtensionStamp(install.dir) : null;
+		},
+		async updateExtension(extensionId) {
+			if (opts.chatOnly) return false;
+			// Only a folder omp manages can be rewritten; Chrome named it by its path, so its id says which.
+			if (!(await registeredRelayExtensionIds(registry)).includes(extensionId)) {
+				log("connected extension is not a registered install; not updating it", { extensionId });
+				return false;
+			}
+			const results = await syncRelayInstalls({ mode: "relay", ...registry });
+			const failed = results.filter(result => result.status === "failed");
+			for (const result of failed) log("extension install sync failed", result);
+			return failed.length === 0 && results.some(result => "ompVersion" in result && result.ompVersion === VERSION);
+		},
+	});
 	const sockets = new Set<RelayWebSocket>();
-	const startedAt = Date.now();
+	const instance = crypto.randomUUID();
 	// Only macOS can hand the front app back; elsewhere the relay never reads it.
 	if (process.platform === "darwin" && parseFlag(process.env.PI_BROWSER_RELAY_KEEP_FRONT, true)) {
 		bridge.keepFrontAppWith(macOSFrontApp);
@@ -140,81 +109,71 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 					: req.url;
 			const url = new URL(requestUrl, `http://${fallback}`);
 			const path = url.pathname.replace(/\/+$/, "") || "/";
-			if (path === "/cdp") {
-				// Browsers set Origin on websocket upgrades; native CDP clients
-				// don't. Reject any Origin so a web page can't drive the relay.
-				if (req.headers.get("origin")) return new Response("Forbidden", { status: 403 });
-				const data: SocketData = { role: "cdp", claim: url.searchParams.get("claim") ?? undefined };
+			const origin = req.headers.get("origin");
+			if (path === "/cdp" || (path === "/ext" && !opts.chatOnly)) {
+				const ext = path === "/ext";
+				// Browsers set Origin on websocket upgrades; native CDP clients don't. `/cdp` rejects any Origin so a web
+				// page can't drive the relay; `/ext` accepts only extensions.
+				if (origin && (!ext || !origin.startsWith("chrome-extension://")))
+					return new Response("Forbidden", { status: 403 });
+				const data: SocketData = ext
+					? { role: "ext", extensionId: origin?.match(EXTENSION_ORIGIN)?.[1] }
+					: { role: "cdp", claim: url.searchParams.get("claim") ?? undefined };
 				if (srv.upgrade(req, { data })) return undefined;
 				return new Response("websocket upgrade required", { status: 426 });
 			}
-			if (path === "/ext") {
-				const origin = req.headers.get("origin");
-				if (origin && !origin.startsWith("chrome-extension://")) {
-					return new Response("Forbidden", { status: 403 });
+			if (path === RELAY_RECHECK_PATH || path === RELAY_RESTART_PATH) {
+				if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+				// Like `/cdp`: browsers send Origin, the omp CLI does not; a web page must not trigger reloads or restarts.
+				if (origin) return new Response("Forbidden", { status: 403 });
+				if (path === RELAY_RECHECK_PATH) {
+					bridge.recheckExtensions();
+					return new Response(null, { status: 204 });
 				}
-				if (opts.token && url.searchParams.get("token") !== opts.token) {
-					return new Response("Unauthorized", { status: 401 });
-				}
-				const data: SocketData = { role: "ext", extensionId: origin?.match(EXTENSION_ORIGIN)?.[1] };
-				if (srv.upgrade(req, { data })) return undefined;
-				return new Response("websocket upgrade required", { status: 426 });
+				const restarting = opts.onRestart?.({
+					version: url.searchParams.get("version") ?? "",
+					idleOnly: url.searchParams.get("idle") === "1",
+				});
+				return new Response(null, { status: restarting ? 202 : 409 });
 			}
 			if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
 			if (path === "/json/version") {
-				if (!bridge.ready) {
-					const disconnectedMs = bridge.extensionGoneForMs;
-					const info: RelayUnavailableInfo = {
-						ompRelayVersion: VERSION,
-						error: "relay extension is not connected",
-						extensionSeen: bridge.extensionSeen,
-						uptimeMs: Date.now() - startedAt,
-						ompRelayCdpClients: bridge.cdpClientCount,
-						...(disconnectedMs === null ? {} : { disconnectedMs }),
-					};
-					return Response.json(info, { status: 503 });
-				}
-				return Response.json(bridge.versionInfo(`ws://${host}/cdp`));
+				if (bridge.ready)
+					return Response.json({ ...bridge.versionInfo(`ws://${host}/cdp`), ompRelayInstance: instance });
+				const unavailable = {
+					ompRelayVersion: VERSION,
+					ompRelayInstance: instance,
+					error: "relay extension is not connected",
+					ompRelayCdpClients: bridge.cdpClientCount,
+				};
+				return Response.json(unavailable, { status: 503 });
 			}
-			if (path === "/json" || path === "/json/list") {
-				return Response.json(bridge.listTargets());
-			}
+			if (path === "/json" || path === "/json/list") return Response.json(bridge.listTargets());
 			return new Response("Not found", { status: 404 });
 		},
 		websocket: {
 			maxPayloadLength: MAX_PAYLOAD_BYTES,
-			// Disabled: Bun caps idleTimeout at 255s, and the keepalive pings
-			// below already detect dead peers via the websocket close path.
+			// Disabled: Bun caps idleTimeout at 255s, and the keepalive pings below detect dead peers via close.
 			idleTimeout: 0,
 			open(ws: RelayWebSocket): void {
 				sockets.add(ws);
-				if (ws.data.role === "ext") {
-					bridge.extConnected(ws, ws.data.extensionId);
-				} else {
-					ws.data.connId = bridge.cdpConnected(ws, ws.data.claim);
-				}
+				if (ws.data.role === "ext") bridge.extConnected(ws, ws.data.extensionId);
+				else ws.data.connId = bridge.cdpConnected(ws, ws.data.claim);
 			},
 			message(ws: RelayWebSocket, message: string | Buffer): void {
 				const text = typeof message === "string" ? message : new TextDecoder().decode(message);
-				if (ws.data.role === "ext") {
-					bridge.extMessage(ws, text);
-				} else if (ws.data.connId !== undefined) {
-					bridge.cdpMessage(ws.data.connId, text);
-				}
+				if (ws.data.role === "ext") bridge.extMessage(ws, text);
+				else if (ws.data.connId !== undefined) bridge.cdpMessage(ws.data.connId, text);
 			},
 			close(ws: RelayWebSocket): void {
 				sockets.delete(ws);
-				if (ws.data.role === "ext") {
-					bridge.extClosed(ws);
-				} else if (ws.data.connId !== undefined) {
-					bridge.cdpClosed(ws.data.connId);
-				}
+				if (ws.data.role === "ext") bridge.extClosed(ws);
+				else if (ws.data.connId !== undefined) bridge.cdpClosed(ws.data.connId);
 			},
 		},
 	});
 
-	// Puppeteer connections go silent while the agent is idle; protocol-level
-	// pings count as activity and keep them under the idle timeout.
+	// Puppeteer connections go silent while the agent is idle; protocol-level pings keep them under the idle timeout.
 	const keepalive = setInterval(() => {
 		for (const ws of sockets) ws.ping();
 	}, WS_KEEPALIVE_MS);
@@ -223,7 +182,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	log("relay listening", { port: opts.port });
 	return {
 		bridge,
-		port: opts.port,
+		port: server.port!,
 		stop() {
 			clearInterval(keepalive);
 			server.stop(true);

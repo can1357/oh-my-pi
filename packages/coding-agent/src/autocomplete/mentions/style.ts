@@ -1,0 +1,32 @@
+/**
+ * How each mention category looks wherever one is drawn: palette rows, the
+ * terminal scope strip, and draft chips share its glyph and color.
+ */
+import { MENTION_CATEGORY_ORDER, type MentionCategoryId } from "./types";
+
+/** The theme glyph and color of one mention category. */
+export interface MentionCategoryStyle {
+	/** Theme symbol key (`mention.*`). */
+	readonly symbol: string;
+	/** Theme color key. */
+	readonly color: string;
+}
+
+/** Glyph and color of every mention category. */
+export const MENTION_STYLES: Readonly<Record<MentionCategoryId, MentionCategoryStyle>> = {
+	files: { symbol: "mention.file", color: "statusLinePath" },
+	models: { symbol: "mention.model", color: "statusLineModel" },
+	chat: { symbol: "mention.session", color: "customMessageLabel" },
+	vcs: { symbol: "mention.git", color: "statusLineGitClean" },
+	mcp: { symbol: "mention.mcp", color: "syntaxType" },
+	ssh: { symbol: "mention.ssh", color: "mdLink" },
+	secrets: { symbol: "mention.secret", color: "warning" },
+};
+
+const BY_ID = new Map<string, MentionCategoryStyle>();
+for (const id of MENTION_CATEGORY_ORDER) BY_ID.set(id, MENTION_STYLES[id]);
+
+/** The style of the mention category `id`; `undefined` for an unknown id. */
+export function mentionStyle(id: string): MentionCategoryStyle | undefined {
+	return BY_ID.get(id);
+}

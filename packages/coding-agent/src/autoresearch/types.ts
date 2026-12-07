@@ -1,8 +1,6 @@
-import type { ASIData, NumericMetricMap, ExperimentState } from "@oh-my-pi/pi-tui/tools/autoresearch";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { ASIData, NumericMetricMap, ExperimentState } from "./tool-details";
 import type { ExtensionAPI, ExtensionContext } from "../extensibility/extensions";
-import type { SessionEntry } from "../session/session-entries";
-import type { DashboardController } from "@oh-my-pi/pi-tui/apps/autoresearch-dashboard";
+import type { DashboardController } from "./dashboard";
 
 export interface PendingRunSummary {
 	command: string;
@@ -61,6 +59,3 @@ export interface AutoresearchToolFactoryOptions {
 	getRuntime(ctx: ExtensionContext): AutoresearchRuntime;
 	pi: ExtensionAPI;
 }
-
-export type AutoresearchToolResult<TDetails> = AgentToolResult<TDetails>;
-export type SessionEntries = SessionEntry[];

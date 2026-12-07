@@ -515,15 +515,6 @@ function scalarValue(kind: ScalarKind): ValueCodec<unknown> {
 				reader => reader.double(),
 				value => value,
 			);
-		case "enum":
-			return scalar(
-				0,
-				0,
-				requireInt32,
-				(value, writer) => writer.int32(value),
-				reader => reader.int32(),
-				value => value,
-			);
 		case "float":
 			return scalar(
 				5,
@@ -533,6 +524,8 @@ function scalarValue(kind: ScalarKind): ValueCodec<unknown> {
 				reader => reader.float(),
 				value => value,
 			);
+		// Enums travel as their int32 number.
+		case "enum":
 		case "int32":
 			return scalar(
 				0,

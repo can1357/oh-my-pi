@@ -12,8 +12,8 @@ import securityReviewerPrompt from "../prompts/agents/security-reviewer.md" with
 import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" with { type: "text" };
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
-import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
+import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
 import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
@@ -83,6 +83,8 @@ export interface SecurityCoordinatorHost {
 	modelRegistry: ModelRegistry;
 	activeModel?: Model;
 	sessionId?: string;
+	/** Root for Agent Hub visibility and spend; absent for a caller without a main tree. */
+	rootSessionId: string | undefined;
 	agentId?: string;
 	asyncJobManager?: AsyncJobManagerApi;
 }
@@ -124,6 +126,7 @@ export interface SecurityScanSession {
 		};
 		cost: number;
 		premiumRequests: number;
+		aiu?: AiuTotals;
 	};
 	abort(options?: { reason?: string }): Promise<void>;
 	dispose(): Promise<void>;
@@ -248,6 +251,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		"security-reviewer": "off",
 	});
 	const providerSessionId = `security:${input.scanId}`;
+	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
 		authStorage: input.host.authStorage,
@@ -277,6 +281,10 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		skipPythonPreflight: true,
 		agentId: `Security-${input.scanId.slice(-12)}`,
 		agentDisplayName: "security",
+		// The scan transcript lives in the security store, outside the host's artifacts tree: the
+		// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
+		parentAgentId: input.host.agentId,
+		rootSessionId: input.host.rootSessionId,
 		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 		bindProcessState: false,
 	});
@@ -664,6 +672,7 @@ export class SecurityCoordinator {
 									tokenUsage: { ...stats.tokens },
 									cost: stats.cost,
 									premiumRequests: stats.premiumRequests,
+									...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
 								}
 							: {}),
 					};
@@ -734,8 +743,4 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	const coordinator = new SecurityCoordinator(host);
 	COORDINATORS.set(key, coordinator);
 	return coordinator;
-}
-
-export function resetSecurityCoordinatorsForTests(): void {
-	COORDINATORS.clear();
 }

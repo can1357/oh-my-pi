@@ -260,25 +260,27 @@ describe("template expansion fallback", () => {
 		expect(result).toBe("Do: sample input text");
 	});
 
-	test("should not append fallback text when Handlebars arguments consumes args", () => {
+	test("should not append fallback text when {{ arguments }} consumes args", () => {
 		const result = expandPrompt("/test-template sample input text", "Do: {{arguments}}");
 		expect(result).toBe("Do: sample input text");
 	});
 
 	for (const { name, invocation, expand } of helperConsumptionCases) {
-		test(`should not append fallback text when Handlebars default consumes args for ${name} even when the rendered text is unchanged`, () => {
-			const result = expand(invocation, '{{default arguments "none"}}');
+		test(`should not append fallback text when the default filter consumes args for ${name} even when the rendered text is unchanged`, () => {
+			const result = expand(invocation, '{{ arguments | default("none") }}');
 			expect(result).toBe("none");
 		});
 
-		test(`should not append fallback text when Handlebars arg helper consumes args for ${name}`, () => {
-			const result = expand(invocation, "{{arg 1}}");
+		test(`should not append fallback text when args indexing consumes args for ${name}`, () => {
+			const result = expand(invocation, "{{ args[0] }}");
 			expect(result).toBe("none");
 		});
 
-		test(`should not append fallback text when Handlebars lookup consumes args for ${name}`, () => {
-			const result = expand(invocation, '{{default (lookup . "arguments") "none"}}');
-			expect(result).toBe("none");
+		test(`keeps template syntax and shell placeholders in arguments literal for ${name}`, () => {
+			const input = invocation.replace(" none", ` '{{ missing }} {% if x %} $1'`);
+			expect(expand(input, "Shell: $1\nExpression: {{ args[0] }}")).toBe(
+				"Shell: {{ missing }} {% if x %} $1\nExpression: {{ missing }} {% if x %} $1",
+			);
 		});
 
 		test(`should return inline args without a leading newline when the template body is empty for ${name}`, () => {
@@ -309,12 +311,10 @@ describe("template expansion fallback", () => {
 });
 
 // ============================================================================
-// renderYieldSchema helper + subagent-system-prompt.md
+// yield_schema filter + subagent-system-prompt.md
 // ============================================================================
 
-describe("renderYieldSchema", () => {
-	// prompt-templates is imported for its Handlebars helper registration side-effect
-	// (jtdToTypeScript + renderYieldSchema); the render calls below rely on it.
+describe("yield_schema", () => {
 	const templatePath = path.resolve(import.meta.dir, "../src/prompts/system/subagent-system-prompt.md");
 
 	async function renderSubagentPrompt(outputSchema: unknown): Promise<string> {
@@ -353,6 +353,20 @@ describe("renderYieldSchema", () => {
 		const rendered = await renderSubagentPrompt(undefined);
 		expect(rendered).not.toContain("```ts");
 		expect(rendered).not.toContain("Your terminal `yield` MUST use exactly this shape");
+	});
+});
+
+describe("subagent working directory prompt", () => {
+	const templatePath = path.resolve(import.meta.dir, "../src/prompts/system/subagent-system-prompt.md");
+
+	test("tells a non-isolated subagent where relative paths resolve; an isolated one gets its tree", async () => {
+		const templateSource = await fs.readFile(templatePath, "utf-8");
+		const shared = prompt.render(templateSource, { agent: "a", worktree: "", cwd: "/repo/main" });
+		expect(shared).toContain("relative paths against `/repo/main`");
+		expect(shared).toContain("Use absolute paths");
+		const isolated = prompt.render(templateSource, { agent: "a", worktree: "/repo/wt", cwd: "/repo/wt" });
+		expect(isolated).toContain("isolated working tree at `/repo/wt`");
+		expect(isolated).not.toContain("# Working Directory");
 	});
 });
 

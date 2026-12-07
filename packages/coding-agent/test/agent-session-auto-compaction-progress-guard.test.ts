@@ -32,6 +32,54 @@ import {
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
+const OVERFLOW_ERROR = "prompt is too long: 250000 tokens > 200000 maximum";
+const HANDOFF_DOC = "## Goal\nContinue the original request";
+const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
+const FIXED_CONTEXT_FRAGMENT = "The system prompt and always-sent tool schemas alone exceed the recovery band";
+const ELIDE_NOTHING = { mode: "elide" as const, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+const ELIDE_TAIL = { ...ELIDE_NOTHING, toolResultsDropped: 1, tokensFreed: 160_000, artifactId: "art-1" };
+
+function usage(input: number, output = 0, cacheRead = 0): AssistantMessage["usage"] {
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite: 0,
+		totalTokens: input + output + cacheRead,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function assistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: "Done." }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "stop",
+		usage: usage(0),
+		timestamp: Date.now(),
+		...overrides,
+	};
+}
+
+/** Threshold-tripping turn (200k window, ~80% threshold). */
+const highUsage = () => assistant({ usage: usage(190_000, 1_000) });
+/** Context-overflow turn (input exceeds the 200k window). */
+const overflow = (text = "") =>
+	assistant({
+		content: [{ type: "text", text }],
+		stopReason: "error",
+		errorMessage: OVERFLOW_ERROR,
+		usage: usage(250_000),
+	});
+const lengthStop = (content: AssistantMessage["content"], input = 10_000, output = 1_024) =>
+	assistant({ content, stopReason: "length", usage: usage(input, output) });
+const thinking = (thinkingSignature?: string): AssistantMessage["content"] => [
+	{ type: "thinking", thinking: "unfinished reasoning", thinkingSignature },
+];
+
 it("clamps a reserve exceeding the window for small-window threshold recovery bands", () => {
 	const settings = {
 		enabled: true,
@@ -50,22 +98,12 @@ it("clamps a reserve exceeding the window for small-window threshold recovery ba
 });
 
 /**
- * Regression test for the auto-compaction thrash loop.
- *
- * When the most-recent kept turn alone exceeds the compaction threshold,
- * `prepareCompaction` keeps it verbatim (findCutPoint never cuts at tool
- * results), so a "successful" compaction leaves context still above threshold.
- * The snapcompact strategy makes this visible: it projects over budget, falls
- * back to a context-full summary ("could not bring the context under the
- * limit"), and the success tail used to schedule the auto-continue regardless —
- * the next agent_end re-entered #checkCompaction over the same oversized tail and
- * re-fired forever.
- *
- * The fix gates the auto-continue (and the overflow/incomplete retry) on a
- * post-maintenance headroom check; with no headroom it pauses and emits a single
- * warning notice instead of looping.
+ * Regression suite for the auto-compaction thrash loop: when the kept tail alone
+ * exceeds the threshold, a "successful" compaction leaves context above it and the
+ * success tail used to re-schedule auto-continue forever. Continuation (and the
+ * overflow/incomplete retry) is gated on a post-maintenance headroom check; with
+ * no headroom the session pauses with a single warning.
  */
-
 describe("AgentSession auto-compaction progress guard", () => {
 	let session: AgentSession;
 	let sessionManager: SessionManager;
@@ -75,10 +113,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 	let compactEvents: { fromExtension?: boolean; compactionEntry?: CompactionEntry }[] = [];
 	const tempDirs: TempDir[] = [];
 
-	const NOTICE_SOURCE = "compaction";
-	const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
-	const FIXED_CONTEXT_FRAGMENT = "The system prompt and always-sent tool schemas alone exceed the recovery band";
-
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -86,10 +120,8 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	function createTestSession(manager: SessionManager): AgentSession {
-		// The progress-guard tests exercise AgentSession's post-compaction state
-		// transitions, not extension discovery. Keep the production hook boundary
-		// while returning the same short-circuit result without compiling a
-		// temporary extension for every test.
+		// Production hook boundary with a canned `session_before_compact` summary,
+		// without compiling a temporary extension per test.
 		const extensionRunner = {
 			initialize: () => {},
 			onError: () => {},
@@ -102,44 +134,28 @@ describe("AgentSession auto-compaction progress guard", () => {
 			}) => {
 				if (event.type === "session_compact") compactEvents.push(event);
 				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
+				const { firstKeptEntryId, tokensBefore } = event.preparation;
 				return {
 					compaction: {
 						summary: "compacted",
 						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
+						firstKeptEntryId,
+						tokensBefore,
 						details: {},
 					},
 				};
 			},
 			emitBeforeAgentStart: async () => undefined,
 		};
-
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) {
-			throw new Error("Expected built-in anthropic model to exist");
-		}
-		// Pin the window and output reservation: every usage figure below is tuned
-		// to a 200k/64k threshold, so catalog regeneration must not shift the
-		// headroom math.
+		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+		// Pin window/output: every usage figure below is tuned to a 200k/64k threshold.
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
-
+		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 		return new AgentSession({
 			agent,
 			sessionManager: manager,
-			settings: Settings.isolated({
-				// Auto-continue ON so the guarded auto-continue path is exercised.
-				"compaction.autoContinue": true,
-			}),
+			settings: Settings.isolated({ "compaction.autoContinue": true }),
 			modelRegistry,
 			extensionRunner: extensionRunner as never,
 		});
@@ -149,13 +165,8 @@ describe("AgentSession auto-compaction progress guard", () => {
 		compactHookEnabled = true;
 		compactEvents = [];
 		sessionManager = SessionManager.inMemory();
-
 		// Seed a minimal branch so prepareCompaction() returns a preparation.
-		sessionManager.appendMessage({
-			role: "user",
-			content: "hello",
-			timestamp: Date.now(),
-		});
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		session = createTestSession(sessionManager);
 	});
 
@@ -169,25 +180,72 @@ describe("AgentSession auto-compaction progress guard", () => {
 		authStorage?.close();
 	});
 
-	/** Build a threshold-tripping assistant turn (contextWindow 200k, ~80% threshold). */
-	function highUsageAssistant() {
-		return {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "Done." }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 190000,
-				output: 1000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 191000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
+	function emitTurn(message: AssistantMessage): void {
+		session.agent.emitExternalEvent({ type: "message_end", message });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	}
+
+	/** Emit a finished turn; by default wait for the auto-compaction it triggers, then for idle. */
+	async function endTurn(
+		message: AssistantMessage,
+		{ compacts = true, persist = false, requireResult = false } = {},
+	): Promise<void> {
+		const compactionDone = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && (!requireResult || event.result)) compactionDone.resolve();
+		});
+		if (persist) sessionManager.appendMessage(message);
+		emitTurn(message);
+		if (compacts) await compactionDone.promise;
+		await session.waitForIdle();
+	}
+
+	/** Spy the two continuation paths: auto-continue (`prompt`) and queued/retry (`continue`). */
+	function spyLoop({ drainQueue = false } = {}) {
+		const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		const resume = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			if (drainQueue) session.agent.clearAllQueues();
+		});
+		return { prompt, resume };
+	}
+
+	function residual(tokens: number, contextWindow = 200_000): void {
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens,
+			contextWindow,
+			percent: (tokens / contextWindow) * 100,
+		});
+	}
+
+	/** Residual stays over the recovery band until the returned callback runs. */
+	function residualUntilFreed(): () => void {
+		let freed = false;
+		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
+			freed
+				? { tokens: 1000, contextWindow: 200_000, percent: 0.5 }
+				: { tokens: 190_000, contextWindow: 200_000, percent: 95 },
+		);
+		return () => {
+			freed = true;
 		};
+	}
+
+	function collectNotices() {
+		const notices: { level: string; message: string; source?: string }[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice")
+				notices.push({ level: event.level, message: event.message, source: event.source });
+		});
+		return (fragment = NO_PROGRESS_FRAGMENT) =>
+			notices.filter(n => n.source === "compaction" && n.message.includes(fragment));
+	}
+
+	function countCompactionStarts() {
+		let starts = 0;
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") starts++;
+		});
+		return () => starts;
 	}
 
 	function activateOngoingGoal(id: string): void {
@@ -207,378 +265,156 @@ describe("AgentSession auto-compaction progress guard", () => {
 		});
 	}
 
-	/** Build a context-overflow assistant turn (input exceeds the 200k window). */
-	function overflowAssistant(content = [{ type: "text" as const, text: "" }]) {
-		return {
-			role: "assistant" as const,
-			content,
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "error" as const,
-			errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
-			usage: {
-				input: 250000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 250000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
+	function queueFollowUp(): void {
+		session.agent.followUp({
+			role: "custom",
+			customType: "test",
+			content: [{ type: "text", text: "Queued while compacting" }],
+			display: false,
 			timestamp: Date.now(),
-		};
+		});
 	}
 
-	function contentfulOverflowAssistant() {
-		return overflowAssistant([{ type: "text" as const, text: "prompt is too long" }]);
+	function branchHasAssistant(stopReason: AssistantMessage["stopReason"], errorMessage?: string): boolean {
+		return sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.stopReason === stopReason &&
+					(errorMessage === undefined || entry.message.errorMessage === errorMessage),
+			);
 	}
 
-	function collectNotices() {
-		const notices: { level: string; message: string; source?: string }[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice") {
-				notices.push({ level: event.level, message: event.message, source: event.source });
-			}
-		});
-		return notices;
+	const lastCompaction = () =>
+		sessionManager
+			.getEntries()
+			.filter((e): e is CompactionEntry => e.type === "compaction")
+			.at(-1);
+
+	/**
+	 * Seed large prior turns so `prepareCompaction` has something past
+	 * `keepRecentTokens` to summarize once overflow recovery drops the failed turn.
+	 */
+	function seedPriorTurns(repeat = 4000, input = 1000, output = 50): void {
+		const text = "lorem ipsum ".repeat(repeat);
+		for (let i = 0; i < 4; i++) {
+			sessionManager.appendMessage(assistant({ content: [{ type: "text", text }], usage: usage(input, output) }));
+			sessionManager.appendMessage({ role: "user", content: "next", timestamp: Date.now() });
+		}
 	}
 
-	function countCompactionStarts() {
-		let starts = 0;
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_start") starts++;
+	describe("pauses with a single warning instead of continuing", () => {
+		it.each([
+			{ name: "no headroom" },
+			{ name: "no headroom, auto-continue disabled", autoContinue: false },
+			{ name: "no headroom, queued messages drain", queued: true },
+			{ name: "nothing to summarize", noPreparation: true },
+			{ name: "nothing to summarize, queued messages drain", noPreparation: true, queued: true },
+		])("$name", async ({ noPreparation = false, autoContinue = true, queued = false }) => {
+			cfgCompactionAutoContinue.set(session.settings, autoContinue);
+			const todoReminders: unknown[] = [];
+			session.subscribe(event => {
+				if (event.type === "todo_reminder") todoReminders.push(event);
+			});
+			if (queued) queueFollowUp();
+			else session.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish task", status: "in_progress" }] }]);
+			const { prompt, resume } = spyLoop({ drainQueue: queued });
+			if (noPreparation) vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
+			else residual(190_000);
+			const notices = collectNotices();
+			const starts = countCompactionStarts();
+
+			await endTurn(highUsage());
+
+			expect(starts()).toBe(1);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(resume).toHaveBeenCalledTimes(queued ? 1 : 0);
+			expect(todoReminders).toHaveLength(0);
+			expect(notices()).toHaveLength(1);
+			expect(notices()[0].level).toBe("warning");
 		});
-		return () => starts;
-	}
-
-	it("pauses (no continuation, single warning) when compaction creates no headroom", async () => {
-		session.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish task", status: "in_progress" }] }]);
-		const todoReminders: unknown[] = [];
-		session.subscribe(event => {
-			if (event.type === "todo_reminder") todoReminders.push(event);
-		});
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Auto-continue runs through agent.prompt (#promptWithMessage), not
-		// agent.continue — spy both so "no continuation" is actually proven.
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		// Residual context stays above the recovery band after the rewrite: the most
-		// recent turn alone is too large to reduce.
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-
-		const notices = collectNotices();
-		const startCount = countCompactionStarts();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		// Compaction ran exactly once and did not schedule a continuation turn
-		// (neither the auto-continue prompt nor a queued-message continue).
-		expect(startCount()).toBe(1);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(todoReminders.length).toBe(0);
-
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
 	});
 
 	it("skips threshold compaction and warns once when fixed context alone exceeds the recovery band", async () => {
 		cfgCompactionThresholdTokens.set(session.settings, 150_000);
-		// Tool schemas and the system prompt are never compacted; past the band no pass can help.
+		// The system prompt and tool schemas are never compacted; past the band no pass can help.
 		session.agent.state.systemPrompt = ["word ".repeat(150_000)];
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		const { prompt } = spyLoop();
 		const notices = collectNotices();
-		const startCount = countCompactionStarts();
+		const starts = countCompactionStarts();
 
-		for (let turn = 0; turn < 2; turn++) {
-			const assistantMsg = highUsageAssistant();
-			session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-			session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-			await session.waitForIdle();
-		}
+		await endTurn(highUsage(), { compacts: false });
+		await endTurn(highUsage(), { compacts: false });
 
-		expect(startCount()).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		const deadEnd = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(FIXED_CONTEXT_FRAGMENT));
-		expect(deadEnd.length).toBe(1);
+		expect(starts()).toBe(0);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(notices(FIXED_CONTEXT_FRAGMENT)).toHaveLength(1);
 	});
 
-	it("blocks todo continuations after no-headroom compaction when auto-continue is disabled", async () => {
-		cfgCompactionAutoContinue.set(session.settings, false);
-		session.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish task", status: "in_progress" }] }]);
-		const todoReminders: unknown[] = [];
-		session.subscribe(event => {
-			if (event.type === "todo_reminder") todoReminders.push(event);
-		});
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-
+	it.each([
+		{ name: "does not auto-continue a terminal text answer with no queued work", goal: false },
+		{ name: "auto-continues while an active goal still needs work", goal: true },
+	])("$name after compaction with headroom", async ({ goal }) => {
+		if (goal) activateOngoingGoal("headroom");
+		const { prompt } = spyLoop();
+		residual(1000);
 		const notices = collectNotices();
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
+		await endTurn(highUsage());
 
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(todoReminders.length).toBe(0);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("drains queued messages when no-headroom compaction pauses auto-continue", async () => {
-		session.agent.followUp({
-			role: "custom",
-			customType: "test",
-			content: [{ type: "text", text: "Queued while compacting" }],
-			display: false,
-			timestamp: Date.now(),
-		});
-
-		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			session.agent.clearAllQueues();
-		});
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("blocks automatic maintenance when threshold compaction has nothing to summarize", async () => {
-		session.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish task", status: "in_progress" }] }]);
-		const todoReminders: unknown[] = [];
-		session.subscribe(event => {
-			if (event.type === "todo_reminder") todoReminders.push(event);
-		});
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(todoReminders.length).toBe(0);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("drains queued messages when no-op threshold compaction pauses automatic maintenance", async () => {
-		session.agent.followUp({
-			role: "custom",
-			customType: "test",
-			content: [{ type: "text", text: "Queued while compacting" }],
-			display: false,
-			timestamp: Date.now(),
-		});
-
-		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			session.agent.clearAllQueues();
-		});
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("does not auto-continue after compaction of a terminal text answer with no queued work", async () => {
-		// A successful threshold compaction must not reopen the primary loop after
-		// the model has already produced a terminal text answer.
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Residual context drops well under the threshold: real reduction happened.
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 1000, contextWindow: 200000, percent: 0.5 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
+		expect(prompt).toHaveBeenCalledTimes(goal ? 1 : 0);
+		expect(notices()).toHaveLength(0);
 		// The hook-provided summary is reported to `session_compact` as extension-owned.
 		expect(compactEvents).toHaveLength(1);
 		expect(compactEvents[0]?.fromExtension).toBe(true);
 		expect(compactEvents[0]?.compactionEntry).toMatchObject({ summary: "compacted", fromExtension: true });
 	});
 
-	it("auto-continues after compaction while an active goal still needs work", async () => {
-		activateOngoingGoal("headroom");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 1000, contextWindow: 200000, percent: 0.5 });
-
-		const notices = collectNotices();
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-	});
-
 	it("rebases the in-flight prompt snapshot so mid-run compaction is not misread as a dead-end", async () => {
+		// Regression: the per-prompt pending snapshot outlives a mid-run compaction;
+		// getContextBreakdown fell back to the stale run-start figure and tripped the
+		// no-progress warning although compaction had shrunk the context.
 		activateOngoingGoal("in-flight-snapshot");
-		// Regression: the pending context snapshot is set once per prompt and
-		// lives for the whole run. A fresh compaction entry hides every earlier
-		// usage anchor from getContextBreakdown, which then fell back to the
-		// stale run-start figure until the next provider response — a run
-		// submitted above the recovery band (0.8 × 170k = 136k here) tripped the
-		// "freed too little context" warning even though compaction had
-		// genuinely shrunk the context (observed live: 312k → 86k real tokens,
-		// warning still emitted).
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Hold the initial prompt in flight so the pending snapshot stays alive
-		// through the compaction, exactly like a live tool-loop run. The second
-		// agent.prompt call is the scheduled auto-continue — the "headroom was
-		// seen" signal the test awaits.
+		const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		// Gate the initial prompt so the snapshot survives the compaction; the second
+		// prompt call is the scheduled auto-continue.
 		const gate = Promise.withResolvers<void>();
 		const firstPromptCall = Promise.withResolvers<void>();
 		const secondPromptCall = Promise.withResolvers<void>();
 		let promptCalls = 0;
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockImplementation(() => {
+		const prompt = vi.spyOn(session.agent, "prompt").mockImplementation(() => {
 			promptCalls++;
 			if (promptCalls === 1) firstPromptCall.resolve();
 			if (promptCalls === 2) secondPromptCall.resolve();
 			return gate.promise as never;
 		});
-
 		const notices = collectNotices();
-		// The dead-end warning is the "no headroom was seen" signal: the headroom
-		// tail runs AFTER auto_compaction_end is emitted, so the test awaits one
-		// of the tail's two observable outcomes instead of the end event.
 		const noProgressSeen = Promise.withResolvers<void>();
 		session.subscribe(event => {
 			if (event.type === "notice" && event.message.includes(NO_PROGRESS_FRAGMENT)) noProgressSeen.resolve();
 		});
 
-		// ~150k-token prompt: above the recovery band, below the 170k threshold,
-		// so the pre-prompt maintenance pass stays quiet and the snapshot records
-		// the run-start size. agent.prompt is mocked, so the text never reaches
-		// the branch — it exists only in the in-flight snapshot.
+		// ~150k tokens: above the recovery band, below the 170k threshold.
 		const inFlightPrompt = session.prompt("x".repeat(600_000));
-		// The snapshot is written immediately before agent.prompt; awaiting the
-		// first (gated) call guarantees it is in place before the threshold turn
-		// lands — emitting earlier would race the submission pipeline and let
-		// compaction run against an unset snapshot.
 		await firstPromptCall.promise;
-
-		// Mid-run, the billed context crosses the threshold and compaction fires;
-		// the rewritten context (summary only) is tiny.
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-		// Wait for the headroom verdict while the prompt is still gated —
-		// releasing the gate earlier would clear the snapshot and mask the
-		// regression. Fixed behavior schedules the auto-continue (second prompt
-		// call); the regression emits the dead-end warning instead.
+		emitTurn(highUsage());
+		// The headroom verdict must land while the prompt is still gated.
 		await Promise.race([secondPromptCall.promise, noProgressSeen.promise]);
-
 		gate.resolve();
 		await inFlightPrompt;
 		await session.waitForIdle();
 
-		// The stale 150k run-start snapshot must not be measured as residual
-		// context: no dead-end warning, and the auto-continue prompt ran
-		// (initial call + continuation).
-		expect(promptSpy).toHaveBeenCalledTimes(2);
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(resume).not.toHaveBeenCalled();
+		expect(notices()).toHaveLength(0);
 	});
 
-	it("rejects a stale pre-compaction anchor that lands past the rebase cutoff", async () => {
-		// Regression (#8887): after a mid-run compaction rebases the in-flight
-		// snapshot, an in-flight provider response whose request was assembled
-		// BEFORE the compaction lands past the rebase cutoff carrying
-		// pre-compaction usage. getContextBreakdown used message position as a
-		// freshness proxy (anchorIndex >= cutoffCount), so that stale anchor
-		// out-ranked the rebased estimate and reported a ~2.6x phantom overflow —
-		// tripping the "freed too little context" guard / frame-rescue path.
+	it("rejects a stale pre-compaction anchor that lands past the rebase cutoff (#8887)", async () => {
+		// An in-flight response assembled before the compaction lands past the rebase
+		// cutoff with pre-compaction usage; position-based freshness let it out-rank
+		// the rebased estimate and report a phantom overflow.
 		seedPriorTurns();
 		activateOngoingGoal("stale-anchor");
 		const gate = Promise.withResolvers<void>();
@@ -588,417 +424,178 @@ describe("AgentSession auto-compaction progress guard", () => {
 			return gate.promise as never;
 		});
 		vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
+		const compactionDone = Promise.withResolvers<void>();
 		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
+			if (event.type === "auto_compaction_end") compactionDone.resolve();
 		});
 
-		// Hold a request in flight so the pending snapshot survives the compaction.
 		const inFlight = session.prompt("x".repeat(600_000));
 		await firstPromptCall.promise;
+		const trigger = highUsage();
+		emitTurn(trigger);
+		await compactionDone.promise;
 
-		// Mid-run compaction fires and rebases the pending snapshot to the summary.
-		const trigger = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: trigger });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [trigger] });
-		await compactionDone;
-
-		const rebasedTokens = session.getContextBreakdown()?.usedTokens ?? 0;
-		expect(rebasedTokens).toBeLessThan(50_000);
-		// The trigger was persisted before the compaction, so its snapshot carries
-		// the pre-compaction epoch — the exact stamp a real in-flight response has.
-		const preCompactionEpoch = (trigger as AssistantMessage).contextSnapshot?.compactionEpoch ?? 0;
-
-		const staleAnchor = {
-			role: "assistant",
+		expect(session.getContextBreakdown()?.usedTokens ?? 0).toBeLessThan(50_000);
+		// The trigger was persisted before the compaction, so it carries the pre-compaction epoch.
+		const compactionEpoch = trigger.contextSnapshot?.compactionEpoch ?? 0;
+		const staleAnchor = assistant({
 			content: [{ type: "text", text: "stale in-flight response" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: {
-				input: 360000,
-				output: 500,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 360500,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			contextSnapshot: { promptTokens: 360000, nonMessageTokens: 100, compactionEpoch: preCompactionEpoch },
+			usage: usage(360_000, 500),
+			contextSnapshot: { promptTokens: 360_000, nonMessageTokens: 100, compactionEpoch },
 			timestamp: Date.now() + 1,
-		} as AssistantMessage;
+		});
 		sessionManager.appendMessage(staleAnchor);
 		session.agent.replaceMessages([...session.agent.state.messages, staleAnchor]);
 
-		// Freshness marker rejects the stale anchor: usage tracks the rebased
-		// estimate, not the ~360k pre-compaction figure.
 		expect(session.getContextBreakdown()?.usedTokens ?? 0).toBeLessThan(50_000);
-
 		gate.resolve();
 		await inFlight.catch(() => {});
 		await session.waitForIdle();
 	});
-	/**
-	 * Seed several large prior turns into the session branch so `prepareCompaction`
-	 * returns a real preparation after the overflow recovery drops the failed
-	 * assistant from active context. The drop only touches agent state, and a
-	 * branch under `keepRecentTokens` (20k) has nothing to summarize, so each
-	 * turn carries enough text (~10k tokens) to push older turns past the cut.
-	 */
-	function seedPriorTurns() {
-		const bigText = "lorem ipsum ".repeat(4000); // ~10k tokens of summarizable text
-		for (let i = 0; i < 4; i++) {
-			sessionManager.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: bigText }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "stop",
-				usage: {
-					input: 1000,
-					output: 50,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 1050,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			});
-			sessionManager.appendMessage({ role: "user", content: "next", timestamp: Date.now() });
-		}
-	}
 
-	it("retries an overflow recovery that fits the window but stays inside the recovery band", async () => {
-		// Regression for the band-vs-fit conflation (#3412 review): the overflow
-		// retry only needs the rebuilt prompt to fit the window, NOT to drop under
-		// `COMPACTION_RECOVERY_BAND × threshold`. Residual lands at 150k on a 200k
-		// window — above the 0.8×170k≈136k recovery band, but comfortably under the
-		// usable budget — so the retry MUST proceed instead of dead-ending.
-		seedPriorTurns();
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 150000, contextWindow: 200000, percent: 75 });
+	describe("overflow recovery retry fit", () => {
+		it.each([
+			// #3412 review: the retry needs to fit the window, not drop under the recovery band.
+			{ name: "retries when it fits the window but stays inside the recovery band", tokens: 150_000, retries: true },
+			// Bundled 4k models are smaller than the 16,384 reserve; the budget must not go negative.
+			{
+				name: "retries a small-window overflow when the reserve exceeds the window",
+				smallSeed: true,
+				window: 4096,
+				reserve: 16_384,
+				tokens: 1000,
+				retries: true,
+			},
+			// GPT-3.5 16,385-token window vs the DEFAULTED 16,384 reserve (an explicit one is honored).
+			{
+				name: "retries a near-16k-window overflow when the default reserve leaves no budget",
+				smallSeed: true,
+				window: 16_385,
+				tokens: 10_000,
+				retries: true,
+			},
+			// A valid reserve above the 15% default must be respected.
+			{ name: "pauses when only ignoring a valid reserve fits", window: 20_000, reserve: 5000, tokens: 16_000 },
+			{ name: "pauses when a valid big reserve leaves no room", window: 100_000, reserve: 90_000, tokens: 15_000 },
+			{ name: "pauses when the recovery still does not fit the window", tokens: 205_000 },
+		])("$name", async ({ smallSeed, window, reserve, tokens, retries = false }) => {
+			if (smallSeed) {
+				cfgCompactionKeepRecentTokens.set(session.settings, 100);
+				seedPriorTurns(100, 100, 10);
+				session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			} else {
+				seedPriorTurns();
+			}
+			if (window) {
+				session.agent.setModel({ ...session.agent.state.model, contextWindow: window, maxTokens: 1024 });
+				cfgContextPromotionEnabled.set(session.settings, false);
+			}
+			if (reserve) cfgCompactionReserveTokens.set(session.settings, reserve);
+			const { resume } = spyLoop();
+			residual(tokens, window);
+			const notices = collectNotices();
+			const starts = countCompactionStarts();
 
-		const notices = collectNotices();
+			await endTurn(overflow());
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-	});
-
-	it("removes the visible overflow error before retrying after compaction", async () => {
-		seedPriorTurns();
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 150000, contextWindow: 200000, percent: 75 });
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
+			expect(starts()).toBe(1);
+			expect(resume).toHaveBeenCalledTimes(retries ? 1 : 0);
+			expect(notices()).toHaveLength(retries ? 0 : 1);
+			if (retries) {
+				// The visible overflow error is removed before retrying.
+				expect(branchHasAssistant("error", OVERFLOW_ERROR)).toBe(false);
+			} else {
+				expect(notices()[0].level).toBe("warning");
+				// Print mode and the task executor read the outcome after settle.
+				expect(session.getLastAssistantMessage()).toMatchObject({
 					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
-	});
-
-	it("drops a content-less overflow error when no recovery path is available", async () => {
-		// Content-less provider rejection turns are live UI only: persisting them
-		// writes an empty assistant turn that replays on reload and re-sends the
-		// rejected context.
-		cfgContextPromotionEnabled.set(session.settings, false);
-		cfgCompactionEnabled.set(session.settings, false);
-
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
-		expect(session.getLastAssistantMessage()).toMatchObject({
-			stopReason: "error",
-			errorMessage: assistantMsg.errorMessage,
+					errorMessage: OVERFLOW_ERROR,
+				});
+			}
 		});
 	});
 
-	it("restores the persisted overflow error when compaction skips without committing", async () => {
-		// `#runAutoCompaction` returning COMPACTION_CHECK_NONE without writing a
-		// compaction summary (no available model, hook cancel, compaction error)
-		// MUST NOT erase the user-visible assistant error: the transcript would
-		// otherwise lose the only explanation of why the turn stopped.
-		seedPriorTurns();
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+	describe("overflow error when recovery does not commit a compaction", () => {
+		const blockRecovery = {
+			disabled: () => {
+				cfgContextPromotionEnabled.set(session.settings, false);
+				cfgCompactionEnabled.set(session.settings, false);
+			},
+			"no model": () => {
+				seedPriorTurns();
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
+			},
+			"no preparation": () => {
+				vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
+			},
+		};
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
+		// Content-less rejection turns are live-UI only: persisting one replays an
+		// empty assistant turn on reload. Contentful ones keep the only explanation
+		// of why the turn stopped.
+		it.each([
+			{ blocker: "disabled" as const, text: "", persisted: false },
+			{ blocker: "no model" as const, text: "prompt is too long", persisted: true },
+			{ blocker: "no model" as const, text: "", persisted: false },
+			{ blocker: "no preparation" as const, text: "prompt is too long", persisted: true },
+		])("blocked by $blocker, text '$text': persisted=$persisted", async ({ blocker, text, persisted }) => {
+			blockRecovery[blocker]();
+			const { prompt, resume } = spyLoop();
 
-		const assistantMsg = contentfulOverflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+			await endTurn(overflow(text), { compacts: blocker !== "disabled" });
 
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(sessionManager.getBranch()).toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
-	});
-
-	it("does not restore a content-less overflow error when compaction skips without committing", async () => {
-		seedPriorTurns();
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
-	});
-
-	it("restores the persisted overflow error when no-op recovery blocks automatic continuation", async () => {
-		// A no-preparation overflow recovery returns the blocked-continuation result
-		// to prevent a no-op compaction loop, but it has not written a compaction
-		// summary. The failed assistant must be restored so the transcript keeps the
-		// error that explains why the turn stopped.
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = contentfulOverflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(sessionManager.getBranch()).toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
-	});
-
-	it("restores the persisted overflow error before draining queued no-op recovery", async () => {
-		// A queued user turn still deserves a follow-up, but no-op recovery has not
-		// written a compaction summary. Restore the failed assistant before the queue
-		// drains so the transcript keeps the reason recovery stopped.
-		session.agent.followUp({
-			role: "custom",
-			customType: "test",
-			content: [{ type: "text", text: "Queued while recovering" }],
-			display: false,
-			timestamp: Date.now(),
-		});
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			expect(sessionManager.getBranch()).toContainEqual(
-				expect.objectContaining({
-					type: "message",
-					message: expect.objectContaining({
-						role: "assistant",
-						stopReason: "error",
-						errorMessage: assistantMsg.errorMessage,
-					}),
-				}),
-			);
-			expect(session.agent.state.messages.at(-1)).toMatchObject({
-				role: "assistant",
+			expect(prompt).not.toHaveBeenCalled();
+			expect(resume).not.toHaveBeenCalled();
+			expect(branchHasAssistant("error", OVERFLOW_ERROR)).toBe(persisted);
+			expect(session.getLastAssistantMessage()).toMatchObject({
 				stopReason: "error",
-				errorMessage: assistantMsg.errorMessage,
+				errorMessage: OVERFLOW_ERROR,
 			});
-			session.agent.clearAllQueues();
 		});
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
+		it("restores the persisted overflow error before draining queued no-op recovery", async () => {
+			queueFollowUp();
+			blockRecovery["no preparation"]();
+			const { prompt } = spyLoop();
+			let restoredBeforeDrain = false;
+			const resume = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				const last = session.agent.state.messages.at(-1);
+				restoredBeforeDrain =
+					branchHasAssistant("error", OVERFLOW_ERROR) &&
+					last?.role === "assistant" &&
+					last.errorMessage === OVERFLOW_ERROR;
+				session.agent.clearAllQueues();
+			});
+
+			await endTurn(overflow("prompt is too long"));
+
+			expect(prompt).not.toHaveBeenCalled();
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(restoredBeforeDrain).toBe(true);
+			expect(branchHasAssistant("error", OVERFLOW_ERROR)).toBe(true);
 		});
-
-		const assistantMsg = contentfulOverflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch()).toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "error",
-					errorMessage: assistantMsg.errorMessage,
-				}),
-			}),
-		);
 	});
 
 	it("drops a length stop and retries after handoff recovery commits", async () => {
 		cfgCompactionMethodOrder.set(session.settings, ["handoff", "soft"]);
 		// Prompt over threshold: the window, not the output cap, ran out, so recovery compacts.
 		cfgCompactionThresholdTokens.set(session.settings, 5_000);
-		cfgCompactionEnabled.set(session.settings, true);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
-		compactHookEnabled = false;
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "completed seed" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "stop",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		});
 		cfgContextPromotionEnabled.set(session.settings, false);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const generateHandoffSpy = vi
-			.spyOn(compactionModule, "generateHandoffFromContext")
-			.mockResolvedValue("## Goal\nContinue the original request");
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "unfinished" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "length" as const,
-			usage: {
-				input: 10_000,
-				output: 1_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 11_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		};
-		sessionManager.appendMessage(assistantMsg);
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "length",
-				}),
-			}),
+		compactHookEnabled = false;
+		sessionManager.appendMessage(
+			assistant({ content: [{ type: "text", text: "completed seed" }], usage: usage(1, 1) }),
 		);
+		const { prompt, resume } = spyLoop();
+		const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_DOC);
+
+		await endTurn(lengthStop([{ type: "text", text: "unfinished" }], 10_000, 1_000), { persist: true });
+
+		expect(prompt).not.toHaveBeenCalled();
+		expect(handoff).toHaveBeenCalledTimes(1);
+		expect(resume).toHaveBeenCalledTimes(1);
+		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
+		expect(branchHasAssistant("length")).toBe(false);
 		// Native (handoff) compaction is not extension-owned.
 		expect(compactEvents).toHaveLength(1);
 		expect(compactEvents[0]?.fromExtension).toBe(false);
@@ -1007,86 +604,53 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	describe("length stop below the compaction threshold", () => {
-		const lengthStop = (content: AssistantMessage["content"]): AssistantMessage => ({
-			role: "assistant",
-			content,
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "length",
-			usage: {
-				input: 10_000,
-				output: 1_024,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 11_024,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		});
-
-		async function endTurn(message: AssistantMessage): Promise<void> {
-			sessionManager.appendMessage(message);
-			session.agent.emitExternalEvent({ type: "message_end", message });
-			session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
-			await session.waitForIdle();
-		}
-
 		beforeEach(() => {
 			cfgCompactionMethodOrder.set(session.settings, ["handoff", "soft"]);
-			cfgCompactionEnabled.set(session.settings, true);
 			cfgContextPromotionEnabled.set(session.settings, false);
 			compactHookEnabled = false;
 		});
 
+		const expectLengthHintRetry = () =>
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "developer",
+				content: [{ type: "text", text: expect.stringContaining("1024-token output limit") }],
+			});
+
 		it("keeps a truncated deliverable without compacting or retrying", async () => {
-			// The Opus 1024-token `length` stops: output cap, not window, ran out;
-			// compacting a half-empty window only destroyed history.
-			const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			// The Opus 1024-token `length` stops: output cap, not window, ran out.
+			const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext");
+			const { resume } = spyLoop();
 			const warnings: string[] = [];
 			session.subscribe(event => {
 				if (event.type === "notice" && event.level === "warning") warnings.push(event.message);
 			});
 			const truncated = lengthStop([{ type: "text", text: "half an answer" }]);
 
-			await endTurn(truncated);
+			await endTurn(truncated, { compacts: false, persist: true });
 
-			expect(handoffSpy).not.toHaveBeenCalled();
-			expect(continueSpy).not.toHaveBeenCalled();
+			expect(handoff).not.toHaveBeenCalled();
+			expect(resume).not.toHaveBeenCalled();
 			expect(warnings.some(message => /output limit/.test(message))).toBe(true);
 			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
 			expect(session.agent.state.messages).toContain(truncated);
 		});
 
 		it("retries a reasoning-only turn without compacting, telling the model its reasoning was discarded", async () => {
-			// Signed thinking is replay-worthy but delivers nothing: the budget went
-			// to reasoning, so retry rather than keep a truncated non-answer. The retry
-			// must not re-send the identical context: a model that burned the whole cap
-			// planning would re-plan into the same cap forever.
-			const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			// Re-sending the identical context would re-plan into the same cap forever.
+			const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext");
+			const { resume } = spyLoop();
 
-			await endTurn(lengthStop([{ type: "thinking", thinking: "unfinished reasoning", thinkingSignature: "sig" }]));
+			await endTurn(lengthStop(thinking("sig")), { compacts: false, persist: true });
 
-			expect(handoffSpy).not.toHaveBeenCalled();
-			expect(continueSpy).toHaveBeenCalledTimes(1);
-			expect(sessionManager.getBranch()).not.toContainEqual(
-				expect.objectContaining({
-					type: "message",
-					message: expect.objectContaining({ role: "assistant", stopReason: "length" }),
-				}),
-			);
-			expect(session.agent.state.messages.at(-1)).toMatchObject({
-				role: "developer",
-				content: [{ type: "text", text: expect.stringContaining("1024-token output limit") }],
-			});
+			expect(handoff).not.toHaveBeenCalled();
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(branchHasAssistant("length")).toBe(false);
+			expectLengthHintRetry();
 		});
 
-		describe("with a configured threshold below prompt plus the discarded output", () => {
-			// #15870: the cut output never reaches the next request, so a prompt
-			// under `compaction.thresholdTokens` is not an exhausted window even when
-			// prompt + output (here 10_000 + 1_024) crosses it.
+		describe("with a configured threshold below prompt plus the discarded output (#15870)", () => {
+			// The cut output never reaches the next request, so prompt + output crossing
+			// `compaction.thresholdTokens` is not an exhausted window.
 			beforeEach(() => {
 				cfgCompactionThresholdTokens.set(session.settings, 10_500);
 			});
@@ -1095,587 +659,238 @@ describe("AgentSession auto-compaction progress guard", () => {
 				{ source: "prompt buckets", contextTokens: undefined },
 				// Authoritative occupancy (Cursor checkpoints) includes the cut output.
 				{ source: "reported context occupancy", contextTokens: 11_024 },
-			])(
-				"retries a reasoning-only turn with the length-stop hint instead of compacting ($source)",
-				async ({ contextTokens }) => {
-					const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
-					const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-					const message = lengthStop([
-						{ type: "thinking", thinking: "unfinished reasoning", thinkingSignature: "sig" },
-					]);
-					message.usage.contextTokens = contextTokens;
+			])("retries a reasoning-only turn with the length-stop hint ($source)", async ({ contextTokens }) => {
+				const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext");
+				const { resume } = spyLoop();
+				const message = lengthStop(thinking("sig"));
+				message.usage.contextTokens = contextTokens;
 
-					await endTurn(message);
+				await endTurn(message, { compacts: false, persist: true });
 
-					expect(handoffSpy).not.toHaveBeenCalled();
-					expect(continueSpy).toHaveBeenCalledTimes(1);
-					expect(session.agent.state.messages.at(-1)).toMatchObject({
-						role: "developer",
-						content: [{ type: "text", text: expect.stringContaining("1024-token output limit") }],
-					});
-				},
-			);
+				expect(handoff).not.toHaveBeenCalled();
+				expect(resume).toHaveBeenCalledTimes(1);
+				expectLengthHintRetry();
+			});
 
 			it("keeps a truncated deliverable instead of compacting it away", async () => {
 				cfgCompactionKeepRecentTokens.set(session.settings, 1);
 				sessionManager.appendMessage({ role: "user", content: "earlier request", timestamp: Date.now() });
-				const handoffSpy = vi
+				const handoff = vi
 					.spyOn(compactionModule, "generateHandoffFromContext")
 					.mockResolvedValue("handoff document");
-				const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+				const { resume } = spyLoop();
 				const truncated = lengthStop([{ type: "text", text: "half an answer" }]);
 
-				await endTurn(truncated);
+				await endTurn(truncated, { compacts: false, persist: true });
 
-				expect(handoffSpy).not.toHaveBeenCalled();
-				expect(continueSpy).not.toHaveBeenCalled();
+				expect(handoff).not.toHaveBeenCalled();
+				expect(resume).not.toHaveBeenCalled();
 				expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
 				expect(session.agent.state.messages).toContain(truncated);
 			});
 		});
 	});
 
-	it("durably caps repeated empty length-stop recovery across restart", async () => {
-		// #10594: a model (zai/glm-4.5-flash) kept returning an empty zero-token
-		// `length` turn. Handoff generation produced no document, so recovery fell
-		// to shake-retry, which re-entered the same empty turn ~once/second for 20
-		// minutes and persisted hundreds of empty assistant turns until manual abort.
+	it("durably caps repeated empty length-stop recovery across restart (#10594)", async () => {
+		// An empty zero-token `length` turn with no handoff document re-entered
+		// shake-retry ~once/second and persisted hundreds of empty turns.
 		await session.dispose();
 		const tempDir = TempDir.createSync("@pi-incomplete-recovery-cap-");
 		tempDirs.push(tempDir);
-		const cwd = tempDir.path();
-		const sessionDir = path.join(cwd, "sessions");
-		sessionManager = SessionManager.create(cwd, sessionDir);
+		const sessionDir = path.join(tempDir.path(), "sessions");
+		sessionManager = SessionManager.create(tempDir.path(), sessionDir);
 		const sessionFile = sessionManager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted session file path");
-		sessionManager.appendMessage({
-			role: "user",
-			content: "hello",
-			timestamp: Date.now(),
-		});
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		session = createTestSession(sessionManager);
 		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
-		cfgCompactionEnabled.set(session.settings, true);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
 		cfgContextPromotionEnabled.set(session.settings, false);
 		compactHookEnabled = false;
-		// Each empty turn is below threshold with nothing actionable, so recovery
-		// schedules a plain retry that re-enters Case 3 on the next empty length
-		// turn — the loop the report hit. Without a cap it never terminates.
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+		const { resume } = spyLoop();
 		const errorNotices: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "error") errorNotices.push(event.message);
 		});
 
-		const emptyLengthStop = (offset: number): AssistantMessage => ({
-			role: "assistant",
-			content: [],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "length",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now() + offset,
-		});
-
-		// Drive the shake-retry loop: each retry produces another empty length turn.
-		// Stop the moment recovery declines to schedule a continuation — that is the
-		// point where a real session would yield instead of re-prompting the model.
+		// Drive the retry loop until recovery declines to schedule a continuation.
 		let attempts = 0;
 		for (let i = 0; i < 20; i++) {
-			const before = continueSpy.mock.calls.length;
-			const msg = emptyLengthStop(i);
-			sessionManager.appendMessage(msg);
-			session.agent.emitExternalEvent({ type: "message_end", message: msg });
-			session.agent.emitExternalEvent({ type: "agent_end", messages: [msg] });
-			await session.waitForIdle();
+			const before = resume.mock.calls.length;
+			await endTurn(assistant({ content: [], stopReason: "length", timestamp: Date.now() + i }), {
+				compacts: false,
+				persist: true,
+			});
 			attempts++;
-			if (continueSpy.mock.calls.length === before) break;
+			if (resume.mock.calls.length === before) break;
 		}
 
-		// Bounded: one blocked attempt past the retry cap, not an unbounded loop.
 		expect(attempts).toBe(INCOMPLETE_RECOVERY_MAX_RETRIES + 1);
-		expect(continueSpy).toHaveBeenCalledTimes(INCOMPLETE_RECOVERY_MAX_RETRIES);
+		expect(resume).toHaveBeenCalledTimes(INCOMPLETE_RECOVERY_MAX_RETRIES);
 		expect(errorNotices.some(message => /length/i.test(message))).toBe(true);
-		// The capped turn is dropped from history; its failure must stay visible to
-		// post-settle readers, or the task executor sees an idle run and re-prompts
-		// it straight back into the loop.
+		// The dropped turn's failure must stay visible, or the task executor re-prompts into the loop.
 		expect(session.getLastAssistantMessage()).toMatchObject({
 			stopReason: "error",
 			errorMessage: expect.stringContaining("Length-stop recovery gave up"),
 		});
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({ role: "assistant", stopReason: "length" }),
-			}),
-		);
+		expect(branchHasAssistant("length")).toBe(false);
 
-		// The capped path appends no successor after dropping the failed turn. Reopen
-		// the journal to prove the durable branch marker, rather than the discarded
-		// physical leaf, selects the active branch after a process restart.
+		// The durable branch marker, not the discarded physical leaf, selects the branch after restart.
 		vi.spyOn(telemetryExport, "flushTelemetryExport").mockResolvedValue();
-		// Print mode reads a turn's stop reason only after admitting a model turn; with
-		// `agent.prompt` mocked, that turn adds nothing and the capped failure stays last.
-		const printModeExitCode = await runPrintMode(session, { mode: "json", initialMessage: "continue" });
-		expect(printModeExitCode).toBe(1);
+		expect(await runPrintMode(session, { mode: "json", initialMessage: "continue" })).toBe(1);
 		const reloaded = await SessionManager.open(sessionFile, sessionDir);
-		expect(reloaded.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({ role: "assistant", stopReason: "length" }),
-			}),
-		);
+		expect(
+			reloaded
+				.getBranch()
+				.some(e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "length"),
+		).toBe(false);
 		await reloaded.close();
 	});
 
-	it("settles an overlapping successful stop but resumes a thinking-only length stop", async () => {
-		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
-		cfgCompactionEnabled.set(session.settings, true);
-		cfgCompactionAsyncEnabled.set(session.settings, true);
-		cfgCompactionThresholdTokens.set(session.settings, 150_000);
-		cfgCompactionKeepRecentTokens.set(session.settings, 1);
-		cfgContextPromotionEnabled.set(session.settings, false);
-		compactHookEnabled = false;
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const handoffStarted = Promise.withResolvers<void>();
-		const handoffResult = Promise.withResolvers<string>();
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
-			handoffStarted.resolve();
-			return handoffResult.promise;
+	describe("length stop overlapping a speculative handoff", () => {
+		/** Start an async speculative handoff from a sub-threshold turn and leave it running. */
+		async function startSpeculativeHandoff(generate: () => Promise<string>) {
+			cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+			cfgCompactionAsyncEnabled.set(session.settings, true);
+			cfgCompactionThresholdTokens.set(session.settings, 150_000);
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			cfgContextPromotionEnabled.set(session.settings, false);
+			compactHookEnabled = false;
+			const { resume } = spyLoop();
+			const started = Promise.withResolvers<void>();
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+				started.resolve();
+				return generate();
+			});
+			const trigger = assistant({ content: [{ type: "text", text: "working" }], usage: usage(143_000, 1_000) });
+			sessionManager.appendMessage(trigger);
+			emitTurn(trigger);
+			await started.promise;
+			expect(session.compactionSpeculation).toBe("running");
+			await session.waitForIdle();
+			return { resume, trigger };
+		}
+
+		it("settles an overlapping successful stop but resumes a thinking-only length stop", async () => {
+			const handoffResult = Promise.withResolvers<string>();
+			const { resume, trigger } = await startSpeculativeHandoff(() => handoffResult.promise);
+
+			const ordinaryStop = assistant({
+				content: [{ type: "text", text: "finished" }],
+				usage: usage(143_000, 2_000),
+				timestamp: trigger.timestamp + 1,
+			});
+			const ordinaryAgentEnd = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "agent_end") ordinaryAgentEnd.resolve();
+			});
+			sessionManager.appendMessage(ordinaryStop);
+			session.agent.emitExternalEvent({ type: "message_end", message: ordinaryStop });
+			await scheduler.yield();
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [ordinaryStop] });
+			await ordinaryAgentEnd.promise;
+			expect(session.compactionSpeculation).toBe("running");
+
+			const stop = { ...lengthStop(thinking(), 150_000, 50_000), timestamp: trigger.timestamp + 2 };
+			sessionManager.appendMessage(stop);
+			session.agent.emitExternalEvent({ type: "message_end", message: stop });
+			await scheduler.yield();
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [stop] });
+			await scheduler.yield();
+			handoffResult.resolve(HANDOFF_DOC);
+			await session.waitForIdle();
+
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
+			expect(branchHasAssistant("length")).toBe(false);
 		});
 
-		const speculativeTrigger = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "working" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 143_000,
-				output: 1_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 144_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		it.each([
+			{ name: "retries an unsigned thinking-only stop" },
+			{ name: "retries a signed thinking-only stop", signature: "sig" },
+			{ name: "settles a stop with server-tool output and signed thinking", signature: "sig", serverTool: true },
+			{ name: "settles a stop with signed narration", signature: "sig", narration: true },
+		])(
+			"$name while speculative handoff is still running",
+			async ({ signature, serverTool = false, narration = false }) => {
+				const handoffResult = Promise.withResolvers<string>();
+				const { resume, trigger } = await startSpeculativeHandoff(() => handoffResult.promise);
+				const thinkingStop: AssistantMessage = {
+					...trigger,
+					content: [
+						{ type: "thinking", thinking: "unfinished reasoning", thinkingSignature: signature, narration },
+					],
+					timestamp: trigger.timestamp + 1,
+				};
+				if (serverTool) {
+					thinkingStop.content.push(
+						{
+							type: "anthropicServerTool",
+							block: {
+								type: "server_tool_use",
+								id: "search-1",
+								name: "web_search",
+								input: { query: "fixture" },
+							},
+						},
+						{
+							type: "anthropicServerTool",
+							block: { type: "web_search_tool_result", tool_use_id: "search-1", content: [] },
+						},
+					);
+				}
+				try {
+					sessionManager.appendMessage(thinkingStop);
+					session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+					session.agent.emitExternalEvent({ type: "message_end", message: thinkingStop });
+					await scheduler.yield();
+					session.agent.emitExternalEvent({ type: "agent_end", messages: [thinkingStop] });
+					await session.waitForIdle();
+
+					expect(session.compactionSpeculation).toBe("running");
+					expect(resume).toHaveBeenCalledTimes(serverTool || narration ? 0 : 1);
+					if (!signature) {
+						expect(sessionManager.getBranch()).not.toContainEqual(
+							expect.objectContaining({ type: "message", message: thinkingStop }),
+						);
+					}
+				} finally {
+					handoffResult.resolve(HANDOFF_DOC);
+				}
 			},
-			timestamp: Date.now(),
-		};
-		sessionManager.appendMessage(speculativeTrigger);
-		session.agent.emitExternalEvent({ type: "message_end", message: speculativeTrigger });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [speculativeTrigger] });
-		await handoffStarted.promise;
-		expect(session.compactionSpeculation).toBe("running");
-
-		await session.waitForIdle();
-		const ordinaryStop = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "finished" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 143_000,
-				output: 2_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 145_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: speculativeTrigger.timestamp + 1,
-		};
-		const ordinaryAgentEnd = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "agent_end") ordinaryAgentEnd.resolve();
-		});
-		sessionManager.appendMessage(ordinaryStop);
-		session.agent.emitExternalEvent({ type: "message_end", message: ordinaryStop });
-		await scheduler.yield();
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [ordinaryStop] });
-		await ordinaryAgentEnd.promise;
-		expect(session.compactionSpeculation).toBe("running");
-
-		const lengthStop = {
-			role: "assistant" as const,
-			content: [{ type: "thinking" as const, thinking: "unfinished reasoning" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "length" as const,
-			usage: {
-				input: 150_000,
-				output: 50_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 200_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: speculativeTrigger.timestamp + 2,
-		};
-		sessionManager.appendMessage(lengthStop);
-		session.agent.emitExternalEvent({ type: "message_end", message: lengthStop });
-		await scheduler.yield();
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [lengthStop] });
-		await scheduler.yield();
-
-		handoffResult.resolve("## Goal\nContinue the original request");
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
-		expect(sessionManager.getBranch()).not.toContainEqual(
-			expect.objectContaining({
-				type: "message",
-				message: expect.objectContaining({
-					role: "assistant",
-					stopReason: "length",
-				}),
-			}),
 		);
-	});
 
-	it("resumes length recovery when overlapping speculation fails before agent_end", async () => {
-		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
-		cfgCompactionEnabled.set(session.settings, true);
-		cfgCompactionAsyncEnabled.set(session.settings, true);
-		cfgCompactionThresholdTokens.set(session.settings, 150_000);
-		cfgCompactionKeepRecentTokens.set(session.settings, 1);
-		cfgContextPromotionEnabled.set(session.settings, false);
-		compactHookEnabled = false;
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const handoffStarted = Promise.withResolvers<void>();
-		const releaseFailedHandoff = Promise.withResolvers<void>();
-		let handoffCalls = 0;
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
-			handoffCalls++;
-			if (handoffCalls === 1) {
-				handoffStarted.resolve();
+		it("resumes length recovery when overlapping speculation fails before agent_end", async () => {
+			const releaseFailedHandoff = Promise.withResolvers<void>();
+			let handoffCalls = 0;
+			const { resume, trigger } = await startSpeculativeHandoff(async () => {
+				handoffCalls++;
+				if (handoffCalls > 1) return HANDOFF_DOC;
 				await releaseFailedHandoff.promise;
 				throw new Error("speculative handoff failed");
-			}
-			return "## Goal\nContinue the original request";
-		});
-
-		const speculativeTrigger = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "working" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 143_000,
-				output: 1_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 144_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		};
-		sessionManager.appendMessage(speculativeTrigger);
-		session.agent.emitExternalEvent({ type: "message_end", message: speculativeTrigger });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [speculativeTrigger] });
-		await handoffStarted.promise;
-		expect(session.compactionSpeculation).toBe("running");
-		await session.waitForIdle();
-
-		const lengthStop = {
-			role: "assistant" as const,
-			content: [{ type: "thinking" as const, thinking: "unfinished reasoning" }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "length" as const,
-			usage: {
-				input: 150_000,
-				output: 50_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 200_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: speculativeTrigger.timestamp + 1,
-		};
-		sessionManager.appendMessage(lengthStop);
-		session.agent.emitExternalEvent({ type: "message_end", message: lengthStop });
-		await scheduler.yield();
-		releaseFailedHandoff.resolve();
-		await scheduler.yield();
-		expect(session.compactionSpeculation).toBe("idle");
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [lengthStop] });
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
-	});
-
-	it("retries a small-window overflow when the reserve exceeds the model window", async () => {
-		// Bundled 4k/8k models can be smaller than the absolute reserve (16,384,
-		// explicit or defaulted). Retry fit must clamp that reserve; otherwise the
-		// budget goes negative and a prompt that fits the actual model window dead-ends.
-		cfgCompactionKeepRecentTokens.set(session.settings, 100);
-		const smallText = "lorem ipsum ".repeat(100);
-		for (let i = 0; i < 4; i++) {
-			sessionManager.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: smallText }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "stop",
-				usage: {
-					input: 100,
-					output: 10,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 110,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
 			});
-			sessionManager.appendMessage({ role: "user", content: "next", timestamp: Date.now() });
-		}
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		const currentModel = session.agent.state.model;
-		session.agent.setModel({ ...currentModel, contextWindow: 4096, maxTokens: 1024 });
-		cfgContextPromotionEnabled.set(session.settings, false);
-		cfgCompactionReserveTokens.set(session.settings, 16384);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 1000, contextWindow: 4096, percent: 24.4 });
 
-		const notices = collectNotices();
+			const stop = { ...lengthStop(thinking(), 150_000, 50_000), timestamp: trigger.timestamp + 1 };
+			sessionManager.appendMessage(stop);
+			session.agent.emitExternalEvent({ type: "message_end", message: stop });
+			await scheduler.yield();
+			releaseFailedHandoff.resolve();
+			await scheduler.yield();
+			expect(session.compactionSpeculation).toBe("idle");
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [stop] });
+			await session.waitForIdle();
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
+			expect(resume).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
 	});
-
-	it("retries a near-16k-window overflow when the default reserve leaves no usable budget", async () => {
-		// GPT-3.5 variants ship with a 16,385-token context window; the default
-		// absolute reserve is 16,384. Retry fit must treat that reserve as
-		// effectively impossible for the window, otherwise any realistic compacted
-		// prompt dead-ends behind a one-token budget.
-		cfgCompactionKeepRecentTokens.set(session.settings, 100);
-		const smallText = "lorem ipsum ".repeat(100);
-		for (let i = 0; i < 4; i++) {
-			sessionManager.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: smallText }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "stop",
-				usage: {
-					input: 100,
-					output: 10,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 110,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			});
-			sessionManager.appendMessage({ role: "user", content: "next", timestamp: Date.now() });
-		}
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		const currentModel = session.agent.state.model;
-		session.agent.setModel({ ...currentModel, contextWindow: 16385, maxTokens: 1024 });
-		cfgContextPromotionEnabled.set(session.settings, false);
-		// compaction.reserveTokens stays unset: the DEFAULTED reserve is the
-		// scenario — an explicit 16384 would be honored and leave a 1-token
-		// budget on purpose (see "pauses an overflow retry when it only fits
-		// after ignoring a configured reserve" below for the explicit contract).
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 10000, contextWindow: 16385, percent: 61 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-	});
-
-	it("pauses an overflow retry when it only fits after ignoring a configured reserve", async () => {
-		// Retry fit may clamp an impossible reserve that exceeds the model window,
-		// but must respect a valid user reserve above the 15% default. Otherwise a
-		// prompt in the reserved headroom band can retry straight into overflow.
-		seedPriorTurns();
-		const currentModel = session.agent.state.model;
-		session.agent.setModel({ ...currentModel, contextWindow: 20000, maxTokens: 1024 });
-		cfgContextPromotionEnabled.set(session.settings, false);
-		cfgCompactionReserveTokens.set(session.settings, 5000);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 16000, contextWindow: 20000, percent: 80 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("pauses an overflow retry when a large valid configured reserve leaves a small usable budget", async () => {
-		// A 90k reserve on a 100k model is valid: the retry prompt must fit inside
-		// the remaining ~10k usable budget. The proportional fallback is only for
-		// default/impossible reserves, not explicit large reserves.
-		seedPriorTurns();
-		const currentModel = session.agent.state.model;
-		session.agent.setModel({ ...currentModel, contextWindow: 100000, maxTokens: 1024 });
-		cfgContextPromotionEnabled.set(session.settings, false);
-		cfgCompactionReserveTokens.set(session.settings, 90000);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 15000, contextWindow: 100000, percent: 15 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-	/**
-	 * Seed a single large `useless` tool result (plus tiny follow-up turns that
-	 * keep its suffix inside the cache-warm window) so the per-turn maintenance
-	 * passes free ~40k tokens before compaction runs — the same shape as the
-	 * #3174 pruning regression. This drives `postMaintenanceContextTokens` (the
-	 * trigger handed to the headroom guard) well below the recovery band.
-	 */
-	function seedPrunableMaintenance(now: number) {
-		sessionManager.appendMessage({ role: "user", content: "Investigate everything.", timestamp: now - 200 });
-		const bigCallId = "call-big-useless";
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "toolCall", id: bigCallId, name: "grep", arguments: { pattern: "TODO" } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: now - 180,
-		});
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: bigCallId,
-			toolName: "grep",
-			content: [{ type: "text", text: "match line\n".repeat(20000) }], // ~40k+ tokens
-			isError: false,
-			useless: true,
-			timestamp: now - 170,
-		});
-		for (let i = 0; i < 4; i++) {
-			const smallId = `call-small-${i}`;
-			const ts = now - 160 + i * 2;
-			sessionManager.appendMessage({
-				role: "assistant",
-				content: [{ type: "toolCall", id: smallId, name: "read", arguments: { path: `note-${i}.md` } }],
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				stopReason: "toolUse",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: ts,
-			});
-			sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: smallId,
-				toolName: "read",
-				content: [{ type: "text", text: `tiny note ${i}` }],
-				isError: false,
-				timestamp: ts + 1,
-			});
-		}
-		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-	}
 
 	it("auto-continues when residual sits at the recovery band but the trigger was already sub-band", async () => {
+		// #3412 review: maintenance pruning already dropped the trigger under the band;
+		// the old `residual < trigger` guard flagged a residual that merely held the
+		// line as no-progress.
 		activateOngoingGoal("recovery-band");
-		// Regression for the #3412 review: when stale/tool-output pruning already
-		// dropped context under the recovery band BEFORE this pass, the trigger
-		// (postMaintenanceContextTokens) is itself sub-band. The old guard returned
-		// `residual < trigger`, so a residual that merely held the line at/under the
-		// band — not strictly smaller than the already-safe trigger — was reported
-		// as no-progress and the auto-continue was suppressed with a false warning,
-		// even though the next turn could no longer re-trip threshold compaction.
-		const now = Date.now();
-		// Pin the threshold so the recovery band is exact: floor(76384 * 0.8) = 61107.
+		// Exact band: floor(76384 * 0.8) = 61107.
 		cfgCompactionThresholdTokens.set(session.settings, 76384);
 		cfgCompactionThresholdPercent.set(session.settings, -1);
 		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
@@ -1683,344 +898,156 @@ describe("AgentSession auto-compaction progress guard", () => {
 		cfgCompactionSupersedeReads.set(session.settings, true);
 		cfgCompactionKeepRecentTokens.set(session.settings, 10000);
 		cfgCompactionReserveTokens.set(session.settings, 16384);
-		seedPrunableMaintenance(now);
-
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Residual lands AT the band (61000 <= 61107). Maintenance pruning already
-		// drove the trigger below this, so the old strict-less guard would have
-		// suppressed; the band check proves headroom and continues.
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 61000, contextWindow: 200000, percent: 30.5 });
-
+		// A large `useless` tool result plus tiny cache-warm follow-ups: maintenance
+		// frees ~40k before compaction runs (the #3174 pruning shape).
+		const now = Date.now();
+		const toolCall = (id: string, name: string, args: Record<string, unknown>, timestamp: number) =>
+			assistant({ content: [{ type: "toolCall", id, name, arguments: args }], stopReason: "toolUse", timestamp });
+		sessionManager.appendMessage({ role: "user", content: "Investigate everything.", timestamp: now - 200 });
+		sessionManager.appendMessage(toolCall("call-big", "grep", { pattern: "TODO" }, now - 180));
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-big",
+			toolName: "grep",
+			content: [{ type: "text", text: "match line\n".repeat(20000) }],
+			isError: false,
+			useless: true,
+			timestamp: now - 170,
+		});
+		for (let i = 0; i < 4; i++) {
+			const ts = now - 160 + i * 2;
+			sessionManager.appendMessage(toolCall(`call-small-${i}`, "read", { path: `note-${i}.md` }, ts));
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-small-${i}`,
+				toolName: "read",
+				content: [{ type: "text", text: `tiny note ${i}` }],
+				isError: false,
+				timestamp: ts + 1,
+			});
+		}
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const { prompt } = spyLoop();
+		residual(61_000);
 		const notices = collectNotices();
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		// Final turn billed above the 76384 threshold so threshold compaction fires.
-		const finalAssistant = {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "continuing." }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 5000,
-				output: 1000,
-				cacheRead: 85000,
-				cacheWrite: 0,
-				totalTokens: 91000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: now,
-		};
-		session.agent.emitExternalEvent({ type: "message_end", message: finalAssistant });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [finalAssistant] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-	});
-
-	it("pauses (single warning) when an overflow recovery still does not fit the window", async () => {
-		// The genuine dead-end the retry guard must still catch: even after dropping
-		// the failed turn the rebuilt prompt is over the window, so retrying would
-		// hit the same overflow. Pause once instead of looping.
-		seedPriorTurns();
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 205000, contextWindow: 200000, percent: 102.5 });
-
-		const notices = collectNotices();
-		const startCount = countCompactionStarts();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(1);
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
-	});
-
-	it("reports the overflow error as the run's outcome when an overflow recovery still does not fit", async () => {
-		// Print mode and the task executor read the outcome after settle through
-		// getLastAssistantMessage(); the retry branch dropped the failed turn from
-		// active context, so without a retained failure they report an earlier
-		// assistant message as a clean finish.
-		seedPriorTurns();
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 205000, contextWindow: 200000, percent: 102.5 });
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = overflowAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(session.getLastAssistantMessage()).toMatchObject({
-			stopReason: "error",
-			errorMessage: assistantMsg.errorMessage,
-		});
-	});
-
-	it("auto-continues (no warning) when a shake rescue frees the oversized tail", async () => {
-		activateOngoingGoal("shake-rescue");
-		// The escalation contract: compaction cut at the only turn boundary but the
-		// kept tail (e.g. a huge tool result) still sits over the recovery band. The
-		// guard now runs an elide shake INSIDE that tail; once it frees enough, the
-		// auto-continue proceeds instead of pausing with the no-progress warning.
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Residual is over the band until the rescue elides the tail, then drops.
-		let shaken = false;
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			shaken
-				? { tokens: 1000, contextWindow: 200000, percent: 0.5 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
+		// Billed above the 76384 threshold so threshold compaction fires.
+		await endTurn(
+			assistant({
+				content: [{ type: "text", text: "continuing." }],
+				usage: usage(5000, 1000, 85000),
+				timestamp: now,
+			}),
 		);
-		const shakeSpy = vi.spyOn(session, "shake").mockImplementation(async () => {
-			shaken = true;
-			return { mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 160000, artifactId: "art-1" };
-		});
 
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
-		expect(recovery.length).toBe(1);
-		expect(recovery[0].level).toBe("info");
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(notices()).toHaveLength(0);
 	});
 
-	it("still warns when a shake rescue cannot free the irreducible tail", async () => {
-		// When the oversized tail has nothing elide-eligible (image-only or plain
-		// prose), the rescue frees nothing, the residual stays over the band, and
-		// the guard MUST still pause with the single no-progress warning.
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		// Nothing eligible: shake reports zero dropped, so residual is unchanged.
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
+	describe("dead-end shake rescue", () => {
+		it("auto-continues (no warning) when a shake rescue frees the oversized tail", async () => {
+			activateOngoingGoal("shake-rescue");
+			const { prompt } = spyLoop();
+			const free = residualUntilFreed();
+			const shake = vi.spyOn(session, "shake").mockImplementation(async () => {
+				free();
+				return ELIDE_TAIL;
+			});
+			const notices = collectNotices();
 
-		const notices = collectNotices();
+			await endTurn(highUsage());
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
+			expect(shake).toHaveBeenCalledWith("elide", expect.anything());
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(notices()).toHaveLength(0);
+			expect(notices("dead-end recovery")).toMatchObject([{ level: "info" }]);
 		});
 
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+		it("still warns and stamps the compaction entry when a shake rescue cannot free the tail", async () => {
+			const { prompt } = spyLoop();
+			residual(190_000);
+			const shake = vi.spyOn(session, "shake").mockResolvedValue(ELIDE_NOTHING);
+			const notices = collectNotices();
 
-		await compactionDone;
-		await session.waitForIdle();
+			await endTurn(highUsage());
 
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
-		expect(promptSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
-		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
-		expect(recovery.length).toBe(0);
-		// The dead-end is also stamped on the compaction entry so the transcript
-		// divider badges the pause and carries the warning across rebuilds/resume.
-		const compactionEntry = sessionManager
-			.getEntries()
-			.filter((e): e is CompactionEntry => e.type === "compaction")
-			.at(-1);
-		expect(compactionEntry?.warning).toBe(noProgress[0].message);
-	});
-
-	it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {
-		activateOngoingGoal("image-drop-rescue");
-		// Elide cannot touch image content (collectShakeRegions skips image-only
-		// tool results and user-message images), so the rescue's second tier drops
-		// attached images — the automated `/shake images` remedy — and re-tests
-		// the recovery band before the guard is allowed to pause.
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		let imagesDropped = false;
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			imagesDropped
-				? { tokens: 1000, contextWindow: 200000, percent: 0.5 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
-		// Nothing elide-eligible in the oversized tail.
-		vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 0,
-			blocksDropped: 0,
-			tokensFreed: 0,
-		});
-		const dropSpy = vi.spyOn(session, "dropImages").mockImplementation(async () => {
-			imagesDropped = true;
-			return { removed: 2, tokensFreed: 0 };
+			expect(shake).toHaveBeenCalledWith("elide", expect.anything());
+			expect(prompt).not.toHaveBeenCalled();
+			expect(notices()).toMatchObject([{ level: "warning" }]);
+			expect(notices("dead-end recovery")).toHaveLength(0);
+			// The divider badges the pause and carries the warning across rebuilds/resume.
+			expect(lastCompaction()?.warning).toBe(notices()[0].message);
 		});
 
-		const notices = collectNotices();
+		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {
+			// Elide cannot touch images, so the second tier drops attached images.
+			activateOngoingGoal("image-drop-rescue");
+			const { prompt } = spyLoop();
+			const free = residualUntilFreed();
+			vi.spyOn(session, "shake").mockResolvedValue(ELIDE_NOTHING);
+			const dropImages = vi.spyOn(session, "dropImages").mockImplementation(async () => {
+				free();
+				return { removed: 2, tokensFreed: 0 };
+			});
+			const notices = collectNotices();
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
+			await endTurn(highUsage());
+
+			expect(dropImages).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(notices()).toHaveLength(0);
+			expect(notices("dropped 2 attached images")).toMatchObject([{ level: "info" }]);
+			expect(lastCompaction()?.warning).toBeUndefined();
 		});
 
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+		it("re-prepares and compacts after a shake rescue frees the un-summarizable tail (#4786)", async () => {
+			// A single oversized kept turn leaves nothing to summarize; after the rescue
+			// elides it, prepareCompaction is retried and the normal compaction proceeds.
+			activateOngoingGoal("rescue-refit");
+			const firstKeptEntryId = sessionManager.getBranch().at(-1)?.id;
+			if (!firstKeptEntryId) throw new Error("seeded entry has no id");
+			const preparation: CompactionPreparation = {
+				firstKeptEntryId,
+				messagesToSummarize: [{ role: "user", content: "old", timestamp: Date.now() }],
+				turnPrefixMessages: [],
+				recentMessages: [],
+				isSplitTurn: false,
+				tokensBefore: 190_000,
+				fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+				settings: cfgCompaction.get(session.settings),
+			};
+			let shaken = false;
+			vi.spyOn(compactionModule, "prepareCompaction").mockImplementation(() => (shaken ? preparation : undefined));
+			const { prompt } = spyLoop();
+			const free = residualUntilFreed();
+			const shake = vi.spyOn(session, "shake").mockImplementation(async () => {
+				shaken = true;
+				free();
+				return ELIDE_TAIL;
+			});
+			const notices = collectNotices();
 
-		await compactionDone;
-		await session.waitForIdle();
+			await endTurn(highUsage(), { requireResult: true });
 
-		expect(dropSpy).toHaveBeenCalledTimes(1);
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-		const recovery = notices.filter(
-			n => n.source === NOTICE_SOURCE && n.message.includes("dropped 2 attached images"),
-		);
-		expect(recovery.length).toBe(1);
-		expect(recovery[0].level).toBe("info");
-		// A rescued pass must not stamp the dead-end warning on the entry.
-		const compactionEntry = sessionManager
-			.getEntries()
-			.filter((e): e is CompactionEntry => e.type === "compaction")
-			.at(-1);
-		expect(compactionEntry?.warning).toBeUndefined();
-	});
-
-	it("re-prepares and compacts after a shake rescue frees the un-summarizable tail", async () => {
-		// Issue #4786: the kept region is a single oversized recent turn, so the
-		// first prepareCompaction returns undefined (nothing on the summarizable
-		// side) and summary compaction cannot start. The dead-end runs the elide
-		// shake rescue INSIDE the tail; once it frees enough, prepareCompaction is
-		// retried on the elided branch, now succeeds, and the pass falls through to
-		// a normal (hook-supplied) compaction that creates headroom and — with an
-		// active goal still needing work — auto-continues instead of looping the
-		// no-progress warning.
-		activateOngoingGoal("rescue-refit");
-		const branch = sessionManager.getBranch();
-		const firstKeptEntryId = branch[branch.length - 1].id;
-		if (!firstKeptEntryId) throw new Error("seeded entry has no id");
-		let shaken = false;
-		const preparation: compactionModule.CompactionPreparation = {
-			firstKeptEntryId,
-			messagesToSummarize: [{ role: "user", content: "old", timestamp: Date.now() }],
-			turnPrefixMessages: [],
-			recentMessages: [],
-			isSplitTurn: false,
-			tokensBefore: 190000,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-			settings: cfgCompaction.get(session.settings),
-		};
-		vi.spyOn(compactionModule, "prepareCompaction").mockImplementation(() => (shaken ? preparation : undefined));
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Residual is over the band until the rescue elides the tail, then drops.
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			shaken
-				? { tokens: 1000, contextWindow: 200000, percent: 0.5 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
-		const shakeSpy = vi.spyOn(session, "shake").mockImplementation(async () => {
-			shaken = true;
-			return { mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 160000, artifactId: "art-1" };
+			expect(shake).toHaveBeenCalledWith("elide", expect.anything());
+			expect(prompt).toHaveBeenCalledTimes(1);
+			expect(notices()).toHaveLength(0);
+			expect(notices("dead-end recovery")).toHaveLength(1);
 		});
 
-		const notices = collectNotices();
+		it("still warns once when a no-preparation dead-end cannot be shaken", async () => {
+			vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
+			const { prompt, resume } = spyLoop();
+			residual(190_000);
+			const shake = vi.spyOn(session, "shake").mockResolvedValue(ELIDE_NOTHING);
+			const notices = collectNotices();
 
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end" && event.result) onCompactionDone();
+			await endTurn(highUsage());
+
+			expect(shake).toHaveBeenCalledWith("elide", expect.anything());
+			expect(prompt).not.toHaveBeenCalled();
+			expect(resume).not.toHaveBeenCalled();
+			expect(notices()).toMatchObject([{ level: "warning" }]);
 		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
-		expect(recovery.length).toBe(1);
-	});
-
-	it("still warns once when a no-preparation dead-end cannot be shaken", async () => {
-		// prepareCompaction returns undefined AND the oversized tail has nothing
-		// elide-eligible: the rescue frees nothing, prepareCompaction still returns
-		// undefined, and the guard MUST pause with a single no-progress warning
-		// (not loop) instead of re-firing on the same oversized tail.
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-
-		const notices = collectNotices();
-
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
 	});
 });

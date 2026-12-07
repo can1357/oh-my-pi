@@ -1,6 +1,6 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
-import type { MCPResourceReadResult } from "../mcp/types";
+import type { MCPElicitHandler, MCPResourceReadResult } from "../mcp/types";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 
@@ -13,6 +13,8 @@ export interface McpResourceReadOptions {
 	 */
 	waitMs?: number;
 	signal?: AbortSignal;
+	/** Puts the server's elicitations to the user; without it the read declares none. */
+	elicit?: MCPElicitHandler;
 }
 
 function getUriTemplateMatchScore(
@@ -29,6 +31,7 @@ function getUriTemplateMatchScore(
 	return { literalChars, expressionCount };
 }
 
+/** The resource URI `url` names; empty for a bare `mcp://`, which lists the catalog instead. */
 function extractResourceUri(url: InternalUrl): string {
 	const scheme = url.protocol.replace(/:$/, "").toLowerCase();
 	if (scheme !== "mcp") {
@@ -42,11 +45,7 @@ function extractResourceUri(url: InternalUrl): string {
 	const host = url.rawHost || url.hostname;
 	const rawPathname = url.rawPathname ?? url.pathname;
 	const hasPath = rawPathname && rawPathname !== "/";
-	const uri = `${host}${hasPath ? rawPathname : ""}${url.search}${url.hash}`.trim();
-	if (!uri) {
-		throw new Error("mcp:// URL requires a resource URI: mcp://<resource-uri>");
-	}
-	return uri;
+	return `${host}${hasPath ? rawPathname : ""}${url.search}${url.hash}`.trim();
 }
 
 function resolveTargetServer(mcpManager: MCPManagerApi, uri: string, exact: boolean): string | undefined {
@@ -116,12 +115,35 @@ function formatAvailableResources(mcpManager: MCPManagerApi): string {
 	return available || "  (none)";
 }
 
+async function loadConnectedCatalogs(mcpManager: MCPManagerApi): Promise<void> {
+	await Promise.allSettled(mcpManager.getConnectedServers().map(name => mcpManager.ensureServerResources(name)));
+}
+
 /** Load connected catalogs before waiting on unrelated servers; check again after pending connects settle. */
 async function settleCatalogs(mcpManager: MCPManagerApi, uri: string, exact: boolean): Promise<void> {
-	await Promise.allSettled(mcpManager.getConnectedServers().map(name => mcpManager.ensureServerResources(name)));
+	await loadConnectedCatalogs(mcpManager);
 	if (resolveTargetServer(mcpManager, uri, exact)) return;
 	await mcpManager.waitForPendingConnections();
-	await Promise.allSettled(mcpManager.getConnectedServers().map(name => mcpManager.ensureServerResources(name)));
+	await loadConnectedCatalogs(mcpManager);
+}
+
+/** Bare `mcp://`: every connected server's resources and URI templates, once pending connects settle. */
+async function listMcpResources(
+	mcpManager: MCPManagerApi,
+	url: InternalUrl,
+	signal: AbortSignal | undefined,
+): Promise<InternalResource<string>> {
+	await untilAborted(signal, async () => {
+		await mcpManager.waitForPendingConnections();
+		await loadConnectedCatalogs(mcpManager);
+	});
+	const content = `MCP resources (read one with mcp://<uri>; fill a template's {placeholders} first):\n${formatAvailableResources(mcpManager)}`;
+	return {
+		url: url.href,
+		content,
+		contentType: "text/plain",
+		size: Buffer.byteLength(content, "utf-8"),
+	};
 }
 
 /**
@@ -135,9 +157,10 @@ export async function readMcpResource(
 	mcpManager: MCPManagerApi,
 	url: InternalUrl,
 	options?: McpResourceReadOptions,
-): Promise<InternalResource | undefined> {
-	const { exact = false, waitMs, signal } = options ?? {};
+): Promise<InternalResource<string | Buffer> | undefined> {
+	const { exact = false, waitMs, signal, elicit } = options ?? {};
 	const uri = extractResourceUri(url);
+	if (!uri) throw new Error("mcp:// URL requires a resource URI: mcp://<resource-uri>");
 	let targetServer = resolveTargetServer(mcpManager, uri, exact);
 	if (!targetServer) {
 		// A server may already be connected but have an unloaded catalog, while another is still
@@ -155,7 +178,7 @@ export async function readMcpResource(
 
 	let result: MCPResourceReadResult | undefined;
 	try {
-		result = await mcpManager.readServerResource(targetServer, uri, { signal });
+		result = await mcpManager.readServerResource(targetServer, uri, { signal, elicit });
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const message = error instanceof Error ? error.message : String(error);
@@ -166,6 +189,18 @@ export async function readMcpResource(
 		throw new Error(`Server "${targetServer}" returned no content for "${uri}".`);
 	}
 
+	// A lone binary part is the resource's bytes, typed by the server's MIME type.
+	const [only] = result.contents;
+	if (result.contents.length === 1 && (only.text === undefined || only.text === null) && only.blob) {
+		const bytes = Buffer.from(only.blob, "base64");
+		return {
+			url: url.href,
+			content: bytes,
+			contentType: only.mimeType ?? "application/octet-stream",
+			size: bytes.length,
+			notes: [`MCP server: ${targetServer}`],
+		};
+	}
 	const textParts: string[] = [];
 	for (const item of result.contents) {
 		if (item.text !== undefined && item.text !== null) {
@@ -197,6 +232,7 @@ export class McpResourceNotFoundError extends Error {
  * Protocol handler for MCP resources.
  *
  * URL forms:
+ * - mcp:// (bare): lists connected servers' resources and URI templates
  * - mcp://<resource-uri> (e.g. mcp://test://notes, mcp://ibkr://portfolio/positions)
  * - A resource's native URI when its scheme has no OMP handler (e.g. ags://capabilities/current-host)
  */
@@ -213,15 +249,18 @@ export class McpProtocolHandler implements ProtocolHandler {
 		return mcpDoc.trim();
 	}
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const mcpManager = await MCPManager.load();
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}
-		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal });
+		const signal = context?.signal;
+		const uri = extractResourceUri(url);
+		if (!uri) return listMcpResources(mcpManager, url, signal);
+		const resource = await readMcpResource(mcpManager, url, { signal, elicit: context?.elicit });
 		if (resource) return resource;
 		throw new McpResourceNotFoundError(
-			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager)}`,
+			`No MCP server has resource "${uri}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager)}`,
 		);
 	}
 }

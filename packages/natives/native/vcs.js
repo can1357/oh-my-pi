@@ -35,8 +35,8 @@ export function isEmptyCherryPick(error) {
 }
 
 /** Discover the git repository containing `dir`; `null` outside any checkout. */
-export function git(dir) {
-	return api().vcsGitDiscover(dir);
+export function git(dir, options) {
+	return api().vcsGitDiscover(dir, options);
 }
 /** Discover the repository owning `dir`; `null` outside any repository. */
 export function repo(dir) {
@@ -64,8 +64,8 @@ export function require(dir, ...features) {
 }
 
 /** Like {@link git}, but throws a `NotARepository` VcsError. */
-export function requireGit(dir) {
-	const repo = git(dir);
+export function requireGit(dir, options) {
+	const repo = git(dir, options);
 	if (!repo) {
 		throw vcsError("NotARepository", `not a repository: ${dir}`);
 	}
@@ -214,22 +214,4 @@ export function joinPatches(parts) {
 /** Validate hunk selections against a raw diff. */
 export function validateHunkSelections(rawDiff, selections) {
 	return api().vcsValidateHunkSelections(rawDiff, selections);
-}
-
-/** Stat-poll interval for {@link watch}. */
-export const HEAD_WATCH_INTERVAL_MS = 1000;
-
-/**
- * Watch a repository for head changes; returns a disposer.
- *
- * Stat-polls via `fs.watchFile` instead of `fs.watch`: backends may atomically
- * replace the watched entry, permanently silencing inotify-backed watchers.
- */
-export function watch(repo, onChange, intervalMs = HEAD_WATCH_INTERVAL_MS) {
-	const target = repo.watchTarget();
-	const listener = (curr, prev) => {
-		if (curr.mtimeMs !== prev.mtimeMs || curr.ino !== prev.ino || curr.size !== prev.size) onChange();
-	};
-	fs.watchFile(target, { interval: intervalMs }, listener).unref();
-	return () => fs.unwatchFile(target, listener);
 }

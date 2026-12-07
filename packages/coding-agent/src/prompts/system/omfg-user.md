@@ -61,7 +61,7 @@ Example shapes:
 Complaint:
 {{complaint}}
 
-{{#if feedback}}
+{% if feedback %}
 Failed attempts or requested amendments so far:
 {{feedback}}
 
@@ -69,5 +69,5 @@ Latest candidate JSON:
 {{previousRule}}
 
 Regenerate one corrected rule. Fix the listed validation failures or user amendment. NEVER repeat failed scopes or triggers.
-{{/if}}
+{% endif %}
 </omfg>

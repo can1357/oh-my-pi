@@ -71,11 +71,14 @@ export interface OneshotRetryOptions {
 	 */
 	getResponseHeaders?: () => HeadersLike;
 	/**
-	 * Provider id of the model being retried. Selects the catalog-declared
-	 * timezone for a timezone-naive absolute reset stamp (Z.AI/Zhipu report
-	 * Beijing time), so an over-cap wait is not misread as UTC and discarded.
+	 * Sees each attempt's resolved message, failures a later attempt replaces
+	 * included, so callers can bill every request. Not called for a thrown attempt.
 	 */
+	onAttempt?: (message: AssistantMessage) => void;
+	/** Provider id of the model being retried; selects its catalog-declared reset timezone. */
 	provider?: string;
+	/** Exact upstream endpoint, allowing custom provider IDs to inherit its reset timezone. */
+	baseUrl?: string;
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
 }
@@ -169,6 +172,7 @@ export async function retryTransientCompletion(
 		let thrown: unknown;
 		try {
 			message = await run(attempt);
+			options?.onAttempt?.(message);
 			if (message.stopReason !== "error") return message;
 		} catch (error) {
 			thrown = error;
@@ -205,7 +209,7 @@ export async function retryTransientCompletion(
 		// errors (e.g. AnthropicApiError) carry their own headers.
 		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
 		const headerHintMs = getRetryAfterMsFromHeaders(headers);
-		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage);
+		const extractedTextHintMs = extractProviderRetryHint(options?.provider, errorMessage, options?.baseUrl);
 		const suffixValue = RETRY_AFTER_MS_SUFFIX.exec(errorMessage)?.[1];
 		const parsedSuffixMs = suffixValue === undefined ? undefined : Number(suffixValue);
 		const suffixHintMs =

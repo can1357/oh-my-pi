@@ -12,6 +12,12 @@
  *    taxonomy logical id) compared on a dot/colon-folded bare name, accepted
  *    only when the classified identities agree.
  *
+ * Fields still missing after that (`int`, `tps`) are filled from the dated
+ * snapshot the id aliases: a bare `deepseek-v4.1-flash` inherits the score of
+ * `deepseek-v4.1-flash-1017` when that is the only dated snapshot of the bare
+ * name and the classified identities agree. Two snapshots of one bare name
+ * leave it ambiguous, so neither feeds the bare id.
+ *
  * Identity alone (class/family/revision) is deliberately not a key: it
  * conflates `gpt-5.5` with `gpt-5.5-pro` and every Llama with the one that
  * happens to be scored.
@@ -33,6 +39,8 @@ interface ScoredEntry extends CatalogMetrics {
 
 /** Trailing tokens Bedrock-style ids append without changing the model: `-v1:0`, `-v2`, `:0`, `-20251001`, `-2026-04-23`. */
 const STRIPPABLE_SUFFIX_PATTERN = /(?:-v\d+(?::\d+)?|:\d+|-\d{2,})$/;
+/** Dated snapshot suffixes on a canonical key: `-1017`, `-20250805`, `-2025-08-05`. */
+const SNAPSHOT_SUFFIX_PATTERN = /-(?:\d{4}|\d{8}|\d{4}-\d{2}-\d{2})$/;
 /** Leading alphabetic dotted namespaces: `global.anthropic.`, `us-gov.`, `openai.`. */
 const DOTTED_PREFIX_PATTERN = /^[a-z][a-z-]*\./;
 
@@ -60,21 +68,21 @@ export function catalogMetricsOf(model: Model<Api>): CatalogMetrics | undefined 
 // Wire ids form a bounded set (bundled + discovered), so no eviction is needed.
 const candidateCache = new Map<string, string[]>();
 
-/** Candidate ids for `modelId`, least-stripped first, each already canonical-keyed. */
-function metricCandidateKeys(modelId: string): string[] {
-	const cached = candidateCache.get(modelId);
-	if (cached) return cached;
-	const keys: string[] = [];
-	const seen = new Set<string>();
+/** Expand only after the least-stripped key missed; keep it first for subsequent lookups. */
+function metricCandidateKeys(modelId: string, firstKey: string): string[] {
+	const keys = [firstKey];
+	const seen = new Set(keys);
 	const queue = getReferenceCandidateIds(modelId);
 	for (let index = 0; index < queue.length; index++) {
 		const candidate = queue[index].toLowerCase();
-		const key = canonicalKey(candidate);
-		if (!seen.has(key)) {
-			seen.add(key);
-			keys.push(key);
-		}
 		const bare = bareModelId(candidate);
+		if (index > 0) {
+			const key = bare.replace(/[.:]/g, "-");
+			if (!seen.has(key)) {
+				seen.add(key);
+				keys.push(key);
+			}
+		}
 		const withoutPrefix = bare.replace(DOTTED_PREFIX_PATTERN, "");
 		if (withoutPrefix !== bare && withoutPrefix.length > 0) queue.push(withoutPrefix);
 		const withoutSuffix = bare.replace(STRIPPABLE_SUFFIX_PATTERN, "");
@@ -82,6 +90,19 @@ function metricCandidateKeys(modelId: string): string[] {
 	}
 	candidateCache.set(modelId, keys);
 	return keys;
+}
+
+/** Check expanded keys so provider prefixes, routing markers and version suffixes cannot hide a date. */
+function hasDatedSnapshotId(id: string): boolean {
+	const keys = candidateCache.get(id) ?? metricCandidateKeys(id, canonicalKey(id.trim()));
+	return keys.some(key => SNAPSHOT_SUFFIX_PATTERN.test(key));
+}
+
+const kResolvedMetrics = Symbol("metrics.resolved");
+
+/** A row tagged with its last {@link CatalogMetricsIndex.resolve} result. */
+interface ResolvedMetricsTagged {
+	[kResolvedMetrics]?: { index: CatalogMetricsIndex; version: number; metrics: CatalogMetrics | undefined };
 }
 
 /**
@@ -93,6 +114,11 @@ function metricCandidateKeys(modelId: string): string[] {
 export class CatalogMetricsIndex {
 	#exact = new Map<string, CatalogMetrics>();
 	#canonical = new Map<string, ScoredEntry>();
+	#scoredClasses = new Set<string>();
+	/** Bare canonical key → canonical key of its sole dated snapshot; null once a second snapshot appears. */
+	#snapshots = new Map<string, string | null>();
+	/** Bumped by every {@link add}: a row's memoized resolution holds for one version. */
+	#version = 0;
 
 	constructor(models?: Iterable<Model<Api>>) {
 		if (models) this.add(models);
@@ -104,6 +130,7 @@ export class CatalogMetricsIndex {
 
 	/** Record the metrics of every scored model; later rows fill fields earlier rows left unset. */
 	add(models: Iterable<Model<Api>>): void {
+		this.#version++;
 		for (const model of models) {
 			const metrics = catalogMetricsOf(model);
 			if (!metrics) continue;
@@ -113,24 +140,86 @@ export class CatalogMetricsIndex {
 
 			const canonical = canonicalKey(model.id);
 			const scored = this.#canonical.get(canonical);
-			if (!scored) this.#canonical.set(canonical, { ...metrics, identity: model.identity });
-			else if (scored.int === undefined || scored.tps === undefined) {
+			if (!scored) {
+				this.#canonical.set(canonical, { ...metrics, identity: model.identity });
+				if (model.identity.class !== "unknown") this.#scoredClasses.add(model.identity.class);
+			} else if (scored.int === undefined || scored.tps === undefined) {
 				this.#canonical.set(canonical, { ...metrics, ...scored });
+			}
+
+			const bare = canonical.replace(SNAPSHOT_SUFFIX_PATTERN, "");
+			if (bare !== canonical) {
+				const snapshot = this.#snapshots.get(bare);
+				if (snapshot === undefined) this.#snapshots.set(bare, canonical);
+				else if (snapshot !== null && snapshot !== canonical) this.#snapshots.set(bare, null);
 			}
 		}
 	}
 
 	/** Metrics for `model` by exact id, else by dialect-normalized id when the classified identities agree. */
 	resolve(model: Model<Api>): CatalogMetrics | undefined {
+		// Memoized on the row (rows are immutable; a recomposition meets the same rows again).
+		const memo = (model as Model<Api> & ResolvedMetricsTagged)[kResolvedMetrics];
+		if (memo && memo.index === this && memo.version === this.#version) return memo.metrics;
+		const metrics = this.#resolve(model);
+		// Non-enumerable: a row spread from this one must not carry the memo along.
+		Object.defineProperty(model, kResolvedMetrics, {
+			value: { index: this, version: this.#version, metrics },
+			writable: true,
+			configurable: true,
+		});
+		return metrics;
+	}
+
+	#resolve(model: Model<Api>): CatalogMetrics | undefined {
+		const direct = this.#resolveDirect(model);
+		if (direct?.int !== undefined && direct.tps !== undefined) return direct;
+		const identity = model.identity;
+		if (!this.#scoredClasses.has(identity.class)) return direct;
+		// Snapshot inheritance is for undated aliases only. Stripping a requested
+		// date would otherwise let a different snapshot fill the missing metrics.
+		if (hasDatedSnapshotId(model.id) || (identity.logicalId && hasDatedSnapshotId(identity.logicalId))) return direct;
+		const snapshot =
+			this.#resolveId(model.id, identity, true) ??
+			(identity.logicalId ? this.#resolveId(identity.logicalId, identity, true) : undefined);
+		if (!snapshot) return direct;
+		const int = direct?.int ?? snapshot.int;
+		const tps = direct?.tps ?? snapshot.tps;
+		return { ...(int !== undefined ? { int } : {}), ...(tps !== undefined ? { tps } : {}) };
+	}
+
+	#resolveDirect(model: Model<Api>): CatalogMetrics | undefined {
 		const exact = this.#exact.get(model.id.toLowerCase());
 		if (exact) return exact;
 		const identity = model.identity;
-		const ids = identity.logicalId ? [model.id, identity.logicalId] : [model.id];
-		for (const id of ids) {
-			for (const key of metricCandidateKeys(id)) {
-				const scored = this.#canonical.get(key);
-				if (scored && identitiesAgree(identity, scored.identity)) return scored;
-			}
+		if (!this.#scoredClasses.has(identity.class)) return undefined;
+		const wire = this.#resolveId(model.id, identity, false);
+		return wire ?? (identity.logicalId ? this.#resolveId(identity.logicalId, identity, false) : undefined);
+	}
+
+	/** Scored entry under `key`, or under the sole dated snapshot `key` aliases when `viaSnapshot`. */
+	#lookup(key: string, viaSnapshot: boolean): ScoredEntry | undefined {
+		if (!viaSnapshot) return this.#canonical.get(key);
+		const snapshot = this.#snapshots.get(key);
+		return snapshot ? this.#canonical.get(snapshot) : undefined;
+	}
+
+	#resolveId(id: string, identity: ModelIdentity, viaSnapshot: boolean): ScoredEntry | undefined {
+		let keys = candidateCache.get(id);
+		let start = 0;
+		if (!keys) {
+			const trimmed = id.trim();
+			if (!trimmed) return undefined;
+			// getReferenceCandidateIds starts with the trimmed wire id, before any expansion.
+			const firstKey = canonicalKey(trimmed);
+			const first = this.#lookup(firstKey, viaSnapshot);
+			if (first && identitiesAgree(identity, first.identity)) return first;
+			keys = metricCandidateKeys(id, firstKey);
+			start = 1;
+		}
+		for (let index = start; index < keys.length; index++) {
+			const scored = this.#lookup(keys[index], viaSnapshot);
+			if (scored && identitiesAgree(identity, scored.identity)) return scored;
 		}
 		return undefined;
 	}
@@ -140,10 +229,15 @@ export class CatalogMetricsIndex {
  * Fill each model's `int`/`tps` from `index`. Returns the input array when no
  * model changed so callers can keep identity-based caches.
  */
+export function applyCatalogMetrics<TApi extends Api>(models: Model<TApi>[], index: CatalogMetricsIndex): Model<TApi>[];
 export function applyCatalogMetrics<TApi extends Api>(
-	models: Model<TApi>[],
+	models: readonly Model<TApi>[],
 	index: CatalogMetricsIndex,
-): Model<TApi>[] {
+): readonly Model<TApi>[];
+export function applyCatalogMetrics<TApi extends Api>(
+	models: readonly Model<TApi>[],
+	index: CatalogMetricsIndex,
+): readonly Model<TApi>[] {
 	if (index.isEmpty) return models;
 	let changed: Model<TApi>[] | undefined;
 	for (let position = 0; position < models.length; position++) {

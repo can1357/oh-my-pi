@@ -1,10 +1,14 @@
+import * as path from "node:path";
 // Deep import: the pi-utils barrel loads the host native addon, which is
 // absent on cross-compiling release runners.
-import { USER_AGENT } from "@oh-my-pi/pi-utils/dirs";
+import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
+import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
+import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
+import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
 export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
@@ -36,9 +40,21 @@ export interface CodingAgentCompileOptions {
 	readonly skipBuiltinCodesign?: boolean;
 }
 
+/** omp's Windows executable identity, stamped over Bun's. */
+const OMP_WINDOWS_BRANDING: WindowsBranding = {
+	name: APP_NAME,
+	icon: path.join(import.meta.dir, "..", "assets", "omp.ico"),
+	title: APP_NAME,
+	publisher: author.name,
+	version: VERSION,
+	description: `${APP_NAME} coding agent`,
+	copyright: `Copyright (c) ${author.name}`,
+};
+
 /**
  * Compile the coding-agent executable with its legacy Pi compatibility module
  * graph supplied by an in-memory build plugin rather than generated files.
+ * Windows executables get omp's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
 	const previousCodesignSetting = Bun.env.BUN_NO_CODESIGN_MACHO_BINARY;
@@ -50,7 +66,10 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			entrypoints: [options.entrypoint],
 			root: options.repoRoot,
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
-			files: options.native ? await embeddedAddonFiles(options.native) : {},
+			files: {
+				...(options.native ? await embeddedAddonFiles(options.native) : {}),
+				...(await embeddedRelayExtensionFiles()),
+			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
@@ -61,8 +80,11 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			format: "esm",
 			bytecode: true,
 			splitting: true,
-			// Discovery entry chunks can share a hash; include their source names to avoid collisions.
-			naming: { chunk: "chunks/[name]-[hash].[ext]" },
+			// The legacy Pi registry lazily imports every exported module, so side-effect-only
+			// modules (e.g. tui `painters/input.ts` and `widgets/input.ts`) become facade chunks
+			// holding only identical imports of shared chunks: same content, same hash. Mirror
+			// each source path so same-named modules in different directories never collide.
+			naming: { chunk: "chunks/[dir]/[name]-[hash].[ext]" },
 			minify: {
 				identifiers: options.minifyIdentifiers ?? false,
 				keepNames: true,
@@ -87,6 +109,9 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		});
 		if (!output.success) {
 			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
+		}
+		if (options.target ? options.target.startsWith("bun-windows") : process.platform === "win32") {
+			await brandWindowsExecutable(output.outputs[0].path, OMP_WINDOWS_BRANDING);
 		}
 	} finally {
 		if (previousCodesignSetting === undefined) {

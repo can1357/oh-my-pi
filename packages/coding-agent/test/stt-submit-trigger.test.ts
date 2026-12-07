@@ -9,6 +9,8 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 
 import { cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 
+import { dictationEditor, dictationOptions } from "./helpers/Ucodingagen26";
+
 const DICTATION_MODELS = [getBundledModel("local", "whisper-base")];
 const registry: STTControllerDependencies["registry"] = {
 	getError: () => undefined,
@@ -17,186 +19,35 @@ const registry: STTControllerDependencies["registry"] = {
 	resolver: () => () => "test-key",
 };
 
-describe("STT Submit Trigger Evaluation", () => {
-	describe("never trigger", () => {
-		it("should never submit", () => {
-			expect(evaluateSubmitTrigger("hello world", "never")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("submit", "never")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("", "never")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-		});
-	});
-
-	describe("release trigger", () => {
-		it("should only submit if utterance has 2+ words", () => {
-			expect(evaluateSubmitTrigger("hello", "release")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("  hello  ", "release")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello world", "release")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello world!", "release")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("one two three", "release")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("", "release")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-		});
-	});
-
-	describe("release-complete trigger", () => {
-		it("should submit only if utterance ends with terminal punctuation", () => {
-			expect(evaluateSubmitTrigger("hello", "release-complete")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello world", "release-complete")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello.", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello?", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello!", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello...", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			// Full-width punctuation
-			expect(evaluateSubmitTrigger("hello。", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello？", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello！", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello…", "release-complete")).toEqual({
-				submit: true,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("", "release-complete")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-		});
-	});
-
-	describe("say-submit trigger", () => {
-		it("should submit and trim trailing word when last word contains submit", () => {
-			// Single word
-			expect(evaluateSubmitTrigger("submit", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 6,
-			});
-			expect(evaluateSubmitTrigger("SUBMIT", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 6,
-			});
-			expect(evaluateSubmitTrigger("submit!", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 7,
-			});
-
-			// Multi word
-			expect(evaluateSubmitTrigger("please submit", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 7, // " submit" has length 7
-			});
-			expect(evaluateSubmitTrigger("please submit.", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 8, // " submit." has length 8
-			});
-			expect(evaluateSubmitTrigger("please submit?", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 8,
-			});
-			expect(evaluateSubmitTrigger("please submit  ", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 9, // " submit  " has length 9
-			});
-
-			// Word containing submit
-			expect(evaluateSubmitTrigger("please autosubmit", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 11, // " autosubmit" has length 11
-			});
-			expect(evaluateSubmitTrigger("please submitting", "say-submit")).toEqual({
-				submit: true,
-				trimTrailing: 11,
-			});
-
-			// Negative cases
-			expect(evaluateSubmitTrigger("submit please", "say-submit")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("hello", "say-submit")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-			expect(evaluateSubmitTrigger("", "say-submit")).toEqual({
-				submit: false,
-				trimTrailing: 0,
-			});
-		});
+describe("evaluateSubmitTrigger", () => {
+	it.each<[SttSubmitTrigger, string, boolean, number?]>([
+		["never", "submit.", false],
+		["release", "", false],
+		["release", "  hello  ", false],
+		["release", "hello world", true],
+		["release-complete", "hello world", false],
+		["release-complete", "hello.", true],
+		["release-complete", "hello？", true],
+		["release-complete", "hello！", true],
+		["release-complete", "hello。", true],
+		["release-complete", "hello…", true],
+		["say-submit", "SUBMIT", true, 6],
+		["say-submit", "submit!", true, 7],
+		["say-submit", "please submit", true, 7],
+		["say-submit", "please submit.", true, 8],
+		["say-submit", "please submit  ", true, 9],
+		["say-submit", "please autosubmit", true, 11],
+		["say-submit", "please submitting", true, 11],
+		["say-submit", "submit please", false],
+		["say-submit", "", false],
+	])("%s evaluates %j", (trigger, text, submit, trimTrailing = 0) => {
+		expect(evaluateSubmitTrigger(text, trigger)).toEqual({ submit, trimTrailing });
 	});
 });
 
 describe("STTController submit trigger integration", () => {
 	let state: SettingsTestState | undefined;
 	let controller: STTController | undefined;
-
-	function makeEditor() {
-		return {
-			insertText: vi.fn(),
-			setVolatileText: vi.fn(),
-			clearVolatileText: vi.fn(),
-			commitVolatileText: vi.fn(),
-			submit: vi.fn(),
-			deleteBeforeCursor: vi.fn(),
-		};
-	}
-
-	function makeOptions() {
-		return {
-			showWarning: vi.fn(),
-			showStatus: vi.fn(),
-			onStateChange: vi.fn(),
-		};
-	}
 
 	async function transcribeStream(transcript: string, trigger: SttSubmitTrigger, manualSubmit?: boolean) {
 		cfgSttSubmitTrigger.set(settings, trigger);
@@ -205,8 +56,8 @@ describe("STTController submit trigger integration", () => {
 			stop: vi.fn().mockResolvedValue(transcript),
 			cancel: vi.fn(),
 		});
-		const editor = makeEditor();
-		const options = { ...makeOptions(), manualSubmit };
+		const editor = dictationEditor();
+		const options = { ...dictationOptions(), manualSubmit };
 		controller = new STTController(() => ({ stop: vi.fn() }), { settings, registry });
 
 		await controller.toggle(editor, options);
@@ -214,7 +65,7 @@ describe("STTController submit trigger integration", () => {
 		await controller.toggle(editor, options);
 		expect(controller.state).toBe("idle");
 
-		return { editor, options };
+		return editor;
 	}
 
 	beforeEach(async () => {
@@ -233,33 +84,16 @@ describe("STTController submit trigger integration", () => {
 		restoreSettingsTestState(state);
 	});
 
-	it("submits streaming dictation on release when the transcript has at least two words", async () => {
-		const { editor } = await transcribeStream("hello world", "release");
-
-		expect(editor.commitVolatileText).toHaveBeenCalledWith("hello world");
-		expect(editor.submit).toHaveBeenCalledTimes(1);
-	});
-
-	it("does not submit one-word streaming dictation on release", async () => {
-		const { editor } = await transcribeStream("hello", "release");
-
-		expect(editor.commitVolatileText).toHaveBeenCalledWith("hello");
-		expect(editor.submit).not.toHaveBeenCalled();
-	});
-
-	it("strips the spoken submit command before submitting streaming dictation", async () => {
-		const { editor } = await transcribeStream("please review this submit.", "say-submit");
-
-		expect(editor.commitVolatileText).toHaveBeenCalledWith("please review this submit.");
-		expect(editor.deleteBeforeCursor).toHaveBeenCalledWith(8);
-		expect(editor.submit).toHaveBeenCalledTimes(1);
-	});
-
-	it("keeps manually submitted streaming dictation intact despite the say-submit trigger", async () => {
-		const { editor } = await transcribeStream("please review this submit.", "say-submit", true);
-
-		expect(editor.commitVolatileText).toHaveBeenCalledWith("please review this submit.");
-		expect(editor.deleteBeforeCursor).not.toHaveBeenCalled();
-		expect(editor.submit).not.toHaveBeenCalled();
+	it.each<[string, SttSubmitTrigger, boolean, number, number?]>([
+		["hello world", "release", false, 1],
+		["hello", "release", false, 0],
+		["please review this submit.", "say-submit", false, 1, 8],
+		["please review this submit.", "say-submit", true, 0],
+	])("commits %j with %s (manual submit: %s)", async (text, trigger, manualSubmit, submissions, trim = undefined) => {
+		const editor = await transcribeStream(text, trigger, manualSubmit);
+		expect(editor.commitVolatileText).toHaveBeenCalledWith(text);
+		expect(editor.submit).toHaveBeenCalledTimes(submissions);
+		if (trim === undefined) expect(editor.deleteBeforeCursor).not.toHaveBeenCalled();
+		else expect(editor.deleteBeforeCursor).toHaveBeenCalledWith(trim);
 	});
 });

@@ -2,48 +2,33 @@
  * `browser.open` on omp's WebKit host, end to end through the prelude host
  * against a fake `ABHost` process: no real engine and no real Chromium.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { isolateEnv } from "../helpers/Ucodingagen6";
 import { createFakeHost, type FakeHost, type FakeHostMode, isProcessAlive } from "./webkit-fake-host";
 
 // Ambient browser env of the developer's shell (and of an omp running the suite) must not pick the backend.
-const ENV_KEYS = [
-	"PI_BROWSER_WEBKIT",
-	"PI_BROWSER_WEBKIT_PATH",
-	"PI_BROWSER_RELAY",
-	"PI_BROWSER_TERN",
-	"PI_BROWSER_CMUX",
-	"TERN_PANE_SOCKET",
-	"TERN_PANE",
-	"CMUX_SOCKET_PATH",
-	// Inherited from an interactive omp when the tests run from its bash tool.
-	"PI_TERMINAL_OWNER_PID",
-];
+// PI_TERMINAL_OWNER_PID is inherited from an interactive omp when the tests run from its bash tool.
+const ENV_KEYS =
+	"PI_BROWSER_WEBKIT PI_BROWSER_WEBKIT_PATH PI_BROWSER_RELAY PI_BROWSER_TERN PI_BROWSER_CMUX TERN_PANE_SOCKET TERN_PANE CMUX_SOCKET_PATH PI_TERMINAL_OWNER_PID".split(
+		" ",
+	);
 
-let savedEnv: Map<string, string | undefined>;
 let fake: FakeHost | undefined;
 const opened: string[] = [];
-
-beforeEach(() => {
-	savedEnv = new Map(ENV_KEYS.map(key => [key, process.env[key]]));
-	for (const key of ENV_KEYS) delete process.env[key];
-});
 
 afterEach(async () => {
 	for (const name of opened.splice(0)) await supervisor.releaseTab(name, { kill: false }).catch(() => undefined);
 	vi.restoreAllMocks();
-	for (const [key, value] of savedEnv) {
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
 	await fake?.remove();
 	fake = undefined;
 });
+isolateEnv(ENV_KEYS);
 
 async function useFakeHost(mode?: FakeHostMode): Promise<FakeHost> {
 	fake = await createFakeHost(mode);
@@ -143,7 +128,7 @@ describe("browser.open on omp's WebKit host", () => {
 		const host = await useFakeHost(mode);
 		const preflight = stubChromium();
 		const text = await open(makeSession("session-fallback"), "wk-fallback");
-		expect(text).toStartWith('Opened tab "wk-fallback" on headless browser (hidden)');
+		expect(text).toStartWith('Opened tab "wk-fallback" on omp\'s headless Chromium');
 		expect(text).toContain("opened Chromium instead");
 		expect(text).toContain(reason);
 		// The driver is shared with Tern; nothing a WebKit tab reports may call the backend Tern.
@@ -218,10 +203,12 @@ describe("browser.open on omp's WebKit host", () => {
 		process.env.TERN_PANE_SOCKET = `${host.dir}/no-tern.sock`;
 		process.env.TERN_PANE = "3";
 		const text = await open(makeSession("session-chain"), "wk-chain");
-		expect(text).toStartWith('Opened tab "wk-chain" on headless browser (hidden)');
+		expect(text).toStartWith('Opened tab "wk-chain" on omp\'s headless Chromium');
 		// Both notes say where the tab ended up, not where the first fallback meant to go.
 		expect(text).toMatch(/Tern cannot show a browser here \(.*\); opened Chromium instead/);
-		expect(text).toMatch(/omp's WebKit browser could not start \(.*exited with code 3.*\); opened Chromium instead/);
+		expect(text).toMatch(
+			/omp's WebKit browser could not take this open \(.*exited with code 3.*\); opened Chromium instead/,
+		);
 	});
 
 	it("reports a failed navigation as the page's failure instead of switching browsers", async () => {

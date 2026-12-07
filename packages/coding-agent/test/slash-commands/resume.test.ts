@@ -2,17 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { listAllSessions, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { getConfigRootDir, refreshDirsFromEnv, setAgentDir } from "@oh-my-pi/pi-utils";
+import { tuiSlash } from "../helpers/codingagen-29";
 
 let tempDir: string;
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 const storage = new FileSessionStorage();
+const sessionId = (prefix: string) => `${prefix}-02fb-7000-8dac-396e2f84d484`;
+const header = (id: string, cwd: string) =>
+	JSON.stringify({ type: "session", id, timestamp: "2026-01-01T00:00:00.000Z", cwd });
 
 beforeEach(async () => {
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-command-"));
@@ -23,243 +24,143 @@ afterEach(async () => {
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {
-		setAgentDir(fallbackAgentDir);
+		setAgentDir(path.join(getConfigRootDir(), "agent"));
 		delete process.env.PI_CODING_AGENT_DIR;
 	}
 	await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-async function writeSession(
-	id: string,
-	cwd = tempDir,
-	sessionDir = computeDefaultSessionDir(cwd, storage),
-): Promise<string> {
+async function writeSession(id: string, cwd = tempDir, sessionDir = computeDefaultSessionDir(cwd, storage)) {
 	const sessionPath = path.join(sessionDir, `2026-01-01T00-00-00-000Z_${id}.jsonl`);
-	await Bun.write(
-		sessionPath,
-		`${JSON.stringify({ type: "session", id, timestamp: "2026-01-01T00:00:00.000Z", cwd })}\n`,
-	);
+	await Bun.write(sessionPath, `${header(id, cwd)}\n`);
 	return sessionPath;
 }
 
 /** The sibling a session moves to when it cannot keep writing `parentId`'s file. */
-async function writeContinuation(parentId: string, id: string, sessionDir: string, cwd = tempDir): Promise<string> {
+async function writeContinuation(parentId: string, id: string, sessionDir: string) {
 	const sessionPath = path.join(sessionDir, `2026-01-02T00-00-00-000Z_${id}.jsonl`);
-	const header = {
-		type: "session",
-		id,
-		timestamp: "2026-01-02T00:00:00.000Z",
-		cwd,
-		parentSession: parentId,
-		continuationOf: parentId,
-	};
+	const start = { type: "session", id, timestamp: "2026-01-02T00:00:00.000Z", cwd: tempDir };
 	const turn = {
 		type: "message",
 		id: `${id}-turn`,
 		timestamp: "2026-01-02T00:00:01.000Z",
 		message: { role: "user", content: "after the move-off", timestamp: 1 },
 	};
-	await Bun.write(sessionPath, `${JSON.stringify(header)}\n${JSON.stringify(turn)}\n`);
+	await Bun.write(
+		sessionPath,
+		`${JSON.stringify({ ...start, parentSession: parentId, continuationOf: parentId })}\n${JSON.stringify(turn)}\n`,
+	);
 	return sessionPath;
 }
 
-function createRuntime(cwd = tempDir, sessionDir = tempDir) {
-	const showSessionSelector = vi.fn();
-	const handleResumeSession = vi.fn(async () => {});
-	const showError = vi.fn();
-	const setText = vi.fn();
-	return {
-		showSessionSelector,
-		handleResumeSession,
-		showError,
-		setText,
-		runtime: {
-			ctx: {
-				editor: { setText } as unknown as InteractiveModeContext["editor"],
-				showSessionSelector,
-				handleResumeSession,
-				showError,
-				sessionManager: {
-					getCwd: () => cwd,
-					getSessionDir: () => sessionDir,
-				},
-			} as unknown as InteractiveModeContext,
-		},
-	};
+async function resume(argument: string, cwd = tempDir, sessionDir = tempDir) {
+	const h = tuiSlash({
+		showSessionSelector: vi.fn(),
+		handleResumeSession: vi.fn(async () => {}),
+		sessionManager: { getCwd: () => cwd, getSessionDir: () => sessionDir },
+	});
+	expect(await h.run(`/resume${argument}`)).toBe(true);
+	expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
+	return h;
+}
+
+async function mkdirs(...names: string[]) {
+	const dirs = names.map(name => path.join(tempDir, name));
+	for (const dir of dirs) await fs.mkdir(dir, { recursive: true });
+	return dirs;
 }
 
 describe("/resume slash command", () => {
-	it("opens the session selector without an argument", async () => {
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand("/resume", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(harness.showSessionSelector).toHaveBeenCalled();
-		expect(harness.handleResumeSession).not.toHaveBeenCalled();
+	it.each([
+		["", undefined],
+		[" @claude", "claude"],
+		[" @codex", "codex"],
+	])("opens the session selector for /resume%s", async (argument, source) => {
+		const h = await resume(argument);
+		expect(h.showSessionSelector).toHaveBeenCalledTimes(1);
+		if (source) expect(h.showSessionSelector).toHaveBeenCalledWith(source);
+		expect(h.handleResumeSession).not.toHaveBeenCalled();
+		expect(h.showError).not.toHaveBeenCalled();
 	});
 
-	it("opens foreign session selectors for @claude and @codex", async () => {
-		const sources: Array<{ argument: string; source: "claude" | "codex" }> = [
-			{ argument: "@claude", source: "claude" },
-			{ argument: "@codex", source: "codex" },
-		];
-		for (const { argument, source } of sources) {
-			const harness = createRuntime();
-
-			const handled = await executeBuiltinSlashCommand(`/resume ${argument}`, harness.runtime);
-
-			expect(handled).toBe(true);
-			expect(harness.showSessionSelector).toHaveBeenCalledWith(source);
-			expect(harness.handleResumeSession).not.toHaveBeenCalled();
-			expect(harness.showError).not.toHaveBeenCalled();
-		}
+	it.each([
+		["the current cwd", async () => [await writeSession(sessionId("019ed676")), tempDir, tempDir]],
+		[
+			// The active session directory is checked before global cwd buckets.
+			"the active session directory",
+			async () => {
+				const [cwd, sessionDir] = await mkdirs("current", "custom-sessions");
+				return [await writeSession(sessionId("019ed676"), cwd, sessionDir), cwd, sessionDir];
+			},
+		],
+		[
+			"another cwd",
+			async () => {
+				const [cwd, otherCwd] = await mkdirs("current", "other");
+				return [await writeSession(sessionId("019ed676"), otherCwd), cwd, computeDefaultSessionDir(cwd, storage)];
+			},
+		],
+	])("resumes a matching session id prefix from %s", async (_case, arrange) => {
+		const [sessionPath, cwd, sessionDir] = await arrange();
+		const h = await resume(" 019ed676", cwd, sessionDir);
+		expect(h.showSessionSelector).not.toHaveBeenCalled();
+		expect(h.showError).not.toHaveBeenCalled();
+		expect(h.handleResumeSession).toHaveBeenCalledWith(sessionPath, { continuation: undefined });
 	});
 
-	it("resumes a matching session id prefix", async () => {
-		const sessionPath = await writeSession("019ed676-02fb-7000-8dac-396e2f84d484");
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand("/resume 019ed676", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(harness.showSessionSelector).not.toHaveBeenCalled();
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.handleResumeSession).toHaveBeenCalledWith(sessionPath, { continuation: undefined });
-	});
-
-	it("checks the active session directory before global cwd buckets", async () => {
-		const currentCwd = path.join(tempDir, "current");
-		const customSessionDir = path.join(tempDir, "custom-sessions");
-		await fs.mkdir(currentCwd, { recursive: true });
-		const sessionPath = await writeSession("019ed699-02fb-7000-8dac-396e2f84d484", currentCwd, customSessionDir);
-		const harness = createRuntime(currentCwd, customSessionDir);
-
-		const handled = await executeBuiltinSlashCommand("/resume 019ed699", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.handleResumeSession).toHaveBeenCalledWith(sessionPath, { continuation: undefined });
-	});
-
-	it("resumes a matching session id prefix from another cwd", async () => {
-		const currentCwd = path.join(tempDir, "current");
-		const otherCwd = path.join(tempDir, "other");
-		await fs.mkdir(currentCwd, { recursive: true });
-		await fs.mkdir(otherCwd, { recursive: true });
-		const currentSessionDir = computeDefaultSessionDir(currentCwd, storage);
-		const otherSessionDir = computeDefaultSessionDir(otherCwd, storage);
-		const sessionPath = await writeSession("019ed777-02fb-7000-8dac-396e2f84d484", otherCwd, otherSessionDir);
-		const harness = createRuntime(currentCwd, currentSessionDir);
-
-		const handled = await executeBuiltinSlashCommand("/resume 019ed777", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.handleResumeSession).toHaveBeenCalledWith(sessionPath, { continuation: undefined });
-	});
-
-	it("resumes the continuation of an id whose file no longer reads as a session", async () => {
-		const id = "019eda11-02fb-7000-8dac-396e2f84d484";
+	// Conflict recovery leaves a file that no longer reads as the session it found.
+	it.each([
+		["no longer reads as a session", () => "not a session journal\n"],
+		["now holds another session", () => `${header(sessionId("019edb33"), tempDir)}\n`],
+	])("resumes the continuation of an id whose file %s", async (_case, replacement) => {
+		const id = sessionId("019eda11");
 		const sessionDir = computeDefaultSessionDir(tempDir, storage);
 		const replaced = await writeSession(id, tempDir, sessionDir);
-		const continuation = await writeContinuation(id, "019eda22-02fb-7000-8dac-396e2f84d484", sessionDir);
-		// Conflict recovery leaves a file that no longer reads as its session as it found it.
-		await Bun.write(replaced, "not a session journal\n");
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand("/resume 019eda11", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.handleResumeSession).toHaveBeenCalledWith(continuation, {
-			continuation: expect.objectContaining({ from: replaced, copies: 2 }),
-		});
-	});
-
-	it("resumes the continuation of an id whose file now holds another session", async () => {
-		const id = "019edb11-02fb-7000-8dac-396e2f84d484";
-		const sessionDir = computeDefaultSessionDir(tempDir, storage);
-		const replaced = await writeSession(id, tempDir, sessionDir);
-		const continuation = await writeContinuation(id, "019edb22-02fb-7000-8dac-396e2f84d484", sessionDir);
-		const other = "019edb33-02fb-7000-8dac-396e2f84d484";
-		await Bun.write(
-			replaced,
-			`${JSON.stringify({ type: "session", id: other, timestamp: "2026-01-01T00:00:00.000Z", cwd: tempDir })}\n`,
-		);
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand("/resume 019edb11", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showError).not.toHaveBeenCalled();
-		expect(harness.handleResumeSession).toHaveBeenCalledWith(continuation, {
+		const continuation = await writeContinuation(id, sessionId("019eda22"), sessionDir);
+		await Bun.write(replaced, replacement());
+		const h = await resume(" 019eda11");
+		expect(h.showError).not.toHaveBeenCalled();
+		expect(h.handleResumeSession).toHaveBeenCalledWith(continuation, {
 			continuation: expect.objectContaining({ from: replaced, copies: 2 }),
 		});
 	});
 
 	it("keeps explicit session directories scoped unless global fallback is enabled", async () => {
-		const currentCwd = path.join(tempDir, "current");
-		const otherCwd = path.join(tempDir, "other");
-		const customSessionDir = path.join(tempDir, "custom-sessions");
-		await fs.mkdir(currentCwd, { recursive: true });
-		await fs.mkdir(otherCwd, { recursive: true });
-		const otherSessionDir = computeDefaultSessionDir(otherCwd, storage);
-		const sessionPath = await writeSession("019ed888-02fb-7000-8dac-396e2f84d484", otherCwd, otherSessionDir);
+		const [currentCwd, otherCwd, customSessionDir] = await mkdirs("current", "other", "custom-sessions");
+		const sessionPath = await writeSession(sessionId("019ed888"), otherCwd);
 
-		const scoped = await resolveResumableSession("019ed888", currentCwd, customSessionDir);
+		expect(await resolveResumableSession("019ed888", currentCwd, customSessionDir)).toBeUndefined();
 		const fallback = await resolveResumableSession("019ed888", currentCwd, customSessionDir, {
 			allowGlobalFallback: true,
 		});
-
-		expect(scoped).toBeUndefined();
 		expect(fallback?.scope).toBe("global");
 		expect(fallback?.session.path).toBe(sessionPath);
 	});
 
 	it("shows an error when no session id matches", async () => {
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand("/resume missing-session", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(harness.showError).toHaveBeenCalledWith('Session "missing-session" not found');
-		expect(harness.handleResumeSession).not.toHaveBeenCalled();
+		const h = await resume(" missing-session");
+		expect(h.showError).toHaveBeenCalledWith('Session "missing-session" not found');
+		expect(h.handleResumeSession).not.toHaveBeenCalled();
 	});
 
 	it.skipIf(process.platform === "win32")("lists and resumes sessions stored in XDG_DATA_HOME", async () => {
 		const xdgDataDir = path.join(tempDir, "xdg-data");
-		const xdgOmpDir = path.join(xdgDataDir, "omp");
-		await fs.mkdir(xdgOmpDir, { recursive: true });
-
+		await fs.mkdir(path.join(xdgDataDir, "omp"), { recursive: true });
 		const originalXdgData = process.env.XDG_DATA_HOME;
 		const originalPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
 		delete process.env.PI_CODING_AGENT_DIR;
 		process.env.XDG_DATA_HOME = xdgDataDir;
 		refreshDirsFromEnv();
-
 		try {
-			const projA = path.join(tempDir, "projA");
-			const projB = path.join(tempDir, "projB");
-			await fs.mkdir(projA, { recursive: true });
-			await fs.mkdir(projB, { recursive: true });
+			const [projA, projB] = await mkdirs("projA", "projB");
+			const id = sessionId("019ed999");
+			const sessionPath = await writeSession(id, projA);
+			expect(sessionPath.startsWith(path.join(xdgDataDir, "omp"))).toBe(true);
+			expect((await listAllSessions(storage)).some(s => s.id === id)).toBe(true);
 
-			const sessionDirA = computeDefaultSessionDir(projA, storage);
-			const sessionPathA = await writeSession("019ed999-02fb-7000-8dac-396e2f84d484", projA, sessionDirA);
-
-			expect(sessionPathA.startsWith(xdgOmpDir)).toBe(true);
-
-			const allSessions = await listAllSessions(storage);
-			expect(allSessions.some(s => s.id === "019ed999-02fb-7000-8dac-396e2f84d484")).toBe(true);
-
-			const harness = createRuntime(projB);
-			const handled = await executeBuiltinSlashCommand("/resume 019ed999", harness.runtime);
-			expect(handled).toBe(true);
-			expect(harness.showError).not.toHaveBeenCalled();
-			expect(harness.handleResumeSession).toHaveBeenCalledWith(sessionPathA, { continuation: undefined });
+			const h = await resume(" 019ed999", projB);
+			expect(h.showError).not.toHaveBeenCalled();
+			expect(h.handleResumeSession).toHaveBeenCalledWith(sessionPath, { continuation: undefined });
 		} finally {
 			if (originalXdgData !== undefined) process.env.XDG_DATA_HOME = originalXdgData;
 			else delete process.env.XDG_DATA_HOME;

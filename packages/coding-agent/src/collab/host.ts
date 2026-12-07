@@ -12,15 +12,17 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
 	CollabUiRequest,
 	CollabUiRequestDraft,
 	CollabUiResponseValue,
+	TranscriptFileIdentity,
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
@@ -124,6 +126,57 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
 	return entry.type in WIRE_SESSION_ENTRY_TYPES;
+}
+
+/**
+ * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
+ * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
+ * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
+ * hold and where the host's own walks stop too.
+ */
+function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+	let current = id;
+	let seen: Set<string> | undefined;
+	while (current !== null) {
+		const entry = getEntry(current);
+		if (!entry || isWireSessionEntry(entry)) return current;
+		if (entry.type === "reset_boundary") return null;
+		seen ??= new Set();
+		if (seen.has(current)) return null;
+		seen.add(current);
+		current = entry.parentId;
+	}
+	return null;
+}
+
+/**
+ * `entry` as guests receive it: its `parentId`, and its `activeLeafId` when that names an entry, is the nearest
+ * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
+ * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
+ * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
+ * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ */
+function linkToWireAncestors<E extends StoredSessionEntry>(
+	entry: E,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): E {
+	const parentId = wireAncestorId(entry.parentId, getEntry);
+	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
+	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
+	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
+	return { ...entry, parentId, activeLeafId };
+}
+
+/**
+ * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
+ * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
+ * unkeyable payload, which then goes out unsuperseded.
+ */
+function progressKey(data: unknown): string | undefined {
+	if (!isRecord(data) || !isRecord(data.progress) || typeof data.progress.id !== "string") return undefined;
+	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
@@ -478,10 +531,13 @@ export class CollabHost {
 		const socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "host", key });
 		this.#socket = socket;
 
+		const relayStatus = { key: "collab-relay" };
 		let opened = false;
 		socket.onOpen = () => {
 			this.#relayConnected = true;
-			if (!opened) {
+			if (opened) {
+				if (!this.ending) this.#ctx.showStatus("Collab relay reconnected", relayStatus);
+			} else {
 				opened = true;
 				firstOpen.resolve();
 			}
@@ -502,7 +558,7 @@ export class CollabHost {
 				return;
 			}
 			if (willReconnect) {
-				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, { dim: true });
+				this.#ctx.showStatus(`Collab relay connection lost (${reason}), reconnecting…`, relayStatus);
 			} else {
 				void this.#teardown();
 				this.#ctx.session.emitNotice("warning", `Collab ended: ${reason}`, "collab");
@@ -551,7 +607,13 @@ export class CollabHost {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
 					observabilityBus.on(channel, data => {
-						if (this.#broadcastAllowed()) this.#send({ t: "bus", channel, data });
+						if (!this.#broadcastAllowed()) return;
+						// A progress frame is the subagent's whole progress so far, so a newer one
+						// supersedes any still queued for the same subagent (as message_update does):
+						// a busy host's subagents can't fill the queue behind a slow welcome.
+						const key = channel === TASK_SUBAGENT_PROGRESS_CHANNEL ? progressKey(data) : undefined;
+						if (key) this.#socket?.sendLatest(key, { t: "bus", channel, data });
+						else this.#send({ t: "bus", channel, data });
 					}),
 				);
 			}
@@ -559,7 +621,9 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(entry);
+				const bounded = serializeReplicatedEntry(
+					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
+				);
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
 					// The live path also emits a guest-visible notice: guests only
@@ -682,7 +746,6 @@ export class CollabHost {
 		this.#socket?.close();
 		this.#socket = null;
 		this.#ctx.statusLine.setCollabStatus(null);
-		this.#ctx.ui.requestRender();
 		// A publication still being created when the room ended is withdrawn
 		// before stop() resolves: a successor room reuses this instance
 		// endpoint, and this room's late cleanup must never unlink the winner.
@@ -838,18 +901,33 @@ export class CollabHost {
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
-				this.#handlePrompt(frame.text, frame.images, fromPeer);
+				this.#handlePrompt(frame.text, frame.images, frame.followUp === true, fromPeer);
 				break;
 			case "abort":
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleAbort(fromPeer);
+				break;
+			case "resume":
+				if (this.#rejectWhileStarting("resuming", fromPeer)) break;
+				this.#handleResume(fromPeer);
+				break;
+			case "deliver-queue":
+				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
+				this.#handleDeliverQueue(fromPeer);
 				break;
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
 				break;
 			case "fetch-transcript":
-				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer);
+				void this.#handleFetchTranscript(
+					frame.reqId,
+					frame.agentId,
+					frame.fromByte,
+					frame.atRecordStart === true,
+					frame.file,
+					fromPeer,
+				);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -909,7 +987,11 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(snapshot.entries.filter(isWireSessionEntry));
+		const snapshotEntries = this.#serializeSnapshotEntries(
+			snapshot.entries
+				.filter(isWireSessionEntry)
+				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
@@ -1128,7 +1210,7 @@ export class CollabHost {
 		}
 	}
 
-	#handlePrompt(text: string, images: ImageContent[] | undefined, fromPeer: number): void {
+	#handlePrompt(text: string, images: ImageContent[] | undefined, followUp: boolean, fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
 			this.#rejectReadOnly("prompting", fromPeer);
@@ -1140,7 +1222,6 @@ export class CollabHost {
 		const details: CollabPromptDetails = { from: name };
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
-			this.#ctx.ui.requestRender();
 			this.#scheduleStateBroadcast();
 		}
 		this.#ctx.session
@@ -1152,7 +1233,7 @@ export class CollabHost {
 					details,
 					attribution: "user",
 				},
-				{ streamingBehavior: "steer", queueChipText: text },
+				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text },
 			)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);
@@ -1194,6 +1275,39 @@ export class CollabHost {
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");
 			})
 			.catch(err => logger.warn("collab guest abort failed", { error: String(err) }));
+	}
+
+	/** A guest's `.`/`c`: continue the agent as the host's own continue shortcut would. */
+	#handleResume(fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("resuming", fromPeer);
+			return;
+		}
+		this.#ctx.session.resume().catch(err => {
+			if (!this.#guestTrafficAllowed()) return;
+			this.#send({ t: "error", message: err instanceof Error ? err.message : String(err) }, fromPeer);
+		});
+	}
+
+	/** A guest's empty Enter: interrupt a run that has queued input and continue it with that input. */
+	#handleDeliverQueue(fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("interrupting", fromPeer);
+			return;
+		}
+		const session = this.#ctx.session;
+		if (!session.isStreaming || !session.hasInterruptibleInput) return;
+		const name = peer.name;
+		void session
+			.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true })
+			.then(() => {
+				if (!this.#guestTrafficAllowed()) return;
+				this.#ctx.updatePendingMessagesDisplay();
+				session.emitNotice("info", `${name} interrupted`, "collab");
+			})
+			.catch(err => logger.warn("collab guest interrupt failed", { error: String(err) }));
 	}
 
 	/**
@@ -1287,11 +1401,9 @@ export class CollabHost {
 
 	#buildState(): CollabSessionState {
 		const session = this.#ctx.session;
-		// Context numbers come from the status line's memoized breakdown so guests
-		// render exactly the same anchored, provider-real count the host's own
-		// status line shows.
-		const breakdown = this.#ctx.statusLine.getCachedContextBreakdown();
-		const tokens = breakdown.usedTokens ?? 0;
+		// Context numbers come from the status line's facts so guests render exactly
+		// the same anchored, provider-real count the host's own status line shows.
+		const context = this.#ctx.statusLine.facts().context;
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
@@ -1301,11 +1413,12 @@ export class CollabHost {
 			model: session.model,
 			thinkingLevel: session.thinkingLevel,
 			contextUsage: {
-				tokens,
-				contextWindow: breakdown.contextWindow,
-				percent: breakdown.contextWindow > 0 ? (tokens / breakdown.contextWindow) * 100 : 0,
+				tokens: context.tokens,
+				contextWindow: context.window,
+				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
 			},
 			participants: this.participants,
+			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
 		};
 	}
 
@@ -1403,9 +1516,16 @@ export class CollabHost {
 	}
 
 	/** Incremental transcript read mirroring the hub's readFileIncremental contract. */
-	async #handleFetchTranscript(reqId: number, agentId: string, fromByte: number, fromPeer: number): Promise<void> {
-		const reply = (text: string, newSize: number, error?: string) =>
-			this.#send({ t: "transcript", reqId, text, newSize, error }, fromPeer);
+	async #handleFetchTranscript(
+		reqId: number,
+		agentId: string,
+		fromByte: number,
+		atRecordStart: boolean,
+		lastFile: TranscriptFileIdentity | undefined,
+		fromPeer: number,
+	): Promise<void> {
+		const reply = (text: string, newSize: number, error?: string, file?: TranscriptFileIdentity) =>
+			this.#send({ t: "transcript", reqId, text, newSize, error, file }, fromPeer);
 		const ref = AgentRegistry.global().get(agentId);
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
@@ -1413,32 +1533,61 @@ export class CollabHost {
 		}
 		const file = ref.sessionFile;
 		try {
-			const stat = await fs.stat(file);
-			if (stat.size <= fromByte) {
-				reply("", stat.size);
-				return;
-			}
-			const want = Math.min(stat.size - fromByte, TRANSCRIPT_READ_CAP);
+			// The size, the identity and the bytes all come from this one open file, whatever lands on the path.
 			const handle = await fs.open(file, "r");
-			let bytesRead: number;
-			const buf = Buffer.allocUnsafe(want);
 			try {
-				({ bytesRead } = await handle.read(buf, 0, want, fromByte));
+				const stat = await handle.stat({ bigint: true });
+				const size = Number(stat.size);
+				// Each value is left out where the file system reports none (0).
+				const identity: TranscriptFileIdentity = {
+					dev: stat.dev > 0n ? String(stat.dev) : undefined,
+					ino: stat.ino > 0n ? String(stat.ino) : undefined,
+					birthtimeNs: stat.birthtimeNs > 0n ? String(stat.birthtimeNs) : undefined,
+				};
+				// A full rewrite renames another file over the transcript: a guest that names the file its cursor came
+				// from starts over, also where the new file has a record ending at `fromByte`. A value the guest lacks
+				// matches only a value the host lacks.
+				if (
+					lastFile &&
+					(lastFile.dev !== identity.dev ||
+						lastFile.ino !== identity.ino ||
+						lastFile.birthtimeNs !== identity.birthtimeNs)
+				) {
+					reply("", 0);
+					return;
+				}
+				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
+				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
+				if (lead === 0 && size <= fromByte) {
+					reply("", size, undefined, identity);
+					return;
+				}
+				const want = lead + Math.min(size - fromByte, TRANSCRIPT_READ_CAP);
+				const buf = Buffer.allocUnsafe(want);
+				const { bytesRead } = await handle.read(buf, 0, want, fromByte - lead);
+				let slice = buf.subarray(0, bytesRead);
+				if (lead > 0) {
+					// No record ends there now: the transcript was rewritten, so the guest starts over.
+					if (slice[0] !== 0x0a) {
+						reply("", 0);
+						return;
+					}
+					slice = slice.subarray(1);
+				}
+				const reachedEof = fromByte + slice.byteLength >= size;
+				if (!reachedEof) {
+					// Trim to the last complete JSONL line so no line or UTF-8 char is split.
+					const lastNewline = slice.lastIndexOf(0x0a);
+					if (lastNewline < 0) {
+						reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+						return;
+					}
+					slice = slice.subarray(0, lastNewline + 1);
+				}
+				reply(slice.toString("utf-8"), reachedEof ? size : fromByte + slice.byteLength, undefined, identity);
 			} finally {
 				await handle.close();
 			}
-			let slice = buf.subarray(0, bytesRead);
-			const reachedEof = fromByte + bytesRead >= stat.size;
-			if (!reachedEof) {
-				// Trim to the last complete JSONL line so no line or UTF-8 char is split.
-				const lastNewline = slice.lastIndexOf(0x0a);
-				if (lastNewline < 0) {
-					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
-					return;
-				}
-				slice = slice.subarray(0, lastNewline + 1);
-			}
-			reply(slice.toString("utf-8"), reachedEof ? stat.size : fromByte + slice.byteLength);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));
@@ -1461,7 +1610,5 @@ export class CollabHost {
 
 	#updateStatusSegment(): void {
 		this.#ctx.statusLine.setCollabStatus({ role: "host", participantCount: this.#peers.size + 1 });
-		this.#ctx.statusLine.invalidate();
-		this.#ctx.ui.requestRender();
 	}
 }

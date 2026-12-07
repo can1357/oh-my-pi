@@ -10,7 +10,12 @@
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
-import { applyCodexResponsesLiteShape } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import {
+	applyCodexResponsesLiteShape,
+	moveCodexInstructionsToInput,
+	resolveCodexResponsesLite,
+	withCodexRoutingFieldsFirst,
+} from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type {
 	OpenAICodexCompactionBody,
 	OpenAICodexCompatibilityMetadata,
@@ -22,6 +27,7 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -63,12 +69,14 @@ const CONTEXTUAL_USER_PREFIXES = [
 	"<model_switch>",
 ];
 
-/** Token usage reported by the streamed V2 Responses completion. */
-export interface CompactionV2Usage {
+/** Token usage a Responses compaction request reported: the V1 `/responses/compact` body, or the V2 stream's completed response. */
+export interface ResponsesCompactionUsage {
 	inputTokens: number;
 	outputTokens: number;
 	totalTokens: number;
 	cachedInputTokens?: number;
+	/** Input tokens the request wrote to the prompt cache; part of `inputTokens`. */
+	cacheWriteTokens?: number;
 	reasoningOutputTokens?: number;
 }
 
@@ -88,7 +96,7 @@ export interface CompactionV2Response {
 	compactionItem: Record<string, unknown>;
 	replacementHistory: Array<Record<string, unknown>>;
 	usedTokens: number;
-	usage?: CompactionV2Usage;
+	usage?: ResponsesCompactionUsage;
 	retainedImageCount: number;
 }
 
@@ -131,7 +139,7 @@ export function shouldUseCompactionV2Streaming(
 }
 
 /** Effective compaction request adapter: the `remoteCompaction.api` override, else the model's own API. Always defined — `Model.api` is required. */
-function compactionV2Api(model: Model): Api {
+export function compactionV2Api(model: Model): Api {
 	return model.remoteCompaction?.api ?? model.api;
 }
 
@@ -198,39 +206,44 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 	return Math.min(V2_RETAINED_MESSAGE_TOKEN_BUDGET, Math.max(1, Math.floor(value)));
 }
 
-/** Build a V2 streaming compaction request from Responses-native history. */
+/**
+ * Whether compaction to `model` takes the Responses Lite shape. It follows the
+ * normal Codex turn, not the model's discovered `useResponsesLite` flag: the
+ * backend caches the two requests together only when their shapes match.
+ */
+export function compactionUsesResponsesLite(model: Model): boolean {
+	return model.api === "openai-codex-responses" && resolveCodexResponsesLite();
+}
+
+/**
+ * Build a V2 streaming compaction request from the body a normal turn sends
+ * for the same context, so the request shares that turn's cached prefix. The
+ * Codex compaction wire contract is applied on every adapter: top-level
+ * `instructions` become the tagged base-instructions item (measured to read the
+ * same cached prefix as top-level instructions on GPT Luna), and Responses Lite
+ * reshapes tools. The compaction trigger is appended at send time.
+ */
 export function buildCompactionV2Request(
 	model: Model,
-	input: unknown[],
-	instructions: string,
+	turnBody: OpenAICodexCompactionBody,
 	options?: {
-		tools?: unknown[];
-		reasoning?: { effort: string; summary: string };
 		sessionId?: string;
 		promptCacheKey?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
 ): CompactionV2Request {
-	const cacheOptions = { sessionId: options?.sessionId, promptCacheKey: options?.promptCacheKey };
-	const promptCacheKey = getOpenAIPromptCacheKey(cacheOptions);
-	const body: OpenAICodexCompactionBody = {
-		model: resolveCompactionV2Model(model),
-		input,
-		instructions,
-		stream: true,
-		store: false,
-		...(options?.reasoning || model.useResponsesLite
-			? {
-					reasoning: model.useResponsesLite ? { ...options?.reasoning, context: "all_turns" } : options?.reasoning,
-					include: ["reasoning.encrypted_content"],
-				}
-			: {}),
-		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
-		...(options?.tools && options.tools.length > 0 ? { tools: options.tools, tool_choice: "auto" } : {}),
-	};
-	if (model.useResponsesLite) {
+	const body: OpenAICodexCompactionBody = { ...turnBody };
+	if (compactionUsesResponsesLite(model)) {
+		const reasoning = isRecord(body.reasoning) ? body.reasoning : {};
+		body.reasoning = { ...reasoning, context: "all_turns" };
+		const include = Array.isArray(body.include) ? body.include : [];
+		body.include = include.includes("reasoning.encrypted_content")
+			? include
+			: [...include, "reasoning.encrypted_content"];
 		applyCodexResponsesLiteShape(body);
+	} else {
+		moveCodexInstructionsToInput(body);
 	}
 	return buildCompactionV2RequestFromBody(model, body, options);
 }
@@ -277,6 +290,7 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
@@ -381,7 +395,7 @@ async function attemptCompactionV2Streaming(
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
-			responsesLite: model.useResponsesLite,
+			responsesLite: compactionUsesResponsesLite(model),
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -393,7 +407,7 @@ async function attemptCompactionV2Streaming(
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
-		body: stringifyJson(body),
+		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
 		signal,
 	});
 
@@ -468,14 +482,13 @@ function buildCompactionV2Headers(
 		}
 		applyCodexResidencyHeader(headers, apiKey);
 		if (routingSessionId) {
-			headers[OPENAI_HEADERS.CONVERSATION_ID] = routingSessionId;
 			headers[OPENAI_HEADERS.SESSION_ID] = routingSessionId;
 			headers["x-client-request-id"] = routingSessionId;
 		}
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 		headers[OPENAI_HEADERS.CODEX_BETA_FEATURES] = OPENAI_HEADER_VALUES.REMOTE_COMPACTION_V2;
 		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.body.model, undefined);
-		if (model.useResponsesLite) {
+		if (compactionUsesResponsesLite(model)) {
 			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 		}
 	}
@@ -488,7 +501,7 @@ interface CompactionV2CollectionState {
 	outputItemCount: number;
 	compactionItems: Array<Record<string, unknown>>;
 	sawCompleted: boolean;
-	usage: CompactionV2Usage | undefined;
+	usage: ResponsesCompactionUsage | undefined;
 }
 
 function createCompactionV2CollectionState(): CompactionV2CollectionState {
@@ -630,7 +643,7 @@ function handleCompactionV2Event(
 
 	if (type === "response.completed" || type === "response.done") {
 		state.sawCompleted = true;
-		state.usage = parseCompactionV2Usage(event);
+		state.usage = parseResponsesCompactionUsage(isRecord(event.response) ? event.response.usage : undefined);
 		return;
 	}
 
@@ -647,10 +660,9 @@ function handleCompactionV2Event(
 	}
 }
 
-function parseCompactionV2Usage(event: Record<string, unknown>): CompactionV2Usage | undefined {
-	const response = isRecord(event.response) ? event.response : undefined;
-	const usage = response && isRecord(response.usage) ? response.usage : undefined;
-	if (!usage) return undefined;
+/** A Responses `usage` object; undefined when it is missing or lacks the token totals. */
+export function parseResponsesCompactionUsage(usage: unknown): ResponsesCompactionUsage | undefined {
+	if (!isRecord(usage)) return undefined;
 
 	const inputTokens = numberField(usage, "input_tokens");
 	const outputTokens = numberField(usage, "output_tokens");
@@ -660,12 +672,14 @@ function parseCompactionV2Usage(event: Record<string, unknown>): CompactionV2Usa
 	const inputDetails = isRecord(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
 	const outputDetails = isRecord(usage.output_tokens_details) ? usage.output_tokens_details : undefined;
 	const cachedInputTokens = inputDetails ? numberField(inputDetails, "cached_tokens") : undefined;
+	const cacheWriteTokens = inputDetails ? numberField(inputDetails, "cache_write_tokens") : undefined;
 	const reasoningOutputTokens = outputDetails ? numberField(outputDetails, "reasoning_tokens") : undefined;
 	return {
 		inputTokens,
 		outputTokens,
 		totalTokens,
 		...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+		...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
 		...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
 	};
 }

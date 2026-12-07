@@ -2,49 +2,54 @@ import { describe, expect, it } from "bun:test";
 import { extractReadableFromHtml } from "@oh-my-pi/pi-coding-agent/tools/browser";
 
 describe("browser readable extraction", () => {
-	it("extracts markdown content from article-style pages", async () => {
-		const html = `<!doctype html>
-			<html>
-				<head><title>Docs</title></head>
-				<body>
-					<article>
-						<h1>Responses API</h1>
-						<p>The Responses API stores output only when you opt in.</p>
-					</article>
-				</body>
-			</html>`;
-
-		const result = await extractReadableFromHtml(html, "https://example.com/docs", "markdown");
-
-		expect(result).not.toBeNull();
-		expect(result?.title).toBe("Docs");
-		expect(result?.markdown).toContain("Responses API");
-		expect(result?.markdown).toContain("stores output only when you opt in");
+	it.each([
+		["markdown", "article", "Docs", "Responses API", "Stores output only when you opt in."],
+		["text", "main data-pagefind-body", "Reference", "Apps SDK", "Build once, run in many places."],
+	] as const)("extracts %s from %s", async (format, tag, title, heading, body) => {
+		const html = `<!doctype html><title>${title}</title><nav>Navigation</nav><${tag}><h1>${heading}</h1><p>${body}</p></${tag.split(" ", 1)[0]}>`;
+		const result = await extractReadableFromHtml(html, "https://example.com/", format);
+		expect(result?.title).toBe(title);
+		expect(result?.[format]).toContain(heading);
+		expect(result?.[format]).toContain(body);
 	});
 
-	it("extracts docs-style main content", async () => {
-		const html = `<!doctype html>
-			<html>
-				<head><title>Reference</title></head>
-				<body>
-					<div class="app-shell">
-						<nav>Navigation</nav>
-						<main data-pagefind-body>
-							<section>
-								<h1>Apps SDK</h1>
-								<p>Build once, run in many places.</p>
-							</section>
-						</main>
-					</div>
-				</body>
-			</html>`;
+	const signInPage = (bodyAttributes = "") =>
+		`<!doctype html><html><head><title>Sign in</title></head><body${bodyAttributes}><h1>Sign in</h1><form style="--display: none"><label>Email <input name="email"></label><label>Password <input type="password"></label><p hidden>Wrong password.</p><div style="color: red; display: none !important">Locked.</div><details><summary>Trouble?</summary>Reset it.</details><iframe>Fallback warning</iframe><button>Sign in</button></form><script type="application/json">{"state":"ready"}</script></body></html>`;
 
-		const result = await extractReadableFromHtml(html, "https://developers.openai.com/apps-sdk/reference", "text");
+	it.each([
+		["text", "Sign in\n\nEmail Password\n\nTrouble?\n\nSign in"],
+		["markdown", "# Sign in\n\nEmail Password\n\n**Trouble?**\n\nSign in"],
+	] as const)("falls back to the shown page %s when Readability finds no article", async (format, expected) => {
+		const result = await extractReadableFromHtml(signInPage(), "https://example.com/login", format);
+		expect(result?.title).toBe("Sign in");
+		expect(result?.[format]).toBe(expected);
+	});
 
-		expect(result).not.toBeNull();
-		expect(result?.title).toBe("Reference");
-		expect(result?.text).toContain("Apps SDK");
-		expect(result?.text).toContain("Build once, run in many places");
+	it("finds no content when Readability finds no article in a hidden body", async () => {
+		expect(await extractReadableFromHtml(signInPage(" hidden"), "https://example.com/login", "text")).toBeNull();
+	});
+
+	const hiddenParts = `<details><summary>More</summary><p>Closed details body.</p></details><div hidden>Hidden attribute.</div><div style="color: red; display: none !important">Display none.</div><div style="visibility:hidden">Visibility hidden.</div><div aria-hidden="true">Aria hidden.</div>`;
+	const prose = (n: number) =>
+		`<p>Paragraph ${n} explains the fare rules in enough words that Readability scores this block as article prose rather than page chrome.</p>`;
+	const hiddenLeaks = ["Closed details body", "Hidden attribute", "Display none", "Visibility hidden", "Aria hidden"];
+
+	it.each([
+		["article", `<article><h1>Fares</h1>${prose(1)}${prose(2)}${hiddenParts}${prose(3)}</article>`, {}],
+		["selector", `<main><h1>Fares</h1><p>Shown.</p>${hiddenParts}<p>Paragraph 3.</p></main>`, { selector: "main" }],
+	] as const)("drops hidden content from %s text as from its markdown", async (_path, body, options) => {
+		const html = `<!doctype html><html><head><title>Fares</title></head><body>${body}</body></html>`;
+		for (const format of ["text", "markdown"] as const) {
+			const content = (await extractReadableFromHtml(html, "https://example.com/", format, options))?.[format];
+			expect(content).toContain("More");
+			expect(content).toContain("Paragraph 3");
+			for (const leak of hiddenLeaks) expect(content).not.toContain(leak);
+		}
+	});
+
+	it.each(["text", "markdown"] as const)("finds no %s in a selection holding only hidden content", async format => {
+		const html = `<main><p>Shown.</p><section id="panel">${hiddenParts.replace("<summary>More</summary>", "")}</section></main>`;
+		expect(await extractReadableFromHtml(html, "https://example.com/", format, { selector: "#panel" })).toBeNull();
 	});
 
 	it("scopes extraction to a selector", async () => {

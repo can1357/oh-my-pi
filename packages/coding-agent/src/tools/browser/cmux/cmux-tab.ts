@@ -1,12 +1,9 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
-import { readImageHeaderDimensions, resizeImage } from "../../../utils/image-resize";
+import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
 import { throwIfAborted } from "../../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tool-errors";
 import {
 	type BrowserCaptureResult,
 	type BrowserConsoleEntry,
@@ -14,6 +11,8 @@ import {
 	type BrowserErrorEntry,
 	type BrowserErrorOptions,
 	CMUX_CONSOLE_CAPTURE_SCRIPT,
+	consoleCaptureResult,
+	errorCaptureResult,
 } from "../console-capture";
 import {
 	type BrowserA11yOptions,
@@ -22,7 +21,12 @@ import {
 	formatA11ySummary,
 	normalizeA11yResult,
 } from "../a11y/audit";
-import type { BrowserEmulateOptions, ClipboardActionResult, ClipboardReadResult } from "../emulation";
+import {
+	type BrowserEmulateOptions,
+	type ClipboardActionResult,
+	type ClipboardReadResult,
+	validateEmulateOptions,
+} from "../emulation";
 import {
 	type AriaSnapshotOptions,
 	type AriaSnapshotPayload,
@@ -48,9 +52,21 @@ import type {
 	NetworkRouteDescription,
 	NetworkRouteOptions,
 } from "../network";
-import { urlMatcher } from "../network";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
-import { assertTabPressArgs } from "../tab-arguments";
+import { matchesRequest, normalizeLimit, redactCredentialHeaders, urlMatcher } from "../network";
+import { extractReadableFromHtml, type ReadableFormat } from "../readable";
+import { FORM_SUMMARY_SOURCE, type FormSummary } from "../forms";
+import { normalizeSelectOptions, type SelectOptionInput, type SelectResult } from "../select-options";
+import { readStorageInPage } from "../storage-state";
+import {
+	type ExtractOptions,
+	extractArgs,
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	pressArgs,
+	scrollArgs,
+	scrollDeltas,
+} from "../tab-arguments";
 import { readFilePayloads } from "../upload-files";
 import type { VitalsOptions, VitalsResult } from "../react/vitals";
 import type { RecordingOptions, RecordingStartResult, RecordingStatus, RecordingStopResult } from "../recording";
@@ -70,13 +86,13 @@ import {
 	postProcessAriaSnapshot,
 } from "../snapshot-plus";
 import {
-	createPngDiff,
+	emitScreenshotDiff,
 	type DiffScreenshotOptions,
 	type DiffScreenshotResult,
 	emitScreenshot,
 	type PdfOptions,
 	type ScreenshotOptions,
-	screenshotThreshold,
+	validateScreenshotOptions,
 } from "../screenshot";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { PointerSpace } from "../pointer-space";
@@ -517,9 +533,10 @@ export class CmuxTab implements InProcessRunTab {
 		};
 	}
 
-	async emulate(options: BrowserEmulateOptions = {}): Promise<BrowserEmulateOptions> {
+	async emulate(input: unknown = {}): Promise<BrowserEmulateOptions> {
+		const options = validateEmulateOptions(input);
 		for (const key in options) {
-			if (key !== "viewport") {
+			if (key !== "viewport" || options.viewport?.isMobile || options.viewport?.hasTouch) {
 				throw new ToolError(`tab.emulate() option ${JSON.stringify(key)} is not supported on the cmux backend`);
 			}
 		}
@@ -536,6 +553,14 @@ export class CmuxTab implements InProcessRunTab {
 
 	async devices(): Promise<string[]> {
 		throw new ToolError("tab.devices() is not supported on the cmux backend");
+	}
+
+	async pageDialogs(): Promise<never> {
+		throw new ToolError("tab.pageDialogs() is not supported on the cmux backend");
+	}
+
+	onDialog(_listener: unknown): never {
+		throw new ToolError("tab.onDialog() is not supported on the cmux backend");
 	}
 
 	async clipboardRead(): Promise<ClipboardReadResult> {
@@ -587,8 +612,8 @@ export class CmuxTab implements InProcessRunTab {
 		this.#runContext = context;
 	}
 
-	clearRunContext(): void {
-		this.#runContext = undefined;
+	clearRunContext(context: InProcessRunContext): void {
+		if (this.#runContext === context) this.#runContext = undefined;
 	}
 
 	async a11y(options: BrowserA11yOptions = {}): Promise<BrowserA11yResult> {
@@ -685,20 +710,10 @@ export class CmuxTab implements InProcessRunTab {
 		if (kind !== "local" && kind !== "session") {
 			throw new ToolError('Storage kind must be "local" or "session"');
 		}
-		return await this.evaluate(
-			(area, key) => {
-				const store = area === "local" ? localStorage : sessionStorage;
-				if (key !== undefined) return store.getItem(key);
-				const result: Record<string, string> = {};
-				for (let index = 0; index < store.length; index++) {
-					const name = store.key(index);
-					if (name !== null) result[name] = store.getItem(name) ?? "";
-				}
-				return result;
-			},
-			kind,
-			options.key,
-		);
+		return await this.evaluate(readStorageInPage, kind, options.key ?? null, {
+			pageBindings: true,
+			keyProvided: options.key !== undefined,
+		});
 	}
 
 	async setStorage(
@@ -847,7 +862,13 @@ export class CmuxTab implements InProcessRunTab {
 		return observation;
 	}
 
-	async ariaSnapshot(selector?: string, opts?: AriaSnapshotOptions): Promise<string | AriaSnapshotDiffResult> {
+	async ariaSnapshot(
+		selectorArg?: string | AriaSnapshotOptions,
+		optsArg?: AriaSnapshotOptions,
+	): Promise<string | AriaSnapshotDiffResult> {
+		const split = optionalSelectorArgs(selectorArg, optsArg);
+		const selector = split.selector as string | undefined;
+		const opts = split.opts;
 		const timeoutMs = Math.min(this.#runContext?.timeoutMs ?? 30_000, 30_000);
 		const result = (await this.#request(
 			"browser.eval",
@@ -863,7 +884,12 @@ export class CmuxTab implements InProcessRunTab {
 		return diffAriaSnapshot(this.#ariaSnapshotBaselines, key, this.#lastUrl, snapshot);
 	}
 
-	async ref(id: string): Promise<CmuxElementHandle> {
+	/** Handle for ARIA snapshot ref `eN`; its methods work before it is awaited. */
+	ref(id: string): PendingElement<CmuxElementHandle> {
+		return pendingElement(this.#ref(id));
+	}
+
+	async #ref(id: string): Promise<CmuxElementHandle> {
 		const refId = /^e\d+$/.test(id.trim()) ? id.trim() : id.trim().replace(/^(?:aria-ref=|aria-ref\/|ariaref\/)/, "");
 		const selector = `aria-ref=${refId}`;
 		const timeoutMs = this.#runContext?.timeoutMs ?? 30_000;
@@ -871,7 +897,10 @@ export class CmuxTab implements InProcessRunTab {
 		return new CmuxElementHandle(this, selector);
 	}
 
-	async click(selector: string, options?: { button?: string; count?: number }): Promise<void> {
+	async click(
+		selector: string,
+		options?: { button?: string; count?: number; waitUnobscured?: number },
+	): Promise<void> {
 		const quoted = JSON.stringify(selector);
 		refuseUnpressableClick(`tab.click(${quoted}, `, `tab.dblclick(${quoted})`, options);
 		await this.#selectorAction(selector, "click");
@@ -978,7 +1007,8 @@ export class CmuxTab implements InProcessRunTab {
 		})()`);
 	}
 
-	async wheel(deltaX: number, deltaY: number): Promise<void> {
+	async wheel(dx: unknown, dy?: unknown): Promise<void> {
+		const { deltaX, deltaY } = scrollDeltas("tab.wheel()", dx, dy);
 		await this.#request("browser.scroll", { dx: deltaX, dy: deltaY });
 	}
 
@@ -1001,15 +1031,16 @@ export class CmuxTab implements InProcessRunTab {
 		await this.#selectorAction(selector, "fill", { value });
 	}
 
-	async press(key: string, opts?: { selector?: string }): Promise<void> {
-		assertTabPressArgs(key, opts);
+	async press(keyArg: string, optsArg?: { selector?: string } | string): Promise<void> {
+		const { key, opts } = pressArgs(keyArg, optsArg);
 		if (opts?.selector) {
 			await this.focus(opts.selector);
 		}
 		await this.#request("browser.press", { key });
 	}
 
-	async scroll(dx: number, dy: number, opts?: { selector?: string }): Promise<void> {
+	async scroll(dxArg: unknown, dyArg?: unknown, scrollOpts?: { selector?: string }): Promise<void> {
+		const { dx, dy, opts } = scrollArgs(dxArg, dyArg, scrollOpts);
 		if (opts?.selector) {
 			await this.#selectorAction(opts.selector, "scroll", { dx, dy });
 			return;
@@ -1047,11 +1078,20 @@ export class CmuxTab implements InProcessRunTab {
 		await this.#selectorAction(selector, "scrollIntoView");
 	}
 
-	async select(selector: string, ...values: string[]): Promise<string[]> {
-		return await this.#selectorAction<string[]>(selector, "select", { values });
+	async select(selector: string, ...values: SelectOptionInput[]): Promise<SelectResult> {
+		const choices = normalizeSelectOptions(values, { coercePrimitives: true });
+		return await this.#selectorAction<SelectResult>(selector, "select", { values: choices });
 	}
 
-	async extract(format: ReadableFormat = "markdown", opts?: ReadableExtractOptions): Promise<string> {
+	/** Summarize the form `selector` names or sits in, that element's controls, or every form; see {@link FORM_SUMMARY_SOURCE}. */
+	async form(selector?: string): Promise<FormSummary | FormSummary[] | null> {
+		if (selector === undefined) return await this.evaluate<FormSummary[], []>(`(${FORM_SUMMARY_SOURCE})(null)`);
+		if ((await this.count(selector)) === 0) return null;
+		return await this.evaluateOnSelector<FormSummary>(selector, FORM_SUMMARY_SOURCE, []);
+	}
+
+	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		const result = (await this.#request("browser.snapshot", { interactive: false })) as CmuxSnapshotResult;
 		const html = typeof result.page?.html === "string" ? result.page.html : "";
 		const url =
@@ -1071,12 +1111,13 @@ export class CmuxTab implements InProcessRunTab {
 
 	async screenshot(opts: ScreenshotOptions = {}): Promise<string> {
 		const context = this.#requireRunContext("tab.screenshot()");
+		validateScreenshotOptions(opts);
 		if (opts.annotate) throw new ToolError("tab.screenshot({ annotate: true }) is not supported on the cmux backend");
 		if (opts.ifChanged || opts.threshold !== undefined) {
 			throw new ToolError("tab.screenshot() change detection is not supported on the cmux backend");
 		}
-		if (opts.format === "jpeg" || opts.quality !== undefined) {
-			throw new ToolError("tab.screenshot() JPEG encoding is not supported on the cmux backend");
+		if ((opts.format !== undefined && opts.format !== "png") || opts.quality !== undefined) {
+			throw new ToolError("tab.screenshot() JPEG/WebP encoding is not supported on the cmux backend");
 		}
 		// The cmux daemon's `browser.screenshot` captures the surface viewport
 		// only — it has no element-clip or full-page mode, and Bun.Image cannot
@@ -1114,6 +1155,7 @@ export class CmuxTab implements InProcessRunTab {
 				mimeType: "image/png",
 				area: "viewport",
 				scale: cssWidth && pixelWidth ? pixelWidth / cssWidth : undefined,
+				path: opts.path === undefined ? undefined : resolveToCwd(opts.path, context.session.cwd),
 				silent: opts.silent,
 				notes: captureNotes.length > 0 ? [`[cmux surface: ${captureNotes.join("; ")}]`] : undefined,
 			},
@@ -1129,40 +1171,10 @@ export class CmuxTab implements InProcessRunTab {
 
 	async diffScreenshot(baselinePath: string, opts: DiffScreenshotOptions = {}): Promise<DiffScreenshotResult> {
 		const context = this.#requireRunContext("tab.diffScreenshot()");
-		const absoluteBaseline = resolveToCwd(baselinePath, context.session.cwd);
-		const baseline = await untilAborted(context.signal, () => fs.promises.readFile(absoluteBaseline));
-		const capture = await this.#captureScreenshotPng(context.timeoutMs);
-		const diff = createPngDiff(baseline, Buffer.from(capture.png_base64, "base64"));
-		const threshold = screenshotThreshold(opts.threshold);
-		const changed = diff.pixelChangeRatio > threshold;
-		const diffPath = opts.output
-			? resolveToCwd(opts.output, context.session.cwd)
-			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
-		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
-		await Bun.write(diffPath, diff.png);
-		const resized = await resizeImage(
-			{ type: "image", data: diff.png.toString("base64"), mimeType: "image/png" },
-			{
-				maxWidth: 1024,
-				maxHeight: 1024,
-				maxBytes: 150 * 1024,
-				jpegQuality: 70,
-				excludeWebP: context.session.excludeWebP,
-			},
-		);
-		context.screenshots.push({
-			dest: diffPath,
-			mimeType: "image/png",
-			bytes: diff.png.length,
-			width: resized.width,
-			height: resized.height,
+		return await emitScreenshotDiff(baselinePath, opts, context, async () => {
+			const capture = await this.#captureScreenshotPng(context.timeoutMs);
+			return Buffer.from(capture.png_base64, "base64");
 		});
-		context.output.push({
-			type: "text",
-			text: `Screenshot diff: ${diff.pixelChangeRatio.toFixed(6)} changed-pixel ratio (${changed ? "changed" : "unchanged"}); saved to ${diffPath}`,
-		});
-		context.output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-		return { pixelChangeRatio: diff.pixelChangeRatio, changed, diffPath };
 	}
 
 	async pdf(_opts: PdfOptions = {}): Promise<string> {
@@ -1224,6 +1236,11 @@ export class CmuxTab implements InProcessRunTab {
 		throw new ToolError("tab.waitForDownload() is not supported on the cmux backend");
 	}
 
+	/** Saving a response body from the page needs Chromium's page protocol. */
+	async fetchFile(_url: string, _opts?: { timeout?: number; dir?: string; filename?: string }): Promise<never> {
+		throw new ToolError("tab.fetchFile() is not supported on the cmux backend");
+	}
+
 	/** Download history requires the Chromium browser CDP domain. */
 	async downloads(): Promise<Array<{ path: string; suggestedFilename: string; url: string; bytes: number }>> {
 		throw new ToolError("tab.downloads() is not supported on the cmux backend");
@@ -1243,16 +1260,13 @@ export class CmuxTab implements InProcessRunTab {
 
 	async requests(options: NetworkRequestsOptions = {}): Promise<NetworkRequestRecord[]> {
 		await this.#installResponseObserver();
-		let records = (await this.#responseRecordsAfter(0)).filter(record => cmuxRequestMatches(record, options));
-		if (options.limit !== undefined) {
-			if (!Number.isInteger(options.limit) || options.limit < 0) {
-				throw new ToolError("tab.requests() limit must be a non-negative integer");
-			}
-			records = records.slice(-options.limit);
-		}
-		const result = records.map(cmuxRequestRecord);
+		const limit = normalizeLimit(options.limit);
+		let records = (await this.#responseRecordsAfter(0))
+			.map(cmuxRequestRecord)
+			.filter(record => matchesRequest(record, options));
+		if (limit !== undefined) records = records.slice(-limit);
 		if (options.clear) await this.clearRequests();
-		return result;
+		return records;
 	}
 
 	async request(id: string | number): Promise<NetworkRequestDetail> {
@@ -1364,19 +1378,11 @@ export class CmuxTab implements InProcessRunTab {
 	}
 
 	async console(options: BrowserConsoleOptions = {}): Promise<BrowserCaptureResult<BrowserConsoleEntry>> {
-		const result = await this.#readCmuxCapture("console", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserConsoleEntry => entry.type === "console"),
-		};
+		return consoleCaptureResult(await this.#readCmuxCapture("console", options));
 	}
 
 	async errors(options: BrowserErrorOptions = {}): Promise<BrowserCaptureResult<BrowserErrorEntry>> {
-		const result = await this.#readCmuxCapture("errors", options);
-		return {
-			...result,
-			entries: result.entries.filter((entry): entry is BrowserErrorEntry => entry.type !== "console"),
-		};
+		return errorCaptureResult(await this.#readCmuxCapture("errors", options));
 	}
 
 	async clearConsole(): Promise<void> {
@@ -1590,7 +1596,8 @@ export class CmuxTab implements InProcessRunTab {
 		);
 	}
 
-	async uploadFile(selector: string, ...filePaths: string[]): Promise<void> {
+	async uploadFile(selector: string, ...paths: Array<string | string[]>): Promise<void> {
+		const filePaths = paths.flat();
 		if (!filePaths.length) throw new ToolError("tab.uploadFile() requires at least one file path");
 		const cwd = this.#requireRunContext("tab.uploadFile()").session.cwd;
 		const files = await readFilePayloads(filePaths.map(filePath => resolveToCwd(filePath, cwd)));
@@ -1623,10 +1630,21 @@ export class CmuxTab implements InProcessRunTab {
 		throw new ToolError(`tab.waitForResponse() timed out after ${timeoutMs}ms`);
 	}
 
-	async id(id: number): Promise<CmuxElementHandle> {
+	/** Handle for observation id `id`; its methods work before it is awaited. */
+	id(id: number): PendingElement<CmuxElementHandle> {
+		return pendingElement(this.#id(id));
+	}
+
+	async #id(id: number): Promise<CmuxElementHandle> {
 		const ref = this.#elementRefs.get(id)?.ref ?? `@e${id}`;
 		await this.#waitForSelector(ref, this.#runContext?.timeoutMs ?? 30_000);
 		return new CmuxElementHandle(this, ref);
+	}
+
+	/** Drop the tab's runtime (a run abandoned mid-flight, or the tab closing); the next run gets a fresh one. */
+	discardRuntime(): void {
+		this.#runtime?.dispose();
+		this.#runtime = undefined;
 	}
 
 	ensureRuntime(session: SessionSnapshot): JsRuntime {
@@ -1933,18 +1951,19 @@ export class CmuxTab implements InProcessRunTab {
 					return true;
 				}
 				case "select": {
-					const values = Array.isArray(args.values) ? args.values.map(String) : [String(args.value || "")];
+					const values = args.values;
 					if (element.tagName !== "SELECT") throw new Error("tab.select() requires a <select> element");
-					// An exact value wins over a visible label.
 					const options = Array.from(element.options);
 					const wanted = [];
 					const missing = [];
-					for (const value of values) {
-						const option =
-							options.find(candidate => candidate.value === value) ||
-							options.find(candidate => candidate.label === value || candidate.text.replace(/\\s+/g, " ").trim() === value);
+					for (const choice of values) {
+						const option = choice.kind === "index"
+							? options[choice.value]
+							: (choice.kind !== "label" && options.find(candidate => candidate.value === choice.value)) ||
+								(choice.kind !== "value" && options.find(candidate =>
+									candidate.label === choice.value || candidate.text.replace(/\\s+/g, " ").trim() === choice.value));
 						if (option) wanted.push(option);
-						else missing.push(value);
+						else missing.push(choice.kind === "string" ? choice.value : { [choice.kind]: choice.value });
 					}
 					// A value that matches nothing leaves the select untouched rather than committing its default option.
 					if (missing.length > 0) throw new Error("No <select> option matches " + missing.map(value => JSON.stringify(value)).join(", "));
@@ -1953,7 +1972,10 @@ export class CmuxTab implements InProcessRunTab {
 					else element.selectedIndex = wanted[0].index;
 					inputEvent(element);
 					// The handlers may have reset the choice or replaced the options.
-					return Array.from(element.options).filter(option => option.selected).map(option => option.value);
+					const chosen = Array.from(element.options)
+						.filter(option => option.selected)
+						.map(option => ({ value: option.value, label: option.label, index: option.index }));
+					return element.multiple ? chosen : (chosen[0] ?? null);
 				}
 				case "uploadFile": {
 					const transfer = new DataTransfer();
@@ -2101,13 +2123,16 @@ export class CmuxTab implements InProcessRunTab {
 			if (prefix === "role") {
 				const roleMatch = /^\s*([^\s[]+)/.exec(value);
 				const nameMatch = /\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+))(?:\s+(exact))?\s*\]/i.exec(value);
+				// `[name="Save exact"]` reads " exact" inside the quotes as the flag, as `[name="Save" exact]` does.
+				const quoted = nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3];
+				const flagInQuotes = quoted !== undefined && /\s+exact$/i.test(quoted);
 				return {
 					kind: "role",
 					value,
 					raw,
 					role: roleMatch?.[1] ?? "",
-					name: nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3],
-					exact: nameMatch?.[4]?.toLowerCase() === "exact",
+					name: flagInQuotes ? quoted.replace(/\s+exact$/i, "") : quoted,
+					exact: flagInQuotes || nameMatch?.[4]?.toLowerCase() === "exact",
 				};
 			}
 			if (
@@ -2205,8 +2230,11 @@ class CmuxResponse {
 function refuseUnpressableClick(
 	call: string,
 	dblclick: string,
-	options: { button?: string; count?: number } | undefined,
+	options: { button?: string; count?: number; waitUnobscured?: number } | undefined,
 ): void {
+	if (options?.waitUnobscured !== undefined) {
+		throw new ToolError(`${call}{ waitUnobscured }) is not supported in a cmux browser`);
+	}
 	if (options?.button !== undefined && options.button !== "left") {
 		throw new ToolError(
 			`${call}{ button: ${JSON.stringify(options.button)} }) is not supported in a cmux browser, which only left-clicks elements`,
@@ -2228,7 +2256,7 @@ class CmuxElementHandle {
 		this.#selector = selector;
 	}
 
-	async click(options?: { button?: string; count?: number }): Promise<void> {
+	async click(options?: { button?: string; count?: number; waitUnobscured?: number }): Promise<void> {
 		refuseUnpressableClick("handle.click(", "handle.dblclick()", options);
 		await this.#tab.click(this.#selector);
 	}
@@ -2259,6 +2287,10 @@ class CmuxElementHandle {
 
 	async press(key: string): Promise<void> {
 		await this.#tab.press(key, { selector: this.#selector });
+	}
+
+	async select(...values: SelectOptionInput[]): Promise<SelectResult> {
+		return await this.#tab.select(this.#selector, ...values);
 	}
 
 	async focus(): Promise<void> {
@@ -2485,35 +2517,6 @@ function cmuxHeader(headers: Record<string, string>, name: string): string | und
 	return undefined;
 }
 
-function cmuxRequestMatches(record: CmuxResponseRecord, options: NetworkRequestsOptions): boolean {
-	if (options.filter !== undefined) {
-		if (typeof options.filter === "string") {
-			if (!record.url.includes(options.filter)) return false;
-		} else {
-			options.filter.lastIndex = 0;
-			if (!options.filter.test(record.url)) return false;
-		}
-	}
-	const types = options.type === undefined ? undefined : Array.isArray(options.type) ? options.type : [options.type];
-	if (types && !types.includes(record.resourceType)) return false;
-	const methods =
-		options.method === undefined ? undefined : Array.isArray(options.method) ? options.method : [options.method];
-	if (methods && !methods.some(method => method.toUpperCase() === record.method)) return false;
-	if (options.status !== undefined && !cmuxStatusMatches(record.status, options.status)) return false;
-	if (options.since !== undefined && record.ts < options.since) return false;
-	return true;
-}
-
-function cmuxStatusMatches(status: number, filter: number | string): boolean {
-	if (typeof filter === "number") return status === filter;
-	const statusClass = /^(\d)xx$/i.exec(filter);
-	if (statusClass) return Math.floor(status / 100) === Number(statusClass[1]);
-	const range = /^(\d{3})-(\d{3})$/.exec(filter);
-	if (range) return status >= Number(range[1]) && status <= Number(range[2]);
-	if (/^\d{3}$/.test(filter)) return status === Number(filter);
-	throw new ToolError(`Invalid tab.requests() status filter ${JSON.stringify(filter)}`);
-}
-
 function cmuxRequestRecord(record: CmuxResponseRecord): NetworkRequestRecord {
 	return {
 		id: `request-${record.id}`,
@@ -2525,8 +2528,8 @@ function cmuxRequestRecord(record: CmuxResponseRecord): NetworkRequestRecord {
 		status: record.status,
 		ok: record.status >= 200 && record.status < 300,
 		durationMs: record.durationMs,
-		requestHeaders: { ...record.requestHeaders },
-		responseHeaders: { ...record.headers },
+		requestHeaders: redactCredentialHeaders(record.requestHeaders),
+		responseHeaders: redactCredentialHeaders(record.headers),
 		sizes: { requestBody: 0, responseBody: Buffer.byteLength(record.body) },
 	};
 }

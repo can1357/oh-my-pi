@@ -1,4 +1,9 @@
-import type { TerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
+import {
+	classifyMultiplexer,
+	type Env,
+	isHerdrDesktopTerminal,
+	type MultiplexerId,
+} from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { terminalLaunchCapabilities } from "./providers";
 import type {
 	TerminalLaunchMultiplexer,
@@ -8,7 +13,7 @@ import type {
 } from "./types";
 import { validateRequest } from "./validate";
 
-function isSupportedMultiplexer(multiplexer: TerminalMultiplexer): multiplexer is TerminalLaunchMultiplexer {
+function isSupportedMultiplexer(multiplexer: MultiplexerId): multiplexer is TerminalLaunchMultiplexer {
 	return terminalLaunchCapabilities[multiplexer].supported;
 }
 
@@ -21,9 +26,21 @@ function supportedProvidersMessage(placement: TerminalLaunchPlacement): string {
 		: `No supported ${placement} launch providers are configured.`;
 }
 
+/**
+ * The multiplexer that places terminal launches from `env`: the classified one (pass it when
+ * already known), else Herdr in a Herdr desktop (herdr-core) terminal, which renders as a direct
+ * terminal but launches through `hc`.
+ */
+export function detectTerminalLaunchMultiplexer(
+	env: Env,
+	classified: MultiplexerId | null = classifyMultiplexer(env),
+): MultiplexerId | null {
+	return classified ?? (isHerdrDesktopTerminal(env) ? "herdr" : null);
+}
+
 /** Resolve the provider's support and user-facing placement metadata. */
 export function getTerminalLaunchPlacement(
-	multiplexer: TerminalMultiplexer | null,
+	multiplexer: MultiplexerId | null,
 	placement: TerminalLaunchPlacement,
 ): { error: string } | TerminalLaunchPlacementInfo {
 	if (multiplexer === null) {
@@ -56,7 +73,7 @@ export function getTerminalLaunchPlacement(
 
 /** Build a provider-default request after checking the canonical provider and placement capabilities. */
 export function createDefaultTerminalLaunchRequest(
-	multiplexer: TerminalMultiplexer | null,
+	multiplexer: MultiplexerId | null,
 	placement: TerminalLaunchPlacement,
 	command: readonly string[],
 	cwd: string,

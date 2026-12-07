@@ -1,5 +1,10 @@
 import { type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, toError } from "@oh-my-pi/pi-utils";
+
+/** Rejection message for a queued entry whose dispatcher's `isStale` dropped it. */
+export function yieldQueueStaleMessage(kind: string): string {
+	return `Yield queue entry became stale: ${kind}`;
+}
 
 export interface YieldDispatcher<P> {
 	/** Drop entries already delivered through another path. Called per-entry at flush time. */
@@ -36,8 +41,17 @@ interface BuiltMessage {
 	entries: StoredEntry[];
 }
 
-function formatError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+interface Settlement {
+	commit(): void;
+	discard(error: Error): void;
+}
+
+/**
+ * Messages {@link YieldQueue.takeIdle} built for a turn about to start. The agent loop settles
+ * their entries as it commits the messages; `commit` and `discard` settle them when no loop does.
+ */
+export interface IdleDelivery extends Settlement {
+	readonly messages: AgentMessage[];
 }
 
 export class YieldQueue {
@@ -135,45 +149,60 @@ export class YieldQueue {
 	async flush(mode: YieldFlushMode): Promise<void> {
 		if (mode === "idle") {
 			this.#idleFlushPending = false;
+			const delivery = this.takeIdle();
+			if (delivery.messages.length === 0) return;
+			try {
+				await this.#options.injectIdle(delivery.messages);
+				delivery.commit();
+			} catch (error) {
+				delivery.discard(toError(error));
+				logger.warn("Yield queue idle dispatch failed", { error: errorMessage(error) });
+			}
+			return;
 		}
-		const idleMessages: BuiltMessage[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (mode === "idle" && dispatcher.skipIdleFlush) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			const built = this.#build(kind, dispatcher, entries);
 			if (!built) continue;
-			if (mode === "streaming") {
-				try {
-					if (!this.#options.injectStreaming) throw new Error("Streaming injection is unavailable");
-					this.#options.injectStreaming(built.message);
-					this.#resolveEntries(built.entries);
-				} catch (error) {
-					const dispatchError = toError(error);
-					this.#rejectEntries(built.entries, dispatchError);
-					logger.warn("Yield queue streaming dispatch failed", { kind, error: formatError(error) });
-				}
-			} else {
-				idleMessages.push(built);
-			}
-		}
-		if (mode === "idle" && idleMessages.length > 0) {
-			for (const item of idleMessages) this.#attachEntrySettlement(item);
 			try {
-				await this.#options.injectIdle(idleMessages.map(item => item.message));
-				for (const item of idleMessages) {
-					(item.message as AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void })[ASIDE_MESSAGE_COMMIT]?.();
-				}
+				if (!this.#options.injectStreaming) throw new Error("Streaming injection is unavailable");
+				this.#options.injectStreaming(built.message);
+				this.#resolveEntries(built.entries);
 			} catch (error) {
 				const dispatchError = toError(error);
-				for (const item of idleMessages) {
-					(item.message as AgentMessage & { [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void })[
-						ASIDE_MESSAGE_DISCARD
-					]?.(dispatchError);
-				}
-				logger.warn("Yield queue idle dispatch failed", { error: formatError(error) });
+				this.#rejectEntries(built.entries, dispatchError);
+				logger.warn("Yield queue streaming dispatch failed", { kind, error: errorMessage(error) });
 			}
 		}
+	}
+
+	/**
+	 * Removes and builds every entry an idle flush would deliver, for a turn about to start:
+	 * the idle flush's own, or another path's (an IRC wake) that takes them along. Leaves the
+	 * idle-flush latch to the scheduled flush.
+	 */
+	takeIdle(): IdleDelivery {
+		const messages: AgentMessage[] = [];
+		const settlements: Settlement[] = [];
+		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (dispatcher.skipIdleFlush) continue;
+			const entries = this.#drain(kind);
+			if (entries.length === 0) continue;
+			const built = this.#build(kind, dispatcher, entries);
+			if (!built) continue;
+			messages.push(built.message);
+			settlements.push(this.#attachEntrySettlement(built));
+		}
+		return {
+			messages,
+			commit: () => {
+				for (const settlement of settlements) settlement.commit();
+			},
+			discard: error => {
+				for (const settlement of settlements) settlement.discard(error);
+			},
+		};
 	}
 
 	/**
@@ -229,7 +258,7 @@ export class YieldQueue {
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
-			logger.warn("Yield queue idle flush scheduling failed", { error: formatError(error) });
+			logger.warn("Yield queue idle flush scheduling failed", { error: errorMessage(error) });
 		}
 	}
 
@@ -250,11 +279,11 @@ export class YieldQueue {
 				} catch (error) {
 					const staleError = toError(error);
 					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: formatError(error) });
+					logger.warn("Yield queue stale check failed", { kind, error: errorMessage(error) });
 					continue;
 				}
 				if (stale) {
-					entry.reject?.(new Error(`Yield queue entry became stale: ${kind}`));
+					entry.reject?.(new Error(yieldQueueStaleMessage(kind)));
 					continue;
 				}
 			}
@@ -271,31 +300,44 @@ export class YieldQueue {
 		} catch (error) {
 			const buildError = toError(error);
 			this.#rejectEntries(survivors, buildError);
-			logger.warn("Yield queue build failed", { kind, error: formatError(error) });
+			logger.warn("Yield queue build failed", { kind, error: errorMessage(error) });
 			return null;
 		}
 	}
 
-	#attachEntrySettlement(built: BuiltMessage): void {
-		let settled = false;
-		Object.defineProperties(built.message, {
-			[ASIDE_MESSAGE_COMMIT]: {
-				configurable: true,
-				value: () => {
-					if (settled) return;
-					settled = true;
-					this.#resolveEntries(built.entries);
-				},
+	#attachEntrySettlement(built: BuiltMessage): Settlement {
+		const { message } = built;
+		// The message stays in the agent's context for the session's life, and an idle flush holds
+		// `built` until the whole turn its injection started has ended. Once the message settles, the
+		// message, `built` and these hooks must no longer reach the entries: an entry's value can hold
+		// a finished job and everything that job references.
+		let pending: StoredEntry[] | undefined = built.entries;
+		const settle = (): StoredEntry[] | undefined => {
+			const entries = pending;
+			// Settled already. A saved hook called again must leave alone the hooks a later delivery of
+			// the same message object attached.
+			if (!entries) return undefined;
+			pending = undefined;
+			built.entries = [];
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_COMMIT);
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
+			return entries;
+		};
+		const settlement: Settlement = {
+			commit: () => {
+				const entries = settle();
+				if (entries) this.#resolveEntries(entries);
 			},
-			[ASIDE_MESSAGE_DISCARD]: {
-				configurable: true,
-				value: (error: Error) => {
-					if (settled) return;
-					settled = true;
-					this.#rejectEntries(built.entries, error);
-				},
+			discard: error => {
+				const entries = settle();
+				if (entries) this.#rejectEntries(entries, error);
 			},
+		};
+		Object.defineProperties(message, {
+			[ASIDE_MESSAGE_COMMIT]: { configurable: true, value: settlement.commit },
+			[ASIDE_MESSAGE_DISCARD]: { configurable: true, value: settlement.discard },
 		});
+		return settlement;
 	}
 
 	#resolveEntries(entries: StoredEntry[]): void {

@@ -322,6 +322,8 @@ export interface RuntimeInstallSpec {
 	overrides?: Record<string, string>;
 	/** Packages whose lifecycle scripts bun may run during the install. */
 	trustedDependencies?: string[];
+	/** Extra environment variables for the `bun install` child (e.g. lifecycle-script opt-outs). */
+	env?: Record<string, string>;
 }
 
 export type RuntimeInstallPhase = "initiate" | "download" | "done";
@@ -330,8 +332,8 @@ export interface EnsureRuntimeInstalledOptions {
 	/** Directory owning the runtime `package.json` + `node_modules`. */
 	runtimeDir: string;
 	install: RuntimeInstallSpec;
-	/** Package whose installed manifest marks the runtime complete; defaults to the first dependency. */
-	probePackage?: string;
+	/** Package(s) whose installed manifests mark the runtime complete; defaults to the first dependency. */
+	probePackage?: string | readonly string[];
 	/** Phase notifications (progress UI); not emitted when already installed. */
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
@@ -408,26 +410,41 @@ export async function writeRuntimeManifest(runtimeDir: string, install: RuntimeI
 	await Bun.write(path.join(runtimeDir, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
 }
 
-async function readPipe(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	return new Response(stream).text();
+/** Exit code of a {@link runAsBun} child, with combined diagnostic output on failure. */
+export interface BunRunResult {
+	readonly exitCode: number;
+	readonly output: string;
 }
 
-async function runRuntimeInstall(runtimeDir: string): Promise<void> {
+/**
+ * Runs `bun <args>` through the current executable, draining both pipes:
+ * shared by the runtime installers, which report the child's output on failure.
+ */
+export async function runAsBun(
+	args: readonly string[],
+	options: { readonly cwd?: string; readonly env?: Record<string, string> } = {},
+): Promise<BunRunResult> {
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const proc = Bun.spawn([process.execPath, "install", "--cwd", runtimeDir, "--production"], {
-		env: { ...Bun.env, BUN_BE_BUN: "1" },
+	const proc = Bun.spawn([process.execPath, ...args], {
+		cwd: options.cwd,
+		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
-		readPipe(proc.stdout as ReadableStream<Uint8Array> | null),
-		readPipe(proc.stderr as ReadableStream<Uint8Array> | null),
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
+	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
+}
+
+async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
+	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
+		env: install.env,
+	});
 	if (exitCode === 0) return;
-	const output = `${stdout}\n${stderr}`.trim();
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
 	);
@@ -446,16 +463,19 @@ async function runRuntimeInstall(runtimeDir: string): Promise<void> {
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
 	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
-	let probePackage = options.probePackage;
-	if (!probePackage) {
-		for (const name in install.dependencies) {
-			probePackage = name;
-			break;
-		}
-	}
-	if (!probePackage) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifest = Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json"));
-	if (await probeManifest.exists()) return runtimeDir;
+	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
+	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
+	const probePackages =
+		options.probePackage === undefined
+			? Object.keys(install.dependencies).slice(0, 1)
+			: [options.probePackage].flat();
+	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
+	const probeManifests = probePackages.map(probePackage =>
+		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
+	);
+	const allInstalled = async (): Promise<boolean> =>
+		(await Promise.all(probeManifests.map(manifest => manifest.exists()))).every(Boolean);
+	if (await allInstalled()) return runtimeDir;
 
 	onPhase?.("initiate");
 	// withFileLock does not create parent directories; the runtime cache dir may
@@ -465,10 +485,10 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 		`${runtimeDir}.install`,
 		() =>
 			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
-				if (await probeManifest.exists()) return runtimeDir;
+				if (await allInstalled()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir);
+				await runRuntimeInstall(runtimeDir, install);
 				onPhase?.("done");
 				return runtimeDir;
 			}),

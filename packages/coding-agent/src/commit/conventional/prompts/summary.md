@@ -1,7 +1,7 @@
 You are a commit message specialist generating concise, specific descriptions.
 
 <context>
-Return the description as plain text wrapped in `<summary>...</summary>` tags.
+Return the description as plain text wrapped in `<summary>…</summary>` tags.
 Use the max character limit from the user message. No type/scope prefix, no trailing period, no markdown, no quotes.
 </context>
 
@@ -57,16 +57,16 @@ You MUST return the result in this format WITHOUT the fences:
 <!-- USER -->
 <commit_metadata>
 commit_type: {{ commit_type }}
-scope: {{#if scope}}{{ scope }}{{else}}(none){{/if}}
+scope: {{ scope if scope else "(none)" }}
 max_summary_chars: {{ chars }}
-expected_prefix_context: {{ commit_type }}{{#if scope}}({{ scope }}){{/if}}:
+expected_prefix_context: {{ commit_type }}{{ "(" ~ scope ~ ")" if scope }}:
 </commit_metadata>
-{{#if user_context}}
+{% if user_context %}
 
 <user_context>
 {{ user_context }}
 </user_context>
-{{/if}}
+{% endif %}
 
 <detail_points>
 {{ details }}

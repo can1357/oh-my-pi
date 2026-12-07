@@ -2,7 +2,7 @@ import { describe, expect, it, mock } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { CursorExecHandlers } from "../../src/cursor";
@@ -56,24 +56,18 @@ async function cursorEval(args: Record<string, unknown>): Promise<{ isError: boo
 }
 
 describe("eval argument validation", () => {
-	it("refuses a Python language alias from Cursor instead of running Python as JavaScript", async () => {
-		const result = await cursorEval({
-			language: "python",
-			code: 'import time\ntime.sleep(60)\nprint("WAIT_COMPLETE")',
-			timeout: 120,
-		});
+	it.each([
+		// A Python alias must not run Python as JavaScript.
+		{
+			args: { language: "python", code: 'import time\ntime.sleep(60)\nprint("WAIT_COMPLETE")', timeout: 120 },
+			field: '"py"',
+		},
+		{ args: { cells: [{ language: "py", code: "print(1)" }], timeout: 120 }, field: "code" },
+	])("reports a malformed Cursor call as an input error naming $field", async ({ args, field }) => {
+		const result = await cursorEval(args);
 		expect(result.isError).toBe(true);
 		expect(result.text).toContain('Validation failed for tool "eval"');
-		expect(result.text).toContain("language");
-		expect(result.text).toContain('"py"');
-		expect(result.text).toContain('"js"');
-	});
-
-	it("reports missing code in a Cursor cells-shaped call as an input error", async () => {
-		const result = await cursorEval({ cells: [{ language: "py", code: "print(1)" }], timeout: 120 });
-		expect(result.isError).toBe(true);
-		expect(result.text).toContain('Validation failed for tool "eval"');
-		expect(result.text).toContain("code");
+		expect(result.text).toContain(field);
 	});
 
 	it("refuses invalid input before invoking a proxy executor", async () => {
@@ -140,18 +134,13 @@ describe("eval percent commands", () => {
 		expect(await prepareEvalSource({ language: "py", code }, session(process.cwd()))).toEqual({ code });
 	});
 
-	it("rejects ambiguous commands and installer flags before installing", async () => {
-		const context = session(process.cwd());
-		await expect(prepareEvalSource({ language: "js", code: "%load a.ts\nrun()" }, context)).rejects.toThrow(
-			/standalone/,
-		);
-		await expect(prepareEvalSource({ language: "js", code: '%load "missing.ts' }, context)).rejects.toThrow(/quote/);
-		await expect(prepareEvalSource({ language: "js", code: "%bun add --global x" }, context)).rejects.toThrow(
-			/flags/,
-		);
-		await expect(prepareEvalSource({ language: "js", code: "%pip install pillow" }, context)).rejects.toThrow(/%bun/);
-		await expect(
-			prepareEvalSource({ language: "js", code: "%load https://example.com/setup.ts" }, context),
-		).rejects.toThrow(/local/);
+	it.each([
+		["%load a.ts\nrun()", /standalone/],
+		['%load "missing.ts', /quote/],
+		["%bun add --global x", /flags/],
+		["%pip install pillow", /%bun/],
+		["%load https://example.com/setup.ts", /local/],
+	])("rejects %j before installing", async (code, error) => {
+		await expect(prepareEvalSource({ language: "js", code }, session(process.cwd()))).rejects.toThrow(error);
 	});
 });

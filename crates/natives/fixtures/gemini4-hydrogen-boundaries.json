@@ -1,0 +1,4931 @@
+{
+ "model": "google/gemini-4-hydrogen",
+ "endpoint": "google-vertex/global",
+ "provider": "Google",
+ "frame": 31,
+ "request": {
+  "messages": "one user message holding the unmodified text",
+  "max_tokens": 1,
+  "provider": {
+   "only": [
+    "google-vertex/global"
+   ],
+   "allow_fallbacks": false
+  }
+ },
+ "description": "Hydrogen-only boundary probes. prompt is raw usage.prompt_tokens; content = prompt - 31 (prompt(\"7\") = 32, \"77\" = 33). Rules are replayed offline by hydrogen_boundaries.py --verify: each witness stores the measured content, the prediction of the measured rule (estimate() defaults) and of each competing rule (an estimate() variant or a stated count). Holdout rows were collected after the rules were frozen; diagnostic rows came after the holdout and are not part of it.",
+ "spend": {
+  "requests": 247,
+  "billed": 245,
+  "safetyBlocked": 2,
+  "usd": 0.014868
+ },
+ "rules": [
+  {
+   "id": "trailing-trim",
+   "status": "verified",
+   "claim": "The API strips trailing whitespace before tokenizing, with exactly the ECMAScript String.prototype.trimEnd set (WhiteSpace incl. U+FEFF and Zs, plus LF, CR, U+2028, U+2029). U+0085, U+001F, U+180E, U+200B, U+2060 survive.",
+   "witnesses": [
+    {
+     "row": "edge.sp40.R",
+     "text": "7                                        ",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "edge.mix.R",
+     "text": "7 \t\r\n \n\t ",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 8
+      }
+     ]
+    },
+    {
+     "row": "edge.nbsp.R",
+     "text": "7 ",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "edge.ideo.R",
+     "text": "7　",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "trail.ls",
+     "text": "7 ",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "trail.bom",
+     "text": "7﻿",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "Python str.rstrip",
+       "variant": {
+        "trim": "python"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "trail.nel",
+     "text": "7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Python str.rstrip / Go unicode.IsSpace",
+       "variant": {
+        "trim": "python"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "trail.us",
+     "text": "7\u001f",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Python str.rstrip",
+       "variant": {
+        "trim": "python"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.zwsp.R",
+     "text": "7​",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "zero-width chars trimmed",
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "trail.mvs",
+     "text": "7᠎",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "U+180E as space (pre-Unicode-6.3)",
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.word.sp1.R",
+     "text": "the ",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no trim",
+       "variant": {
+        "trim": "none"
+       },
+       "predicts": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "leading-kept",
+   "status": "verified",
+   "claim": "Leading whitespace is not trimmed: leading spaces, tabs, NBSP, U+3000, BOM and CR all cost what they cost in the interior.",
+   "witnesses": [
+    {
+     "row": "edge.sp8.L",
+     "text": "        7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.tab2.L",
+     "text": "\t\t7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.nbsp.L",
+     "text": " 7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.ideo.L",
+     "text": "　7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "lead.bom",
+     "text": "﻿7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.cr.L",
+     "text": "\r7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.word.sp2.L",
+     "text": "  the",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip both ends",
+       "variant": {
+        "trim": "both"
+       },
+       "predicts": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "template-lf-join",
+   "status": "verified",
+   "claim": "A leading LF run joins the LF that ends the chat template header (runs cap at 31), so up to 30 leading LFs are free: content cost = cost(text minus min(n,30) leading LFs).",
+   "witnesses": [
+    {
+     "row": "lead.lf1",
+     "text": "\n7",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no join",
+       "variant": {
+        "lead": "none"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "lead.lf30",
+     "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no join",
+       "variant": {
+        "lead": "none"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "lead.lf31",
+     "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "strip all leading LF",
+       "variant": {
+        "lead": "all"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "lead.lf62",
+     "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "strip all leading LF",
+       "variant": {
+        "lead": "all"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.word.lf.L",
+     "text": "\nthe",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "no join",
+       "variant": {
+        "lead": "none"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "lead.crlf2",
+     "text": "\r\n\r\n7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "CRLF->LF then join",
+       "variant": {
+        "crlf": "lf"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "edge.crlf.L",
+     "text": "\r\n7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "CRLF->LF then join",
+       "variant": {
+        "crlf": "lf"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "lead.lfcrlf",
+     "text": "\n\r\n7",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "no join",
+       "variant": {
+        "lead": "none"
+       },
+       "predicts": 3
+      },
+      {
+       "name": "CRLF->LF then join",
+       "variant": {
+        "crlf": "lf"
+       },
+       "predicts": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "space-marker",
+   "status": "verified",
+   "claim": "ASCII space is internally U+2581 and prefixes the next token (also punctuation); a literal U+2581 is not a space: it falls back to its 3 UTF-8 byte tokens anywhere (alone, mid-word, next to a space) and never merges.",
+   "witnesses": [
+    {
+     "row": "mk.alone",
+     "text": "▁",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space piece",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "mk.ab",
+     "text": "a▁b",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "mk.the",
+     "text": "x▁the",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "mk.mid",
+     "text": "th▁e",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "mk.sp.after",
+     "text": "7▁ 7",
+     "measured": 6,
+     "rule": {
+      "variant": {},
+      "predicts": 6
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "mk.sp.before",
+     "text": "7 ▁7",
+     "measured": 6,
+     "rule": {
+      "variant": {},
+      "predicts": 6
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "mk.2",
+     "text": "7▁▁7",
+     "measured": 8,
+     "rule": {
+      "variant": {},
+      "predicts": 8
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "mk.edgeL",
+     "text": "▁the",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "literal ▁ = space",
+       "variant": {
+        "marker": "space"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "mk.the.sp",
+     "text": "x the",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "space is its own token",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "ps.sp.paren",
+     "text": "x (y",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "space splits from punctuation",
+       "predicts": 4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "no-normalization",
+   "status": "verified",
+   "claim": "No Unicode normalization: not NFC (decomposed letters, Kelvin sign, CJK compatibility ideographs and conjoining jamo keep their own cost) and not NFKC (fullwidth, ligatures, NBSP survive). Zero-width characters and soft hyphen are not removed.",
+   "witnesses": [
+    {
+     "row": "nf.dec.p",
+     "text": "7é7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "NFC",
+       "variant": {
+        "norm": "NFC"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "nf.kelvin.p",
+     "text": "7K7",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "NFC",
+       "variant": {
+        "norm": "NFC"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "nf.compat",
+     "text": "豈車賈",
+     "measured": 9,
+     "rule": {
+      "variant": {},
+      "predicts": 9
+     },
+     "competitors": [
+      {
+       "name": "NFC",
+       "variant": {
+        "norm": "NFC"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "nf.jamo",
+     "text": "각",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "NFC",
+       "variant": {
+        "norm": "NFC"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "nf.fw",
+     "text": "ｌｉｇｈｔ",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "NFKC",
+       "variant": {
+        "norm": "NFKC"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "nf.lig",
+     "text": "oﬃce",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "NFKC",
+       "variant": {
+        "norm": "NFKC"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "int.nbsp",
+     "text": "7 7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "NFKC",
+       "variant": {
+        "norm": "NFKC"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "nf.zwsp.word",
+     "text": "the​cat",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "zero-width removed",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "nf.shy",
+     "text": "the­cat",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "soft hyphen removed",
+       "predicts": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "crlf-runs",
+   "status": "verified",
+   "claim": "CRLF is not rewritten to LF: runs of 1..31 CRLF pairs are single tokens of their own, distinct from LF runs (they do not merge with adjacent LF or CR). A lone CR is never mapped to LF and costs one (byte) token per CR.",
+   "witnesses": [
+    {
+     "row": "nl.crlf",
+     "text": "7\r\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3 (CR byte + LF)",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "nl.crlf2",
+     "text": "7\r\n\r\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3 (CR byte + LF)",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 6
+      }
+     ]
+    },
+    {
+     "row": "crlf.3",
+     "text": "7\r\n\r\n\r\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 8
+      }
+     ]
+    },
+    {
+     "row": "crlf.31",
+     "text": "7\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 64
+      }
+     ]
+    },
+    {
+     "row": "crlf.32",
+     "text": "7\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 66
+      }
+     ]
+    },
+    {
+     "row": "crlf.lf",
+     "text": "7\r\n\n7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "CRLF->LF",
+       "variant": {
+        "crlf": "lf"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "crlf.lfcrlf",
+     "text": "7\n\r\n7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "CRLF->LF",
+       "variant": {
+        "crlf": "lf"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "crlf.u",
+     "text": "x\r\n\r\ny",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "crlf": "none"
+       },
+       "predicts": 6
+      }
+     ]
+    },
+    {
+     "row": "nl.cr3",
+     "text": "7\r\r\r7",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "CR->LF",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "nl.lfcr",
+     "text": "7\n\r7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "CR->LF",
+       "predicts": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "whitespace-runs",
+   "status": "verified",
+   "claim": "Runs of spaces, tabs and LFs are one token per 31 characters (32 splits). A space run gives its last space to the following word (32 spaces + \"the\" = 2 tokens); LF and tab runs never merge with words.",
+   "witnesses": [
+    {
+     "row": "run.sp31",
+     "text": "7                               7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "cap 30",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "run.sp32",
+     "text": "7                                7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.sp62",
+     "text": "7                                                              7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.sp63",
+     "text": "7                                                               7",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "run.tab31",
+     "text": "7\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "cap 30",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "run.tab32",
+     "text": "7\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.lf31",
+     "text": "7\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "cap 30",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "run.lf32",
+     "text": "7\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.u.sp32",
+     "text": "x                                y",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "run.u.tab32",
+     "text": "x\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\ty",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "cap >= 32",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.w.sp32",
+     "text": "7                                the",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "run isolated from word",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "run.w.sp1",
+     "text": "7 the",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "run isolated from word",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "run.w.lf",
+     "text": "7\nthe",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "LF joins word",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "run.w.tab",
+     "text": "7\tthe",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "tab joins word",
+       "predicts": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "digits",
+   "status": "verified",
+   "claim": "ASCII digits are always one token each (tested to 20 digits, padded and bare). Non-ASCII decimal digits are not force-split: Bengali and Devanagari digit pairs that are Gemma3 pieces cost 1.",
+   "witnesses": [
+    {
+     "row": "dg.6",
+     "text": "731209",
+     "measured": 6,
+     "rule": {
+      "variant": {},
+      "predicts": 6
+     },
+     "competitors": [
+      {
+       "name": "3-digit groups",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "dg.10",
+     "text": "1234567890",
+     "measured": 10,
+     "rule": {
+      "variant": {},
+      "predicts": 10
+     },
+     "competitors": [
+      {
+       "name": "3-digit groups",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "dg.20",
+     "text": "12345678901234567890",
+     "measured": 20,
+     "rule": {
+      "variant": {},
+      "predicts": 20
+     },
+     "competitors": [
+      {
+       "name": "3-digit groups",
+       "predicts": 7
+      }
+     ]
+    },
+    {
+     "row": "dg.p",
+     "text": "x731209y",
+     "measured": 8,
+     "rule": {
+      "variant": {},
+      "predicts": 8
+     },
+     "competitors": [
+      {
+       "name": "3-digit groups",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "dg.beng",
+     "text": "২০",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "all Nd split per digit",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "dg.deva2",
+     "text": "२०",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "all Nd split per digit",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "dg.beng.p",
+     "text": "x২০y",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "all Nd split per digit",
+       "predicts": 4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "special-spellings",
+   "status": "verified",
+   "claim": "Control and turn spellings are ordinary text: <bos>, <eos>, <pad>, <mask>, [multimodal], <unused0>, <start_of_turn>, <end_of_turn>, <start_of_image>, <|turn>. Gemma3 user-defined HTML tags (<table>, <td>) remain single tokens, also inside text.",
+   "witnesses": [
+    {
+     "row": "sp.mask",
+     "text": "<mask>",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.mm",
+     "text": "[multimodal]",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.unused0",
+     "text": "<unused0>",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.sot",
+     "text": "<start_of_turn>",
+     "measured": 7,
+     "rule": {
+      "variant": {},
+      "predicts": 7
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.eot",
+     "text": "<end_of_turn>",
+     "measured": 7,
+     "rule": {
+      "variant": {},
+      "predicts": 7
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.soi",
+     "text": "<start_of_image>",
+     "measured": 7,
+     "rule": {
+      "variant": {},
+      "predicts": 7
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.p.sot",
+     "text": "7<start_of_turn>7",
+     "measured": 9,
+     "rule": {
+      "variant": {},
+      "predicts": 9
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "sp.p.mask",
+     "text": "7<mask>7",
+     "measured": 5,
+     "rule": {
+      "variant": {},
+      "predicts": 5
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "variant": {
+        "specials": "atomic"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "sp.bos",
+     "text": "<bos>",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.turn",
+     "text": "<|turn>",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "atomic",
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "sp.table",
+     "text": "<table>",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "HTML tags as text",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "sp.p.table",
+     "text": "7<table>7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "HTML tags as text",
+       "predicts": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "case-boundary",
+   "status": "verified",
+   "claim": "No token contains a lowercase->uppercase transition (equivalent to a pre-split there) or an UPPER,UPPER->lower run. The latter is a missing-piece rule, not a pre-split: ABCdef stays ABC|def.",
+   "witnesses": [
+    {
+     "row": "ps.gebi",
+     "text": "getElementById",
+     "measured": 4,
+     "rule": {
+      "variant": {},
+      "predicts": 4
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "ps.youtube",
+     "text": "YouTube",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "ps.iphone",
+     "text": "iPhone",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.js",
+     "text": "JavaScript",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.ebay",
+     "text": "eBay",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.wp",
+     "text": "WordPress",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.xhr",
+     "text": "XMLHttpRequest",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "ps.p.gebi",
+     "text": "7getElementById7",
+     "measured": 6,
+     "rule": {
+      "variant": {},
+      "predicts": 6
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "diag.gresql",
+     "text": "greSQL",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.junit",
+     "text": "JUnit",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "case.ioex",
+     "text": "IOException",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 1
+      }
+     ]
+    },
+    {
+     "row": "diag.oauth",
+     "text": "OAuthToken",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "Gemma3",
+       "variant": {
+        "case": "none"
+       },
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "case.ABCdef",
+     "text": "ABCdef",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "pre-split before Upper+lower (AB|Cdef)",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "case.lower",
+     "text": "javascript",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "split also without case change",
+       "predicts": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "no-presplit-letter-punct-script",
+   "status": "verified",
+   "claim": "Tokens may cross letter/punctuation boundaries (Tibetan tsheg, Ethiopic full stop, Urdu full stop after a space-prefixed word) and Han/Hiragana/Katakana script boundaries.",
+   "witnesses": [
+    {
+     "row": "ps.tib",
+     "text": "ས་",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "letter|punct pre-split",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "ps.eth",
+     "text": "ል።",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "letter|punct pre-split",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "ps.urdu.word",
+     "text": "یہ ہے۔",
+     "measured": 2,
+     "rule": {
+      "variant": {},
+      "predicts": 2
+     },
+     "competitors": [
+      {
+       "name": "letter|punct pre-split",
+       "predicts": 3
+      }
+     ]
+    },
+    {
+     "row": "ps.jp",
+     "text": "的な",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "script pre-split",
+       "predicts": 2
+      }
+     ]
+    },
+    {
+     "row": "ps.jp.p",
+     "text": "7的な7",
+     "measured": 3,
+     "rule": {
+      "variant": {},
+      "predicts": 3
+     },
+     "competitors": [
+      {
+       "name": "script pre-split",
+       "predicts": 4
+      }
+     ]
+    },
+    {
+     "row": "ps.kana",
+     "text": "ール",
+     "measured": 1,
+     "rule": {
+      "variant": {},
+      "predicts": 1
+     },
+     "competitors": [
+      {
+       "name": "script pre-split",
+       "predicts": 2
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "open": [
+  {
+   "id": "case-boundary-non-latin",
+   "status": "open",
+   "claim": "Whether the lowercase->uppercase rule applies beyond ASCII/Latin.",
+   "evidence": [
+    {
+     "row": "case.cyr",
+     "measured": 2,
+     "estimate": 3,
+     "gemma3": 3
+    },
+    {
+     "row": "case.palochka",
+     "measured": 2,
+     "estimate": 2,
+     "gemma3": 1
+    }
+   ],
+   "note": "Both are explained either by a Unicode Ll->Lu split plus vocabulary changes or by piece deletions; no probe separates them."
+  },
+  {
+   "id": "letter-digit-non-ascii",
+   "status": "open",
+   "claim": "Whether a token can join a non-ASCII digit and a letter.",
+   "evidence": [
+    {
+     "row": "ps.beng.dl",
+     "measured": 2,
+     "gemma3": 1
+    },
+    {
+     "row": "ps.beng.sp",
+     "measured": 3,
+     "gemma3": 2
+    }
+   ],
+   "note": "Gemma3's only digit+letter pieces are Bengali, a script with heavy piece deletion in Hydrogen; split and deletion predict the same counts."
+  },
+  {
+   "id": "ascii-letter-punct-space-latin-cyrillic",
+   "status": "open",
+   "claim": "Whether a token can cross an ASCII letter/punctuation boundary, follow a word across a space, or join Latin and Cyrillic.",
+   "evidence": [
+    {
+     "row": "ps.dont",
+     "measured": 3,
+     "gemma3": 3
+    },
+    {
+     "row": "ps.com",
+     "measured": 3,
+     "gemma3": 3
+    },
+    {
+     "row": "ps.thecat",
+     "measured": 2,
+     "gemma3": 2
+    },
+    {
+     "row": "ps.lat.cyr",
+     "measured": 4,
+     "gemma3": 3
+    }
+   ],
+   "note": "Gemma3 has no such pieces, so every hypothesis predicts the observed counts unless Hydrogen added one; none was observed."
+  }
+ ],
+ "vocabularyObservations": [
+  {
+   "text": "Å",
+   "measured": 1,
+   "gemma3": 3,
+   "note": "ANGSTROM SIGN is one token (new piece); not NFC, since KELVIN SIGN still costs 3 bytes"
+  },
+  {
+   "text": "Kinsey",
+   "measured": 1,
+   "gemma3": 2,
+   "note": "new piece; explains McKinsey = Mc|Kinsey = 2"
+  },
+  {
+   "text": "PostgreSQL",
+   "measured": 2,
+   "estimate": 3,
+   "note": "[inference] Postgre|SQL needs a new Postgre piece"
+  },
+  {
+   "text": "ے۔",
+   "measured": 2,
+   "gemma3": 1,
+   "note": "piece deleted, yet ▁ہے۔ survives (یہ ہے۔ = 2)"
+  },
+  {
+   "text": "абв",
+   "measured": 3,
+   "gemma3": 2,
+   "note": "аб absent"
+  }
+ ],
+ "holdout": {
+  "rawGemma3": {
+   "n": 24,
+   "exact": 9,
+   "absError": 127,
+   "signedError": 65
+  },
+  "preprocessGemma3": {
+   "n": 24,
+   "exact": 15,
+   "absError": 109,
+   "signedError": 41
+  },
+  "estimate": {
+   "n": 24,
+   "exact": 22,
+   "absError": 5,
+   "signedError": 5
+  },
+  "residuals": [
+   {
+    "row": "h.commit",
+    "measured": 23,
+    "rawGemma3": 28,
+    "preprocessGemma3": 26,
+    "estimate": 23
+   },
+   {
+    "row": "h.java",
+    "measured": 27,
+    "rawGemma3": 30,
+    "preprocessGemma3": 28,
+    "estimate": 27
+   },
+   {
+    "row": "h.ts",
+    "measured": 27,
+    "rawGemma3": 26,
+    "preprocessGemma3": 25,
+    "estimate": 27
+   },
+   {
+    "row": "h.leadlf",
+    "measured": 8,
+    "rawGemma3": 9,
+    "preprocessGemma3": 8,
+    "estimate": 8
+   },
+   {
+    "row": "h.trailbom",
+    "measured": 4,
+    "rawGemma3": 7,
+    "preprocessGemma3": 4,
+    "estimate": 4
+   },
+   {
+    "row": "h.trailmix",
+    "measured": 6,
+    "rawGemma3": 15,
+    "preprocessGemma3": 6,
+    "estimate": 6
+   },
+   {
+    "row": "h.trailnel",
+    "measured": 5,
+    "rawGemma3": 5,
+    "preprocessGemma3": 5,
+    "estimate": 5
+   },
+   {
+    "row": "h.marker",
+    "measured": 24,
+    "rawGemma3": 15,
+    "preprocessGemma3": 15,
+    "estimate": 24
+   },
+   {
+    "row": "h.leadlf40",
+    "measured": 12,
+    "rawGemma3": 13,
+    "preprocessGemma3": 12,
+    "estimate": 12
+   },
+   {
+    "row": "h.specials",
+    "measured": 33,
+    "rawGemma3": 18,
+    "preprocessGemma3": 18,
+    "estimate": 33
+   },
+   {
+    "row": "h.html",
+    "measured": 10,
+    "rawGemma3": 10,
+    "preprocessGemma3": 10,
+    "estimate": 10
+   },
+   {
+    "row": "h.indent",
+    "measured": 13,
+    "rawGemma3": 13,
+    "preprocessGemma3": 13,
+    "estimate": 13
+   },
+   {
+    "row": "h.digits",
+    "measured": 43,
+    "rawGemma3": 43,
+    "preprocessGemma3": 43,
+    "estimate": 43
+   },
+   {
+    "row": "h.crlfrun",
+    "measured": 7,
+    "rawGemma3": 75,
+    "preprocessGemma3": 75,
+    "estimate": 7
+   },
+   {
+    "row": "h.camel",
+    "measured": 23,
+    "rawGemma3": 18,
+    "preprocessGemma3": 18,
+    "estimate": 25
+   },
+   {
+    "row": "h.prose.en",
+    "measured": 18,
+    "rawGemma3": 18,
+    "preprocessGemma3": 18,
+    "estimate": 18
+   },
+   {
+    "row": "h.prose.de",
+    "measured": 16,
+    "rawGemma3": 16,
+    "preprocessGemma3": 16,
+    "estimate": 16
+   },
+   {
+    "row": "h.ws.inner",
+    "measured": 12,
+    "rawGemma3": 12,
+    "preprocessGemma3": 12,
+    "estimate": 12
+   },
+   {
+    "row": "h.nfd",
+    "measured": 15,
+    "rawGemma3": 18,
+    "preprocessGemma3": 18,
+    "estimate": 18
+   },
+   {
+    "row": "h.prose.fr",
+    "measured": 17,
+    "rawGemma3": 17,
+    "preprocessGemma3": 17,
+    "estimate": 17
+   },
+   {
+    "row": "h.json",
+    "measured": 21,
+    "rawGemma3": 20,
+    "preprocessGemma3": 18,
+    "estimate": 21
+   },
+   {
+    "row": "h.zw",
+    "measured": 9,
+    "rawGemma3": 9,
+    "preprocessGemma3": 9,
+    "estimate": 9
+   },
+   {
+    "row": "h.cr",
+    "measured": 17,
+    "rawGemma3": 19,
+    "preprocessGemma3": 17,
+    "estimate": 17
+   },
+   {
+    "row": "h.lead.mix",
+    "measured": 10,
+    "rawGemma3": 11,
+    "preprocessGemma3": 10,
+    "estimate": 10
+   }
+  ]
+ },
+ "rows": [
+  {
+   "name": "edge.sp1.L",
+   "split": "discovery",
+   "text": " 7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970539,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.d",
+   "split": "discovery",
+   "text": "7",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970539,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.sp8.L",
+   "split": "discovery",
+   "text": "        7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970539,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.sp8.R",
+   "split": "discovery",
+   "text": "7        ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970540,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.sp1.R",
+   "split": "discovery",
+   "text": "7 ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970539,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.sp40.L",
+   "split": "discovery",
+   "text": "                                        7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970540,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "edge.sp40.R",
+   "split": "discovery",
+   "text": "7                                        ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970540,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.lf40.L",
+   "split": "discovery",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.lf2.R",
+   "split": "discovery",
+   "text": "7\n\n",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970540,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.lf2.L",
+   "split": "discovery",
+   "text": "\n\n7",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970540,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.lf40.R",
+   "split": "discovery",
+   "text": "7\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.tab2.R",
+   "split": "discovery",
+   "text": "7\t\t",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.crlf.R",
+   "split": "discovery",
+   "text": "7\r\n",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.tab2.L",
+   "split": "discovery",
+   "text": "\t\t7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.crlf.L",
+   "split": "discovery",
+   "text": "\r\n7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970541,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.cr.R",
+   "split": "discovery",
+   "text": "7\r",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970542,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.mix.L",
+   "split": "discovery",
+   "text": " \t\r\n \n\t 7",
+   "status": 200,
+   "prompt": 39,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970542,
+   "cost": 6.6e-05
+  },
+  {
+   "name": "edge.cr.L",
+   "split": "discovery",
+   "text": "\r7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970542,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.mix.R",
+   "split": "discovery",
+   "text": "7 \t\r\n \n\t ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970542,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.ideo.R",
+   "split": "discovery",
+   "text": "7　",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970543,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.nbsp.R",
+   "split": "discovery",
+   "text": "7 ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970543,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.ideo.L",
+   "split": "discovery",
+   "text": "　7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970543,
+   "cost": 6e-05
+  },
+  {
+   "name": "edge.nbsp.L",
+   "split": "discovery",
+   "text": " 7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970543,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "edge.thin.L",
+   "split": "discovery",
+   "text": " 7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970544,
+   "cost": 6e-05
+  },
+  {
+   "name": "edge.vt.L",
+   "split": "discovery",
+   "text": "\u000b7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970544,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.zwsp.L",
+   "split": "discovery",
+   "text": "​7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970544,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.zwsp.R",
+   "split": "discovery",
+   "text": "7​",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970544,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.ff.R",
+   "split": "discovery",
+   "text": "7\f",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970544,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.nul.L",
+   "split": "discovery",
+   "text": "\u00007",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.word.sp1.R",
+   "split": "discovery",
+   "text": "the ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "edge.word.sp2.L",
+   "split": "discovery",
+   "text": "  the",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "edge.word.lf.L",
+   "split": "discovery",
+   "text": "\nthe",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "int.dd",
+   "split": "discovery",
+   "text": "77",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "int.sp1",
+   "split": "discovery",
+   "text": "7 7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970545,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.sp2",
+   "split": "discovery",
+   "text": "7  7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970546,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.sp8",
+   "split": "discovery",
+   "text": "7        7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970546,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.lf2",
+   "split": "discovery",
+   "text": "7\n\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970546,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.tab2",
+   "split": "discovery",
+   "text": "7\t\t7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970546,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.nbsp",
+   "split": "discovery",
+   "text": "7 7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970546,
+   "cost": 6e-05
+  },
+  {
+   "name": "int.ideo",
+   "split": "discovery",
+   "text": "7　7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970547,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "int.zwsp",
+   "split": "discovery",
+   "text": "7​7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970547,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "int.thin",
+   "split": "discovery",
+   "text": "7 7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970547,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "int.mix",
+   "split": "discovery",
+   "text": "7 \t\r\n \n\t 7",
+   "status": 200,
+   "prompt": 40,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970547,
+   "cost": 6.75e-05
+  },
+  {
+   "name": "int.vt",
+   "split": "discovery",
+   "text": "7\u000b7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970548,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "mk.alone",
+   "split": "discovery",
+   "text": "▁",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970548,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "mk.d",
+   "split": "discovery",
+   "text": "7▁7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970548,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "mk.ab",
+   "split": "discovery",
+   "text": "a▁b",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970548,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "mk.ab.sp",
+   "split": "discovery",
+   "text": "a b",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970548,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "mk.the.sp",
+   "split": "discovery",
+   "text": "x the",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970549,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "mk.the",
+   "split": "discovery",
+   "text": "x▁the",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970549,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "mk.mid",
+   "split": "discovery",
+   "text": "th▁e",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970549,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "mk.sp.after",
+   "split": "discovery",
+   "text": "7▁ 7",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970549,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "mk.sp.before",
+   "split": "discovery",
+   "text": "7 ▁7",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970549,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "mk.2",
+   "split": "discovery",
+   "text": "7▁▁7",
+   "status": 200,
+   "prompt": 39,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970550,
+   "cost": 6.6e-05
+  },
+  {
+   "name": "nf.fw",
+   "split": "discovery",
+   "text": "ｌｉｇｈｔ",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970550,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "mk.edgeL",
+   "split": "discovery",
+   "text": "▁the",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970550,
+   "cost": 6e-05
+  },
+  {
+   "name": "nf.fw.p",
+   "split": "discovery",
+   "text": "7ｌｉｇｈｔ7",
+   "status": 200,
+   "prompt": 38,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970550,
+   "cost": 6.45e-05
+  },
+  {
+   "name": "nf.light.p",
+   "split": "discovery",
+   "text": "7light7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970550,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.lig",
+   "split": "discovery",
+   "text": "oﬃce",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970551,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.office.p",
+   "split": "discovery",
+   "text": "7office7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970551,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.lig.p",
+   "split": "discovery",
+   "text": "7oﬃce7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970551,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "nf.compat",
+   "split": "discovery",
+   "text": "豈車賈",
+   "status": 200,
+   "prompt": 40,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970551,
+   "cost": 6.75e-05
+  },
+  {
+   "name": "nf.compat.p",
+   "split": "discovery",
+   "text": "7豈車賈7",
+   "status": 200,
+   "prompt": 42,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970552,
+   "cost": 7.05e-05
+  },
+  {
+   "name": "nf.compat.nfc",
+   "split": "discovery",
+   "text": "豈車賈",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970552,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.angstrom",
+   "split": "discovery",
+   "text": "Å",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970552,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "nf.angstrom.p",
+   "split": "discovery",
+   "text": "7Å7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970552,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.Aring.p",
+   "split": "discovery",
+   "text": "7Å7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.kelvin.p",
+   "split": "discovery",
+   "text": "7K7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "nf.dec.p",
+   "split": "discovery",
+   "text": "7é7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 6e-05
+  },
+  {
+   "name": "nf.pre.p",
+   "split": "discovery",
+   "text": "7é7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.sup",
+   "split": "discovery",
+   "text": "x²",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "nf.syll",
+   "split": "discovery",
+   "text": "각",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "nf.jamo",
+   "split": "discovery",
+   "text": "각",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970553,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.zwsp.word",
+   "split": "discovery",
+   "text": "the​cat",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970554,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.bom.p",
+   "split": "discovery",
+   "text": "7﻿7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970554,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.shy",
+   "split": "discovery",
+   "text": "the­cat",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970554,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nf.thecat",
+   "split": "discovery",
+   "text": "thecat",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970554,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "nf.nbsp.word",
+   "split": "discovery",
+   "text": "x the",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970554,
+   "cost": 6e-05
+  },
+  {
+   "name": "nl.crlf",
+   "split": "discovery",
+   "text": "7\r\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970555,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.lf",
+   "split": "discovery",
+   "text": "7\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970555,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.cr",
+   "split": "discovery",
+   "text": "7\r7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970555,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.cr3",
+   "split": "discovery",
+   "text": "7\r\r\r7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970555,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "nl.lf3",
+   "split": "discovery",
+   "text": "7\n\n\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970556,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.lfcr",
+   "split": "discovery",
+   "text": "7\n\r7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970556,
+   "cost": 6e-05
+  },
+  {
+   "name": "nl.crlf2",
+   "split": "discovery",
+   "text": "7\r\n\r\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970556,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.u.lf",
+   "split": "discovery",
+   "text": "x\ny",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970556,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.u.cr",
+   "split": "discovery",
+   "text": "x\ry",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.u.crlf",
+   "split": "discovery",
+   "text": "x\r\ny",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.sp30",
+   "split": "discovery",
+   "text": "7                              7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "nl.u.cr3",
+   "split": "discovery",
+   "text": "x\r\r\ry",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "run.sp32",
+   "split": "discovery",
+   "text": "7                                7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.sp31",
+   "split": "discovery",
+   "text": "7                               7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970557,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.sp33",
+   "split": "discovery",
+   "text": "7                                 7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970558,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.sp62",
+   "split": "discovery",
+   "text": "7                                                              7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970558,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.tab31",
+   "split": "discovery",
+   "text": "7\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970558,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.sp63",
+   "split": "discovery",
+   "text": "7                                                               7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970558,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "run.tab32",
+   "split": "discovery",
+   "text": "7\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970559,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.lf31",
+   "split": "discovery",
+   "text": "7\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970559,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.lf32",
+   "split": "discovery",
+   "text": "7\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970559,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.u.sp32",
+   "split": "discovery",
+   "text": "x                                y",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970559,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.u.lf32",
+   "split": "discovery",
+   "text": "x\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\ny",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970559,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.u.tab32",
+   "split": "discovery",
+   "text": "x\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\ty",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970560,
+   "cost": 6e-05
+  },
+  {
+   "name": "run.w.sp31",
+   "split": "discovery",
+   "text": "7                               the",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970560,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.w.sp1",
+   "split": "discovery",
+   "text": "7 the",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970560,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "run.w.sp32",
+   "split": "discovery",
+   "text": "7                                the",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970560,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.w.lf",
+   "split": "discovery",
+   "text": "7\nthe",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970561,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.w.tab",
+   "split": "discovery",
+   "text": "7\tthe",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970561,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.w.sp2",
+   "split": "discovery",
+   "text": "7  the",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970560,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "run.w.u.sp2",
+   "split": "discovery",
+   "text": "x  the",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970562,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.2",
+   "split": "discovery",
+   "text": "73",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970562,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "dg.3",
+   "split": "discovery",
+   "text": "731",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970562,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.6",
+   "split": "discovery",
+   "text": "731209",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970562,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "dg.10",
+   "split": "discovery",
+   "text": "1234567890",
+   "status": 200,
+   "prompt": 41,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970562,
+   "cost": 6.9e-05
+  },
+  {
+   "name": "dg.20",
+   "split": "discovery",
+   "text": "12345678901234567890",
+   "status": 200,
+   "prompt": 51,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970563,
+   "cost": 8.4e-05
+  },
+  {
+   "name": "dg.p",
+   "split": "discovery",
+   "text": "x731209y",
+   "status": 200,
+   "prompt": 39,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970563,
+   "cost": 6.6e-05
+  },
+  {
+   "name": "dg.beng",
+   "split": "discovery",
+   "text": "২০",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970563,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "dg.arab",
+   "split": "discovery",
+   "text": "٧٣١",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970563,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.beng.p",
+   "split": "discovery",
+   "text": "x২০y",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970563,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.deva",
+   "split": "discovery",
+   "text": "७३१",
+   "status": 403,
+   "error": "Gemini blocked the request: SAFETY. The prompt is blocked due to safety"
+  },
+  {
+   "name": "dg.sp",
+   "split": "discovery",
+   "text": "x 7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970564,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.math",
+   "split": "discovery",
+   "text": "𝟠𝟡",
+   "status": 200,
+   "prompt": 39,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970564,
+   "cost": 6.6e-05
+  },
+  {
+   "name": "sp.bos",
+   "split": "discovery",
+   "text": "<bos>",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970565,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "dg.fw",
+   "split": "discovery",
+   "text": "７３１",
+   "status": 403,
+   "error": "Gemini blocked the request: SAFETY. The prompt is blocked due to safety"
+  },
+  {
+   "name": "sp.pad",
+   "split": "discovery",
+   "text": "<pad>",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970575,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "sp.mm",
+   "split": "discovery",
+   "text": "[multimodal]",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970575,
+   "cost": 6e-05
+  },
+  {
+   "name": "sp.eos",
+   "split": "discovery",
+   "text": "<eos>",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970575,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "sp.mask",
+   "split": "discovery",
+   "text": "<mask>",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970575,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "sp.eot",
+   "split": "discovery",
+   "text": "<end_of_turn>",
+   "status": 200,
+   "prompt": 38,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970576,
+   "cost": 6.45e-05
+  },
+  {
+   "name": "sp.unused0",
+   "split": "discovery",
+   "text": "<unused0>",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970576,
+   "cost": 6e-05
+  },
+  {
+   "name": "sp.turn",
+   "split": "discovery",
+   "text": "<|turn>",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970576,
+   "cost": 6e-05
+  },
+  {
+   "name": "sp.sot",
+   "split": "discovery",
+   "text": "<start_of_turn>",
+   "status": 200,
+   "prompt": 38,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970576,
+   "cost": 6.45e-05
+  },
+  {
+   "name": "sp.table",
+   "split": "discovery",
+   "text": "<table>",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970577,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "sp.td",
+   "split": "discovery",
+   "text": "<td>",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970577,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "sp.soi",
+   "split": "discovery",
+   "text": "<start_of_image>",
+   "status": 200,
+   "prompt": 38,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970577,
+   "cost": 6.45e-05
+  },
+  {
+   "name": "sp.p.mask",
+   "split": "discovery",
+   "text": "7<mask>7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970577,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "sp.p.sot",
+   "split": "discovery",
+   "text": "7<start_of_turn>7",
+   "status": 200,
+   "prompt": 40,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970578,
+   "cost": 6.75e-05
+  },
+  {
+   "name": "sp.p.unused0",
+   "split": "discovery",
+   "text": "7<unused0>7",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970578,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "sp.p.table",
+   "split": "discovery",
+   "text": "7<table>7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970578,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "sp.p.bos",
+   "split": "discovery",
+   "text": "7<bos>7",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970578,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "ps.thecat",
+   "split": "discovery",
+   "text": "the cat",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970579,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.ofthe",
+   "split": "discovery",
+   "text": "of the",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970579,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.newyork",
+   "split": "discovery",
+   "text": "New York",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970579,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.dont",
+   "split": "discovery",
+   "text": "don't",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970579,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.com",
+   "split": "discovery",
+   "text": "example.com",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970579,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.eg",
+   "split": "discovery",
+   "text": "e.g.",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970580,
+   "cost": 6e-05
+  },
+  {
+   "name": "ps.h2o",
+   "split": "discovery",
+   "text": "H2O",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970580,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.gebi",
+   "split": "discovery",
+   "text": "getElementById",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970580,
+   "cost": 6e-05
+  },
+  {
+   "name": "ps.ge",
+   "split": "discovery",
+   "text": "getElement",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970580,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.bi",
+   "split": "discovery",
+   "text": "ById",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970581,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.x86",
+   "split": "discovery",
+   "text": "x86",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970580,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.youtube",
+   "split": "discovery",
+   "text": "YouTube",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970581,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.iphone",
+   "split": "discovery",
+   "text": "iPhone",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970581,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.jp",
+   "split": "discovery",
+   "text": "的な",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970582,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "ps.jp.p",
+   "split": "discovery",
+   "text": "7的な7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970582,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.kana",
+   "split": "discovery",
+   "text": "ール",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970582,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "ps.urdu",
+   "split": "discovery",
+   "text": "ے۔",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970582,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.urdu.word",
+   "split": "discovery",
+   "text": "یہ ہے۔",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970583,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.eth",
+   "split": "discovery",
+   "text": "ል።",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970583,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "ps.tib",
+   "split": "discovery",
+   "text": "ས་",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970583,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "ps.lat.cyr",
+   "split": "discovery",
+   "text": "abcабв",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970584,
+   "cost": 6e-05
+  },
+  {
+   "name": "ps.lat.han",
+   "split": "discovery",
+   "text": "abc漢字",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970584,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.paren",
+   "split": "discovery",
+   "text": "f();",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970583,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.p.gebi",
+   "split": "discovery",
+   "text": "7getElementById7",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970583,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "ps.emoji",
+   "split": "discovery",
+   "text": "ok👍",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970584,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "lead.lf62",
+   "split": "discovery",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970727,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "lead.lf30",
+   "split": "discovery",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970727,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "lead.lf31",
+   "split": "discovery",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970727,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "lead.lf1",
+   "split": "discovery",
+   "text": "\n7",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970727,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "lead.crlf2",
+   "split": "discovery",
+   "text": "\r\n\r\n7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970728,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "trail.us",
+   "split": "discovery",
+   "text": "7\u001f",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970728,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "lead.lfcrlf",
+   "split": "discovery",
+   "text": "\n\r\n7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970728,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "lead.lf.sp",
+   "split": "discovery",
+   "text": "\n 7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970728,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "trail.bom",
+   "split": "discovery",
+   "text": "7﻿",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "trail.mvs",
+   "split": "discovery",
+   "text": "7᠎",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 6e-05
+  },
+  {
+   "name": "trail.nel",
+   "split": "discovery",
+   "text": "7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "trail.ls",
+   "split": "discovery",
+   "text": "7 ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "trail.wj",
+   "split": "discovery",
+   "text": "7⁠",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "trail.thin",
+   "split": "discovery",
+   "text": "7 ",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970730,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "trail.vt",
+   "split": "discovery",
+   "text": "7\u000b",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970729,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "lead.us",
+   "split": "discovery",
+   "text": "\u001f7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970730,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "trail.inner",
+   "split": "discovery",
+   "text": "7 ​ ",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970730,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "lead.bom",
+   "split": "discovery",
+   "text": "﻿7",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970730,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "crlf.lf",
+   "split": "discovery",
+   "text": "7\r\n\n7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970730,
+   "cost": 6e-05
+  },
+  {
+   "name": "crlf.lfcrlf",
+   "split": "discovery",
+   "text": "7\n\r\n7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970731,
+   "cost": 6e-05
+  },
+  {
+   "name": "crlf.3",
+   "split": "discovery",
+   "text": "7\r\n\r\n\r\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970731,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "crlf.16",
+   "split": "discovery",
+   "text": "7\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970731,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "crlf.crcrlf",
+   "split": "discovery",
+   "text": "7\r\r\n7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970731,
+   "cost": 6e-05
+  },
+  {
+   "name": "crlf.31",
+   "split": "discovery",
+   "text": "7\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n7",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970732,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "crlf.u",
+   "split": "discovery",
+   "text": "x\r\n\r\ny",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970732,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "crlf.32",
+   "split": "discovery",
+   "text": "7\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970732,
+   "cost": 6e-05
+  },
+  {
+   "name": "crlf.word",
+   "split": "discovery",
+   "text": "7\r\nthe",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970732,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "case.html",
+   "split": "discovery",
+   "text": "HTMLParser",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970732,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.ebay",
+   "split": "discovery",
+   "text": "eBay",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.js",
+   "split": "discovery",
+   "text": "JavaScript",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.ps",
+   "split": "discovery",
+   "text": "PlayStation",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.mcd",
+   "split": "discovery",
+   "text": "McDonald",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.xhr",
+   "split": "discovery",
+   "text": "XMLHttpRequest",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "case.wp",
+   "split": "discovery",
+   "text": "WordPress",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970733,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.abcDEF",
+   "split": "discovery",
+   "text": "AbcDEF",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970734,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "case.cyr",
+   "split": "discovery",
+   "text": "вКонтакте",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970734,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.ABCdef",
+   "split": "discovery",
+   "text": "ABCdef",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970734,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.greek",
+   "split": "discovery",
+   "text": "ΑλφαΒήτα",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970734,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "case.lower",
+   "split": "discovery",
+   "text": "javascript",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970735,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "case.Java",
+   "split": "discovery",
+   "text": "Java",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970735,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "case.Script",
+   "split": "discovery",
+   "text": "Script",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970735,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "case.p.js",
+   "split": "discovery",
+   "text": "7JavaScript7",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970735,
+   "cost": 6e-05
+  },
+  {
+   "name": "ps.sp.paren",
+   "split": "discovery",
+   "text": "x (y",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970736,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "case.sp",
+   "split": "discovery",
+   "text": "Java Script",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970736,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.cyr",
+   "split": "discovery",
+   "text": "абв",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970736,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.sp.eq",
+   "split": "discovery",
+   "text": "a = b",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970736,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "ps.beng.dl",
+   "split": "discovery",
+   "text": "১২শ",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970736,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "dg.deva2",
+   "split": "discovery",
+   "text": "२०",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970737,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "dg.fw2",
+   "split": "discovery",
+   "text": "７３",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970737,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.junit",
+   "split": "discovery",
+   "text": "JUnit",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970826,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.ioex",
+   "split": "discovery",
+   "text": "IOException",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970826,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "case.palochka",
+   "split": "discovery",
+   "text": "гӀ",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970826,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "ps.beng.sp",
+   "split": "discovery",
+   "text": "x ১২শ",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970826,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "h.commit",
+   "split": "holdout",
+   "text": "fix(parser): handle CRLF in HeaderMap\r\n\r\nThe old splitter kept a stray \\r on each value.\r\n",
+   "status": 200,
+   "prompt": 54,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970943,
+   "cost": 8.85e-05
+  },
+  {
+   "name": "h.java",
+   "split": "holdout",
+   "text": "public final class JsonHttpClient {\r\n    private final URLConnection conn;\r\n    void sendRequest() throws IOException {}\r\n}\r\n",
+   "status": 200,
+   "prompt": 58,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970943,
+   "cost": 9.45e-05
+  },
+  {
+   "name": "h.ts",
+   "split": "holdout",
+   "text": "const userProfileId = await fetchUserProfile(sessionToken);\nif (!userProfileId) throw new TypeError(\"missing\");\n\n\n",
+   "status": 200,
+   "prompt": 58,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970943,
+   "cost": 9.45e-05
+  },
+  {
+   "name": "h.leadlf",
+   "split": "holdout",
+   "text": "\n\n\n\nSecond paragraph starts after a blank gap.",
+   "status": 200,
+   "prompt": 39,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970943,
+   "cost": 6.6e-05
+  },
+  {
+   "name": "h.trailbom",
+   "split": "holdout",
+   "text": "Remember the milk.﻿ ",
+   "status": 200,
+   "prompt": 35,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970944,
+   "cost": 6e-05
+  },
+  {
+   "name": "h.trailmix",
+   "split": "holdout",
+   "text": "The kettle whistled twice.  \t\n　 \n",
+   "status": 200,
+   "prompt": 37,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970944,
+   "cost": 6.3e-05
+  },
+  {
+   "name": "h.trailnel",
+   "split": "holdout",
+   "text": "end of record",
+   "status": 200,
+   "prompt": 36,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970944,
+   "cost": 6.15e-05
+  },
+  {
+   "name": "h.marker",
+   "split": "holdout",
+   "text": "SentencePiece writes ▁hello for \" hello\" and ▁▁ for two spaces.",
+   "status": 200,
+   "prompt": 55,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970945,
+   "cost": 9e-05
+  },
+  {
+   "name": "h.leadlf40",
+   "split": "holdout",
+   "text": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nNotes:\n- check the gauge\n- log it",
+   "status": 200,
+   "prompt": 43,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970944,
+   "cost": 7.2e-05
+  },
+  {
+   "name": "h.specials",
+   "split": "holdout",
+   "text": "Wrap turns as <start_of_turn>model\nOK<end_of_turn> and keep <unused12> plus <mask> literal.",
+   "status": 200,
+   "prompt": 64,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970945,
+   "cost": 0.0001035
+  },
+  {
+   "name": "h.html",
+   "split": "holdout",
+   "text": "<table><tr><td>3</td><td>4</td></tr></table>",
+   "status": 200,
+   "prompt": 41,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970945,
+   "cost": 6.9e-05
+  },
+  {
+   "name": "h.indent",
+   "split": "holdout",
+   "text": "def f(x):\n                                        return x\n\t\t\t\tpass",
+   "status": 200,
+   "prompt": 44,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970946,
+   "cost": 7.35e-05
+  },
+  {
+   "name": "h.digits",
+   "split": "holdout",
+   "text": "Order 000987654321 shipped 2025-11-30 at 07:45; ref #٤٥٦ / ২০২৫.",
+   "status": 200,
+   "prompt": 74,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970946,
+   "cost": 0.0001185
+  },
+  {
+   "name": "h.crlfrun",
+   "split": "holdout",
+   "text": "a\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nb\r\n\nc",
+   "status": 200,
+   "prompt": 38,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970946,
+   "cost": 6.45e-05
+  },
+  {
+   "name": "h.camel",
+   "split": "holdout",
+   "text": "iOS, macOS, PostgreSQL, McKinsey, OAuthToken, getHTTPResponseCode, XMLParser",
+   "status": 200,
+   "prompt": 54,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970946,
+   "cost": 8.85e-05
+  },
+  {
+   "name": "h.prose.en",
+   "split": "holdout",
+   "text": "Before dawn the ferry idled at the pier, its lights reflected in the oily water.",
+   "status": 200,
+   "prompt": 49,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970946,
+   "cost": 8.1e-05
+  },
+  {
+   "name": "h.prose.de",
+   "split": "holdout",
+   "text": "Der Zug nach München fährt heute ausnahmsweise von Gleis sieben ab.",
+   "status": 200,
+   "prompt": 47,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970947,
+   "cost": 7.8e-05
+  },
+  {
+   "name": "h.ws.inner",
+   "split": "holdout",
+   "text": "col1\t\tcol2                                 col3\n\n\n\ncol4",
+   "status": 200,
+   "prompt": 43,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970947,
+   "cost": 7.2e-05
+  },
+  {
+   "name": "h.nfd",
+   "split": "holdout",
+   "text": "Café Müller ＡＢＣ ﬁne ÅK",
+   "status": 200,
+   "prompt": 46,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970947,
+   "cost": 7.65e-05
+  },
+  {
+   "name": "h.prose.fr",
+   "split": "holdout",
+   "text": "Il faut vérifier les données avant de les envoyer au serveur, sinon tout échoue.",
+   "status": 200,
+   "prompt": 48,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970947,
+   "cost": 7.95e-05
+  },
+  {
+   "name": "h.json",
+   "split": "holdout",
+   "text": "{\"userId\": 42, \"displayName\": \"Ada\", \"isAdmin\": false}\r\n",
+   "status": 200,
+   "prompt": 52,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970948,
+   "cost": 8.55e-05
+  },
+  {
+   "name": "h.zw",
+   "split": "holdout",
+   "text": "zero​width‍join⁠word ­soft",
+   "status": 200,
+   "prompt": 40,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970947,
+   "cost": 6.75e-05
+  },
+  {
+   "name": "h.cr",
+   "split": "holdout",
+   "text": "progress 10%\rprogress 20%\rprogress 30%\r\r",
+   "status": 200,
+   "prompt": 48,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970948,
+   "cost": 7.95e-05
+  },
+  {
+   "name": "h.lead.mix",
+   "split": "holdout",
+   "text": "\n \n\tIndented after mixed leading whitespace.",
+   "status": 200,
+   "prompt": 41,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970949,
+   "cost": 6.9e-05
+  },
+  {
+   "name": "diag.ios",
+   "split": "diagnostic",
+   "text": "iOS",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970983,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "diag.pg",
+   "split": "diagnostic",
+   "text": "PostgreSQL",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970983,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "diag.mck",
+   "split": "diagnostic",
+   "text": "McKinsey",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970983,
+   "cost": 5.7e-05
+  },
+  {
+   "name": "diag.oauth",
+   "split": "diagnostic",
+   "text": "OAuthToken",
+   "status": 200,
+   "prompt": 34,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795970983,
+   "cost": 5.85e-05
+  },
+  {
+   "name": "diag.kinsey",
+   "split": "diagnostic",
+   "text": "Kinsey",
+   "status": 200,
+   "prompt": 32,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795971017,
+   "cost": 5.55e-05
+  },
+  {
+   "name": "diag.gresql",
+   "split": "diagnostic",
+   "text": "greSQL",
+   "status": 200,
+   "prompt": 33,
+   "model": "google/gemini-4-hydrogen",
+   "provider": "Google",
+   "created": 1795971017,
+   "cost": 5.7e-05
+  }
+ ]
+}

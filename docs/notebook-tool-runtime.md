@@ -6,19 +6,19 @@ The critical distinction: **notebook support is file conversion/editing, not not
 
 ## Implementation files
 
-- [`crates/pi-edit/src/notebook.rs`](../crates/pi-edit/src/notebook.rs)
-- [`crates/pi-edit/src/files.rs`](../crates/pi-edit/src/files.rs)
+- [`crates/edit/src/notebook.rs`](../crates/edit/src/notebook.rs)
+- [`crates/edit/src/files.rs`](../crates/edit/src/files.rs)
 - [`src/tools/read.ts`](../packages/coding-agent/src/tools/read.ts)
 - [`src/tools/eval.ts`](../packages/coding-agent/src/tools/eval.ts)
 - [`src/eval/py/executor.ts`](../packages/coding-agent/src/eval/py/executor.ts)
 - [`src/eval/py/kernel.ts`](../packages/coding-agent/src/eval/py/kernel.ts)
 - [`src/eval/kernel-session-registry.ts`](../packages/coding-agent/src/eval/kernel-session-registry.ts)
 - [`src/eval/executor-base.ts`](../packages/coding-agent/src/eval/executor-base.ts)
-- [`packages/tui/src/tools/streaming-output.ts`](../packages/tui/src/tools/streaming-output.ts)
+- [`packages/coding-agent/src/tools/streaming-output.ts`](../packages/coding-agent/src/tools/streaming-output.ts)
 
 ## 1) Runtime boundary: editing vs executing
 
-## `.ipynb` file conversion (`crates/pi-edit/src/notebook.rs`)
+## `.ipynb` file conversion (`crates/edit/src/notebook.rs`)
 
 - `read` treats `.ipynb` files as notebooks unless the selector is `:raw`.
 - The default notebook view is editable text with markers:
@@ -68,7 +68,7 @@ A source line that itself looks like a cell marker is escaped on render by addin
 - If `cell:N` points at an unused existing cell, that cell is cloned, its `cell_type` and `source` are updated, and unrelated fields are preserved.
 - Existing code-cell `execution_count` and `outputs` are preserved rather than cleared, even when source changes; missing or null fields are initialized to `null` and `[]`. Editing therefore does not make stored outputs current.
 - Markdown/raw cells remove `execution_count` and `outputs`.
-- If no valid unused original index is present, a new cell with empty metadata is created.
+- If no valid unused original index is present, a new cell with empty metadata is created. In nbformat 4.5 or later, it gets a fresh random cell ID, independent of its position or prior saves.
 - Notebook-level metadata, format fields, and unrelated top-level fields survive because serialization clones the original document and replaces only `cells`.
 
 ## Error surfaces
@@ -94,7 +94,7 @@ Kernel semantics are implemented in `executePython` / `PythonKernel` and apply t
 - `session` (default)
    - kernels are cached by `(session id, cwd, interpreter)`
    - multiple owners can share a retained kernel for the same key
-   - foreground eval tool calls use exclusive concurrency; this is not a blanket lock on background cells or kernel-defined tool requests
+   - foreground eval tool calls wait for the earlier `eval` calls of their batch (and its earlier writes); this is not a blanket lock on background cells or kernel-defined tool requests
    - dead kernels are replaced before execution
 - `per-call`
    - creates a subprocess for the request
@@ -146,7 +146,7 @@ Cancellation/timeout:
 
 ## 6) Truncation and artifact behavior
 
-`OutputSink` in `packages/tui/src/tools/streaming-output.ts` is used by kernel execution paths:
+`OutputSink` in `packages/coding-agent/src/tools/streaming-output.ts` is used by kernel execution paths:
 
 - sanitizes every chunk
 - tracks total/output lines and bytes
@@ -173,7 +173,7 @@ Kernel-backed execution rendering expects:
 - optional structured status events
 - optional JSON output trees
 - image outputs
-- truncation warnings + optional `artifact://<id>` pointer
+- truncation warnings + optional `local://<id>.log` pointer
 
 This renderer behavior is unrelated to notebook JSON editing except that both reuse shared TUI primitives.
 

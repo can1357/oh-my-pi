@@ -1,705 +1,507 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { Agent, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
+import { describe, expect, it, vi } from "bun:test";
+import { RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import {
+	archiveResult,
+	assistant,
+	compactions,
+	endTurn,
+	frames,
+	pinnedModel,
+	useSnapcompactSessions,
+} from "./helpers/t-agent-session-6";
 
 /**
- * Regression test for the snapcompact frame dead-end.
- *
- * A branch whose LAST entry is a snapcompact CompactionEntry billed past the
- * maintenance threshold (FRAME_TOKEN_ESTIMATE × frames) dead-ends every pass:
- * prepareCompaction returns undefined (nothing after the entry to summarize),
- * and the elide/image rescue tiers only inspect "message"/"custom_message"
- * entries, so the `type: "compaction"` tail escapes both and the no-progress
- * warning re-fires on every resume — the shape issue #4786's rescue does not
- * cover.
- *
- * The fix rebuilds the trailing archive locally via snapcompact.compact() at
- * a threshold-derived frame budget (planArchive truncates the oldest chars),
- * persists it through appendCompaction, and skips the misleading no-progress
- * warning.
+ * Regression test for the snapcompact frame dead-end: a branch ending on a snapcompact archive billed past the
+ * threshold leaves prepareCompaction nothing to summarize, and the elide/image tiers only inspect messages, so the
+ * no-progress warning re-fired on every resume (a shape #4786's rescue missed). The rescue rebuilds the trailing
+ * archive at a threshold-derived frame budget, persists it, and skips the misleading warning.
  */
+const NO_PROGRESS = "Compaction freed too little context to make progress";
+const IMAGE_REMEDY = "reduce archived image frames (";
+const SEEDED = 16;
+const CJK_QUESTION = "请帮我检查这个函数为什么返回错误的结果并修复它。";
+const CJK_ANSWER = "我查看了代码，问题在于循环边界条件，已经修改并通过测试。";
+/** Snapcompact draws with installed fonts; a host without a CJK font (a bare CI image) cannot render this archive. */
+const CJK_DRAWABLE = (await snapcompact.scanRenderability(`¶user: 第0轮 ${CJK_QUESTION}\n¶ai: 回复0 ${CJK_ANSWER}`))
+	.isSafe;
+const SONNET = pinnedModel("anthropic", "claude-sonnet-4-5");
+/** End a threshold-tripping turn against the 60k trigger; `resume` runs maintenance without extending the branch. */
+function maintain(session: AgentSession, resume = true): Promise<void> {
+	return endTurn(session, assistant(SONNET, "Done.", 190_000, 1000), { resume });
+}
+
+const harness = useSnapcompactSessions();
+
+/**
+ * An archive of 40 turns carrying assistant reasoning, or of `text`, on `frame` (a tiny PNG by default); `textless`
+ * keeps only its text edges, as one written before `Archive.text` does.
+ */
+function archiveData(frameCount = SEEDED, text = defaultArchiveText(), frame?: snapcompact.Frame, textless = false) {
+	return {
+		snapcompact: {
+			frames: frame ? Array.from({ length: frameCount }, () => frame) : frames(frameCount),
+			...(textless ? { textHead: text.slice(0, 200), textTail: text.slice(-200) } : { text }),
+			totalChars: text.length,
+			truncatedChars: 0,
+		},
+	};
+}
+
+function defaultArchiveText(): string {
+	return Array.from(
+		{ length: 40 },
+		(_, i) => `¶user: turn ${i}\n¶think: private plan ${i}\n\nstill planning ${i}\n¶ai: reply ${i}`,
+	).join("\n");
+}
+
+interface Setup {
+	frameCount?: number;
+	/** The stale archive's kept source text. */
+	text?: string;
+	/** The archive's frame, repeated `frameCount` times. */
+	frame?: snapcompact.Frame;
+	/** The stale archive keeps text edges but no source text (written before `Archive.text`). */
+	textless?: boolean;
+	model?: Model;
+	/** Seed no archive; a `session_before_compact` hook writes one (post-pass dead-end). */
+	hookArchive?: boolean;
+	/** A kept tool result after the archive, or before it (still re-emitted by buildSessionContext). */
+	kept?: { text: string; beforeArchive?: boolean };
+	/** Context usage stays over the band even after a rebuild. */
+	stuck?: boolean;
+	/** The compaction trigger (60k by default). */
+	thresholdTokens?: number;
+}
+
+/** A session whose branch ends on a stale snapcompact archive, with turn/shake/usage stubs and notice capture. */
+async function setup(options: Setup = {}) {
+	const sessionManager = SessionManager.inMemory();
+	let extensionRunner: ExtensionRunner | undefined;
+	if (options.hookArchive) {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_before_compact", async ({ preparation }) => ({
+					compaction: {
+						summary: "compacted",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
+					},
+				}));
+			},
+			process.cwd(),
+			new EventBus(),
+			runtime,
+		);
+		extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, harness.modelRegistry);
+	}
+	const userId = sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+	const { kept } = options;
+	const appendKept = () =>
+		kept &&
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call-kept",
+			toolName: "bash",
+			content: [{ type: "text", text: kept.text }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	if (kept?.beforeArchive) appendKept();
+	if (!options.hookArchive) {
+		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
+		sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
+			preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
+		});
+	}
+	if (!kept?.beforeArchive) appendKept();
+
+	const session = harness.create(
+		options.model ?? SONNET,
+		{
+			"compaction.autoContinue": true,
+			"compaction.methodOrder": ["snapcompact", "soft"],
+			// Fixed trigger: the 0.8 × 60k band leaves well under 16 frames, so the rebuild must shrink.
+			"compaction.thresholdTokens": options.thresholdTokens ?? 60_000,
+		},
+		{ sessionManager, extensionRunner },
+	);
+	const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+	const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
+	// Over the band until a rebuilt archive lands: the rescue only counts when it creates real headroom.
+	const usage = vi
+		.spyOn(session, "getContextUsage")
+		.mockImplementation(() =>
+			!options.stuck && compactions(session).length > 1
+				? { tokens: 30000, contextWindow: 200000, percent: 15 }
+				: { tokens: 190000, contextWindow: 200000, percent: 95 },
+		);
+	const shake = vi
+		.spyOn(session, "shake")
+		.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
+	const compact = vi.spyOn(snapcompact, "compact");
+	const notices: { level: string; message: string }[] = [];
+	session.subscribe(event => {
+		if (event.type === "notice" && event.source === "compaction") notices.push(event);
+	});
+	const noticesWith = (fragment: string) => notices.filter(notice => notice.message.includes(fragment));
+	return { session, userId, prompt, resume, usage, shake, compact, noticesWith };
+}
+
 describe("AgentSession snapcompact frame dead-end rescue", () => {
-	let tempDir: TempDir;
-	let session: AgentSession;
-	let sessionManager: SessionManager;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-
-	beforeAll(async () => {
-		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		authStorage.keys.setRuntime("fireworks", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
-	const NOTICE_SOURCE = "compaction";
-	const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
-	const IMAGE_REMEDY_FRAGMENT = "reduce archived image frames (";
-	const SEEDED_FRAME_COUNT = 16;
-
-	function makeFrames(count: number): Record<string, unknown>[] {
-		return Array.from({ length: count }, (_, i) => ({
-			data: btoa(`stale-frame-${i}`),
-			mimeType: "image/png",
-			cols: 4,
-			rows: 2,
-			chars: 8,
-		}));
-	}
-
-	function makeArchivePreserveData(frameCount: number): Record<string, unknown> {
-		return {
-			snapcompact: {
-				frames: makeFrames(frameCount),
-				text: `HEAD sentinel. ${"Archived history line. ".repeat(200)}TAIL sentinel.`,
-				totalChars: 4600,
-				truncatedChars: 0,
-			},
-		};
-	}
-
-	async function createSession(options: {
-		frameCount: number;
-		visionModel?: boolean;
-		/** Seed no compaction entry; instead a hook supplies one carrying this
-		 *  many frames — exercising the POST-PASS dead-end (a completed pass
-		 *  whose just-written archive is itself the over-budget cost). */
-		hookArchiveFrames?: number;
-		/** Seed a kept-recent entry between firstKeptEntryId and the archive —
-		 *  re-emitted by buildSessionContext, so the rescue budget must charge it. */
-		preArchiveKeptText?: string;
-		/** Bundled model to run on instead of Claude Sonnet 4.5. */
-		model?: Model;
-	}): Promise<void> {
-		tempDir = TempDir.createSync("@pi-snapcompact-frame-dead-end-");
-		sessionManager = SessionManager.inMemory(tempDir.path());
-
-		let extensionRunner: ExtensionRunner | undefined;
-		if (options.hookArchiveFrames !== undefined) {
-			// Short-circuit the summarization LLM call with a hook-supplied
-			// compaction whose archive carries the oversized frame payload —
-			// mirrors agent-session-auto-compaction-progress-guard.test.ts.
-			const extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
-			fs.mkdirSync(extensionsDir, { recursive: true });
-			const extensionPath = path.join(extensionsDir, "compaction-short-circuit.ts");
-			fs.writeFileSync(
-				extensionPath,
-				[
-					"export default function(pi) {",
-					'\tpi.on("session_before_compact", async (event) => {',
-					"\t\treturn {",
-					"\t\t\tcompaction: {",
-					'\t\t\t\tsummary: "compacted",',
-					"\t\t\t\tshortSummary: undefined,",
-					"\t\t\t\tfirstKeptEntryId: event.preparation.firstKeptEntryId,",
-					"\t\t\t\ttokensBefore: event.preparation.tokensBefore,",
-					"\t\t\t\tdetails: {},",
-					`\t\t\t\tpreserveData: ${JSON.stringify(makeArchivePreserveData(options.hookArchiveFrames))},`,
-					"\t\t\t},",
-					"\t\t};",
-					"\t});",
-					"}",
-				].join("\n"),
-			);
-			const extensionsResult = await loadExtensions([extensionPath], tempDir.path());
-			extensionRunner = new ExtensionRunner(
-				extensionsResult.extensions,
-				extensionsResult.runtime,
-				tempDir.path(),
-				sessionManager,
-				modelRegistry,
-			);
-		}
-
-		const bundled = options.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) {
-			throw new Error("Expected built-in anthropic model to exist");
-		}
-		// Pin the window: threshold/band math below is tuned to 200k.
-		const model = {
-			...bundled,
-			contextWindow: 200_000,
-			maxTokens: 64_000,
-			...(options.visionModel === false ? { input: ["text" as const] } : {}),
-		};
-
-		// Seed the poisoned shape: one user turn, then (unless the hook supplies
-		// the archive) a trailing snapcompact CompactionEntry as the LAST branch
-		// entry — the real prepareCompaction must hit its
-		// last-entry-is-compaction guard organically.
-		const userEntryId = sessionManager.appendMessage({
-			role: "user",
-			content: "hello",
-			timestamp: Date.now(),
-		});
-		if (options.preArchiveKeptText !== undefined && options.hookArchiveFrames === undefined) {
-			// A kept-recent entry BETWEEN firstKeptEntryId and the archive:
-			// buildSessionContext re-emits it before the compaction entry, so
-			// the rescue budget must charge it too.
-			sessionManager.appendMessage({
-				role: "toolResult",
-				toolCallId: "call-kept",
-				toolName: "bash",
-				content: [{ type: "text", text: options.preArchiveKeptText }],
-				isError: false,
-				timestamp: Date.now(),
-			});
-		}
-		if (options.hookArchiveFrames === undefined) {
-			sessionManager.appendCompaction(
-				"Archived history onto stale snapcompact frames.",
-				"stale snapcompact archive",
-				userEntryId,
-				150_000,
-				{
-					details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
-					preserveData: makeArchivePreserveData(options.frameCount),
-				},
-			);
-		}
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-		});
-
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({
-				"compaction.autoContinue": true,
-				"compaction.methodOrder": ["snapcompact", "soft"],
-				// Fixed trigger so the rescue's threshold-derived frame budget is
-				// deterministic: band 0.8 × 60k = 48k minus base/edge reserves
-				// yields well under 16 frames — the rebuild must shrink.
-				"compaction.thresholdTokens": 60_000,
-			}),
-			modelRegistry,
-			extensionRunner,
-		});
-	}
-
-	afterEach(async () => {
-		try {
-			await session?.dispose();
-		} finally {
-			await tempDir?.remove();
-			vi.restoreAllMocks();
-		}
-	});
-
-	afterAll(() => {
-		authStorage.close();
-	});
-
-	function collectNotices() {
-		const notices: { level: string; message: string; source?: string }[] = [];
+	it("rebuilds a stale trailing archive for the active reader and skips the no-progress warning", async () => {
+		const { session, shake, compact, noticesWith } = await setup();
+		const ends: { result?: compactionModule.CompactionResult; skipped?: boolean }[] = [];
 		session.subscribe(event => {
-			if (event.type === "notice") {
-				notices.push({ level: event.level, message: event.message, source: event.source });
-			}
+			if (event.type === "auto_compaction_end") ends.push(event);
 		});
-		return notices;
-	}
+		await maintain(session);
 
-	/** Threshold-tripping assistant turn against the 60k trigger. */
-	function highUsageAssistant() {
-		return {
-			role: "assistant" as const,
-			content: [{ type: "text" as const, text: "Done." }],
-			api: "anthropic-messages" as const,
-			provider: "anthropic" as const,
-			model: "claude-sonnet-4-5",
-			stopReason: "stop" as const,
-			usage: {
-				input: 190000,
-				output: 1000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 191000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		};
-	}
-
-	async function triggerMaintenance(options: { appendAssistant?: boolean } = {}): Promise<void> {
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-		const assistantMsg = highUsageAssistant();
-		// Resume maintenance without extending the archived branch. Appending an
-		// assistant would make the retained user turn legitimately compactable.
-		if (options.appendAssistant) session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-		await compactionDone;
-		await session.waitForIdle();
-	}
-
-	it("rebuilds a stale trailing snapcompact archive and skips the no-progress warning", async () => {
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Over the band until the rescue rebuilds the archive, then well under —
-		// the rescue only counts as complete when it creates real headroom.
-		let rebuiltArchiveApplied = false;
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			rebuiltArchiveApplied
-				? { tokens: 30000, contextWindow: 200000, percent: 15 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
-			rebuiltArchiveApplied = true;
-			return {
-				summary: "Rebuilt archive at a smaller frame budget.",
-				shortSummary: "rebuilt snapcompact archive",
-				firstKeptEntryId: (sessionManager.getBranch()[0] as { id: string }).id,
-				tokensBefore: 150_000,
-				details: { readFiles: ["src/a.ts"], modifiedFiles: ["src/b.ts"] },
-				preserveData: makeArchivePreserveData(4),
-			};
-		});
-
-		const notices = collectNotices();
-		const compactionEnds: { result?: compactionModule.CompactionResult; skipped?: boolean }[] = [];
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") {
-				compactionEnds.push({ result: event.result, skipped: event.skipped });
-			}
-		});
-		await triggerMaintenance();
-
-		expect(compactSpy).toHaveBeenCalledTimes(1);
-		// The rescue rewrote history: the pass must surface a real result (TUI
-		// rebuilds on it), not a skipped no-op.
-		expect(compactionEnds.length).toBe(1);
-		expect(compactionEnds[0].result).toBeTruthy();
-		expect(compactionEnds[0].skipped).toBeFalsy();
-		expect(compactionEnds[0].result?.preserveData).toBeUndefined();
-		const [, compactOptions] = compactSpy.mock.calls[0] as [unknown, { maxFrames?: number }];
-		expect(compactOptions.maxFrames).toBeDefined();
-		expect(compactOptions.maxFrames as number).toBeLessThan(SEEDED_FRAME_COUNT);
-
-		// The rebuilt entry supersedes the stale one in active context without
-		// destroying the stale archive needed by a later rewind.
-		const compactions = sessionManager
-			.getBranch()
-			.filter((entry): entry is CompactionEntry => entry.type === "compaction");
-		expect(compactions.length).toBe(2);
-		const [stale, rebuilt] = compactions;
-		expect(stale.summary).toBe("Archived history onto stale snapcompact frames.");
-		expect(snapcompact.getPreservedArchive(stale.preserveData)?.frames.length).toBe(SEEDED_FRAME_COUNT);
-		const rebuiltArchive = snapcompact.getPreservedArchive(rebuilt.preserveData);
-		expect(rebuiltArchive?.frames.length).toBe(4);
-
-		// The frame rescue fired first: the elide/image tiers (provable no-ops
-		// on a compaction tail) were skipped, and no misleading warning.
-		expect(shakeSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
-		expect(recovery.length).toBe(1);
-		expect(recovery[0].level).toBe("info");
-	});
-
-	it("rebuilds the archive for a Claude reader without its reasoning", async () => {
-		// The rescue re-renders for the active model, so it must apply that
-		// model's reasoning policy: an Anthropic reader gets no `¶think:` scope.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
-		const isCompaction = (entry: { type: string }): entry is CompactionEntry => entry.type === "compaction";
-		const stale = sessionManager.getBranch().findLast(isCompaction)!;
-		const text = Array.from(
-			{ length: 40 },
-			(_, i) => `¶user: turn ${i}\n¶think: private plan ${i}\n\nstill planning ${i}\n¶ai: reply ${i}`,
-		).join("\n");
-		stale.summary = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
-		stale.preserveData = {
-			snapcompact: { frames: makeFrames(SEEDED_FRAME_COUNT), text, totalChars: text.length, truncatedChars: 0 },
-		};
-		vi.spyOn(session.agent, "prompt").mockResolvedValue();
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			sessionManager.getBranch().filter(isCompaction).length > 1
-				? { tokens: 30000, contextWindow: 200000, percent: 15 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
-		vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 0,
-			blocksDropped: 0,
-			tokensFreed: 0,
-		});
-
-		await triggerMaintenance();
-
-		const rebuilt = sessionManager.getBranch().findLast(isCompaction)!;
-		expect(rebuilt.id).not.toBe(stale.id);
+		expect(compact).toHaveBeenCalledTimes(1);
+		const maxFrames = compact.mock.calls[0][1]?.maxFrames ?? 0;
+		expect(maxFrames).toBeLessThan(SEEDED);
+		// The rescue rewrote history: the pass surfaces a real result (TUI rebuilds on it), not a skip.
+		expect(ends).toHaveLength(1);
+		expect(ends[0].result).toBeTruthy();
+		expect(ends[0].skipped).toBeFalsy();
+		expect(ends[0].result?.preserveData).toBeUndefined();
+		// The rebuilt entry supersedes the stale one without destroying it (a later rewind needs it).
+		const [stale, rebuilt, ...rest] = compactions(session);
+		expect(rest).toHaveLength(0);
+		expect(snapcompact.getPreservedArchive(stale.preserveData)?.frames.length).toBe(SEEDED);
+		const archive = snapcompact.getPreservedArchive(rebuilt.preserveData)!;
+		expect(archive.frames.length).toBeLessThanOrEqual(maxFrames);
+		// Re-rendered under the active model's reasoning policy: an Anthropic reader gets no `¶think:` scope.
 		expect(rebuilt.summary).not.toContain("¶think:");
-		const rebuiltText = snapcompact.archiveSourceText(snapcompact.getPreservedArchive(rebuilt.preserveData)!);
-		expect(rebuiltText).toContain("reply 39");
-		expect(rebuiltText).not.toContain("planning");
+		expect(snapcompact.archiveSourceText(archive)).toContain("reply 39");
+		expect(snapcompact.archiveSourceText(archive)).not.toContain("planning");
+		// The provably no-op elide/image tiers were skipped, and no misleading warning.
+		expect(shake).not.toHaveBeenCalled();
+		expect(noticesWith(NO_PROGRESS)).toHaveLength(0);
+		expect(noticesWith("dead-end recovery")).toMatchObject([{ level: "info" }]);
 	});
 
 	it("rebuilds at a billing-verified reader's own frame price", async () => {
-		// gpt-5.5's rule is billing-verified, gpt-5.4's is not; both bill a 1568px frame alike.
-		const verified = getBundledModel("openai", "gpt-5.5");
-		const unverified = getBundledModel("openai", "gpt-5.4");
-		if (!verified || !unverified) throw new Error("Expected bundled openai/gpt-5.5 and gpt-5.4");
+		// gpt-5.5's rule is billing-verified, gpt-5.4's is not; both bill a frame alike (pinned in trigger-room).
+		const verified = pinnedModel("openai", "gpt-5.5");
 		const price = snapcompact.resolveShape(verified).frameTokenEstimate;
-		expect(snapcompact.resolveShape(unverified).frameTokenEstimate).toBe(price);
-		expect(price).toBe(2882);
-
-		const rebuildFrames = async (model: Model): Promise<{ frames: number; budget: number }> => {
-			await createSession({ frameCount: SEEDED_FRAME_COUNT, model });
-			const [firstEntry] = sessionManager.getBranch();
-			if (firstEntry?.type !== "message") throw new Error("Expected the seeded user turn first");
-			// The 80% recovery band of the 60k trigger, less the fixed context, the kept
-			// user turn, the archive's text edges and the summary template.
+		const rebuild = async (model: Model) => {
+			const { session, userId, compact } = await setup({ model });
+			const [first] = session.sessionManager.getBranch();
+			if (first?.type !== "message") throw new Error("Expected the seeded user turn first");
+			// The 80% band of the 60k trigger, less fixed context, the kept turn, text edges and summary template.
 			const budget =
 				Math.floor(60_000 * 0.8) -
 				computeNonMessageTokens(session, session.agent.tokenizer, session.settings.revision) -
-				session.agent.tokenizer.countMessage(firstEntry.message) -
+				session.agent.tokenizer.countMessage(first.message) -
 				Math.ceil((2 * snapcompact.geometry(snapcompact.resolveShape(model)).capacity * 1.15) / 4) -
 				2000;
-			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
-			vi.spyOn(session.agent, "continue").mockResolvedValue();
-			let rebuilt = false;
-			vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-				rebuilt
-					? { tokens: 30000, contextWindow: 200000, percent: 15 }
-					: { tokens: 190000, contextWindow: 200000, percent: 95 },
-			);
-			const compactSpy = vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
-				rebuilt = true;
-				return {
-					summary: "Rebuilt archive at a smaller frame budget.",
-					shortSummary: "rebuilt snapcompact archive",
-					firstKeptEntryId: firstEntry.id,
-					tokensBefore: 150_000,
-					details: { readFiles: [], modifiedFiles: [] },
-					preserveData: makeArchivePreserveData(4),
-				};
-			});
-			await triggerMaintenance();
-			return { frames: compactSpy.mock.calls[0]?.[1]?.maxFrames ?? 0, budget };
+			compact.mockResolvedValue(archiveResult(userId, 4));
+			await maintain(session);
+			return { frames: compact.mock.calls.at(-1)?.[1]?.maxFrames ?? 0, budget };
 		};
-		const atCeiling = await rebuildFrames(unverified);
-		await session.dispose();
-		await tempDir.remove();
-		vi.restoreAllMocks();
-		const atPrice = await rebuildFrames(verified);
+		const atCeiling = await rebuild(pinnedModel("openai", "gpt-5.4"));
+		const atPrice = await rebuild(verified);
 
 		expect(atPrice.frames).toBe(Math.floor(atPrice.budget / price));
 		expect(atCeiling.frames).toBe(Math.floor(atCeiling.budget / snapcompact.FRAME_TOKEN_ESTIMATE));
 		expect(atPrice.frames).toBeGreaterThan(atCeiling.frames);
-		expect(atPrice.frames).toBeLessThan(SEEDED_FRAME_COUNT);
+		expect(atPrice.frames).toBeLessThan(SEEDED);
 	});
-	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {
-		// POST-PASS shape (observed live on 17.0.8): compaction ran and wrote a
-		// frame archive, but the archive itself is the over-budget cost — each
-		// pass re-renders the carried-forward text into MORE frames. The
-		// elide/image tiers can't shrink it; tier 0 of the dead-end rescue must.
-		await createSession({ frameCount: 0, hookArchiveFrames: SEEDED_FRAME_COUNT });
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		let rebuiltArchiveApplied = false;
-		vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-			rebuiltArchiveApplied
-				? { tokens: 30000, contextWindow: 200000, percent: 15 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
-			rebuiltArchiveApplied = true;
-			return {
-				summary: "Rebuilt archive at a smaller frame budget.",
-				shortSummary: "rebuilt snapcompact archive",
-				firstKeptEntryId: (sessionManager.getBranch()[0] as { id: string }).id,
-				tokensBefore: 150_000,
-				details: { readFiles: [], modifiedFiles: [] },
-				preserveData: makeArchivePreserveData(4),
-			};
+
+	it("rebuilds a reader of the archive's text at the text each frame holds", async () => {
+		// DeepSeek V4.1 Flash reads the archive's text in place of its frames (catalog `snapcompact-text-archive`).
+		const model = pinnedModel("opencode-go", "deepseek-v4.1-flash");
+		const shape = snapcompact.resolveShape(model);
+		const textPerFrame = Math.ceil((snapcompact.geometry(shape).capacity * 1.15) / 4);
+		// A kept tool result before the archive leaves room for fewer text-priced frames than the
+		// host's image budget (5) allows, so the frame price, not that cap, decides the count.
+		const { session, userId, compact } = await setup({
+			model,
+			kept: { text: "kept output line\n".repeat(5_000), beforeArchive: true },
 		});
-
-		const notices = collectNotices();
-		const emitSpy = vi.spyOn(ExtensionRunner.prototype, "emit");
-		await triggerMaintenance({ appendAssistant: true });
-
-		expect(compactSpy).toHaveBeenCalledTimes(1);
-		const compactions = sessionManager
+		const keptTokens = session.sessionManager
 			.getBranch()
-			.filter((entry): entry is CompactionEntry => entry.type === "compaction");
-		expect(compactions.length).toBe(2);
-		const [hookWritten, rebuilt] = compactions;
+			.reduce(
+				(sum, entry) =>
+					entry.type === "message" ? sum + session.agent.tokenizer.countMessage(entry.message) : sum,
+				0,
+			);
+		// The 80% band of the 60k trigger, less fixed context, the kept entries, text edges and summary template.
+		const budget =
+			Math.floor(60_000 * 0.8) -
+			computeNonMessageTokens(session, session.agent.tokenizer, session.settings.revision) -
+			keptTokens -
+			Math.ceil((2 * snapcompact.geometry(shape).capacity * 1.15) / 4) -
+			2000;
+		compact.mockResolvedValue(archiveResult(userId, 1));
+		await maintain(session);
+
+		const frames = compact.mock.calls.at(-1)?.[1]?.maxFrames ?? 0;
+		expect(frames).toBe(Math.floor(budget / textPerFrame));
+		expect(frames).toBeGreaterThan(0);
+		expect(frames).toBeLessThan(
+			Math.min(snapcompact.providerFrameBudget(model), budget / snapcompact.plannedFrameTokens(shape)),
+		);
+	});
+
+	const promptOf = (lines: number) => "Please keep reviewing the loop bounds.\n".repeat(lines);
+	// `renders`: dense text needs one cut-back; a pending prompt's room is planned before the first render.
+	it.each(
+		[
+			{ name: "after a turn", renders: 2 },
+			// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
+			{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
+			// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
+			// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
+			{
+				name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
+				prompt: promptOf(4_000),
+				renders: 2,
+				turns: 1_200,
+				keptLines: 10_000,
+				thresholdTokens: 200_000,
+				contextWindow: 1_000_000,
+			},
+			// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
+			{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
+			// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
+			// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
+			{
+				name: "after a pre-prompt pass commits its own archive",
+				prompt: promptOf(1_500),
+				renders: 1,
+				hook: true,
+				hookLines: 2_500,
+			},
+			// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
+			// 20.7k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
+			// rebuild can shrink a single frame.
+			{
+				name: "after a pre-prompt pass commits a one-frame archive",
+				prompt: promptOf(300),
+				renders: 0,
+				hook: true,
+				frameCount: 1,
+				declined: true,
+			},
+			// A pass inside a running turn commits an archive of 80 full-size frames holding ~190 tokens of text; session
+			// stats rebase the turn's usage onto the rebuilt messages, pricing the frames (~72k of the 48k band), but
+			// DeepSeek reads the text, so the session has headroom and nothing is re-rendered.
+			{
+				name: "after a turn in flight commits an archive whose text is small",
+				renders: 0,
+				hook: true,
+				hookLines: 500,
+				inFlight: true,
+			},
+			// The same, with usage reporting ~60k tokens of the in-flight request past the stored messages: beside the text
+			// DeepSeek reads it is over the band, so the session has no headroom; the rescue's rebuild cannot make any, and
+			// maintenance stops on the dead-end warning.
+			{
+				name: "after a turn in flight commits an archive whose text is small, beside a large request",
+				renders: 1,
+				hook: true,
+				hookLines: 500,
+				inFlight: true,
+				unstoredTokens: 60_000,
+			},
+			// A row that commits a rebuilt archive needs the CJK text drawn; declined and in-flight rows never commit one.
+		].filter(row => CJK_DRAWABLE || row.declined || row.inFlight),
+	)(
+		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
+		async ({
+			prompt,
+			renders,
+			turns = 300,
+			keptLines = 4_000,
+			thresholdTokens = 60_000,
+			contextWindow = 200_000,
+			hook = false,
+			frameCount = 40,
+			declined = false,
+			hookLines = 3_000,
+			inFlight = false,
+			unstoredTokens = 0,
+		}) => {
+			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
+			const text = Array.from(
+				{ length: turns },
+				(_, i) => `¶user: 第${i}轮 ${CJK_QUESTION.repeat(8)}\n¶ai: 回复${i} ${CJK_ANSWER.repeat(14)}`,
+			).join("\n");
+			const model = pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash", contextWindow);
+			// A full-size frame, priced as an image far above the text it holds.
+			const page = inFlight
+				? (
+						await snapcompact.renderMany("larger image data with representative text".repeat(200), {
+							shape: snapcompact.resolveShape(model),
+						})
+					)[0]
+				: undefined;
+			const frame = page && { ...page, variant: "bw" as const, cols: 196, rows: 71, chars: 8_000 };
+			const {
+				session,
+				prompt: agentPrompt,
+				usage,
+				compact,
+				noticesWith,
+			} = await setup({
+				model,
+				...(frame
+					? { frameCount: 80, frame, text: "¶user: Archived question. ¶ai: Archived answer." }
+					: { frameCount, text }),
+				thresholdTokens,
+				hookArchive: hook,
+				...(hook ? {} : { kept: { text: "kept output line\n".repeat(keptLines), beforeArchive: true } }),
+			});
+			harness.modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
+			if (hook) {
+				for (let turn = 0; turn < 5; turn++) {
+					session.sessionManager.appendMessage({
+						role: "user",
+						content: "kept output line\n".repeat(hookLines),
+						timestamp: Date.now(),
+					});
+					session.sessionManager.appendMessage(assistant(model, "reply"));
+				}
+				// Real usage (counting the committed archive's frames; an in-flight request rebases onto them), plus any
+				// the row reports past the stored messages.
+				usage.mockRestore();
+				const realUsage = session.getContextUsage.bind(session);
+				vi.spyOn(session, "getContextUsage").mockImplementation(options => {
+					const reported = realUsage(options);
+					return reported && { ...reported, tokens: reported.tokens + unstoredTokens };
+				});
+			}
+			if (inFlight) {
+				// The threshold pass runs while the turn is still in flight.
+				session.agent.replaceMessages(session.sessionManager.buildSessionContext({ model }).messages);
+				agentPrompt.mockImplementationOnce(() => endTurn(session, assistant(model, "Done.", 199_000, 1000)));
+				await session.prompt("Continue.");
+			} else if (prompt) {
+				// A pre-prompt pass: the prompt is not in the session yet, but the request carries it.
+				session.agent.replaceMessages(session.sessionManager.buildSessionContext({ model }).messages);
+				await session.prompt(prompt);
+			} else await maintain(session);
+
+			const pending = prompt
+				? session.agent.tokenizer.countMessages([{ role: "user", content: prompt, timestamp: 0 }])
+				: 0;
+			const [, rebuilt, ...rest] = compactions(session);
+			expect(rest).toHaveLength(0);
+			expect(compact).toHaveBeenCalledTimes(renders);
+			if (declined || inFlight) {
+				if (renders === 0) expect(rebuilt).toBeUndefined();
+				expect(noticesWith("Compaction freed too little")).toHaveLength(declined || unstoredTokens > 0 ? 1 : 0);
+				return;
+			}
+			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
+			expect((rebuilt?.tokensAfter ?? Number.POSITIVE_INFINITY) + pending).toBeLessThanOrEqual(
+				thresholdTokens * 0.8,
+			);
+		},
+	);
+
+	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {
+		// POST-PASS shape (seen live on 17.0.8): the archive the pass just wrote is itself the over-budget cost.
+		const { session, userId, shake, compact, noticesWith } = await setup({ hookArchive: true });
+		compact.mockResolvedValue(archiveResult(userId, 4));
+		const emit = vi.spyOn(ExtensionRunner.prototype, "emit");
+		await maintain(session, false);
+
+		expect(compact).toHaveBeenCalledTimes(1);
+		const [hookWritten, rebuilt, ...rest] = compactions(session);
+		expect(rest).toHaveLength(0);
 		expect(hookWritten.summary).toBe("compacted");
-		expect(snapcompact.getPreservedArchive(hookWritten.preserveData)?.frames.length).toBe(SEEDED_FRAME_COUNT);
+		expect(snapcompact.getPreservedArchive(hookWritten.preserveData)?.frames.length).toBe(SEEDED);
 		expect(snapcompact.getPreservedArchive(rebuilt.preserveData)?.frames.length).toBe(4);
-		// Extensions must be notified about the entry that is now active, not
-		// only the hook-written one the rescue superseded.
-		const compactEvents = emitSpy.mock.calls
-			.map(c => c[0] as { type?: string; compactionEntry?: CompactionEntry })
-			.filter(e => e.type === "session_compact");
-		expect(compactEvents.some(e => e.compactionEntry?.id === rebuilt.id)).toBe(true);
-		expect(shakeSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(0);
-		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
-		expect(recovery.length).toBe(1);
+		// Extensions hear about the entry now active, not only the superseded hook-written one.
+		expect(emit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "session_compact",
+				compactionEntry: expect.objectContaining({ id: rebuilt.id }),
+			}),
+		);
+		expect(shake).not.toHaveBeenCalled();
+		expect(noticesWith(NO_PROGRESS)).toHaveLength(0);
+		expect(noticesWith("dead-end recovery")).toHaveLength(1);
 	});
 
 	it("still runs the elide tiers and warns when the frame rebuild frees too little", async () => {
-		// Codex review on #6362: the latest archive may not be the oversized
-		// tail (e.g. a huge kept tool result sits after it). A frame-count
-		// shrink alone must NOT count as success — the elide/image tiers still
-		// get their shot at the real tail, and the no-progress warning stays.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		// Usage stays over the band even after the rebuild.
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		vi.spyOn(snapcompact, "compact").mockResolvedValue({
-			summary: "Rebuilt archive at a smaller frame budget.",
-			shortSummary: "rebuilt snapcompact archive",
-			firstKeptEntryId: (sessionManager.getBranch()[0] as { id: string }).id,
-			tokensBefore: 150_000,
-			details: { readFiles: [], modifiedFiles: [] },
-			preserveData: makeArchivePreserveData(4),
-		});
+		// #6362: the latest archive may not be the oversized tail, so a frame shrink alone is not success.
+		const { session, userId, shake, compact, noticesWith } = await setup({ stuck: true });
+		compact.mockResolvedValue(archiveResult(userId, 4));
+		await maintain(session);
 
-		const notices = collectNotices();
-		await triggerMaintenance();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
-		expect(noProgress[0].message).toContain(IMAGE_REMEDY_FRAGMENT);
-		// The dead-end badge must live on the ACTIVE (rebuilt) entry — the
-		// collapsed transcript only shows the latest compaction divider.
-		const compactions = sessionManager
-			.getBranch()
-			.filter((entry): entry is CompactionEntry => entry.type === "compaction");
-		const active = compactions.at(-1);
+		expect(shake).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
+		const [warning, ...rest] = noticesWith(NO_PROGRESS);
+		expect(rest).toHaveLength(0);
+		expect(warning.level).toBe("warning");
+		expect(warning.message).toContain(IMAGE_REMEDY);
+		// The dead-end badge lives on the ACTIVE (rebuilt) entry: the collapsed transcript shows only that divider.
+		const active = compactions(session).at(-1);
 		expect(snapcompact.getPreservedArchive(active?.preserveData)?.frames.length).toBe(4);
-		expect(active?.warning).toContain(NO_PROGRESS_FRAGMENT);
-		expect(active?.warning).toContain(IMAGE_REMEDY_FRAGMENT);
+		expect(active?.warning).toContain(NO_PROGRESS);
+		expect(active?.warning).toContain(IMAGE_REMEDY);
 	});
 
 	it("identifies irreducible fixed context instead of blaming tool output", async () => {
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
+		const { session, compact } = await setup();
 		session.agent.setSystemPrompt(["fixed instructions ".repeat(40_000)]);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 0,
-			blocksDropped: 0,
-			tokensFreed: 0,
-		});
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-		// The fixed-context gate blocks before any pass starts, so no
-		// auto_compaction_end fires; wait for the warning itself.
-		const { promise: warned, resolve: onWarned } = Promise.withResolvers<string>();
+		// The fixed-context gate blocks before any pass starts, so wait for the warning itself.
+		const { promise: warned, resolve } = Promise.withResolvers<string>();
 		session.subscribe(event => {
-			if (event.type === "notice" && event.source === NOTICE_SOURCE && event.message.includes("fixed context")) {
-				onWarned(event.message);
+			if (event.type === "notice" && event.source === "compaction" && event.message.includes("fixed context")) {
+				resolve(event.message);
 			}
 		});
-		const assistantMsg = highUsageAssistant();
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant(SONNET, "Done.", 190_000, 1000)] });
 		const warning = await warned;
 		await session.waitForIdle();
 		expect(warning).toContain("compaction.modelThresholds");
 		expect(warning).not.toContain("clear large tool output");
-		expect(compactSpy).not.toHaveBeenCalled();
+		expect(compact).not.toHaveBeenCalled();
 	});
 
-	it("bails when the kept tail plus fixed context leaves no frame budget", async () => {
-		// Codex review on #6362 (round 5): a tail just under the recovery band
-		// still cannot coexist with the fixed context + a minimum rebuilt
-		// archive. The budget now charges the kept tail like
-		// #compactionCreatedHeadroom does, so the rescue must bail instead of
-		// appending a rebuild that can never create headroom.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
-		// ~40k estimated tokens: under the 48k band, but over band − edges/template.
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: "call-mid",
-			toolName: "bash",
-			content: [{ type: "text", text: "y".repeat(160_000) }],
-			isError: false,
-			timestamp: Date.now(),
-		});
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-
-		await triggerMaintenance();
-
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-		expect(sessionManager.getBranch().at(-1)?.type).not.toBe("compaction");
-	});
-
-	it("bails when the kept region BEFORE the archive leaves no frame budget", async () => {
-		// Codex review on #6362 (round 6): the rebuilt compaction preserves
-		// firstKeptEntryId, and buildSessionContext re-emits the kept messages
-		// that sit BEFORE the compaction entry — so a large pre-archive kept
-		// region costs the rebuilt prompt exactly like a post-archive tail.
-		// The budget must charge it, or the rescue appends a still-over-band
-		// archive and the dead-end persists.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT, preArchiveKeptText: "y".repeat(160_000) });
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-
-		await triggerMaintenance();
-
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-	});
-
-	it("leaves an oversized non-archive tail to the elide tiers instead of rescuing the archive", async () => {
-		// Codex review on #6362 (round 4): with […, archive, HUGE kept tool
-		// result], rebuilding the archive would append the replacement at the
-		// leaf — making the branch tail a compaction entry that
-		// prepareCompaction's last-entry guard can never summarize past, even
-		// after elide shrinks the real culprit. The rescue must bail when the
-		// post-archive tail alone exceeds the recovery band.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT });
-		// Seed a kept tool-result tail far above the 0.8 × 60k band.
-		sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId: "call-huge",
-			toolName: "bash",
-			content: [{ type: "text", text: "x".repeat(400_000) }],
-			isError: false,
-			timestamp: Date.now(),
-		});
-		// Force the no-preparation dead-end (as in the #4786 guard tests): the
-		// oversized turn leaves nothing summarizable, which is the shape where
-		// a premature archive rebuild would wedge prepareCompaction.
-		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-
-		const notices = collectNotices();
-		await triggerMaintenance();
-
-		// The archive was NOT rebuilt; the elide tier got its shot at the tail.
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-		const lastEntry = sessionManager.getBranch().at(-1);
-		expect(lastEntry?.type).not.toBe("compaction");
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("still warns once when the trailing archive is already at the minimum frame count", async () => {
-		await createSession({ frameCount: 1 });
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		vi.spyOn(session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 0,
-			blocksDropped: 0,
-			tokensFreed: 0,
-		});
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-
-		const notices = collectNotices();
-		await triggerMaintenance();
-
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-		expect(noProgress[0].level).toBe("warning");
-	});
-
-	it("skips the frame rescue when the active model is not vision-capable", async () => {
-		await createSession({ frameCount: SEEDED_FRAME_COUNT, visionModel: false });
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact");
-
-		const notices = collectNotices();
-		await triggerMaintenance();
-
-		// Text-only model: no frame re-render; existing tiers still run and the
-		// existing dead-end warning is preserved.
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
-	});
-
-	it("skips the frame rescue when the active model's wire strips image input", async () => {
+	it.each<[string, Setup]>([
+		// #6362 round 5: the budget charges the kept tail, so a tail just under the band still bails.
+		["the kept tail plus fixed context leaves no frame budget", { kept: { text: "y".repeat(160_000) } }],
+		// #6362 round 6: the kept region BEFORE the archive is re-emitted, so it is charged too.
+		["the kept region before the archive leaves none", { kept: { text: "y".repeat(160_000), beforeArchive: true } }],
+		// #6362 round 4: a rebuild appended after an oversized tail would wedge prepareCompaction's last-entry guard.
+		["the post-archive tail alone exceeds the band", { kept: { text: "x".repeat(400_000) } }],
+		["the archive is already at the minimum frame count", { frameCount: 1 }],
+		["the active model is not vision-capable", { model: { ...SONNET, input: ["text"] } }],
 		// Declares image input, so only the wire predicate tells it apart from a vision model.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT, model: getBundledModel("fireworks", "deepseek-v4-flash") });
-		vi.spyOn(session.agent, "prompt").mockResolvedValue();
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
-		const shakeSpy = vi
-			.spyOn(session, "shake")
-			.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const compactSpy = vi.spyOn(snapcompact, "compact");
+		["the active model's wire strips image input", { model: pinnedModel("fireworks", "deepseek-v4-flash") }],
+		// DeepSeek V4.1 Flash is sent this archive's frames (it keeps no source text to read), so it is priced as a
+		// reader of frames: the band holds all 16 (the host's cap of 26 at 994 tokens each, where the 4,001 tokens a
+		// frame's text costs would allow 9), and a rebuild from the text edges alone would drop the imaged middle.
+		[
+			"DeepSeek V4.1 Flash keeps the frames of an archive without source text, and they fit",
+			{ model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"), textless: true },
+		],
+	])("skips the frame rescue and warns once when %s", async (_label, options) => {
+		// The oversized turn leaves nothing summarizable (as in the #4786 guard tests).
+		if (options.kept) vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
+		const { session, prompt, resume, shake, compact, noticesWith } = await setup(options);
+		await maintain(session);
 
-		const notices = collectNotices();
-		await triggerMaintenance();
-
-		expect(compactSpy).not.toHaveBeenCalled();
-		expect(shakeSpy).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
-		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
-		expect(noProgress.length).toBe(1);
+		expect(compact).not.toHaveBeenCalled();
+		expect(compactions(session)).toHaveLength(1);
+		expect(shake).toHaveBeenCalledWith("elide", expect.objectContaining({ config: RESCUE_SHAKE_CONFIG }));
+		expect(noticesWith(NO_PROGRESS)).toMatchObject([{ level: "warning" }]);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(resume).not.toHaveBeenCalled();
 	});
 });

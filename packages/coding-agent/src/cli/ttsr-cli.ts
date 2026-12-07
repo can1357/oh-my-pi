@@ -17,7 +17,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { AstMatchStrictness, astMatch, FileType, type GlobMatch, glob } from "@oh-my-pi/pi-natives";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { getProjectDir, pathIsWithinLexical } from "@oh-my-pi/pi-utils/dirs";
 import {
 	BUILTIN_DEFAULTS_PROVIDER_ID,
 	compileRuleCondition,
@@ -26,8 +26,15 @@ import {
 	type Rule,
 	ruleCapability,
 } from "../capability/rule";
-import { bucketRules } from "../capability/rule-buckets";
+import { bucketRules, disabledRuleNames } from "../capability/rule-buckets";
 import { Settings } from "../config/settings";
+import {
+	compileRulePathGlobs,
+	matchesRulePathGlob,
+	normalizeRulePath,
+	parseToolScopeToken,
+	type TtsrToolScope,
+} from "../export/ttsr-scope";
 import { cfgTtsr, type TtsrSettings } from "../export/ttsr-settings";
 import { initializeWithSettings, loadCapability } from "../discovery";
 import { buildRuleFromMarkdown, createSourceMeta } from "../discovery/helpers";
@@ -141,16 +148,11 @@ interface ScanRegexCondition {
 	regex: RegExp;
 }
 
-interface ScanScopePlan {
-	toolName?: string;
-	pathGlob?: Bun.Glob;
-}
-
 interface ScanRulePlan {
 	rule: Rule;
 	globalPathGlobs?: Bun.Glob[];
 	defaultToolScope: boolean;
-	scopes: ScanScopePlan[];
+	scopes: TtsrToolScope[];
 	regexConditions: ScanRegexCondition[];
 	astConditions: string[];
 	astPrefilters: RegExp[];
@@ -160,6 +162,16 @@ interface ScanRulePlan {
 interface ScanFileCandidate {
 	path: string;
 	size?: number;
+}
+
+/** Reports a fatal `omp ttsr` error (a JSON `error` record or yellow stderr text) and exits 1. */
+function exitWithTtsrError(message: string, json: boolean): never {
+	if (json) {
+		process.stdout.write(`${JSON.stringify({ error: message })}\n`);
+	} else {
+		process.stderr.write(`${chalk.yellow(message)}\n`);
+	}
+	process.exit(1);
 }
 
 async function readSnippet(opts: { snippet?: string; file?: string }): Promise<string> {
@@ -277,11 +289,7 @@ function filterTtsrRulesForScan(
 	options: { builtinRules?: boolean; disabledRules?: readonly string[] } = {},
 ): Rule[] {
 	const includeBuiltin = options.builtinRules !== false;
-	const disabled = new Set<string>();
-	for (const raw of options.disabledRules ?? []) {
-		const name = raw.trim();
-		if (name.length > 0) disabled.add(name);
-	}
+	const disabled = disabledRuleNames(options.disabledRules);
 	return rules.filter(rule => {
 		if (disabled.has(rule.name)) return false;
 		if (!includeBuiltin && rule._source?.provider === BUILTIN_DEFAULTS_PROVIDER_ID) return false;
@@ -400,12 +408,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		: { ok: true as const, ...(await loadProjectTtsrRules(cwd, agent)) };
 
 	if (!loaded.ok) {
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: loaded.unavailableMsg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(loaded.unavailableMsg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(loaded.unavailableMsg, json);
 	}
 
 	const { rules, manager } = loaded;
@@ -414,12 +417,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
 			: `No TTSR rules registered for this project as agent "${agent}". Rules scoped to other agents via \`agents\` are excluded — run \`omp ttsr list\` to see every rule, or pass --agent <name>.`;
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const { triggered, notTriggered } = await evaluate(manager, rules, snippet, context);
@@ -545,61 +543,6 @@ async function runList(json: boolean, cwd: string): Promise<void> {
 	}
 }
 
-function normalizeScanPath(pathValue: string): string {
-	return pathValue.replaceAll("\\", "/");
-}
-
-function isWithinDirectory(child: string, parent: string): boolean {
-	const rel = path.relative(parent, child);
-	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function matchesScanGlob(glob: Bun.Glob, filePaths: string[] | undefined): boolean {
-	if (!filePaths || filePaths.length === 0) {
-		return false;
-	}
-	for (const filePath of filePaths) {
-		const normalized = normalizeScanPath(filePath);
-		if (glob.match(normalized)) {
-			return true;
-		}
-		const slashIndex = normalized.lastIndexOf("/");
-		const basename = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
-		if (basename !== normalized && glob.match(basename)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function compileScanPathGlobs(globs: Rule["globs"]): Bun.Glob[] | undefined {
-	if (!globs || globs.length === 0) {
-		return undefined;
-	}
-	const compiled = globs
-		.map(globPattern => globPattern.trim())
-		.filter(globPattern => globPattern.length > 0)
-		.map(globPattern => new Bun.Glob(globPattern));
-	return compiled.length > 0 ? compiled : undefined;
-}
-
-function parseScanToolScopeToken(token: string): ScanScopePlan | undefined {
-	const match = /^(?:(?<prefix>tool)(?::(?<tool>[a-z0-9_-]+))?|(?<bare>[a-z0-9_-]+))(?:\((?<path>[^)]+)\))?$/i.exec(
-		token,
-	);
-	if (!match) {
-		return undefined;
-	}
-	const groups = match.groups;
-	const hasToolPrefix = groups?.prefix !== undefined;
-	const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
-	const pathPattern = groups?.path?.trim();
-	return {
-		toolName,
-		pathGlob: pathPattern ? new Bun.Glob(pathPattern) : undefined,
-	};
-}
-
 function escapeRegexLiteral(value: string): string {
 	return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
@@ -619,7 +562,7 @@ function compileAstPrefilter(pattern: string): RegExp | undefined {
 
 function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 	return rules.map(rule => {
-		const scopes: ScanScopePlan[] = [];
+		const scopes: TtsrToolScope[] = [];
 		let defaultToolScope = !rule.scope || rule.scope.length === 0;
 		for (const rawScope of rule.scope ?? []) {
 			const token = rawScope.trim();
@@ -631,7 +574,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 				scopes.push({});
 				continue;
 			}
-			const scope = parseScanToolScopeToken(token);
+			const scope = parseToolScopeToken(token);
 			if (!scope) {
 				continue;
 			}
@@ -664,7 +607,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 		}
 		return {
 			rule,
-			globalPathGlobs: compileScanPathGlobs(rule.globs),
+			globalPathGlobs: compileRulePathGlobs(rule.globs),
 			defaultToolScope,
 			scopes,
 			regexConditions,
@@ -676,7 +619,7 @@ function compileScanRulePlans(rules: Rule[]): ScanRulePlan[] {
 }
 
 function scanRulePlanMatchesPath(plan: ScanRulePlan, filePaths: string[]): boolean {
-	return !plan.globalPathGlobs || plan.globalPathGlobs.some(pathGlob => matchesScanGlob(pathGlob, filePaths));
+	return !plan.globalPathGlobs || plan.globalPathGlobs.some(pathGlob => matchesRulePathGlob(pathGlob, filePaths));
 }
 
 function scanRulePlanMatchesToolScope(plan: ScanRulePlan, filePaths: string[]): boolean {
@@ -687,7 +630,7 @@ function scanRulePlanMatchesToolScope(plan: ScanRulePlan, filePaths: string[]): 
 		return true;
 	}
 	for (const scope of plan.scopes) {
-		if (scope.pathGlob && !matchesScanGlob(scope.pathGlob, filePaths)) {
+		if (scope.pathGlob && !matchesRulePathGlob(scope.pathGlob, filePaths)) {
 			continue;
 		}
 		if (!scope.toolName || scope.toolName === "edit" || scope.toolName === "write") {
@@ -789,8 +732,8 @@ async function scanAnyAstConditionMatches(
 }
 
 async function discoverScanFiles(scanDir: string, cwd: string, gitignore: boolean): Promise<ScanFileCandidate[]> {
-	const globRoot = isWithinDirectory(scanDir, cwd) ? cwd : scanDir;
-	const relativeScanDir = normalizeScanPath(path.relative(globRoot, scanDir));
+	const globRoot = pathIsWithinLexical(cwd, scanDir) ? cwd : scanDir;
+	const relativeScanDir = normalizeRulePath(path.relative(globRoot, scanDir));
 	const pattern = relativeScanDir === "" ? "**/*" : `${relativeScanDir}/**/*`;
 	try {
 		const result = await glob({
@@ -803,7 +746,7 @@ async function discoverScanFiles(scanDir: string, cwd: string, gitignore: boolea
 		const candidates: ScanFileCandidate[] = [];
 		for (const match of result.matches as GlobMatch[]) {
 			const absPath = path.resolve(globRoot, match.path);
-			const filePath = normalizeScanPath(path.relative(scanDir, absPath));
+			const filePath = normalizeRulePath(path.relative(scanDir, absPath));
 			if (
 				filePath.length === 0 ||
 				filePath.startsWith("..") ||
@@ -867,12 +810,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no TTSR entry."
 			: "No TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const scanRulePlans = compileScanRulePlans(rules).filter(
@@ -882,12 +820,7 @@ async function runScan(args: TtsrScanArgs, json: boolean, cwd: string): Promise<
 		const msg = args.rule
 			? "Rule registered but produced no usable TTSR condition."
 			: "No usable TTSR rules registered for this project.";
-		if (json) {
-			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
-		} else {
-			process.stderr.write(`${chalk.yellow(msg)}\n`);
-		}
-		process.exit(1);
+		exitWithTtsrError(msg, json);
 	}
 
 	const gitignore = args.gitignore ?? true;
