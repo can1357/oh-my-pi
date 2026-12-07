@@ -227,6 +227,13 @@ describe("scorecard", () => {
 			.map(label => label.content);
 		expect(names.some(name => name.includes("18376)"))).toBe(true);
 		expect(names.some(name => name.includes("run 2)"))).toBe(true);
+		expect(names.filter(name => name.startsWith("xeon") && !name.includes(" "))).toEqual([
+			expect.stringMatching(/^xeon(?:\.internal|[.\w]*…[.\w]*nal)$/),
+		]);
+		const endpoints = names.filter(name => name.startsWith("udp:"));
+		expect(endpoints).toHaveLength(2);
+		expect(endpoints.every(name => name.endsWith(":18376"))).toBe(true);
+		expect(new Set(endpoints).size).toBe(2);
 		const fractions = new Map<number, number[]>();
 		for (const [, x, width] of svg.matchAll(
 			/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)" height="3"[^>]*fill="var\(--accent\)"/g,
