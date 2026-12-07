@@ -125,6 +125,7 @@
 - Fixed a PDF a link opened in a relay tab not being saved as the tab's download when Chrome's viewer took longer than 1.5s to show it
 - Fixed `pty` commands and services ended by a signal exiting before the programs they ended were gone
 - Fixed eval cells on a slow machine dropping file changes from their result while the change tracker was still starting
+- Fixed terminal prompt navigation (OSC 133) losing earlier prompts after a display reset (Alt+L, Ctrl+T, Ctrl+Shift+O, theme change, compaction); VS Code is unchanged ([#21752](https://github.com/can1357/oh-my-pi/pull/21752) by [@rafi](https://github.com/rafi))
 - Fixed pasting a Chinese or other non-Latin sentence with an English word in it (`为什么我的Docker容器启动之后马上就退出了`) opening the "Secret detected" dialog as a high-entropy token ([#21845](https://github.com/can1357/oh-my-pi/issues/21845))
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed model requests failing with `iterable should have an iterator symbol` while another agent was running browser code in the same process ([#21736](https://github.com/can1357/oh-my-pi/pull/21736) by [@joswha](https://github.com/joswha))
