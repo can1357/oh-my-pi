@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - DeepSeek DSML leak removal no longer strips markup quoted in a double-backtick code span, or in a fence of four or more backticks that contains a three-backtick fence ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
