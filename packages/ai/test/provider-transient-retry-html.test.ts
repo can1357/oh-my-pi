@@ -155,6 +155,9 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		const trickyHtml =
 			"<!DOCTYPE html><body><script>const x = '</style>'; leak();</script><p>Gateway timeout</p></body>";
 		expect(AIError.summarizeHtmlErrorBody(trickyHtml, 524, "text/html")).toBe("Gateway timeout");
+		// A capture cap can cut the body inside a script block: the tail stays noise, not summary text.
+		const truncatedHtml = "<!DOCTYPE html><body><p>Gateway timeout</p><script>window.__cf_beacon = { token";
+		expect(AIError.summarizeHtmlErrorBody(truncatedHtml, 524, "text/html")).toBe("Gateway timeout");
 
 		const exhaustedErr = Object.assign(new Error("socket dropped"), {
 			code: "ECONNRESET",
