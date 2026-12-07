@@ -184,8 +184,8 @@ export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokeniz
 	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + imageTokens;
 }
 
-export interface TrimRemoteCompactionInputResult {
-	input: Array<Record<string, unknown>>;
+export interface TrimRemoteCompactionInputResult<T = Record<string, unknown>> {
+	input: T[];
 	rewrittenOutputs: number;
 	estimatedTokensBefore: number;
 	estimatedTokensAfter: number;
@@ -216,9 +216,9 @@ interface RemoteCompactionBudgetProbe {
  * request fits.
  */
 function probeRemoteCompactionInputBudget(
-	input: Array<Record<string, unknown>>,
+	input: unknown[],
 	tokenizer: Tokenizer,
-	instructions: string,
+	instructions: string | undefined,
 	tools: unknown[] | undefined,
 	contextWindow: number | null | undefined,
 ): RemoteCompactionBudgetProbe {
@@ -280,14 +280,14 @@ export interface TrimRemoteCompactionOptions {
  * fits but whose image estimate does not is still sendable: refusing it on an
  * image guess would skip native compaction the provider would have accepted.
  */
-export function trimRemoteCompactionInputToContextWindow(
-	input: Array<Record<string, unknown>>,
+export function trimRemoteCompactionInputToContextWindow<T>(
+	input: T[],
 	tokenizer: Tokenizer,
 	contextWindow: number | null | undefined,
-	instructions: string,
+	instructions: string | undefined,
 	tools?: unknown[],
 	options?: TrimRemoteCompactionOptions,
-): TrimRemoteCompactionInputResult {
+): TrimRemoteCompactionInputResult<T | Record<string, unknown>> {
 	const before = probeRemoteCompactionInputBudget(input, tokenizer, instructions, tools, contextWindow);
 	if (before.fits || options?.rewriteOutputs === false) {
 		return {
@@ -299,11 +299,12 @@ export function trimRemoteCompactionInputToContextWindow(
 		};
 	}
 
-	let rewrittenInput: Array<Record<string, unknown>> | undefined;
+	let rewrittenInput: Array<T | Record<string, unknown>> | undefined;
 	let after = before;
 	let rewrittenOutputs = 0;
 	for (let index = input.length - 1; index >= 0 && !after.fits; index--) {
 		const item = input[index];
+		if (!isRecord(item)) break;
 		if (isToolResultImageAttachment(item)) continue;
 		const rewritten = rewriteToolOutputForContextWindow(item);
 		if (!rewritten) break;
@@ -343,7 +344,7 @@ export function trimRemoteCompactionInputToContextWindow(
  * @throws Error flagged `ContextOverflow` when `trimmed.fits` is false, so
  *   compaction callers skip retries and advance to the next method.
  */
-export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult, model: Model): void {
+export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult<unknown>, model: Model): void {
 	if (trimmed.fits) return;
 	throw attach(
 		new Error(
