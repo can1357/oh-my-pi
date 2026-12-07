@@ -128,7 +128,7 @@ async function callEcosiaHtml(params: SearchParams): Promise<string> {
 			throw new SearchProviderError("ecosia", "Ecosia search timed out.", 504);
 		}
 		const message = error instanceof Error ? error.message : String(error);
-		throw new SearchProviderError("ecosia", `Ecosia search failed: ${message}`, 503, { cause: error });
+		throw new SearchProviderError("ecosia", `Ecosia search failed: ${message}`, 503);
 	}
 
 	if (isBlockedPage(page)) {

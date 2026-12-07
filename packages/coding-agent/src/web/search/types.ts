@@ -30,15 +30,14 @@ export const MAX_WEB_SEARCH_TIMEOUT_SECONDS = 300;
 /** Pure search engines represented by `web/*` catalog models. */
 export type SearchEngineId = Exclude<SearchProviderId, WebSearchGrounding>;
 
-/** Provider-specific error with optional HTTP status; `cause` keeps a transport failure it re-describes. */
+/** Provider-specific error with optional HTTP status */
 export class SearchProviderError extends Error {
 	constructor(
 		public readonly provider: SearchProviderId,
 		message: string,
 		public readonly status?: number,
-		options?: ErrorOptions,
 	) {
-		super(message, options);
+		super(message);
 		this.name = "SearchProviderError";
 	}
 }
