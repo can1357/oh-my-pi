@@ -31,12 +31,13 @@ import {
 	logger,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
+	prompt,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { renderToolInventory } from "../dialect";
 import * as AIError from "../error";
+import { jsonSchemaToTypeScript } from "../utils/schema/typescript";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import type {
@@ -175,18 +176,46 @@ const CURSOR_ALLOWED_TOOLS_HEADER = "x-cursor-agent-allowed-tools";
  */
 const CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS = "mcp_tool_call,get_mcp_tools_tool_call";
 
-/** Direct-mode mapping from OMP tool names to Cursor `ToolCall` oneof field names (`x-cursor-agent-allowed-tools`). */
-const CURSOR_DIRECT_TOOL_MAPPING: Readonly<Record<string, readonly string[]>> = {
-	bash: ["shell_tool_call"],
-	read: ["read_tool_call", "ls_tool_call"],
-	ls: ["ls_tool_call"],
-	grep: ["grep_tool_call"],
-	edit: ["edit_tool_call", "delete_tool_call"],
-	write: ["edit_tool_call", "delete_tool_call"],
-	delete: ["delete_tool_call"],
-	todo: ["update_todos_tool_call", "read_todos_tool_call"],
-	web_fetch: ["fetch_tool_call", "web_fetch_tool_call"],
+interface CursorBridgedToolSpec {
+	/** Cursor `ToolCall` oneof field names (`x-cursor-agent-allowed-tools`) bridged for this OMP tool. */
+	readonly nativeTools: readonly string[];
+	/** True when Cursor's native channel covers this OMP tool completely, so advertising it over MCP duplicates it. */
+	readonly suppressMcp: boolean;
+}
+
+/**
+ * Single source of truth for OMP tools bridged onto Cursor's native exec/hosted channel:
+ * drives both `x-cursor-agent-allowed-tools` in direct mode and MCP suppression in `selectAdvertisedMcpTools`.
+ */
+const CURSOR_BRIDGED_TOOLS: Readonly<Record<string, CursorBridgedToolSpec>> = {
+	bash: { nativeTools: ["shell_tool_call", "pi_bash_tool_call"], suppressMcp: true },
+	read: {
+		nativeTools: [
+			"read_tool_call",
+			"ls_tool_call",
+			"pi_read_tool_call",
+			"pi_ls_tool_call",
+			"fetch_tool_call",
+			"web_fetch_tool_call",
+		],
+		suppressMcp: true,
+	},
+	write: { nativeTools: ["edit_tool_call", "delete_tool_call", "pi_write_tool_call"], suppressMcp: true },
+	delete: { nativeTools: ["delete_tool_call"], suppressMcp: true },
+	ls: { nativeTools: ["ls_tool_call", "pi_ls_tool_call"], suppressMcp: true },
+	grep: { nativeTools: ["grep_tool_call", "pi_grep_tool_call"], suppressMcp: true },
+	todo: { nativeTools: ["update_todos_tool_call", "read_todos_tool_call"], suppressMcp: true },
+	// Bridged when Cursor emits its native/Pi variant, while still advertised over MCP for full OMP semantics
+	// (hashline `edit`, glob syntax `glob`, full `lsp` actions beyond diagnostics, hosted `web_fetch` SDK callers).
+	edit: { nativeTools: ["edit_tool_call", "delete_tool_call", "pi_edit_tool_call"], suppressMcp: false },
+	glob: { nativeTools: ["pi_find_tool_call"], suppressMcp: false },
+	lsp: { nativeTools: ["read_lints_tool_call"], suppressMcp: false },
+	web_fetch: { nativeTools: ["fetch_tool_call", "web_fetch_tool_call"], suppressMcp: false },
 };
+
+function getCursorBridgedTool(name: string): CursorBridgedToolSpec | undefined {
+	return Object.hasOwn(CURSOR_BRIDGED_TOOLS, name) ? CURSOR_BRIDGED_TOOLS[name] : undefined;
+}
 
 /**
  * Value for `x-cursor-agent-allowed-tools`, or `undefined` when the caller supplied no tool list in direct mode.
@@ -205,7 +234,7 @@ export function buildCursorAllowedToolsHeader(
 	if (tools.length === 0) return "";
 	const allowed = new Set<string>();
 	for (const tool of tools) {
-		const mapped = CURSOR_DIRECT_TOOL_MAPPING[tool.name];
+		const mapped = getCursorBridgedTool(tool.name)?.nativeTools;
 		if (mapped) {
 			for (const name of mapped) allowed.add(name);
 		}
@@ -1046,7 +1075,6 @@ function streamCursorWithWireMode(
 			);
 			const dynamicToolsRule = buildCursorDynamicToolsRule(
 				context.tools,
-				context.systemPrompt,
 				model.requiresCursorToolSchemaProjection === true,
 				options?.externalToolExecutor === true,
 			);
@@ -4578,35 +4606,28 @@ function resolveCursorRecordReplays(
 	return replays;
 }
 
-const CURSOR_DYNAMIC_TOOLS_TOKEN = "{{TOOLS}}";
-
 /**
- * Rule documenting `pi-agent` dynamic tools, which Cursor hides behind `GetDynamicTools`/`CallDynamicTool` in both
- * direct and external-executor modes. Avoids duplicating the `namespace functions` catalog when `systemPrompt`
- * already carries it.
+ * Compact parameter-only signature rule for `pi-agent` dynamic tools, which Cursor hides behind
+ * `GetDynamicTools`/`CallDynamicTool` in both direct and external-executor modes. Emits only Harmony parameter types
+ * (no prose descriptions or examples) to avoid duplicating `McpToolDefinition` descriptions while preventing turn-1
+ * argument guessing or extra `GetDynamicTools` round-trips.
  */
 function buildCursorDynamicToolsRule(
 	tools: readonly Tool[] | undefined,
-	systemPrompt: readonly string[] | undefined,
 	requiresCursorToolSchemaProjection = false,
 	externalToolExecutor = false,
 ): string | undefined {
 	const advertised = selectAdvertisedMcpTools(tools, externalToolExecutor);
 	if (advertised.length === 0) return undefined;
-	const toolNames = advertised.map(tool => `\`${tool.name}\``).join(", ");
-	const header = cursorDynamicToolsRuleHeader.trim().replace(CURSOR_DYNAMIC_TOOLS_TOKEN, () => toolNames);
-	const alreadyHasInventory = normalizeSystemPrompts(systemPrompt).some(prompt =>
-		prompt.includes("namespace functions {"),
-	);
-	if (alreadyHasInventory) return header;
-	const projectedTools = requiresCursorToolSchemaProjection
-		? advertised.map(tool => ({
-				...tool,
-				parameters: sanitizeSchemaForCursor(toolWireSchema(tool)) as Tool["parameters"],
-			}))
-		: advertised;
-	const inventory = renderToolInventory(projectedTools);
-	return inventory ? `${header}\n\n${inventory}` : header;
+	const entries = advertised.map(tool => {
+		const wireSchema = toolWireSchema(tool);
+		const schema = requiresCursorToolSchemaProjection ? sanitizeSchemaForCursor(wireSchema) : wireSchema;
+		const signature = jsonSchemaToTypeScript(schema, { style: "harmony", comments: false })
+			.replace(/\s+/g, " ")
+			.trim();
+		return { name: tool.name, signature };
+	});
+	return prompt.render(cursorDynamicToolsRuleHeader, { tools: entries }).trim();
 }
 
 /**
@@ -4635,12 +4656,6 @@ export function buildCursorRequestContextRules(
 	);
 }
 
-/**
- * Local tools Cursor already drives natively over the exec channel, so advertising them again as MCP tools would give
- * the model two ways to call the same thing.
- */
-const CURSOR_NATIVE_TOOL_NAMES = new Set(["bash", "read", "write", "delete", "ls", "grep", "todo"]);
-
 function isJsonValue(value: unknown): value is JsonValue {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
 	if (typeof value === "number") return Number.isFinite(value);
@@ -4658,10 +4673,10 @@ function selectAdvertisedMcpTools(tools: readonly Tool[] | undefined, externalTo
 	}
 
 	// An external executor's run drives no tool natively (`CURSOR_EXTERNAL_EXECUTOR_ALLOWED_TOOLS`), so every tool goes
-	// out as MCP.
+	// out as MCP. In direct mode, omit tools Cursor already drives natively over the exec channel.
 	const advertisedTools = externalToolExecutor
 		? [...tools]
-		: tools.filter(tool => !CURSOR_NATIVE_TOOL_NAMES.has(tool.name));
+		: tools.filter(tool => getCursorBridgedTool(tool.name)?.suppressMcp !== true);
 	if (advertisedTools.length === 0) {
 		return [];
 	}
@@ -4771,8 +4786,14 @@ interface CursorReplayTarget {
 	targetModelId: string | undefined;
 	/** The model's `replaysCursorThinkingFromContent` catalog flag. */
 	replaysThinkingFromContent: boolean;
-	/** Whether tools are invoked through Cursor's `CallDynamicTool` (`pi-agent` namespace). */
+	/** Whether every tool is invoked through Cursor's `CallDynamicTool` (`pi-agent` namespace). */
 	externalToolExecutor?: boolean;
+	/** Non-native `pi-agent` tools invoked via `CallDynamicTool` in direct mode. */
+	dynamicToolNames?: ReadonlySet<string>;
+}
+
+function isCursorDynamicReplayTool(toolName: string, target: CursorReplayTarget): boolean {
+	return target.externalToolExecutor === true || target.dynamicToolNames?.has(toolName) === true;
 }
 interface CursorAssistantStep {
 	content: CursorRootPromptAssistantContentPart[];
@@ -4810,11 +4831,11 @@ function buildCursorAssistantSteps(msg: AssistantMessage, target: CursorReplayTa
 			}
 		} else if (item.type === "toolCall") {
 			// Foreign `"{callId}|{itemId}"` ids violate Cursor's id charset; the result side normalizes them identically.
-			// In `externalToolExecutor` mode Cursor only exposes `CallDynamicTool`/`GetDynamicTools`, so replaying bare
-			// OMP tool names causes models to invoke unavailable bare tools on rebuilt turns.
+			// Cursor exposes `pi-agent` tools behind `CallDynamicTool`/`GetDynamicTools` (all tools in external mode,
+			// and non-native MCP tools in direct mode), so replay them in Cursor's own `CallDynamicTool` shape.
 			const normalizedArgs = normalizeCursorMcpArguments(item.arguments);
 			step.content.push(
-				target.externalToolExecutor
+				isCursorDynamicReplayTool(item.name, target)
 					? {
 							type: "tool-call",
 							toolCallId: normalizeToolCallId(item.id),
@@ -4960,7 +4981,7 @@ function buildRootPromptMessagesJson(history: CursorHistory, systemPromptIds: Ui
 		const toolCallId = normalizeToolCallId(result.toolCallId);
 		const content = {
 			type: "tool-result",
-			toolName: history.externalToolExecutor ? "CallDynamicTool" : result.toolName,
+			toolName: isCursorDynamicReplayTool(result.toolName, history) ? "CallDynamicTool" : result.toolName,
 			toolCallId,
 			result: toolResultToText(result),
 			...(result.isError ? { isError: true } : {}),
@@ -5445,6 +5466,13 @@ function buildCursorConversationState(
 		}
 		log("info", "replayedServerRecords", { turns: replays.size, records, bytes });
 	}
+	const dynamicToolNames = externalToolExecutor
+		? undefined
+		: new Set(
+				selectAdvertisedMcpTools(context.tools, false)
+					.filter(tool => getCursorBridgedTool(tool.name)?.suppressMcp !== true)
+					.map(tool => tool.name),
+			);
 	const history: CursorHistory = {
 		messages,
 		historyEnd,
@@ -5452,6 +5480,7 @@ function buildCursorConversationState(
 		targetModelId: model.id,
 		replaysThinkingFromContent: model.replaysCursorThinkingFromContent === true,
 		externalToolExecutor,
+		dynamicToolNames,
 		replays,
 		tools,
 	};
@@ -5461,7 +5490,6 @@ function buildCursorConversationState(
 	// client carries it right after the system entries, as the native CLI does (#17059).
 	const dynamicToolsRule = buildCursorDynamicToolsRule(
 		context.tools,
-		context.systemPrompt,
 		model.requiresCursorToolSchemaProjection === true,
 		externalToolExecutor,
 	);
