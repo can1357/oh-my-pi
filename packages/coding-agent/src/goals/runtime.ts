@@ -125,6 +125,7 @@ export class GoalRuntime {
 	#wallClock: GoalWallClockSnapshot;
 	#budgetReportedFor: string | undefined;
 	#accountingTail: Promise<void> = Promise.resolve();
+	#createConfirmation?: (input: { objective: string; tokenBudget?: number }, signal?: AbortSignal) => Promise<boolean>;
 
 	constructor(host: GoalRuntimeHost) {
 		this.#host = host;
@@ -389,6 +390,24 @@ export class GoalRuntime {
 			updatedAt: now,
 		};
 		return { enabled: true, mode: "active", goal };
+	}
+
+	/** Only the guided interview installs a confirmation; direct goal commands already express user intent. */
+	setCreateConfirmation(
+		confirm?: (input: { objective: string; tokenBudget?: number }, signal?: AbortSignal) => Promise<boolean>,
+	): void {
+		this.#createConfirmation = confirm;
+	}
+
+	async createGoalFromTool(
+		input: { objective: string; tokenBudget?: number },
+		signal?: AbortSignal,
+	): Promise<GoalModeState | undefined> {
+		const confirm = this.#createConfirmation;
+		const approved = confirm ? await confirm(input, signal) : true;
+		signal?.throwIfAborted();
+		if (!approved || confirm !== this.#createConfirmation) return undefined;
+		return await this.createGoal(input);
 	}
 
 	async createGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {

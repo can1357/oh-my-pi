@@ -20,7 +20,7 @@ import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-ag
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { createModeTerminal } from "../helpers/mode-terminal";
+import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
 
 interface InputWaiter {
@@ -44,6 +44,7 @@ describe("InteractiveMode goal mode integration", () => {
 	let tempDir: TempDir;
 	let session: AgentSession;
 	let mode: InteractiveMode;
+	let terminal: ModeTerminal;
 	let toolSession: ToolSession;
 
 	beforeAll(() => {
@@ -83,8 +84,8 @@ describe("InteractiveMode goal mode integration", () => {
 			toolRegistry,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
 		});
-		const frame = createModeTerminal().frame;
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, frame);
+		terminal = createModeTerminal();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 		toolSession = {
 			...baseToolSession,
 			getGoalModeState: () => session.getGoalModeState(),
@@ -100,6 +101,7 @@ describe("InteractiveMode goal mode integration", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		mode.stop();
+		terminal.dispose();
 		await session.dispose();
 		tempDir.removeSync();
 		resetSettingsForTest();
@@ -784,7 +786,7 @@ describe("InteractiveMode goal mode integration", () => {
 			expect((await createTools(toolSession, ["read", "goal"])).map(tool => tool.name)).not.toContain("goal");
 		});
 
-		it("goal tool create enables goal mode, emits goal_updated for the UI, and ends the interview", async () => {
+		it("creates and activates the goal in the same tool call that receives confirmation", async () => {
 			await startInterview();
 			const events: AgentSessionEvent[] = [];
 			const unsubscribe = session.subscribe(event => {
@@ -792,7 +794,14 @@ describe("InteractiveMode goal mode integration", () => {
 			});
 
 			const objective = "## Objective\nShip the release.";
-			const result = await new GoalTool(toolSession).execute("call-1", { op: "create", objective });
+			const creating = new GoalTool(toolSession).execute("call-1", { op: "create", objective });
+			await terminal.waitFor(rows => {
+				const text = rows.join("\n");
+				return text.includes("Confirm goal and start working?") && text.includes("Ship the release.");
+			});
+			expect(session.getGoalModeState()).toBeUndefined();
+			terminal.press("enter");
+			const result = await creating;
 			unsubscribe();
 			for (let i = 0; i < 10; i++) await Promise.resolve();
 
@@ -800,6 +809,48 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { objective } });
 			expect(events.at(-1)).toMatchObject({ type: "goal_updated", state: { enabled: true } });
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+		});
+
+		it("leaves the interview available for revisions when the goal is declined", async () => {
+			await startInterview();
+			const objective = "## Objective\nShip the release.";
+			const call = { op: "create", objective } as const;
+			vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
+			await expect(new GoalTool(toolSession).execute("call-1", call)).rejects.toThrow("Goal creation declined");
+			await endTurn([{ type: "toolCall", id: "call-1", name: "goal", arguments: call }]);
+			expect(session.getGoalModeState()).toBeUndefined();
+			expect(mode.isGuidedGoalInterviewActive()).toBe(true);
+		});
+
+		it("reports an aborted confirmation as an interruption, not a decline", async () => {
+			await startInterview();
+			const controller = new AbortController();
+			const creating = new GoalTool(toolSession).execute(
+				"call-1",
+				{ op: "create", objective: "Ship it" },
+				controller.signal,
+			);
+			await terminal.waitFor(rows => rows.join("\n").includes("Confirm goal and start working?"));
+			controller.abort();
+			await expect(creating).rejects.toMatchObject({ name: "AbortError" });
+			expect(session.getGoalModeState()).toBeUndefined();
+			expect(mode.isGuidedGoalInterviewActive()).toBe(true);
+		});
+
+		it("restores an unfinished interview and its confirmation action from the journal", async () => {
+			vi.spyOn(session, "prompt").mockResolvedValue(true);
+			await mode.handleGuidedGoalCommand("ship it");
+			await session.setActiveToolsByName(["read"]);
+			// Initialization reconciles from the session journal, including the otherwise hidden goal tool.
+			await initMode();
+			expect(session.getEnabledToolNames()).toContain("goal");
+			const confirmation = Promise.withResolvers<boolean>();
+			vi.spyOn(mode, "showHookConfirm").mockReturnValue(confirmation.promise);
+			const creation = new GoalTool(toolSession).execute("call-1", { op: "create", objective: "Ship it" });
+			expect(session.getGoalModeState()).toBeUndefined();
+			confirmation.resolve(true);
+			await creation;
+			expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { objective: "Ship it" } });
 		});
 
 		it("keeps the interview active across question turns and ends it once a turn makes tool calls", async () => {
@@ -812,6 +863,19 @@ describe("InteractiveMode goal mode integration", () => {
 			// Abandoned for real work: the interview is tool-free, so tool use ends it.
 			await endTurn([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x" } }]);
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+		});
+
+		it("does not restore an ended interview or its confirmation on reconciliation", async () => {
+			await startInterview();
+			await endTurn([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "x" } }]);
+			await session.setActiveToolsByName(["read"]);
+			await initMode();
+			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
+			expect(session.getEnabledToolNames()).not.toContain("goal");
+			const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
+			await new GoalTool(toolSession).execute("call-2", { op: "create", objective: "Ship it" });
+			expect(confirm).not.toHaveBeenCalled();
+			expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { objective: "Ship it" } });
 		});
 
 		it("does not leave the interview active when the kickoff fails", async () => {

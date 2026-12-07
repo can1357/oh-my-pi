@@ -43,6 +43,18 @@ function createToolHarness(initialState?: GoalModeState) {
 }
 
 describe("GoalTool", () => {
+	it("propagates an abort even when the confirmation resolves false", async () => {
+		const { tool, runtime, getState } = createToolHarness();
+		const controller = new AbortController();
+		const confirmation = Promise.withResolvers<boolean>();
+		runtime.setCreateConfirmation(() => confirmation.promise);
+		const creating = tool.execute("call", { op: "create", objective: "Ship it" }, controller.signal);
+		controller.abort();
+		confirmation.resolve(false);
+		await expect(creating).rejects.toMatchObject({ name: "AbortError" });
+		expect(getState()).toBeUndefined();
+	});
+
 	it("creates a goal from the trimmed objective and requested budget", async () => {
 		const h = createToolHarness();
 		const created = await h.tool.execute("call", { op: "create", objective: "  Create route  ", token_budget: 10 });

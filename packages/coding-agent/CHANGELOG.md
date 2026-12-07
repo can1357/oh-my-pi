@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed `/guided-goal` acknowledging a confirmed objective without activating goal mode: confirmation now starts the goal, and unfinished interviews survive session resume ([#22022](https://github.com/can1357/oh-my-pi/pull/22022) by [@Yuncheng-255](https://github.com/Yuncheng-255))
 - Fixed the composer bar in Tern changing shape when the session finishes loading: the model chip shows its chevron from the first frame, the thinking-effort ring no longer sweeps in a second time, and the context meter no longer empties and refills
 - Fixed clicks on the Tern composer bar (model, context, thinking effort) being ignored while the session loads; they now take effect once it is ready
 - Fixed SmolLM word completion dropping all suggestions when its worker stops; n-gram suggestions continue while SmolLM waits to retry ([#22091](https://github.com/can1357/oh-my-pi/issues/22091))
