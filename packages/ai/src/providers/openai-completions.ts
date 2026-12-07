@@ -2277,7 +2277,6 @@ function createRequestSetup(
 					? resolvedBaseUrl =>
 							isMistralVibeAttributionEnabled(model, resolvedBaseUrl) ? mistralVibeClientHeaders() : undefined
 					: undefined,
-		alibabaCodingPlanAuth: true,
 		azureChatCompletions: { apiVersion, deploymentName },
 	});
 	if (!setup.baseUrl) {
@@ -2622,15 +2621,9 @@ function buildParams(
 		const disableCache = resolveCacheRetention(options?.cacheRetention) === "none";
 		const defaultMetadata = buildMistralVibeMetadata(disableCache ? undefined : options);
 		const existing = isRecord(params.metadata) ? params.metadata : undefined;
-		if (existing) {
-			const merged: Record<string, string> = { ...defaultMetadata };
-			for (const [k, v] of Object.entries(existing)) {
-				if (typeof v === "string") merged[k] = v;
-			}
-			params.metadata = merged;
-		} else {
-			params.metadata = defaultMetadata;
-		}
+		// Mistral accepts arbitrary JSON values in `metadata` (`Dict[str, Any]`);
+		// preserve caller values verbatim when layering over Vibe defaults.
+		(params as Record<string, unknown>).metadata = existing ? { ...defaultMetadata, ...existing } : defaultMetadata;
 	}
 
 	return {

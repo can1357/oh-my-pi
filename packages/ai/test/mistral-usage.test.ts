@@ -1,8 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { defaultUsageProvider } from "@oh-my-pi/pi-ai/usage/registry";
-
+import { mockFetch } from "./helpers/fetch-mock";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe("mistral billing budget usage provider", () => {
@@ -136,6 +138,61 @@ describe("mistral billing budget usage provider", () => {
 		});
 	});
 
+	it("preserves non-USD overage fraction and omits untrusted invalid currency text from notes", async () => {
+		const provider = defaultUsageProvider("mistral")!;
+		const report = await provider.fetchUsage(
+			{
+				provider: "mistral",
+				credential: { type: "api_key", apiKey: "eu-overage-key" },
+			},
+			{
+				fetch: async () =>
+					Response.json({
+						vibe_budget: {
+							usage_percentage: 125,
+							initial_budget: 250,
+							currency: "EUR",
+							reset_at: "2027-03-01T00:00:00Z",
+							payg_enabled: true,
+						},
+						api_budget: {
+							usage_percentage: 40,
+							initial_budget: 30,
+							currency: "EUR\n\x1b[31mINJECTED",
+							reset_at: "2027-03-01T00:00:00Z",
+							payg_enabled: false,
+						},
+					}),
+			},
+		);
+
+		expect(report?.limits[0]).toMatchObject({
+			id: "mistral:vibe:monthly",
+			status: "warning",
+			amount: {
+				used: 125,
+				limit: 100,
+				remaining: 0,
+				usedFraction: 1.25,
+				remainingFraction: 0,
+				unit: "percent",
+			},
+			notes: ["312.50 / 250.00 EUR", "Pay-as-you-go overage enabled"],
+		});
+		expect(report?.limits[1]).toMatchObject({
+			id: "mistral:api:monthly",
+			status: "ok",
+			amount: {
+				used: 40,
+				limit: 100,
+				remaining: 60,
+				usedFraction: 0.4,
+				remainingFraction: 0.6,
+				unit: "percent",
+			},
+		});
+		expect(report?.limits[1]?.notes).toBeUndefined();
+	});
 	it("marks exhausted allowances as warning when payg_enabled is true and exhausted otherwise", async () => {
 		const provider = defaultUsageProvider("mistral")!;
 		const report = await provider.fetchUsage(
@@ -171,7 +228,7 @@ describe("mistral billing budget usage provider", () => {
 				used: 337.5,
 				limit: 300,
 				remaining: 0,
-				usedFraction: 1,
+				usedFraction: 1.125,
 				remainingFraction: 0,
 				unit: "usd",
 			},
@@ -309,9 +366,43 @@ describe("mistral billing budget usage provider", () => {
 		]);
 	});
 
+	it("distinguishes valid, revoked (401), and unmeterable (403) keys through credential health checks", async () => {
+		const checkWithStatus = async (status: number, body?: unknown) => {
+			const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+				usageFetch: Object.assign(
+					mockFetch(input => {
+						const url = input instanceof Request ? input.url : String(input);
+						if (!url.includes("/billing/budget")) return new Response(null, { status: 503 });
+						return body !== undefined ? Response.json(body, { status }) : new Response("err", { status });
+					}),
+					{ preconnect: fetch.preconnect },
+				),
+			});
+			try {
+				await storage.credentials.reload();
+				await storage.credentials.set("mistral", { type: "api_key", key: "mistral-health-key" });
+				const [result] = await storage.health.check();
+				return result;
+			} finally {
+				storage.close();
+			}
+		};
+
+		const healthy = await checkWithStatus(200, {
+			vibe_budget: { usage_percentage: 5, initial_budget: 300, currency: "USD", reset_at: "2027-01-01T00:00:00Z" },
+		});
+		expect(healthy?.ok).toBe(true);
+
+		const revoked = await checkWithStatus(401);
+		expect(revoked?.ok).toBe(false);
+		expect(revoked?.reason).toContain("401");
+
+		const forbidden = await checkWithStatus(403);
+		expect(forbidden?.ok).toBeNull();
+	});
+
 	it("validates supported credentials cleanly", () => {
 		const provider = defaultUsageProvider("mistral")!;
-		expect(provider.validatesCredentials).toBe(true);
 		expect(
 			provider.supports?.({
 				provider: "mistral",

@@ -11,7 +11,6 @@
  */
 import * as os from "node:os";
 import { $flag } from "@oh-my-pi/pi-utils";
-import type { Model } from "../types";
 
 /** Default Mistral API base URL. */
 export const MISTRAL_API_BASE_URL = "https://api.mistral.ai/v1";
@@ -49,7 +48,10 @@ export function isOfficialMistralApiUrl(baseUrl?: string): boolean {
  * Enabled by default for official `mistral` API requests; opt out via
  * `PI_MISTRAL_API_BILLING=1` (or `true`/`yes`/`on`).
  */
-export function isMistralVibeAttributionEnabled(model: Pick<Model, "provider" | "baseUrl">, baseUrl?: string): boolean {
+export function isMistralVibeAttributionEnabled(
+	model: { provider: string; baseUrl?: string },
+	baseUrl?: string,
+): boolean {
 	if (model.provider !== "mistral") return false;
 	if ($flag("PI_MISTRAL_API_BILLING", false)) return false;
 	return isOfficialMistralApiUrl(baseUrl ?? model.baseUrl);
@@ -57,9 +59,6 @@ export function isMistralVibeAttributionEnabled(model: Pick<Model, "provider" | 
 
 /**
  * Client-identity headers mirroring the official Mistral Vibe CLI.
- * Cache affinity (`x-affinity`) rides separately via compat
- * `promptCacheSessionHeader` so it honors `cacheRetention: "none"` and
- * caller header overrides.
  */
 export function mistralVibeClientHeaders(): Record<string, string> {
 	return {

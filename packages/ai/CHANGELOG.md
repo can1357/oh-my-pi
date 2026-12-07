@@ -4,7 +4,7 @@
 
 ### Added
 
-- Mistral requests to `api.mistral.ai` now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) so calls bill against the account's Vibe & Studio monthly allowance instead of the smaller API allowance (set `PI_MISTRAL_API_BILLING=1` to opt out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget` ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
+- Mistral requests to official `api.mistral.ai` hosts now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) and `x-affinity` KV-cache headers (leaving custom proxies on `x-session-id` and supporting `PI_MISTRAL_API_BILLING=1` opt-out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget` ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed

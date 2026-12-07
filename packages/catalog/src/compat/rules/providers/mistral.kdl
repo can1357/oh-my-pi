@@ -24,12 +24,11 @@ provider "mistral" {
 		}
 	}
 
-	// Mistral's chat-completions endpoint derives cache affinity from both the
-	// top-level `prompt_cache_key` (https://docs.mistral.ai/studio/conversations/advanced/prompt-caching)
-	// and the Vibe CLI `x-affinity` header (mistralai/mistral-vibe); sending both
-	// keeps multi-turn sessions pinned to warm KV-cache replicas.
+	// Mistral's chat-completions endpoint derives cache affinity from the
+	// top-level `prompt_cache_key` (https://docs.mistral.ai/studio/conversations/advanced/prompt-caching);
+	// first-party `x-affinity` is attached only on official Mistral hosts in request
+	// setup so custom proxies retain generic `x-session-id` routing.
 	supports-prompt-cache-key #true
-	prompt-cache-session-header "x-affinity"
 	// The gateway accepts assistant reasoning as text, not DeepSeek's native
 	// reasoning_content field, even when it serves DeepSeek-family models.
 	requires-reasoning-content-for-tool-calls #false

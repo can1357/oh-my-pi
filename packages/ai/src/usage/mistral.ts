@@ -25,10 +25,10 @@ import type {
 	UsageReport,
 	UsageStatus,
 } from "../usage";
-import { DAY_MS, parseIsoTimestamp, percentUsageAmount, usageStatus } from "./shared";
+import { DAY_MS, parseIsoTimestamp, usageStatus } from "./shared";
 
 const PROVIDER = "mistral";
-
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 /** Computes the exact UTC duration of the calendar month ending at `resetsAt`. */
 function calendarMonthDurationMs(resetsAt: number): number {
 	const resetDate = new Date(resetsAt);
@@ -65,17 +65,18 @@ function parseMistralBudgetLimit(
 		typeof raw.initial_budget === "number" && Number.isFinite(raw.initial_budget) && raw.initial_budget > 0
 			? raw.initial_budget
 			: undefined;
-	const currency = typeof raw.currency === "string" && raw.currency.trim() ? raw.currency.trim().toUpperCase() : "USD";
+	const rawCurrency = typeof raw.currency === "string" ? raw.currency.trim().toUpperCase() : "";
+	const validCurrency = rawCurrency === "" ? "USD" : ISO_CURRENCY_RE.test(rawCurrency) ? rawCurrency : undefined;
 	const paygEnabled = raw.payg_enabled === true;
 
-	const clampedPct = Math.min(100, Math.max(0, pct));
-	const usedFraction = clampedPct / 100;
+	const nonNegativePct = Math.max(0, pct);
+	const usedFraction = nonNegativePct / 100;
 	const remainingFraction = Math.max(0, 1 - usedFraction);
 
 	const notes: string[] = [];
 	let amount: UsageAmount;
-	if (initialBudget !== undefined && currency === "USD") {
-		const rawUsed = (Math.max(0, pct) / 100) * initialBudget;
+	if (initialBudget !== undefined && validCurrency === "USD") {
+		const rawUsed = (nonNegativePct / 100) * initialBudget;
 		const used = Math.round(rawUsed * 100) / 100;
 		const remaining = Math.max(0, Math.round((initialBudget - rawUsed) * 100) / 100);
 		amount = {
@@ -87,10 +88,17 @@ function parseMistralBudgetLimit(
 			unit: "usd",
 		};
 	} else {
-		amount = percentUsageAmount(clampedPct);
-		if (initialBudget !== undefined) {
-			const rawUsed = (Math.max(0, pct) / 100) * initialBudget;
-			notes.push(`${rawUsed.toFixed(2)} / ${initialBudget.toFixed(2)} ${currency}`);
+		amount = {
+			used: nonNegativePct,
+			limit: 100,
+			remaining: Math.max(0, 100 - nonNegativePct),
+			usedFraction,
+			remainingFraction,
+			unit: "percent",
+		};
+		if (initialBudget !== undefined && validCurrency !== undefined) {
+			const rawUsed = (nonNegativePct / 100) * initialBudget;
+			notes.push(`${rawUsed.toFixed(2)} / ${initialBudget.toFixed(2)} ${validCurrency}`);
 		}
 	}
 

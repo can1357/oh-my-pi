@@ -24,6 +24,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { isOfficialMistralApiUrl } from "@oh-my-pi/pi-catalog/wire/mistral";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -382,6 +383,16 @@ export function resolveOpenAIRequestSetup(
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
 	const sessionId = options.sessionId ?? options.promptCacheSessionId;
+	// Gate Mistral's native `x-affinity` KV-cache header on the resolved official
+	// host so custom proxies using `provider: "mistral"` keep generic `x-session-id`
+	// routing instead of inheriting a Mistral-only header.
+	const effectiveCompat =
+		(model.providerType ?? model.provider) === "mistral" && isOfficialMistralApiUrl(baseUrl)
+			? {
+					...model.compat,
+					promptCacheSessionHeader: model.compat?.promptCacheSessionHeader ?? "x-affinity",
+				}
+			: model.compat;
 	applyInferenceHeaders(headers, {
 		provider: model.provider,
 		providerType: model.providerType,
@@ -389,12 +400,12 @@ export function resolveOpenAIRequestSetup(
 		sessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
 		parentSessionId: options.parentSessionId,
-		compat: model.compat,
+		compat: effectiveCompat,
 	});
-	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
-		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
+	if (options.promptCacheSessionId && effectiveCompat?.promptCacheSessionHeader) {
+		setHeaderIfAbsent(headers, effectiveCompat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
-	applySessionHeader(headers, model.compat, options.sessionId);
+	applySessionHeader(headers, effectiveCompat, options.sessionId);
 
 	// Attribute xAI traffic as omp unless a User-Agent is already set.
 	if (model.provider === "xai" || model.provider === "xai-oauth") {
