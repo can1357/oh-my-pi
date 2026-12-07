@@ -182,7 +182,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
-   - **Mistral** — `packages/coding-agent/src/web/search/providers/mistral.ts`
+   - **Mistral**: `packages/coding-agent/src/web/search/providers/mistral.ts`
       - Availability: credentials for the selected model provider. `mistral` models declare this grounding.
       - Querying: POST `<model.baseUrl>/conversations` (the Conversations API; Chat Completions cannot carry the source references) with `tools: [{ type: "web_search" }]`, `instructions`, `store: false`, and `completion_args.max_tokens` / `temperature` from `max_tokens` / `temperature`. Directives are re-emitted Google-style in `inputs`; domain allow/block lists exist only as Organization admin settings.
       - Parses `message.output` text chunks into the answer and `tool_reference` chunks into sources/citations; `num_search_results ?? limit` caps sources locally (default `10`). `usage.connectors.web_search` gives the search count.
