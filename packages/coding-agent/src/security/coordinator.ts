@@ -83,6 +83,8 @@ export interface SecurityCoordinatorHost {
 	modelRegistry: ModelRegistry;
 	activeModel?: Model;
 	sessionId?: string;
+	/** Root for Agent Hub visibility and spend; absent for a caller without a main tree. */
+	rootSessionId: string | undefined;
 	agentId?: string;
 	asyncJobManager?: AsyncJobManagerApi;
 }
@@ -279,6 +281,10 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		skipPythonPreflight: true,
 		agentId: `Security-${input.scanId.slice(-12)}`,
 		agentDisplayName: "security",
+		// The scan transcript lives in the security store, outside the host's artifacts tree: the
+		// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
+		parentAgentId: input.host.agentId,
+		rootSessionId: input.host.rootSessionId,
 		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 		bindProcessState: false,
 	});
@@ -737,8 +743,4 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	const coordinator = new SecurityCoordinator(host);
 	COORDINATORS.set(key, coordinator);
 	return coordinator;
-}
-
-export function resetSecurityCoordinatorsForTests(): void {
-	COORDINATORS.clear();
 }

@@ -1,9 +1,11 @@
 import { expect, it } from "bun:test";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -68,6 +70,36 @@ it("selects a skill only from positional text, passing stdin and @file text to i
 	expect(request).toContain("Quoted /skill:implement from stdin");
 	expect(request).toContain("check this");
 	expect(request).not.toContain("IMPLEMENT BODY");
+});
+
+it("authorizes a CLI skill's named secret without persisting its value or wire placeholder", async () => {
+	const settings = Settings.isolated({ "compaction.enabled": false, "secrets.enabled": "auto" });
+	const dir = h.dir.path();
+	const { session, mock } = h.create({ settings, secrets: new SessionSecrets(settings, dir, () => dir, dir) });
+	const host = { skillCommands: new Map([await skillCommand("review", "Review the supplied context.")]), session };
+	const id = "deploy-key";
+	const value = "synthetic-private-deploy-value-71";
+	const { placeholder } = await session.registerNamedSecret(id, value);
+	const context = "Context from standard input.\n";
+
+	await submitCliPrompt(host, `${context}/skill:review check @s:${id}`, { commandStart: context.length });
+
+	const request = JSON.stringify(mock.calls[0].context.messages);
+	expect(request).toContain(context.trim());
+	expect(request).toContain(`check ${placeholder}`);
+	expect(request).not.toContain(value);
+	const entry = session.sessionManager
+		.getEntries()
+		.find(entry => entry.type === "custom_message" && entry.customType === SKILL_PROMPT_MESSAGE_TYPE);
+	expect(entry).toMatchObject({
+		details: {
+			richText: [{ type: "skill", name: "review" }, " check ", { type: "secret", id }],
+			argsRichText: [`${context.trim()}\ncheck `, { type: "secret", id }],
+		},
+	});
+	const stored = JSON.stringify(entry);
+	expect(stored).not.toContain(value);
+	expect(stored).not.toContain(placeholder);
 });
 
 it("injects magic keyword notices and turn budgets from user-authored skill args", async () => {

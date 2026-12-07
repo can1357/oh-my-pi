@@ -16,6 +16,7 @@
  */
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
+import { ToolError } from "../tool-errors";
 
 const QUICK_OP_TIMEOUT_MS = 20_000;
 const ACTION_OP_TIMEOUT_MS = 8_000;
@@ -38,6 +39,20 @@ export interface OpTimeouts {
 	quickOpMs: number;
 	/** Ceiling for interactive actions. */
 	actionOpMs: number;
+}
+
+/**
+ * The deadline of a click that may wait `waitUnobscured` ms for a cover over its target to clear: the action deadline
+ * plus that wait, never past the cell's own bound.
+ */
+export function clickOpTimeout(
+	{ actionOpMs, budgetBound }: Pick<OpTimeouts, "actionOpMs" | "budgetBound">,
+	waitUnobscured: number | undefined,
+): number {
+	if (waitUnobscured === undefined) return actionOpMs;
+	if (!Number.isFinite(waitUnobscured) || waitUnobscured < 0)
+		throw new ToolError("waitUnobscured must be a non-negative number of milliseconds");
+	return Math.min(budgetBound, actionOpMs + waitUnobscured);
 }
 
 /** Resolve the per-op fail-fast ceilings for a given cell budget. */

@@ -608,7 +608,10 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		}
 
 		if (diverged) {
-			const placed = await placeSession(() => SessionManager.forkFrom(stagedFile, cwd, sessionDir), arrival);
+			const placed = await placeSession(
+				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+				arrival,
+			);
 			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
 			return { ...placed, mode: "forked" };
 		}
@@ -682,7 +685,10 @@ export async function forkIfMovedAway(manager: SessionManager, sessionDir?: stri
 	if (!source) return manager;
 	const cwd = manager.getCwd();
 	await manager.close();
-	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, { repairInterruptedTail: true });
+	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, {
+		trigger: "transfer",
+		repairInterruptedTail: true,
+	});
 	await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
 	logger.info("Resumed a session that moved away; continuing in a fork", {
 		source,
