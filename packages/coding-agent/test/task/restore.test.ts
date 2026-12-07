@@ -465,7 +465,10 @@ describe("restoreSession with an older journal", () => {
 	 * a task job, so only the missing fields stand between it and a cutoff.
 	 */
 	it.each([
-		["agentId and status null", { jobId: "OldJob", type: "task", agentId: null, status: null }],
+		[
+			"agentId and status null",
+			{ jobId: "OldJob", type: "task", agentId: null, status: null, endTime: Date.parse("2026-10-14T00:01:30Z") },
+		],
 		["agentId absent, status absent", { jobId: "OldJobBare", type: "task" }],
 		[
 			"a terminal status and end time but no agentId",
@@ -675,7 +678,7 @@ describe("restoreSession with a nested subagent", () => {
 });
 
 describe("restoreSession with a delivered result", () => {
-	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed", "Exact", "Live"];
+	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed", "Exact", "Live", "Waited", "Probed", "WaitedLate"];
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
 
@@ -791,6 +794,49 @@ describe("restoreSession with a delivered result", () => {
 			await jobs.dispose({ timeoutMs: 1_000 });
 		});
 		expect(restored).toEqual([]);
+	});
+
+	/** A `wait`/`proc` tool result: the parent consumed the job's result, so no `async-result` was written. */
+	function snapshotResult(details: unknown): Parameters<SessionManager["appendMessage"]>[0] {
+		return {
+			role: "toolResult",
+			toolCallId: "call_wait",
+			toolName: "wait",
+			content: [{ type: "text", text: "snapshot" }],
+			details,
+			isError: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	function snapshotJob(id: string, fields: Record<string, unknown> = {}) {
+		return { id, type: "task", status: "completed", settledAtMs: Date.parse(ENDED_AT), ...fields };
+	}
+
+	it.each([
+		["a wait result", "Waited", (id: string) => ({ jobs: [snapshotJob(id)] })],
+		["a proc result", "Probed", (id: string) => ({ proc: { jobs: [snapshotJob(id, { status: "failed" })] } })],
+	])("skips a child whose result the parent consumed through %s", async (_label, id, details) => {
+		const restored = await restoreChild(id, "2026-10-16T00:01:00Z", main => {
+			main.appendMessage(snapshotResult(details(id)));
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it("restores a child that woke after the wait snapshot that consumed its earlier result", async () => {
+		const restored = await restoreChild("WaitedLate", "2026-10-16T00:03:00Z", main => {
+			main.appendMessage(snapshotResult({ jobs: [snapshotJob("WaitedLate")] }));
+		});
+		expect(restored).toEqual(["WaitedLate"]);
+	});
+
+	it("restores a child a wait snapshot still shows running", async () => {
+		const restored = await restoreChild("Waited", "2026-10-16T00:01:00Z", main => {
+			main.appendMessage(
+				snapshotResult({ jobs: [snapshotJob("Waited", { status: "running", settledAtMs: undefined })] }),
+			);
+		});
+		expect(restored).toEqual(["Waited"]);
 	});
 
 	it("skips a child whose delivery was persisted as a custom message entry", async () => {
