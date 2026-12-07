@@ -10,6 +10,18 @@
 - Sign in with Google (AI Ultra) to use Gemini on an eligible plan. Sign-in uses device-held keys and seven-day grants, and Disconnect revokes the grant at Google. If plan access is missing, omp shows the plan as off without signing you out and requests fresh consent on the next sign-in. Ineligible accounts receive upgrade guidance, and Google disabling omp sign-in is reported separately.
 - Google AI Ultra usage and reset times appear in `omp usage`, `/usage`, and the status line. When the shared monthly allowance runs out, omp pauses all plan models on that account until reset instead of retrying or switching models, and suggests using a Gemini API key or Antigravity.
 - Generate and edit images using an Antigravity CLI login.
+- Raw stream observers (`onSseEvent`) now receive SSE keep-alive comments as frames with `comment` set
+- Added usage probing for lent logins on this machine, never through the auth broker, shown in usage reports beside the broker's accounts
+- Image models honor `compat.extraBody` from `models.yml`, so provider-specific request fields such as SenseNova's `watermark: false` reach image generation and edit requests ([#22140](https://github.com/can1357/oh-my-pi/pull/22140) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google
+- Added image generation and editing through an Antigravity CLI login, using agy's built-in image tool
+- Added plan-off handling for Google AI Ultra: a grant without the plan scope stays signed in shown as off, and the next sign-in forces Google's consent screen
+- Added upgrade guidance when Google refuses an account without an eligible Google AI Ultra plan instead of treating the credential as dead
+- Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of each model's allowance is left and when it resets
+- Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
+- Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
+- Added `/usage` and `omp usage` quota reporting and per-bucket credential ranking for `antigravity-cli` via `agy usage --json` ([#22159](https://github.com/can1357/oh-my-pi/pull/22159) by [@pedropaulovc](https://github.com/pedropaulovc))
+- Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed
 

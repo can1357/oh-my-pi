@@ -13,6 +13,11 @@
 - The `/login` menu now lists Google first, with Google AI Ultra sign-in ahead of Gemini API key setup.
 - Nano Banana 3 replaces Nano Banana Pro as the default Gemini image model, including for OpenCode Go’s `gemini-4-argon` and `gemini-4-argon-contributor` models.
 - Restored 2048-pixel snapcompact frames for Devin’s Gemini 4 Carbon and Hydrogen, matching other Gemini 4 models.
+- `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
+- The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
+- Devin's Gemini 4 Carbon and Hydrogen draw snapcompact frames at Gemini's 2048px again, like every other Gemini 4 model
+- OpenCode Go's Gemini 4 Argon models (`gemini-4-argon`, `gemini-4-argon-contributor`) generate images with Nano Banana 3 instead of Nano Banana Pro
+- Added `antigravity-cli` quota tier mappings (`gemini`, `argon`, `claude-gpt`) for per-counter quota scoping ([#22159](https://github.com/can1357/oh-my-pi/pull/22159) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Fixed
 
