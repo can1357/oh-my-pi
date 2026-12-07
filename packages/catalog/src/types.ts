@@ -936,6 +936,8 @@ export interface BedrockCompat {
 	promptCacheMode?: "none" | "automatic" | "explicit";
 	/** Whether this wire may revise already-streamed text (`stream-revision` axis). Unassigned: append-only. */
 	streamRevision?: "none" | "possible";
+	/** Whether the model can return a readable reasoning summary (Converse `reasoning.summary`). */
+	supportsReasoningSummary?: boolean;
 	/** Whether explicit cachePoint blocks accept `ttl: "1h"`; omitted TTL means Bedrock's 5-minute default. */
 	supportsLongPromptCacheRetention?: boolean;
 	/**
@@ -989,6 +991,8 @@ export interface ResolvedBedrockCompat {
 	promptCacheMode: NonNullable<BedrockCompat["promptCacheMode"]>;
 	/** See {@link BedrockCompat.streamRevision}. */
 	streamRevision?: BedrockCompat["streamRevision"];
+	/** See {@link BedrockCompat.supportsReasoningSummary}. */
+	supportsReasoningSummary?: BedrockCompat["supportsReasoningSummary"];
 	supportsLongPromptCacheRetention: boolean;
 	promptCacheMinimumTokens: number;
 	promptCacheMaximumCheckpoints: number;
@@ -1735,6 +1739,8 @@ export interface Model<TApi extends Api = Api> {
 	requiresGlyphTokenization?: boolean;
 	/** Whether this model requires Cursor's tool-schema combiner projection. */
 	requiresCursorToolSchemaProjection?: boolean;
+	/** Whether Cursor history rebuilds this model's reasoning from its stored thinking blocks. */
+	replaysCursorThinkingFromContent?: boolean;
 	/** Whether advertised tool schemas occupy every model request's context (false for deferred catalogs). */
 	toolSchemasInContext?: boolean;
 	/** Whether this model requires tool-result images hoisted into sibling user content blocks. */
@@ -2040,6 +2046,7 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "compatConfig"
 	| "requiresGlyphTokenization"
 	| "requiresCursorToolSchemaProjection"
+	| "replaysCursorThinkingFromContent"
 	| "toolSchemasInContext"
 	| "requiresToolResultImageHoisting"
 	| "supportsAssistantPrefill"

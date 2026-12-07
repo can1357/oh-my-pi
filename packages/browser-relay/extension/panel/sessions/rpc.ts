@@ -563,6 +563,7 @@ export class RpcPanelSession implements PanelSession {
 			contextUsage: usage && { tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent },
 			participants: [],
 			...(this.#aborting ? { isAborting: true } : {}),
+			...(rpc.continueShortcuts ? { continueShortcuts: rpc.continueShortcuts } : {}),
 		};
 		const level = rpc.configuredThinkingLevel ?? rpc.thinkingLevel;
 		this.#thinking = level === undefined ? undefined : { level, levels: rpc.thinkingLevels ?? [] };

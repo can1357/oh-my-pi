@@ -157,6 +157,18 @@ pub(crate) fn mismatch(
 		},
 		None => anchor_lines = authored_anchors,
 	}
+	// When the tag isn't from this exact path, list the other paths in this
+	// session that *did* issue the same tag — so the rejection can name the
+	// file the tag was actually for and the model doesn't follow a wrong-tree
+	// suggestion.
+	let tag_origin_paths = tag_origin_paths(store, canonical, expected);
+	// A tag this path issued but no longer retains gets the stale-tag reply
+	// only when no other read file holds it. Otherwise the tag may have been
+	// pasted from that file, and the other-file reply names it. Both checks run
+	// before the reply records the current version: issuing its tag can evict
+	// the oldest tag the path remembers, which may be the one this edit names.
+	let hash_recognized =
+		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
 	// The reply hands back the current tag and prints the rows around each
 	// anchor in full, so those rows count as seen for a resend under it, minus
 	// the withheld authored numbers: a shift of one or two keeps them inside
@@ -171,10 +183,6 @@ pub(crate) fn mismatch(
 		.copied()
 		.collect()
 	});
-	// When the tag isn't from this exact path, list the other paths in this
-	// session that *did* issue the same tag — so the rejection can name the
-	// file the tag was actually for and the model doesn't follow a wrong-tree
-	// suggestion.
 	mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
@@ -184,8 +192,9 @@ pub(crate) fn mismatch(
 		moved_anchors,
 		changed_anchors,
 		removed_anchors,
-		hash_recognized: previous.is_some(),
-		tag_origin_paths: tag_origin_paths(store, canonical, expected),
+		hash_recognized,
+		anchors_relocated: previous.is_some(),
+		tag_origin_paths,
 	})
 }
 

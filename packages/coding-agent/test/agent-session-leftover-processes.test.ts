@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
@@ -12,7 +13,8 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { listProcessesWithEnvPrefix, processInfo } from "@oh-my-pi/pi-natives";
+import * as natives from "@oh-my-pi/pi-natives";
+import type { TaggedProcess } from "@oh-my-pi/pi-natives";
 import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
 
 function alive(pid: number): boolean {
@@ -63,7 +65,12 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	 * `extensionRunner` its extension hooks.
 	 */
 	function createSession(
-		options: { agentKind?: "sub"; withServices?: boolean; extensionRunner?: ExtensionRunner } = {},
+		options: {
+			agentKind?: "sub";
+			withServices?: boolean;
+			extensionRunner?: ExtensionRunner;
+			asyncJobManager?: AsyncJobManager;
+		} = {},
 	) {
 		const toolSession = options.withServices
 			? ({ cwd: harness.cwd, getSessionId: () => sessionManager.getSessionId() } as ToolSession)
@@ -74,6 +81,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				agentKind: options.agentKind,
 				evalToolSession: toolSession,
 				extensionRunner: options.extensionRunner,
+				asyncJobManager: options.asyncJobManager,
 			},
 		});
 		sessionManager = created.sessionManager;
@@ -98,8 +106,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const sessionId = sessionManager.getSessionId();
 		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
 		const tag = bashSessionTag(sessionId);
-		const tagged = listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
-		return [...tagged, ...processInfo(held)];
+		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
+		return [...tagged, ...natives.processInfo(held)];
 	}
 
 	/** Waits for the session process whose command ends with `suffix`; it is killed after the test. */
@@ -223,7 +231,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		await runTagged(`'${process.execPath}' service-tree.ts >/dev/null 2>&1 &`);
 		const service = await pidOf("service-tree.ts");
 		const leaf = await pidOf("sleeper.ts svc-leaf");
-		const wrapper = processInfo([leaf])[0]?.ppid ?? 0;
+		const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
 		spawned.push(wrapper);
 		expect(wrapper).not.toBe(service);
 		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [service] } as UnitSnapshot]);
@@ -241,6 +249,151 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
+	});
+
+	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
+	function sentinel(n: number, ppid: number, command: string, tagged = true): TaggedProcess {
+		return {
+			pid: 2 ** 31 + n,
+			ppid,
+			sid: -1,
+			startedAt: Date.now(),
+			command,
+			ignoresHangup: false,
+			stopped: false,
+			...(tagged ? { envValue: bashSessionTag(sessionManager.getSessionId()) } : {}),
+		};
+	}
+
+	/** Registers a running async job whose externals are `pids()`, as the bash tool does; returns what ends it. */
+	function registerJob(jobs: AsyncJobManager, pids: () => readonly number[]): () => void {
+		const done = Promise.withResolvers<void>();
+		jobs.register(
+			"bash",
+			"watcher",
+			async () => {
+				await done.promise;
+				return "stopped";
+			},
+			{ process: { command: "while :; do sleep 20; done", cwd: harness.cwd, pids } },
+		);
+		return () => done.resolve();
+	}
+
+	/**
+	 * Runs `check` with the process table and pid lookups stubbed, then restores them and `alsoRestore`, ends the job
+	 * and disposes the session.
+	 */
+	async function withStubbedTable(
+		jobs: AsyncJobManager,
+		endJob: () => void,
+		session: AgentSession,
+		scan: () => TaggedProcess[],
+		lookup: (pids: number[]) => TaggedProcess[],
+		check: () => Promise<void>,
+		alsoRestore: Array<{ mockRestore(): void }> = [],
+	): Promise<void> {
+		const spies = [
+			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
+			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			...alsoRestore,
+		];
+		try {
+			await check();
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+			endJob();
+			await jobs.dispose();
+			await session.dispose();
+		}
+	}
+
+	it("leaves out the child a running async job starts while the services are listed", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ withServices: true, asyncJobManager: jobs });
+		const shell = 2 ** 31 + 10;
+		const old = sentinel(1, shell, "sleep 20");
+		const replacement = sentinel(2, shell, "sleep 20");
+		const leftover = sentinel(3, 2 ** 31 + 11, "sleep 306");
+		let table = [old, leftover];
+		let jobPids = [old.pid];
+		const endJob = registerJob(jobs, () => jobPids);
+		// The watcher's child turns over while the daemon answers: the old one is gone and its replacement runs on.
+		const listing = vi.spyOn(services, "listServices").mockImplementation(async () => {
+			table = [replacement, leftover];
+			jobPids = [replacement.pid];
+			return [];
+		});
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => table,
+			() => [],
+			async () => {
+				const [reminder, ...rest] = await stopTurn(session);
+				expect(rest).toEqual([]);
+				expect(listing).toHaveBeenCalledTimes(1);
+				expect(reminder).toContain(`pid ${leftover.pid} (&,`);
+				expect(reminder).not.toContain(`pid ${replacement.pid}`);
+				expect(reminder).not.toContain(`pid ${old.pid}`);
+			},
+			[listing],
+		);
+	});
+
+	it("leaves out a child a running async job starts during the process-table scan", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const child = sentinel(1, 2 ** 31 + 10, "sleep 20");
+		const leftover = sentinel(2, 2 ** 31 + 11, "sleep 306");
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => {
+				// The watcher starts its next child while the table is read: the scan sees it, the pids read before it do not.
+				jobPids = [child.pid];
+				return [child, leftover];
+			},
+			() => [],
+			async () => {
+				const [reminder, ...rest] = await stopTurn(session);
+				expect(rest).toEqual([]);
+				expect(reminder).toContain(`pid ${leftover.pid} (&,`);
+				expect(reminder).not.toContain(`pid ${child.pid}`);
+			},
+		);
+	});
+
+	it("leaves out a tagged child under an untagged wrapper a running async job starts during the scan", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		// The job's external is a wrapper the scan cannot see (its env stripped, as macOS hides Apple-signed binaries).
+		const wrapper = sentinel(1, 2 ** 31 + 10, "env -i wrapper", false);
+		const child = sentinel(2, wrapper.pid, "sleep 20");
+		const leftover = sentinel(3, 2 ** 31 + 11, "sleep 306");
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => {
+				// The job starts the wrapper, and the wrapper its tagged child, while the table is read.
+				jobPids = [wrapper.pid];
+				return [child, leftover];
+			},
+			pids => (pids.includes(wrapper.pid) ? [wrapper] : []),
+			async () => {
+				const [reminder, ...rest] = await stopTurn(session);
+				expect(rest).toEqual([]);
+				expect(reminder).toContain(`pid ${leftover.pid} (&,`);
+				expect(reminder).not.toContain(`pid ${child.pid}`);
+			},
+		);
 	});
 
 	it("does not remind subagents", async () => {

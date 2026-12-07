@@ -9,7 +9,6 @@ use std::{
 };
 
 use image::{Rgba, RgbaImage, imageops::FilterType};
-use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{
 	CFArray, CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString, CFType, CGPoint,
 	CGRect, CGSize,
@@ -29,7 +28,7 @@ use super::{
 		frame::{FrameGeometry, MAX_COMPOSITE_PIXELS, compose},
 		types::{DesktopDisplay, DesktopWindow, DisplaySelector, Target},
 	},
-	ax, permission, window_order,
+	ax, permission, skylight, window_order,
 };
 
 const MIN_WINDOW_EDGE: u32 = 16;
@@ -380,9 +379,9 @@ fn window_snapshot(target: Option<u32>, owner: Option<u32>) -> CoreResult<Vec<De
 	// SAFETY: CoreGraphics returns an immutable array of dictionaries whose
 	// documented window keys are CFStrings and whose values are CFTypes.
 	let snapshot = unsafe { CFRetained::cast_unchecked::<CFArray<WindowDictionary>>(snapshot) };
-	let active_pid = NSWorkspace::sharedWorkspace()
-		.frontmostApplication()
-		.and_then(|app| u32::try_from(app.processIdentifier()).ok());
+	// `NSWorkspace.frontmostApplication` is updated only by an AppKit run loop,
+	// which this process does not run, so it would name an app left long ago.
+	let active_pid = skylight::front_pid().and_then(|pid| u32::try_from(pid).ok());
 	let capture_granted = capture_permission();
 	let mut result = Vec::with_capacity(snapshot.len());
 	let mut active = Vec::new();

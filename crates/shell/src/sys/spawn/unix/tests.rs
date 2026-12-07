@@ -353,11 +353,8 @@ fn missing_program_fails_with_not_found_on_both_paths() {
 /// kernel's ENOEXEC intact, so the host can run it in-engine as bash does.
 #[test]
 fn shebang_less_script_fails_with_enoexec_on_both_paths() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let path = std::env::temp_dir().join(format!("obash-noexec-{}", std::process::id()));
-	std::fs::write(&path, b"echo inscript $1\n").unwrap();
-	std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+	crate::testkit::program::write(&path, "echo inscript $1\n", 0o755);
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let a = vec![BString::from(path.as_os_str().as_encoded_bytes()), BString::from("arg")];
