@@ -56,7 +56,7 @@ export function mergeAnthropicBetaHeader(callerHeaders: Record<string, string>, 
 	return { "anthropic-beta": beta };
 }
 const claudeCodeBeta = "claude-code-20250219";
-export const oauthAuthBeta = "oauth-2025-04-20";
+const oauthAuthBeta = "oauth-2025-04-20";
 export const midConversationSystemClearAtBeta = "mid-conversation-system-clear-at-2026-08-21";
 export const midConversationToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
 /** Gates per-message `output_config`: the documented name, sent everywhere but the OAuth profile. */
@@ -68,7 +68,7 @@ export const structuredOutputsBeta = "structured-outputs-2025-12-15";
 const thinkingTokenCountBeta = "thinking-token-count-2026-05-13";
 export const fallbackCreditBeta = "fallback-credit-2026-06-01";
 export const promptCachingScopeBeta = "prompt-caching-scope-2026-01-05";
-const toolProvenanceBeta = "tool-provenance-2026-10-26";
+export const toolProvenanceBeta = "tool-provenance-2026-10-26";
 /** Tool search: Claude Code advertises it whenever a tool goes out with `defer_loading`. */
 export const advancedToolUseBeta = "advanced-tool-use-2025-11-20";
 /** Marks Claude Code's side queries (titles, summaries): requests outside the agent loop. */

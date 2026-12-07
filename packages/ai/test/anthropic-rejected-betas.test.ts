@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { resetAccountScopedProviderSessionState } from "@oh-my-pi/pi-ai/provider-session-state";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { parseRejectedAnthropicBetas } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
@@ -54,6 +55,25 @@ function rejectedBeta400(betas: string[]): Response {
 	);
 }
 
+function makeRecorder(replies: Array<() => Response>) {
+	const sent: Array<{ body: MessageCreateParams; betas: string[] }> = [];
+	const fetch: FetchImpl = async (_input, init) => {
+		const body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
+		const rawBetas = new Headers(init?.headers).get("anthropic-beta") ?? "";
+		sent.push({
+			body,
+			betas: rawBetas
+				.split(",")
+				.map(b => b.trim())
+				.filter(Boolean),
+		});
+		const reply = replies[sent.length - 1];
+		if (!reply) throw new Error(`unexpected request #${sent.length}`);
+		return reply();
+	};
+	return { fetch, sent };
+}
+
 describe("parseRejectedAnthropicBetas", () => {
 	it("extracts multiple backtick-quoted beta values", () => {
 		const msg =
@@ -73,27 +93,13 @@ describe("parseRejectedAnthropicBetas", () => {
 });
 
 describe("Anthropic rejected beta header fallback", () => {
-	it("strips all rejected betas in one retry and remembers them for later turns in the session", async () => {
-		const sent: Array<{ body: MessageCreateParams; betas: string[] }> = [];
-		const replies = [
+	it("strips all rejected betas in one retry, remembers them across turns, and resets on credential rotation", async () => {
+		const { fetch, sent } = makeRecorder([
 			() => rejectedBeta400(["resumption-2026-10-08", "tool-provenance-2026-10-26"]),
 			() => okSse("first"),
 			() => okSse("second"),
-		];
-		const fetch: FetchImpl = async (_input, init) => {
-			const body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
-			const rawBetas = new Headers(init?.headers).get("anthropic-beta") ?? "";
-			sent.push({
-				body,
-				betas: rawBetas
-					.split(",")
-					.map(b => b.trim())
-					.filter(Boolean),
-			});
-			const reply = replies[sent.length - 1];
-			if (!reply) throw new Error(`unexpected request #${sent.length}`);
-			return reply();
-		};
+			() => okSse("after-rotation"),
+		]);
 
 		const sessionState = new Map<string, ProviderSessionState>();
 		const first = await streamAnthropic(MODEL, CONTEXT, {
@@ -126,22 +132,50 @@ describe("Anthropic rejected beta header fallback", () => {
 		expect(sent[2].betas).not.toContain("resumption-2026-10-08");
 		expect(sent[2].betas).not.toContain("tool-provenance-2026-10-26");
 		expect(sent[2].body.resumption).toBeUndefined();
+
+		// Credential rotation clears account-scoped beta rejections so a sibling account re-probes them.
+		resetAccountScopedProviderSessionState(sessionState);
+		const rotated = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat01-subscriber-token",
+			sessionId: "wif-sess",
+			providerSessionState: sessionState,
+			fetch,
+		}).result();
+
+		expect(rotated.stopReason).toBe("stop");
+		expect(sent).toHaveLength(4);
+		expect(sent[3].betas).toContain("resumption-2026-10-08");
+		expect(sent[3].betas).toContain("tool-provenance-2026-10-26");
+		expect(sent[3].body.resumption).toEqual({ type: "enabled" });
 	});
 
-	it("never strips oauth-2025-04-20 and does not loop if the same beta keeps failing", async () => {
-		let calls = 0;
-		const fetch: FetchImpl = async () => {
-			calls++;
-			return rejectedBeta400(["oauth-2025-04-20"]);
-		};
+	it("caps recovery at one replay per turn even on consecutive distinct rejected-beta 400s", async () => {
+		const { fetch, sent } = makeRecorder([
+			() => rejectedBeta400(["tool-provenance-2026-10-26"]),
+			() => rejectedBeta400(["cache-diagnosis-2026-04-07"]),
+		]);
 
 		const result = await streamAnthropic(MODEL, CONTEXT, {
 			apiKey: "sk-ant-oat01-wif-token",
-			sessionId: "wif-sess-2",
+			sessionId: "wif-sess-cap",
 			fetch,
 		}).result();
 
 		expect(result.stopReason).toBe("error");
-		expect(calls).toBe(1);
+		expect(sent).toHaveLength(2);
+		expect(sent[1].betas).not.toContain("tool-provenance-2026-10-26");
+	});
+
+	it("never strips non-recoverable betas such as oauth-2025-04-20 or betas not sent on the wire", async () => {
+		const { fetch, sent } = makeRecorder([() => rejectedBeta400(["oauth-2025-04-20", "message-threads-2026-08-12"])]);
+
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat01-wif-token",
+			sessionId: "wif-sess-protected",
+			fetch,
+		}).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(sent).toHaveLength(1);
 	});
 });

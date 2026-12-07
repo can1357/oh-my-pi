@@ -38,7 +38,11 @@
  *   very turn that rotated; it stays on its existing session-close path.
  */
 
-import { clearAnthropicFastModeFallback, resetAnthropicThreads } from "./providers/anthropic-state";
+import {
+	clearAnthropicFastModeFallback,
+	resetAnthropicRejectedBetas,
+	resetAnthropicThreads,
+} from "./providers/anthropic-state";
 import { resetOpenAIResponsesAccountScopedState } from "./providers/openai-responses-state";
 import type { ProviderSessionState } from "./types";
 
@@ -53,5 +57,6 @@ export function resetAccountScopedProviderSessionState(states: Map<string, Provi
 	// the fast-mode re-arm path already uses clears exactly that flag.
 	clearAnthropicFastModeFallback(states);
 	resetAnthropicThreads(states);
+	resetAnthropicRejectedBetas(states);
 	resetOpenAIResponsesAccountScopedState(states);
 }

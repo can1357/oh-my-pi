@@ -90,6 +90,19 @@ export function resetAnthropicThreads(providerSessionState: Map<string, Provider
 	}
 }
 
+/**
+ * Forget account-scoped `anthropic-beta` rejections (and the resumption opt-out they set):
+ * beta entitlements belong to the credential/workspace, so a rotated account must re-probe them.
+ */
+export function resetAnthropicRejectedBetas(providerSessionState: Map<string, ProviderSessionState>): void {
+	const prefix = `${ANTHROPIC_PROVIDER_SESSION_STATE_KEY}:`;
+	for (const [key, value] of providerSessionState) {
+		if (key !== ANTHROPIC_PROVIDER_SESSION_STATE_KEY && !key.startsWith(prefix)) continue;
+		if ("rejectedBetas" in value && value.rejectedBetas instanceof Set) value.rejectedBetas.clear();
+		if ("resumptionDisabled" in value) Object.assign(value, { resumptionDisabled: false });
+	}
+}
+
 /** Inspect the direct model's fast-mode fallback without materializing state. */
 export function isAnthropicFastModeFallbackDisabled(
 	providerSessionState: Map<string, ProviderSessionState> | undefined,

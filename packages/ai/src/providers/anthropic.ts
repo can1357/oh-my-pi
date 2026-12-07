@@ -217,8 +217,8 @@ import {
 	advancedToolUseBeta,
 	cacheTouchBetas,
 	cacheDiagnosisBeta,
-	oauthAuthBeta,
 	parseRejectedAnthropicBetas,
+	toolProvenanceBeta,
 } from "./anthropic-headers";
 import {
 	CACHE_KEEPALIVE_HEADER,
@@ -282,18 +282,23 @@ const killSwitchBetas: Record<string, true> = {
 	[midConversationToolChangesBeta]: true,
 };
 
+/**
+ * Claude Code OAuth betas that can be safely withheld on an HTTP 400 rejection without
+ * leaving an orphaned body field behind: `tool-provenance` is header-only, `resumption`
+ * disables `params.resumption`, and `cache-diagnosis` omits `params.diagnostics`.
+ */
+const RECOVERABLE_OAUTH_BETAS = new Set<string>([toolProvenanceBeta, RESUMPTION_BETA, cacheDiagnosisBeta]);
+
 /** Remove the `dropped` betas from every `anthropic-beta` entry (any casing); the input when unchanged. */
 function stripHeaderBetas(
 	headers: Record<string, string>,
-	dropped: ReadonlySet<string> | Record<string, true>,
+	isDropped: (beta: string) => boolean,
 ): Record<string, string> {
 	let stripped: Record<string, string> | undefined;
 	for (const key in headers) {
 		if (key.toLowerCase() !== "anthropic-beta") continue;
 		const betas = normalizeExtraBetas(headers[key]);
-		const kept = betas.filter(beta =>
-			dropped instanceof Set ? !dropped.has(beta) : (dropped as Record<string, true>)[beta] !== true,
-		);
+		const kept = betas.filter(beta => !isDropped(beta));
 		if (kept.length === betas.length) continue;
 		stripped ??= { ...headers };
 		if (kept.length === 0) delete stripped[key];
@@ -438,6 +443,7 @@ function getAnthropicProviderSessionState(
 		existing.cacheControlUnsupported ??= false;
 		existing.cacheControlOptionsUnsupported ??= false;
 		existing.threads ??= new Map();
+		existing.rejectedBetas ??= new Set();
 	} else {
 		store.set(key, state);
 	}
@@ -1589,9 +1595,9 @@ const streamAnthropicOnce = (
 			const callerBetaBaseHeaders = (): Record<string, string> => {
 				const headers =
 					dropCacheControl || dropCacheControlOptions
-						? stripHeaderBetas(mergedCallerHeaders, promptCacheBetas)
+						? stripHeaderBetas(mergedCallerHeaders, beta => promptCacheBetas[beta] === true)
 						: mergedCallerHeaders;
-				return killSwitchActive ? stripHeaderBetas(headers, killSwitchBetas) : headers;
+				return killSwitchActive ? stripHeaderBetas(headers, beta => killSwitchBetas[beta] === true) : headers;
 			};
 			// Keep fallback payloads aligned with the top-level effort gate.
 			let fallbacks = options?.fallbacks;
@@ -1623,6 +1629,7 @@ const streamAnthropicOnce = (
 			let replyResumption = false;
 			let resumptionRejected = providerSessionState?.resumptionDisabled ?? false;
 			const rejectedBetas = new Set<string>(providerSessionState?.rejectedBetas);
+			let rejectedBetaRetryAttempted = false;
 			// A continuation answered: the reply is not one stored thread message.
 			let resumedReply = false;
 			// The request advertised the cache-keepalive beta.
@@ -2099,18 +2106,15 @@ const streamAnthropicOnce = (
 					perRequestHeaders = { ...perRequestHeaders, "x-client-request-id": crypto.randomUUID() };
 				}
 				// Union `beta` with the betas already chosen for this request.
-				const withBeta = (beta: string): Record<string, string> | undefined =>
-					rejectedBetas.has(beta)
-						? perRequestHeaders
-						: {
-								...perRequestHeaders,
-								...mergeAnthropicBetaHeader(
-									perRequestHeaders?.["anthropic-beta"] !== undefined
-										? perRequestHeaders
-										: (clientDefaultHeaders ?? {}),
-									beta,
-								),
-							};
+				const withBeta = (beta: string): Record<string, string> => ({
+					...perRequestHeaders,
+					...mergeAnthropicBetaHeader(
+						perRequestHeaders?.["anthropic-beta"] !== undefined
+							? perRequestHeaders
+							: (clientDefaultHeaders ?? {}),
+						beta,
+					),
+				});
 				if (usingFallbackCredit && options?.fallbackCreditRedemption?.betaHeader) {
 					const rawBetas = options.fallbackCreditRedemption.betaHeader
 						.split(",")
@@ -2830,11 +2834,22 @@ const streamAnthropicOnce = (
 						await replay("forfeit");
 						continue;
 					}
-					if (beforeContent && AIError.status(streamFailure) === 400) {
+					if (
+						!rejectedBetaRetryAttempted &&
+						beforeContent &&
+						isOAuthToken &&
+						!usingFallbackCredit &&
+						!transport &&
+						options?.client === undefined &&
+						model.provider !== "github-copilot" &&
+						AIError.status(streamFailure) === 400
+					) {
+						const sentBetas = new Set(normalizeExtraBetas(sentBetaHeader));
 						const rejected = parseRejectedAnthropicBetas(streamFailureMessage).filter(
-							beta => beta !== oauthAuthBeta && !rejectedBetas.has(beta),
+							beta => RECOVERABLE_OAUTH_BETAS.has(beta) && sentBetas.has(beta) && !rejectedBetas.has(beta),
 						);
 						if (rejected.length > 0) {
+							rejectedBetaRetryAttempted = true;
 							for (const beta of rejected) {
 								rejectedBetas.add(beta);
 								providerSessionState?.rejectedBetas.add(beta);
@@ -3188,7 +3203,9 @@ export function buildGitHubCopilotAnthropicHeaders(args: GitHubCopilotAnthropicH
 		args.headers,
 	);
 	// A caller-supplied `anthropic-beta` lands verbatim, minus cache betas when dropped.
-	const headers = args.dropPromptCacheBetas ? stripHeaderBetas(mergedHeaders, promptCacheBetas) : mergedHeaders;
+	const headers = args.dropPromptCacheBetas
+		? stripHeaderBetas(mergedHeaders, beta => promptCacheBetas[beta] === true)
+		: mergedHeaders;
 	applyInferenceHeaders(headers, {
 		provider: model.provider,
 		providerType: model.providerType,
@@ -3304,13 +3321,13 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// `allowAnthropicHeaderOverrides` lets a caller's `anthropic-beta` replace ours
 	// wholesale, so the cache and kill-switch betas are stripped on that channel too.
 	const cacheStrippedHeaders = dropPromptCacheBetas
-		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
+		? stripHeaderBetas(mergedRequestHeaders, beta => promptCacheBetas[beta] === true)
 		: mergedRequestHeaders;
 	const killSwitchStrippedHeaders = experimentalBetasDisabled(model)
-		? stripHeaderBetas(cacheStrippedHeaders, killSwitchBetas)
+		? stripHeaderBetas(cacheStrippedHeaders, beta => killSwitchBetas[beta] === true)
 		: cacheStrippedHeaders;
 	const filteredModelHeaders = excludedBetas?.size
-		? stripHeaderBetas(killSwitchStrippedHeaders, excludedBetas)
+		? stripHeaderBetas(killSwitchStrippedHeaders, beta => excludedBetas.has(beta))
 		: killSwitchStrippedHeaders;
 	const filteredExtraBetas = excludedBetas?.size
 		? betaFeatures.filter(beta => !excludedBetas.has(beta))
