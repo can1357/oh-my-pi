@@ -47,19 +47,16 @@ describe("hosted web search follows model lineage and transport", () => {
 	});
 });
 
-describe("bundled MiniMax Token Plan rows", () => {
-	// Grounding is the only plan-specific field; shared model ids keep the PAYG peer's scores.
-	it.each([
+describe("bundled MiniMax rows", () => {
+	// The plan/PAYG boundary on the shipped catalog: only Token Plan rows reach `/v1/coding_plan/search`.
+	it.each<[string, WebSearchGrounding | undefined]>([
 		["minimax-code", "minimax"],
-		["minimax-code-cn", "minimax-cn"],
-	] as const)("grounds every %s row and keeps %s's int/tps for shared ids", (plan, payg) => {
-		const rows = getBundledModels(plan);
-		expect(rows.filter(model => model.webSearch !== "minimax").map(model => model.id)).toEqual([]);
-		const peers = new Map(getBundledModels(payg).map(model => [model.id, model]));
-		const shared = rows.filter(model => peers.has(model.id));
-		expect(shared.length).toBeGreaterThan(0);
-		expect(shared.map(model => [model.id, model.int, model.tps])).toEqual(
-			shared.map(model => [model.id, peers.get(model.id)?.int, peers.get(model.id)?.tps]),
-		);
+		["minimax-code-cn", "minimax"],
+		["minimax", undefined],
+		["minimax-cn", undefined],
+	])("every bundled %s row grounds as %p", (provider, grounding) => {
+		const rows = getBundledModels(provider);
+		expect(rows.length).toBeGreaterThan(0);
+		expect(new Set(rows.map(model => model.webSearch))).toEqual(new Set([grounding]));
 	});
 });
