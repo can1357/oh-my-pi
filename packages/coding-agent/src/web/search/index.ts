@@ -6,9 +6,16 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AdaptedToolArguments,
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
+import { callFieldNames, intentAsArgument, intentInPlaceOf, opensLikeIntent } from "../../tools/intent-carried-args";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
@@ -613,6 +620,22 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		if (!modelRegistry) return plainDescription;
 		registryDescription ??= prompt.render(webSearchDescription, { xSearch: xSearchAvailable(modelRegistry) });
 		return registryDescription;
+	}
+
+	/**
+	 * A call without `query` whose intent field `i` is its only text searches for that text: some models write the
+	 * query there. An `i` that opens like an intent ("Searching valibot docs") stays the intent, and so does `i` in a
+	 * call that also sends text in a field web_search does not declare (`pattern`), which may hold the query: such a
+	 * call fails for its missing `query`.
+	 */
+	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
+		const query = intentInPlaceOf(args, "query");
+		if (query === undefined || opensLikeIntent(query)) return undefined;
+		const fields = callFieldNames(this);
+		for (const key in args) {
+			if (typeof args[key] === "string" && !fields.has(key)) return undefined;
+		}
+		return intentAsArgument(args, "query", query);
 	}
 
 	async execute(

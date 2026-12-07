@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
 import { type } from "@oh-my-pi/omptype";
 import type {
+	AdaptedToolArguments,
 	AgentTool,
 	AgentToolContext,
 	AgentToolResult,
@@ -84,12 +85,14 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
+import { intentAsArgument, intentInPlaceOf, isSingleToken } from "./intent-carried-args";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
+	namesExistingFileSync,
 	probeLiteralPathExists,
 	resolveReadPath,
 	specialFileKind,
@@ -1299,6 +1302,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		private readonly session: ToolSession,
 		private readonly completeImageRequest: typeof completeSimple = completeSimple,
 	) {}
+
+	/**
+	 * A call without `path` whose intent field `i` is one token naming an existing file, a selector allowed
+	 * (`cfg.go:2440-2560`), reads that file: some models write the path there. Any other `i`, an intent sentence
+	 * naming a file included, stays the intent, and the call fails for its missing `path`.
+	 */
+	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
+		const target = intentInPlaceOf(args, "path");
+		if (target === undefined || !isSingleToken(target) || !namesExistingFileSync(target, this.session.cwd)) {
+			return undefined;
+		}
+		return intentAsArgument(args, "path", target);
+	}
 
 	/** Live `read.defaultLimit`, clamped to `[1, DEFAULT_MAX_LINES]`. */
 	get #defaultLimit(): number {

@@ -4,7 +4,13 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type {
+	AdaptedToolArguments,
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+} from "@oh-my-pi/pi-agent-core";
 import {
 	type EditStore,
 	type GrepMatch,
@@ -38,6 +44,7 @@ import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file
 import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
 import { formatMatchLine } from "./match-line-format";
 import { findHintVisible } from "./jfind";
+import { callFieldNames, intentAsArgument, intentInPlaceOf, isSingleToken } from "./intent-carried-args";
 import {
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
@@ -641,6 +648,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		this.#contextAfterOverride = after !== undefined ? Math.max(0, Math.floor(after)) : undefined;
 		const total = options?.totalMatchLimit;
 		this.#totalMatchLimit = total !== undefined ? Math.max(1, Math.floor(total)) : undefined;
+	}
+
+	/**
+	 * A call without `pattern` whose intent field `i` is one token searches for it: some models write the pattern
+	 * there (`iter_bytes|iter_text`). A sentence, or a token that only names a field of the call (`path`, `i`), stays
+	 * the intent, and the call fails for its missing `pattern`.
+	 */
+	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
+		const pattern = intentInPlaceOf(args, "pattern");
+		if (pattern === undefined || !isSingleToken(pattern) || callFieldNames(this).has(pattern)) return undefined;
+		return intentAsArgument(args, "pattern", pattern);
 	}
 
 	async execute(

@@ -1180,15 +1180,15 @@ export function extractIntent(args: Record<string, unknown>): {
 /**
  * `args` with the harness intent the loop stripped put back as `i`, for a call that failed validation without it,
  * when the tool's {@link AgentTool.adaptArguments} takes that `i` into its arguments: models that mistake `i` for
- * the payload write the whole argument there. Undefined for a tool whose adapter leaves `i` alone, and for an intent
- * without several lines of content, which reads as an intent.
+ * an argument write the argument there. The adapter alone judges whether `i` is the argument or an intent.
+ * Undefined for a tool whose adapter leaves `i` alone.
  */
 function argsWithPayloadIntent(
 	tool: AgentTool,
 	intent: unknown,
 	args: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-	if (!tool.adaptArguments || typeof intent !== "string" || !intent.trim().includes("\n")) return undefined;
+	if (!tool.adaptArguments || typeof intent !== "string") return undefined;
 	const withIntent = { ...args, [INTENT_FIELD]: intent };
 	const adapted = tool.adaptArguments(withIntent);
 	return adapted && !Object.hasOwn(adapted.arguments, INTENT_FIELD) ? withIntent : undefined;

@@ -312,6 +312,21 @@ export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: strin
 	return strict;
 }
 
+/**
+ * Whether `rawPath`, a `read` target with any selector (`cfg.go:2440-2560`), names an existing regular file under
+ * `cwd`. Internal URLs and web URLs name no local file. Synchronous for argument adapters, which cannot await.
+ */
+export function namesExistingFileSync(rawPath: string, cwd: string): boolean {
+	const target = splitPathAndSelPreferringLiteralSync(rawPath, cwd).path;
+	if (isInternalUrlPath(target)) return false;
+	try {
+		return fs.statSync(resolveReadPathSync(target, cwd)).isFile();
+	} catch {
+		// Missing, not a directory, too long or unreadable: no file to read.
+		return false;
+	}
+}
+
 function assertNotInternalUrl(expanded: string, original: string): void {
 	if (!InternalUrlRouter.instance().canHandle(expanded)) return;
 	throw new Error(

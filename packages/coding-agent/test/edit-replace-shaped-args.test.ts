@@ -163,4 +163,12 @@ describe("payload-mode calls without their `input`", () => {
 			input: patch,
 		});
 	});
+
+	it.each(["Fixing the greeting typo", "add a cache line\n"])(
+		"leaves a one-line `i` (%j) as the intent, so the call fails for its missing input",
+		intent => {
+			using tmp = TempDir.createSync("@omp-edit-shape-");
+			expect(editTool(tmp.path(), "hashline").adaptArguments({ [INTENT_FIELD]: intent })).toBeUndefined();
+		},
+	);
 });

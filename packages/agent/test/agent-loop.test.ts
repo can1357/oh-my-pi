@@ -578,19 +578,23 @@ describe("agentLoop with AgentMessage", () => {
 		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expectedIntent);
 	});
 
-	/** Reads a payload written into `i` as its `input`, as the `edit` tool's adapter does. */
+	/** Reads anything written into `i` as the `input` the call left out. */
 	const takesIntentPayload: AgentTool["adaptArguments"] = args => {
 		const { [INTENT_FIELD]: intent, ...rest } = args;
 		return typeof intent === "string" && rest.input === undefined
 			? { arguments: { ...rest, input: intent } }
 			: undefined;
 	};
+	/** Rewrites the call but judges its `i` an intent, so `i` stays in the arguments. */
+	const keepsIntent: AgentTool["adaptArguments"] = args => ({ arguments: args });
 	it.each<[string, AgentTool["adaptArguments"], unknown[], string | undefined]>([
 		// The payload the call left out, written into `i`: the adapter takes it, so it runs as the argument and
 		// records no intent.
 		["[a.ts#1A2B]\nPUT 1.=1:\n+x", takesIntentPayload, [{ input: "[a.ts#1A2B]\nPUT 1.=1:\n+x" }], undefined],
-		// One line of intent, even with a trailing newline, is an intent: the call still fails for its missing argument.
-		["add a cache line\n", takesIntentPayload, [], "add a cache line"],
+		// The adapter alone judges `i`: a one-line argument it takes runs too.
+		["src/cache.ts:10-20", takesIntentPayload, [{ input: "src/cache.ts:10-20" }], undefined],
+		// An `i` the adapter leaves in the arguments is an intent: the call still fails for its missing argument.
+		["add a cache line\n", keepsIntent, [], "add a cache line"],
 		// A tool whose adapter does not take `i` never runs with the intent as its argument.
 		["find the\ncache settings", undefined, [], "find the\ncache settings"],
 	])(

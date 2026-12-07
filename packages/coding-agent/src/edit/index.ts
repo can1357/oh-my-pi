@@ -600,9 +600,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	/**
 	 * Every mode reads a replacement written in another harness's names or layout ({@link replaceArguments}):
 	 * it validates as a `replace` call and runs in that engine. A payload-mode call without its `input` takes a
-	 * payload the model wrote into the intent field `i` (the agent loop hands back a several-line `i` it stripped
-	 * from such a call); one that sends `path` or a JSON-encoded `edits` list instead validates with both declared,
-	 * so the single-argument repair cannot take either for the payload and the call is refused for the one it lacks.
+	 * payload the model wrote into the intent field `i` when that `i` spans several lines; one line, even with a
+	 * trailing newline, is an intent. A call that sends `path` or a JSON-encoded `edits` list instead validates with
+	 * both declared, so the single-argument repair cannot take either for the payload and the call is refused for the
+	 * one it lacks.
 	 */
 	adaptArguments(args: Record<string, unknown>): AdaptedToolArguments | undefined {
 		const parameters = this.parameters;
@@ -616,7 +617,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (parameters === replaceEditSchema || parameters === patchEditSchema) return undefined;
 		if (args.input !== undefined) return undefined;
 		const intent = args[INTENT_FIELD];
-		if (typeof intent === "string") {
+		if (typeof intent === "string" && intent.trim().includes("\n")) {
 			const adapted: Record<string, unknown> = { ...args, input: intent };
 			delete adapted[INTENT_FIELD];
 			return { arguments: adapted };
