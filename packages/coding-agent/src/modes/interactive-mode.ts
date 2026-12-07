@@ -200,6 +200,7 @@ import {
 	promptZonesEnabled,
 	setProgramStatusEnabled,
 	setProgramStatusSupported,
+	setRunStatus,
 	settleStartupRun,
 } from "../utils/run-status";
 import { buildResumeArgv, clearProgramResume, disposeProgramResume, initProgramResume } from "../utils/program-resume";
@@ -763,6 +764,7 @@ type PlanPreModelState = {
 
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
+	#titlePushed = false;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -921,6 +923,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	servedModelTracker = new ServedModelTracker();
 	get working(): WorkingKind | undefined {
 		return this.#working.kind;
+	}
+	#isManualCompacting = false;
+	get isManualCompacting(): boolean {
+		return this.#isManualCompacting;
+	}
+	setManualCompacting(active: boolean): void {
+		this.#isManualCompacting = active;
 	}
 	/** Band composer hides `session_name` in the status band, so the title docks onto the working row. */
 	#workingTitleTrailer(): string | undefined {
@@ -1554,7 +1563,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#resetPendingCommandOutput();
 		this.#syncDeferredCommandPreview();
 		// A session reset (not a view switch) hands the compaction queue back to the editor.
-		if (!options?.viewOnly) this.#inputController.restoreCompactionQueueToEditor();
+		if (!options?.viewOnly) {
+			this.#eventController.resetTerminalProgress();
+			setRunStatus({ state: "idle" });
+			this.hud.status.background.run.set(undefined);
+			this.#inputController.restoreCompactionQueueToEditor();
+		}
 		this.streaming = undefined;
 		this.streamingMessage = undefined;
 		this.lastAssistantUsage = undefined;
@@ -2359,6 +2373,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#bindShellHost();
 		pushTerminalTitle();
+		this.#titlePushed = true;
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
@@ -2509,6 +2524,17 @@ export class InteractiveMode implements InteractiveModeContext {
 					} else if (this.onInputCallback) {
 						this.#scheduleLoopAutoSubmit();
 					}
+				}
+				if (
+					(event.type === "agent_end" || event.type === "auto_compaction_end") &&
+					this.viewSession !== this.session &&
+					!this.viewSession.isStreaming &&
+					this.viewSession.runStartedAt === undefined &&
+					!this.viewSession.isCompacting &&
+					(event.type === "agent_end" ? !this.session.isCompacting : !this.session.isRunActive)
+				) {
+					this.#eventController.resetTerminalProgress();
+					setRunStatus({ state: "idle" });
 				}
 				void this.#handleGoalSessionEvent(event);
 			}),
@@ -3331,7 +3357,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Drop the optimistic `/skill:` row when dispatch fails or bails before the message reaches the agent. */
 	clearOptimisticSkillMessage(): void {
+		const wasPending = this.optimisticSkillMessagePending;
 		this.optimisticSkillMessagePending = false;
+		if (wasPending && !this.viewSession.isStreaming && this.viewSession.runStartedAt === undefined) {
+			this.clearWorking("turn");
+		}
 		if (this.#optimisticSkillMessageBlocks.length === 0) return;
 		for (const block of this.#optimisticSkillMessageBlocks) this.shell.transcript.remove(block);
 		this.#optimisticSkillMessageBlocks = [];
@@ -3934,10 +3964,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.streaming) live.add(this.streaming.block);
 			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
 			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
-			for (const [id, tool] of this.pendingTools) {
+		}
+		for (const [id, tool] of this.pendingTools) {
+			if (this.viewSession?.isStreaming || this.#eventController.hasBackgroundCall(id)) {
 				livePendingTools.set(id, tool);
 				live.add(tool.block);
 			}
+		}
+		for (const tool of this.#eventController.takeDisplaceableComponents()) {
+			tool.seal();
 		}
 		const context = this.viewSession.buildTranscriptSessionContext({
 			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
@@ -6230,6 +6265,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#disposeInlineImageLimits?.();
 		this.#disposeInlineImageLimits = undefined;
 		this.#hideSessionInfo();
+		disposeTerminalTitleState();
+		disposeProgramStatus();
+		if (this.#titlePushed) {
+			popTerminalTitle();
+			this.#titlePushed = false;
+		}
 		if (this.#ownsStartedUi) {
 			void this.shell.stop().catch(error => {
 				logger.warn("Terminal hand-back failed during stop", { error: errorMessage(error) });
@@ -6464,13 +6505,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearTimeout(stillClosingTimer);
 		}
 
-		// No final render (disposed state could draw an empty frame); stop the title spinner before the title
-		// is handed back, so no tick re-emits it.
-		disposeTerminalTitleState();
-		disposeProgramStatus();
 		if (options?.clearResume) clearProgramResume();
 		else disposeProgramResume();
-		popTerminalTitle();
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {
@@ -6589,6 +6625,14 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	clearWorking(kind?: WorkingKind): boolean {
 		const cleared = this.#working.clear(kind);
+		if (
+			cleared &&
+			kind === "maintenance" &&
+			this.#working.kind === undefined &&
+			(this.viewSession.isStreaming || this.viewSession.runStartedAt !== undefined)
+		) {
+			this.ensureWorkingRow();
+		}
 		// A yielded run still waiting on outside work gets its row back naming the wait.
 		if (cleared) this.#eventController.restoreAsyncWait();
 		// Synced regardless: Stop also follows `session.isStreaming`, which clears after the submission returns.

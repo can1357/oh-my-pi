@@ -434,10 +434,16 @@ export class ExtensionUiController {
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
-				this.ctx.clearTransientSessionUi();
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
+				const priorWidgets = this.ctx.hud.widgets.captureEntries();
+				const priorInputListeners = new Set(this.#extensionTerminalInputUnsubscribers);
 				if (!(await session.newSession({ parentSession: options?.parentSession }))) return { cancelled: true };
+				if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+				for (const unsubscribe of priorInputListeners) {
+					unsubscribe();
+					this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+				}
+				this.ctx.hud.widgets.clearCaptured(priorWidgets);
+				this.ctx.eventController.resetTranscriptAnchors();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await options?.setup?.(sessionManager);
 				this.ctx.statusLine.refresh();
@@ -452,6 +458,9 @@ export class ExtensionUiController {
 				await this.ctx.prepareSessionSwitch();
 				const result = await session.branch(entryId);
 				if (result.cancelled) return { cancelled: true };
+				if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi();
 				await this.#reloadTranscript();
 				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
@@ -474,7 +483,7 @@ export class ExtensionUiController {
 			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
-				this.clearHookWidgets();
+				const priorWidgets = this.ctx.hud.widgets.captureEntries();
 				let modelFallbackWarning: string | undefined;
 				const result = await session.switchSession(sessionPath, {
 					onModelFallback: warning => {
@@ -482,6 +491,10 @@ export class ExtensionUiController {
 					},
 				});
 				if (!result) return { cancelled: true };
+				if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+				this.ctx.hud.widgets.clearCaptured(priorWidgets);
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
 				await this.#reloadTranscript();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);

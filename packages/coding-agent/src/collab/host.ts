@@ -80,6 +80,9 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -1407,6 +1410,8 @@ export class CollabHost {
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),

@@ -1323,8 +1323,11 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#displaceablePollComponent = undefined;
-		this.#displaceableTodo = undefined;
+		this.#resolveDisplaceablePoll();
+		this.#resolveDisplaceableTodo();
+		this.#showingAsyncWait = false;
+		this.#stoppedWaiting = false;
+		this.#compactionOwnsProgress = false;
 		this.#todoSnapshotsInHistory.clear();
 		this.#lastTtsrNotification = undefined;
 		this.#streamingReveal.stop();
@@ -1383,6 +1386,23 @@ export class EventController {
 		if (!this.#terminalProgressActive) return;
 		this.ctx.setTerminalProgress(false);
 		this.#terminalProgressActive = false;
+	}
+
+	/** Clear terminal progress (OSC 9;4) and release any compaction ownership. */
+	resetTerminalProgress(): void {
+		this.#compactionOwnsProgress = false;
+		this.#setTerminalProgress(false);
+	}
+
+	/** Sync terminal progress (OSC 9;4) with an in-flight auto-compaction. */
+	syncCompactionProgress(): void {
+		this.#setTerminalProgress(true);
+		this.#compactionOwnsProgress = this.#terminalProgressActive;
+	}
+
+	/** Return whether `toolCallId` is currently parked as a background tool call. */
+	hasBackgroundCall(toolCallId: string): boolean {
+		return this.#backgroundCallIds.has(toolCallId);
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
@@ -2622,9 +2642,8 @@ export class EventController {
 		const runActive = this.ctx.session.isRunActive;
 		if (view !== this.ctx.session && runActive) {
 			// A focused worker's run ended while main's run goes on: tear down
-			// only what the viewed worker owns (its working row); main's status stays
-			// `working` until main's own `agent_end`.
-			this.ctx.clearWorking("turn");
+			// what the viewed worker owns while preserving main's OSC 9;4/7501 `working` status.
+			await this.#finishAgentEnd(event, { preserveMainStatus: true });
 			return;
 		}
 		if (stoppedWaiting) {
@@ -2714,16 +2733,16 @@ export class EventController {
 
 	async #finishAgentEnd(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
-		options?: { interrupted?: boolean },
+		options?: { interrupted?: boolean; preserveMainStatus?: boolean },
 	): Promise<void> {
 		this.#showingAsyncWait = false;
-		this.#setTerminalProgress(false);
+		if (!options?.preserveMainStatus) this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");
-		await this.ctx.flushPendingModelSwitch();
+		if (!options?.preserveMainStatus) await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -2735,11 +2754,12 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		this.ctx.flushPendingCommandOutput();
+		if (!options?.preserveMainStatus) this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
+		if (options?.preserveMainStatus) return;
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
 		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
 		if (this.ctx.yieldCompaction) {

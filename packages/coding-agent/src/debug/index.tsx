@@ -27,7 +27,7 @@ import { LogViewer, LogViewerModel } from "../ui/apps/log-viewer";
 import { ProtocolProbe } from "../ui/apps/protocol-probe";
 import { RawSseMain, RawSseViewer, RawSseViewerModel } from "../ui/apps/raw-sse";
 import type { Composer } from "../ui/composer";
-import type { StatusHudModel } from "../ui/dock/status";
+import type { InteractiveModeContext, WorkingKind } from "../modes/types";
 import { actionKey } from "../ui/keys/hints";
 import { SelectCard } from "../ui/overlays/panels/select-card";
 import { SelectSheet } from "../ui/overlays/pickers/select-sheet";
@@ -52,7 +52,9 @@ import { collectSystemInfo, formatSystemInfo } from "./system-info";
 export interface DebugHost {
 	readonly shell: FullscreenShell;
 	readonly composer: Pick<Composer, "addKeyHandler">;
-	readonly hud: { readonly status: Pick<StatusHudModel, "row"> };
+	readonly working: WorkingKind | undefined;
+	showWorking: InteractiveModeContext["showWorking"];
+	clearWorking: InteractiveModeContext["clearWorking"];
 	readonly session: AgentSession;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
@@ -191,12 +193,14 @@ export class DebugTools {
 	/** Show a working row with `label` while `work` runs; `setLabel` relabels it. */
 	async #working<T>(label: string, work: (setLabel: (label: string) => void) => Promise<T>): Promise<T> {
 		const text = signal(label);
-		const row = this.#host.hud.status.row;
-		row.set({ kind: "working", spec: { label: () => text(), startedAt: Date.now() } });
+		const shown = this.#host.working === undefined;
+		if (shown) {
+			this.#host.showWorking("maintenance", { label: () => text(), startedAt: Date.now() });
+		}
 		try {
 			return await work(next => text.set(next));
 		} finally {
-			row.set(undefined);
+			if (shown) this.#host.clearWorking("maintenance");
 		}
 	}
 

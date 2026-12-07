@@ -25,6 +25,8 @@ export type CollabSessionState = SessionState & {
 	model?: Model;
 	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
 	contextUsage?: ContextUsage;
+	isCompacting?: boolean;
+	isRetrying?: boolean;
 };
 
 export interface StatusLineSegmentOptions {

@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- Cleared stuck terminal progress indicators (OSC 9;4, OSC 7501, title spinner) and working/maintenance rows across focus switches, session resets, manual compaction, and collab guest idle reconciliation ([#22190](https://github.com/can1357/oh-my-pi/pull/22190) by [@asuffield](https://github.com/asuffield)).
+
 - Interrupting a running `bash` command or `eval` cell backgrounds it again instead of cancelling it, including when the interrupt reaches the call before it starts waiting for the job.
 - `history://` queries no longer copy agent thinking into tool results unless explicitly requested by a compatible model, avoiding Claude refusals when reading a sibling's assignment.
 - `wait` and `proc://` report when a subagent is retrying without feeding its temporary provider error to the parent; terminal failures still report what went wrong.

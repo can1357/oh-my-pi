@@ -891,6 +891,10 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
+	/** Whether a manual `/compact` run is currently holding the main session's working row. */
+	readonly isManualCompacting: boolean;
+	/** Track whether a manual `/compact` run holds the main session's working row. */
+	setManualCompacting(active: boolean): void;
 	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
 	maintenanceInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: the interrupt key's handler. */
