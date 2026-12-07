@@ -1524,6 +1524,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-responses"
 	| "azure-openai-responses"
 	| "openai-codex-responses"
+	| "openai-images"
 	? OpenAICompat
 	: TApi extends "anthropic-messages"
 		? AnthropicCompat
@@ -1540,7 +1541,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
-	: TApi extends "openai-completions"
+	: TApi extends "openai-completions" | "openai-images"
 		? ResolvedOpenAICompat
 		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
 			? ResolvedOpenAIResponsesCompat
