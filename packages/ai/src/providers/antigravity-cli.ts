@@ -71,12 +71,20 @@ async function runStep(
 		signal: options.signal,
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
-	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const { parentSessionId, providerSessionState: sessions, sessionId } = options;
+	const key = `antigravity-acp:${account}:${sessionId ?? "default"}`;
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
-		if (host !== existing) sessions.set(key, host);
+		let host = existing instanceof AgyHost ? existing : undefined;
+		if (!host) {
+			// A distinct parent marks a side request without relying on the routing id's format.
+			const sideSession =
+				sessionId !== undefined && parentSessionId !== undefined && sessionId !== parentSessionId
+					? { id: sessionId, key, states: sessions }
+					: undefined;
+			host = new AgyHost(directory, { sideSession });
+			sessions.set(key, host);
+		}
 		// Account rotation or a helper stream must not leave the previous account's
 		// ACP process resident for this session; close() kills the process but keeps
 		// the on-disk history forkable for a later restore.

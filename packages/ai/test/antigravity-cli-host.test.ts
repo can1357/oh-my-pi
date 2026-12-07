@@ -1,7 +1,12 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	conversationStorePath,
+	readConversationCheckpoint,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import {
 	AgyHost,
 	type AgyConnection,
@@ -10,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { Context, Message, Model, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { Context, Message, Model, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -22,16 +27,17 @@ interface FakeTimer {
 
 class FakeTransport implements AgyTransport {
 	readonly connection: AgyConnection;
-	readonly exited: Promise<number>;
+	readonly #exit = Promise.withResolvers<number>();
+	readonly exited = this.#exit.promise;
 	closed = false;
 
 	constructor(connection: AgyConnection) {
 		this.connection = connection;
-		this.exited = new Promise<number>(() => undefined);
 	}
 
 	close(): void {
 		this.closed = true;
+		this.#exit.resolve(0);
 	}
 }
 
@@ -102,6 +108,83 @@ class Harness {
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 0 };
 }
+
+function seedConversationStore(directory: string, id: string): string {
+	const store = conversationStorePath(directory, id);
+	fs.mkdirSync(path.dirname(store), { recursive: true });
+	using db = new Database(store);
+	db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+	db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [id, id]);
+	for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+		db.run(`CREATE TABLE ${table} (idx INTEGER)`);
+		db.run(`INSERT INTO ${table} VALUES (0)`);
+	}
+	return store;
+}
+
+describe("AgyHost side-session release", () => {
+	it("stops only the released side transport and deletes its fork", async () => {
+		const harness = new Harness();
+		const mainId = "main";
+		const sideId = `${mainId}:side:1`;
+		const foreignId = "foreign:side:1";
+		const mainKey = `antigravity-acp:account:${mainId}`;
+		const sideKey = `antigravity-acp:account:${sideId}`;
+		const foreignKey = `other-provider:${foreignId}`;
+		const states = new Map<string, ProviderSessionState>();
+		const options = { schedule: harness.schedule, startTransport: harness.startTransport };
+		const main = new AgyHost(harness.geminiDir, options);
+		const side = new AgyHost(harness.geminiDir, { ...options, sideSession: { id: sideId, key: sideKey, states } });
+		const foreign = {
+			close() {
+				throw new Error("Release must not close another provider's state");
+			},
+		};
+		states.set(mainKey, main).set(sideKey, side).set(foreignKey, foreign);
+
+		try {
+			const first = user("first");
+			const { output } = await harness.step([first], main);
+			const payload = output.providerPayload;
+			if (payload?.type !== "antigravityCli") throw new Error("Missing Antigravity conversation payload");
+			const mainStore = seedConversationStore(harness.geminiDir, payload.conversationId);
+			payload.checkpoint = readConversationCheckpoint(harness.geminiDir, payload.conversationId, payload.digest);
+			await harness.step([first, output, user("predict my next message")], side);
+			const forkId = side.conversationId!;
+			const forkStore = conversationStorePath(harness.geminiDir, forkId);
+			expect(forkId).not.toBe(payload.conversationId);
+			expect(harness.loadSessions).toEqual([forkId]);
+			expect(fs.existsSync(forkStore)).toBe(true);
+
+			// The caller broadcasts the released id across the shared map.
+			for (const id of [mainId, "side:1", foreignId]) {
+				for (const state of states.values()) state.releaseSession?.(id);
+			}
+			expect([...states.keys()]).toEqual([mainKey, sideKey, foreignKey]);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, false]);
+
+			main.releaseSession?.(sideId);
+			const cleanup = side.releaseSession?.(sideId);
+			expect(harness.transports.map(transport => transport.closed)).toEqual([false, true]);
+			expect(states.has(sideKey)).toBe(false);
+			expect(states.get(mainKey)).toBe(main);
+			expect(states.get(foreignKey)).toBe(foreign);
+			await cleanup;
+
+			expect(fs.existsSync(forkStore)).toBe(false);
+			expect(fs.existsSync(`${forkStore}.checkpoints`)).toBe(false);
+			expect(fs.existsSync(mainStore)).toBe(true);
+			expect(fs.existsSync(`${mainStore}.checkpoints`)).toBe(true);
+			await harness.step([first, output, user("continue the main session")], main);
+			expect(harness.transports).toHaveLength(2);
+			expect(main.conversationId).toBe(payload.conversationId);
+		} finally {
+			main.close();
+			side.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {

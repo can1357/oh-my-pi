@@ -117,7 +117,7 @@ export interface AgyTimer {
 /** Clock seam keeps lifecycle tests isolated from global timers. */
 export type AgyScheduler = (delayMs: number, callback: () => void) => AgyTimer;
 
-/** Dependency seam for deterministic ACP lifecycle tests, not an alternative inference API. */
+/** Lifecycle settings and injectable dependencies for one host. */
 export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
@@ -127,6 +127,8 @@ export interface AgyHostOptions {
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
 	idleStopMs?: number;
 	schedule?: AgyScheduler;
+	/** Map entry owned by an explicitly releasable side session. */
+	sideSession?: { id: string; key: string; states: Map<string, ProviderSessionState> };
 }
 
 interface AgyProcess extends AgyTransport {
@@ -181,7 +183,8 @@ interface Turn {
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
-	readonly #options: Required<AgyHostOptions>;
+	readonly #options: Required<Omit<AgyHostOptions, "sideSession">>;
+	readonly #sideSession: AgyHostOptions["sideSession"];
 	readonly #ownedConversations = new Set<string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
@@ -202,6 +205,7 @@ export class AgyHost implements ProviderSessionState {
 	/** geminiDir is the account-scoped agy configuration and conversation directory. */
 	constructor(geminiDir: string, options: AgyHostOptions = {}) {
 		this.#geminiDir = geminiDir;
+		this.#sideSession = options.sideSession;
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
@@ -378,6 +382,16 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#step === step) this.#step = undefined;
 			this.#armIdleStop();
 		}
+	}
+
+	/** Forget this side route immediately and remove its native history after agy exits. */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		const session = this.#sideSession;
+		if (!session || session.id !== sessionId || session.states.get(session.key) !== this) return;
+		session.states.delete(session.key);
+		return this.dispose().catch(error => {
+			logger.debug("Antigravity CLI side session did not dispose cleanly", { error: String(error) });
+		});
 	}
 
 	/** Immediately stop all work and settle promises/timers; retained disk history can still be forked. */
