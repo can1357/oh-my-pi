@@ -44,9 +44,12 @@ provider "mistral" {
 	// history on replay, busting KV prompt cache) and accept a user message
 	// directly after tool results without a synthetic assistant bridge.
 	models "mistral-large-4" "mistral-large-4-*" "mistral-large-latest" "mistral-large-2512" \
-		"mistral-medium" "mistral-medium-*" "mistral-vibe-cli-*" "mistral-small-*" \
-		"magistral-medium-*" "magistral-small" "magistral-small-*" \
-		"devstral-*" "codestral-*" "ministral-*" "deepseek-*" "zai-glm-*" "glm-*" {
+		"mistral-medium" "mistral-medium-latest" "mistral-medium-3*" "mistral-medium-26*" \
+		"mistral-vibe-cli-*" "mistral-small-latest" "mistral-small-26*" \
+		"magistral-medium-latest" "magistral-small" "magistral-small-latest" \
+		"devstral-2512" "devstral-latest" "devstral-medium-latest" \
+		"codestral-2508" "codestral-latest" "ministral-*" \
+		"deepseek-*" "zai-glm-*" "glm-*" {
 		requires-mistral-tool-ids #false
 		requires-assistant-after-tool-result #false
 	}
@@ -57,8 +60,9 @@ provider "mistral" {
 	}
 	// Mistral Medium 3.5, Small, Vibe CLI, and Magistral reasoning endpoints
 	// accept only `none` and `high`; minimal/low/medium/xhigh/max return 400.
-	models "mistral-medium" "mistral-medium-*" "mistral-small-*" "mistral-vibe-cli-*" \
-		"magistral-medium-*" "magistral-small" "magistral-small-*" {
+	models "mistral-medium" "mistral-medium-latest" "mistral-medium-3*" "mistral-medium-26*" \
+		"mistral-small-latest" "mistral-small-26*" "mistral-vibe-cli-*" \
+		"magistral-medium-latest" "magistral-small" "magistral-small-latest" {
 		thinking-efforts "high"
 		reasoning-disable-mode "none-effort"
 	}

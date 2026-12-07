@@ -8,9 +8,11 @@
  * `initial_budget`, `currency`, `reset_at`, and `payg_enabled`.
  */
 import {
+	isMistralVibeAttributionEnabled,
+	isOfficialMistralApiUrl,
 	MISTRAL_API_BASE_URL,
 	MISTRAL_BILLING_BUDGET_PATH,
-	MISTRAL_VIBE_USER_AGENT,
+	mistralVibeClientHeaders,
 } from "@oh-my-pi/pi-catalog/wire/mistral";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { ProviderHttpError } from "../error";
@@ -131,15 +133,22 @@ async function fetchMistralUsage(params: UsageFetchParams, ctx: UsageFetchContex
 	const apiKey = credential.apiKey?.trim();
 	if (!apiKey) return null;
 
-	const baseUrl = (params.baseUrl ?? MISTRAL_API_BASE_URL).replace(/\/+$/, "");
+	const rawBaseUrl = params.baseUrl?.trim() || MISTRAL_API_BASE_URL;
+	let baseUrl = rawBaseUrl.replace(/\/+$/, "");
+	if (isOfficialMistralApiUrl(baseUrl)) {
+		const parsed = new URL(baseUrl);
+		if (parsed.pathname === "/" || parsed.pathname === "") {
+			baseUrl = `${baseUrl}/v1`;
+		}
+	}
 	const url = `${baseUrl}${MISTRAL_BILLING_BUDGET_PATH}`;
 	let payload: unknown;
 	try {
 		const response = await ctx.fetch(url, {
 			headers: {
+				...(isMistralVibeAttributionEnabled({ provider: PROVIDER, baseUrl }) ? mistralVibeClientHeaders() : {}),
 				Authorization: `Bearer ${apiKey}`,
 				Accept: "application/json",
-				"User-Agent": MISTRAL_VIBE_USER_AGENT,
 			},
 			signal: params.signal,
 		});

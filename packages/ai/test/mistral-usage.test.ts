@@ -248,6 +248,57 @@ describe("mistral billing budget usage provider", () => {
 		expect(networkReport).toBeNull();
 	});
 
+	it("normalizes bare official Mistral origins to /v1 and gates Vibe User-Agent on official URLs and opt-out", async () => {
+		const provider = defaultUsageProvider("mistral")!;
+		const seen: Array<{ url: string; ua: string | null }> = [];
+		const mockFetch: FetchImpl = async (input, init) => {
+			seen.push({ url: String(input), ua: new Headers(init?.headers).get("user-agent") });
+			return Response.json({
+				vibe_budget: {
+					usage_percentage: 1,
+					initial_budget: 300,
+					currency: "USD",
+					reset_at: "2027-01-01T00:00:00Z",
+				},
+			});
+		};
+
+		await provider.fetchUsage(
+			{ provider: "mistral", baseUrl: "https://api.mistral.ai/", credential: { type: "api_key", apiKey: "k" } },
+			{ fetch: mockFetch },
+		);
+		await provider.fetchUsage(
+			{ provider: "mistral", baseUrl: "https://api.mistral.ai", credential: { type: "api_key", apiKey: "k" } },
+			{ fetch: mockFetch },
+		);
+		await provider.fetchUsage(
+			{
+				provider: "mistral",
+				baseUrl: "http://127.0.0.1:4000/custom/",
+				credential: { type: "api_key", apiKey: "k" },
+			},
+			{ fetch: mockFetch },
+		);
+		const prev = process.env.PI_MISTRAL_API_BILLING;
+		try {
+			process.env.PI_MISTRAL_API_BILLING = "1";
+			await provider.fetchUsage(
+				{ provider: "mistral", credential: { type: "api_key", apiKey: "k" } },
+				{ fetch: mockFetch },
+			);
+		} finally {
+			if (prev === undefined) delete process.env.PI_MISTRAL_API_BILLING;
+			else process.env.PI_MISTRAL_API_BILLING = prev;
+		}
+
+		expect(seen).toEqual([
+			{ url: "https://api.mistral.ai/v1/billing/budget", ua: "mistral-client-python/Mistral-Vibe/3.2.1" },
+			{ url: "https://api.mistral.ai/v1/billing/budget", ua: "mistral-client-python/Mistral-Vibe/3.2.1" },
+			{ url: "http://127.0.0.1:4000/custom/billing/budget", ua: null },
+			{ url: "https://api.mistral.ai/v1/billing/budget", ua: null },
+		]);
+	});
+
 	it("validates supported credentials cleanly", () => {
 		const provider = defaultUsageProvider("mistral")!;
 		expect(provider.validatesCredentials).toBe(true);

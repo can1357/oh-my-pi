@@ -26,14 +26,14 @@ export const MISTRAL_VIBE_USER_AGENT = `mistral-client-python/Mistral-Vibe/${MIS
 export const MISTRAL_BILLING_BUDGET_PATH = "/billing/budget";
 
 /**
- * Official first-party Mistral API host check. A missing `baseUrl` counts as
- * official because request dispatch defaults to `https://api.mistral.ai/v1`.
- * Requires HTTPS and an exact `api.mistral.ai` or `*.mistral.ai` hostname so
- * lookalikes (`api.mistral.ai.evil.com`) and local proxies never receive Vibe
- * telemetry headers or metadata.
+ * Official first-party Mistral API host check. Requires an explicit HTTPS URL
+ * on `api.mistral.ai` or `*.mistral.ai` so missing URLs (which OpenAI-compat
+ * request setup falls back to `OPENAI_BASE_URL` / `api.openai.com`), lookalikes
+ * (`api.mistral.ai.evil.com`), and local proxies never receive Vibe telemetry
+ * headers or metadata.
  */
 export function isOfficialMistralApiUrl(baseUrl?: string): boolean {
-	if (!baseUrl) return true;
+	if (!baseUrl) return false;
 	try {
 		const parsed = new URL(baseUrl);
 		if (parsed.protocol !== "https:") return false;

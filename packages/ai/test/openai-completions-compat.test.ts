@@ -1120,9 +1120,11 @@ describe("mistral Vibe billing attribution, x-affinity, and modern tool compat",
 			[[deltaChunk({ content: "ok" }, "stop")]],
 			{ apiKey: "test-vibe-key", ...options },
 		);
+		expect(fetchMock.headers.length).toBeGreaterThan(0);
+		expect(fetchMock.bodies.length).toBeGreaterThan(0);
 		return {
-			headers: Object.fromEntries((fetchMock.headers[0] ?? new Headers()).entries()),
-			body: fetchMock.bodies[0] ?? ({ messages: [] } as WirePayload),
+			headers: Object.fromEntries(fetchMock.headers[0]!.entries()),
+			body: fetchMock.bodies[0]!,
 		};
 	};
 
@@ -1189,6 +1191,7 @@ describe("mistral Vibe billing attribution, x-affinity, and modern tool compat",
 		}
 
 		for (const baseUrl of [
+			undefined as unknown as string,
 			"http://127.0.0.1:4000/v1",
 			"http://api.mistral.ai/v1",
 			"https://api.mistral.ai.evil.com/v1",
@@ -1209,7 +1212,7 @@ describe("mistral Vibe billing attribution, x-affinity, and modern tool compat",
 		expect(regionalRes.headers["user-agent"]).toBe("mistral-client-python/Mistral-Vibe/3.2.1");
 	});
 
-	it("merges caller extraBody.metadata over Vibe defaults and lets caller headers override", async () => {
+	it("merges caller extraBody.metadata over Vibe defaults and lets caller headers override case-insensitively", async () => {
 		const model = buildModel({
 			...getBundledModel<"openai-completions">("mistral", "mistral-large-4"),
 			compat: { extraBody: { metadata: { team: "platform", call_type: "custom_call" } } },
@@ -1226,6 +1229,13 @@ describe("mistral Vibe billing attribution, x-affinity, and modern tool compat",
 			team: "platform",
 			session_id: "merge-session",
 		});
+
+		const lower = await captureWire(model, {
+			sessionId: "merge-session-lower",
+			headers: { "user-agent": "LowerClient/2.0", "X-Affinity": "upper-affinity" },
+		});
+		expect(lower.headers["user-agent"]).toBe("LowerClient/2.0");
+		expect(lower.headers["x-affinity"]).toBe("upper-affinity");
 	});
 
 	it("preserves native parallel tool_call IDs and avoids synthetic post-tool assistant turns on modern Vibe models", () => {
