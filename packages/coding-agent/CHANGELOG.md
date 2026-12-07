@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added native Rex support on macOS and Linux. `/fork` opens the fork in a new pane while the original session continues, and `/fork window` opens a Rex tab. ([#21865](https://github.com/can1357/oh-my-pi/pull/21865) by [@KamijoToma](https://github.com/KamijoToma))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)

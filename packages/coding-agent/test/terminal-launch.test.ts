@@ -58,6 +58,7 @@ const herdrLabels = (labels: Record<string, string>) => JSON.stringify({ address
 const ZELLIJ = { ZELLIJ: "0" };
 const LEAF = "12345678-1234-1234-1234-123456789abc";
 const ORCA = { ORCA_PANE_KEY: `tab-11:${LEAF}`, ORCA_WORKTREE_ID: "worktree-1" };
+const REX = { TERM_PROGRAM: "rex", REX_BLOCK: "block:parent" };
 
 const tmux = { multiplexer: "tmux", placement: "pane", command: ["omp"], cwd: "/repo" } as const;
 const zellij = { ...tmux, multiplexer: "zellij" } as const;
@@ -135,6 +136,40 @@ describe("generic terminal launch construction", () => {
 	});
 });
 
+describe("Rex terminal launch", () => {
+	it.each([
+		["pane", ["split", "-b", "block:parent", "--split", "right"], "block:child"],
+		["window", ["run", "-s", "block:parent"], "window:child"],
+	] as const)("launches a %s in the owning Rex session with direct argv", async (placement, targetArgs, id) => {
+		const binDir = placement === "pane" ? "/matching Rex bin" : undefined;
+		const response = { block_ids: ["block:child"], window_id: placement === "window" ? "window:child" : undefined };
+		const { calls, launch } = harness({ ...REX, REX_BIN_DIR: binDir }, [JSON.stringify(response)]);
+		const command = ["omp", "--fork", "/other dir/source.jsonl"];
+		const result = await launch({ multiplexer: "rex", placement, command, cwd: "/work dir" });
+		expect(result.id).toBe(id);
+		expect(calls[0]?.argv).toEqual([
+			binDir ? path.join(binDir, "rex") : "rex",
+			"--autostart=false",
+			...targetArgs,
+			"-c",
+			"/work dir",
+			"--json",
+			"--",
+			...command,
+		]);
+	});
+
+	it.each([
+		["Rex reports no block ID", { TERM_PROGRAM: "rex", REX_BLOCK: " " }],
+		["a block ID is inherited without a terminal identity", { REX_BLOCK: REX.REX_BLOCK }],
+	])("refuses a Rex launch before invoking the CLI when %s", async (_reason, env) => {
+		const { calls, launch } = harness(env);
+		const error = await launchFailure(launch({ ...tmux, multiplexer: "rex" }));
+		expect(error.message).toContain("REX_BLOCK");
+		expect(calls).toHaveLength(0);
+	});
+});
+
 type RejectionRow = [error: string, env: NodeJS.ProcessEnv, request: object, platform?: NodeJS.Platform];
 const controlRows = ["\u0003", "\u007f", "\u0085"].flatMap((control): RejectionRow[] => [
 	["terminal control bytes", CMUX, { ...cmux, placement: "window", command: ["printf", "%s", `a${control} touch b`] }],
@@ -160,6 +195,8 @@ describe("terminal launch dispatcher", () => {
 		["must be an absolute path", TMUX, { ...tmux, cwd: "sub" }],
 		["CMUX context or explicit target ID", cmuxTransportOnly, cmux],
 		["does not accept a target", ZELLIJ, { ...zellij, placement: "window", target: "8" }],
+		["does not accept a target", REX, { ...tmux, multiplexer: "rex", target: "block:other" }],
+		["does not accept a target", REX, { ...tmux, multiplexer: "rex", placement: "window", target: "block:other" }],
 		["floating panes do not support a split direction", ZELLIJ, { ...zellij, floating: true, direction: "right" }],
 		["not supported on Windows", HERDR, herdr, "win32"],
 		["Herdr desktop terminal", {}, herdr],

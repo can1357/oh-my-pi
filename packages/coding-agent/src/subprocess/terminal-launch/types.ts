@@ -33,9 +33,12 @@ export interface UnsupportedMultiplexerCapabilities {
 	reason: string;
 }
 
+/** Terminal launch hosts also include direct terminals with a separate pane API. */
+export type TerminalLaunchHost = MultiplexerId | "rex";
+
 export type TerminalLaunchMultiplexer = {
-	[M in MultiplexerId]: (typeof terminalLaunchCapabilities)[M] extends { supported: true } ? M : never;
-}[MultiplexerId];
+	[M in TerminalLaunchHost]: (typeof terminalLaunchCapabilities)[M] extends { supported: true } ? M : never;
+}[TerminalLaunchHost];
 
 export type TerminalLaunchPlacement = "pane" | "window";
 
@@ -84,7 +87,7 @@ type RequestOptions<C> = TargetOption<C> &
 	FocusOption<C> &
 	ShellGrammarOption<C>;
 
-type RequestForPlacement<Multiplexer extends MultiplexerId, Placement extends TerminalLaunchPlacement, C> = {
+type RequestForPlacement<Multiplexer extends TerminalLaunchHost, Placement extends TerminalLaunchPlacement, C> = {
 	multiplexer: Multiplexer;
 	placement: Placement;
 	command: readonly string[];
@@ -92,7 +95,7 @@ type RequestForPlacement<Multiplexer extends MultiplexerId, Placement extends Te
 } & RequestOptions<C>;
 
 /** Requests a provider accepts, derived from that provider's own capability entry. */
-export type TerminalLaunchRequestFor<Multiplexer extends MultiplexerId, Entry> = {
+export type TerminalLaunchRequestFor<Multiplexer extends TerminalLaunchHost, Entry> = {
 	[Placement in Extract<keyof Entry, TerminalLaunchPlacement>]: RequestForPlacement<
 		Multiplexer,
 		Placement,
@@ -140,14 +143,14 @@ export interface TerminalLaunchBackendContext {
 }
 
 /** Backend that executes the requests its provider's capability entry allows. */
-export type TerminalLaunchBackend<Multiplexer extends MultiplexerId, Capabilities> = (
+export type TerminalLaunchBackend<Multiplexer extends TerminalLaunchHost, Capabilities> = (
 	request: TerminalLaunchRequestFor<Multiplexer, Capabilities>,
 	context: TerminalLaunchBackendContext,
 ) => Promise<TerminalLaunchResult>;
 
 /** A supported provider's launch capabilities and the backend that executes them. */
 export interface TerminalLaunchProvider<
-	Multiplexer extends MultiplexerId,
+	Multiplexer extends TerminalLaunchHost,
 	Capabilities extends SupportedMultiplexerCapabilities,
 > {
 	capabilities: Capabilities;
@@ -158,7 +161,7 @@ export interface TerminalLaunchProvider<
 export class TerminalLaunchError extends Error {
 	constructor(
 		message: string,
-		public readonly multiplexer: MultiplexerId,
+		public readonly multiplexer: TerminalLaunchHost,
 		public readonly placement: TerminalLaunchPlacement,
 		public readonly operation: string,
 		public readonly exitCode?: number | null,

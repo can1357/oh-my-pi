@@ -5,7 +5,9 @@ import {
 	type MultiplexerId,
 } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { terminalLaunchCapabilities } from "./providers";
+import { resolveRexBlock } from "./rex";
 import type {
+	TerminalLaunchHost,
 	TerminalLaunchMultiplexer,
 	TerminalLaunchPlacement,
 	TerminalLaunchPlacementInfo,
@@ -13,7 +15,7 @@ import type {
 } from "./types";
 import { validateRequest } from "./validate";
 
-function isSupportedMultiplexer(multiplexer: MultiplexerId): multiplexer is TerminalLaunchMultiplexer {
+function isSupportedMultiplexer(multiplexer: TerminalLaunchHost): multiplexer is TerminalLaunchMultiplexer {
 	return terminalLaunchCapabilities[multiplexer].supported;
 }
 
@@ -27,20 +29,19 @@ function supportedProvidersMessage(placement: TerminalLaunchPlacement): string {
 }
 
 /**
- * The multiplexer that places terminal launches from `env`: the classified one (pass it when
- * already known), else Herdr in a Herdr desktop (herdr-core) terminal, which renders as a direct
- * terminal but launches through `hc`.
+ * Detect the terminal launch host, preferring a multiplexer running inside a desktop
+ * terminal. Herdr desktop and Rex keep the direct-terminal rendering path.
  */
 export function detectTerminalLaunchMultiplexer(
 	env: Env,
 	classified: MultiplexerId | null = classifyMultiplexer(env),
-): MultiplexerId | null {
-	return classified ?? (isHerdrDesktopTerminal(env) ? "herdr" : null);
+): TerminalLaunchHost | null {
+	return classified ?? (isHerdrDesktopTerminal(env) ? "herdr" : resolveRexBlock(env) ? "rex" : null);
 }
 
 /** Resolve the provider's support and user-facing placement metadata. */
 export function getTerminalLaunchPlacement(
-	multiplexer: MultiplexerId | null,
+	multiplexer: TerminalLaunchHost | null,
 	placement: TerminalLaunchPlacement,
 ): { error: string } | TerminalLaunchPlacementInfo {
 	if (multiplexer === null) {
@@ -73,7 +74,7 @@ export function getTerminalLaunchPlacement(
 
 /** Build a provider-default request after checking the canonical provider and placement capabilities. */
 export function createDefaultTerminalLaunchRequest(
-	multiplexer: MultiplexerId | null,
+	multiplexer: TerminalLaunchHost | null,
 	placement: TerminalLaunchPlacement,
 	command: readonly string[],
 	cwd: string,
