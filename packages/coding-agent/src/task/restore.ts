@@ -130,10 +130,11 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 }
 
 /**
- * Statuses a delivered `async-result` can carry when the run ended. `cancelled`
- * is absent because a cancelled job never delivers one: `AsyncJobManager` sets
- * its result text and returns, and the failure path enqueues only when the
- * status is not `cancelled`. No journal holds it.
+ * Statuses that prove a run ended with a result the parent holds. `cancelled` is
+ * absent: a cancelled job never delivers an `async-result` (`AsyncJobManager` sets
+ * its result text and returns, and the failure path enqueues only when the status
+ * is not `cancelled`), and a `wait`/`proc` snapshot that shows it carries no
+ * result, so a cancelled child still restores.
  *
  * `failed` is final: the parent already holds that result, and a revival that
  * itself failed delivers one too, so a later restore does not retry it. The
@@ -146,7 +147,7 @@ function endedRunOf(job: unknown): { agentId: string; endedAt: number } | undefi
 	if (typeof job !== "object" || job === null) return undefined;
 	const record = job as { agentId?: unknown; endTime?: unknown; status?: unknown; type?: unknown };
 	// Only a task job's agent id names a subagent transcript; a background bash job has none.
-	if (record.type !== "task" || typeof record.agentId !== "string") return undefined;
+	if (record.type !== "task" || typeof record.agentId !== "string" || record.agentId === "") return undefined;
 	if (typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) return undefined;
 	if (typeof record.endTime !== "number" || !Number.isFinite(record.endTime)) return undefined;
 	return { agentId: record.agentId, endedAt: record.endTime };
@@ -169,8 +170,13 @@ function snapshotRunOf(job: unknown): { agentId: string; endedAt: number } | und
 	if (record.type !== "task" || typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) {
 		return undefined;
 	}
-	const agentId = typeof record.agentUrlId === "string" ? record.agentUrlId : record.id;
-	if (typeof agentId !== "string" || typeof record.settledAtMs !== "number" || !Number.isFinite(record.settledAtMs)) {
+	const agentId = typeof record.agentUrlId === "string" && record.agentUrlId !== "" ? record.agentUrlId : record.id;
+	if (
+		typeof agentId !== "string" ||
+		agentId === "" ||
+		typeof record.settledAtMs !== "number" ||
+		!Number.isFinite(record.settledAtMs)
+	) {
 		return undefined;
 	}
 	return { agentId, endedAt: record.settledAtMs };
@@ -217,7 +223,7 @@ function endedRunsIn(entry: SessionEntry): EndedRun[] {
  * case: parking a kept-alive subagent disposes it in `AgentLifecycleManager.park`,
  * which records a `session_exit` of kind `normal` when the session has a turn to
  * account for, and `hasRestorableTurn` refuses that.
- * The parent's delivery is the only record that such a run ended. A child that
+ * The parent's journal is the only record that such a run ended. A child that
  * woke again afterward has a newer transcript entry, and {@link findRevivals}
  * keeps restoring it.
  *
