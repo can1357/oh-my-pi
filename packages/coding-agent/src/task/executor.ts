@@ -4047,6 +4047,9 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort
 	}
 }
 
+let nextSubagentLifecycleSeq = 0;
+const latestSubagentLifecycleSeq = new Map<string, number>();
+
 /** Publish a subagent's `started` lifecycle frame on both buses; returns it so a later turn can republish it. */
 function emitSubagentStarted(
 	options: {
@@ -4069,8 +4072,55 @@ function emitSubagentStarted(
 		sessionFile: start.sessionFile,
 		index: start.index,
 	};
+	latestSubagentLifecycleSeq.set(start.id, ++nextSubagentLifecycleSeq);
 	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
 	return payload;
+}
+
+function clearSubagentLifecycleSeq(id: string, lifecycleSeq: number | undefined): void {
+	if (lifecycleSeq !== undefined && latestSubagentLifecycleSeq.get(id) === lifecycleSeq) {
+		latestSubagentLifecycleSeq.delete(id);
+	}
+}
+
+/** Publish a terminal lifecycle frame when `finalizeRunResult` did not settle after `emitSubagentStarted`. */
+function emitSubagentFallbackSettled(
+	eventBus: EventBus | undefined,
+	subagentEventBus: EventBus | undefined,
+	payload: {
+		readonly id: string;
+		readonly agent: Pick<AgentDefinition, "name" | "source">;
+		readonly parentToolCallId?: string;
+		readonly detached?: boolean;
+		readonly description?: string;
+		readonly sessionFile?: string;
+		readonly index: number;
+		readonly status: SubagentRunEnd;
+		readonly lifecycleSeq?: number;
+	},
+): void {
+	if (payload.lifecycleSeq !== undefined && latestSubagentLifecycleSeq.get(payload.id) !== payload.lifecycleSeq) {
+		return;
+	}
+	latestSubagentLifecycleSeq.delete(payload.id);
+	try {
+		emitSubagentFrame(eventBus, subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: payload.id,
+			agent: payload.agent.name,
+			parentToolCallId: payload.parentToolCallId,
+			detached: payload.detached,
+			agentSource: payload.agent.source,
+			description: payload.description,
+			status: payload.status,
+			sessionFile: payload.sessionFile,
+			index: payload.index,
+		});
+	} catch (error) {
+		logger.warn("Subagent fallback lifecycle settlement failed", {
+			id: payload.id,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 /** Options for {@link observeSubagentRun}. */
@@ -4119,11 +4169,13 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		completionProbe: false,
 	});
 	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	const lifecycleSeq = latestSubagentLifecycleSeq.get(id);
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
 	return {
 		report: () => monitor.lastReportTurnText(),
 		end: status => {
+			clearSubagentLifecycleSeq(id, lifecycleSeq);
 			detach();
 			monitor.takeActiveSession();
 			monitor.finish();
@@ -4285,6 +4337,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		});
 
 		emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		const lifecycleSeq = latestSubagentLifecycleSeq.get(id);
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4386,11 +4439,23 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					sessionFile,
 					startTime: turnStartTime,
 				});
+				clearSubagentLifecycleSeq(id, lifecycleSeq);
 			} catch (caught) {
 				finalizeError = caught;
 				logger.warn("IRC subagent turn finalization failed", {
 					id,
 					error: caught instanceof Error ? caught.message : String(caught),
+				});
+				emitSubagentFallbackSettled(options.eventBus, options.subagentEventBus, {
+					id,
+					agent,
+					parentToolCallId: options.parentToolCallId,
+					detached: true,
+					description: turnMonitor.progress.description,
+					sessionFile,
+					index,
+					status: aborted ? "aborted" : "failed",
+					lifecycleSeq,
 				});
 			} finally {
 				// A focused-user result can complete without a registered wake job;
@@ -4817,25 +4882,28 @@ async function driveFollowUpTurn(
 	});
 
 	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+	const lifecycleSeq = latestSubagentLifecycleSeq.get(id);
 
-	monitor.setActiveSession(session);
-	// The batch monitor attaches per attempt; the hook below detaches before each
-	// backoff and reattaches for the retry, so the teardown always releases the
-	// current attempt — including when the drive rejects and no winning attempt
-	// was ever assigned.
-	let outcome: DriveOutcome;
-	// An IRC wake may own the session when this turn dispatches. drive retries the
-	// initial prompt through this hook: detach first so the wake turn's `yield`
-	// neither marks this batch yielded nor leaks into its result, restore the
-	// ordinary contract so the wake cannot consume pooled items, wait it out,
-	// then reinstall and reattach for the retry.
-	let attemptUnsubscribe = attachDrivingMonitor(monitor, session);
-	const structured = usesYield(options.outputSchema);
-	// As in a first run: this turn's monitor would take a wake turn's answer
-	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
-	const releaseIrcWakes = session.holdIrcWakes();
-	const parentId = AgentRegistry.global().get(id)?.parentId;
+	let lifecycleSettled = false;
+	let releaseIrcWakes: (() => void) | undefined;
 	try {
+		monitor.setActiveSession(session);
+		// The batch monitor attaches per attempt; the hook below detaches before each
+		// backoff and reattaches for the retry, so the teardown always releases the
+		// current attempt — including when the drive rejects and no winning attempt
+		// was ever assigned.
+		let outcome: DriveOutcome;
+		// An IRC wake may own the session when this turn dispatches. drive retries the
+		// initial prompt through this hook: detach first so the wake turn's `yield`
+		// neither marks this batch yielded nor leaks into its result, restore the
+		// ordinary contract so the wake cannot consume pooled items, wait it out,
+		// then reinstall and reattach for the retry.
+		let attemptUnsubscribe = attachDrivingMonitor(monitor, session);
+		const structured = usesYield(options.outputSchema);
+		// As in a first run: this turn's monitor would take a wake turn's answer
+		// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
+		releaseIrcWakes = session.holdIrcWakes();
+		const parentId = AgentRegistry.global().get(id)?.parentId;
 		try {
 			outcome = await driveSessionToResult(session, monitor, message, {
 				structured,
@@ -4882,7 +4950,7 @@ async function driveFollowUpTurn(
 			monitor.finish();
 		}
 
-		return await finalizeRunResult({
+		const result = await finalizeRunResult({
 			monitor,
 			done: { ...outcome, abortReason: outcome.abortReasonText, durationMs: Date.now() - startTime },
 			index,
@@ -4904,8 +4972,24 @@ async function driveFollowUpTurn(
 			sessionFile,
 			startTime,
 		});
+		lifecycleSettled = true;
+		clearSubagentLifecycleSeq(id, lifecycleSeq);
+		return result;
 	} finally {
-		releaseIrcWakes();
+		if (!lifecycleSettled) {
+			emitSubagentFallbackSettled(options.eventBus, options.subagentEventBus, {
+				id,
+				agent,
+				parentToolCallId: options.parentToolCallId,
+				detached: true,
+				description: monitor.progress.description,
+				sessionFile,
+				index,
+				status: signal?.aborted ? "aborted" : "failed",
+				lifecycleSeq,
+			});
+		}
+		releaseIrcWakes?.();
 	}
 }
 
@@ -5299,7 +5383,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		} finally {
 			capture.spec.prompt.reviving = false;
 		}
-		AgentRegistry.global().syncSessionStatus(id, revived);
+		AgentRegistry.global().syncSessionStatus(id, revived, { reconcileIdle: true });
 		attachIrcWakeTurnMonitor(revived, capture.wake);
 		return revived;
 	};
@@ -5595,6 +5679,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
+	let startedLifecycle = false;
+	let lifecycleSeq: number | undefined;
+	let lifecycleSettled = false;
 
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
@@ -6192,6 +6279,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				sessionFile: subtaskSessionFile,
 				index,
 			});
+			startedLifecycle = true;
+			lifecycleSeq = latestSubagentLifecycleSeq.get(id);
 
 			const subagentToolNames = session.getEnabledToolNames();
 			const filteredSubagentTools = subagentToolNames.filter(name => !isParentOwnedTool(name));
@@ -6519,10 +6608,24 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			sessionFile: subtaskSessionFile,
 			startTime,
 		});
-		// A launch that never held its id records nothing on the agent that holds it.
+		lifecycleSettled = true;
+		clearSubagentLifecycleSeq(id, lifecycleSeq);
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
+		if (startedLifecycle && !lifecycleSettled) {
+			emitSubagentFallbackSettled(options.eventBus, options.subagentEventBus, {
+				id,
+				agent,
+				parentToolCallId: options.parentToolCallId,
+				detached: options.detached,
+				description: progress.description,
+				sessionFile: subtaskSessionFile,
+				index,
+				status: signal?.aborted ? "aborted" : "failed",
+				lifecycleSeq,
+			});
+		}
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
