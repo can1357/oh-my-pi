@@ -16,6 +16,7 @@
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Antigravity CLI models now see the full result of tools whose output exceeds agy's ~10 KB MCP limit instead of a truncated preview pointing at a file they cannot open, which made them re-run the same `read` ([#22175](https://github.com/can1357/oh-my-pi/issues/22175))
 
 ## [19.4.8] - 2026-12-07
 
