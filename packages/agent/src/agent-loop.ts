@@ -56,7 +56,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { removeTrailingTextToolCall } from "@oh-my-pi/pi-ai/utils/text-tool-call-leak";
+import { findTrailingReasoningToolCall, removeTrailingTextToolCall } from "@oh-my-pi/pi-ai/utils/text-tool-call-leak";
 import { cloneJsonTree, Laps, logger, prompt, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -90,6 +90,7 @@ import {
 	transformToolResultMessage,
 } from "./tool-context";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
+import reasoningToolCallLeakPrompt from "./prompts/reasoning-tool-call-leak.md" with { type: "text" };
 import textToolCallLeakPrompt from "./prompts/text-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
@@ -163,9 +164,9 @@ const MAX_PAUSED_TURN_CONTINUATIONS = 8;
 /**
  * Cap on consecutive "tool call failed" nudges for a turn that wrote its tool
  * call as text (unhealed DSML, a `<tool_call>` or `<function=…>` block, bare
- * call JSON) and made no structured call. A model that keeps doing it after
- * this many corrections is left to yield. Resets whenever a turn carries tool
- * calls.
+ * call JSON), or with no visible text at the end of its reasoning, and made no
+ * structured call. A model that keeps doing it after this many corrections is
+ * left to yield. Resets whenever a turn carries tool calls.
  */
 const MAX_TEXT_TOOL_CALL_NUDGES = 2;
 
@@ -1927,10 +1928,11 @@ async function runLoopBody(
 					textToolCallNudges < MAX_TEXT_TOOL_CALL_NUDGES
 				) {
 					// The model wrote its tool call as text (unhealed DSML, a `<tool_call>`
-					// or `<function=…>` block, bare call JSON) that no parser turned into a
-					// call. The text was stripped before commit; without a nudge the loop
-					// would yield as if the model were done, so tell it the call failed and
-					// re-sample.
+					// or `<function=…>` block, bare call JSON), or with no visible text at
+					// the end of its reasoning, and no parser turned it into a call. Text
+					// calls were stripped before commit; reasoning stays as it was. Without
+					// a nudge the loop would yield as if the model were done, so tell it
+					// the call failed and re-sample.
 					const nudge = injectExecutionAdditionalContext(currentContext, newMessages, stream, leakNudge);
 					if (nudge) additionalMessages.push(nudge);
 					textToolCallNudges++;
@@ -3053,9 +3055,9 @@ interface PreparedToolCall {
 }
 
 /**
- * Committed assistant messages that wrote their tool call as text and made
- * none (the text was stripped before commit), mapped to the failure nudge the
- * loop answers them with.
+ * Committed assistant messages that wrote their tool call as text (stripped
+ * before commit) or at the end of their reasoning and made none, mapped to the
+ * failure nudge the loop answers them with.
  */
 const textToolCallLeaks = new WeakMap<AssistantMessage, string>();
 
@@ -3071,12 +3073,14 @@ function removeDsmlLeak(message: AssistantMessage): boolean {
 
 /**
  * The failure nudge owed by a finalized turn that wrote its tool call as text
- * and made none: unhealed DSML that {@link removeDsmlLeak} already stripped, or
- * a call naming one of the request's callable `tools` at the end of its text,
- * stripped here. Runs after `transformAssistantMessage`, so a host rewrite that
- * turns such text into a real call wins. Not gated per model: the call must name
- * a callable tool and end the turn's text outside quoted code, which no plain
- * answer does.
+ * and made none: unhealed DSML that {@link removeDsmlLeak} already stripped, a
+ * call naming one of the request's callable `tools` at the end of its text,
+ * stripped here, or, when the turn has no visible text, such a call at the end
+ * of its reasoning, which is left in place. Runs after
+ * `transformAssistantMessage`, so a host rewrite that turns such text into a
+ * real call wins. Not gated per model: the call must name a callable tool and
+ * end the turn's text (or its reasoning, in a turn with nothing else) outside
+ * quoted code, which no plain answer does.
  */
 function textToolCallLeakNudge(
 	message: AssistantMessage,
@@ -3084,8 +3088,11 @@ function textToolCallLeakNudge(
 	tools: Context["tools"],
 ): string | undefined {
 	if (dsmlLeak) return dsmlToolCallLeakPrompt;
-	const tool = tools ? removeTrailingTextToolCall(message, tools) : undefined;
-	return tool === undefined ? undefined : prompt.render(textToolCallLeakPrompt, { tool });
+	if (!tools) return undefined;
+	const textTool = removeTrailingTextToolCall(message, tools);
+	if (textTool !== undefined) return prompt.render(textToolCallLeakPrompt, { tool: textTool });
+	const reasoningTool = findTrailingReasoningToolCall(message, tools);
+	return reasoningTool === undefined ? undefined : prompt.render(reasoningToolCallLeakPrompt, { tool: reasoningTool });
 }
 
 /**

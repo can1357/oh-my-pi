@@ -1,5 +1,6 @@
 /**
- * Removal of a tool call the model wrote as text at the end of its turn.
+ * Removal of a tool call the model wrote as text at the end of its turn, and
+ * detection of one it wrote at the end of its reasoning.
  *
  * Models on OpenAI-compatible hosts sometimes end a turn with their call written
  * into `content` instead of made as a structured call: a hermes/Qwen
@@ -11,10 +12,17 @@
  * writing calls as text, as with DSML in `./dsml-leak`) and tell the model the
  * call failed; text is never executed as a call.
  *
+ * A turn with no visible text can instead end with the call inside its
+ * reasoning: when the model opens the call before closing its reasoning, the
+ * host's reasoning parser keeps the call as reasoning and the turn ends with
+ * reasoning alone. The same check runs on the end of that reasoning, which is
+ * reported but never edited.
+ *
  * Detection is structural, not per model: only the end of a `stop` turn's final
- * text block counts, the call must name a tool the request offered, and code the
- * model quoted (fences, inline spans) is never a call, so an answer that shows a
- * call as an example still ends the turn.
+ * text block (or, with no visible text, its final reasoning block) counts, the
+ * call must name a tool the request offered, and code the model quoted (fences,
+ * inline spans) is never a call, so an answer that shows a call as an example
+ * still ends the turn.
  */
 
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -41,6 +49,7 @@ const JSON_CALL_HEAD = /^\{\s*"name"\s*:\s*"(?:\\.|[^"\\])*"\s*,\s*"(?:arguments
 // Closing brackets a malformed JSON call leaves after its object (mismatched nesting).
 const STRAY_JSON_CLOSERS = /(?:\s*[\]}])*/y;
 const NON_WHITESPACE = /\S/g;
+const HAS_NON_WHITESPACE = /\S/;
 
 /** Spans of `text` the model deliberately quoted as code (fences, inline code), in text order. */
 export function quotedCodeSpans(text: string) {
@@ -207,4 +216,31 @@ export function removeTrailingTextToolCall(
 	const payload = cutPayloadTextToolCall(message.providerPayload, isOffered);
 	if (payload) message.providerPayload = payload;
 	return call.tool;
+}
+
+/**
+ * The first offered tool named by calls `message` wrote at the end of its
+ * reasoning instead of making them: the turn ended (`stop`) with no structured
+ * call and no visible text (whitespace-only text blocks aside), and its last
+ * non-blank thinking block ends in calls of the shapes
+ * {@link removeTrailingTextToolCall} reads, outside quoted code, naming one of
+ * `tools`. `undefined` when the turn ended any other way.
+ *
+ * The reasoning is left as it is: a provider that signs or checks replayed
+ * reasoning (Anthropic's thinking signatures, for one) rejects an edited copy,
+ * and replay sends the call as reasoning, never as a call the next request
+ * must answer.
+ */
+export function findTrailingReasoningToolCall(
+	message: AssistantMessage,
+	tools: readonly Pick<Tool, "name">[],
+): string | undefined {
+	if (message.stopReason !== "stop") return undefined;
+	let reasoning: string | undefined;
+	for (const block of message.content) {
+		if (block.type === "toolCall" || (block.type === "text" && HAS_NON_WHITESPACE.test(block.text))) return undefined;
+		if (block.type === "thinking" && HAS_NON_WHITESPACE.test(block.thinking)) reasoning = block.thinking;
+	}
+	if (reasoning === undefined) return undefined;
+	return findTrailingTextToolCall(reasoning, name => tools.some(tool => tool.name === name))?.tool;
 }

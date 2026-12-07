@@ -6,6 +6,7 @@
 
 - Native judgments record the provider and model a Bifrost gateway reports serving in place of the requested model as `gatewayRoute`, read from its `x-bifrost-routing-info-*` response headers ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
 - Added `removeTrailingTextToolCall` (`@oh-my-pi/pi-ai/utils/text-tool-call-leak`): it strips a tool call a `stop` turn wrote as text at the end of its reply (a `<tool_call>` block, `<function=…>` markup, or bare call JSON naming one of the given tools) from the message and from its OpenAI Responses replay payload, so the call is not replayed to the model ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
+- Added `findTrailingReasoningToolCall` (`@oh-my-pi/pi-ai/utils/text-tool-call-leak`): it returns the tool a `stop` turn with no visible text called at the end of its reasoning, read with the same shapes and quoting rules as `removeTrailingTextToolCall`, and leaves the reasoning unchanged ([#22070](https://github.com/can1357/oh-my-pi/pull/22070) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

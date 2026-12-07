@@ -633,6 +633,129 @@ describe("agentLoop with AgentMessage", () => {
 		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: "Reading." }]);
 	});
 
+	// When a model opens its call before closing its reasoning, the host's reasoning parser keeps the call as
+	// reasoning: a `stop` turn with reasoning only. Shapes from benchmark sessions (Qwen, Ripple), renamed to the
+	// offered `echo` tool.
+	it.each([
+		[
+			"a Qwen XML call",
+			"Let me code.<tool_call>\n<function=echo>\n<parameter=value>\nsrc/app.ts\n</parameter>\n<parameter=i>\nReading the app\n</parameter>\n</function>\n</tool_call>",
+			[],
+		],
+		[
+			"a Qwen XML call after the tail of one never opened",
+			"\t\treturn\n</parameter>\n<parameter=path>\n/app/formatters.go:80-111\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=echo>\n<parameter=value>\n/app/formatters.go:80-111\n</parameter>\n</function>\n</tool_call>",
+			[],
+		],
+		[
+			"a hermes JSON call after a broken end-of-reasoning tag",
+			'Now commit.\n</think]\n\n<tool_call>\n{"name": "echo", "arguments": {"value": "git add -A"}}\n</tool_call>',
+			[],
+		],
+		[
+			"a Qwen XML call, followed by whitespace-only text",
+			"Let me code.<tool_call>\n<function=echo>\n<parameter=value>\nx\n</parameter>\n</function>\n</tool_call>",
+			["\n\n"],
+		],
+	])(
+		"re-samples with a failure nudge when a turn with no text ends its reasoning with %s",
+		async (_label, reasoning, text) => {
+			const executed: string[] = [];
+			let retryContext: Message[] = [];
+			const { messages, mock } = await runLoop({
+				tools: [echoTool(executed)],
+				responses: [
+					{
+						content: [{ type: "thinking", thinking: reasoning, thinkingSignature: "reasoning_content" }, ...text],
+					},
+					context => {
+						retryContext = context.messages;
+						return { content: [call("echo", { value: "retried" })] };
+					},
+					DONE,
+				],
+				convertToLlm: developerConverter,
+			});
+
+			// One recovery request, whose real call runs; the call in the reasoning never does.
+			expect(mock.calls).toHaveLength(3);
+			expect(executed).toEqual(["retried"]);
+			expect(messages.map(m => m.role)).toEqual([
+				"user",
+				"assistant",
+				"developer",
+				"assistant",
+				"toolResult",
+				"assistant",
+			]);
+			// The reasoning is committed and replayed as the model wrote it.
+			const thinking = { type: "thinking", thinking: reasoning, thinkingSignature: "reasoning_content" };
+			expect((messages[1] as AssistantMessage).content[0]).toMatchObject(thinking);
+			expect((retryContext.at(-2) as AssistantMessage).content[0]).toMatchObject(thinking);
+			expect(retryContext.at(-1)?.role).toBe("developer");
+			expect(textOf(retryContext.at(-1))).toContain("`echo`");
+		},
+	);
+
+	it.each([
+		[
+			"prose after a call it discussed",
+			"I could run <tool_call>\n<function=echo>\n<parameter=value>\nx\n</parameter>\n</function>\n</tool_call> again, but the output above already answers it.",
+		],
+		// The text rule's quoting applies unchanged: a fence left open quotes everything after it.
+		[
+			"a call in a fence left open",
+			"The call would be:\n```\n<function=echo>\n<parameter=value>\nx\n</parameter>\n</function>",
+		],
+		[
+			"a call naming a tool the session does not offer",
+			"<tool_call>\n<function=browser_open>\n<parameter=url>\nhttps://example.com\n</parameter>\n</function>\n</tool_call>",
+		],
+	])("ends a turn with no text whose reasoning ends with %s", async (_label, reasoning) => {
+		const { messages, mock } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [{ type: "thinking", thinking: reasoning }] }],
+		});
+
+		expect(mock.calls).toHaveLength(1);
+		expect((messages.at(-1) as AssistantMessage).content).toEqual([
+			expect.objectContaining({ type: "thinking", thinking: reasoning }),
+		]);
+	});
+
+	it("judges a turn with visible text by its text, not by its reasoning", async () => {
+		const reasoning =
+			"Let me code.<tool_call>\n<function=echo>\n<parameter=value>\nx\n</parameter>\n</function>\n</tool_call>";
+		const { messages, mock } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [{ type: "thinking", thinking: reasoning }, "The build passes."] }],
+		});
+
+		expect(mock.calls).toHaveLength(1);
+		expect((messages.at(-1) as AssistantMessage).content).toEqual([
+			expect.objectContaining({ type: "thinking", thinking: reasoning }),
+			{ type: "text", text: "The build passes." },
+		]);
+	});
+
+	it("shares one nudge cap between calls written as text and calls written in reasoning", async () => {
+		function* leakForever(): Generator<MockResponse> {
+			while (true) {
+				yield {
+					content: [
+						{ type: "thinking", thinking: "<function=echo>\n<parameter=value>\nx\n</parameter>\n</function>" },
+					],
+				};
+				yield { content: ['Reading.\n{"name":"echo","args":{"value":"x"}}'] };
+			}
+		}
+		const { messages, mock } = await runLoop({ tools: [echoTool()], responses: leakForever() });
+
+		// Initial sample + MAX_TEXT_TOOL_CALL_NUDGES (2) corrections in all, then the loop yields.
+		expect(mock.calls).toHaveLength(3);
+		expect(messages.filter(message => message.role === "developer")).toHaveLength(2);
+	});
+
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
 		// Mitigation only engages for openai-codex.
 		const mock = createMockModel({
