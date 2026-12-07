@@ -8,7 +8,7 @@
 import type { AgentMessage, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, isRecord, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -351,7 +351,7 @@ async function runPrintModeCore(
 	if (mode === "json") {
 		const header = session.sessionManager.getHeader();
 		if (header) {
-			stdout.writeLine(`${JSON.stringify(header)}\n`);
+			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
 		}
 	}
 	// Set up extensions for print mode (no UI, no command context)
@@ -528,7 +528,7 @@ async function runPrintModeCore(
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${JSON.stringify(printableEvent(event, toolOutputs))}\n`);
+			stdout.writeLine(`${stringifyJsonLine(printableEvent(event, toolOutputs))}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
