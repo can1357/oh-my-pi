@@ -134,25 +134,41 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
  * is absent because a cancelled job never delivers one: `AsyncJobManager` sets
  * its result text and returns, and the failure path enqueues only when the
  * status is not `cancelled`. No journal holds it.
+ *
+ * `failed` is final: the parent already holds that result, and a revival that
+ * itself failed delivers one too, so a later restore does not retry it. The
+ * parent can message the child again to run it anew.
  */
 const TERMINAL_JOB_STATUSES: Readonly<Record<string, true>> = { completed: true, failed: true };
 
-function jobStatusOf(job: unknown): { agentId?: string; terminal: boolean } | undefined {
+/** The agent and settle time of a delivered task job whose run ended, else undefined. */
+function endedRunOf(job: unknown): { agentId: string; endedAt: number } | undefined {
 	if (typeof job !== "object" || job === null) return undefined;
-	const record = job as { agentId?: unknown; jobId?: unknown; status?: unknown; type?: unknown };
-	// Only a task job's id names a subagent transcript. A background bash job's id
-	// is minted by the same manager, so a collision would otherwise read as a cutoff.
-	if (record.type !== "task") return undefined;
-	const agentId =
-		typeof record.agentId === "string" ? record.agentId : typeof record.jobId === "string" ? record.jobId : undefined;
-	if (agentId === undefined) return undefined;
-	return { agentId, terminal: typeof record.status === "string" && TERMINAL_JOB_STATUSES[record.status] === true };
+	const record = job as { agentId?: unknown; endTime?: unknown; status?: unknown; type?: unknown };
+	// Only a task job's agent id names a subagent transcript; a background bash job has none.
+	if (record.type !== "task" || typeof record.agentId !== "string") return undefined;
+	if (typeof record.status !== "string" || TERMINAL_JOB_STATUSES[record.status] !== true) return undefined;
+	if (typeof record.endTime !== "number" || !Number.isFinite(record.endTime)) return undefined;
+	return { agentId: record.agentId, endedAt: record.endTime };
+}
+
+/** The `details` of an `async-result` delivery, in either form a journal persists it. */
+function deliveryDetails(entry: SessionEntry): unknown {
+	if (entry.type === "custom_message") {
+		return entry.customType === ASYNC_RESULT_MESSAGE_TYPE ? entry.details : undefined;
+	}
+	if (entry.type === "message" && entry.message.role === "custom") {
+		return entry.message.customType === ASYNC_RESULT_MESSAGE_TYPE ? entry.message.details : undefined;
+	}
+	return undefined;
 }
 
 /**
  * When each subagent's run last ended, from the parent journal's `async-result`
  * deliveries: a delivered `completed` or `failed` result is the parent's own
- * record that the run ended, written after the child's last transcript entry.
+ * record that the run ended. The time is the job's own `endTime`, not the
+ * delivery's, because a delivery can be built long after the job settled, and a
+ * child woken in between has transcript entries between the two.
  *
  * A child whose process died without recording an exit (a reboot, a SIGKILL, a
  * power loss) leaves a transcript that still ends mid-turn, so
@@ -164,23 +180,20 @@ function jobStatusOf(job: unknown): { agentId?: string; terminal: boolean } | un
  * woke again afterward has a newer transcript entry, and {@link findRevivals}
  * keeps restoring it.
  *
- * A journal written before deliveries carried `status` and `agentId` cannot prove
- * a run ended, so such an entry is not a cutoff: a finished child from that era
- * still restores, the way it did before this check existed.
+ * A journal written before deliveries carried `status`, `agentId` and `endTime`
+ * cannot prove a run ended, so such an entry is not a cutoff: a finished child
+ * from that era still restores, the way it did before this check existed.
  */
 function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, number> {
 	const cutoffs = new Map<string, number>();
 	for (const entry of entries) {
-		if (entry.type !== "custom_message" || entry.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
-		const jobs = (entry.details as { jobs?: unknown } | undefined)?.jobs;
+		const jobs = (deliveryDetails(entry) as { jobs?: unknown } | undefined)?.jobs;
 		if (!Array.isArray(jobs)) continue;
-		const at = Date.parse(entry.timestamp);
-		if (!Number.isFinite(at)) continue;
 		for (const job of jobs) {
-			const status = jobStatusOf(job);
-			if (!status?.terminal || status.agentId === undefined) continue;
-			const previous = cutoffs.get(status.agentId);
-			if (previous === undefined || at > previous) cutoffs.set(status.agentId, at);
+			const ended = endedRunOf(job);
+			if (!ended) continue;
+			const previous = cutoffs.get(ended.agentId);
+			if (previous === undefined || ended.endedAt > previous) cutoffs.set(ended.agentId, ended.endedAt);
 		}
 	}
 	return cutoffs;
@@ -197,7 +210,7 @@ function lastEntryAt(entries: readonly SessionEntry[]): number | undefined {
 
 /**
  * Whether a subagent transcript's run ended before `cutoff`: the parent delivered
- * the job's terminal result and the child wrote nothing after it.
+ * the job's terminal result and the child wrote nothing after the job settled.
  */
 function runEndedBefore(lastAt: number | undefined, cutoff: number | undefined): boolean {
 	if (cutoff === undefined) return false;
@@ -221,7 +234,8 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 	});
-	const mainEntries = session.sessionManager.getEntries();
+	// The active branch: a delivery on a rewound-away branch is not in the parent's context.
+	const mainEntries = session.sessionManager.getBranch();
 	const cutoffsByJournal = new Map<string, Map<string, number>>();
 	const cutoffsOf = (key: string | null): Map<string, number> => {
 		const journal = key ?? "";

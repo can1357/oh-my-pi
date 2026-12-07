@@ -177,7 +177,7 @@
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 ### Fixed
 
-- Fixed `omp --restore` relaunching a completed subagent whose parent journal already contains its result (by [@brainage04](https://github.com/brainage04))
+- Fixed `omp --restore` relaunching a completed subagent whose parent journal already contains its result ([#22126](https://github.com/can1357/oh-my-pi/pull/22126) by [@brainage04](https://github.com/brainage04))
 
 ## [19.4.8] - 2026-12-07
 

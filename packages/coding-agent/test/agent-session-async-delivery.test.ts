@@ -756,6 +756,17 @@ describe("AgentSession owner-routed async delivery", () => {
 });
 
 describe("async result batch messages", () => {
+	it("records when each job's run settled, which restore compares with the child's transcript", () => {
+		const job = makeJob({ id: "Ended", agentId: "Ended", startTime: 1_000, endTime: 5_000 });
+		const batch = deliver(job);
+		expect(batch?.details?.jobs[0]).toMatchObject({
+			jobId: "Ended",
+			status: "completed",
+			agentId: "Ended",
+			endTime: 5_000,
+		});
+	});
+
 	it("retains every capture warning on its own live and rebuilt async batch row", () => {
 		const entries = (["open", "write", undefined] as const).map((artifactError, index): AsyncResultEntry => {
 			const meta: OutputMeta | undefined = artifactError ? { artifactError } : undefined;
