@@ -7,6 +7,7 @@ import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 const DEJAVU_WIDTH: Record<string, number> = {
 	"supported → insufficient": 157.0,
 	"insufficient → insufficient": 162.6,
+	insufficient: 71.8,
 	"→ insufficient": 86.7,
 	"→ supported": 81.2,
 	"→ contradicted": 97.1,
@@ -45,26 +46,36 @@ const NETWORK_ROWS = [
 	["can.internal · raw udp:65.109.116.51:18376", "—", "timed out", "—", "—", "blocked by firewall"],
 ];
 
-/** Category label text nodes (foreground, start-anchored) with their position and weight. */
-function labels(svg: string): { x: number; y: number; content: string; bold: boolean }[] {
+/** A category label's painted text and font metrics from the SVG. */
+interface ChartLabel {
+	x: number;
+	y: number;
+	size: number;
+	content: string;
+	bold: boolean;
+}
+
+/** Category label text nodes (foreground, start-anchored) with their position, size, and weight. */
+function labels(svg: string): ChartLabel[] {
 	return [...svg.matchAll(/<text ([^>]*)>([^<]*)<\/text>/g)]
 		.filter(([, attrs]) => attrs!.includes('fill="var(--fg)"') && !attrs!.includes("text-anchor"))
 		.map(([, attrs, content]) => ({
 			x: Number(/x="([\d.]+)"/.exec(attrs!)![1]),
 			y: Number(/y="([\d.]+)"/.exec(attrs!)![1]),
+			size: Number(/font-size="([\d.]+)"/.exec(attrs!)?.[1] ?? 13),
 			content: content!,
 			bold: attrs!.includes('font-weight="600"'),
 		}));
 }
 
 /** Asserts every label left of the bars, at `width`, ends 4 units before them and before the next label on its row. */
-function expectClear(svg: string, width: (label: { content: string; bold: boolean }) => number): void {
+function expectClear(svg: string, width: (label: ChartLabel) => number): void {
 	const plotLeft = Math.min(
 		...[...svg.matchAll(/<rect x="([\d.]+)"[^>]*fill="var\(--c\d\)"/g)].map(([, x]) => Number(x)),
 	);
 	const set = labels(svg).filter(label => label.x < plotLeft);
 	for (const label of set) {
-		const end = label.x + width(label);
+		const end = label.x + width(label) * (label.size / 13);
 		expect(end).toBeLessThan(plotLeft - 4);
 		for (const next of set) if (next.x > label.x && Math.abs(next.y - label.y) < 1) expect(end).toBeLessThan(next.x);
 	}
@@ -714,6 +725,52 @@ describe("Sankey charts", () => {
 });
 
 describe("chart label column", () => {
+	it("uses the empty side of a diverging plot while keeping the negative row clear of its figure", () => {
+		const positive = "P".repeat(40);
+		const negative = "V".repeat(86);
+		const table = analyzeTable(
+			["Request", "Change (%)"],
+			[
+				[positive, "+64.6%"],
+				["Fill the ridge", "+42.1%"],
+				["Extend the margins", "+3.0%"],
+				[negative, "−18.0%"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("diverging");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const names = labels(svg);
+		const whole = names.find(label => label.content === positive)!;
+		const shortened = names.find(label => /^V+…$/.test(label.content))!;
+		const zero = Number(/<line x1="([\d.]+)"[^>]*stroke="var\(--fg\)" stroke-width="1\.25"/.exec(svg)![1]);
+		const figureX = Number(/<text x="([\d.]+)"[^>]*text-anchor="end"[^>]*>−18\.0%<\/text>/.exec(svg)![1]);
+		// DejaVu Sans at 13px: P advances 0.603em, V 0.684em, and the ellipsis 1em.
+		expect(whole.x + positive.length * 0.603 * 13 + 10).toBeLessThan(zero);
+		const end = shortened.x + ((shortened.content.length - 1) * 0.684 + 1) * 13;
+		// DejaVu Sans at 11px: −18.0% is 44.2px wide.
+		expect(end + 10).toBeLessThan(figureX - 44.2);
+	});
+
+	it("fits a long name before the start of its bar rather than letting it cross the bar", () => {
+		const name = "V".repeat(86);
+		const table = analyzeTable(
+			["Request", "Count"],
+			[
+				[name, "87"],
+				["Fill the ridge", "42"],
+				["Extend the margins", "3"],
+			],
+		);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("bar");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const shortened = labels(svg).find(label => /^V+…$/.test(label.content))!;
+		const firstBar = Number(/<rect x="([\d.]+)"[^>]*fill="var\(--c1\)"/.exec(svg)![1]);
+		const end = shortened.x + ((shortened.content.length - 1) * 0.684 + 1) * 13;
+		expect(end + 10).toBeLessThan(firstBar);
+	});
+
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).
 	for (const [kind, columns] of [
@@ -734,11 +791,16 @@ describe("chart label column", () => {
 				transpose: false,
 			});
 			const svg = renderChartSvg(spec!);
-			expect(
-				labels(svg)
-					.map(label => label.content)
-					.sort(),
-			).toEqual([...Object.keys(DEJAVU_WIDTH), ...Object.keys(DEJAVU_BOLD_WIDTH)].sort());
+			const names = labels(svg);
+			const complete = [
+				"contradicted",
+				"supported → insufficient",
+				"insufficient → insufficient",
+				"→ insufficient",
+				"→ supported",
+				"→ contradicted",
+			];
+			expect(names.flatMap(label => label.content.split(" ")).sort()).toEqual(complete.join(" ").split(" ").sort());
 			expectClear(svg, label => (label.bold ? DEJAVU_BOLD_WIDTH : DEJAVU_WIDTH)[label.content]!);
 		});
 	}
@@ -750,14 +812,22 @@ describe("chart label column", () => {
 			["Name", "Score"],
 			[
 				[`**${name}**`, "**27**"],
-				["alpha", "9"],
+				["W".repeat(26), "9"],
 				["beta", "12"],
 				["gamma", "4"],
 			],
 		);
 		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
 		expect(labels(svg).find(label => label.content === name)?.bold).toBe(true);
-		expectClear(svg, label => (label.content === name ? 28 * 0.733 * 13 : 0));
+		expectClear(svg, label => {
+			if (label.content === name) return 28 * 0.733 * 13;
+			if (/^W+…?$/.test(label.content))
+				return (
+					(label.content.endsWith("…") ? (label.content.length - 1) * 0.989 + 1 : label.content.length * 0.989) *
+					13
+				);
+			return 0;
+		});
 	});
 
 	it("keeps every grouped bar visible when bold group and member names would exceed the viewport", () => {

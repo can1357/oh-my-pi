@@ -627,8 +627,8 @@ function drawBars(spec: ChartSpec): Layer {
 					: Math.min(180, Math.max(0, ...figures.map((label, at) => measure(label, figureSize(at)))) + 10)) +
 		tagged;
 	const right = WIDTH - PAD - valueWidth - calloutWidth;
-	const labels = valueCategoryLayout(spec, strong, right, leftRoom);
-	const left = PAD + labels.width + LABEL_GAP + leftRoom;
+	const column = valueCategoryLayout(spec, strong, right, leftRoom);
+	const left = PAD + column.width + LABEL_GAP + leftRoom;
 	const signedFigures = !diverging
 		? undefined
 		: figures.map((label, at) => {
@@ -651,10 +651,54 @@ function drawBars(spec: ChartSpec): Layer {
 	});
 	const scale: Scale = tier ? { ...axis, at: value => axis.at(clamp(value)) } : axis;
 	const { row, bar: barHeight, step } = barMetrics(categories.length, grouped ? series.length : 1);
-	const rowHeight = labelRow(spec, signedFigures?.some(lines => lines.length > 1) ? Math.max(row, 26) : row);
+	const references = referenceMarks(spec);
+	const zero = scale.log ? left : scale.at(0);
+	const rule = Math.min(
+		valueAxisInk(scale, left, right, references),
+		diverging && !scale.log ? zero - 0.625 : Infinity,
+	);
+	const groupInk = referenced ? groupReferenceInk(spec, series[0]!, point => scale.at(point.value)) : undefined;
+	const radius = barHeight >= 14 ? 5 : 4;
+	const logRadius = Math.min(6, barHeight / 2.6);
+	const center = (point: ChartPoint) => (scale.at(point.value) + scale.at(point.upper ?? point.value)) / 2;
+	const still = (a: ChartPoint, b: ChartPoint) => spec.transition && Math.abs(center(a) - center(b)) < radius;
+	const labels = refitValueLabels(spec, column, strong, at => {
+		let ink = Math.min(rule, groupInk?.[at] ?? Infinity);
+		if (paired) {
+			const [a, b] = [series[0]!.points[at], series[1]!.points[at]];
+			if (a)
+				ink = Math.min(
+					ink,
+					b && still(a, b) ? center(a) - radius - 3.375 : markLeft(scale, a, radius, spec.transition),
+				);
+			if (b) ink = Math.min(ink, markLeft(scale, b, radius));
+			if (a && b && !spec.transition) ink = Math.min(ink, Math.min(center(a), center(b)) - 1.25);
+			return ink;
+		}
+		if (tracks) ink = Math.min(ink, left);
+		for (const entry of series) {
+			const point = entry.points[at];
+			if (!point) {
+				if (entry.notes[at]) ink = Math.min(ink, left + 4);
+				continue;
+			}
+			const end = scale.at(point.value);
+			ink = Math.min(
+				ink,
+				scale.log ? Math.min(left - 1, markLeft(scale, point, logRadius)) : Math.min(zero, end),
+				whiskerLeft(scale, point),
+			);
+		}
+		const point = series[0]!.points[at];
+		if (signedFigures && point && point.value < 0) {
+			const x = scale.at(point.value) - 6;
+			for (const line of signedFigures[at]!) if (line) ink = Math.min(ink, x - measure(line, figureSize(at)));
+		}
+		return ink;
+	});
+	const rowHeight = fittedLabelRow(labels, signedFigures?.some(lines => lines.length > 1) ? Math.max(row, 26) : row);
 
 	const parts: string[] = [];
-	const references = referenceMarks(spec);
 	const top = references.length ? 16 : 0;
 	const tops = rowTops(spec, top, rowHeight);
 	const gridTop = top;
@@ -665,7 +709,6 @@ function drawBars(spec: ChartSpec): Layer {
 	// Reference rules run under the marks and their figures; their labels sit above the plot.
 	parts.push(referenceLines(references, scale, left, right, gridTop, gridBottom));
 
-	const zero = scale.log ? left : scale.at(0);
 	const reference = referenced ? referenceRules(spec, series[0]!, tops, rowHeight, scale.at) : undefined;
 	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
 	const estimates = series.map(estimatedPoints);
@@ -690,9 +733,6 @@ function drawBars(spec: ChartSpec): Layer {
 		const middle = rowTop + rowHeight / 2;
 		if (paired) {
 			const [a, b] = [series[0]!.points[at], series[1]!.points[at]];
-			const radius = barHeight >= 14 ? 5 : 4;
-			// A range (`5.7–9.6 ms`) draws as a capsule over its span; the connector joins the spans' middles.
-			const center = (point: ChartPoint) => (scale.at(point.value) + scale.at(point.upper ?? point.value)) / 2;
 			// A transition its measure's polarity calls better or worse takes that color at its end.
 			const pair = pairs[at]!;
 			const end = pair.tone ?? (toned ? "muted" : SERIES[0]);
@@ -714,15 +754,15 @@ function drawBars(spec: ChartSpec): Layer {
 				);
 			}
 			// A transition that went nowhere rings its end dot, so the start still shows.
-			const still = a && b && Math.abs(center(a) - center(b)) < radius;
-			if (a && !(spec.transition && still))
+			const unmoved = a && b && still(a, b);
+			if (a && !unmoved)
 				parts.push(
 					spec.transition
 						? mark(scale, a, middle, radius, "muted", 1, true)
 						: mark(scale, a, middle, radius, SERIES[0], 1),
 				);
 			if (b) parts.push(mark(scale, b, middle, radius, spec.transition ? end : SERIES[1], 1));
-			if (a && spec.transition && still) parts.push(ring(center(a), middle, radius + 2.5, "muted"));
+			if (a && unmoved) parts.push(ring(center(a), middle, radius + 2.5, "muted"));
 			parts.push(
 				text(right + 8, middle, fitPairFigures(pair.from, pair.to, pair.extra, divider, valueWidth - 8), {
 					size: TICK_SIZE,
@@ -752,7 +792,7 @@ function drawBars(spec: ChartSpec): Layer {
 			const end = scale.at(point.value);
 			if (scale.log) {
 				parts.push(line(left, y + barHeight / 2, end, y + barHeight / 2, fill, 2, 0.4 * opacity));
-				parts.push(mark(scale, point, y + barHeight / 2, Math.min(6, barHeight / 2.6), fill, opacity));
+				parts.push(mark(scale, point, y + barHeight / 2, logRadius, fill, opacity));
 			} else if (scale.cut && point.value > scale.cut.below) {
 				parts.push(cutBar(scale.cut, zero, end, y, barHeight, fill, opacity));
 			} else if (Math.abs(point.value) > limit) {
@@ -912,6 +952,20 @@ function mark(
 	return `<rect x="${num(x + inset)}" y="${num(y - radius + inset)}" width="${num(width - 2 * inset)}" height="${num(2 * radius - 2 * inset)}" rx="${num(radius - inset)}" fill="none" stroke="${token(fill)}" stroke-width="1.75"/>`;
 }
 
+/** Left edge of a {@link mark}, including a hollow dot's stroke. */
+function markLeft(scale: Scale, point: ChartPoint, radius: number, hollow = false): number {
+	const from = scale.at(point.value);
+	const to = scale.at(point.upper ?? point.value);
+	return Math.abs(to - from) < 1 ? from - radius - (hollow ? 0.125 : 0) : Math.min(from, to) - radius;
+}
+
+/** Left edge of a visible {@link whisker}, including its round cap. */
+function whiskerLeft(scale: Scale, point: ChartPoint): number {
+	if (!point.error) return Infinity;
+	const from = scale.at(point.value - point.error);
+	return scale.at(point.value + point.error) - from >= 2 ? from - 0.625 : Infinity;
+}
+
 /**
  * The spread a `± e` point states ({@link ChartPoint.error}): a hairline from `value − e` to
  * `value + e` on `scale` at `y`, capped by ticks `half` tall either side, in `stroke` (`fg` by default,
@@ -947,7 +1001,9 @@ function drawDots(spec: ChartSpec): Layer {
 			return [point.value, point.upper ?? point.value, ...spread];
 		}),
 	);
-	const left = PAD + labelColumnWidth(spec) + 10;
+	const strong = strongCategories(spec);
+	const column = categoryLayout(spec, strong);
+	const left = PAD + column.width + LABEL_GAP;
 	// Against a baseline column the dots are its factors, figured as moves (`+4%`, `1.3× less`).
 	const figureOf = (point: ChartPoint) => (spec.baseline ? factorText(point) : clip(point.text, 12));
 	// Figures centre on their dots: half the widest past the plot's last tick.
@@ -961,35 +1017,82 @@ function drawDots(spec: ChartSpec): Layer {
 		series[0]!.dim,
 		tickUnit(series[0]!, values),
 	);
-	const rowHeight = labelRow(spec, categories.length <= 10 ? 36 : categories.length <= 16 ? 28 : 20);
-	// Below 28 units a row has no room for figures over its dots: the axis reads them.
-	const labelled = rowHeight >= 28;
-	const top = references.length ? 16 : 0;
-	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
-	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
-	parts.push(referenceLines(references, scale, left, right, top, bottom));
-	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
-	const radius = rowHeight >= 28 ? 5 : 4;
-	categories.forEach((_, at) => {
-		// Dots sit low in a labelled row: their figures take the space above first.
-		const y = tops[at]! + rowHeight / 2 + (labelled ? 2 : 0);
+	const row = categories.length <= 10 ? 36 : categories.length <= 16 ? 28 : 20;
+	// Below 28 units a row has no room for figures over its dots. Only shorter charts can wrap their names.
+	const labelled = row >= 28;
+	const radius = labelled ? 5 : 4;
+	const best = (at: number, index: number, entry: ChartSeries) => entry.best === at || spec.leaders?.[at] === index;
+	const rule = valueAxisInk(scale, left, right, references);
+	const rows = categories.map((_, at) => {
 		const present = series.flatMap((entry, index) => {
 			const point = entry.points[at];
 			return point ? [{ entry, index, point }] : [];
 		});
+		const note = present.length ? undefined : series.find(entry => entry.notes[at])?.notes[at];
+		const ranged = present.length > 1 && present.some(({ point }) => point.upper !== undefined);
+		const thin = ranged ? Math.min(radius, 3.5) : radius;
+		let ink = note ? Math.min(rule, left + 4) : rule;
+		for (const { entry, index, point } of present) {
+			const size = point.upper === undefined ? radius : thin;
+			const from = scale.at(point.value);
+			const to = scale.at(point.upper ?? point.value);
+			ink = Math.min(ink, whiskerLeft(scale, point), markLeft(scale, point, size));
+			if (best(at, index, entry))
+				ink = Math.min(ink, from === to ? from - radius - 3.875 : markLeft(scale, point, size + 2.5, true));
+		}
+		// Best and bolded figures first, then the row's extremes, then the rest: each above its dot or below it.
+		const boxes: {
+			from: number;
+			to: number;
+			level: number;
+			label: string;
+			strong: boolean;
+			tone: string | undefined;
+		}[] = [];
+		if (labelled && present.length > 0) {
+			const highest = Math.max(...present.map(({ point }) => point.value));
+			const lowest = Math.min(...present.map(({ point }) => point.value));
+			const rank = ({ entry, index, point }: (typeof present)[number]) =>
+				best(at, index, entry) || point.emphasis ? 0 : point.value === highest || point.value === lowest ? 1 : 2;
+			for (const item of present.toSorted((a, b) => rank(a) - rank(b))) {
+				const label = figureOf(item.point);
+				const x = (scale.at(item.point.value) + scale.at(item.point.upper ?? item.point.value)) / 2;
+				const strong = rank(item) === 0;
+				const half = measure(label, 10 * (strong ? SEMIBOLD_WIDTH : 1)) / 2 + 2;
+				const from = Math.max(left - 6, Math.min(x - half, WIDTH - PAD - 2 * half));
+				const to = from + 2 * half;
+				const clears = (level: number) =>
+					boxes.every(box => box.level !== level || box.to <= from || box.from >= to);
+				const level = clears(-1) ? -1 : clears(1) ? 1 : undefined;
+				if (level === undefined) continue;
+				const tone = spec.baseline
+					? moveTone(item.entry.polarity ?? spec.categoryPolarity?.[at], item.point.value)
+					: undefined;
+				boxes.push({ from, to, level, label, strong, tone });
+				if (label) ink = Math.min(ink, from + 2);
+			}
+		}
+		return { present, note, ranged, thin, boxes, ink };
+	});
+	const labels = refitValueLabels(spec, column, strong, at => rows[at]!.ink);
+	const rowHeight = fittedLabelRow(labels, row);
+	const top = references.length ? 16 : 0;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
+	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
+	parts.push(referenceLines(references, scale, left, right, top, bottom));
+	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
+	rows.forEach(({ present, note, ranged, thin, boxes }, at) => {
+		// Dots sit low in a labelled row: their figures take the space above first.
+		const y = tops[at]! + rowHeight / 2 + (labelled ? 2 : 0);
 		if (present.length === 0) {
-			const note = series.map(entry => entry.notes[at]).find(Boolean);
 			if (note) parts.push(noteText(left + 4, y, clip(note, 24)));
 			return;
 		}
 		const xs = present.flatMap(({ point }) => [scale.at(point.value), scale.at(point.upper ?? point.value)]);
 		const [low, high] = [Math.min(...xs), Math.max(...xs)];
 		if (high - low >= 1) parts.push(line(low, y, high, y, "muted", 2, 0.35));
-		const best = (index: number, entry: ChartSeries) => entry.best === at || spec.leaders?.[at] === index;
 		// Ranges in a row stack as thinner capsules, each on its own line, so one never hides another lying over it.
-		const ranged = present.length > 1 && present.some(({ point }) => point.upper !== undefined);
-		const thin = ranged ? Math.min(radius, 3.5) : radius;
 		const stagger = ranged ? 2 * thin + 1.5 : 0;
 		const spread = (stagger * (present.length - 1)) / 2;
 		present.forEach(({ entry, index, point }, slot) => {
@@ -998,7 +1101,7 @@ function drawDots(spec: ChartSpec): Layer {
 			const size = point.upper === undefined ? radius : thin;
 			if (point.error) parts.push(whisker(scale, point, dotY, radius + 1, SERIES[index % SERIES.length]!));
 			parts.push(mark(scale, point, dotY, size, SERIES[index % SERIES.length]!, context ? RECEDE : 1));
-			if (best(index, entry)) {
+			if (best(at, index, entry)) {
 				const [from, to] = [scale.at(point.value), scale.at(point.upper ?? point.value)];
 				parts.push(
 					from === to
@@ -1007,36 +1110,15 @@ function drawDots(spec: ChartSpec): Layer {
 				);
 			}
 		});
-		if (!labelled) return;
-		// Figures: the best and bolded first, then the row's extremes, then the rest, each above its dot or below it.
-		const rank = ({ entry, index, point }: (typeof present)[number]) =>
-			best(index, entry) || point.emphasis ? 0 : point.value === highest || point.value === lowest ? 1 : 2;
-		const highest = Math.max(...present.map(({ point }) => point.value));
-		const lowest = Math.min(...present.map(({ point }) => point.value));
-		const taken: { from: number; to: number; level: number }[] = [];
-		for (const item of present.toSorted((a, b) => rank(a) - rank(b))) {
-			const label = figureOf(item.point);
-			const x = (scale.at(item.point.value) + scale.at(item.point.upper ?? item.point.value)) / 2;
-			const strong = rank(item) === 0;
-			const half = measure(label, 10 * (strong ? SEMIBOLD_WIDTH : 1)) / 2 + 2;
-			const from = Math.max(left - 6, Math.min(x - half, WIDTH - PAD - 2 * half));
-			const level = [-1, 1].find(level =>
-				taken.every(box => box.level !== level || box.to <= from || box.from >= from + 2 * half),
-			);
-			if (level === undefined) continue;
-			taken.push({ from, to: from + 2 * half, level });
-			const tone = spec.baseline
-				? moveTone(item.entry.polarity ?? spec.categoryPolarity?.[at], item.point.value)
-				: undefined;
+		for (const { from, to, level, label, strong, tone } of boxes)
 			parts.push(
-				text(from + half, y + level * ((ranged ? thin + 6 : radius + 7) + spread), label, {
+				text((from + to) / 2, y + level * ((ranged ? thin + 6 : radius + 7) + spread), label, {
 					size: 10,
 					fill: tone ?? (strong ? "fg" : "muted"),
 					weight: strong ? 600 : undefined,
 					anchor: "middle",
 				}),
 			);
-		}
 	});
 	// The success ring is keyed where any dot wears one.
 	const ringed = categories.some((_, at) =>
@@ -1045,6 +1127,7 @@ function drawDots(spec: ChartSpec): Layer {
 	return {
 		height: bottom + 20,
 		body: parts.join(""),
+		labelWidth: column.width,
 		legend: [
 			...series.map((entry, at) => ({ name: entry.name, color: SERIES[at % SERIES.length]! })),
 			...(ringed ? [{ name: "best", color: "success", ring: true }] : []),
@@ -1118,8 +1201,8 @@ function drawRange(spec: ChartSpec): Layer {
 	const figureEdge = WIDTH - PAD - factorWidth;
 	const right = figureEdge - Math.min(WIDTH / 2, figureWidth) - 8;
 	const strong = strongCategories(spec);
-	const labels = valueCategoryLayout(spec, strong, right);
-	const left = PAD + labels.width + LABEL_GAP;
+	const column = valueCategoryLayout(spec, strong, right);
+	const left = PAD + column.width + LABEL_GAP;
 	// A bolded estimate (`**≈ $6,700**`) singles its row out as a bolded interval would.
 	const bold = (index: number, at: number) =>
 		Boolean(series[index]!.points[at]?.emphasis || (index === 0 && estimate?.points[at]?.emphasis));
@@ -1152,17 +1235,40 @@ function drawRange(spec: ChartSpec): Layer {
 			y += TITLE_LINE + 4;
 		}
 		if (marks.length) y += 16;
+		// A pair's factor, first to second by midpoints (peers read it as a ratio, a transition as a move);
+		// a lone series' factor of its group's reference row.
+		const lone = members.length === 1 ? series[members[0]!]! : undefined;
+		const groupInk =
+			lone && spec.reference?.length
+				? groupReferenceInk(spec, lone, point => scale.at(intervalMiddle(point)))
+				: undefined;
 		const { row, bar, step } = barMetrics(categories.length, members.length);
-		const rowHeight = labelRow(spec, row);
+		const radius = Math.min(bar / 2, 6);
+		const rule = valueAxisInk(scale, left, right, marks);
+		const labels = refitValueLabels(spec, column, strong, at => {
+			let ink = Math.min(rule, groupInk?.[at] ?? Infinity);
+			for (const index of members) {
+				const entry = series[index]!;
+				const point = entry.points[at];
+				if (!point) {
+					if (entry.notes[at]) ink = Math.min(ink, left + 4);
+					continue;
+				}
+				const from = scale.at(point.value);
+				const to = scale.at(point.upper ?? point.value);
+				ink = Math.min(ink, to - from < bar ? (from + to) / 2 - radius : from);
+				const central = index === 0 ? estimate?.points[at] : undefined;
+				if (central) ink = Math.min(ink, scale.at(central.value) - 1);
+			}
+			return ink;
+		});
+		const rowHeight = fittedLabelRow(labels, row);
 		const tops = rowTops(spec, y, rowHeight);
 		const bottom = tops.at(-1)!;
 		for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 		parts.push(drawValueAxis(scale, entries[0]!, y, bottom));
 		parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 		parts.push(referenceLines(marks, scale, left, right, y, bottom));
-		// A pair's factor, first to second by midpoints (peers read it as a ratio, a transition as a move);
-		// a lone series' factor of its group's reference row.
-		const lone = members.length === 1 ? series[members[0]!]! : undefined;
 		const base = (at: number) =>
 			lone && spec.reference?.find(index => groupSpan(spec, index).join() === groupSpan(spec, at).join());
 		const pair = paired(members);
@@ -1206,7 +1312,7 @@ function drawRange(spec: ChartSpec): Layer {
 				const opacity = context ? RECEDE : transition && index === 0 ? 0.6 : 1;
 				const [from, to] = [scale.at(point.value), scale.at(point.upper ?? point.value)];
 				// A single value (or an interval thinner than a dot) is a point on the row.
-				if (to - from < bar) parts.push(dot((from + to) / 2, centre, Math.min(bar / 2, 6), fill, opacity));
+				if (to - from < bar) parts.push(dot((from + to) / 2, centre, radius, fill, opacity));
 				else parts.push(rect(from, centre - bar / 2, to - from, bar, fill, opacity));
 				const central = index === 0 ? estimate?.points[at] : undefined;
 				if (central) {
@@ -1268,7 +1374,7 @@ function drawRange(spec: ChartSpec): Layer {
 			? []
 			: series.map((entry, index) => ({ name: entry.name, color: color(index) }));
 	if (estimate) legend.unshift({ name: estimate.name, color: "fg" });
-	return { height: y - (titled ? 12 : 0), body: parts.join(""), legend, notes, labelWidth: labels.width };
+	return { height: y - (titled ? 12 : 0), body: parts.join(""), legend, notes, labelWidth: column.width };
 }
 
 /** The reference annotations of `spec` (a stated budget, price or 1×). */
@@ -1276,6 +1382,27 @@ function referenceMarks(spec: ChartSpec): Extract<ChartAnnotation, { kind: "refe
 	return (spec.annotations ?? []).filter(
 		(mark): mark is Extract<ChartAnnotation, { kind: "reference" }> => mark.kind === "reference",
 	);
+}
+
+/** A reference is drawn only within the plot's edges, allowing for axis rounding. */
+function referenceX(scale: Scale, value: number, left: number, right: number): number | undefined {
+	const x = scale.at(value);
+	return x < left - 0.5 || x > right + 0.5 ? undefined : x;
+}
+
+/** Left edge of the first full-height rule, excluding the faint gridlines. */
+function valueAxisInk(
+	scale: Scale,
+	left: number,
+	right: number,
+	marks: readonly Extract<ChartAnnotation, { kind: "reference" }>[] = [],
+): number {
+	let ink = !scale.log && scale.ticks.includes(0) ? scale.at(0) - 0.5 : Infinity;
+	for (const mark of marks) {
+		const x = referenceX(scale, mark.value, left, right);
+		if (x !== undefined) ink = Math.min(ink, x - 0.5);
+	}
+	return ink;
 }
 
 /** Dashed {@link referenceRule}s at `marks` across `top`…`bottom`, each labelled above the plot. */
@@ -1289,8 +1416,8 @@ function referenceLines(
 ): string {
 	const parts: string[] = [];
 	for (const mark of marks) {
-		const x = scale.at(mark.value);
-		if (x < left - 0.5 || x > right + 0.5) continue;
+		const x = referenceX(scale, mark.value, left, right);
+		if (x === undefined) continue;
 		parts.push(referenceRule(x, top - 2, x, bottom));
 		const label = clip(mark.label, MAX_CALLOUT_CHARS);
 		const half = measure(label, 10) / 2;
@@ -1339,31 +1466,63 @@ function drawLadder(spec: ChartSpec): Layer {
 	);
 	const right = WIDTH - PAD - figureWidth - 12;
 	const strong = strongCategories(spec);
-	const labels = valueCategoryLayout(spec, strong, right);
-	const left = PAD + labels.width + LABEL_GAP;
+	const column = valueCategoryLayout(spec, strong, right);
+	const left = PAD + column.width + LABEL_GAP;
 	const scale = spanScale(values, left, right, [], series[0]!.dim, tickUnit(series[0]!, values));
 	const stacked = ladders.length > 1;
 	const metrics = barMetrics(categories.length, ladders.length);
-	const rowHeight = labelRow(
-		spec,
-		stacked ? metrics.row + 6 : Math.max(metrics.row, categories.length <= 12 ? LADDER_ROW : 24),
-	);
 	const step = stacked ? metrics.step + 3 : 0;
 	const thick = stacked ? metrics.bar : Math.min(12, metrics.bar);
+	const radius = Math.min(5.5, thick / 2 + 1);
+	const rows = categories.map((_, at) =>
+		ladders.map(ladder => {
+			const marks = ladder.series.flatMap(index => {
+				const point = series[index]!.points[at];
+				return point ? [{ index, point, x: scale.at(point.value) }] : [];
+			});
+			// The middle quantile: the median (or a mean beside quantiles), else the lowest one shown.
+			const middle = Math.max(
+				0,
+				marks.findIndex(({ index }) => /^(?:p50|median|med|mean|avg|average)$/i.test(series[index]!.name)),
+			);
+			return { marks, middle };
+		}),
+	);
 	// The first row whose marks stand far enough apart for every name carries the quantile names (the first
 	// ladder's), else the row whose marks stand furthest apart.
 	const lead = ladders[0]!.series;
-	const spacing = categories.map((_, at) => {
-		const xs = lead.flatMap(index => {
-			const point = series[index]!.points[at];
-			return point ? [scale.at(point.value)] : [];
-		});
-		if (xs.length < lead.length) return -1;
-		return Math.min(...xs.slice(1).map((x, slot) => x - xs[slot]!));
+	const spacing = rows.map(([first]) => {
+		const marks = first!.marks;
+		if (marks.length < lead.length) return -1;
+		let gap = Infinity;
+		for (let slot = 1; slot < marks.length; slot++) gap = Math.min(gap, marks[slot]!.x - marks[slot - 1]!.x);
+		return gap;
 	});
 	const room = Math.max(...lead.map(index => measure(clip(series[index]!.name, 8), 10))) + 4;
 	const roomy = spacing.findIndex(gap => gap >= room);
 	const named = roomy >= 0 ? roomy : spacing.indexOf(Math.max(...spacing));
+	// Quantile names over the chosen row's marks, each where it clears the one before.
+	const names: { x: number; name: string; half: number }[] = [];
+	let clear = -Infinity;
+	for (const { index, x } of rows[named]![0]!.marks) {
+		const name = clip(series[index]!.name, 8);
+		const half = measure(name, 10) / 2;
+		if (x - half < clear) continue;
+		names.push({ x, name, half });
+		clear = x + half + 4;
+	}
+	const rule = valueAxisInk(scale, left, right);
+	const labels = refitValueLabels(spec, column, strong, at => {
+		let ink = rule;
+		if (at === named) for (const { x, half } of names) ink = Math.min(ink, x - half);
+		for (const { marks, middle } of rows[at]!)
+			for (const [slot, { x }] of marks.entries()) ink = Math.min(ink, x - (slot === middle ? radius + 0.75 : 1));
+		return ink;
+	});
+	const rowHeight = fittedLabelRow(
+		labels,
+		stacked ? metrics.row + 6 : Math.max(metrics.row, categories.length <= 12 ? LADDER_ROW : 24),
+	);
 	const top = 14;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
@@ -1376,16 +1535,8 @@ function drawLadder(spec: ChartSpec): Layer {
 		ladders.forEach((ladder, slot) => {
 			const color = colorOf(slot);
 			const y = stacked ? rowTop + 6 + slot * step + thick / 2 : rowTop + rowHeight / 2 + 4;
-			const marks = ladder.series.flatMap(index => {
-				const point = series[index]!.points[at];
-				return point ? [{ index, point, x: scale.at(point.value) }] : [];
-			});
+			const { marks, middle } = rows[at]![slot]!;
 			if (marks.length === 0) return;
-			// The middle quantile: the median (or a mean beside quantiles), else the lowest one shown.
-			const middle = Math.max(
-				0,
-				marks.findIndex(({ index }) => /^(?:p50|median|med|mean|avg|average)$/i.test(series[index]!.name)),
-			);
 			const [low, high] = [marks[0]!.x, marks.at(-1)!.x];
 			if (high - low >= 1) parts.push(line(low, y, high, y, color, 1.5, 0.55));
 			const centre = marks[middle]!;
@@ -1396,9 +1547,8 @@ function drawLadder(spec: ChartSpec): Layer {
 				if (order === middle) return;
 				parts.push(line(x, y - thick / 2 - 1, x, y + thick / 2 + 1, color, 2));
 			});
-			const radius = num(Math.min(5.5, thick / 2 + 1));
 			parts.push(
-				`<circle cx="${num(centre.x)}" cy="${num(y)}" r="${radius}" fill="${token(color)}" stroke="${token("surface")}" stroke-width="1.5"/>`,
+				`<circle cx="${num(centre.x)}" cy="${num(y)}" r="${num(radius)}" fill="${token(color)}" stroke="${token("surface")}" stroke-width="1.5"/>`,
 			);
 			const said = figures(ladder.series, at);
 			const emphasis = strong.has(at) || marks.some(({ point }) => point.emphasis);
@@ -1410,20 +1560,14 @@ function drawLadder(spec: ChartSpec): Layer {
 				}),
 			);
 			if (at !== named || slot !== 0) return;
-			// Quantile names over this row's marks, each where it clears the one before.
-			let clear = Number.NEGATIVE_INFINITY;
-			for (const { index, x } of marks) {
-				const name = clip(series[index]!.name, 8);
-				const half = measure(name, 10) / 2;
-				if (x - half < clear) continue;
+			for (const { name, x } of names)
 				parts.push(text(x, y - thick / 2 - 8, name, { size: 10, fill: "muted", anchor: "middle" }));
-				clear = x + half + 4;
-			}
 		});
 	});
 	return {
 		height: bottom + 20,
 		body: parts.join(""),
+		labelWidth: column.width,
 		legend: stacked
 			? ladders.map((ladder, slot) => ({ name: ladder.name || `#${slot + 1}`, color: colorOf(slot) }))
 			: [],
@@ -1544,11 +1688,10 @@ function drawStacked(spec: ChartSpec): Layer {
 			formatValue(sum, series[0]!.dim, binaryBytes(series[0]!) ? "iB" : series[0]!.unit),
 	);
 	const rested = ends.some((end, at) => end > sums[at]!);
-	const left = PAD + labelColumnWidth(spec) + 10;
+	const strong = strongCategories(spec);
+	const left = PAD + labelColumnWidth(spec) + LABEL_GAP;
 	const right = WIDTH - PAD - Math.min(120, Math.max(...totals.map(label => measure(label, TICK_SIZE)))) - 8;
 	const { row, bar: barHeight } = barMetrics(categories.length, 1);
-	const rowHeight = labelRow(spec, row);
-	const strong = strongCategories(spec);
 	const emphasized = series.some(entry => entry.points.some(point => point?.emphasis));
 	const bands = stackBands(spec, normalized ? ends.map(end => (end > 0 ? 100 : 0)) : ends);
 	const parts: string[] = [];
@@ -1560,8 +1703,6 @@ function drawStacked(spec: ChartSpec): Layer {
 			categories: categories.slice(first, last),
 			groups: spec.groups?.slice(stack.groups[0], stack.groups[1]),
 		};
-		const tops = rowTops(view, top, rowHeight);
-		const bottom = tops.at(-1)!;
 		const extent = normalized ? [0, 100] : [0, ...ends.slice(first, last)];
 		const scale = valueScale(extent, left, right, {
 			zero: true,
@@ -1570,11 +1711,21 @@ function drawStacked(spec: ChartSpec): Layer {
 		// Category indices into this band's rows.
 		const local = (set: Iterable<number>) =>
 			new Set([...set].flatMap(at => (at >= first && at < last ? [at - first] : [])));
+		const bandStrong = local(strong);
+		const column = categoryLayout(view, bandStrong);
+		const rule = valueAxisInk(scale, left, right);
+		const labels = refitValueLabels(view, column, bandStrong, index => {
+			const at = first + index;
+			return Math.min(rule, ends[at] ? scale.at(0) : series.some(entry => entry.notes[at]) ? left + 4 : Infinity);
+		});
+		const rowHeight = fittedLabelRow(labels, row);
+		const tops = rowTops(view, top, rowHeight);
+		const bottom = tops.at(-1)!;
 		for (const at of local(highlighted(spec))) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 		parts.push(
 			drawValueAxis(scale, normalized ? { ...series[0]!, dim: "percent", unit: "" } : series[0]!, top, bottom),
 		);
-		parts.push(categoryLabels(view, tops, rowHeight, local(strong)));
+		parts.push(categoryLabels(view, tops, rowHeight, bandStrong, labels));
 		for (let at = first; at < last; at++) {
 			const y = tops[at - first]! + (rowHeight - barHeight) / 2;
 			const end = ends[at]!;
@@ -1900,8 +2051,8 @@ function drawBullet(spec: ChartSpec): Layer {
 	const figureWidth = Math.min(220, Math.max(0, ...categories.map((_, at) => measure(figure(at), TICK_SIZE))));
 	const right = WIDTH - PAD - figureWidth - 10 - (shareWidth ? shareWidth + 8 : 0);
 	const strong = strongCategories(spec);
-	const labels = valueCategoryLayout(spec, strong, right);
-	const left = PAD + labels.width + LABEL_GAP;
+	const column = valueCategoryLayout(spec, strong, right);
+	const left = PAD + column.width + LABEL_GAP;
 	const ends = categories.flatMap((_, at) => {
 		const point = entry.points[at];
 		if (!point || !targets[at]) return [];
@@ -1916,15 +2067,23 @@ function drawBullet(spec: ChartSpec): Layer {
 	const end = scale.at(last);
 	const x = (at: number, value: number) => scale.at(Math.min(position(at, value), last));
 	const metrics = barMetrics(categories.length, 1);
-	const rowHeight = labelRow(spec, metrics.row);
+	const zero = scale.at(0);
+	const rule = shared ? `${first.text} ${word}` : word;
+	const marks: Extract<ChartAnnotation, { kind: "reference" }>[] = [{ kind: "reference", value: goal, label: rule }];
+	const ruleInk = valueAxisInk(scale, left, right, marks);
+	const labels = refitValueLabels(spec, column, strong, at => {
+		const target = targets[at];
+		if (!entry.points[at] || !target) return entry.notes[at] ? Math.min(ruleInk, left + 4) : ruleInk;
+		return Math.min(ruleInk, zero, target.upper === undefined ? Infinity : x(at, target.value));
+	});
+	const rowHeight = fittedLabelRow(labels, metrics.row);
 	const { bar } = metrics;
 	const estimates = estimatedPoints(entry);
 	const top = 16;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, shared ? entry : { ...entry, dim: "percent", unit: "" }, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
-	const rule = shared ? `${first.text} ${word}` : word;
-	parts.push(referenceLines([{ kind: "reference", value: goal, label: rule }], scale, left, right, top, bottom));
+	parts.push(referenceLines(marks, scale, left, right, top, bottom));
 	const emphasized = entry.points.some(point => point?.emphasis);
 	categories.forEach((_, at) => {
 		const middle = tops[at]! + rowHeight / 2;
@@ -1936,7 +2095,6 @@ function drawBullet(spec: ChartSpec): Layer {
 			if (note) parts.push(noteText(left + 4, middle, clip(note, 40)));
 			return;
 		}
-		const zero = scale.at(0);
 		const scaleOf = target.upper ?? target.value;
 		parts.push(rect(zero, y, x(at, scaleOf) - zero, bar, "border", TRACK_OPACITY));
 		if (target.upper !== undefined)
@@ -1999,7 +2157,12 @@ function drawBullet(spec: ChartSpec): Layer {
 				anchor: "end",
 			}),
 		);
-	return { height: bottom + 20, body: parts.join(""), legend: legend.length > 1 ? legend : [] };
+	return {
+		height: bottom + 20,
+		body: parts.join(""),
+		legend: legend.length > 1 ? legend : [],
+		labelWidth: column.width,
+	};
 }
 
 // ── Runs of steps: waterfall and timeline ────────────────────────────────────
@@ -2062,8 +2225,8 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	const strong = strongCategories(spec);
 	strong.add(categories.length);
 	const right = WIDTH - PAD - valueWidth;
-	const labels = valueCategoryLayout(view, strong, right);
-	const left = PAD + labels.width + LABEL_GAP;
+	const column = valueCategoryLayout(view, strong, right);
+	const left = PAD + column.width + LABEL_GAP;
 	const scale = valueScale(
 		[0, ...starts, ...ends, total.point.value, ...references.map(mark => mark.value)],
 		left,
@@ -2072,7 +2235,16 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	);
 	const count = categories.length + 1;
 	const { row, bar: barHeight } = barMetrics(count, 1);
-	const rowHeight = labelRow(view, row);
+	const zero = scale.at(0);
+	const end = scale.at(total.point.value);
+	const rule = valueAxisInk(scale, left, WIDTH - PAD, references);
+	const labels = refitValueLabels(view, column, strong, at => {
+		if (at === categories.length) return Math.min(rule, zero, end);
+		const start = scale.at(starts[at]!);
+		// The connector from the previous row ends at this step's start.
+		return Math.min(rule, at > 0 ? start - 0.5 : start, scale.at(ends[at]!) - 0.5);
+	});
+	const rowHeight = fittedLabelRow(labels, row);
 	const top = references.length ? 16 : 0;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight, view);
 	const barTop = (at: number) => tops[at]! + (rowHeight - barHeight) / 2;
@@ -2118,8 +2290,6 @@ function drawWaterfall(spec: ChartSpec): Layer {
 			);
 	});
 	const y = barTop(categories.length);
-	const zero = scale.at(0);
-	const end = scale.at(total.point.value);
 	parts.push(rect(Math.min(zero, end), y, Math.max(1, Math.abs(end - zero)), barHeight, "muted", 1));
 	// The headroom left under the cap, or the overrun past it, as a span of the total's row.
 	const capX = cap ? scale.at(cap.value) : end;
@@ -2139,7 +2309,7 @@ function drawWaterfall(spec: ChartSpec): Layer {
 			}),
 		);
 	}
-	return { height: bottom + 20, body: parts.join("") };
+	return { height: bottom + 20, body: parts.join(""), labelWidth: column.width };
 }
 
 /** A dotted hairline down from a waterfall step's end at `x`, from `y1` to `y2`. */
@@ -3314,13 +3484,10 @@ function drawChange(spec: ChartSpec): Layer {
 		? Math.min(280, factorWidth + 10 + figureWidth) + 8
 		: Math.max(0, ...points.map(point => measure(factorMove(point.value, style), 10))) + 8;
 	const right = WIDTH - PAD - valueWidth;
-	const labels = valueCategoryLayout(spec, strong, right);
-	const left = PAD + labels.width + LABEL_GAP;
+	const column = valueCategoryLayout(spec, strong, right);
+	const left = PAD + column.width + LABEL_GAP;
 	const metrics = barMetrics(categories.length, series.length);
-	const rowHeight = labelRow(spec, metrics.row);
 	const barHeight = metrics.bar;
-	const tops = rowTops(spec, top, rowHeight);
-	const gridBottom = tops.at(-1)!;
 
 	// Where a factor lands, and the ticks: percents on nice linear steps through 0%; on the log axis 1× always,
 	// the ends and whole decades between wherever their labels stay clear of the rest.
@@ -3345,6 +3512,18 @@ function drawChange(spec: ChartSpec): Layer {
 		for (const log of logs)
 			ticks.set(10 ** log, log === 0 ? "1×" : `${compactFactor(10 ** Math.abs(log))}× ${log < 0 ? "less" : "more"}`);
 	}
+	const zero = x(1);
+	const labels = refitValueLabels(spec, column, strong, at => {
+		let ink = zero - 0.75;
+		for (const entry of series) {
+			const point = entry.points[at];
+			if (point) ink = Math.min(ink, x(point.value));
+		}
+		return ink;
+	});
+	const rowHeight = fittedLabelRow(labels, metrics.row);
+	const tops = rowTops(spec, top, rowHeight);
+	const gridBottom = tops.at(-1)!;
 	parts.push(
 		drawHorizontalAxis(
 			Array.from(ticks, ([tick, label]) => ({ x: x(tick), label, baseline: tick === 1 })),
@@ -3405,13 +3584,14 @@ function drawChange(spec: ChartSpec): Layer {
 			);
 		}
 	});
-	parts.push(line(x(1), top - 2, x(1), gridBottom + 2, "muted", 1.5));
+	parts.push(line(zero, top - 2, zero, gridBottom + 2, "muted", 1.5));
 	const versus = `change vs ${spec.baseline ?? "baseline"}`;
 	return {
 		height: gridBottom + 20,
 		body: parts.join(""),
 		legend: single ? [] : series.map((entry, at) => ({ name: entry.name, color: SERIES[at % SERIES.length]! })),
 		notes: style === "percent" ? [versus] : [versus, "log scale"],
+		labelWidth: column.width,
 	};
 }
 
@@ -3655,18 +3835,27 @@ function drawButterfly(spec: ChartSpec): Layer {
 	const figures = sides.map(entry => categories.map((_, at) => pointText(entry, at)));
 	const widest = (labels: readonly string[]) => Math.max(0, ...labels.map(label => measure(label, TICK_SIZE)));
 	const netWidth = Math.max(measure("net", TICK_SIZE), widest(nets.map(netText)) * SEMIBOLD_WIDTH) + 12;
-	const left = PAD + labelColumnWidth(spec) + 10 + widest(figures[0]!) + 8;
+	const strong = strongCategories(spec);
+	const column = categoryLayout(spec, strong);
+	const left = PAD + column.width + LABEL_GAP + widest(figures[0]!) + 8;
 	const right = WIDTH - PAD - netWidth - widest(figures[1]!) - 8;
 	const spine = (left + right) / 2;
 	const reach = Math.max(...sides.flatMap(entry => entry.points.map(size)), 1);
 	const span = (value: number) => (Math.abs(value) / reach) * (right - spine);
+	const labels = refitValueLabels(spec, column, strong, at => {
+		const point = loss.points[at];
+		if (!point) return spine - 0.625;
+		const x = spine - Math.max(MIN_BAR, span(point.value));
+		const figure = figures[0]![at]!;
+		return figure ? x - 6 - measure(figure, TICK_SIZE * (point.emphasis ? SEMIBOLD_WIDTH : 1)) : x;
+	});
 	const { row, bar: barHeight } = barMetrics(categories.length, 1);
-	const rowHeight = labelRow(spec, row);
+	const rowHeight = fittedLabelRow(labels, row);
 	const top = 18;
 	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	const estimates = sides.map(estimatedPoints);
 
-	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
+	parts.push(categoryLabels(spec, tops, rowHeight, strong, labels));
 	parts.push(text(spine - 8, 6, clip(loss.name, 24), { size: TICK_SIZE, fill: "muted", anchor: "end" }));
 	parts.push(text(spine + 8, 6, clip(gain.name, 24), { size: TICK_SIZE, fill: "muted" }));
 	parts.push(text(WIDTH - PAD, 6, "net", { size: TICK_SIZE, fill: "muted", anchor: "end" }));
@@ -3709,7 +3898,7 @@ function drawButterfly(spec: ChartSpec): Layer {
 		);
 	});
 	parts.push(line(spine, top - 4, spine, bottom + 4, "fg", 1.25, 0.6));
-	return { height: bottom + 8, body: parts.join("") };
+	return { height: bottom + 8, body: parts.join(""), labelWidth: column.width };
 }
 
 // ── Two conditions, metric by metric ────────────────────────────────────────
@@ -4785,6 +4974,19 @@ function drawHorizontalAxis(ticks: HorizontalTick[], top: number, bottom: number
 	return parts.join("");
 }
 
+/** Each row's first group reference rule, including the stroke, or infinity if none crosses it. */
+function groupReferenceInk(spec: ChartSpec, entry: ChartSeries, xOf: (point: ChartPoint) => number): number[] {
+	const ink = spec.categories.map(() => Infinity);
+	for (const index of spec.reference ?? []) {
+		const point = entry.points[index];
+		if (!point) continue;
+		const [first, last] = groupSpan(spec, index);
+		const x = xOf(point) - 0.5;
+		for (let at = first; at <= last; at++) ink[at] = Math.min(ink[at]!, x);
+	}
+	return ink;
+}
+
 /** A bar from `zero` to `end` crossing a broken axis: both segments, the gap between them marked. */
 function cutBar(cut: Cut, zero: number, end: number, y: number, height: number, fill: string, opacity: number): string {
 	return [
@@ -4924,30 +5126,29 @@ function labelLines(names: readonly string[], wrap: boolean): string[][] {
  * that balances the lines best, the second clipped if still too long. A
  * name with no such break clips on one line.
  * Category names ({@link labelLines}) and column headings
- * ({@link wrapHeader}) wrap through it. With `fitWords`, split only at spaces
- * and use the provided fitter for an overlong token or line.
+ * ({@link wrapHeader}) wrap through it. A custom `fit` can keep the ends of an
+ * overlong token, and `wordsOnly` restricts the break to a space.
  */
-function wrapLabel(name: string, width: number, size: number, fitWords?: typeof fitText): string[] {
-	const fit = fitWords ?? fitText;
+function wrapLabel(name: string, width: number, size: number, fit = fitText, wordsOnly = fit !== fitText): string[] {
 	let best: { lines: string[]; cost: number } | undefined;
 	let aside: { lines: string[]; cost: number } | undefined;
 	for (let at = 1; at < name.length; at++) {
 		const [before, after] = [name[at - 1]!, name[at]!];
 		const space = before === " ";
 		if (!space) {
-			if (fitWords) continue;
+			if (wordsOnly) continue;
 			const camel = /[a-z]/.test(before) && /[A-Z]/.test(after);
 			if (!camel && !"/._-,:+".includes(before) && after !== "(") continue;
 		}
 		const first = name.slice(0, at).trimEnd();
 		const second = name.slice(at).trimStart();
 		const firstWidth = measure(first, size);
-		if (!first || !second || (firstWidth > width && (!fitWords || first.includes(" ")))) continue;
+		if (!first || !second || (firstWidth > width && (!wordsOnly || first.includes(" ")))) continue;
 		// The longer line sets the cost (a first line filled as far as it goes where the rest overflows anyway);
 		// a break inside an identifier costs a little, so words part at spaces where they can.
 		const secondWidth = measure(second, size);
 		const cost = Math.max(firstWidth, secondWidth) + (space ? 0 : 8);
-		if (second.startsWith("(") && secondWidth <= width && (!aside || cost < aside.cost))
+		if (firstWidth <= width && second.startsWith("(") && secondWidth <= width && (!aside || cost < aside.cost))
 			aside = { lines: [first, second], cost };
 		if (!best || cost < best.cost)
 			best = { lines: [firstWidth <= width ? first : fit(first, width, size), fit(second, width, size)], cost };
@@ -4966,6 +5167,11 @@ function labelRow(spec: ChartSpec, row: number): number {
 	return row < WRAP_ROW && categoryLines(spec).some(lines => lines.length > 1) ? WRAP_ROW : row;
 }
 
+/** Row height after the names of a horizontal value plot have been fitted to its marks. */
+function fittedLabelRow(layout: CategoryLayout, row: number): number {
+	return row < WRAP_ROW && layout.lines.some(lines => lines.length > 1) ? WRAP_ROW : row;
+}
+
 /** A label's lines from `x`, centred on `y` as a block: one at {@link LABEL_SIZE}, two at {@link WRAP_SIZE}. */
 function labelText(x: number, y: number, lines: readonly string[], style: TextStyle): string {
 	if (lines.length === 1) return text(x, y, lines[0]!, style);
@@ -4977,7 +5183,7 @@ function labelText(x: number, y: number, lines: readonly string[], style: TextSt
 /**
  * Category names down the label column, centred on their rows from `tops`;
  * a group's name once, semibold, beside its first member. Long names wrap
- * where {@link labelRow} can make room, then clip to the column's width.
+ * where the row can make room, then clip to the space allowed by the layout.
  */
 function categoryLabels(
 	spec: ChartSpec,
@@ -4988,7 +5194,7 @@ function categoryLabels(
 ): string {
 	const middle = (at: number) => tops[at]! + rowHeight / 2;
 	const { groups, status } = spec;
-	const { lines, heads, badges, memberOffset } = layout;
+	const { lines, heads, badges, memberOffset, compact } = layout;
 	const matrix = matrixDots(spec, middle, layout.width);
 	const badge = (x: number, at: number) => {
 		const state = status?.[at];
@@ -5002,6 +5208,7 @@ function categoryLabels(
 					(name, at) =>
 						badge(PAD, at) +
 						labelText(PAD + badges, middle(at), name, {
+							size: compact?.has(at) ? WRAP_SIZE : undefined,
 							fill: "fg",
 							weight: strong.has(at) ? 600 : undefined,
 						}),
@@ -5017,6 +5224,7 @@ function categoryLabels(
 			parts.push(
 				badge(memberX, at) +
 					labelText(memberX + badges, middle(at), lines[at]!, {
+						size: compact?.has(at) ? WRAP_SIZE : undefined,
 						fill: "fg",
 						weight: strong.has(at) ? 600 : undefined,
 					}),
@@ -5148,6 +5356,8 @@ interface CategoryLayout {
 	readonly heads: readonly (readonly string[])[];
 	readonly badges: number;
 	readonly memberOffset: number;
+	/** Single-line names that can stay whole at {@link WRAP_SIZE}. */
+	readonly compact?: ReadonlySet<number>;
 }
 
 /** Fit the group and member names before sizing the label column, so neither can crowd out the plot. */
@@ -5221,6 +5431,54 @@ function valueCategoryLayout(
 	leftRoom = 0,
 ): CategoryLayout {
 	return categoryLayout(spec, strong, right - PAD - LABEL_GAP - leftRoom - MIN_VALUE_PLOT);
+}
+
+/**
+ * Fit the original row names against the first ink in each row, after the value scale is fixed.
+ * Group heads and badges keep their column offsets; a matrix closes the column and prevents overhang.
+ */
+function refitValueLabels(
+	spec: ChartSpec,
+	column: CategoryLayout,
+	strong: ReadonlySet<number>,
+	ink: (at: number) => number,
+): CategoryLayout {
+	if (spec.matrix?.length) return column;
+	const names = spec.groups?.flatMap(group => group.members) ?? spec.categories;
+	const x = PAD + column.memberOffset + column.badges;
+	const wrap = spec.categories.length <= MAX_WRAP_ROWS;
+	let compact: Set<number> | undefined;
+	const lines = names.map((name, at) => {
+		// Coordinates in the SVG are rounded to tenths; leave enough room for both rounded edges.
+		const width = Math.min(WIDTH - PAD, ink(at) - LABEL_GAP) - x - 0.1;
+		if (width <= 0) return [""];
+		const weight = strong.has(at) ? SEMIBOLD_WIDTH : 1;
+		const whole = measure(name, weight);
+		if (whole * LABEL_SIZE <= width) return [name];
+
+		// A name a little too wide can stay on one line at the same size as wrapped names.
+		if (whole * WRAP_SIZE <= width) {
+			(compact ??= new Set()).add(at);
+			return [name];
+		}
+		if (wrap) {
+			const wrapped = wrapLabel(name, width, WRAP_SIZE * weight, fitRowName, false);
+			if (wrapped.length > 1 && wrapped.every(Boolean)) return wrapped;
+		}
+		return [fitRowName(name, width, LABEL_SIZE * weight)];
+	});
+	return { ...column, lines, compact };
+}
+
+/** Keep the distinguishing end of a path or identifier, but elide prose at its end. */
+function fitRowName(name: string, width: number, size: number): string {
+	const fitted = fitCategoryText(name, width, size);
+	if (fitted === name || !/[/_.:-]/.test(name) || /\s/.test(name)) return fitted;
+	for (let chars = fitted.length; chars >= 7; chars--) {
+		const both = clipMiddle(name, chars);
+		if (measure(both, size) <= width) return both;
+	}
+	return fitted;
 }
 
 /** Fit a label, omitting it if its column cannot even fit an ellipsis. */
