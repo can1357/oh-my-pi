@@ -33,7 +33,7 @@ interface Seen {
 async function run(
 	grounding: WebSearchGrounding,
 	model: { provider: string; id: string; api: Api; baseUrl: string },
-	reply: unknown | (() => Response),
+	reply: unknown | ((init?: RequestInit) => Response),
 	overrides: Partial<SearchParams> = {},
 ) {
 	const authStorage = createInMemoryAuthStorage();
@@ -45,7 +45,7 @@ async function run(
 		seen.url = String(input);
 		seen.headers = new Headers(init?.headers);
 		seen.body = JSON.parse(String(init?.body));
-		return typeof reply === "function" ? (reply as () => Response)() : Response.json(reply);
+		return typeof reply === "function" ? (reply as (init?: RequestInit) => Response)(init) : Response.json(reply);
 	};
 	const provider = await getGroundedSearchProvider(grounding);
 	const selected = buildModel({
@@ -183,6 +183,45 @@ describe("MiniMax Token Plan search grounding", () => {
 			expect(result.content[0]?.text).toBe("No results from MiniMax matched `site:bun.sh`.");
 			expect(result.details.error).toBeUndefined();
 			expect(result.details.response.sources).toEqual([]);
+		} finally {
+			resetSettingsForTest();
+		}
+	});
+
+	it("reports a hard timeout during the body read as a timeout, not invalid JSON", async () => {
+		const stalled = (init?: RequestInit) => {
+			const signal = init?.signal;
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode('{"organic":['));
+					signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+				},
+			});
+			return new Response(body, { headers: { "content-type": "application/json" } });
+		};
+		const { error } = await run("minimax", model, stalled, { timeoutMs: 50 });
+		expect(error).toMatchObject({ name: "TimeoutError" });
+	});
+
+	it("reports a zero-hit search as no results, not as missing hosted search support", async () => {
+		const settings = await Settings.init({ inMemory: true });
+		try {
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (_input: unknown) =>
+				Response.json({ organic: [], base_resp: { status_code: 0 } })) as typeof fetch);
+			const authStorage = createInMemoryAuthStorage();
+			storages.push(authStorage);
+			authStorage.keys.setRuntime("minimax-code", KEY);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+			const result = await runSearchQuery(
+				{ query: "bun runtime" },
+				{
+					authStorage,
+					modelRegistry,
+					sessionModel: modelRegistry.find("minimax-code", "MiniMax-M4"),
+					settings: Settings.isolated({ "models.offline": true }),
+				},
+			);
+			expect(result.details.error).toBe("MiniMax search returned no results");
 		} finally {
 			resetSettingsForTest();
 		}

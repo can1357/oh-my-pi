@@ -71,6 +71,8 @@ export function parseMiniMaxSearch(payload: unknown, limit: number, parsed?: Str
 			...(publishedDate ? { publishedDate } : {}),
 		});
 	}
+	// A zero-hit search is "no results", not a model that lacks hosted search.
+	if (sources.length === 0) throw new SearchProviderError("minimax", "MiniMax search returned no results", 204);
 	const scope = parsed && scopeConstraints(parsed);
 	const ranked = scope
 		? [...sources.filter(scope.matches), ...sources.filter(source => !scope.matches(source))]
@@ -118,11 +120,12 @@ export async function searchMiniMax(params: SearchParams): Promise<SearchRespons
 					new SearchProviderError("minimax", `MiniMax search error (HTTP ${response.status})`, response.status)
 				);
 			}
+			// Read outside the parse guard so a timeout or abort mid-body surfaces as itself.
+			const raw = await readLimitedText(response, "minimax", MAX_RESPONSE_BYTES);
 			let payload: unknown;
 			try {
-				payload = JSON.parse(await readLimitedText(response, "minimax", MAX_RESPONSE_BYTES));
-			} catch (error) {
-				if (error instanceof SearchProviderError) throw error;
+				payload = JSON.parse(raw);
+			} catch {
 				throw new SearchProviderError("minimax", "MiniMax search returned invalid JSON", 502);
 			}
 			return parseMiniMaxSearch(payload, limit, parsed);
