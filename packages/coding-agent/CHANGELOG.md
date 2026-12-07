@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed Cursor native edit writes failing when targeting internal URLs such as `local://` ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the composer bar in Tern changing shape when the session finishes loading: the model chip shows its chevron from the first frame, the thinking-effort ring no longer sweeps in a second time, and the context meter no longer empties and refills
 - Fixed clicks on the Tern composer bar (model, context, thinking effort) being ignored while the session loads; they now take effect once it is ready
 - Fixed SmolLM word completion dropping all suggestions when its worker stops; n-gram suggestions continue while SmolLM waits to retry ([#22091](https://github.com/can1357/oh-my-pi/issues/22091))
