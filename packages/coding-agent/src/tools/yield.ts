@@ -16,9 +16,11 @@ import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tr
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
 
 const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure as {"error":"message"}.';
@@ -491,10 +493,41 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	async execute(
 		_toolCallId: string,
 		params: unknown,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<YieldDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<YieldDetails>> {
+		signal?.throwIfAborted();
+		const result = this.#submit(params);
+		const { status, type, complete } = result.details;
+		const owner = this.#session.getAgentSession?.();
+		const forcedFinalYield = owner && isLocalAgentSession(owner) && owner.forcedFinalYield;
+		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
+			// Returning this result can synchronously abort the batch in afterToolCall.
+			const earlier = earlierCalls(context, signal, everyCall);
+			if (earlier) {
+				const batch = this.#workPoolBatchKey;
+				try {
+					await earlier;
+					signal?.throwIfAborted();
+				} catch (error) {
+					// The reserved item was never delivered; a kept-alive worker can retry it.
+					if (batch && batch === this.#workPoolBatchKey && Array.isArray(type)) {
+						this.#submittedWorkPoolItems.delete(type[0]);
+					}
+					throw error;
+				}
+			}
+		}
+		// A cancelled submission never breaks a streak of rejected attempts. An error
+		// report or data-less finalize ends the empty streak, but did not validate data.
+		this.#emptyResultFailures = 0;
+		if (status === "success" && result.details.data !== undefined) this.#schemaValidationFailures = 0;
+		if (status === "success" && Array.isArray(type)) this.#hasIncrementalSections = true;
+		return result;
+	}
+
+	#submit(params: unknown): AgentToolResult<YieldDetails> & { details: YieldDetails } {
 		if (!isRecord(params)) throw new Error("yield arguments must be an object");
 		const raw = params;
 		const workPoolItems = this.#workPoolItems();
@@ -550,10 +583,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			!isIncremental &&
 			this.#hasIncrementalSections;
 		if (errorMessage === undefined && data === undefined && !finalizesSections) {
-			this.#emptyResultFailures++;
-			if (this.#emptyResultFailures > MAX_EMPTY_RESULT_RETRIES) {
-				const attemptCount = this.#emptyResultFailures;
-				this.#emptyResultFailures = 0;
+			if (this.#emptyResultFailures >= MAX_EMPTY_RESULT_RETRIES) {
+				const attemptCount = this.#emptyResultFailures + 1;
 				const error = `yield result stayed empty after ${attemptCount} consecutive attempt(s); aborting child instead of retrying forever. ${YIELD_FORMAT_HINT}`;
 				return {
 					content: [{ type: "text", text: `Task aborted: ${error}` }],
@@ -565,6 +596,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					},
 				};
 			}
+			this.#emptyResultFailures++;
 			const remaining = MAX_EMPTY_RESULT_RETRIES - this.#emptyResultFailures;
 			const reason = isIncremental
 				? `Section ${formatYieldLabels(yieldType as string[])} carries no \`data\`.`
@@ -641,8 +673,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				}
 			}
 			if (sectionFailure && !sectionFailure.success) {
-				this.#schemaValidationFailures++;
-				if (this.#schemaValidationFailures <= MAX_SCHEMA_RETRIES) {
+				if (this.#schemaValidationFailures < MAX_SCHEMA_RETRIES) {
+					this.#schemaValidationFailures++;
 					const remaining = MAX_SCHEMA_RETRIES - this.#schemaValidationFailures;
 					const retryHint =
 						remaining > 0
@@ -677,20 +709,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						`${scope} does not match schema: ${formatAllValidationIssues(sectionFailure.issues)}.${jsonStringHint}${elementsHint}${retryHint}`,
 					);
 				}
-				// Budget exhausted: capture the count for the message, accept, and
-				// reset so the next independent submission starts fresh.
-				schemaValidationFailureCount = this.#schemaValidationFailures;
-				this.#schemaValidationFailures = 0;
+				schemaValidationFailureCount = this.#schemaValidationFailures + 1;
 				schemaValidationOverridden = true;
-			} else {
-				// Schema-valid submission: the documented budget is consecutive,
-				// so a success resets it for the next independent section.
-				this.#schemaValidationFailures = 0;
 			}
 		}
 
-		this.#emptyResultFailures = 0;
-		if (status === "success" && isIncremental) this.#hasIncrementalSections = true;
 		let workPoolComplete = false;
 		let submittedWorkPoolItem: WorkPoolYieldItem | undefined;
 		let remainingWorkPoolItems: readonly WorkPoolYieldItem[] = [];
