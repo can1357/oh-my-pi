@@ -53,6 +53,8 @@ describe("approval navigation with a draft", () => {
 			dialog.press(DOWN);
 			dialog.press(ENTER);
 			expect(dialog.answers).toEqual([{ kind: "once" }]);
+			// Only the plain key reached the draft; the arrows and Enter did not.
+			expect(forwarded.map(key => key.id)).toEqual(["a"]);
 		} finally {
 			dialog.dispose();
 		}
@@ -77,6 +79,51 @@ describe("approval navigation with a draft", () => {
 			// The composer receives the submit key (and steers); the dialog stays open.
 			expect(forwarded.map(key => key.id)).toEqual(["b", "enter"]);
 			expect(dialog.answers).toEqual([]);
+		} finally {
+			dialog.dispose();
+		}
+	});
+
+	it("keeps strict mode's arrows inside the draft", () => {
+		let now = 1_700_000_000_000;
+		const forwarded: KeyEvent[] = [];
+		const hasDraft = signal(true);
+		const dialog = mount({
+			strictKeys: true,
+			now: () => now,
+			draft: { hasDraft, handleInput: key => void forwarded.push(key), handlePaste: () => {} },
+		});
+		now += 10_000;
+		try {
+			dialog.press(DOWN);
+			dialog.press(UP);
+			dialog.press(ENTER);
+			// Strict leaves every key but the approve/cancel keys to the draft.
+			expect(forwarded.map(key => key.id)).toEqual(["down", "up"]);
+			expect(dialog.answers).toEqual([]);
+		} finally {
+			dialog.dispose();
+		}
+	});
+
+	it("starts a new draft unnavigated after a pre-draft arrow", () => {
+		let now = 1_700_000_000_000;
+		const forwarded: KeyEvent[] = [];
+		const hasDraft = signal(false);
+		const dialog = mount({
+			now: () => now,
+			draft: { hasDraft, handleInput: key => void forwarded.push(key), handlePaste: () => {} },
+		});
+		now += 10_000;
+		try {
+			// No draft yet: the arrow only moves the highlight.
+			dialog.press(UP);
+			hasDraft.set(true);
+			// A fresh draft ignores the earlier navigation: Enter steers, not approves.
+			dialog.press("x");
+			dialog.press(ENTER);
+			expect(dialog.answers).toEqual([]);
+			expect(forwarded.map(key => key.id)).toEqual(["x", "enter"]);
 		} finally {
 			dialog.dispose();
 		}
