@@ -666,22 +666,6 @@ export function isCdpWebSocketUrl(cdpUrl: string): boolean {
 	return /^wss?:\/\//i.test(cdpUrl);
 }
 
-/**
- * The pages of a CDP browser reached through its browser websocket, which has no `/json` listing: CDP's
- * `Target.getTargets` over a session on the browser target, filtered as {@link cdpTargets} filters a `/json` list.
- */
-export async function listBrowserTargets(browser: Browser): Promise<CdpTarget[]> {
-	const session = await browser.target().createCDPSession();
-	try {
-		const { targetInfos } = await session.send("Target.getTargets");
-		return cdpTargets(
-			targetInfos.map(info => ({ id: info.targetId, type: info.type, title: info.title, url: info.url })),
-		);
-	} finally {
-		await session.detach().catch(() => {});
-	}
-}
-
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
 	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);

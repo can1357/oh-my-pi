@@ -136,3 +136,24 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("connected mode with a browser websocket", 
 		expect(message).not.toContain("sk-secret-value");
 	}, 30_000);
 });
+
+describe("connected mode waiting on a browser websocket", () => {
+	it("stops waiting when the open is aborted, as while the user has not allowed the connection yet", async () => {
+		// Chrome's built-in remote debugging holds the handshake until the user answers its "Allow remote debugging?" prompt.
+		const held = Promise.withResolvers<Response>();
+		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => held.promise });
+		try {
+			const app = `ws://127.0.0.1:${server.port}/devtools/browser/${crypto.randomUUID()}`;
+			const started = Date.now();
+			const failure = await acquireBrowser(
+				{ kind: "connected", cdpUrl: app },
+				{ cwd: process.cwd(), signal: AbortSignal.timeout(300) },
+			).catch((error: unknown) => error);
+			expect(failure).toBeInstanceOf(Error);
+			expect((failure as Error).message).toContain("aborted");
+			expect(Date.now() - started).toBeLessThan(5_000);
+		} finally {
+			held.resolve(new Response("gone", { status: 404 }));
+		}
+	}, 15_000);
+});

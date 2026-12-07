@@ -313,15 +313,32 @@ export function normalizeConnectedCdpUrl(rawCdpUrl: string): string {
 }
 
 /**
- * Attach to a browser websocket directly: it may serve no HTTP discovery (`/json/version`) to poll or resolve it through,
- * as with Chrome's and Edge's built-in remote debugging. A refused or failed handshake names the endpoint, with any
- * credential-like query parameter (a cloud browser's API key) redacted.
+ * A connected endpoint as tool output shows it: normalized, without userinfo, and with credential-like query
+ * parameters (a hosted browser's API key) redacted.
  */
-async function connectCdpWebSocket(cdpUrl: string): Promise<Browser> {
+export function displayCdpUrl(cdpUrl: string): string {
+	return normalizeConnectedCdpUrl(redactUrlForLog(cdpUrl));
+}
+
+/**
+ * Attach to a browser websocket directly: it may serve no HTTP discovery (`/json/version`) to poll or resolve it through,
+ * as with Chrome's and Edge's built-in remote debugging, whose handshake waits until the user allows the connection.
+ * An abort stops waiting and drops a connection that completes later. A refused or failed handshake names the
+ * endpoint ({@link displayCdpUrl}).
+ */
+async function connectCdpWebSocket(cdpUrl: string, signal?: AbortSignal): Promise<Browser> {
+	const connecting = connectCdp({ browserWSEndpoint: cdpUrl });
 	try {
-		return await connectCdp({ browserWSEndpoint: cdpUrl });
+		return signal ? await untilAborted(signal, () => connecting) : await connecting;
 	} catch (err) {
-		const shown = redactUrlForLog(cdpUrl);
+		if (signal?.aborted) {
+			void connecting.then(
+				browser => browser.disconnect(),
+				() => {},
+			);
+			throw new ToolAbortError("Browser open aborted");
+		}
+		const shown = displayCdpUrl(cdpUrl);
 		const reason = errorMessage(err).replaceAll(cdpUrl, shown);
 		throw new ToolError(`Cannot attach to the CDP browser websocket ${shown}: ${reason}`);
 	}
@@ -495,7 +512,9 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		}
 		case "connected": {
 			const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
-			if (isCdpWebSocketUrl(cdpUrl)) return puppeteerHandle(kind, await connectCdpWebSocket(cdpUrl), { cdpUrl });
+			if (isCdpWebSocketUrl(cdpUrl)) {
+				return puppeteerHandle(kind, await connectCdpWebSocket(cdpUrl, opts.signal), { cdpUrl });
+			}
 			await waitForCdp(cdpUrl, 5_000, opts.signal);
 			return puppeteerHandle(kind, await connectCdp({ browserURL: cdpUrl }), { cdpUrl });
 		}

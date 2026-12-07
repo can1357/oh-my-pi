@@ -10,11 +10,11 @@ import { CmuxUnavailableError } from "./cmux/rpc";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
 import {
 	type CdpTarget,
+	cdpTargets,
 	dedupeRelayTargets,
 	describeCdpTargets,
 	findRelayForTarget,
 	isCdpWebSocketUrl,
-	listBrowserTargets,
 	listCdpTargetEntries,
 	listCdpTargets,
 } from "./attach";
@@ -23,6 +23,7 @@ import {
 	browserKey,
 	type BrowserKind,
 	type BrowserKindTag,
+	displayCdpUrl,
 	holdBrowser,
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
@@ -888,7 +889,7 @@ async function listTargets(
 			const targets = await untilAborted(listSignal, () => listCdpTargets(cdpUrl, listSignal));
 			details.value = targets;
 			return toolResult(details)
-				.text(describeCdpTargets(targets, `Pages at ${cdpUrl}`))
+				.text(describeCdpTargets(targets, `Pages at ${displayCdpUrl(cdpUrl)}`))
 				.done();
 		}
 		const browser = await untilAborted(listSignal, () =>
@@ -903,9 +904,14 @@ async function listTargets(
 					listRelayPages(kind.cdpUrl, boundRelayUrl(params, session, kind), listSignal),
 				));
 			} else if (kind.kind === "connected" && "browser" in browser) {
-				// A browser websocket serves no `/json` list: ask the browser itself.
-				targets = await untilAborted(listSignal, () => listBrowserTargets(browser.browser));
-				text = describeCdpTargets(targets, `Pages at ${redactUrlForLog(kind.cdpUrl)}`);
+				// A browser websocket serves no `/json` list: ask the browser over omp's own connection.
+				const { targetInfos } = await untilAborted(listSignal, () =>
+					browserConnection(browser.browser).send("Target.getTargets"),
+				);
+				targets = cdpTargets(
+					targetInfos.map(info => ({ id: info.targetId, type: info.type, title: info.title, url: info.url })),
+				);
+				text = describeCdpTargets(targets, `Pages at ${displayCdpUrl(kind.cdpUrl)}`);
 			} else if ("tern" in browser) {
 				const blocks = await listTernBlocks(browser.tern, { timeoutMs, signal: listSignal });
 				const taken = ternBlocksTaken();
@@ -1172,7 +1178,7 @@ function describeBrowser(tab: TabSession): string {
 		case "spawned":
 			return `spawned ${handle.kind.path} (pid ${handle.pid ?? "?"})`;
 		case "connected":
-			return `connected ${redactUrlForLog(handle.cdpUrl ?? handle.kind.cdpUrl)}`;
+			return `connected ${displayCdpUrl(handle.cdpUrl ?? handle.kind.cdpUrl)}`;
 		case "relay":
 			return `relay ${handle.cdpUrl ?? handle.kind.cdpUrl}`;
 	}
@@ -1216,7 +1222,7 @@ function describeKind(kind: BrowserKind): string {
 		case "spawned":
 			return `spawned:${kind.path}`;
 		case "connected":
-			return `connected:${redactUrlForLog(kind.cdpUrl)}`;
+			return `connected:${displayCdpUrl(kind.cdpUrl)}`;
 		case "relay":
 			return browserKey(kind);
 		case "cmux":
