@@ -6,6 +6,7 @@ import {
 	arkToWireSchema,
 	dereferenceJsonSchema,
 	enforceStrictSchema,
+	findStrictToolSchemaViolation,
 	isJsonSchemaValueValid,
 	isValidJsonSchema,
 	sanitizeSchemaForOpenAIResponses,
@@ -737,5 +738,16 @@ describe("adaptSchemaForStrict — unrepresentable open branches fall back to no
 		expect(
 			adaptSchemaForStrict(sanitizeSchemaForOpenAIResponses(schema, { repairArrayItems: true }), true).strict,
 		).toBe(true);
+	});
+
+	it("rejects non-finite numbers in number-typed enum constraints", () => {
+		const schema = strictObject({
+			ratio: { type: "number", enum: [1, Number.NaN, Number.POSITIVE_INFINITY] },
+		});
+		expect(findStrictToolSchemaViolation(schema)).not.toBeNull();
+		const finiteSchema = strictObject({
+			ratio: { type: "number", enum: [1, 2.5] },
+		});
+		expect(findStrictToolSchemaViolation(finiteSchema)).toBeNull();
 	});
 });

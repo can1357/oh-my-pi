@@ -227,8 +227,10 @@ export class AnthropicInbandScanner implements InbandScanner {
 	#consumeInvoke(final: boolean, events: InbandScanEvent[]): boolean {
 		const tagStart = this.#buffer.indexOf("<");
 		if (tagStart === -1) {
-			if (final) this.#resetCall(this.#returnState);
-			else {
+			if (final) {
+				this.#resetCall(this.#returnState);
+				this.#buffer = "";
+			} else {
 				this.#rawBlock += this.#buffer;
 				this.#buffer = "";
 			}
