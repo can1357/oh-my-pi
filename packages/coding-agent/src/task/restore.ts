@@ -8,11 +8,12 @@
  * a second crash; older interrupted work is not restarted.
  * Every persisted subagent transcript under the session ({@link collectSubSessions})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
- * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
- * more monitored turn as a background job of its parent: the lifecycle reviver
- * rebuilds it from its transcript, {@link runSubagentFollowUpTurn} goes on with the
- * cut-off turn and drives it to `yield` (then through the steps a stepped run had not
- * sent yet), and the parent receives the result as the
+ * tombstone), did not already deliver a terminal result for that run
+ * ({@link completedRunCutoffs}) and can be revived (a `session_init` contract, not
+ * isolated) runs one more monitored turn as a background job of its parent: the
+ * lifecycle reviver rebuilds it from its transcript, {@link runSubagentFollowUpTurn}
+ * goes on with the cut-off turn and drives it to `yield` (then through the steps a
+ * stepped run had not sent yet), and the parent receives the result as the
  * ordinary `async-result` of a job with the subagent's id, the id its first run's
  * job had, so a parent waiting on that job finds it again. A parent whose own
  * restored turn was cut off in the `task` call that spawned such subagents does not
@@ -28,6 +29,7 @@ import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import {
 	type ContinuingSubagents,
 	hasRestorableTurn,
@@ -128,6 +130,81 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 }
 
 /**
+ * Statuses a delivered `async-result` can carry when the run ended. `cancelled`
+ * is absent because a cancelled job never delivers one: `AsyncJobManager` sets
+ * its result text and returns, and the failure path enqueues only when the
+ * status is not `cancelled`. No journal holds it.
+ */
+const TERMINAL_JOB_STATUSES: Readonly<Record<string, true>> = { completed: true, failed: true };
+
+function jobStatusOf(job: unknown): { agentId?: string; terminal: boolean } | undefined {
+	if (typeof job !== "object" || job === null) return undefined;
+	const record = job as { agentId?: unknown; jobId?: unknown; status?: unknown; type?: unknown };
+	// Only a task job's id names a subagent transcript. A background bash job's id
+	// is minted by the same manager, so a collision would otherwise read as a cutoff.
+	if (record.type !== "task") return undefined;
+	const agentId =
+		typeof record.agentId === "string" ? record.agentId : typeof record.jobId === "string" ? record.jobId : undefined;
+	if (agentId === undefined) return undefined;
+	return { agentId, terminal: typeof record.status === "string" && TERMINAL_JOB_STATUSES[record.status] === true };
+}
+
+/**
+ * When each subagent's run last ended, from the parent journal's `async-result`
+ * deliveries: a delivered `completed` or `failed` result is the parent's own
+ * record that the run ended, written after the child's last transcript entry.
+ *
+ * A child whose process died without recording an exit (a reboot, a SIGKILL, a
+ * power loss) leaves a transcript that still ends mid-turn, so
+ * {@link hasRestorableTurn} reads it as interrupted. A clean dispose is not that
+ * case: parking a kept-alive subagent disposes it in `AgentLifecycleManager.park`,
+ * which appends a `session_exit` of kind `normal`, and `hasRestorableTurn`
+ * refuses that.
+ * The parent's delivery is the only record that such a run ended. A child that
+ * woke again afterward has a newer transcript entry, and {@link findRevivals}
+ * keeps restoring it.
+ *
+ * A journal written before deliveries carried `status` and `agentId` cannot prove
+ * a run ended, so such an entry is not a cutoff: a finished child from that era
+ * still restores, the way it did before this check existed.
+ */
+function completedRunCutoffs(entries: readonly SessionEntry[]): Map<string, number> {
+	const cutoffs = new Map<string, number>();
+	for (const entry of entries) {
+		if (entry.type !== "custom_message" || entry.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
+		const jobs = (entry.details as { jobs?: unknown } | undefined)?.jobs;
+		if (!Array.isArray(jobs)) continue;
+		const at = Date.parse(entry.timestamp);
+		if (!Number.isFinite(at)) continue;
+		for (const job of jobs) {
+			const status = jobStatusOf(job);
+			if (!status?.terminal || status.agentId === undefined) continue;
+			const previous = cutoffs.get(status.agentId);
+			if (previous === undefined || at > previous) cutoffs.set(status.agentId, at);
+		}
+	}
+	return cutoffs;
+}
+
+/** Timestamp of a transcript's last entry, in ms, or undefined when it has none. */
+function lastEntryAt(entries: readonly SessionEntry[]): number | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const at = Date.parse(entries[index]!.timestamp);
+		if (Number.isFinite(at)) return at;
+	}
+	return undefined;
+}
+
+/**
+ * Whether a subagent transcript's run ended before `cutoff`: the parent delivered
+ * the job's terminal result and the child wrote nothing after it.
+ */
+function runEndedBefore(lastAt: number | undefined, cutoff: number | undefined): boolean {
+	if (cutoff === undefined) return false;
+	return lastAt === undefined || lastAt <= cutoff;
+}
+
+/**
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
  */
@@ -144,6 +221,17 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
 	});
+	const mainEntries = session.sessionManager.getEntries();
+	const cutoffsByJournal = new Map<string, Map<string, number>>();
+	const cutoffsOf = (key: string | null): Map<string, number> => {
+		const journal = key ?? "";
+		let cutoffs = cutoffsByJournal.get(journal);
+		if (!cutoffs) {
+			cutoffs = completedRunCutoffs(key === null ? mainEntries : (subSessions[key]?.entries ?? []));
+			cutoffsByJournal.set(journal, cutoffs);
+		}
+		return cutoffs;
+	};
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);
 	const revivals: Revival[] = [];
@@ -155,6 +243,10 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			continue;
 		}
 		const id = sub.agentId;
+		if (runEndedBefore(lastEntryAt(sub.entries), cutoffsOf(sub.parent).get(id))) {
+			logger.debug("Subagent run already ended; not restored", { id });
+			continue;
+		}
 		const ref = registry.get(id);
 		const init = extractSessionInit(sub.entries);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
