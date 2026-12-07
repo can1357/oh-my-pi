@@ -769,6 +769,27 @@ describe("single-string-field coercion", () => {
 	});
 });
 
+describe("Missing-argument errors", () => {
+	it("lists every parameter with its requirement when a call misses a required argument", () => {
+		const message = errorOf(() =>
+			run(open({ path: str, old_string: str, replace_all: bool }, ["path", "old_string"]), {
+				file_path: "a.ts",
+				old_string: "x",
+			}),
+		);
+		expect(message).toContain("Expected parameters: path (required), old_string (required), replace_all (optional)");
+	});
+
+	it("leaves unlisted parameters unlabelled when a composed keyword can require them", () => {
+		const schema = { ...open({ path: str, content: str }, ["path"]), anyOf: [{ required: ["content"] }] };
+		expect(errorOf(() => run(schema, { file: "a.ts" }))).toContain("Expected parameters: path (required), content\n");
+	});
+
+	it("adds no parameter list when every argument is present but mistyped", () => {
+		expect(errorOf(() => run(open({ count: num }), { count: { n: 1 } }))).not.toContain("Expected parameters");
+	});
+});
+
 describe("In-band arg spill healing", () => {
 	const todoSchema = type({
 		op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
