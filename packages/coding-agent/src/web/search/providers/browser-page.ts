@@ -24,11 +24,10 @@ export interface BrowserFetchOptions {
 	browser?: BrowserFallbackOptions;
 }
 
-/** `response` as a page; a failed load throws, keeping `cause` (why the load was attempted) when given. */
-function htmlPage(response: ReaderResponse, signal: AbortSignal, cause?: Error): LoadedHtmlPage {
+function htmlPage(response: ReaderResponse, signal: AbortSignal): LoadedHtmlPage {
 	if (response.status === 0) {
 		if (signal.aborted) throw new AbortError(signal);
-		throw cause ? new Error(response.error, { cause }) : new Error(response.error);
+		throw new Error(response.error);
 	}
 	return {
 		html: new TextDecoder().decode(response.body),
@@ -42,9 +41,8 @@ async function browseHtmlPage(
 	options: BrowserFallbackOptions,
 	signal: AbortSignal,
 	timeoutMs = SEARCH_HARD_TIMEOUT_MS,
-	cause?: Error,
 ): Promise<LoadedHtmlPage> {
-	return htmlPage(await browse(url, signal, timeoutMs, options), signal, cause);
+	return htmlPage(await browse(url, signal, timeoutMs, options), signal);
 }
 
 /** Fetch with a fresh browser profile, escalating rejected production responses to the stealth browser. */
@@ -74,11 +72,7 @@ export async function browserFetch(url: string, options: BrowserFetchOptions): P
 	});
 
 	const fallback = !options.fetch && options.browser;
-	// A browser that cannot load the page either keeps the direct request's transport failure (a DNS
-	// lookup that failed) as the cause, so callers can still tell why neither reached the server.
-	if (response.status === 0 && fallback && !signal.aborted) {
-		return browseHtmlPage(url, fallback, signal, timeoutMs, new Error(response.error));
-	}
+	if (response.status === 0 && fallback && !signal.aborted) return browseHtmlPage(url, fallback, signal, timeoutMs);
 	const page = htmlPage(response, signal);
 	const isSuccessful = page.status >= 200 && page.status < 300;
 	if (!fallback || (isSuccessful && !fallback.shouldFallback(page))) return page;

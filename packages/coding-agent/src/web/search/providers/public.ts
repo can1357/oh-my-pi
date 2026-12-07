@@ -165,8 +165,6 @@ export async function searchPublicWeb(
 			"public",
 			`All public engines failed: ${formatSearchProviderFailures(failures)}`,
 			503,
-			// Each engine's own failure, so a caller can tell an offline machine from engines that answered.
-			{ cause: new AggregateError(failures.map(failure => failure.error)) },
 		);
 	}
 

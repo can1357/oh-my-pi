@@ -19,8 +19,6 @@ export class ToolConversationState {
 	repeatReads?: Map<string, { hash: bigint; count: number }>;
 	/** Memoized tree-sitter summaries; `false` marks a file with nothing to summarize. */
 	summaryParses?: LRUCache<string, SummaryResult | false>;
-	/** When a `web_search` call last found every backend unreachable over the network; later calls stop early. */
-	webSearchOfflineAt?: number;
 }
 
 /** The session's conversation state, created on first use. */

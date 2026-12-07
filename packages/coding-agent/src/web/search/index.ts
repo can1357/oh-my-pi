@@ -8,7 +8,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
-import { classifyNetworkCause } from "@oh-my-pi/pi-ai/error";
 import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -21,14 +20,11 @@ import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
-import webSearchOfflinePrompt from "../../prompts/tools/web-search-offline.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
-import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
-import { getToolConversationState, type ToolConversationState } from "../../tools/tool-state";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -156,27 +152,6 @@ const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
  */
 const rateLimitedUntil = new Map<string, number>();
 
-/**
- * How long a session skips web search after a call in which every backend failed to reach the
- * network; the offline notice names the time left, and the first call after it probes again, so a
- * transient outage recovers.
- */
-const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
-
-/**
- * Whether `error` says the request never reached a server because the network under it failed: a
- * DNS lookup or the route to the host. A refused connect does not count: it shows only that one host
- * has no listener (a local SearXNG not started yet). A provider error counts only through the
- * transport failure it keeps as `cause` (one built from an HTTP response means the server answered),
- * an aggregate only when every request it gathers failed that way.
- */
-function isNetworkUnreachable(error: unknown): boolean {
-	if (error instanceof SearchProviderError) return error.cause !== undefined && isNetworkUnreachable(error.cause);
-	if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(isNetworkUnreachable);
-	const kind = classifyNetworkCause(error)?.kind;
-	return kind === "offline" || kind === "unreachable";
-}
-
 function hasRenderableSearchContent(response: SearchResponse): boolean {
 	if (response.answer?.trim()) return true;
 	if (response.sources.length > 0) return true;
@@ -196,11 +171,6 @@ interface ExecuteSearchOptions {
 	signal?: AbortSignal;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
-	/**
-	 * Session record the offline circuit breaker reads and trips; absent for one-shot searches. An
-	 * explicit `params.model` bypasses it: the breaker guards the automatic chain only.
-	 */
-	offlineState?: Pick<ToolConversationState, "webSearchOfflineAt">;
 }
 
 /**
@@ -296,18 +266,6 @@ async function executeSearch(
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
-	const offlineState = params.model ? undefined : options.offlineState;
-	if (offlineState?.webSearchOfflineAt !== undefined) {
-		const remainingMs = offlineState.webSearchOfflineAt + OFFLINE_RECHECK_MS - Date.now();
-		if (remainingMs > 0) {
-			const message = prompt.render(webSearchOfflinePrompt, { minutes: Math.ceil(remainingMs / 60_000) }).trim();
-			return {
-				content: [{ type: "text" as const, text: `Error: ${message}` }],
-				details: { response: { provider: "none", sources: [] }, error: message },
-			};
-		}
-		offlineState.webSearchOfflineAt = undefined;
-	}
 	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
 	const activeSettings = options.settings ?? settings;
 	const modelRegistry =
@@ -559,12 +517,6 @@ async function executeSearch(
 		};
 	}
 
-	// Every attempted backend failed before reaching its server because a DNS lookup or route failed:
-	// the network is down, and each later call would wait through the same failures, so the session pauses.
-	if (offlineState && failures.length > 0 && failures.every(failure => isNetworkUnreachable(failure.error))) {
-		offlineState.webSearchOfflineAt = Date.now();
-	}
-
 	const lastFailure = failures[failures.length - 1];
 	const baseMessage = lastFailure
 		? formatSearchProviderFailure(lastFailure.error, lastFailure.provider)
@@ -680,19 +632,9 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			settings: this.#session.settings,
 			signal,
 			usageLedger: this.#session.sessionManager,
-			offlineState: getToolConversationState(this.#session),
 		});
 	}
 }
-
-/**
- * Offline-breaker state of the sessions {@link webSearchCustomTool} searches for, which carry no
- * `ToolConversationState`, by session manager.
- */
-const customToolOfflineStates = new WeakMap<
-	ReadonlySessionManager,
-	Pick<ToolConversationState, "webSearchOfflineAt">
->();
 
 /** Web search tool as CustomTool for consumers embedding the custom-tool API. */
 export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResultDetails> = {
@@ -711,18 +653,12 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 	) {
 		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverAuthStorage());
 		const sessionId = ctx.sessionManager.getSessionId();
-		let offlineState = customToolOfflineStates.get(ctx.sessionManager);
-		if (!offlineState) {
-			offlineState = {};
-			customToolOfflineStates.set(ctx.sessionManager, offlineState);
-		}
 		return executeSearch(toolCallId, params, {
 			authStorage,
 			modelRegistry: ctx.modelRegistry,
 			sessionId,
 			sessionModel: ctx.model,
 			signal,
-			offlineState,
 		});
 	},
 };

@@ -150,7 +150,7 @@ export function scraperFetchError(
 	if (error instanceof SearchProviderError || callerSignal?.aborted) return error;
 	if (signal.aborted) return new SearchProviderError(provider, `${label} timed out.`, 504);
 	const message = error instanceof Error ? error.message : String(error);
-	return new SearchProviderError(provider, `${label} failed: ${message}`, 503, { cause: error });
+	return new SearchProviderError(provider, `${label} failed: ${message}`, 503);
 }
 
 /**
