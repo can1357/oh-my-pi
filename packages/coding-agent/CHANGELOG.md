@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 - `wait` no longer reports a job that finished just before its window ran out as both completed and still running ([#21991](https://github.com/can1357/oh-my-pi/pull/21991) by [@abilliontokens](https://github.com/abilliontokens))
 
