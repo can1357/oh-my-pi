@@ -429,13 +429,31 @@ describe("resolved compat detection", () => {
 		],
 		[chatSpec({ baseUrl: "https://proxy.example/mistral.ai/v1" }), { requiresAssistantAfterToolResult: true }],
 		// Gemini 4 answers user text after a function response with MALFORMED_RESPONSE; 3.x does not.
-		[routerSpec({ id: "google/gemini-4-neon" }), { foldUserAfterToolResult: true, reasoningOpaqueReplay: false }],
+		// OpenRouter's Gemini translator fuzzy-parses raw string tool outputs unless wrapped as JSON objects;
+		// Gemma and non-Gemini OpenRouter models, and non-OpenRouter Gemini hosts, stay unwrapped.
+		[
+			routerSpec({ id: "google/gemini-4-neon" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: true, reasoningOpaqueReplay: false },
+		],
 		[
 			chatSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
-			{ foldUserAfterToolResult: true, reasoningOpaqueReplay: true },
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false, reasoningOpaqueReplay: true },
 		],
-		[respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }), { foldUserAfterToolResult: true }],
-		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false }],
+		[
+			respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }),
+			{ foldUserAfterToolResult: true, wrapToolResultJson: false },
+		],
+		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false, wrapToolResultJson: true }],
+		[
+			chatSpec({
+				provider: "openrouter",
+				id: "google/gemini-2.5-flash-lite",
+				baseUrl: "https://openrouter.ai/api/v1",
+			}),
+			{ wrapToolResultJson: true },
+		],
+		[routerSpec({ id: "google/gemma-3-12b-it" }), { wrapToolResultJson: false }],
+		[routerSpec({ id: "openai/gpt-5" }), { wrapToolResultJson: false }],
 		// vLLM's Llama 3 templates reject multi-call assistant turns; Llama 4 takes parallel calls.
 		[routerSpec({ id: "meta-llama/llama-3.1-8b-instruct" }), { splitToolCalls: true }],
 		[chatSpec({ id: "llama3.3:70b", baseUrl: "http://localhost:8000/v1" }), { splitToolCalls: true }],

@@ -1093,6 +1093,13 @@ export interface ResolvedOpenAISharedCompat {
 	 */
 	foldUserAfterToolResult: boolean;
 	/**
+	 * Pre-wrap tool result text in a JSON object string (`{"output":…}` /
+	 * `{"error":…}`). Rule-owned: OpenRouter translates raw string tool outputs
+	 * into Gemini's `functionResponse.response` Struct with a loose parser that
+	 * extracts `{…}`, `}…{`, JSONL, and `k: "v"` fragments and drops surrounding text.
+	 */
+	wrapToolResultJson: boolean;
+	/**
 	 * Replay each call of a multi-call assistant turn as its own assistant
 	 * message followed by its result. Rule-owned: vLLM's Llama 3 chat templates
 	 * reject an assistant message with more than one tool call.

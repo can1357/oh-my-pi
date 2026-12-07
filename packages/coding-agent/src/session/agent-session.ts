@@ -134,6 +134,12 @@ import {
 } from "../atoms";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
+import {
+	asyncJobState,
+	isSettledJobFrame,
+	JOB_RESULT_CUSTOM_TYPE,
+	type JobResultData,
+} from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
@@ -347,7 +353,12 @@ import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
-import { type AgentModelChange, type AgentModelSelectionState, type AgentViewSession } from "./agent-session-handle";
+import {
+	type AgentModelChange,
+	type AgentModelSelectionState,
+	type AgentViewSession,
+	type ToolExecutionUpdateEvent,
+} from "./agent-session-handle";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -370,6 +381,7 @@ import type {
 	EphemeralTurnResult,
 	FollowUpOptions,
 	FreshSessionResult,
+	HandedOffJob,
 	ModelCycleResult,
 	Prewalk,
 	PromptFollowUp,
@@ -1270,6 +1282,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/**
+	 * Calls of this logical session that returned while their background job runs. The job's settled frame
+	 * is the call's final state, which {@link #recordJobResult} persists.
+	 */
+	#runningJobCalls = new Set<string>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
@@ -1396,6 +1413,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#titleSystemPrompt: string | undefined;
 	/** Name the session from the operator's messages (see {@link AgentSessionConfig.autoTitle}). */
 	readonly #autoTitle: boolean;
+	/** The host shows this session's title (see {@link AgentSessionConfig.showsTitle}). */
+	readonly #showsTitle: boolean;
 	#titleGenerationInFlightFor: string | undefined;
 	/** First-message auto-title that may be retried from conversation context.
 	 *  Once the operator's message has been declined — by the title model (too
@@ -2936,6 +2955,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
+		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
@@ -4188,6 +4208,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Hands this agent's running background bash jobs to `ownerId` (its parent) so they outlive its
+	 * run: the parent receives their results and may wait on or cancel them, and their `notify`
+	 * matches stop reaching this session. The open run is re-checked and ends once nothing else can
+	 * wake it. Eval cells and child agents stay: they cannot outlive this session. Returns the jobs
+	 * handed over. Called by the task executor when a subagent finishes (`task.pendingJobs`).
+	 */
+	handOffBashJobs(ownerId: string): HandedOffJob[] {
+		const manager = this.#asyncJobManager;
+		if (!manager || !this.#agentId) return [];
+		const bash = manager.getRunningJobs({ ownerId: this.#agentId }).filter(job => job.type === "bash");
+		if (bash.length === 0) return [];
+		const moved = new Set(
+			manager.transferJobs(
+				bash.map(job => job.id),
+				ownerId,
+			),
+		);
+		const jobs = bash.filter(job => moved.has(job.id)).map(job => ({ id: job.id, label: job.label }));
+		this.#notifyWakeState();
+		return jobs;
+	}
+
+	/**
 	 * Cancel async jobs registered by *this* agent only. Used by lifecycle
 	 * transitions (newSession, switchSession, handoff, dispose) so a subagent
 	 * cleans up its own background work without touching its parent's jobs.
@@ -4768,6 +4811,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, data);
 	}
 
+	/**
+	 * Persist a returned call's background job's settled frame. The call's own result predates the job's
+	 * end, so transcripts rebuilt from the session take the call's output and changed files from this entry.
+	 */
+	#recordJobResult({ toolCallId, toolName, partialResult }: ToolExecutionUpdateEvent): void {
+		const data: JobResultData = { toolCallId, toolName, result: partialResult };
+		this.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, data);
+	}
+
 	#recordSessionExit(reason: postmortem.Reason | "dispose"): void {
 		if (this.#exitRecorded) return;
 		this.#exitRecorded = true;
@@ -4854,8 +4906,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, event);
+			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
+				this.#recordJobResult(event);
+			}
 		} else if (event.type === "tool_execution_end") {
+			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			if (asyncJobState(event.result.details) === "running") {
+				// A job that settled before its call returned already sent its last frame.
+				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobResult(frame);
+				else this.#runningJobCalls.add(event.toolCallId);
+			}
 		}
 		if (event.type === "message_update") {
 			this.#emit(event);
@@ -9415,6 +9476,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#runningJobCalls.clear();
 	}
 
 	/**
@@ -12052,12 +12114,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * is delivered like the job's result: it starts a turn when the session is
 	 * idle, injects between requests otherwise, and ends a blocked `wait`. The
 	 * channel belongs to the transcript the job started in: once a session
-	 * transition replaces it, or the session is disposed, batches are dropped.
+	 * transition replaces it, the session is disposed, or the job was handed to
+	 * another agent ({@link handOffBashJobs}), batches are dropped.
 	 */
 	openAsyncNotify(job: AsyncNotifySource): (batch: NotifyBatch) => void {
 		const epoch = this.#asyncDeliveryEpoch;
 		return batch => {
 			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch) return;
+			const current = this.#asyncJobManager?.getJob(job.id);
+			if (current && current.ownerId !== this.#agentId) return;
 			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch });
 		};
 	}
@@ -13231,13 +13296,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#scheduleTitleRefresh(trigger: SessionNameTrigger): void {
 		if ($env.PI_NO_TITLE) return;
-		// Headless subagent sessions have no operator-visible title, so a refresh
-		// only burns a tiny-model call whose result lands in JSONL and is never
-		// shown (issue #5910). In an interactive host the operator can focus a
-		// live subagent from the Agent Hub, where the status line renders its
-		// session name — so keep the refresh there and only skip subagents when
-		// no focusable UI exists (print/RPC/ACP/eval/SDK/CI).
-		if (this.#agentKind === "sub" && !isInteractiveHost()) return;
+		// A title nobody sees only burns tiny-model calls whose result lands in
+		// JSONL. Only hosts that show the title (the TUI, RPC and ACP clients)
+		// name an untitled main session here, so print/eval/SDK main sessions never
+		// get a first title; one that already carries a generated title (a resumed
+		// transcript) keeps its configured refreshes. Headless subagent sessions
+		// have no operator-visible title either (issue #5910); in an interactive
+		// host the operator can focus a live subagent from the Agent Hub, where
+		// the status line renders its session name, so keep the refresh there and
+		// only skip subagents when no focusable UI exists.
+		if (this.#agentKind === "sub" ? !isInteractiveHost() : !this.#showsTitle && !this.sessionName) return;
 		if (this.#titleRefreshInFlight) return;
 		const sessionId = this.sessionManager.getSessionId();
 		// The first title is still being named: a refreshed title landing first would

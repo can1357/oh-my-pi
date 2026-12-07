@@ -220,6 +220,11 @@ export class NativeBackend {
 		this.#reconciler?.redescribe(node);
 	}
 
+	/** `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#reconciler?.renew();
+	}
+
 	/** Open (or adopt) the surface on `connection` and send the first frame. */
 	start(connection: TspConnection): void {
 		if (this.#running) return;

@@ -162,7 +162,12 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	type DemotedReasoningOptions,
+	hasAnthropicMessageControls,
+	redactSensitiveCredentials,
+	transformMessages,
+} from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -4165,6 +4170,7 @@ function buildParams(
 		thinkingEnabled: thinking?.type === "adaptive" || thinking?.type === "enabled",
 		droppedThinkingBlocks,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
+		relocateDemotedReasoning: options?.relocateDemotedReasoning,
 		credentialId: options?.credentialId,
 		omitToolChanges: suppressToolsForNone,
 		compactionRequest,
@@ -4351,8 +4357,20 @@ function buildToolResultBlock(
 	model: Model<"anthropic-messages">,
 	msg: ToolResultMessage,
 	hoistedImages: ContentBlockParam[],
-): ContentBlockParam {
-	let content = convertContentBlocks(msg.content, { supportsImages: model.input.includes("image") });
+	options?: { omitDemotedReasoning?: boolean },
+): { block: ContentBlockParam; demotedBlocks: number } {
+	let demotedBlocks = 0;
+	let sourceContent = msg.content;
+	if (msg.content.some(part => part.type === "text" && isDemotedThinking(part))) {
+		if (options?.omitDemotedReasoning) {
+			sourceContent = msg.content.filter(part => !(part.type === "text" && isDemotedThinking(part)));
+		} else {
+			for (const part of msg.content) {
+				if (part.type === "text" && isDemotedThinking(part) && part.text.trim().length > 0) demotedBlocks++;
+			}
+		}
+	}
+	let content = convertContentBlocks(sourceContent, { supportsImages: model.input.includes("image") });
 	// Anthropic rejects images inside error tool results: keep the text and hoist
 	// the images after the message's tool_result run.
 	if (msg.isError && typeof content !== "string" && content.some(block => block.type === "image")) {
@@ -4373,7 +4391,7 @@ function buildToolResultBlock(
 	};
 	// Z.AI workaround (issue #814): include `id` aliased to `tool_use_id`.
 	if (model.compat.requiresToolResultId) (block as unknown as Record<string, unknown>).id = msg.toolCallId;
-	return block;
+	return { block, demotedBlocks };
 }
 
 /** A single Anthropic conversation turn, including the mid-conversation `system` role. */
@@ -4431,14 +4449,13 @@ function collapseFallbackSegments(content: AssistantMessage["content"]): Assista
 }
 
 /** History serialization choices {@link convertAnthropicMessages} applies to a request. */
-export type AnthropicConversionOptions = {
+export type AnthropicConversionOptions = DemotedReasoningOptions & {
 	serverSideFallbackEnabled?: boolean;
 	replayCompaction?: boolean;
 	replayLegacyCompaction?: boolean;
 	dropAllThinking?: boolean;
 	thinkingEnabled?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
-	omitDemotedReasoning?: boolean;
 	/** Suppress mid-conversation tool-change blocks when `tools` are intentionally omitted (e.g. auto-only `toolChoice: "none"`). */
 	omitToolChanges?: boolean;
 	credentialId?: number;
@@ -4506,6 +4523,8 @@ function encodeAnthropicMessages(
 		: messages;
 	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
 		targetCredentialId: opts?.credentialId,
+		omitDemotedReasoning: opts?.omitDemotedReasoning,
+		relocateDemotedReasoning: opts?.relocateDemotedReasoning,
 	});
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
 	const padsThinkingWindow =
@@ -4710,7 +4729,11 @@ function encodeAnthropicMessages(
 			const toolResultParam: AnthropicMessageParam = { role: "user", content: toolResults };
 			for (; i < transformedMessages.length && transformedMessages[i].role === "toolResult"; i++) {
 				const resultMsg = transformedMessages[i] as ToolResultMessage;
-				toolResults.push(buildToolResultBlock(model, resultMsg, hoistedImages));
+				const built = buildToolResultBlock(model, resultMsg, hoistedImages, {
+					omitDemotedReasoning: opts?.omitDemotedReasoning,
+				});
+				demotedReasoningBlocks += built.demotedBlocks;
+				toolResults.push(built.block);
 				copyPerCallContextMessage(toolResultParam, resultMsg);
 			}
 			i--;

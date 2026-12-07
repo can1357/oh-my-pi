@@ -127,8 +127,9 @@ describe("persistent JavaScript package environments", () => {
 		// Dynamic import is the behavior under test: a static import would be
 		// resolved by this test module's own dependency graph.
 		using workspace = TempDir.createSync("@omp-js-package-missing-");
-		// The eval falls back to the managed environment, which lives under the agent dir (by default in HOME), so a
-		// `node_modules` beside HOME would supply the package. Root the agent dir in the workspace instead.
+		// The eval falls back to the managed environment, which lives under the agent cache dir (the agent dir, by
+		// default in HOME, unless XDG caching is on), so a `node_modules` beside it would supply the package. Root
+		// the agent dir in the workspace instead; a custom agent dir never takes the XDG location.
 		const settingsState = beginSettingsTest();
 		setAgentDir(workspace.join("agent"));
 		try {

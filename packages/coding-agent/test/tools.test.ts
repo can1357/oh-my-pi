@@ -588,7 +588,12 @@ describe("Coding Agent Tools", () => {
 			const openers = Array.from({ length: depth }, (_, i) => `${" ".repeat(i)}if (c${i} && ${"y".repeat(1000)}) {`);
 			const closers = Array.from({ length: depth }, (_, i) => `${" ".repeat(depth - 1 - i)}}`);
 			const nested = put("deep-nesting.ts", `${[...openers, ...closers].join("\n")}\n`);
-			const { run } = await spillSession({ "tools.artifactHeadBytes": 8, "tools.artifactTailBytes": 8 });
+			// This suite pins replace mode, so turn line numbers on: row prefixes and block context only exist on numbered rows.
+			const { run } = await spillSession({
+				"tools.artifactHeadBytes": 8,
+				"tools.artifactTailBytes": 8,
+				readLineNumbers: true,
+			});
 
 			// Row prefixes on thousands of short rows must not tip the page into middle elision.
 			const page = await run(`${shortRows}:1-3000`);

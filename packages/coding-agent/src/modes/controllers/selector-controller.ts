@@ -69,6 +69,7 @@ import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/for
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
 import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
+import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
@@ -1545,6 +1546,7 @@ export class SelectorController {
 						"rewind",
 						RewindSelector({
 							entries,
+							jobResults: jobResults(sessionManager.getEntries()),
 							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
 							...(conversation ? { conversation } : {}),
 							leafId: sessionManager.getLeafId() ?? undefined,
@@ -1865,6 +1867,7 @@ export class SelectorController {
 						"copy",
 						CopySelector({
 							entries,
+							jobResults: jobResults(session.sessionManager.getEntries()),
 							onPick: (content, label) => {
 								done();
 								if (!content.trim()) {
