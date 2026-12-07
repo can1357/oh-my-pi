@@ -464,10 +464,12 @@ describe("task runtime registry", () => {
 				signal: before.signal,
 			});
 			const live = getLiveExternalAgent(run.agentId);
-			expect(live).toBeDefined();
-			await expect(live?.deliver({ from: "Main", body: "still there" }, "aside")).resolves.toEqual({
+			if (!live) throw new Error("live handle must exist");
+			await expect(live.deliver({ from: "Main", body: "still there" }, "steer")).resolves.toEqual({
 				outcome: "injected",
 			});
+			release.resolve();
+			await running;
 		} finally {
 			release.resolve();
 			await running;
@@ -575,10 +577,12 @@ describe("task runtime registry", () => {
 				signal: before.signal,
 			});
 			const live = getLiveExternalAgent(run.agentId);
-			expect(live).toBeDefined();
-			await expect(live?.deliver({ from: "Main", body: "still there" }, "aside")).resolves.toEqual({
+			if (!live) throw new Error("live handle must exist");
+			await expect(live.deliver({ from: "Main", body: "still there" }, "steer")).resolves.toEqual({
 				outcome: "injected",
 			});
+			release.resolve();
+			await running;
 		} finally {
 			release.resolve();
 			await running;
@@ -3587,6 +3591,47 @@ describe("agent output ownership", () => {
 		});
 		release();
 		await cleaned.promise;
+	});
+
+	it("queues non-steer deliveries until the initial artifact attempt", async () => {
+		const started = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
+		let delivered = false;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => started.resolve(request.agentId),
+				onRun: async () => {
+					await release.promise;
+					return { outcome: "completed", output: "initial" };
+				},
+				onDeliver: async () => {
+					delivered = true;
+					return { outcome: "injected" };
+				},
+			}),
+			"ext",
+		);
+		const running = runStructuredSubagent({
+			session: session(),
+			invocationKind: "task",
+			assignment: "delivery barrier",
+			agent: "remote",
+			keepAlive: true,
+		});
+		const id = await started.promise;
+		let live = getLiveExternalAgent(id);
+		for (let i = 0; i < 100 && !live; i++) {
+			await Promise.resolve();
+			live = getLiveExternalAgent(id);
+		}
+		if (!live) throw new Error("live handle must exist");
+		const queued = live.deliver({ from: "Main", body: "later" }, "aside");
+		expect(delivered).toBe(false);
+		release.resolve();
+		await running;
+		await expect(queued).resolves.toEqual({ outcome: "injected" });
+		expect(delivered).toBe(true);
+		await live.dispose("done");
 	});
 
 	it("filters the proc roster by root and sees live external handles", () => {

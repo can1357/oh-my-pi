@@ -353,6 +353,13 @@ function isSuperseded(registry: AgentRegistryApi, outputId: string): boolean {
 	);
 }
 
+/** A live/progress fallback is readable only from the caller's root (unknown owner stays readable). */
+function refBelongsToRoot(ref: { sessionKey?: string } | undefined, rootSessionId: string | undefined): boolean {
+	if (!ref) return false;
+	if (rootSessionId === undefined) return true;
+	return ref.sessionKey === undefined || ref.sessionKey === rootSessionId;
+}
+
 /** A caller may read only an artifact whose directory belongs to its own root session. */
 export function ownsAgentOutputPath(filePath: string, rootSessionId: string | undefined): boolean {
 	const owner = agentOutputOwnerForPath(filePath);
@@ -613,14 +620,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
+			const fallbackRef = refBelongsToRoot(ref, target.rootSessionId) ? ref : undefined;
+			const progress = fallbackRef && fallbackRef.kind !== "advisor" ? fallbackRef : await target.remoteProgress?.();
+			if (progress) return this.#resolveProgress(url, progress, { extraction, main: fallbackRef?.kind === "main" });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
 				registry
 					?.list()
-					.filter(candidate => candidate.kind !== "advisor")
+					.filter(candidate => candidate.kind !== "advisor" && refBelongsToRoot(candidate, target.rootSessionId))
 					.map(candidate => candidate.id) ?? [];
 			throw notFoundError(outputId, [...scan.availableIds, ...registered]);
 		}
@@ -632,7 +640,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// read would pass for success, so show what the agent did instead.
 		if (!extraction && !rawContent.trim()) {
 			const ref = registry?.get(outputId);
-			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
+			const fallbackRef = refBelongsToRoot(ref, target.rootSessionId) ? ref : undefined;
+			const progress = fallbackRef && fallbackRef.kind !== "advisor" ? fallbackRef : await target.remoteProgress?.();
 			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];

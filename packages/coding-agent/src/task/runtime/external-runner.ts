@@ -27,6 +27,7 @@ import { rememberAgentArtifactsOwner } from "./output-owners";
 import { TaskRuntimeRegistry } from "./registry";
 import {
 	type TaskRuntimeAgentControl,
+	type TaskRuntimeAgentDeliveryResult,
 	type TaskRuntimeEvent,
 	type TaskRuntimeHandle,
 	type TaskRuntimeHost,
@@ -308,6 +309,14 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	let disposed = false;
 	let handle: TaskRuntimeHandle | undefined;
 	let ref: AgentRef | undefined;
+	let deliveryBarrierReleased = false;
+	let releaseDeliveryBarrier = (): void => {};
+	const pendingDeliveries: Array<{
+		message: { from: string; body: string; replyTo?: string; progress?: boolean };
+		mode: "steer" | "aside" | "followUp";
+		resolve: (result: TaskRuntimeAgentDeliveryResult) => void;
+		reject: (error: unknown) => void;
+	}> = [];
 	const clearIdleTimer = (): void => {
 		if (idleTimer === undefined) return;
 		clearTimeout(idleTimer);
@@ -391,6 +400,9 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const disposeExternal = (reason?: string): Promise<void> => {
 		if (disposed) return Promise.resolve();
 		disposed = true;
+		for (const pending of pendingDeliveries.splice(0)) {
+			pending.reject(new Error(reason ?? "External handle disposed"));
+		}
 		if (!controller.signal.aborted) controller.abort();
 		clearIdleTimer();
 		request.signal?.removeEventListener("abort", onParentAbort);
@@ -630,6 +642,71 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			spawnAbort.dispose();
 		}
 		publish();
+		const deliverNow = async (
+			message: { from: string; body: string; replyTo?: string; progress?: boolean },
+			mode: "steer" | "aside" | "followUp",
+		): Promise<TaskRuntimeAgentDeliveryResult> => {
+			if (!handle?.deliverMessage) {
+				return {
+					outcome: "rejected",
+					error: `Runtime "${policy.runtimeId}" does not implement deliverMessage.`,
+				};
+			}
+			if (controller.signal.aborted) {
+				return { outcome: "rejected", error: abortReason ?? "Cancelled" };
+			}
+			const version = statusVersion;
+			try {
+				const delivery = await handle.deliverMessage(message, mode);
+				if (delivery.outcome === "rejected") {
+					retireIfTerminal();
+					return delivery;
+				}
+				// A status edge during the hand-off is newer than the receipt:
+				// never let acceptance clear its idle reaper or revive a dead handle.
+				if (statusVersion !== version) {
+					retireIfTerminal();
+					return delivery;
+				}
+				const current = handle?.status;
+				if (current === "failed" || current === "cancelled" || current === "disposed") {
+					retireIfTerminal();
+				} else if (current === "idle" && handle?.isRunning !== true) {
+					// Already idle after acceptance: keep (or start) the reaper,
+					// rather than pretending the delivery started a new turn.
+					if (idleTimer === undefined) {
+						if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
+						scheduleIdleTtl();
+					}
+				} else {
+					markBusy();
+				}
+				return delivery;
+			} catch (error) {
+				retireIfTerminal();
+				throw error;
+			}
+		};
+		let deliveryChain = Promise.resolve();
+		const enqueueDelivery = (
+			message: { from: string; body: string; replyTo?: string; progress?: boolean },
+			mode: "steer" | "aside" | "followUp",
+		): Promise<TaskRuntimeAgentDeliveryResult> => {
+			const result = deliveryChain.then(() => deliverNow(message, mode));
+			deliveryChain = result.then(
+				() => {},
+				() => {},
+			);
+			return result;
+		};
+		releaseDeliveryBarrier = (): void => {
+			if (deliveryBarrierReleased) return;
+			deliveryBarrierReleased = true;
+			const pending = pendingDeliveries.splice(0);
+			for (const item of pending) {
+				void enqueueDelivery(item.message, item.mode).then(item.resolve, item.reject);
+			}
+		};
 		releaseLive = registerLiveExternalAgent({
 			agentId: id,
 			runtimeId: policy.runtimeId,
@@ -638,47 +715,16 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			ownerSessionKey: parentSessionKey ?? sessionKey,
 			refGeneration: ref?.generation,
 			handle,
-			deliver: async (message, mode) => {
-				if (!handle?.deliverMessage) {
-					return {
-						outcome: "rejected",
-						error: `Runtime "${policy.runtimeId}" does not implement deliverMessage.`,
-					};
+			deliver: (message, mode) => {
+				// The initial artifact write can land after a queued follow-up.
+				// Park every non-steer delivery until that write is attempted, so
+				// the initial answer cannot overwrite the newer publication.
+				if (mode !== "steer" && !deliveryBarrierReleased) {
+					const { promise, resolve, reject } = Promise.withResolvers<TaskRuntimeAgentDeliveryResult>();
+					pendingDeliveries.push({ message, mode, resolve, reject });
+					return promise;
 				}
-				if (controller.signal.aborted) {
-					return { outcome: "rejected", error: abortReason ?? "Cancelled" };
-				}
-				const version = statusVersion;
-				try {
-					const delivery = await handle.deliverMessage(message, mode);
-					if (delivery.outcome === "rejected") {
-						retireIfTerminal();
-						return delivery;
-					}
-					// A status edge during the hand-off is newer than the receipt:
-					// never let acceptance clear its idle reaper or revive a dead handle.
-					if (statusVersion !== version) {
-						retireIfTerminal();
-						return delivery;
-					}
-					const current = handle?.status;
-					if (current === "failed" || current === "cancelled" || current === "disposed") {
-						retireIfTerminal();
-					} else if (current === "idle" && handle?.isRunning !== true) {
-						// Already idle after acceptance: keep (or start) the reaper,
-						// rather than pretending the delivery started a new turn.
-						if (idleTimer === undefined) {
-							if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
-							scheduleIdleTtl();
-						}
-					} else {
-						markBusy();
-					}
-					return delivery;
-				} catch (error) {
-					retireIfTerminal();
-					throw error;
-				}
+				return enqueueDelivery(message, mode);
 			},
 			dispose: reason => disposeExternal(reason),
 		});
@@ -749,6 +795,10 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		progress.resolvedModel = turn.resolvedModel;
 		progress.resolvedModelIdentity = turn.resolvedModelIdentity ?? `${policy.runtimeId}:${turn.resolvedModel}`;
 	}
+	// The initial artifact attempt is done and usage is captured. Queued
+	// non-steer deliveries may now run without letting the initial answer
+	// overwrite their newer publication.
+	releaseDeliveryBarrier();
 	const handleStatus = handle?.status;
 	const drainParkedMessages = async (): Promise<boolean> => {
 		if (!sessionKey || !handle?.deliverMessage) return false;
