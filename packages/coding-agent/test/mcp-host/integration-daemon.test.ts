@@ -24,7 +24,10 @@ const MODERN = "modern";
 const LEGACY = "legacy";
 const DAEMON_TEST_TIMEOUT_MS = 60_000;
 const WAIT_MS = 15_000;
-/** Linger of the unleased modern unit: long enough to observe it running, short enough to wait out. */
+/**
+ * Linger of the unleased modern unit, and the quiet time after which the daemon stops its server even
+ * while leased: long enough to observe it running, short enough to wait out.
+ */
 const IDLE_MS = 1_500;
 
 const noop = () => {};
@@ -37,12 +40,13 @@ const CONFIGS: Record<string, MCPStdioServerConfig> = {
 
 /**
  * A session in an OS process of its own: attaches to the modern server through
- * the daemon, prints the pid `whoami` reported, and stays attached until its
- * stdin closes.
+ * the daemon, records the daemons it launched for the harness, prints the pid
+ * `whoami` reported, and stays attached until its stdin closes.
  */
 const PEER_SCRIPT = `
 import { holdSharedMcp } from ${JSON.stringify(path.join(SRC, "mcp", "host", "access.ts"))};
 import { MCPManager } from ${JSON.stringify(path.join(SRC, "mcp", "manager.ts"))};
+import { recordLaunchedDaemons } from ${JSON.stringify(path.join(import.meta.dir, "..", "fixtures", "daemon-harness.ts"))};
 
 const [cwd, idleMs, configs] = JSON.parse(process.argv[2]);
 const shared = holdSharedMcp(true);
@@ -52,6 +56,7 @@ const tool = manager.getTools().find(tool => tool.mcpToolName === "whoami");
 if (!tool) throw new Error("whoami is not registered");
 const result = await tool.execute("peer-call", {}, () => {}, {});
 const { pid } = JSON.parse(result.content[0].text);
+await recordLaunchedDaemons();
 console.log(JSON.stringify({ pid, links: manager.getServerRuntime(${JSON.stringify(MODERN)})?.links }));
 for await (const _ of Bun.stdin.stream()) {
 	// Attached until the test closes stdin.
@@ -67,6 +72,8 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let manager: MCPManager;
 	let callSeq = 0;
 	const children: Bun.Subprocess[] = [];
+	/** Ends the calls {@link holdModern} keeps in flight. */
+	const holds: (() => Promise<void>)[] = [];
 
 	beforeEach(async () => {
 		harness = await IsolatedDaemon.create();
@@ -76,22 +83,27 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 
 	afterEach(async () => {
 		for (const child of children.splice(0)) child.kill("SIGKILL");
+		for (const release of holds.splice(0)) await release();
 		await manager.disconnectAll();
 		shared.release();
 		await disposeLocalMcpHost();
 		await harness.dispose();
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	async function connect(): Promise<void> {
-		harness.track((await daemonClient()).welcome.daemon.pid);
+		await harness.client();
 		await manager.connectServers(CONFIGS, {});
 		expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
 	}
 
-	async function call(server: string, toolName: string): Promise<string> {
+	function findTool(server: string, toolName: string) {
 		const tool = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === toolName);
 		if (!tool) throw new Error(`${server} has no tool ${toolName}`);
-		const result = await tool.execute(`call-${++callSeq}`, {}, noop, noCtx);
+		return tool;
+	}
+
+	async function call(server: string, toolName: string): Promise<string> {
+		const result = await findTool(server, toolName).execute(`call-${++callSeq}`, {}, noop, noCtx);
 		const first = result.content[0];
 		if (first?.type !== "text") throw new Error(`${toolName} returned no text`);
 		expect(result.details?.isError).toBeFalsy();
@@ -102,6 +114,28 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		const { pid } = JSON.parse(await call(MODERN, "whoami")) as { pid: number };
 		harness.track(pid);
 		return pid;
+	}
+
+	/**
+	 * Keep a `slow` call to the modern server in flight until teardown; resolves once the server runs it.
+	 * The daemon stops a modern server that has had no request in flight for IDLE_MS, however many
+	 * sessions are attached, and the next request starts another process.
+	 */
+	async function holdModern(): Promise<void> {
+		const stop = new AbortController();
+		const running = Promise.withResolvers<void>();
+		// The server sends progress as it takes the call, so the first update means the call reached it.
+		const ended = findTool(MODERN, "slow")
+			.execute(`call-${++callSeq}`, { ms: DAEMON_TEST_TIMEOUT_MS }, () => running.resolve(), noCtx, stop.signal)
+			.then(
+				() => running.reject(new Error("The held call returned")),
+				(error: unknown) => running.reject(error),
+			);
+		holds.push(async () => {
+			stop.abort();
+			await ended;
+		});
+		await running.promise;
 	}
 
 	/** Runs the handshake-era tool; returns the pid of the process the daemon started for this session. */
@@ -155,6 +189,9 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		"a session in another OS process is served by the same modern server process",
 		async () => {
 			await connect();
+			// Starting the peer can take longer than IDLE_MS; held in flight, this call keeps the server
+			// from idling out meanwhile, so a second pid means the peer was not served by this process.
+			await holdModern();
 			const modernPid = await whoami();
 			const script = path.join(harness.dir, "peer-session.ts");
 			await Bun.write(script, PEER_SCRIPT);
