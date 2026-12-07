@@ -381,6 +381,7 @@ import type {
 	EphemeralTurnResult,
 	FollowUpOptions,
 	FreshSessionResult,
+	HandedOffJob,
 	ModelCycleResult,
 	Prewalk,
 	PromptFollowUp,
@@ -4201,6 +4202,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	cancelAsyncJob(id: string): boolean {
 		const manager = this.#asyncJobManager;
 		return manager !== undefined && cancelOwnedAsyncJob(manager, this.#agentId, id);
+	}
+
+	/**
+	 * Hands this agent's running background bash jobs to `ownerId` (its parent) so they outlive its
+	 * run: the parent receives their results and may wait on or cancel them, and their `notify`
+	 * matches stop reaching this session. The open run is re-checked and ends once nothing else can
+	 * wake it. Eval cells and child agents stay: they cannot outlive this session. Returns the jobs
+	 * handed over. Called by the task executor when a subagent finishes (`task.pendingJobs`).
+	 */
+	handOffBashJobs(ownerId: string): HandedOffJob[] {
+		const manager = this.#asyncJobManager;
+		if (!manager || !this.#agentId) return [];
+		const bash = manager.getRunningJobs({ ownerId: this.#agentId }).filter(job => job.type === "bash");
+		if (bash.length === 0) return [];
+		const moved = new Set(
+			manager.transferJobs(
+				bash.map(job => job.id),
+				ownerId,
+			),
+		);
+		const jobs = bash.filter(job => moved.has(job.id)).map(job => ({ id: job.id, label: job.label }));
+		this.#notifyWakeState();
+		return jobs;
 	}
 
 	/**
@@ -12087,12 +12111,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * is delivered like the job's result: it starts a turn when the session is
 	 * idle, injects between requests otherwise, and ends a blocked `wait`. The
 	 * channel belongs to the transcript the job started in: once a session
-	 * transition replaces it, or the session is disposed, batches are dropped.
+	 * transition replaces it, the session is disposed, or the job was handed to
+	 * another agent ({@link handOffBashJobs}), batches are dropped.
 	 */
 	openAsyncNotify(job: AsyncNotifySource): (batch: NotifyBatch) => void {
 		const epoch = this.#asyncDeliveryEpoch;
 		return batch => {
 			if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch) return;
+			const current = this.#asyncJobManager?.getJob(job.id);
+			if (current && current.ownerId !== this.#agentId) return;
 			this.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, { ...job, ...batch });
 		};
 	}
