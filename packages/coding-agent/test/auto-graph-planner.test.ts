@@ -8,7 +8,7 @@ import {
 	readingQuestions,
 } from "@oh-my-pi/pi-coding-agent/auto-graph/planner";
 import type { ChainJudge, JudgeKind } from "@oh-my-pi/pi-coding-agent/judgment";
-import { planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
+import { buildChart, planChart } from "@oh-my-pi/pi-coding-agent/auto-graph/chart-plan";
 import { analyzeTable } from "@oh-my-pi/pi-coding-agent/auto-graph/table-data";
 import type { TableChartRequest } from "@oh-my-pi/pi-coding-agent/session/transcript/table-chart";
 
@@ -40,6 +40,101 @@ describe("local guess", () => {
 			],
 		);
 		expect(planChart(commits)).toBeUndefined();
+	});
+
+	it("does not turn a commit subject ending in ‘default’ into a baseline", () => {
+		const commits = analyzeTable(
+			["Commit", "Subject", "Files"],
+			[
+				["9884a76", "`fix: rejected uncommitted edits`", "8"],
+				["95d1c50", "`feat: served files live by default`", "20"],
+			],
+		);
+		expect(planChart(commits)).toBeUndefined();
+	});
+
+	it("preserves two complete before/after metrics as stat tiles", () => {
+		const table = analyzeTable(
+			["Metric", "Before", "After"],
+			[
+				["Wall time", "12 s", "5 s"],
+				["Peak memory", "3 GiB", "1 GiB"],
+			],
+		);
+		const plan = planChart(table);
+		expect(plan?.kind).toBe("stat");
+		expect(plan && buildChart(table, plan)?.series.map(series => series.name)).toEqual(["Wall time", "Peak memory"]);
+	});
+
+	it("does not sum a bound on one item into a whole", () => {
+		const table = analyzeTable(
+			["Item", "Disk space freed"],
+			[
+				["Cache", "≤35 GB"],
+				["Rust toolchains", "~10 GB"],
+				["Package cache", "10.7 GB"],
+				["Container images", "9.2 GB"],
+			],
+		);
+		expect(planChart(table)?.kind).toBe("bar");
+	});
+
+	it("omits a single series with only two plotted deltas", () => {
+		const deltas = analyzeTable(
+			["Arm", "Exploration tokens", "Steps"],
+			[
+				["Targeted folding", "−4%", "+11%"],
+				["Fold everything", "−8%", "+26%"],
+			],
+		);
+		expect(planChart(deltas)).toBeUndefined();
+	});
+
+	it("omits incomparable checks where the current results are prose", () => {
+		const checks = analyzeTable(
+			["Check", "Before", "Now"],
+			[
+				["Trivial invocation", "282 s", "Image already cached"],
+				["Start the full server", "326–381 s", "Waiting for a cold server"],
+			],
+		);
+		expect(planChart(checks)).toBeUndefined();
+	});
+
+	it("compares short before/after ranges with both bounds measured", () => {
+		const intervals = analyzeTable(
+			["Build", "First frame"],
+			[
+				["Original", "1.0–1.4 ms"],
+				["New", "2.3–3.5 ms"],
+			],
+		);
+		expect(planChart(intervals)?.kind).toBe("range");
+	});
+
+	it("does not compute a before/after factor from the first numbers of slash lists", () => {
+		const table = analyzeTable(
+			["Case", "Before", "Now"],
+			[
+				["Bulk replace", "5939 / 5172", "4190 / 2380"],
+				["Search and replace", "1883 / 767", "505 / 383"],
+				["Backreference", "106 / 17", "132 / 2"],
+			],
+		);
+		expect(buildChart(table, { kind: "change", label: 0, series: [1, 2], transpose: false })).toBeUndefined();
+	});
+
+	it("omits a change chart if most rows have no comparable pair and only two changes can be plotted", () => {
+		const targets = analyzeTable(
+			["Target", "Before", "After"],
+			[
+				["Index memory", "228 MiB", "92 MiB"],
+				["CPU", "4 s", "Skipped; waiting for a cold server"],
+				["Latency", "8 ms", "3 ms"],
+				["Configuration", "Must be set by hand", "Bounded by default"],
+			],
+		);
+		expect(planChart(targets)).toBeUndefined();
 	});
 });
 
@@ -123,6 +218,7 @@ describe("candidateCharts", () => {
 			["API", "Cache", "15", "2"],
 			["API", "Worker", "70", "10"],
 		]);
+		expect(moves.guess.kind).toBe("sankey");
 		const charts = drawn(moves, { c3: yes(0.9) });
 		expect(
 			charts.some(chart =>
@@ -130,6 +226,59 @@ describe("candidateCharts", () => {
 			),
 		).toBe(true);
 		expect(charts.some(chart => chart.startsWith('Bar chart: one bar per From for "Retries"'))).toBe(true);
+	});
+
+	it.each([
+		[
+			"disconnected routes",
+			["Transition", "Jobs", "Latency"],
+			[
+				["Queued → Running", "46", "50 ms"],
+				["Paused → Failed", "22", "35 ms"],
+				["Ready → Finished", "13", "21 ms"],
+			],
+		],
+		[
+			"code-like routes",
+			["Conversion", "Bytes"],
+			[
+				["UTF-16 → ASCII", "6 MB"],
+				["UTF-16 → UTF-8", "4 MB"],
+				["Latin → ASCII", "7 MB"],
+			],
+		],
+		[
+			"durations",
+			["Transition", "Latency"],
+			[
+				["Queued → Running", "46 ms"],
+				["Queued → Failed", "22 ms"],
+				["Running → Finished", "13 ms"],
+			],
+		],
+		[
+			"unitless scores",
+			["Transition", "Score"],
+			[
+				["Queued → Running", "46"],
+				["Queued → Failed", "22"],
+				["Running → Finished", "13"],
+			],
+		],
+	] satisfies [string, string[], string[][]][])("does not offer a Sankey for %s", (_reason, header, rows) => {
+		const table = request([header, ...rows]);
+		expect(table.guess.kind).not.toBe("sankey");
+		expect(has(drawn(table, {}), "Sankey chart:")).toBe(false);
+	});
+
+	it("does not offer a chart over only two populated cells of one result", () => {
+		const runs = request([
+			["Run", "Timeouts", "Duration"],
+			["Large", "105", "4 s"],
+			["Small", "17", "2 s"],
+			["Retry", "not tried", "9 s"],
+		]);
+		expect(has(drawn(runs, { c1: yes(0.9), c2: yes(0.1) }), 'Bar chart: one bar per Run for "Timeouts"')).toBe(false);
 	});
 
 	it("leads with a scorecard of the mixed-unit results and never divides unlike columns", () => {
@@ -202,6 +351,67 @@ describe("candidateCharts", () => {
 		expect(unsure?.plan.polarity?.[latency]).toBe("lower");
 		const [sure] = candidateCharts(ARMS, { [`p${latency}`]: choice("higher", 0.9) });
 		expect(sure?.plan.polarity?.[latency]).toBe("higher");
+	});
+});
+
+describe("tradeoff candidates", () => {
+	it.each([
+		[
+			"a rounded share of one result",
+			["Mode", "Cost", "Success share"],
+			[
+				["Fast", "~$1.11", "11%"],
+				["Slow", "~$1.27", "13%"],
+				["Thorough", "~$1.40", "14%"],
+			],
+		],
+		[
+			"unrelated quantities",
+			["Type", "Disk usage", "Files"],
+			[
+				["Images", "59 GB", "207"],
+				["Executables", "19 GB", "143"],
+				["Dumps", "9 GB", "18"],
+			],
+		],
+		[
+			"parent and child rows",
+			["Path", "Time", "Throughput"],
+			[
+				["Local", "2 ms", "630 req/s"],
+				["↳ cold connection", "5 ms", "440 req/s"],
+				["Remote", "9 ms", "370 req/s"],
+			],
+		],
+		[
+			"indented child rows",
+			["Path", "Time", "Throughput"],
+			[
+				["Local", "2 ms", "630 req/s"],
+				["&nbsp;&nbsp;cold connection", "5 ms", "440 req/s"],
+				["Remote", "9 ms", "370 req/s"],
+			],
+		],
+	] satisfies [string, string[], string[][]][])(
+		"compares %s in separate columns, not on scatter axes",
+		(_reason, header, rows) => {
+			const table = request([header, ...rows]);
+			expect(table.guess.kind).toBe("scorecard");
+			expect(has(drawn(table, {}), "Scatter plot:")).toBe(false);
+		},
+	);
+
+	it("offers a real tradeoff between latency and throughput under separate loads", () => {
+		const scorer = request([
+			["Scorer", "Sequential p50", "Throughput at concurrency 16"],
+			["Native", "72.2 ms", "11.8 req/s"],
+			["Python", "99.5 ms", "8.2 req/s"],
+			["Optimized Python", "82.1 ms", "9.6 req/s"],
+		]);
+		expect(scorer.guess.kind).toBe("scatter");
+		expect(
+			has(drawn(scorer, {}), 'Scatter plot: one point per Scorer, placed by "Sequential p50" horizontally'),
+		).toBe(true);
 	});
 });
 

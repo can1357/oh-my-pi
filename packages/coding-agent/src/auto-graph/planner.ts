@@ -35,6 +35,7 @@ import {
 	guessMeaning,
 	guessNaming,
 	guessShading,
+	hasEnoughValues,
 	histogramColumns,
 	isConditionPair,
 	isTransition,
@@ -864,7 +865,7 @@ export function candidateCharts(request: TableChartRequest, answers: Answers): C
 		const plan = judgedMeaning(request, answers, shaped);
 		const spec = buildChart(table, plan);
 		const conditions = judgedConditions(request, answers, table.columns[plan.series[0] ?? -1]);
-		if (!spec || !comparesLike(table, plan, spec, reading.metricRows, conditions)) continue;
+		if (!spec || !hasEnoughValues(spec) || !comparesLike(table, plan, spec, reading.metricRows, conditions)) continue;
 		const description = describeChart(spec);
 		if (candidates.has(description)) continue;
 		const contests = conditions === undefined || conditions >= SURE_CONDITIONS ? CONTESTS : ROW_CONTEST;
