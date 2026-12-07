@@ -1,12 +1,11 @@
 /**
  * DeepSeek Web Search Provider
  *
- * Calls DeepSeek's Search API (in-house search engine) with the regular
- * DeepSeek API key and maps results into the unified SearchResponse shape.
- * Endpoint: POST https://api.deepseek.com/v1/tools/search
+ * Calls the DeepSeek Search API and maps results into the unified SearchResponse shape.
  * Docs: https://api-docs.deepseek.com/guides/search
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { resolveDeepSeekTools } from "../../deepseek";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { StructuredQuery } from "../query";
@@ -23,7 +22,6 @@ import {
 	withHardTimeout,
 } from "./utils";
 
-const DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 50;
 /** The API rejects queries longer than 128 Unicode characters. */
@@ -75,13 +73,14 @@ function buildDeepSeekQuery(parsed: StructuredQuery, recency: SearchParams["rece
 }
 
 async function callDeepSeekSearch(
+	baseUrl: string,
 	apiKey: string,
 	query: string,
 	count: number,
 	params: SearchParamsWithFetch,
 ): Promise<DeepSeekSearchResponse> {
 	const fetchImpl = params.fetch ?? fetch;
-	const response = await fetchImpl(DEEPSEEK_SEARCH_URL, {
+	const response = await fetchImpl(`${baseUrl}/tools/search`, {
 		method: "POST",
 		headers: {
 			Accept: "application/json",
@@ -126,8 +125,10 @@ export async function searchDeepSeek(params: SearchParamsWithFetch): Promise<Sea
 		);
 	}
 
-	const keyOrResolver: ApiKey = params.authStorage.keys.resolver("deepseek", { sessionId: params.sessionId });
-	const data = await withAuth(keyOrResolver, key => callDeepSeekSearch(key, query, count, params), {
+	const tools = resolveDeepSeekTools();
+	if ("error" in tools) throw new SearchProviderError("deepseek", tools.error);
+	const key = tools.apiKey ?? params.authStorage.keys.resolver("deepseek", { sessionId: params.sessionId });
+	const data = await withAuth(key, apiKey => callDeepSeekSearch(tools.baseUrl, apiKey, query, count, params), {
 		signal: params.signal,
 		missingKeyMessage:
 			'DeepSeek credentials not found. Set DEEPSEEK_API_KEY or configure an API key for provider "deepseek".',
@@ -162,7 +163,12 @@ export class DeepSeekProvider extends SearchProvider {
 	readonly label = "DeepSeek";
 
 	isAvailable(authStorage: AuthStorage): boolean {
-		return authStorage.keys.source("deepseek") !== undefined || !!getEnvApiKey("deepseek");
+		const tools = resolveDeepSeekTools();
+		// The search chain records configuration errors and can try the next provider.
+		if ("error" in tools) throw new SearchProviderError("deepseek", tools.error);
+		return (
+			tools.apiKey !== undefined || authStorage.keys.source("deepseek") !== undefined || !!getEnvApiKey("deepseek")
+		);
 	}
 
 	search(params: SearchParamsWithFetch): Promise<SearchResponse> {

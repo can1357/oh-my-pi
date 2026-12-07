@@ -4202,10 +4202,13 @@ export interface ReaderOutput {
 /** Configuration for one remote reader. */
 export interface ReaderRemoteBackend {
   /** Remote reader service. */
-  kind: "jina" | "firecrawl" | "parallel"
+  kind: "jina" | "firecrawl" | "parallel" | "deepseek"
   /** API key for the service. */
   apiKey?: string
-  /** Override the service's default base URL. */
+  /**
+   * Optional Firecrawl base URL override. DeepSeek requires its `/v1` API
+   * root.
+   */
   baseUrl?: string
 }
 
