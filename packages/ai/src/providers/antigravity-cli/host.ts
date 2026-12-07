@@ -5,7 +5,7 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import * as path from "node:path";
-import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
@@ -16,15 +16,7 @@ import {
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
-import type {
-	AntigravityCliCheckpoint,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
-	Tool,
-	ToolResultMessage,
-} from "../../types";
+import type { AntigravityCliCheckpoint, Context, Message, Model, ProviderSessionState, Tool } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import agentDefinition from "./agent.md" with { type: "text" };
@@ -44,11 +36,10 @@ import {
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
-	toolResultImagesPrompt,
+	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
-import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
 const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
@@ -339,10 +330,8 @@ export class AgyHost implements ProviderSessionState {
 					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
 				} else {
 					pending?.expiry.cancel();
-					const steer = [
-						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
-						...plan.input.flatMap(inputBlocks),
-					];
+					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
+					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
 					if (steer.length > 0) {
 						const previous = this.#turn;
 						this.#prompt(steer);
@@ -358,10 +347,10 @@ export class AgyHost implements ProviderSessionState {
 							);
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
-					if (plan.toolResult) {
+					if (delivery) {
 						if (this.#pending !== pending || !pending || pending.state !== "parked")
 							throw new Error("Antigravity CLI tool continuation was interrupted");
-						this.#releasePending()?.settle(toMcpOutput(plan.toolResult));
+						this.#releasePending()?.settle(delivery.mcp);
 					}
 				}
 			} else {
@@ -1000,26 +989,6 @@ function toMcpTool(tool: Tool): McpToolDefinition {
 	const schema: unknown = normalizeSchemaForMCP(toolWireSchema(tool));
 	if (!isRecord(schema)) throw new Error(`Invalid schema for Antigravity CLI tool ${tool.name}`);
 	return { name: tool.name, description: tool.description, inputSchema: schema };
-}
-
-function toMcpOutput(result: ToolResultMessage): McpToolOutput {
-	const content = result.content.flatMap(part =>
-		part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
-	);
-	if (result.content.some(part => part.type === "image")) {
-		content.push({
-			type: "text",
-			text: prompt.render(toolResultImageReferenceTemplate, {
-				toolCallId: result.toolCallId,
-				toolName: result.toolName,
-				isError: result.isError,
-			}),
-		});
-	}
-	return {
-		content,
-		isError: result.isError,
-	};
 }
 
 function errorOutput(text: string): McpToolOutput {

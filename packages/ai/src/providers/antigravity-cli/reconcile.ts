@@ -12,8 +12,10 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../types";
+import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
-import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
+import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
+import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type ClampedPart = { type: "text"; text: string } | { type: "image"; digest: string };
@@ -191,22 +193,50 @@ export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] 
 	];
 }
 
-/** Deliver MCP tool-result images as ACP prompt blocks because agy offloads MCP media to unexposed files. */
-export function toolResultImagesPrompt(result: ToolResultMessage): ContentBlock[] {
-	const images = result.content.filter((part): part is ImageContent => part.type === "image");
-	if (images.length === 0) return [];
-	return [
-		{
-			type: "text",
-			text: prompt.render(toolResultImagesTemplate, {
-				toolCallId: result.toolCallId,
-				toolName: result.toolName,
-				isError: result.isError,
-			}),
-		},
-		...contentBlocks(images),
-		{ type: "text", text: "</tool_result>" },
-	];
+/**
+ * Largest UTF-8 text payload a tool result sends inline in its MCP reply. agy offloads MCP results
+ * over 10,240 bytes to a file; the margin covers its per-part framing.
+ */
+const MCP_INLINE_TEXT_BYTES = 8 * 1024;
+
+/** How one tool result reaches agy: the MCP reply plus ACP prompt blocks sent ahead of it. */
+export interface ToolResultDelivery {
+	mcp: McpToolOutput;
+	prompt: ContentBlock[];
+}
+
+/**
+ * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP images and
+ * oversized MCP text to files the tool-less bridge agent cannot open, so that content travels
+ * as a `<tool_result>` prompt block and the MCP reply points at it.
+ */
+export function toolResultDelivery(result: ToolResultMessage): ToolResultDelivery {
+	const texts: McpContent[] = [];
+	const images: ImageContent[] = [];
+	let textBytes = 0;
+	for (const part of result.content) {
+		if (part.type === "image") {
+			images.push(part);
+		} else {
+			texts.push({ type: "text", text: part.text });
+			textBytes += Buffer.byteLength(part.text, "utf8");
+		}
+	}
+	const whole = textBytes > MCP_INLINE_TEXT_BYTES;
+	if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
+	const attrs = { toolCallId: result.toolCallId, toolName: result.toolName, isError: result.isError };
+	const reference: McpContent = {
+		type: "text",
+		text: prompt.render(toolResultReferenceTemplate, { ...attrs, whole }),
+	};
+	return {
+		mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
+		prompt: [
+			{ type: "text", text: prompt.render(toolResultBlockTemplate, attrs) },
+			...contentBlocks(whole ? result.content : images),
+			{ type: "text", text: "</tool_result>" },
+		],
+	};
 }
 
 /** ACP input preserves text/image ordering and the complete image bytes. */
