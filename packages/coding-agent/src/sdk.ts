@@ -975,6 +975,11 @@ export interface CreateAgentSessionOptions {
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
+	/**
+	 * Whether this session may expose `todo` (still gated by `todo.enabled`). `false` drops it from this
+	 * session's tools only; subagents apply their own rule. Default: true
+	 */
+	enableTodo?: boolean;
 	/** Skip subprocess-kernel availability checks and prelude warmup */
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
@@ -1136,6 +1141,12 @@ export interface CreateAgentSessionOptions {
 	 * Print, RPC, ACP and subagent sessions read replies as text. Default: false.
 	 */
 	tuiTranscript?: boolean;
+	/**
+	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
+	 * drops reader-facing chrome (LaTeX/color formatting, personality). RPC and ACP clients keep it.
+	 * Default: false.
+	 */
+	printMode?: boolean;
 	/**
 	 * Name the unnamed session from the operator's messages once each reply begins
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
@@ -2864,6 +2875,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			enableLsp,
 			lspReadOnly,
 			enableIrc: restrictToolNames ? false : options.enableIrc,
+			enableTodo: options.enableTodo,
 			/**
 			 * Frozen at the last system-prompt rebuild: a mid-session `/skillful`
 			 * toggle rides the next turn's notice, never the tool prefix. The
@@ -4920,7 +4932,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				model: getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
-				personality: agentKind === "sub" ? "none" : cfgPersonality.get(settings),
+				personality: agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(settings),
+				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),

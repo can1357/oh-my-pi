@@ -107,7 +107,7 @@ Scale: `"find any bugs"` → small pool. `"thoroughly audit"` → broad pool + a
 </patterns>
 
 <execution>
-- Multi-phase work: capture in `todo`.
+{% if "todo" in tools %}- Multi-phase work: capture in `todo`.{% endif %}
 - Each pool item: self-contained target, change/read scope, acceptance.
 - Same-file mutation? One worker owns it; serialize shared boundaries.
 - Pool output is evidence, not truth. Read artifacts, gate findings, run final verification yourself.
