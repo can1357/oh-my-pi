@@ -11,7 +11,7 @@ export type CloudBrowserProviderId = (typeof CLOUD_BROWSER_PROVIDERS)[number];
 
 export type CloudFetch = (url: string, init: RequestInit) => Promise<Response>;
 
-/** Vendor profile or context ids omp created, by the key `profileKey` builds. */
+/** Vendor profile or context ids omp created, by `<provider>:<browser.cloud.profile>`. */
 export interface CloudProfileStore {
 	get(key: string): Promise<string | undefined>;
 	set(key: string, id: string): Promise<void>;
@@ -148,20 +148,8 @@ export async function releaseOnFailure<T>(
 	}
 }
 
-/**
- * The store key for the id of `profile`. A vendor id belongs to the endpoint and account (the API key, plus `scope`
- * for a vendor whose key reaches several projects) that created it; elsewhere it reads as deleted and would be
- * replaced. So each account keeps its own entry, and switching keys never overwrites another account's id. The key
- * is stored as a hash, never in plain text.
- */
-export function profileKey(
-	provider: CloudBrowserProviderId,
-	request: Pick<CloudSessionRequest, "apiKey" | "baseUrl">,
-	profile: string,
-	scope = "",
-): string {
-	const account = new Bun.CryptoHasher("sha256").update(request.apiKey).digest("hex").slice(0, 16);
-	return `${provider}:${request.baseUrl}:${account}:${scope}:${profile}`;
+export function profileKey(provider: CloudBrowserProviderId, profile: string): string {
+	return `${provider}:${profile}`;
 }
 
 /**

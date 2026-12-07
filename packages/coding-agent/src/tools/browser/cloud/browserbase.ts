@@ -22,7 +22,7 @@ async function contextId(
 	headers: Record<string, string>,
 	projectId: string | undefined,
 ): Promise<string> {
-	const key = profileKey("browserbase", request, profile, projectId);
+	const key = profileKey("browserbase", profile);
 	const known = await liveStoredId(request, "Browserbase", key, id => `/v1/contexts/${id}`, headers);
 	if (known) return known;
 	let created: unknown;
