@@ -23,6 +23,7 @@
 - Added `task.pendingJobs` to choose what happens when a subagent finishes with background jobs still running: `handoff` (default) returns its result at once and passes its running bash jobs to the parent, naming them in the result; `block` keeps reminding the subagent to wait for or cancel its jobs before it may end a turn.
 - A reply that shows no progress now shows what its request is doing: waiting for a response, a provider retry counting down (`529 · retry 3/10 in 18s`), waiting for the first event, or how long no data has arrived. Expand it for the request id, timeline, event rate and retries, and (in Tern) to open the raw stream, copy diagnostics, or abort and retry.
 - Replies whose request was retried by the provider, went silent for a minute or more, or took a minute to its first token keep a note saying so; the turn's usage line hover shows the request's first-token time, duration and request id.
+- Added an opt-in Redis session path and size index. Enable only after upgrading every writer, granting index access, and restarting writers or draining pre-grant operations. Disable before older builds write again. Disable and restart every writer before reducing index access (by [@sjawhar](https://github.com/sjawhar)).
 
 ### Changed
 

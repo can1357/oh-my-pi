@@ -696,6 +696,51 @@ Implementations and adapters:
 - `MemorySessionStorage`: map/chunk-backed in-memory storage for non-persistent sessions and tests
 - `IndexedSessionStorage`: shared local index plus ordered remote publication used by Redis/SQL-backed storage
 
+`RedisSessionStorage` keeps each session file in `<prefix>file:<path>`, with its mtime and title in `<prefix>meta` and `<prefix>title`. Its optional path index is **off by default**. Opening a store never enables it: disabled prefixes use the existing `SCAN` and `STRLEN` reads and write only the original file and metadata keys. Older and newer writers can share a disabled prefix, including users limited to those original keys or denied `GET`.
+
+On a disabled prefix each operation sends at most **one command that an older build does not send**: a whole listing reads the marker `<prefix>path-index` with one `GETRANGE`; a write, append, title update, move or delete checks the marker inside its script, with every key declared. If Redis refuses the declared index keys before running the script, or the script reports that the user may not `GET` the marker, the store sends the original operation. The refused attempt is the one extra client command. A store that last found the prefix filling or done, from that read or from a script that maintained the index, instead writes nothing and fails with a `NOPERM` error that names the prefix and says to restart the writer: from the refusal alone it cannot tell a disabled prefix from an enabled one whose writer lost its grants, and writing only the original keys would leave the index without that change. No refusal is remembered, so an ACL grant takes effect on the next operation; an operation already refused still writes only the original keys, which is why enabling follows the order below. Transport errors, malformed index data and script errors never mean that the index is off, and the store never retries them.
+
+A move or a delete therefore sends one script (`OMP_MOVE` or `OMP_REMOVE`) where older builds sent `RENAME` or `DEL`; with the marker absent the script runs that same command, and the metadata updates that follow are unchanged. Choosing `RENAME` or `DEL` from an earlier read of the marker would let an enabling step that completes in between leave the index listing a moved or deleted path, or missing the new one. A custom client passed as `client` must forward these two scripts through `send`, as it already forwards the write, append and title-update scripts.
+
+An operator may enable the index for **one prefix** only after **every writer** of that prefix runs an index-maintaining build and its Redis user may read and write the index keys and run the storage scripts. The precondition holds for every operation that can still write the prefix, not only for every writer process: an operation whose Redis user was refused the index keys when it began writes only the original keys, even if the keys are granted while it runs. Enable in this order:
+
+1. Grant the index keys (`<prefix>path-index`, `<prefix>paths` and `<prefix>sizes`) to every writer's Redis user. Give each reader the grants listed below.
+2. Restart every writer process of the prefix, or wait until each has finished every operation it began before the grant.
+3. Only then run the enabling step.
+
+The precondition holds throughout filling and while the index is enabled. Older builds do not maintain the index; allowing one to write an enabled prefix produces missing paths and stale sizes.
+
+```typescript
+await RedisSessionStorage.enablePathIndex({ client: redis, prefix: "omp:sessions:" });
+```
+
+The enabling step marks the prefix filling before scanning its existing file keys in batches. From that point, all current writers maintain `<prefix>paths` (a sorted set) and `<prefix>sizes` (a hash of byte sizes) in the same script as each file mutation. Readers continue scanning until the enabling step marks the fill done. Errors propagate; rerun the enabling step to finish an interrupted fill. Merely opening another writer does not finish it. The fill matches `<prefix>file:` literally, so the index holds only this prefix's keys even when the prefix contains `*`, `?`, `[`, `]` or `\`, which the disabled listing's `SCAN` pattern treats as glob syntax.
+
+After completion, a whole listing reads the path set once and the size hash once, with one `STRLEN` only for a path with no size row; the script that returns them checks in the same command that the marker is done, so a store opened before a disable never reads a cleared index. The store runs that read-only script with `EVAL_RO`, and with `EVAL` on Redis 6, which has no `EVAL_RO`, or for a user that Redis refuses `EVAL_RO`. A read-only user uses the completed index with one of these grants and no write command:
+
+- Redis 6: `~<prefix>*` (or the original keys plus the three index keys), `+@read`, `+@connection`, `+select` and `+eval`. Redis 6 files `SELECT` under `@keyspace`, and Bun's client sends it on connect.
+- Redis 7 and later: `%R~<prefix>*`, `+@read`, `+@connection` and `+eval_ro`. A user granted `~<prefix>*` and `+eval` instead also uses the index; `EVAL` does not run with the read-only `%R~` selector.
+
+A writer needs the same read grants to use the index when it lists. A user that Redis refuses the marker, both script commands or an index key lists with the scan, as on a disabled prefix. Enabling does not change the minimum supported Redis version. On Redis Cluster the prefix must share one hash slot (a hash tag such as `{omp}:sessions:`), as the existing multi-key scripts already require.
+
+Redis 6 has no script ACL dry-run API. Before an enabled mutation, the storage uses actual-key, non-mutating validation probes for the index and metadata commands. Expected HSET/ZADD argument-validation errors can therefore appear in Redis commandstats even when the storage operation succeeds. Other probe errors are not accepted as success. Probes that remove a field or member first find an unused name, so they reserve no file path and require no compensating-write grants.
+
+Before an older build writes the prefix again, disable the index and await the result:
+
+```typescript
+await RedisSessionStorage.disablePathIndex({ client: redis, prefix: "omp:sessions:" });
+```
+
+Disabling cancels prior in-flight fills, prevents them from changing the index or marking it done, and makes each store's next listing use the legacy scan. Reenabling rebuilds the set and hash from the current file keys rather than trusting the old index. No file-path name is reserved by this feature.
+
+To take the index keys back from a writer's Redis user, reverse that order:
+
+1. Run the disabling step above and await it.
+2. Restart every writer process of the prefix while its Redis user still holds the index keys.
+3. Only then narrow each writer's Redis user to the original keys.
+
+Waiting for a writer's operations to finish is not enough here: a writer keeps what it last read of the prefix between operations, so a writer that read the prefix as filling or enabled and is narrowed without a restart writes nothing and fails with the error above.
+
 `SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
 
 ### Manual storage maintenance

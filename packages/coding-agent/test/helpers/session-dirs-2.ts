@@ -34,7 +34,7 @@ export function createFakeRedis(): FakeRedis {
 		return Buffer.byteLength(next, "utf-8");
 	};
 
-	return {
+	const redis: FakeRedis = {
 		calls,
 		strings,
 		hashes,
@@ -63,6 +63,20 @@ export function createFakeRedis(): FakeRedis {
 				getHash(keys[1]).set(argv[0], argv[2]);
 				return 1;
 			}
+			// With no path-index mark, the move and delete scripts run RENAME or DEL on the file keys
+			// and leave the metadata to the caller. They run them through this double's `rename` and
+			// `del`, so `failNext("rename")` and `failNext("del")` still fail the operation.
+			if (script.includes("OMP_MOVE")) {
+				// [source, destination, mtime hash, title hash, mark, path set, size hash]
+				if (strings.has(keys[4])) throw new Error("Unsupported Redis script: this double keeps no path index");
+				return redis.rename(keys[0], keys[1]).then(() => [0]);
+			}
+			if (script.includes("OMP_REMOVE")) {
+				// [mtime hash, title hash, ...file keys, mark, path set, size hash]
+				if (strings.has(keys[keys.length - 3]))
+					throw new Error("Unsupported Redis script: this double keeps no path index");
+				return redis.del(...keys.slice(2, -3)).then(() => [0]);
+			}
 			throw new Error("Unsupported Redis script");
 		}),
 		get: op("get", (key: string) => strings.get(key) ?? null),
@@ -88,4 +102,5 @@ export function createFakeRedis(): FakeRedis {
 		hgetall: op("hgetall", (key: string) => Object.fromEntries(hashes.get(key) ?? [])),
 		hdel: op("hdel", (key: string, ...fields: string[]) => fields.filter(f => hashes.get(key)?.delete(f)).length),
 	};
+	return redis;
 }
