@@ -194,9 +194,9 @@ export interface OpenAICodexResponsesOptions extends StreamOptions {
 	preferWebsockets?: boolean;
 	serviceTier?: ServiceTier;
 	/**
-	 * Responses Lite transport opt-in. Normal inference defaults to full
-	 * Responses; provider-native compaction explicitly follows the model's
-	 * `useResponsesLite` flag.
+	 * Responses Lite transport opt-in. Defaults to full Responses unless
+	 * `PI_CODEX_RESPONSES_LITE` opts in; provider-native compaction resolves
+	 * the same way so it matches the normal turn's shape.
 	 */
 	responsesLite?: boolean;
 	/**
