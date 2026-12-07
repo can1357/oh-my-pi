@@ -1371,6 +1371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Retry state
 	readonly #recovery: TurnRecovery;
 	#textOutputCommitted = true;
+	#textOutputDiscardable = false;
 	#stopTimeTodoRemindersEnabled = true;
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
@@ -2833,6 +2834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			contextFitsModel: (model, excludedMessage) => this.#maintenance.contextFitsModel(model, excludedMessage),
 			textOutputCommitted: () => this.#textOutputCommitted,
+			textOutputDiscardable: () => this.#textOutputDiscardable,
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
@@ -6092,6 +6094,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 			}
+			if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
+				// The stream died after text rendered: keep the partial turn and
+				// continue from where it stopped. Replay would duplicate committed text
+				// and a trailing assistant prefill is rejected. Discardable text
+				// (`--mode json`) could be replayed, but continuing keeps what streamed.
+				maintenanceRoute("committed-text-stream-stall-continued");
+				endLoop({ continuing: true });
+				return;
+			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
 			if (!requestBodyTimeoutTerminal && (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg))) {
 				const didRetry = await this.#recovery.handleRetryableError(
@@ -6107,13 +6118,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
-				endLoop({ continuing: true });
-				return;
-			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
-				// The stream died after text rendered: replay would duplicate it and
-				// a trailing assistant prefill is rejected, so keep the partial turn
-				// and continue from where it stopped.
-				maintenanceRoute("committed-text-stream-stall-continued");
 				endLoop({ continuing: true });
 				return;
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
@@ -8539,9 +8543,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendSessionInit(cached.init);
 	}
 
-	/** Marks streamed text as committed or buffered for turn-recovery replay decisions. */
-	setTextOutputCommitted(committed: boolean): void {
+	/**
+	 * Marks streamed text as committed or buffered for turn-recovery replay decisions. `discardable` marks committed
+	 * text whose consumer drops a failed attempt (`--mode json`), so it does not block a replay.
+	 */
+	setTextOutputCommitted(committed: boolean, { discardable = false }: { discardable?: boolean } = {}): void {
 		this.#textOutputCommitted = committed;
+		this.#textOutputDiscardable = committed && discardable;
 	}
 
 	/** Current retry attempt (0 if not retrying) */
