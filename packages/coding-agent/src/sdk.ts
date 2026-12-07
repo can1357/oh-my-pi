@@ -5780,6 +5780,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						advisorSession.state = new ToolConversationState();
 					},
 					release: () => {
+						// oxlint-disable-next-line unicorn/no-useless-spread -- a callback may unregister another mid-release
 						for (const callback of [...releaseCallbacks]) callback();
 						releaseCallbacks.clear();
 						// Through the getter: a store no call created yet is created closed, so a
