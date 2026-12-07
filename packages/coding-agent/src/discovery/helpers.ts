@@ -235,6 +235,24 @@ export function parseModelList(value: unknown): string[] | undefined {
 	return normalized.length > 0 ? normalized : undefined;
 }
 
+/**
+ * An agent's MCP server declaration, from frontmatter `mcp:` or `task.agentMcp`: absent, `*` or
+ * `true` → every server (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
+ * other value, YAML-null (an empty `mcp:` or a list commented out) and malformed values included,
+ * grants no server rather than widening access.
+ */
+export function parseAgentMcp(raw: unknown): string[] | undefined {
+	const flag = parseBoolean(raw);
+	const keyword = typeof raw === "string" ? raw.trim() : undefined;
+	if (raw === undefined || flag === true || keyword === "*") return undefined;
+	if (flag === false || keyword === "none") return [];
+	return (
+		parseArrayOrCSV(raw)
+			?.map(s => s.trim())
+			.filter(Boolean) ?? []
+	);
+}
+
 /** Parsed agent fields from frontmatter (excludes source/filePath/systemPrompt) */
 export interface ParsedAgentFields {
 	name: string;
@@ -339,20 +357,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
-	// mcp: absent, `*` or `true` → every server; `none`, `false` or `[]` → none; else the named servers.
-	// Any other declaration, YAML-null (an empty `mcp:` or a list commented out) and malformed values
-	// included, grants no server rather than widening access.
-	const rawMcp = frontmatter.mcp;
-	const mcpFlag = parseBoolean(rawMcp);
-	const mcpKeyword = typeof rawMcp === "string" ? rawMcp.trim() : undefined;
-	const mcp =
-		rawMcp === undefined || mcpFlag === true || mcpKeyword === "*"
-			? undefined
-			: mcpFlag === false || mcpKeyword === "none"
-				? []
-				: (parseArrayOrCSV(rawMcp)
-						?.map(s => s.trim())
-						.filter(Boolean) ?? []);
+	const mcp = parseAgentMcp(frontmatter.mcp);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
