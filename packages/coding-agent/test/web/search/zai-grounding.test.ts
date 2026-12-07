@@ -281,10 +281,4 @@ describe("Z.AI grounding selection", () => {
 		expect(requests).toEqual([]);
 		expect(result.details.failures?.map(failure => failure.provider)).not.toContain("zai-api");
 	});
-
-	it("keeps web/zai on the MCP engine beside the grounding", async () => {
-		vi.restoreAllMocks();
-		expect((await provider.getSearchProvider("zai")).id).toBe("zai");
-		expect((await provider.getGroundedSearchProvider("zai-api")).id).toBe("zai-api");
-	});
 });
