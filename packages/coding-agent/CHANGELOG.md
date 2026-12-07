@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 - A queued message no longer backgrounds a `bash` run while a tool command in it waits on the user's `propose` verdict, so the turn no longer ends with the plan undecided ([#21990](https://github.com/can1357/oh-my-pi/pull/21990) by [@abilliontokens](https://github.com/abilliontokens))
 
 ## [19.4.8] - 2026-12-07
