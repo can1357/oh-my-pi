@@ -309,6 +309,38 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 	},
 );
 
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"writes the touch hook preload into the XDG cache",
+	async () => {
+		using temp = TempDir.createSync("/tmp/omp-touch-hook-xdg-");
+		const xdg = temp.join("xdg-cache");
+		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import * as os from "node:os";
+import * as path from "node:path";
+import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+const config = path.join(process.env.OMP_HOOK_TEST_ROOT, "config");
+process.env.PI_CONFIG_DIR = path.relative(os.homedir(), config);
+setAgentDir(path.join(config, "agent"));
+console.log(await touchHookDir());`,
+			],
+			{
+				cwd: import.meta.dir,
+				env: { ...process.env, BUN_OPTIONS: "", OMP_HOOK_TEST_ROOT: temp.path(), XDG_CACHE_HOME: xdg },
+				stdout: "pipe",
+			},
+		);
+		expect(await child.exited).toBe(0);
+		const dir = (await new Response(child.stdout).text()).trim();
+		expect(path.dirname(dir)).toBe(path.join(xdg, "omp", "cache", "touch-hook"));
+		expect(await Bun.file(path.join(dir, "_omp_preload.cjs")).exists()).toBe(true);
+	},
+);
+
 // Windows refuses to rename over a file another process holds open (#21819).
 it("keeps the hook file a concurrent call published when the rename over it is refused", async () => {
 	const temp = TempDir.createSync("@omp-touch-hook-stage-");

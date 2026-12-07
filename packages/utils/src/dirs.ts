@@ -1161,6 +1161,11 @@ export function getTaskAgentsCachePath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
 }
 
+/** Get the touch hook cache directory for the active agent. */
+export function getTouchHookCacheDir(): string {
+	return dirs.agentSubdir(undefined, path.join("cache", "touch-hook"), "cache");
+}
+
 /** Get the skill descriptions database (~/.omp/agent/skill-descriptions.db; XDG default: $XDG_DATA_HOME/omp/skill-descriptions.db). */
 export function getSkillDescriptionsDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "skill-descriptions.db", "data");
