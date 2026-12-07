@@ -7,7 +7,7 @@
 - Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
-- Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan
+- Added the `web/serpapi` search engine (`SERPAPI_API_KEY` or `/login serpapi`): Google results through SerpApi, kept out of the default `web` chain because each request spends a search of the plan ([#22067](https://github.com/can1357/oh-my-pi/pull/22067) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
