@@ -266,6 +266,86 @@ describe("scorecard", () => {
 	});
 });
 
+describe("treemap", () => {
+	const disk = [
+		["target/", "18.2 GB"],
+		["Docker images", "12.7 GB"],
+		["models", "9.4 GB"],
+		["node_modules", "6.1 GB"],
+		["bun cache", "4.3 GB"],
+		["DerivedData", "3.9 GB"],
+		["rest", "2.4 GB"],
+	];
+
+	it.each([false, true])("gives disk usage proportional, labelled tiles (total row: %s)", total => {
+		const rows = total ? [...disk, ["Total", "57 GB"]] : disk;
+		const table = analyzeTable(["Location", "Size"], rows);
+		const plan = planChart(table)!;
+		expect(plan.kind).toBe("treemap");
+		const svg = renderChartSvg(buildChart(table, plan)!);
+		const tiles = [
+			...svg.matchAll(
+				/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]* fill="var\(--(c\d|border)\)"/g,
+			),
+		].map(([, x, y, w, h, color]) => ({ x: Number(x), y: Number(y), w: Number(w), h: Number(h), color }));
+		expect(tiles).toHaveLength(disk.length);
+		const area = tiles.reduce((sum, tile) => sum + tile.w * tile.h, 0);
+		const ink = [...svg.matchAll(/<text x="([\d.]+)" y="([\d.]+)" fill="var\(--fg\)"([^>]*)>([^<]*)<\/text>/g)];
+		expect(svg).toContain("18.2 GB · 32%");
+		for (const [at, [name, figure]] of disk.entries()) {
+			const tile = tiles[at]!;
+			expect((tile.w * tile.h) / area).toBeCloseTo(Number.parseFloat(figure!) / 57, 3);
+			expect(tile.color).toBe(name === "rest" ? "border" : `c${at + 1}`);
+			for (const content of [name, figure]) {
+				const label = ink.find(([, , , , shown]) => shown === content || shown?.startsWith(`${content} · `))!;
+				expect(label).toBeDefined();
+				const [, x, y, attrs, shown] = label;
+				const cx = Number(x);
+				const baseline = Number(y);
+				const size = Number(/font-size="(\d+)"/.exec(attrs!)?.[1] ?? 13);
+				// Conservative DejaVu Sans advances for these short ASCII labels.
+				const width = shown!.length * (content === name ? 0.75 : 0.64) * size;
+				const left = attrs!.includes('text-anchor="middle"') ? cx - width / 2 : cx;
+				expect(left).toBeGreaterThan(tile.x);
+				expect(left + width).toBeLessThan(tile.x + tile.w);
+				expect(baseline - size).toBeGreaterThan(tile.y);
+				expect(baseline + size / 3).toBeLessThan(tile.y + tile.h);
+			}
+		}
+		if (total) expect(svg).toContain("Total: 57 GB");
+	});
+
+	it("keeps a small share bar but gives many written shares a treemap", () => {
+		const small = analyzeTable(
+			["Status", "Count"],
+			[
+				["Ported", "248"],
+				["Redesigned", "125"],
+				["Missing", "786"],
+			],
+		);
+		expect(planChart(small)?.kind).toBe("share");
+
+		const written = analyzeTable(
+			["Component", "Share"],
+			disk.map(([name], at) => [name!, `${[32, 22, 16, 11, 8, 7, 4][at]}%`]),
+		);
+		const plan = planChart(written)!;
+		expect(plan.kind).toBe("treemap");
+		expect(renderChartSvg(buildChart(written, plan)!)).not.toContain("32% · 32%");
+	});
+
+	it("does not turn a list of independent unit prices or a mismatched total into shares", () => {
+		const prices = analyzeTable(
+			["Service", "Price per job"],
+			disk.map(([name], at) => [name!, `$${at + 1}`]),
+		);
+		const subtotal = analyzeTable(["Location", "Size"], [...disk, ["Total", "80 GB"]]);
+		expect(planChart(prices)?.kind).toBe("bar");
+		expect(planChart(subtotal)?.kind).toBe("bar");
+	});
+});
+
 describe("chart label column", () => {
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).

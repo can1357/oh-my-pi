@@ -184,6 +184,7 @@ const OWN_FRAME: Partial<Record<ChartKind, true>> = {
 	scatter: true,
 	change: true,
 	stacked: true,
+	treemap: true,
 	timeline: true,
 	waterfall: true,
 	slope: true,
@@ -608,7 +609,7 @@ type Shape = Pick<ChartPlan, "kind" | "series"> &
  * - `range`, `butterfly`, `bullet`, `ladder`, `histogram`: the columns {@link rangeColumns},
  *   {@link opposedColumns}, {@link findTarget}, {@link tableLadders} and {@link histogramColumns} find.
  * - a share of one total, a cloud of points, a run of steps or a comparison of two conditions
- *   (`share`, `scatter`, `timeline`, `waterfall`, `stat`): the guess's, which the values alone decide.
+ *   (`share`, `treemap`, `scatter`, `timeline`, `waterfall`, `stat`): the guess's, which the values alone decide.
  */
 function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind: ChartKind): Shape[] {
 	const { label, measures, results, lead, shared, metricRows = 0, conditions } = reading;
@@ -703,6 +704,7 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 		case "histogram":
 			return over(histogramColumns(table, measures)?.counts);
 		case "share":
+		case "treemap":
 		case "scatter":
 		case "timeline":
 		case "waterfall":

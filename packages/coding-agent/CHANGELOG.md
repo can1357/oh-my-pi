@@ -6,6 +6,7 @@
 
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
+- Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
 
 ### Changed
 
