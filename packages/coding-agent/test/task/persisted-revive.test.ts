@@ -195,6 +195,8 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 interface ReviveOwnerOptions {
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
+	/** The root's `allowRestrictedExtensionTools` policy. */
+	allowRestrictedExtensionTools?: boolean;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -212,6 +214,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
 		preparedExtensions: owner.preparedExtensions,
+		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
 	} as unknown as AgentSession;
@@ -439,6 +442,36 @@ describe("persisted subagent revival", () => {
 		expect(revived.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "yield"]));
 		expect(revived.getEnabledToolNames()).not.toContain("bash");
 		expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
+	});
+
+	it("admits owner extension tools in restricted revival when the root opted in (#20291)", async () => {
+		const cwd = makeTempDir();
+		const toolExtension: PreparedExtension = {
+			path: "<owner-tools>",
+			resolvedPath: "<owner-tools>",
+			factory: pi => {
+				pi.registerTool({
+					name: "owner_probe",
+					label: "Owner Probe",
+					description: "An owner extension tool admitted by the root's opt-in.",
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: "probe" }] };
+					},
+				});
+			},
+			error: null,
+		};
+		const { revive } = await realReviver(
+			cwd,
+			{ restrictToolNames: true, modelRole: "default" },
+			{ preparedExtensions: [toolExtension], allowRestrictedExtensionTools: true },
+		);
+
+		const revived = await revive();
+		expect(revived.getAllToolNames()).toContain("owner_probe");
+		// Admitted, but the persisted roster does not name it.
+		expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
 	});
 
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
@@ -709,7 +742,7 @@ describe("persisted subagent revival", () => {
 			scopedModels: () => models,
 		});
 		mentions.syncFromBranch();
-		mentions.expandMentions("^mock/mentioned");
+		mentions.register("mock/mentioned");
 		return mentions.sessionAgents();
 	}
 
@@ -888,6 +921,52 @@ describe("persisted subagent revival", () => {
 			{ settings: Settings.isolated({ modelRoles: { advisor: "anthropic/claude-haiku-4-5" } }) },
 		);
 		expect(revivedSettings(created).getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
+	});
+
+	// If this regresses, a cold-revived child whose agent's `skills` allowlist narrowed its list gets every discovered
+	// skill back in its `skill://` registry and passes them all to the subagents it spawns.
+	it("restores the skill list a spawn's skills allowlist narrowed, keeping its unlisted skills hidden", async () => {
+		const created = stubCreate();
+		const cwd = makeTempDir();
+		for (const name of ["revive-alpha", "revive-beta", "revive-gamma"]) {
+			await Bun.write(
+				path.join(cwd, ".omp", "skills", name, "SKILL.md"),
+				`---\nname: ${name}\ndescription: ${name} skill\n---\n${name} body\n`,
+			);
+		}
+		const ref = createRef(
+			await createPersistedSession(cwd, { skills: ["revive-alpha", "revive-beta"], hiddenSkills: ["revive-beta"] }),
+		);
+		await (
+			await reviverFor(cwd, ref)
+		)(ref);
+		expect(created.options?.skills?.map(skill => ({ name: skill.name, hidden: skill.hide === true }))).toEqual([
+			{ name: "revive-alpha", hidden: false },
+			{ name: "revive-beta", hidden: true },
+		]);
+
+		await revivePersisted({ skills: [] });
+		expect(created.options?.skills).toEqual([]);
+		// A contract without the field leaves skill discovery to the revived session, as before.
+		await revivePersisted();
+		expect(created.options?.skills).toBeUndefined();
+	});
+
+	// If this regresses, a narrowed child whose skills come from the owner's explicit or configured extension packages
+	// revives without them: the restoring discovery runs outside createAgentSession's extension-root scope.
+	it("restores narrowed skills from the live owner's extension roots", async () => {
+		const created = stubCreate();
+		const cwd = makeTempDir();
+		const extension = path.join(cwd, "owner-extension");
+		await Bun.write(
+			path.join(extension, "skills", "revive-extension", "SKILL.md"),
+			"---\nname: revive-extension\ndescription: revive-extension skill\n---\nrevive-extension body\n",
+		);
+		const ref = createRef(await createPersistedSession(cwd, { skills: ["revive-extension"] }));
+		await (
+			await reviverFor(cwd, ref, { extensionRoots: () => ({ ...MERGE_ROOTS, explicit: [extension] }) })
+		)(ref);
+		expect(created.options?.skills?.map(skill => skill.name)).toEqual(["revive-extension"]);
 	});
 
 	it.each([

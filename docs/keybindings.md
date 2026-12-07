@@ -75,8 +75,10 @@ app.history.search: []
 | `app.session.delete`         | `Backspace`, `Delete`                                                 | Ask to delete the selected session in the resume picker; a key that also deletes backward edits a typed search query instead                           |
 | `app.session.pin`            | `Alt+K`                                                               | Pin the selected session in the resume picker; pinned sessions stay on top, including in search results                                                |
 | `app.session.unpin`          | `Alt+Shift+K`                                                         | Unpin the selected session in the resume picker                                                                                                        |
+| `app.session.family`         | `Alt+E`                                                               | Show or hide how the selected session's rewinds, edits and retries fork in the resume picker: a graph in a popover over the list in Tern, unfolded in the list elsewhere |
 | `app.tree.previousBranch`    | Unbound                                                               | Jump to the previous visible branch in `/tree` ([details](./tree.md))                                                                                  |
 | `app.tree.nextBranch`        | Unbound                                                               | Jump to the next visible branch in `/tree` ([details](./tree.md))                                                                                      |
+| `app.tree.graph`             | `Alt+B`                                                               | Swap `/tree` between its Branches graph and its entry list ([details](./tree.md))                                                                      |
 
 To disable push-to-talk while keeping speech-to-text available through a separate toggle binding:
 
@@ -102,6 +104,8 @@ Press `Ctrl+C` to clear an unsent composer draft, then `Up` to recall it. Older 
 Cleared drafts preserve whitespace, collapsed pastes, and image attachments in the current editor's bounded history (100 entries). They are not written to persistent prompt history and do not appear in `Ctrl+R` search. Closing the process discards these canceled drafts; the separate save-on-exit behavior still applies to text currently in the composer. This is not a per-agent stash: history follows the editor, including when Agent Hub changes focus.
 
 The existing double-`Ctrl+C` exit behavior is unchanged. Empty clears do not add history entries.
+
+To guard a non-empty draft against a stray `Ctrl+C`, set **Clear Confirmation** (`input.confirmClear`) to `double` (a second press within a moment clears) or `confirm` (a yes/no dialog). A clear that passes the gate does not arm the double-`Ctrl+C` exit. Likewise, **Confirm Stopping a Turn** (`input.confirmInterrupt`) makes `Esc` on a running main-agent turn ask before stopping it; the working row's stop control still stops at once.
 
 Recovery is on by default. Turn off **Recall Cleared Drafts** in `/settings` under Interaction > Input, or set `composer.recallClearedDrafts: false`. This takes effect on the next clear without restarting; previously retained drafts remain in history until evicted or the editor closes.
 

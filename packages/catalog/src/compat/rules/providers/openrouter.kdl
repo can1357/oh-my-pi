@@ -1,8 +1,15 @@
 // Provider-wire compat for "openrouter"; regenerated from the frozen census using deployment contract selectors.
 
 provider "openrouter" {
+	endpoint-type "gateway" {
+		// OpenRouter-schema listings; relays copying the schema serve its wire.
+		detect entry-has="architecture pricing top_provider"
+	}
 	default-model "openai/gpt-5.5"
 	env "OPENROUTER_API_KEY"
+	on-api "openrouter" "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
 	// A keyed `/models` call is filtered by workspace guardrails (model and
 	// provider allow-lists); an anonymous call returns the public roster. A
 	// successful fetch therefore replaces bundled chat rows.
@@ -242,6 +249,17 @@ provider "openrouter" {
 	models "meta/muse-spark-1.1" "meta/muse-spark-1.2" "meta/muse-spark-1.2-contributor" \
 		"meta/muse-spark-1.3" "meta/muse-spark-1.3-contributor" "meta/muse-wonder" {
 		supports-tool-choice #false
+	}
+	// OpenRouter also routes these Muse SKUs to Google Vertex (endpoints listing,
+	// 2026-12-03), whose 30 MB request cap rejects an image-heavy history with 400
+	// "The message size (N bytes) exceeds 30.000MB limit". Inline images keep
+	// 24 MB; the body limit lets the newest user message's and tool result's
+	// images use the rest. Applied only on openrouter.ai; a custom baseUrl keeps
+	// its own limit.
+	models "meta/muse-ember" "meta/muse-spark-1.3" "meta/muse-wonder" {
+		catalog-endpoint-budgets #true
+		inline-image-byte-budget 24000000
+		request-body-byte-limit 30000000
 	}
 	class "minimax" {
 		family "m3" {

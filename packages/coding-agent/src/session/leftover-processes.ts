@@ -9,6 +9,7 @@ import { killLeftoverProcesses, type LeftoverProcess, listLeftoverProcesses } fr
 import { listServices } from "../launch/services";
 import leftoverProcessesPrompt from "../prompts/system/leftover-processes.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { cfgLaunchEnabled } from "../tools/settings";
 import type { SessionManager } from "./session-manager";
 
 /** How long a service listing may hold up a yield or a dispose. */
@@ -64,6 +65,7 @@ export class LeftoverProcessTracker {
 			})),
 			hasAmpersand: fresh.some(proc => proc.kind === "&"),
 			hasNohup: fresh.some(proc => proc.kind === "nohup"),
+			servicesEnabled: cfgLaunchEnabled.get(this.#host.settings),
 		});
 		logger.debug("Leftover processes: sending reminder", { pids: fresh.map(proc => proc.pid) });
 		const message: Message = {
@@ -89,27 +91,57 @@ export class LeftoverProcessTracker {
 		if (killed > 0) logger.debug("Leftover processes: reaped at session end", { killed });
 	}
 
-	/** Leftover roots; undefined when the service registry cannot be read (nothing is safe to act on). */
+	/** Leftover roots; undefined when they cannot be listed (nothing is safe to act on). */
 	async #list(): Promise<LeftoverProcess[] | undefined> {
-		const sessionId = this.#host.sessionManager.getSessionId();
-		const excluded: number[] = [];
-		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
-			if (job.status === "running" && job.process) excluded.push(...job.process.pids());
+		try {
+			return await this.#listRoots();
+		} catch (error) {
+			// Both callers run at run or session end: a throw would skip `session_stop` and the passes after it.
+			logger.warn("Leftover processes: process listing failed; leaving processes alone", { error: String(error) });
+			return undefined;
 		}
-		const held = heldShellProcesses(sessionId);
-		const leftovers = listLeftoverProcesses(sessionId, held, excluded);
+	}
+
+	/** Leftover roots; undefined when the service registry cannot be read. */
+	async #listRoots(): Promise<LeftoverProcess[] | undefined> {
+		const leftovers = this.#listOutsideJobs([]);
 		if (leftovers.length === 0) return leftovers;
 		// Services started by the bash tool carry the tag too: only consult the daemon when
 		// there is something to exclude them from.
 		const toolSession = this.#host.toolSession();
 		if (!toolSession) return leftovers;
+		const servicePids: number[] = [];
 		try {
 			const units = await listServices(toolSession, AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS));
-			for (const unit of units) excluded.push(...unit.pids);
+			for (const unit of units) servicePids.push(...unit.pids);
 		} catch (error) {
 			logger.warn("Leftover processes: service list failed; leaving processes alone", { error: String(error) });
 			return undefined;
 		}
-		return listLeftoverProcesses(sessionId, held, excluded);
+		return this.#listOutsideJobs(servicePids);
+	}
+
+	/**
+	 * Leftover roots outside `excludedPids` and the running jobs' processes. A running job keeps starting externals (a
+	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
+	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
+	 */
+	#listOutsideJobs(excludedPids: readonly number[]): LeftoverProcess[] {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		return listLeftoverProcesses(
+			sessionId,
+			heldShellProcesses(sessionId),
+			[...excludedPids, ...this.#runningJobPids()],
+			() => this.#runningJobPids(),
+		);
+	}
+
+	/** Live pids of the session's running async jobs (bash jobs, in their in-process shells). */
+	#runningJobPids(): number[] {
+		const pids: number[] = [];
+		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
+			if (job.status === "running" && job.process) pids.push(...job.process.pids());
+		}
+		return pids;
 	}
 }

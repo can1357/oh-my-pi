@@ -139,7 +139,7 @@ pub struct ShellInit {
 	/// Positional parameters.
 	pub args:        Vec<BString>,
 	/// Imported environment (names that are not identifiers are skipped;
-	/// `BASH_FUNC_name%%` entries define exported functions).
+	/// `BASH_FUNC_name%%`/`BASH_FUNC_name()` entries define exported functions).
 	pub env:         Vec<(BString, BString)>,
 	/// Working directory (absolute).
 	pub cwd:         BString,
@@ -1601,11 +1601,10 @@ impl Shell {
 			init.cwd.clone()
 		};
 		for (name, value) in &init.env {
-			if let Some(func) = name
-				.strip_prefix(b"BASH_FUNC_")
-				.and_then(|n| n.strip_suffix(b"%%"))
-			{
-				import_function(&mut k, cx.store, func, value);
+			if let Some(func) = exported_function_name(name) {
+				if !shadowed_legacy_export(&init.env, name, func) {
+					import_function(&mut k, cx.store, func, value);
+				}
 			} else if is_ident(name) {
 				let value = if zsh_on_windows && name == "HOME" {
 					builtins::zsh_dir::windows_spelling(value, value)
@@ -2830,7 +2829,27 @@ impl Shell {
 	}
 }
 
-/// Define a function exported through the environment (`BASH_FUNC_f%%`).
+/// The function name an exported-function environment entry names, spelled
+/// `BASH_FUNC_name%%` or `BASH_FUNC_name()`.
+pub(crate) fn exported_function_name(name: &[u8]) -> Option<&[u8]> {
+	let rest = name.strip_prefix(b"BASH_FUNC_")?;
+	rest
+		.strip_suffix(b"%%")
+		.or_else(|| rest.strip_suffix(b"()"))
+}
+
+/// Whether `name` is the bash 4.2 `BASH_FUNC_func()` spelling of a function
+/// `env` also exports as `BASH_FUNC_func%%`: the `%%` entry wins whatever the
+/// order. Only legacy entries scan `env`, and they are rare.
+pub(crate) fn shadowed_legacy_export(env: &[(BString, BString)], name: &[u8], func: &[u8]) -> bool {
+	name.ends_with(b"()")
+		&& env
+			.iter()
+			.any(|(other, _)| other.ends_with(b"%%") && exported_function_name(other) == Some(func))
+}
+
+/// Define a function exported through the environment (`BASH_FUNC_f%%` or
+/// the bash 4.2 `BASH_FUNC_f()` spelling).
 fn import_function(k: &mut Kernel, store: &mut dyn StateStore, name: &[u8], value: &[u8]) {
 	if let Some(rec) = imported_function(k, name, value) {
 		if let Record::Func { unit, .. } = &rec
@@ -2843,9 +2862,9 @@ fn import_function(k: &mut Kernel, store: &mut dyn StateStore, name: &[u8], valu
 	}
 }
 
-/// The function a `BASH_FUNC_name%%` environment entry defines (`None` when
-/// the text is not exactly that function), for a new shell's state
-/// ([`Shell::create`], the in-engine nested shell).
+/// The function a `BASH_FUNC_name%%` or `BASH_FUNC_name()` environment entry
+/// defines (`None` when the text is not exactly that function), for a new
+/// shell's state ([`Shell::create`], the in-engine nested shell).
 pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record> {
 	if !value.starts_with(b"() {") {
 		return None;

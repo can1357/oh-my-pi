@@ -21,14 +21,12 @@ import type { GlMrApi } from "../tools/gl-types";
 import { formatMrView, getOrFetchMr } from "../tools/gl-view";
 import {
 	assertGitlabHostTrustedForEnvToken,
-	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
 	getOrFetchMrDiff,
-	isGitlabHostSegment,
 	resolveDefaultGitlabProjectMemoized,
 } from "../tools/glab-mr";
 import { formatFreshnessNote } from "../tools/github-cache";
-import { gitlab } from "../utils/gitlab";
+import { GITLAB_HOST_PATTERN, gitlab, isGitlabHostSegment } from "../utils/gitlab";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
 

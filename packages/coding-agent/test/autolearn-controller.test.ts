@@ -18,7 +18,11 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type AutoLearnCaptureRunnerOptions, createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	type AutoLearnCaptureRunnerOptions,
+	type AutoLearnCaptureStop,
+	createAutoLearnCaptureRunner,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -270,7 +274,9 @@ describe("isolated auto-learn capture", () => {
 		});
 	}
 
-	type CaptureOptions = Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "createSessionId"> & {
+	type CaptureOptions = Partial<
+		Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "onCaptureStopped" | "createSessionId" | "settings">
+	> & {
 		onCreate?: (options: AgentOptions) => void;
 	};
 	function captureRunner(
@@ -281,6 +287,7 @@ describe("isolated auto-learn capture", () => {
 	) {
 		return createAutoLearnCaptureRunner({
 			sourceAgent,
+			settings: Settings.isolated(),
 			captureTools: () => tools,
 			createAgent: agentOptions => {
 				onCreate?.(agentOptions);
@@ -311,7 +318,7 @@ describe("isolated auto-learn capture", () => {
 		const mock = createMockModel({
 			responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
 		});
-		const readTool: AgentTool = { ...tool("read", "Read files"), concurrency: "shared", intent: "require" };
+		const readTool: AgentTool = { ...tool("read", "Read files"), intent: "require" };
 		const learnTool = tool("learn", "Remember a fact");
 		const sourceAgent = source(mock, [readTool, learnTool, manageSkillTool], {
 			streamFn: mock.stream,
@@ -690,6 +697,50 @@ describe("isolated auto-learn capture", () => {
 		expect(closeCalls).toBe(1);
 		expect(providerState?.size).toBe(0);
 	});
+
+	it("stops a capture whose model keeps repeating the same learn call", async () => {
+		const learnCall = { type: "toolCall", name: "learn", arguments: { memory: "Capture complete; stop." } } as const;
+		const mock = createMockModel({ handler: () => ({ content: [".", learnCall] }) });
+		const execute = spyFunction(async () => ({ content: text("Lesson stored.") }));
+		const learnTool = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }), execute });
+		const stops: AutoLearnCaptureStop[] = [];
+		const runCapture = captureRunner(mock.stream, source(mock, [learnTool]), [learnTool], {
+			settings: Settings.isolated({ "model.toolCallLoopGuard.threshold": 3 }),
+			onCaptureStopped: stop => stops.push(stop),
+		});
+
+		await runCapture("Automated capture prompt");
+
+		expect(mock.calls).toHaveLength(3);
+		expect(execute).toHaveBeenCalledTimes(3);
+		expect(stops).toEqual([{ reason: "repeated-tool-call", toolName: "learn", count: 3 }]);
+	});
+
+	it.each([
+		{ label: "the default ten", settings: {}, requests: 10 },
+		{ label: "autolearn.maxTurns", settings: { "autolearn.maxTurns": 4 }, requests: 4 },
+	])(
+		"stops a capture whose calls never repeat at $label model requests, with the loop guard off",
+		async ({ settings, requests }) => {
+			let turn = 0;
+			const mock = createMockModel({
+				handler: () => ({
+					content: [{ type: "toolCall", name: "learn", arguments: { memory: `Lesson ${++turn}` } }],
+				}),
+			});
+			const learn = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }) });
+			const stops: AutoLearnCaptureStop[] = [];
+			const runCapture = captureRunner(mock.stream, source(mock, [learn]), [learn], {
+				settings: Settings.isolated({ ...settings, "model.toolCallLoopGuard.enabled": false }),
+				onCaptureStopped: stop => stops.push(stop),
+			});
+
+			await runCapture("Automated capture prompt");
+
+			expect(mock.calls).toHaveLength(requests);
+			expect(stops).toEqual([{ reason: "turn-limit", turns: requests }]);
+		},
+	);
 });
 
 describe("buildAutoLearnInstructions", () => {

@@ -1160,7 +1160,7 @@ mod tests {
 		let error = tempfile::tempfile().expect("stderr file");
 		let env: HashMap<String, String> = std::env::vars().collect();
 		let mut invocation = Invocation::new(
-			std::iter::once("flock").chain(args.iter().copied()).map(str::to_owned).collect(),
+			std::iter::once("flock").chain(args.iter().copied()).map(OsString::from).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
