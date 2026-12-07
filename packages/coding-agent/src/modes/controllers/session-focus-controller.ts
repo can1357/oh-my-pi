@@ -313,6 +313,7 @@ export class SessionFocusController {
 		const resultTools = new Set<string>();
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
+			renew: true,
 			onCommit: context => {
 				for (const message of context.messages) {
 					const key = transcriptKey(message);

@@ -220,6 +220,7 @@ describe("EventController async update finalization", () => {
 			contentInHistory: node => term.backend.contentInHistory(node),
 			replayHistory: () => replays++,
 			redescribe: () => {},
+			renew: () => {},
 		});
 		const frame = async (...events: object[]) => {
 			await fixture.feed(...events);

@@ -413,6 +413,11 @@ export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
 	/**
+	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
+	 * holding the old reading position.
+	 */
+	renew?: boolean;
+	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
 	 */
