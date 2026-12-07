@@ -717,6 +717,15 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			refGeneration: ref?.generation,
 			handle,
 			deliver: async (message, mode) => {
+				if (!handle?.deliverMessage) {
+					return {
+						outcome: "rejected",
+						error: `Runtime "${policy.runtimeId}" does not implement deliverMessage.`,
+					};
+				}
+				if (controller.signal.aborted) {
+					return { outcome: "rejected", error: abortReason ?? "Cancelled" };
+				}
 				// The initial artifact write can land after a queued follow-up.
 				// Park every non-steer delivery until that write is attempted, so
 				// the initial answer cannot overwrite the newer publication.

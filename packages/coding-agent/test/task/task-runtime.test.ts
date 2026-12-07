@@ -3638,6 +3638,41 @@ describe("agent output ownership", () => {
 		await live.dispose("done");
 	});
 
+	it("rejects a queued delivery when the runtime cannot deliver", async () => {
+		const started = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => started.resolve(request.agentId),
+				onRun: async () => {
+					await release.promise;
+					return { outcome: "completed", output: "initial" };
+				},
+			}),
+			"ext",
+		);
+		const running = runStructuredSubagent({
+			session: session(),
+			invocationKind: "task",
+			assignment: "no delivery channel",
+			agent: "remote",
+			keepAlive: true,
+		});
+		const id = await started.promise;
+		let live = getLiveExternalAgent(id);
+		for (let i = 0; i < 100 && !live; i++) {
+			await Promise.resolve();
+			live = getLiveExternalAgent(id);
+		}
+		if (!live) throw new Error("live handle must exist");
+		await expect(live.deliver({ from: "Main", body: "later" }, "aside")).resolves.toMatchObject({
+			outcome: "rejected",
+		});
+		release.resolve();
+		await running;
+		await live.dispose("done");
+	});
+
 	it("filters the proc roster by root and sees live external handles", () => {
 		const registry = new AgentRegistry();
 		const refA = registry.register({
