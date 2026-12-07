@@ -2336,6 +2336,16 @@ export class EventController {
 	): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		this.#showToolReplies(event.toolCallId, event.partialResult.details);
+		if (isSettledJobFrame(event.partialResult.details)) {
+			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
+			// frames outlive `/new` and session switches: draw them only for a call this conversation made.
+			const made = this.ctx.viewSession.messages.some(
+				message =>
+					message.role === "assistant" &&
+					message.content.some(part => part.type === "toolCall" && part.id === event.toolCallId),
+			);
+			if (made) this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.partialResult.details);
+		}
 		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (component) {
 			const parked = this.#backgroundCallIds.has(event.toolCallId);
