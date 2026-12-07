@@ -1,3 +1,5 @@
+import { REPLACE_NEW_KEYS, REPLACE_OLD_KEYS } from "./edit/replace-args";
+
 /**
  * Server-injected Cursor CLI edit names that are not in the OMP registry.
  *
@@ -13,9 +15,6 @@ const CURSOR_STRREPLACE_MCP_NAMES = new Set([
 	"search_replace",
 	"Edit",
 ]);
-
-const OLD_KEYS = ["old_string", "old_str", "old_text", "oldString", "oldText"];
-const NEW_KEYS = ["new_string", "new_str", "new_text", "newString", "newText"];
 
 /** First string value among `keys`, in priority order. */
 function stringArg(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
@@ -34,8 +33,8 @@ function stringArg(args: Record<string, unknown>, keys: readonly string[]): stri
  */
 export function normalizeCursorReplaceArgs(args: Record<string, unknown>): Record<string, unknown> {
 	const path = stringArg(args, ["path"]);
-	const old_string = stringArg(args, OLD_KEYS);
-	const new_string = stringArg(args, NEW_KEYS);
+	const old_string = stringArg(args, REPLACE_OLD_KEYS);
+	const new_string = stringArg(args, REPLACE_NEW_KEYS);
 	if (path === undefined || old_string === undefined || new_string === undefined) return args;
 	const replaceAll = args.replace_all ?? args.replaceAll;
 	return {
@@ -58,5 +57,5 @@ export function cursorMcpPrefersReplaceEdit(name: string, args: Record<string, u
 	if (CURSOR_STRREPLACE_MCP_NAMES.has(name)) return true;
 	if (name !== "edit") return false;
 	if (typeof args.input === "string" || typeof args._input === "string") return false;
-	return stringArg(args, OLD_KEYS) !== undefined && stringArg(args, NEW_KEYS) !== undefined;
+	return stringArg(args, REPLACE_OLD_KEYS) !== undefined && stringArg(args, REPLACE_NEW_KEYS) !== undefined;
 }

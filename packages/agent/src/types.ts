@@ -1117,6 +1117,14 @@ export interface AgentToolArgStreamInit {
 	emit(update: unknown): void;
 }
 
+/** A call's arguments as {@link AgentTool.adaptArguments} rewrote them. */
+export interface AdaptedToolArguments {
+	/** The arguments in the shape `execute` takes. */
+	arguments: Record<string, unknown>;
+	/** The schema {@link arguments} validate against, when it is not the tool's advertised `parameters`. */
+	parameters?: TSchema;
+}
+
 // AgentTool extends Tool but adds the execute function
 export interface AgentTool<
 	TParameters extends TSchema = TSchema,
@@ -1196,6 +1204,13 @@ export interface AgentTool<
 	 * - function: `i` is NOT injected; intent is derived dynamically from (potentially partial / streaming) args.
 	 */
 	intent?: "omit" | "optional" | "require" | ((args: Partial<Static<TParameters>>) => string | undefined);
+
+	/**
+	 * Rewrites arguments written in a shape the tool reads but does not advertise (another harness's names
+	 * or layout for the same call) into the shape `execute` takes. Runs before validation on every path that
+	 * validates a call; `undefined` validates the arguments as sent.
+	 */
+	adaptArguments?(args: Record<string, unknown>): AdaptedToolArguments | undefined;
 
 	/**
 	 * Normalize (potentially partial) streamed arguments into the plain text that

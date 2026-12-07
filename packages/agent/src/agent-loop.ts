@@ -14,6 +14,7 @@ import {
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
+	singleRequiredStringKey,
 	streamSimple,
 	stripSchemaDescriptions,
 	type Tool,
@@ -1175,6 +1176,21 @@ export function extractIntent(args: Record<string, unknown>): {
 		.replace(/\s*\.+$/, "")
 		.trim();
 	return { intent: trimmed.length > 0 ? trimmed : undefined, strippedArgs };
+}
+
+/**
+ * `args` with a multi-line harness intent as the tool's lone required string argument, when the call left that
+ * argument out: models that mistake `i` for the payload write the whole argument there, and no intent spans
+ * several lines. Undefined when the tool reads anything else or the intent is one line.
+ */
+function intentAsPayload(
+	tool: AgentTool,
+	intent: unknown,
+	args: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+	if (typeof intent !== "string" || !intent.includes("\n")) return undefined;
+	const key = singleRequiredStringKey(toolWireSchema(tool));
+	return key === undefined || args[key] !== undefined ? undefined : { ...args, [key]: intent };
 }
 
 /**
@@ -3288,9 +3304,12 @@ async function prepareToolCallDispatch(
 		const entry: PreparedToolCall = { tool, args: toolCall.arguments as Record<string, unknown> };
 		prepared.set(toolCall.id, entry);
 		let argsForExecution = toolCall.arguments as Record<string, unknown>;
+		// The harness intent (`i`) the loop stripped from the tool's arguments, as sent.
+		let sentIntent: unknown;
 		if (intentTracing) {
 			// A schema-owned `i` is a tool argument, never a harness intent.
 			const ownsIntent = tool !== undefined && schemaDefinesProperty(toolWireSchema(tool), INTENT_FIELD);
+			if (!ownsIntent) sentIntent = toolCall.arguments[INTENT_FIELD];
 			const { intent, strippedArgs } = ownsIntent
 				? { intent: undefined, strippedArgs: argsForExecution }
 				: extractIntent(toolCall.arguments);
@@ -3322,7 +3341,20 @@ async function prepareToolCallDispatch(
 				return undefined;
 			}
 		};
-		const observableArgs = validate(argsForExecution);
+		let observableArgs = validate(argsForExecution);
+		if (observableArgs === undefined && tool) {
+			// Only a call that fails as sent is read this way: one that validates keeps `i` as its intent.
+			const payloadArgs = intentAsPayload(tool, sentIntent, argsForExecution);
+			if (payloadArgs) {
+				try {
+					observableArgs = validateAgentToolArguments(tool, { ...toolCall, arguments: payloadArgs });
+					delete toolCall.intent;
+					entry.validationErrorMessage = undefined;
+				} catch {
+					// The call as sent keeps its own validation error.
+				}
+			}
+		}
 		if (observableArgs === undefined) continue;
 		entry.args = observableArgs;
 		if (!beforeToolCall || !tool) continue;

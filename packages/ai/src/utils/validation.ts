@@ -1328,7 +1328,7 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): { v
  * field, else `undefined`. Recognizes the closed single-argument tool shape
  * (`{ type: "object", properties: { X: { type: "string" } }, required: ["X"] }`).
  */
-function singleRequiredStringKey(schema: unknown): string | undefined {
+export function singleRequiredStringKey(schema: unknown): string | undefined {
 	if (!schema || typeof schema !== "object" || Array.isArray(schema)) return undefined;
 	const obj = schema as Record<string, unknown>;
 	if (obj.type !== "object") return undefined;
@@ -1344,6 +1344,9 @@ function singleRequiredStringKey(schema: unknown): string | undefined {
 	return (propertySchema as Record<string, unknown>).type === "string" ? key : undefined;
 }
 
+/** The types a string holding JSON container text parses to. */
+const JSON_CONTAINER_TYPES = ["array", "object"];
+
 /**
  * LLM-quirk repair for single-argument tools. When a tool declares exactly one
  * property — a required string — some providers deliver the payload under a
@@ -1352,7 +1355,9 @@ function singleRequiredStringKey(schema: unknown): string | undefined {
  * key is absent but exactly one other field holds a string, adopt that string
  * as the declared key so the call validates instead of failing with "<key> was
  * missing". A present-but-wrong-type value is left alone so its real type error
- * still surfaces.
+ * still surfaces, and a string holding a JSON array or object is never adopted:
+ * that is structured data (an `edits` list sent to a tool that reads one patch
+ * string), not the payload under another name.
  *
  * Two or more string candidates are ambiguous: nothing distinguishes the real
  * argument from the model's other fields, so picking one would resolve by
@@ -1377,7 +1382,13 @@ function normalizeSingleStringField(schema: unknown, value: unknown): { value: u
 		}
 		adopted = candidate;
 	}
-	if (ambiguous || adopted === undefined) return { value, changed: false };
+	if (
+		ambiguous ||
+		adopted === undefined ||
+		tryParseJsonForTypes(record[adopted] as string, JSON_CONTAINER_TYPES).changed
+	) {
+		return { value, changed: false };
+	}
 	const next = { ...record, [key]: record[adopted] };
 	delete next[adopted];
 	return { value: next, changed: true };
@@ -1679,7 +1690,7 @@ type ValidationContext =
  * to recompute-on-call instead of throwing on assignment.
  */
 const kValidationContext = Symbol("ai.validationContext");
-function getValidationContext(tool: Tool): ValidationContext {
+function getValidationContext(tool: Pick<Tool, "parameters">): ValidationContext {
 	return stamp(tool.parameters as object, kValidationContext, params =>
 		isArkSchema(params)
 			? { kind: "arktype", ark: params, json: arkToWireSchema(params) }
@@ -1962,6 +1973,11 @@ export interface ValidateToolArgumentsOptions {
 	 * fields the model sent rather than run without them.
 	 */
 	keepUnknownRootKeys?: boolean;
+	/**
+	 * Schema to validate against instead of `tool.parameters`: a shape the tool
+	 * reads but does not advertise (`AgentTool.adaptArguments`).
+	 */
+	parameters?: Tool["parameters"];
 }
 
 /**
@@ -1983,7 +1999,7 @@ export function validateToolArguments(
 			`Validation failed for tool "${toolCall.name}": Tool call arguments are not valid JSON.\nParse Error: ${parseError}\nRaw JSON:\n${truncatedRawJson}`,
 		);
 	}
-	const ctx = getValidationContext(tool);
+	const ctx = getValidationContext(options.parameters ? { parameters: options.parameters } : tool);
 	const { json } = ctx;
 
 	// Always normalize first — strip null/string "null" from optional fields,

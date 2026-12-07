@@ -767,6 +767,14 @@ describe("single-string-field coercion", () => {
 		expect(first).toContain('Validation failed for tool "t"');
 		expect(first).toContain("path must be a string (was missing)");
 	});
+
+	it("never takes a lone string holding a JSON list for the payload", () => {
+		// An `edits` list sent to the patch-string `edit` once became its patch text and drew "File not found: [{…".
+		const args = { edits: JSON.stringify([{ op: "update", diff: "@@\n-a\n+b" }]) };
+		expect(errorOf(() => run(type({ input: type("string") }), args))).toContain(
+			"input must be a string (was missing)",
+		);
+	});
 });
 
 describe("In-band arg spill healing", () => {

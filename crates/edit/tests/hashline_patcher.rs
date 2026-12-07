@@ -586,6 +586,37 @@ async fn untagged_section_for_a_missing_file_points_at_write() {
 	}
 }
 
+#[tokio::test]
+async fn call_path_heads_ops_sent_without_a_header() {
+	// Ops with no `[path#TAG]` row read as a section of the call's `path`: the
+	// reply names the current tag and shows the rows instead of refusing the
+	// input as unparsable.
+	let current = omp_edit::store::file_hash(UNTAGGED_TEXT);
+	let workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.write("a.txt", UNTAGGED_TEXT);
+	let writer = common::DiskWriter::default();
+	let error = workspace
+		.apply_json(&json!({ "path": "a.txt", "input": "PUT 2.=2:\n+BETA\n" }), &writer)
+		.await
+		.expect_err("a section with no tag must not apply")
+		.to_string();
+	assert!(
+		error.contains(&format!("the header needs this file's current tag, #{current}.")),
+		"{error}"
+	);
+	assert!(error.contains("*2:beta"), "{error}");
+	assert!(writer.requests.lock().is_empty());
+
+	// A header the input carries names the file, whatever the call's `path`
+	// says.
+	let input = format!("[a.txt#{current}]\nPUT 2.=2:\n+BETA\n");
+	workspace
+		.apply_json(&json!({ "path": "b.txt", "input": input }), &writer)
+		.await
+		.expect("the input's header wins over the call's path");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some("alpha\nBETA\ngamma\n"));
+}
+
 #[test]
 fn completed_preview_surfaces_the_current_tag_for_an_untagged_section() {
 	let workspace = common::Workspace::new(EditMode::Hashline);

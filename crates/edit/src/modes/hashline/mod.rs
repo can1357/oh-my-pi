@@ -53,7 +53,9 @@ impl ModeEngine for HashlineEngine {
 		let Some(input) = args.input.as_deref().filter(|input| !input.is_empty()) else {
 			return Vec::new();
 		};
-		match Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None }) {
+		// A call's `path` heads ops sent without a `[path#TAG]` header.
+		let options = SplitOptions { cwd: Some(&files.policy().cwd), path: args.path.as_deref() };
+		match Patch::parse(input, &options) {
 			Ok(patch) if !patch.sections.is_empty() => {
 				preview::preview_patch(&patch, streaming, files, store)
 			},
@@ -72,8 +74,10 @@ impl ModeEngine for HashlineEngine {
 		store: &EditStore,
 	) -> Result<Vec<StagedFile>, EditError> {
 		let input = args.input.as_deref().unwrap_or_default();
-		let patch =
-			Patch::parse(input, &SplitOptions { cwd: Some(&files.policy().cwd), path: None })?;
+		let patch = Patch::parse(input, &SplitOptions {
+			cwd:  Some(&files.policy().cwd),
+			path: args.path.as_deref(),
+		})?;
 		if patch.sections.is_empty() {
 			let path = input::first_header_path(input, &SplitOptions {
 				cwd:  Some(&files.policy().cwd),

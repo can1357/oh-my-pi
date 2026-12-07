@@ -411,6 +411,19 @@ describe("bridge tool resolution beyond the model-facing registry", () => {
 		expect(await Bun.file(target).text()).toBe("alpha\ngamma\n");
 	});
 
+	it("edits a real file from a multi-replacement pi_edit frame", async () => {
+		// The frame rides the `edits` batch, which the replace schema refused before reaching the engine.
+		const target = await writeFixture("sample.txt", "alpha\nbeta\n");
+		const edits = [
+			{ oldText: "alpha", newText: "ALPHA" },
+			{ oldText: "beta", newText: "gamma" },
+		];
+		const handlers = bridge({ getToolContext: yolo, getEditReplaceTool: replaceEdit(testSession()) });
+		const result = await handlers.piEdit({ toolCallId: "e", args: { path: target, edits } } as never);
+		expect(result.isError).toBeFalsy();
+		expect(await Bun.file(target).text()).toBe("ALPHA\ngamma\n");
+	});
+
 	it.each<[string, () => BridgeInit]>([
 		// Issue #5680: the accessor carries the grant; nothing else may substitute a mutating tool.
 		["the session granted no edit tool", () => ({ getEditReplaceTool: () => undefined })],

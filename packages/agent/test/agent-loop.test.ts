@@ -578,6 +578,36 @@ describe("agentLoop with AgentMessage", () => {
 		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expectedIntent);
 	});
 
+	it.each([
+		// The payload the call left out, written into `i`: it runs as the argument and records no intent.
+		["[a.ts#1A2B]\nPUT 1.=1:\n+x", [{ input: "[a.ts#1A2B]\nPUT 1.=1:\n+x" }], undefined],
+		// A one-line `i` is an intent: the call still fails for its missing argument.
+		["add a cache line", [], "add a cache line"],
+	])(
+		"reads `i` = %j as the lone string argument a call left out only when it spans lines",
+		async (sent, runs, intent) => {
+			const executed: unknown[] = [];
+			const patch = tool({
+				name: "patch",
+				parameters: type({ input: "string" }),
+				async execute(_toolCallId, params) {
+					executed.push(params);
+					return { content: [{ type: "text", text: "ok" }] };
+				},
+			});
+			const { messages } = await runLoop({
+				tools: [patch],
+				intentTracing: true,
+				responses: [{ content: [call("patch", { [INTENT_FIELD]: sent }, "tool-1")] }, DONE],
+			});
+
+			expect(executed).toEqual(runs);
+			expect(toolResults(messages)[0]?.isError).toBe(runs.length === 0);
+			const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
+			expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(intent);
+		},
+	);
+
 	it("dispatches a tool call appended by transformAssistantMessage on a stop turn", async () => {
 		// In-text edit recovery rewrites a text-only `stop` turn into a synthetic tool call in
 		// this hook; the loop must scan tool calls AFTER the transform.

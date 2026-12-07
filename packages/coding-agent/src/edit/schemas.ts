@@ -9,11 +9,22 @@ export const replaceEditSchema = type({
 
 export type ReplaceParams = typeof replaceEditSchema.infer;
 
-/** Internal batch form produced only by the Cursor exec bridge. */
-export interface ReplaceBatchParams {
-	path: string;
-	edits: Omit<ReplaceParams, "path">[];
-}
+const replaceEditEntrySchema = type({
+	old_string: "string",
+	new_string: "string",
+	"replace_all?": "boolean",
+});
+
+/**
+ * Several `replace` edits to one file, applied in order as one edit. No mode advertises it: Cursor's
+ * multi-replacement frames and other harnesses' `edits` arrays (`EditTool.adaptArguments`) arrive in it.
+ */
+export const replaceBatchEditSchema = type({
+	path: "string",
+	edits: replaceEditEntrySchema.array(),
+});
+
+export type ReplaceBatchParams = typeof replaceBatchEditSchema.infer;
 
 export const patchEditEntrySchema = type({
 	"op?": "'create' | 'delete' | 'update'",
@@ -41,6 +52,15 @@ export const hashlineEditParamsSchema = type({
 });
 
 export type HashlineParams = typeof hashlineEditParamsSchema.infer;
+
+/**
+ * A payload-mode call (`input`) that names its file in `path`, as validated; no mode advertises `path`.
+ * Declaring it keeps the single-argument repair from taking the path for a missing payload.
+ */
+export const inputWithPathEditSchema = type({
+	input: "string",
+	"path?": "string",
+});
 
 export const sloppyEditSchema = type({
 	input: type("string").describe(
