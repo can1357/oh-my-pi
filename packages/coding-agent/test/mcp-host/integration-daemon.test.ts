@@ -94,7 +94,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		expect((await manager.waitForStartup(0)).connected.sort()).toEqual([LEGACY, MODERN]);
 	}
 
-	function findTool(server: string, toolName: string): MCPTool {
+	function findTool(server: string, toolName: string) {
 		const tool = manager.getTools().find(tool => tool.mcpServerName === server && tool.mcpToolName === toolName);
 		if (!tool) throw new Error(`${server} has no tool ${toolName}`);
 		return tool;
