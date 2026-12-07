@@ -321,7 +321,11 @@ export class FrameWriter {
 		return this.#recovery;
 	}
 
+	/** The latest alternate-screen leave until the sink reports it delivered; a dropped queue replays it. */
 	#unflushedLeaveAlt = "";
+	#leaveAltSeq = 0;
+	/** The latest leave still needs a delivery watch once it is written. */
+	#watchLeaveAlt = false;
 	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
 
 	/**
@@ -612,6 +616,17 @@ export class FrameWriter {
 	#send(data: string): void {
 		try {
 			this.#sink.write(data);
+			if (this.#watchLeaveAlt) {
+				// A delivered leave must not be replayed later (it would pop the Kitty keyboard stack twice).
+				this.#watchLeaveAlt = false;
+				const seq = this.#leaveAltSeq;
+				void this.#sink.flush().then(
+					() => {
+						if (seq === this.#leaveAltSeq) this.#unflushedLeaveAlt = "";
+					},
+					() => {},
+				);
+			}
 		} catch (error) {
 			this.#epoch++;
 			this.#started = false;
@@ -918,6 +933,8 @@ export class FrameWriter {
 		this.#expectEcho = this.#echoes();
 		const out = `${modes?.before ?? ""}${ALT_LEAVE}${modes?.after ?? ""}`;
 		this.#unflushedLeaveAlt = out;
+		this.#leaveAltSeq++;
+		this.#watchLeaveAlt = true;
 		return out;
 	}
 
