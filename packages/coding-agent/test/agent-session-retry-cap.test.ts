@@ -877,36 +877,46 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
-	it("waits for a short OpenCode Go sibling credential before model fallback", async () => {
-		await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
-		authStorage.keys.setRuntime("openai", "openai-test-key");
-		await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
-		const blocked = await authStorage.limits.markReached("opencode-go", "other-session", { retryAfterMs: 2_000 });
-		expect(blocked.switched).toBe(true);
-		const markSpy = vi.spyOn(authStorage.limits, "markReached");
+	it.each([
+		{ maxRetries: 2, nextModel: GO_FLASH },
+		{ maxRetries: 0, nextModel: GPT55 },
+	])(
+		"recovers from a usage limit on $nextModel with $maxRetries same-model retries",
+		async ({ maxRetries, nextModel }) => {
+			await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
+			authStorage.keys.setRuntime("openai", "openai-test-key");
+			await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
+			const blocked = await authStorage.limits.markReached("opencode-go", "other-session", { retryAfterMs: 2_000 });
+			expect(blocked.switched).toBe(true);
+			const markSpy = vi.spyOn(authStorage.limits, "markReached");
 
-		const { session, requested, events, waits } = await run({
-			model: GO_FLASH,
-			pool: true,
-			replies: [
-				{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
-				{ content: ["recovered after sibling unblock"] },
-			],
-			settings: {
-				"retry.maxDelayMs": 300_000,
-				"retry.maxRetries": 2,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [GPT55] },
-			},
-		});
+			const { session, requested, events, waits } = await run({
+				model: GO_FLASH,
+				pool: true,
+				replies: [
+					{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
+					{ content: ["recovered"] },
+				],
+				settings: {
+					"retry.maxDelayMs": 300_000,
+					"retry.maxRetries": maxRetries,
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { default: [GPT55] },
+				},
+			});
 
-		expect(markSpy).toHaveBeenCalledTimes(1);
-		expect(await markSpy.mock.results[0]?.value).toMatchObject({ retryAtMs: expect.any(Number), switched: false });
-		expect(requested).toEqual([GO_FLASH, GO_FLASH]);
-		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
-		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered after sibling unblock" });
-	});
+			expect(markSpy).toHaveBeenCalledTimes(1);
+			expect(await markSpy.mock.results[0]?.value).toMatchObject({ retryAtMs: expect.any(Number), switched: false });
+			expect(requested).toEqual([GO_FLASH, nextModel]);
+			if (maxRetries > 0) {
+				expect(events("retry_fallback_applied")).toEqual([]);
+				expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+			} else {
+				expect(events("retry_fallback_applied")).toHaveLength(1);
+			}
+			expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered" });
+		},
+	);
 
 	it("waits for the earliest sibling unblock instead of failing the delay cap", async () => {
 		// Regression: with every sibling momentarily blocked, a usage-limit 429 with a multi-hour retry-after
