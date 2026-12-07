@@ -138,6 +138,7 @@
 - Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
 - Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
 - Fixed the built-in `lsof` on overlayfs, such as a Docker container's file system: a regular-file operand lists only its holders, and a mount root such as `/` lists the files held open under it ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` instead of rsync 3.5.1's `Too many levels of symbolic links (40)` when a directory's destination name is a symlink to a directory with another mode ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 
