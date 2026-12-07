@@ -334,7 +334,7 @@ describe("Cursor runs whose tools an external executor owns", () => {
 			mode: "a local bridge",
 			options: {},
 			allowedTools:
-				"read_tool_call,ls_tool_call,shell_tool_call,edit_tool_call,delete_tool_call,mcp_tool_call,get_mcp_tools_tool_call",
+				"read_tool_call,ls_tool_call,pi_read_tool_call,pi_ls_tool_call,fetch_tool_call,web_fetch_tool_call,shell_tool_call,pi_bash_tool_call,edit_tool_call,delete_tool_call,pi_edit_tool_call,pi_write_tool_call,mcp_tool_call,get_mcp_tools_tool_call",
 			advertised: ["edit", "bash"],
 		},
 	])("limits Cursor's toolset and MCP catalog for a run with $mode", async ({ options, allowedTools, advertised }) => {
@@ -344,12 +344,15 @@ describe("Cursor runs whose tools an external executor owns", () => {
 		expect(run.advertised).toEqual(advertised);
 	});
 
-	it("scopes direct-mode x-cursor-agent-allowed-tools to granted bridged tools and empty tool lists", () => {
+	it("scopes direct-mode x-cursor-agent-allowed-tools to granted bridged tools including Pi family, diagnostics, and WebFetch", () => {
 		const readOnly = [tool("read"), tool("grep")];
-		expect(buildCursorAllowedToolsHeader(readOnly, [], false)).toBe("read_tool_call,ls_tool_call,grep_tool_call");
+		expect(buildCursorAllowedToolsHeader(readOnly, [], false)).toBe(
+			"read_tool_call,ls_tool_call,pi_read_tool_call,pi_ls_tool_call,fetch_tool_call,web_fetch_tool_call,grep_tool_call,pi_grep_tool_call",
+		);
 		expect(buildCursorAllowedToolsHeader([], [], false)).toBe("");
 		expect(buildCursorAllowedToolsHeader(undefined, [], false)).toBeUndefined();
-		// Unhandled Cursor IDE tools (like native Glob/LSP/Ask) are never enabled; they stay in MCP.
+		// Bridged Pi-family `glob` (`pi_find_tool_call`) and `lsp` (`read_lints_tool_call`) stay enabled while
+		// unhandled Cursor IDE tools (`glob_tool_call`, `ask_question_tool_call`) stay excluded.
 		expect(
 			buildCursorAllowedToolsHeader(
 				[tool("read"), tool("glob"), tool("lsp"), tool("ask")],
@@ -357,7 +360,9 @@ describe("Cursor runs whose tools an external executor owns", () => {
 				false,
 				{ listMcpResources: async () => [] },
 			),
-		).toBe("read_tool_call,ls_tool_call,mcp_tool_call,get_mcp_tools_tool_call,list_mcp_resources_tool_call");
+		).toBe(
+			"read_tool_call,ls_tool_call,pi_read_tool_call,pi_ls_tool_call,fetch_tool_call,web_fetch_tool_call,pi_find_tool_call,read_lints_tool_call,mcp_tool_call,get_mcp_tools_tool_call,list_mcp_resources_tool_call",
+		);
 	});
 
 	it("hands an MCP call to the client, stops the turn for it, and sends its result on the next request", async () => {
@@ -406,36 +411,111 @@ describe("Cursor runs whose tools an external executor owns", () => {
 				],
 			},
 		]);
-		// History-bearing roots also carry the dynamic-tools rule with rendered signatures
-		// when the caller's system prompt does not already inline `namespace functions`.
+		// History-bearing roots carry compact parameter signatures without duplicating prose descriptions.
 		const rulesEntry = decodedRoot.find(
 			record => record.role === "user" && typeof record.content === "string" && record.content.startsWith("<rules>"),
 		);
 		expect(rulesEntry?.content).toContain("CallDynamicTool");
-		expect(rulesEntry?.content).toContain("namespace functions {");
-		expect(rulesEntry?.content).toContain("type read =");
+		expect(rulesEntry?.content).toContain("- `read`: `{ path?: string, }`");
+		expect(rulesEntry?.content).not.toContain("read tool");
 	});
 
-	it("avoids duplicating namespace functions in the dynamic-tools rule when systemPrompt already includes it", async () => {
+	it("replays non-native pi-agent calls as CallDynamicTool in direct-mode rebuilt history while keeping native tools bare", async () => {
+		const directTools: Tool[] = [
+			tool("read"),
+			{
+				name: "glob",
+				description: "PROSE_DESCRIPTION_MUST_NOT_BE_INLINED",
+				parameters: {
+					type: "object",
+					properties: { pattern: { type: "string" } },
+					required: ["pattern"],
+				} as Tool["parameters"],
+			},
+		];
+		const assistantMsg: AssistantMessage = {
+			role: "assistant",
+			api: "cursor-agent",
+			provider: "cursor",
+			model: "claude-4.5-sonnet",
+			content: [
+				{ type: "toolCall", id: "call-native-read", name: "read", arguments: { path: "a.ts" } },
+				{ type: "toolCall", id: "call-dynamic-glob", name: "glob", arguments: { pattern: "*.ts" } },
+			],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 2,
+		};
+		const readRes: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-native-read",
+			toolName: "read",
+			content: [{ type: "text", text: "contents" }],
+			isError: false,
+			timestamp: 3,
+		};
+		const globRes: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-dynamic-glob",
+			toolName: "glob",
+			content: [{ type: "text", text: "a.ts" }],
+			isError: false,
+			timestamp: 4,
+		};
 		const blobStore = new Map<string, Uint8Array>();
 		const { conversationState } = await buildGrpcRequest(
 			model(),
 			{
-				systemPrompt: ["Base rules\nnamespace functions {\ntype read = (_: { path: string });\n}"],
-				messages: [user, { ...fileResult(1), role: "user", content: "follow-up" } as Message],
-				tools,
+				systemPrompt: ["Direct prompt"],
+				messages: [user, assistantMsg, readRes, globRes, { role: "user", content: "next", timestamp: 5 }],
+				tools: directTools,
 			},
-			{ externalToolExecutor: true },
-			{ conversationId: `external-inline-${crypto.randomUUID()}`, blobStore },
+			undefined,
+			{ conversationId: `direct-dynamic-${crypto.randomUUID()}`, blobStore },
 		);
 		const decodedRoot = conversationState.rootPromptMessagesJson.map(id =>
 			JSON.parse(new TextDecoder().decode(blobStore.get(Buffer.from(id).toString("hex")))),
 		);
+		const assistantCallRecord = decodedRoot.find(
+			record => record.role === "assistant" && Array.isArray(record.content),
+		);
+		expect(assistantCallRecord).toMatchObject({
+			role: "assistant",
+			content: [
+				{ type: "tool-call", toolCallId: "call-native-read", toolName: "read", args: { path: "a.ts" } },
+				{
+					type: "tool-call",
+					toolCallId: "call-dynamic-glob",
+					toolName: "CallDynamicTool",
+					args: { namespace: "pi-agent", toolName: "glob", arguments: { pattern: "*.ts" } },
+				},
+			],
+		});
+		const toolRecords = decodedRoot.filter(record => record.role === "tool" && Array.isArray(record.content));
+		expect(toolRecords).toMatchObject([
+			{
+				role: "tool",
+				content: [{ type: "tool-result", toolName: "read", toolCallId: "call-native-read", result: "contents" }],
+			},
+			{
+				role: "tool",
+				content: [
+					{ type: "tool-result", toolName: "CallDynamicTool", toolCallId: "call-dynamic-glob", result: "a.ts" },
+				],
+			},
+		]);
 		const rulesEntry = decodedRoot.find(
 			record => record.role === "user" && typeof record.content === "string" && record.content.startsWith("<rules>"),
 		);
-		expect(rulesEntry?.content).toContain("CallDynamicTool");
-		expect(rulesEntry?.content?.match(/namespace functions \{/g)).toHaveLength(1);
+		expect(rulesEntry?.content).toContain("- `glob`: `{ pattern: string, }`");
+		expect(rulesEntry?.content).not.toContain("PROSE_DESCRIPTION_MUST_NOT_BE_INLINED");
 	});
 });
 
