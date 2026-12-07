@@ -484,6 +484,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
+			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
+			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
+			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel
@@ -551,6 +554,17 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			}
 			// An explicit unset selector must not inherit a new default while reviving.
 			if (init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+		} catch (error) {
+			mcpFollower?.dispose();
+			await session.dispose();
+			throw error;
+		}
+	}
+	// The ceiling cannot clamp a model with no effort at or below it, so a marked revive onto one fails,
+	// as its spawn does, instead of sending its first request above task.maxEffort / task.maxEffortByModel.
+	if (init.taskEffortCeiling && session.model) {
+		try {
+			assertModelFitsTaskEffortCeiling(session.model, taskEffortCeiling(spec.settings));
 		} catch (error) {
 			mcpFollower?.dispose();
 			await session.dispose();

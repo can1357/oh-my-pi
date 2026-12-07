@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -104,7 +105,11 @@ import {
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
-import { extractImagePastePathsFromText, extractImagePathFromText } from "../view-model/prompt/custom-editor";
+import {
+	extractImagePastePathsFromText,
+	extractImagePathFromText,
+	extractPastePathsFromText,
+} from "../view-model/prompt/custom-editor";
 import {
 	formatQueuedRichText,
 	parseQueueShorthand,
@@ -115,6 +120,13 @@ import {
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
+
+const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
+	os.homedir(),
+	"Library",
+	"Group Containers",
+	"group.com.apple.coreservices.useractivityd",
+)}${path.sep}`;
 
 const REMOTE_CLIPBOARD_STATUS =
 	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
@@ -944,6 +956,19 @@ export class InputController {
 		return false;
 	}
 
+	async #recoverStagedRtfdText(pastedPath: string): Promise<string | undefined> {
+		try {
+			const fileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			if (fileUrls.length !== 1 || fileUrls[0] !== pastedPath) return undefined;
+			const text = await this.clipboard.readText();
+			if (text.length === 0) return undefined;
+			const currentFileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			return currentFileUrls.length === 1 && currentFileUrls[0] === pastedPath ? text : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * A paste into the composer, however it got there (the terminal's bracketed paste, an
 	 * enhanced paste's text, a dialog or an extension handing one over): an empty one is the
@@ -956,6 +981,22 @@ export class InputController {
 		if (this.#handleComposerTextPaste(content, true)) return true;
 		if (!content) {
 			void this.handleImagePaste();
+			return true;
+		}
+		const pastedPaths =
+			process.platform === "darwin" && this.#clipboardIsTerminalLocal() && /\.rtfd["']?\s*$/i.test(content)
+				? extractPastePathsFromText(content)
+				: undefined;
+		if (
+			pastedPaths?.length === 1 &&
+			/\.rtfd$/i.test(pastedPaths[0]) &&
+			pastedPaths[0].startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
+		) {
+			const pastedPath = pastedPaths[0];
+			void this.#trackImagePaste(async () => {
+				const text = await this.#recoverStagedRtfdText(pastedPath);
+				this.#pasteIntoComposer(text ?? content);
+			});
 			return true;
 		}
 		const paths = extractImagePastePathsFromText(content);
@@ -3863,16 +3904,14 @@ export class InputController {
 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut.extensionPath);
-				try {
-					runner.runScoped(() => shortcut.handler(ctx));
-				} catch (err) {
+				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
 					runner.emitError({
 						extensionPath: shortcut.extensionPath,
 						event: "shortcut",
 						error: err instanceof Error ? err.message : String(err),
 						stack: err instanceof Error ? err.stack : undefined,
 					});
-				}
+				});
 			});
 		}
 	}
