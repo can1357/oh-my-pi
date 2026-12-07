@@ -92,7 +92,6 @@ import {
 	applyVercelResponsesCacheControls,
 	applyWireModelIdTransform,
 	buildResponsesDeltaInput,
-	buildResponsesDeveloperInstructions,
 	buildResponsesInput,
 	clearOpenAIStrictToolsState,
 	createOpenAIStrictToolsState,
@@ -125,7 +124,6 @@ import {
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	throwOpenAIResponsesEventError,
-	usesInlineDeveloperInstructions,
 	withOpenAIPromptCacheBreakpoint,
 	openAIRawSseObserver,
 	type ProcessResponsesStreamOptions,
@@ -1748,13 +1746,23 @@ export function buildParams(
 		dropEncryptedReasoning,
 	});
 
-	// Prepend instructions after building history: a full native replay snapshot
-	// replaces the input accumulated by buildResponsesInput.
+	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	let systemInstructions: string | undefined;
-	if (usesInlineDeveloperInstructions(model.compat.uncachedInstructions, policy.messages.systemRole)) {
-		messages.unshift(...buildResponsesDeveloperInstructions(context.systemPrompt));
-	} else {
-		systemInstructions = normalizeSystemPrompts(context.systemPrompt).join("\n\n") || undefined;
+	if (systemPrompts.length > 0) {
+		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
+			// Reasoning models on known OpenAI-compatible endpoints require the
+			// `developer` role, and models that never prompt-cache top-level
+			// `instructions` (GPT-6.2) need it on every host, proxies included.
+			// Send all system prompts inline in `input`.
+			messages.unshift(
+				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
+			);
+		} else {
+			// All other endpoints (including third-party /v1/responses proxies) use
+			// the canonical top-level `instructions` field so that proxies that
+			// reject `input[{role:"system"}]` work out of the box.
+			systemInstructions = systemPrompts.join("\n\n");
+		}
 	}
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);

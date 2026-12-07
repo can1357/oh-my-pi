@@ -1230,14 +1230,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 	};
 }
 
-/** Whether a Responses request sends its instructions as inline developer messages. */
-export function usesInlineDeveloperInstructions(
-	uncachedInstructions: boolean,
-	systemRole: OpenAICompatPolicy["messages"]["systemRole"],
-): boolean {
-	return systemRole === "developer" || uncachedInstructions;
-}
-
 function encodeChatCompletionsDisabledReasoning(
 	params: OpenAICompletionsParams,
 	disableMode: OpenAIReasoningDisableMode,
@@ -2366,13 +2358,6 @@ export function replaysNativeResponsesHistory(
 ): boolean {
 	const replay = getReplayableNativeResponsesHistoryItems(message, model);
 	return replay !== undefined && replaysNativeResponsesTurn(replay, options.nativeHistoryReplay ?? true);
-}
-
-/** Serialize each normalized prompt block as its own inline Responses developer message. */
-export function buildResponsesDeveloperInstructions(
-	systemPrompt: readonly string[] | string | undefined,
-): Array<{ role: "developer"; content: string }> {
-	return normalizeSystemPrompts(systemPrompt).map(content => ({ role: "developer", content }));
 }
 
 export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInputOptions<TApi>): ResponseInput {
