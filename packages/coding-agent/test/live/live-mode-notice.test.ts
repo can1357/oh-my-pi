@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import {
+	type LiveClientMessage,
+	type LiveServerEvent,
+	parseLiveServerEvent,
+} from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import {
 	convertMessagesForContextView,
 	convertToLlm,
@@ -83,7 +89,9 @@ function seen(messages: AgentMessage[]): string[] {
  * An `AgentSession` stand-in holding one transcript per session id. Each spoken request stays in
  * dispatch until the test admits it, as `AgentSession` holds one through compaction or its turn.
  */
-function fakeSession() {
+function fakeSession(endpoint: "codex" | "custom") {
+	const requests: string[] = [];
+	let listener: ((event: AgentSessionEvent) => void) | undefined;
 	const transcripts = new Map<string, AgentMessage[]>();
 	let current = "a";
 	let disposed = false;
@@ -100,20 +108,37 @@ function fakeSession() {
 	const session = {
 		modelRegistry: { authStorage: {} },
 		model: { provider: "openai-codex" },
-		settings: Settings.isolated({}),
+		settings: Settings.isolated(endpoint === "custom" ? { "live.endpoint": "https://voice.example.invalid" } : {}),
 		sessionId: "s1",
-		subscribe: () => () => {},
-		sendCustomMessage: (message: { customType: string; content: string; attribution: "user" | "agent" }) => {
+		subscribe: (fn: (event: AgentSessionEvent) => void) => {
+			listener = fn;
+			return () => {
+				listener = undefined;
+			};
+		},
+		sendCustomMessage: (
+			message: {
+				customType: string;
+				content: string;
+				display: boolean;
+				attribution: "user" | "agent";
+				details?: unknown;
+			},
+			options?: { triggerTurn?: boolean },
+		) => {
 			const target = current;
 			const delivered = (async () => {
 				if (message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
+					if (options?.triggerTurn) requests.push(message.content);
 					const { promise, resolve } = Promise.withResolvers<void>();
 					pending.push(resolve);
 					await promise;
 					// AgentSession drops a request whose session was disposed while it waited.
 					if (disposed) return false;
 				}
-				transcript(target).push(custom(message.customType, message.content, true, message.attribution));
+				const entry: AgentMessage = { ...message, role: "custom", timestamp: ++clock };
+				transcript(target).push(entry);
+				if (options?.triggerTurn) listener?.({ type: "message_start", message: entry });
 				return false;
 			})();
 			inFlight.push(delivered);
@@ -122,6 +147,8 @@ function fakeSession() {
 	} as unknown as LiveSessionControllerOptions["session"];
 	return {
 		session,
+		requests,
+		emit: (event: AgentSessionEvent) => listener?.(event),
 		transcript,
 		switchTo: (id: string) => {
 			current = id;
@@ -136,9 +163,10 @@ function fakeSession() {
 	};
 }
 
-/** Starts a live call on `session` whose realtime events the test feeds through `say`. */
+/** Feeds synthetic wire frames through the same parser and event callback the real transport uses. */
 async function startCall(session: LiveSessionControllerOptions["session"]) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
+	const replies: Extract<LiveClientMessage, { type: "delegation.context.append" }>[] = [];
 	// bun's spyOn types a class export's implementation as `never`; a plain constructible function suffices.
 	const transportSpy = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
 		mockImplementation(implementation: (options: LiveTransportOptions) => object): void;
@@ -148,38 +176,226 @@ async function startCall(session: LiveSessionControllerOptions["session"]) {
 		return {
 			connect: async () => {},
 			setMuted: async () => {},
-			send: async () => {},
+			send: async (message: LiveClientMessage) => {
+				if (message.type === "delegation.context.append") replies.push(message);
+			},
 			close: async () => {},
 			sdpAnswer: "v=0 answer",
 		};
 	});
 	const controller = new LiveSessionController({
 		session,
-		extractAssistantText: () => "",
+		extractAssistantText: textOf,
 		sdpOffer: "v=0 offer",
 		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
 	});
 	await controller.start();
+	const wire = (frame: object) => {
+		const event = parseLiveServerEvent(JSON.stringify(frame));
+		if (!event || event.type === "unknown") throw new Error(`Unrecognized synthetic frame: ${JSON.stringify(frame)}`);
+		if (!onEvent) throw new Error("live transport was not created");
+		onEvent(event);
+	};
+	const delegate = (id: string, turnId: string | undefined, ...texts: string[]) =>
+		wire({
+			type: "delegation.created",
+			item: {
+				type: "delegation",
+				target: "client",
+				id,
+				user_bidi_turn_id: turnId,
+				content: texts.map(text => ({ type: "input_text", text })),
+			},
+		});
 	return {
 		controller,
-		say: (text: string) => {
-			if (!onEvent) throw new Error("live transport was not created");
-			onEvent({
-				type: "delegation.created",
-				item: { type: "delegation", target: "client", id: text, content: [{ type: "input_text", text }] },
-			});
-		},
+		wire,
+		replies,
+		delegate,
+		create: (id: string, role: "user" | "assistant") => wire({ type: "turn.created", turn: { id, role } }),
+		delta: (id: string, text: string) => wire({ type: "turn.delta", turn_id: id, delta: text }),
+		done: (id: string, role: "user" | "assistant", transcript: string) =>
+			wire({ type: "turn.done", turn: { id, role, transcript } }),
+		say: (text: string) => delegate(text, undefined, text),
 	};
 }
 
 async function firstRequest({ admit = true, repeat = false } = {}) {
-	const fake = fakeSession();
+	// A custom endpoint supplies self-contained requests; these tests exercise their session lifetime.
+	const fake = fakeSession("custom");
 	const call = await startCall(fake.session);
 	call.say("list the names");
 	if (repeat) call.say("read them again");
 	if (admit) await fake.admitAll();
 	return { fake, ...call, transcript: fake.transcript("a") };
 }
+
+async function startVoicePeer(endpoint: "codex" | "custom" = "codex") {
+	const fake = fakeSession(endpoint);
+	return { ...fake, ...(await startCall(fake.session)) };
+}
+
+describe("delegation from the live wire to the working agent", () => {
+	afterEach(() => vi.useRealTimers());
+
+	test.each(["before", "after"] as const)(
+		"Codex delegation %s turn.done uses the final referenced turn",
+		async when => {
+			const peer = await startVoicePeer();
+			const goal = "Group the cedar files by age.";
+			const suggestion = "The oldest files belong in the archive.";
+			const current = "Move those files, but keep the index.";
+			const stale = "Discard the index too.";
+			const later = "Actually, compare the oak files.";
+			const suffix = "keep it";
+			peer.create("goal", "user");
+			peer.wire({ type: "input_transcript.added", item: { text: goal } });
+			peer.done("goal", "user", goal);
+			peer.create("suggestion", "assistant");
+			peer.wire({ type: "output_transcript.added", item: { text: suggestion } });
+			peer.done("suggestion", "assistant", suggestion);
+			peer.create("request", "user");
+			peer.delta("request", `${current} ${stale}`);
+			if (when === "after") peer.done("request", "user", current);
+			peer.create("later", "user");
+			peer.done("later", "user", later);
+			peer.delegate("work", "request", suffix);
+			if (when === "before") {
+				expect(peer.requests).toEqual([]);
+				peer.done("request", "user", current);
+			}
+
+			expect(peer.requests).toHaveLength(1);
+			const request = peer.requests[0]!;
+			for (const text of [goal, suggestion, current]) expect(request.split(text)).toHaveLength(2);
+			const [intro, afterGoal] = request.split(goal);
+			expect(intro).toMatch(/\buser\b/i);
+			expect(afterGoal!.split(suggestion)[0]).toMatch(/\bassistant\b/i);
+			expect(request.indexOf(goal)).toBeLessThan(request.indexOf(suggestion));
+			expect(request.indexOf(suggestion)).toBeLessThan(request.indexOf(current));
+			for (const text of [later, stale, suffix]) expect(request).not.toContain(text);
+			await peer.controller.stop();
+		},
+	);
+
+	test("a missing turn.done uses the matching draft, including deltas during the 1500 ms grace period", async () => {
+		const peer = await startVoicePeer();
+		vi.useFakeTimers();
+		peer.create("draft", "user");
+		peer.delta("draft", "Open the cedar log");
+		peer.delegate("work", "draft", "tail fragment");
+		vi.advanceTimersByTime(1499);
+		peer.delta("draft", " and count warnings.");
+		expect(peer.requests).toEqual([]);
+		vi.advanceTimersByTime(1);
+		expect(peer.requests).toEqual([expect.stringContaining("Open the cedar log and count warnings.")]);
+		peer.done("draft", "user", "Corrected much later.");
+		expect(peer.requests).toHaveLength(1);
+		await peer.controller.stop();
+	});
+
+	test("an unkeyed Codex handoff uses the latest user turn, even with empty delegation content", async () => {
+		const peer = await startVoicePeer();
+		const request = "Find the oldest cedar log.";
+		const later = "I will check on that.";
+		peer.create("current", "user");
+		peer.done("current", "user", request);
+		peer.create("spoken", "assistant");
+		peer.done("spoken", "assistant", later);
+		peer.delegate("unkeyed", undefined);
+		expect(peer.requests).toEqual([expect.stringContaining(request)]);
+		expect(peer.requests[0]).not.toContain(later);
+		await peer.controller.stop();
+	});
+
+	test.each(["missing turn", "content alone"])(
+		"Codex reports %s to the caller instead of dispatching a suffix",
+		async kind => {
+			const peer = await startVoicePeer();
+			vi.useFakeTimers();
+			const id = kind === "missing turn" ? "absent" : undefined;
+			if (id) {
+				peer.create("other", "user");
+				peer.done("other", "user", "An unrelated earlier task.");
+			}
+			peer.delegate("missing-work", id, "misleading content");
+			vi.advanceTimersByTime(1500);
+			await peer.admitAll();
+			expect(peer.requests).toEqual([]);
+			expect(peer.replies).toHaveLength(1);
+			const reply = peer.replies[0]!;
+			expect(reply.delegation_item_id).toBe("missing-work");
+			expect(reply.channel).not.toBe("commentary");
+			expect(reply.content.map(part => part.text).join("")).toMatch(/repeat|again|hear|transcri/i);
+			await peer.controller.stop();
+		},
+	);
+
+	test("stopping before turn.done cancels the pending Codex handoff", async () => {
+		const peer = await startVoicePeer();
+		vi.useFakeTimers();
+		peer.create("pending", "user");
+		peer.delta("pending", "A pending voice request.");
+		peer.delegate("pending-work", "pending", "suffix");
+		await peer.controller.stop();
+		vi.advanceTimersByTime(1500);
+		peer.done("pending", "user", "A late final request.");
+		expect(peer.requests).toEqual([]);
+		expect(peer.replies).toEqual([]);
+	});
+
+	test("overlapping Codex handoffs stay FIFO and replies keep their delegation IDs across a late end", async () => {
+		const peer = await startVoicePeer();
+		const firstRequest = "List the cedar logs.";
+		const secondRequest = "Summarize the oak logs.";
+		const firstAnswer = "Cedar has three logs.";
+		const secondAnswer = "Oak has one warning.";
+		peer.create("cedar", "user");
+		peer.delegate("first-work", "cedar", "cedar suffix");
+		peer.delegate("first-work", "cedar", "duplicate delivery");
+		peer.create("oak", "user");
+		peer.done("oak", "user", secondRequest);
+		peer.delegate("second-work", "oak", "oak suffix");
+		expect(peer.requests).toEqual([]);
+		peer.done("cedar", "user", firstRequest);
+		expect(peer.requests).toEqual([expect.stringContaining(firstRequest)]);
+		await peer.admitAll();
+		peer.emit({ type: "agent_pause", messages: [answer(firstAnswer)], yielded: true, awaiting: true });
+		// The first run ends after the next delegation is dispatched, but before it enters the model.
+		peer.emit({ type: "agent_end", messages: [answer(firstAnswer)] });
+		await peer.admitAll();
+		peer.emit({ type: "agent_end", messages: [answer(secondAnswer)] });
+		peer.delegate("first-work", "cedar", "replayed after completion");
+		// All context sends are serialized promises; let them reach the transport before stopping it.
+		await setImmediate();
+		expect(peer.requests).toEqual([expect.stringContaining(firstRequest), expect.stringContaining(secondRequest)]);
+		const spoken = peer.replies.map(reply => [
+			reply.delegation_item_id,
+			reply.content.map(part => part.text).join(""),
+		]);
+		expect(spoken).toEqual([
+			["first-work", expect.stringContaining(firstAnswer)],
+			["second-work", expect.stringContaining(secondAnswer)],
+		]);
+		await peer.controller.stop();
+	});
+
+	test("a custom endpoint dispatches only its joined content immediately, never a transcript fallback", async () => {
+		const peer = await startVoicePeer("custom");
+		peer.create("custom-turn", "user");
+		peer.delta("custom-turn", "Display transcript only.");
+		peer.wire({ type: "input_transcript.added", item: { text: "Display transcript only." } });
+		peer.delegate("from-endpoint", "custom-turn", "  Inspect the log.", "Return the first warning.  ");
+		const expected = ["Inspect the log.\nReturn the first warning."];
+		expect(peer.requests).toEqual(expected);
+		await peer.admitAll();
+		peer.emit({ type: "agent_end", messages: [answer("First warning.")] });
+		peer.delegate("empty", "custom-turn");
+		peer.done("custom-turn", "user", "Do not dispatch this transcript.");
+		expect(peer.requests).toEqual(expected);
+		await peer.controller.stop();
+	});
+});
 
 describe("live call end as the coding agent sees it", () => {
 	test("after an idle stop, the next typed prompt is preceded by one end notice", async () => {

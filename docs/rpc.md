@@ -1628,6 +1628,11 @@ OpenAI Realtime WebRTC API relative to the base:
    server, `delegation.context.append`, `session.context.append` and `session.close`
    from omp.
 
+Custom servers supply the complete working-agent request in `delegation.created.item.content`
+as `input_text` parts. omp forwards those parts without adding call history or waiting for
+`turn.done`. Only the built-in Codex connection constructs the request from the referenced
+user turn and preceding conversation.
+
 `live.apiKey`, when set, is sent as `Authorization: Bearer <key>` on both
 requests and only to this endpoint; Codex credentials and attestation are never
 sent there. Like provider API keys in `models.yml`, it is a literal, the name of

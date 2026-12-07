@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { CodexTurnHistory } from "../../src/live/codex-turn-history";
 import {
 	buildDelegationContextAppend,
 	buildLiveSessionPayload,
@@ -9,14 +10,96 @@ import {
 	parseLiveServerEvent,
 } from "../../src/live/protocol";
 
+describe("Codex turn history", () => {
+	test("a held early capture survives eviction without incorporating intervening speech", () => {
+		const history = new CodexTurnHistory();
+		history.observe({ type: "turn.done", turn: { id: "context", role: "assistant", transcript: "There are two." } });
+		const target = history.capture("target");
+		for (let i = 0; i < 30; i++) {
+			history.observe({ type: "turn.done", turn: { id: `other-${i}`, role: "user", transcript: "Unrelated" } });
+		}
+		history.observe({ type: "turn.created", turn: { id: "target", role: "user", transcript: "Open " } });
+		history.observe({ type: "turn.delta", turnId: "target", delta: "the first one" });
+		const draft = target.request();
+		expect(draft).toContain("Assistant: There are two.");
+		expect(draft).toContain("Open the first one");
+		expect(draft).not.toContain("Unrelated");
+		expect(target.final).toBe(false);
+		history.observe({ type: "turn.done", turn: { id: "target", role: "user", transcript: "Open both" } });
+		history.observe({ type: "turn.delta", turnId: "target", delta: " stale" });
+		const final = target.request();
+		expect(final).toContain("Open both");
+		expect(final).not.toContain("Open the first one");
+		expect(final).not.toContain("stale");
+		expect(target.final).toBe(true);
+		target.release();
+	});
+
+	test("an ID-less capture never borrows subsequent speech or the assistant's turn", () => {
+		const history = new CodexTurnHistory();
+		const empty = history.capture();
+		history.observe({ type: "turn.done", turn: { role: "user", transcript: "  Use both. " } });
+		history.observe({ type: "turn.done", turn: { role: "assistant", transcript: "Understood" } });
+		const current = history.capture();
+		expect(empty.request()).toBeUndefined();
+		expect(current.request()).toBe("  Use both. ");
+		expect(current.final).toBe(true);
+		empty.release();
+		current.release();
+	});
+});
+
 describe("Frameless Bidi server events", () => {
 	test("parses a client delegation and keeps only input text content", () => {
 		const first = { type: "input_text", text: "Inspect the build." } as const;
 		const last = { type: "input_text", text: "Repair it." } as const;
-		const item = { type: "delegation", target: "client", id: "delegation-7" } as const;
 		const type = "delegation.created";
-		const raw = { type, item: { ...item, content: [first, { type: "output_text", text: "ignored" }, last] } };
-		expect(parseLiveServerEvent(JSON.stringify(raw))).toEqual({ type, item: { ...item, content: [first, last] } });
+		const raw = {
+			type,
+			item: {
+				type: "delegation",
+				target: "client",
+				id: "delegation-7",
+				user_bidi_turn_id: "turn_9",
+				content: [first, { type: "output_text", text: "ignored" }, last],
+			},
+		};
+		expect(parseLiveServerEvent(JSON.stringify(raw))).toEqual({
+			type,
+			item: {
+				type: "delegation",
+				target: "client",
+				id: "delegation-7",
+				userBidiTurnId: "turn_9",
+				content: [first, last],
+			},
+		});
+	});
+
+	test("accepts a contentless client delegation but rejects malformed content", () => {
+		const type = "delegation.created";
+		const item = { type: "delegation", target: "client", id: "d", user_bidi_turn_id: "t" };
+		expect(parseLiveServerEvent({ type, item })).toEqual({
+			type,
+			item: { type: "delegation", target: "client", id: "d", userBidiTurnId: "t", content: [] },
+		});
+		expect(parseLiveServerEvent({ type, item: { ...item, content: "invalid" } })).toBeNull();
+	});
+
+	test("retains turn identity and transcript, including legacy completions without an ID", () => {
+		const turn = { id: "t", role: "user", transcript: "Inspect" } as const;
+		for (const type of ["turn.created", "turn.done"] as const) {
+			expect(parseLiveServerEvent({ type, turn: { ...turn, start_ms: 200 } })).toEqual({ type, turn });
+		}
+		expect(parseLiveServerEvent({ type: "turn.delta", turn_id: "t", delta: " this" })).toEqual({
+			type: "turn.delta",
+			turnId: "t",
+			delta: " this",
+		});
+		const legacy = { type: "turn.done", turn: { role: "assistant", transcript: "Done" } } as const;
+		expect(parseLiveServerEvent(legacy)).toEqual(legacy);
+		expect(parseLiveServerEvent({ type: "turn.created", turn: { role: "user", transcript: "Hi" } })).toBeNull();
+		expect(parseLiveServerEvent({ type: "turn.delta", delta: "unattributed" })).toBeNull();
 	});
 
 	test("parses an output audio delta", () => {

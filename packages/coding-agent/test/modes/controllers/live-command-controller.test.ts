@@ -251,7 +251,8 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		const session = new LiveSessionController({
 			session: {
 				modelRegistry: { authStorage: {} },
-				settings: Settings.isolated(),
+				// This peer supplies the entire task in delegation.content, as custom endpoints do.
+				settings: Settings.isolated({ "live.endpoint": "https://voice.example.invalid" }),
 				sessionId: "s1",
 				sessionManager: { getSessionId: () => "s1" },
 				subscribe: (listener: (event: AgentSessionEvent) => void) => {

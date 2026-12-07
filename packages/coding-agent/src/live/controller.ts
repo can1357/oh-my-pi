@@ -2,11 +2,12 @@ import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
-import { prompt, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
+import { type CapturedCodexTurn, CodexTurnHistory } from "./codex-turn-history";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
 import {
@@ -24,6 +25,23 @@ import { rmsLevel } from "../stt/wav";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
 const OUTPUT_ECHO_RATIO = 0.65;
+// Codex can delegate just before turn.done. Never stall the call if the final frame is lost.
+const TURN_FINAL_WAIT_MS = 1_500;
+
+interface PendingCodexDelegation {
+	id: string;
+	userBidiTurnId?: string;
+	capture?: CapturedCodexTurn;
+	timer?: NodeJS.Timeout;
+	request?: string;
+}
+
+function releaseCapture(pending: PendingCodexDelegation): void {
+	clearTimeout(pending.timer);
+	pending.timer = undefined;
+	pending.capture?.release();
+	pending.capture = undefined;
+}
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -119,6 +137,8 @@ export class LiveSessionController {
 	#emittedInputLevel = -1;
 	#emittedOutputLevel = -1;
 	#activeDelegationId: string | undefined;
+	#codex?: { turns: CodexTurnHistory; seen: Set<string>; pending: PendingCodexDelegation[] };
+	#awaitingCodexAdmission = false;
 	#userTranscript = "";
 	#assistantTranscript = "";
 	#userTranscriptFinal = false;
@@ -180,6 +200,7 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
 			this.#assertProviderAllowed();
+			if (!this.#endpoint) this.#codex = { turns: new CodexTurnHistory(), seen: new Set(), pending: [] };
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
@@ -261,6 +282,10 @@ export class LiveSessionController {
 
 	async #stop(): Promise<void> {
 		this.#stopped = true;
+		if (this.#codex) {
+			for (const pending of this.#codex.pending) releaseCapture(pending);
+			this.#codex = undefined;
+		}
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
 		if (
 			this.#phase === "connecting" ||
@@ -334,7 +359,18 @@ export class LiveSessionController {
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
+			case "turn.created":
+			case "turn.delta":
+				this.#codex?.turns.observe(event);
+				break;
 			case "turn.done":
+				if (this.#codex) {
+					this.#codex.turns.observe(event);
+					for (const pending of this.#codex.pending) {
+						if (pending.capture?.final) this.#resolveCodexRequest(pending);
+					}
+					this.#dispatchNextCodexRequest();
+				}
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
@@ -347,15 +383,66 @@ export class LiveSessionController {
 	}
 
 	#handleDelegation(event: Extract<LiveServerEvent, { type: "delegation.created" }>): void {
+		if (this.#codex) {
+			const { id, userBidiTurnId } = event.item;
+			if (this.#codex.seen.has(id)) return;
+			this.#codex.seen.add(id);
+			const capture = this.#codex.turns.capture(userBidiTurnId);
+			const pending: PendingCodexDelegation = { id, userBidiTurnId, capture };
+			this.#codex.pending.push(pending);
+			if (capture.final) {
+				this.#resolveCodexRequest(pending);
+				this.#dispatchNextCodexRequest();
+			} else {
+				pending.timer = setTimeout(() => {
+					this.#guardEvent(() => {
+						this.#resolveCodexRequest(pending);
+						this.#dispatchNextCodexRequest();
+					});
+				}, TURN_FINAL_WAIT_MS);
+			}
+			return;
+		}
 		let request = "";
 		for (const content of event.item.content) {
 			if (content.type !== "input_text") continue;
 			request += `${request ? "\n" : ""}${content.text}`;
 		}
+		this.#dispatchDelegation(event.item, request);
+	}
+
+	#resolveCodexRequest(pending: PendingCodexDelegation): void {
+		pending.request = pending.capture?.request();
+		releaseCapture(pending);
+	}
+
+	#dispatchNextCodexRequest(): void {
+		const queue = this.#codex?.pending;
+		if (!queue || this.#activeDelegationId) return;
+		while (queue.length) {
+			const head = queue[0];
+			if (head.capture) return; // Wait for the first handoff, even if a later turn is already final.
+			queue.shift();
+			if (head.request) {
+				this.#dispatchDelegation(head, head.request);
+				return;
+			}
+			this.#queueSend(
+				buildDelegationContextAppend(
+					head.id,
+					"I couldn't recover that spoken request. Please repeat it.",
+					"speakable",
+				),
+			);
+		}
+	}
+
+	#dispatchDelegation(item: Pick<PendingCodexDelegation, "id" | "userBidiTurnId">, request: string): void {
 		request = request.trim();
 		if (!request) return;
 		this.#session.activeVoiceCall = this.#callId;
-		this.#activeDelegationId = event.item.id;
+		this.#activeDelegationId = item.id;
+		this.#awaitingCodexAdmission = !!this.#codex;
 		this.#refreshAudioPhase();
 		// No end-of-call message follows: the model sees the call's end before the next typed prompt,
 		// derived from the transcript at LLM conversion (`convertToLlm`), so it survives a crash or switch.
@@ -366,6 +453,7 @@ export class LiveSessionController {
 					content: request,
 					display: true,
 					attribution: "agent",
+					...(this.#codex && { details: { delegationId: item.id } }),
 				},
 				{ triggerTurn: true },
 			)
@@ -382,6 +470,19 @@ export class LiveSessionController {
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
 		if (event.type === "model_changed") this.#assertProviderAllowed();
+		// A preceding run can still finish while this request waits for session admission.
+		if (this.#awaitingCodexAdmission) {
+			if (
+				event.type === "message_start" &&
+				event.message.role === "custom" &&
+				event.message.customType === LIVE_DELEGATION_MESSAGE_TYPE &&
+				isRecord(event.message.details) &&
+				event.message.details.delegationId === this.#activeDelegationId
+			) {
+				this.#awaitingCodexAdmission = false;
+			}
+			return;
+		}
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			if (event.message.stopReason === "toolUse") this.#appendProgress(event.message);
 			return;
@@ -418,6 +519,7 @@ export class LiveSessionController {
 			break;
 		}
 		this.#activeDelegationId = undefined;
+		this.#dispatchNextCodexRequest();
 		this.#refreshAudioPhase();
 	}
 

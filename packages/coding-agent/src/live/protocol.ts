@@ -55,7 +55,9 @@ export type LiveServerEvent =
 	  }
 	| { type: "output_audio.delta"; audio: string }
 	| { type: "input_transcript.added" | "output_transcript.added"; item: { text: string } }
-	| { type: "turn.done"; turn: { role: "user" | "assistant"; transcript: string } }
+	| { type: "turn.created"; turn: { id: string; role: "user" | "assistant"; transcript: string } }
+	| { type: "turn.delta"; turnId: string; delta: string }
+	| { type: "turn.done"; turn: { id?: string; role: "user" | "assistant"; transcript: string } }
 	| {
 			type: "delegation.created";
 			item: {
@@ -63,6 +65,8 @@ export type LiveServerEvent =
 				target: "client";
 				id: string;
 				content: LiveInputTextContent[];
+				/** User bidi turn the live model generated this delegation from. */
+				userBidiTurnId?: string;
 			};
 	  }
 	| { type: "error"; message: string }
@@ -103,11 +107,16 @@ function parseTranscriptAddedEvent(
 	return { type, item: { text: item.text } };
 }
 
-function parseTurnDoneEvent(payload: UnknownRecord): LiveServerEvent | null {
+function parseTurnEvent(type: "turn.created" | "turn.done", payload: UnknownRecord): LiveServerEvent | null {
 	const turn = payload.turn;
 	if (!isRecord(turn) || (turn.role !== "user" && turn.role !== "assistant")) return null;
-	if (typeof turn.transcript !== "string") return null;
-	return { type: "turn.done", turn: { role: turn.role, transcript: turn.transcript } };
+	const { id, role, transcript } = turn;
+	if (type === "turn.created") {
+		if (typeof id !== "string" || (transcript !== undefined && typeof transcript !== "string")) return null;
+		return { type, turn: { id, role, transcript: transcript ?? "" } };
+	}
+	if (typeof transcript !== "string") return null;
+	return { type, turn: { ...(typeof id === "string" ? { id } : {}), role, transcript } };
 }
 
 function parseDelegationCreatedEvent(payload: UnknownRecord): LiveServerEvent | null {
@@ -115,15 +124,22 @@ function parseDelegationCreatedEvent(payload: UnknownRecord): LiveServerEvent | 
 	if (!isRecord(item) || item.type !== "delegation" || item.target !== "client" || typeof item.id !== "string") {
 		return null;
 	}
-	if (!Array.isArray(item.content)) return null;
+	if (item.content !== undefined && !Array.isArray(item.content)) return null;
 	const content: LiveInputTextContent[] = [];
-	for (const candidate of item.content) {
+	for (const candidate of item.content ?? []) {
 		if (!isRecord(candidate) || candidate.type !== "input_text" || typeof candidate.text !== "string") continue;
 		content.push({ type: "input_text", text: candidate.text });
 	}
+	const userBidiTurnId = typeof item.user_bidi_turn_id === "string" ? item.user_bidi_turn_id : undefined;
 	return {
 		type: "delegation.created",
-		item: { type: "delegation", target: "client", id: item.id, content },
+		item: {
+			type: "delegation",
+			target: "client",
+			id: item.id,
+			content,
+			...(userBidiTurnId === undefined ? {} : { userBidiTurnId }),
+		},
 	};
 }
 
@@ -161,8 +177,13 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 		case "input_transcript.added":
 		case "output_transcript.added":
 			return parseTranscriptAddedEvent(parsed.type, parsed);
+		case "turn.delta":
+			return typeof parsed.turn_id === "string" && typeof parsed.delta === "string"
+				? { type: parsed.type, turnId: parsed.turn_id, delta: parsed.delta }
+				: null;
+		case "turn.created":
 		case "turn.done":
-			return parseTurnDoneEvent(parsed);
+			return parseTurnEvent(parsed.type, parsed);
 		case "delegation.created":
 			return parseDelegationCreatedEvent(parsed);
 		case "error":
