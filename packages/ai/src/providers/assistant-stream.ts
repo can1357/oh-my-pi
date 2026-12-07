@@ -9,7 +9,12 @@ import type { Api, AssistantMessage, StopReason } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 
 /** Initial empty `AssistantMessage` that streaming providers accumulate into. */
-export function createInitialAssistantMessage(api: Api, provider: string, modelId: string): AssistantMessage {
+export function createInitialAssistantMessage(
+	api: Api,
+	provider: string,
+	modelId: string,
+	timestamp = Date.now(),
+): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -25,7 +30,7 @@ export function createInitialAssistantMessage(api: Api, provider: string, modelI
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "stop",
-		timestamp: Date.now(),
+		timestamp,
 	};
 }
 
