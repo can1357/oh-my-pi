@@ -28,6 +28,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-coding-agent/tools/details/job-
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { TspTapeCommand } from "@oh-my-pi/pi-wire";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { type TapeView, Tray, type TrayAgentItem, type TrayItem, TrayModel, trayDoingText } from "../src/ui/dock";
@@ -1420,6 +1421,7 @@ describe("fleet", () => {
 				label: "Read a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "read",
+				commands: undefined,
 			},
 			{
 				t0: 16_000,
@@ -1428,11 +1430,28 @@ describe("fleet", () => {
 				label: "Edit a.ts",
 				target: { kind: "file", value: "src/a.ts" },
 				tool: "edit",
+				commands: undefined,
 			},
-			{ t0: 24_000, t1: undefined, state: "run", label: "Bash rm -rf build", target: undefined, tool: "bash" },
+			{
+				t0: 24_000,
+				t1: undefined,
+				state: "run",
+				label: "Bash rm -rf build",
+				target: undefined,
+				tool: "bash",
+				commands: undefined,
+			},
 		]);
 		expect(open.lanes[1]!.spans).toEqual([
-			{ t0: 12_000, t1: undefined, state: "run", label: "cargo build", target: undefined, tool: undefined },
+			{
+				t0: 12_000,
+				t1: undefined,
+				state: "run",
+				label: "cargo build",
+				target: undefined,
+				tool: undefined,
+				commands: undefined,
+			},
 		]);
 
 		// Done: the call ends, and the result closes the lane.
@@ -1456,13 +1475,102 @@ describe("fleet", () => {
 		// Done, it moves after what still runs.
 		expect(later.lanes.map(lane => lane.ref)).toEqual(["bg_1", "Scout"]);
 		expect(later.lanes[1]!.spans.slice(2)).toEqual([
-			{ t0: 24_000, t1: 36_000, state: "ok", label: "Bash rm -rf build", target: undefined, tool: "bash" },
-			{ t0: 36_000, t1: 40_000, state: "ok", label: "Done: Cleaned the build", target: undefined, tool: undefined },
+			{
+				t0: 24_000,
+				t1: 36_000,
+				state: "ok",
+				label: "Bash rm -rf build",
+				target: undefined,
+				tool: "bash",
+				commands: undefined,
+			},
+			{
+				t0: 36_000,
+				t1: 40_000,
+				state: "ok",
+				label: "Done: Cleaned the build",
+				target: undefined,
+				tool: undefined,
+				commands: undefined,
+			},
 		]);
 
 		tray.act("fleet.tape", "off");
 		expect(host.showTape).toHaveBeenLastCalledWith(false);
 		expect(tray.model.tape.peek()).toBeUndefined();
+	});
+
+	it("breaks a shell call on the Tape into the programs it ran, live and once it ends, and names it by them", () => {
+		const f = fixture();
+		let now = 10_000;
+		const { tray } = fleetHost(f, () => now);
+		f.refs.push(ref("Scout", "running", 1));
+		const args = "rg -n foo a; rg -n bar b; rg baz c | head -3; python3 sum.py";
+		const rg = (t0: number, runs?: number): TspTapeCommand => ({
+			t0,
+			t1: t0 + 100,
+			state: "ok",
+			name: "rg",
+			label: "rg -n foo a",
+			...(runs ? { runs } : {}),
+		});
+		const ran = [
+			rg(11_000),
+			rg(11_200, 2),
+			{ t0: 11_400, t1: 11_500, state: "ok", name: "head", label: "head -3" },
+		] satisfies TspTapeCommand[];
+		const frame = (at: number, session: ObservableSession): TapeView => {
+			now = at;
+			f.sessions[0] = { ...session, lastUpdate: at, progressAt: at };
+			tray.feed.refresh();
+			return tray.model.tape.peek()!;
+		};
+		tray.act("fleet.tape", "on");
+
+		// Running: the programs it started so far, the last one open.
+		const python = { t0: 11_500, state: "run", name: "python3", label: "python3 sum.py" } satisfies TspTapeCommand;
+		const running = frame(
+			20_000,
+			observed("Scout", "active", {
+				currentTool: "bash",
+				currentToolArgs: args,
+				currentToolArgsKey: "command",
+				currentToolStartMs: 10_900,
+				currentToolCommands: [...ran, python],
+			}),
+		);
+		expect(running.lanes[0]!.spans).toEqual([
+			{
+				t0: 10_900,
+				t1: undefined,
+				state: "run",
+				// Consecutive runs of one program are counted together.
+				label: "Bash rg ×3 · head · python3",
+				target: undefined,
+				tool: "bash",
+				commands: [...ran, python],
+			},
+		]);
+
+		// Ended: the breakdown the result's trace gives.
+		const done = [...ran, { ...python, t1: 19_000, state: "err" }] satisfies TspTapeCommand[];
+		const ended = frame(
+			30_000,
+			observed("Scout", "active", {
+				recentTools: [{ tool: "bash", args, argsKey: "command", isError: true, commands: done, endMs: 19_100 }],
+			}),
+		);
+		expect(ended.lanes[0]!.spans).toEqual([
+			{
+				t0: 10_900,
+				t1: 19_100,
+				state: "err",
+				label: "Bash rg ×3 · head · python3",
+				target: undefined,
+				tool: "bash",
+				commands: done,
+			},
+		]);
 	});
 });
 
