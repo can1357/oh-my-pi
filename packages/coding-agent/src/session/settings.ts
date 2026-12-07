@@ -1564,7 +1564,7 @@ export const cfgProvidersOpenrouterVariant = register({
 export const cfgProvidersFetch = register({
 	id: "providers.fetch",
 	type: "enum",
-	values: ["auto", "local", "parallel", "firecrawl", "jina"] as const,
+	values: ["auto", "local", "parallel", "firecrawl", "jina", "deepseek"] as const,
 	default: "auto",
 	ui: {
 		tab: "providers",
@@ -1581,6 +1581,7 @@ export const cfgProvidersFetch = register({
 			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
+			{ value: "deepseek", label: "DeepSeek", description: "Uses DeepSeek Fetch or a compatible gateway" },
 		],
 	},
 });

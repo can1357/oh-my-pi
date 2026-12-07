@@ -155,11 +155,11 @@ pub struct ReaderSiteSetting {
 #[napi(object)]
 pub struct ReaderRemoteBackend {
 	/// Remote reader service.
-	#[napi(ts_type = "\"jina\" | \"firecrawl\" | \"parallel\"")]
+	#[napi(ts_type = "\"jina\" | \"firecrawl\" | \"parallel\" | \"deepseek\"")]
 	pub kind:     String,
 	/// API key for the service.
 	pub api_key:  Option<String>,
-	/// Override the service's default base URL.
+	/// Service base URL; required for DeepSeek, including its `/v1` suffix.
 	pub base_url: Option<String>,
 }
 
@@ -345,7 +345,9 @@ impl Reader {
 			.into_iter()
 			.map(|backend| {
 				let kind = remote::Kind::parse(&backend.kind).ok_or_else(|| {
-					Error::from_reason("Invalid remote kind: expected jina, firecrawl, or parallel")
+					Error::from_reason(
+						"Invalid remote kind: expected jina, firecrawl, parallel, or deepseek",
+					)
 				})?;
 				Ok(remote::Backend { kind, api_key: backend.api_key, base_url: backend.base_url })
 			})

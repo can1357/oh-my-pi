@@ -1,5 +1,5 @@
-//! Remote reader backends (Jina Reader, Firecrawl, Parallel): services that
-//! fetch a URL from their own servers.
+//! Remote reader backends (Jina Reader, Firecrawl, Parallel, DeepSeek):
+//! services that fetch a URL from their own servers.
 //!
 //! A wall refusing this host may let them in. This module builds their requests
 //! and parses their replies; the reader decides when to use them.
@@ -34,15 +34,18 @@ pub enum Kind {
 	Firecrawl,
 	/// Parallel `/v1/extract`; needs a key.
 	Parallel,
+	/// DeepSeek gateway `/tools/fetch`; needs a key and a base URL.
+	DeepSeek,
 }
 
 impl Kind {
-	/// Parse a backend name (`jina`, `firecrawl`, `parallel`).
+	/// Parse a backend name (`jina`, `firecrawl`, `parallel`, `deepseek`).
 	pub fn parse(name: &str) -> Option<Self> {
 		match name {
 			"jina" => Some(Self::Jina),
 			"firecrawl" => Some(Self::Firecrawl),
 			"parallel" => Some(Self::Parallel),
+			"deepseek" => Some(Self::DeepSeek),
 			_ => None,
 		}
 	}
@@ -53,6 +56,7 @@ impl Kind {
 			Self::Jina => "jina",
 			Self::Firecrawl => "firecrawl",
 			Self::Parallel => "parallel",
+			Self::DeepSeek => "deepseek",
 		}
 	}
 }
@@ -62,9 +66,9 @@ impl Kind {
 pub struct Backend {
 	/// Which service.
 	pub kind:     Kind,
-	/// API key; Firecrawl and Parallel are skipped without one.
+	/// API key; only Jina can be used without one.
 	pub api_key:  Option<String>,
-	/// Self-hosted or proxy base URL replacing the service default.
+	/// Service base URL; required for DeepSeek, including its `/v1` suffix.
 	pub base_url: Option<String>,
 }
 
@@ -178,6 +182,13 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 			Retry::Transient,
 		)),
 		Kind::Parallel => parallel_request(backend, target, "Extract the main content"),
+		Kind::DeepSeek if plain_target(target) => Some(json_request(
+			format!("{}/tools/fetch", backend.base_url.as_deref()?),
+			vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
+			&json!({ "url": target.as_str() }),
+			// Like Jina and Parallel, continue to the next reader after a failure.
+			Retry::None,
+		)),
 		_ => None,
 	}
 }
@@ -221,12 +232,23 @@ pub fn parse(kind: Kind, response: &Response) -> Option<String> {
 		Kind::Jina => jina(&text)?,
 		Kind::Firecrawl => firecrawl(&serde_json::from_str(&text).ok()?)?,
 		Kind::Parallel => parallel(&serde_json::from_str(&text).ok()?)?,
+		Kind::DeepSeek => {
+			let mut payload: Value = serde_json::from_str(&text).ok()?;
+			let Value::String(content) = payload.get_mut("content")?.take() else {
+				return None;
+			};
+			content
+		},
 	};
-	let content = content.trim();
-	if !strategy::longer_than(content, MIN_CONTENT_CHARS) || wall::is_block_page(content) {
+	let trimmed = content.trim();
+	if !strategy::longer_than(trimmed, MIN_CONTENT_CHARS) || wall::is_block_page(trimmed) {
 		return None;
 	}
-	Some(content.to_owned())
+	Some(if trimmed.len() == content.len() {
+		content
+	} else {
+		trimmed.to_owned()
+	})
 }
 
 /// Jina's reply after its `Markdown Content:` marker, unless its header warns
@@ -332,10 +354,21 @@ mod tests {
 				"advanced_settings": { "full_content": false },
 			})
 		);
-		assert!(
-			request(&backend(Kind::Jina, None, None), &Url::parse("https://u:p@x.test/").unwrap())
-				.is_none()
-		);
+
+		let gateway = Some("https://gateway.test/proxy/v1");
+		let deepseek = backend(Kind::DeepSeek, Some("k"), gateway);
+		let fetch = request(&deepseek, &target).unwrap();
+		assert_eq!(fetch.url, "https://gateway.test/proxy/v1/tools/fetch");
+		assert_eq!(fetch.method, "POST");
+		assert_eq!(header(&fetch.headers, "authorization"), Some("Bearer k"));
+		assert_eq!(fetch.max_bytes, API_MAX_BYTES);
+		let body: Value = serde_json::from_slice(fetch.body.as_deref().unwrap()).unwrap();
+		assert_eq!(body, json!({ "url": "https://x.test/post" }));
+		assert!(request(&backend(Kind::DeepSeek, None, gateway), &target).is_none());
+
+		let credentialed = Url::parse("https://u:p@x.test/").unwrap();
+		assert!(request(&backend(Kind::Jina, None, None), &credentialed).is_none());
+		assert!(request(&deepseek, &credentialed).is_none());
 	}
 
 	#[test]
@@ -365,5 +398,9 @@ mod tests {
 
 		let extract = json!({ "results": [{ "url": "https://x.test/post", "excerpts": ["", PROSE], "full_content": "x" }] });
 		assert_eq!(parse(Kind::Parallel, &reply(&extract.to_string())).as_deref(), Some(PROSE));
+
+		let fetch = json!({ "content": format!(" {PROSE}\n") });
+		assert_eq!(parse(Kind::DeepSeek, &reply(&fetch.to_string())).as_deref(), Some(PROSE));
+		assert_eq!(parse(Kind::DeepSeek, &reply(r#"{"content":""}"#)), None);
 	}
 }

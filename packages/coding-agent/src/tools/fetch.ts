@@ -26,6 +26,7 @@ import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-
 import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
+import { resolveDeepSeekTools } from "../web/deepseek";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
 import { type ReadOutput, readUrl } from "../web/read";
@@ -222,9 +223,17 @@ async function remoteReaderOptions(settings: Settings) {
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	if (provider === "deepseek") {
+		const tools = resolveDeepSeekTools();
+		if (tools) {
+			const apiKey = tools.apiKey ?? (await findCredential(storage, getEnvApiKey("deepseek"), "deepseek"));
+			if (apiKey) remote.push({ kind: "deepseek", baseUrl: tools.baseUrl, apiKey });
+		}
+	}
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
-	return { remote, preferRemote: provider !== "auto" && provider !== "local" };
+	const preferRemote = provider === "deepseek" ? preferredIndex >= 0 : provider !== "auto" && provider !== "local";
+	return { remote, preferRemote };
 }
 
 /**
