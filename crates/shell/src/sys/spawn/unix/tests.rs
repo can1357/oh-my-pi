@@ -65,7 +65,7 @@ pub(super) fn wait(p: &mut Box<dyn ExtProc>) -> ExitStatus {
 }
 
 /// Poll `cond` until it holds; the elapsed time.
-fn until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
+pub(super) fn until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
 	let start = Instant::now();
 	while !cond() {
 		assert!(start.elapsed() < LONG, "timed out waiting for {what}");
@@ -74,7 +74,7 @@ fn until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
 	start.elapsed()
 }
 
-fn argv(words: &[&str]) -> Vec<BString> {
+pub(super) fn argv(words: &[&str]) -> Vec<BString> {
 	words.iter().map(|w| BString::from(*w)).collect()
 }
 
@@ -109,7 +109,7 @@ fn spawner(sessions: Sessions, grace: Duration) -> NativeSpawner {
 	NativeSpawner::new(SpawnConfig { grace, sessions, ..SpawnConfig::default() })
 }
 
-fn pgid(pid: u32) -> i32 {
+pub(super) fn pgid(pid: u32) -> i32 {
 	// SAFETY: plain syscall without pointer arguments.
 	unsafe { libc::getpgid(pid as i32) }
 }

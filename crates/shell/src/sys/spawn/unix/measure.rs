@@ -14,9 +14,10 @@
 //! The helper is raw-syscall machine code assembled into this library
 //! ([`global_asm!`]; `x86_64` and `aarch64`), wrapped at runtime in a minimal
 //! ELF image in a sealed memfd, and exec'd through `/proc/self/fd` by the
-//! regular spawn paths. Where that is not possible (no such architecture,
-//! no `/proc`, memfds not executable, a seccomp policy refusing the exec)
-//! the program is spawned directly, its peak then including the host's.
+//! regular spawn paths ([`super::helper`]). Where that is not possible (no
+//! such architecture, no `/proc`, memfds not executable, a seccomp policy
+//! refusing the exec) the program is spawned directly, its peak then
+//! including the host's.
 //!
 //! **Protocol.** The spawner execs the helper with `time FD PATH ARGV...`
 //! (`FD` in decimal), the program's environment, and the program's fds,
@@ -42,22 +43,14 @@
 
 use std::{
 	fs::File,
-	io::{self, Read as _, Write as _},
-	os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+	io::{self, Read as _},
+	os::fd::{FromRawFd, OwnedFd},
 	sync::LazyLock,
 };
 
 use bstr::BString;
 
-use super::{Place, Program, Seccomp, Source, State, launch, reap};
-
-/// Where the image loads; the code itself is position-independent.
-const BASE: u64 = 0x40_0000;
-/// ELF header and program header sizes (ELF64).
-const EHDR: usize = 64;
-const PHDR: usize = 56;
-/// File offset of the code: after the header and the two program headers.
-const CODE_AT: usize = EHDR + 2 * PHDR;
+use super::{Place, Program, Seccomp, Source, State, helper::Helper, launch, reap};
 
 /// Bytes of the kernel's 64-bit `struct rusage`, which the helper writes
 /// (step 4). libc's type starts with the same fields; musl appends a
@@ -483,17 +476,12 @@ fn code() -> Option<(&'static [u8], u16)> {
 		static __omp_time_helper: u8;
 		static __omp_time_helper_end: u8;
 	}
-	const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
-		62
-	} else {
-		183
-	};
-	let start = &raw const __omp_time_helper;
-	let end = &raw const __omp_time_helper_end;
 	// SAFETY: the two symbols delimit the helper's bytes, assembled into one
-	// read-only data section above and never written.
-	let code = unsafe { std::slice::from_raw_parts(start, end.addr() - start.addr()) };
-	Some((code, MACHINE))
+	// read-only data section above.
+	let code = unsafe {
+		super::helper::code(&raw const __omp_time_helper, &raw const __omp_time_helper_end)
+	};
+	Some((code, super::helper::MACHINE))
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -501,96 +489,11 @@ const fn code() -> Option<(&'static [u8], u16)> {
 	None
 }
 
-/// A static ELF64 executable of `code` for `machine`: one read-execute
-/// segment, a non-executable stack, the entry at the code's start.
-fn image(code: &[u8], machine: u16) -> Vec<u8> {
-	let size = (CODE_AT + code.len()) as u64;
-	let mut elf = Vec::with_capacity(CODE_AT + code.len());
-	// 64-bit, little-endian, version 1, System V ABI.
-	elf.extend_from_slice(b"\x7fELF\x02\x01\x01");
-	elf.resize(16, 0);
-	let header: [&[u8]; 13] = [
-		&2u16.to_le_bytes(), // ET_EXEC
-		&machine.to_le_bytes(),
-		&1u32.to_le_bytes(),
-		&(BASE + CODE_AT as u64).to_le_bytes(),
-		&(EHDR as u64).to_le_bytes(),
-		&0u64.to_le_bytes(), // no section headers
-		&0u32.to_le_bytes(),
-		&(EHDR as u16).to_le_bytes(),
-		&(PHDR as u16).to_le_bytes(),
-		&2u16.to_le_bytes(),
-		&0u16.to_le_bytes(),
-		&0u16.to_le_bytes(),
-		&0u16.to_le_bytes(),
-	];
-	let load: [&[u8]; 8] = [
-		&1u32.to_le_bytes(), // PT_LOAD
-		&5u32.to_le_bytes(), // R | X
-		&0u64.to_le_bytes(),
-		&BASE.to_le_bytes(),
-		&BASE.to_le_bytes(),
-		&size.to_le_bytes(),
-		&size.to_le_bytes(),
-		&0x1_0000u64.to_le_bytes(),
-	];
-	let stack: [&[u8]; 8] = [
-		&0x6474_e551u32.to_le_bytes(), // PT_GNU_STACK
-		&6u32.to_le_bytes(),           // R | W
-		&0u64.to_le_bytes(),
-		&0u64.to_le_bytes(),
-		&0u64.to_le_bytes(),
-		&0u64.to_le_bytes(),
-		&0u64.to_le_bytes(),
-		&16u64.to_le_bytes(),
-	];
-	for field in header.iter().chain(&load).chain(&stack) {
-		elf.extend_from_slice(field);
-	}
-	debug_assert_eq!(elf.len(), CODE_AT);
-	elf.extend_from_slice(code);
-	elf
-}
-
-/// The helper's executable: a sealed memfd, close-on-exec.
-struct Helper {
-	fd:   OwnedFd,
-	/// `/proc/self/fd/N`: the exec path of `fd` in a child.
-	path: Vec<u8>,
-}
-
-impl Helper {
-	fn new() -> io::Result<Self> {
-		let (code, machine) = code().ok_or(io::ErrorKind::Unsupported)?;
-		let sealed = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
-		// SAFETY: the name is NUL-terminated; the result is checked.
-		let mut fd = unsafe {
-			libc::syscall(libc::SYS_memfd_create, c"time".as_ptr(), sealed | libc::MFD_EXEC)
-		};
-		if fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-			// Before Linux 6.3 there is no MFD_EXEC: memfds are executable.
-			// SAFETY: as above.
-			fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"time".as_ptr(), sealed) };
-		}
-		let fd = RawFd::try_from(fd)
-			.ok()
-			.filter(|&fd| fd >= 0)
-			.ok_or_else(io::Error::last_os_error)?;
-		// SAFETY: a successful memfd_create returned a descriptor we own.
-		let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-		File::from(fd.try_clone()?).write_all(&image(code, machine))?;
-		let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-		// SAFETY: fcntl on a descriptor we own, without pointer arguments.
-		if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-			return Err(io::Error::last_os_error());
-		}
-		let path = format!("/proc/self/fd/{}", fd.as_raw_fd()).into_bytes();
-		Ok(Self { fd, path })
-	}
-}
-
 /// The helper of this process; `None` where it cannot be built.
-static HELPER: LazyLock<Option<Helper>> = LazyLock::new(|| Helper::new().ok());
+static HELPER: LazyLock<Option<Helper>> = LazyLock::new(|| {
+	let (code, machine) = code()?;
+	Helper::new(c"time", code, machine, &[]).ok()
+});
 
 /// A measured spawn's pipe from the helper.
 pub(super) struct Report {
@@ -603,9 +506,9 @@ impl Report {
 	/// Add the write end of the helper's pipe to `fds` (last, above every
 	/// target), unless the helper is unavailable.
 	pub(super) fn attach(fds: &mut Vec<(i32, Source)>) -> Option<Self> {
-		let helper = HELPER.as_ref()?.fd.as_raw_fd();
+		let helper = HELPER.as_ref()?;
 		// The child would replace the helper's image before execing it.
-		if fds.iter().any(|(t, _)| *t == helper) {
+		if !helper.fits(fds) {
 			return None;
 		}
 		let mut ends = [0; 2];
@@ -616,10 +519,7 @@ impl Report {
 		// SAFETY: a successful pipe2 returned two descriptors we own.
 		let (reader, writer) =
 			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-		let mut target = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
-		if target == helper {
-			target += 1;
-		}
+		let target = helper.next_target(fds);
 		fds.push((target, Source::Owned(writer)));
 		Some(Self { reader: reader.into(), target })
 	}
@@ -650,7 +550,7 @@ impl Report {
 			BString::from(prog.path),
 		]);
 		argv.extend_from_slice(prog.argv);
-		let wrapped = Program { path: &helper.path, argv: &argv, ..*prog };
+		let wrapped = Program { path: helper.path(), argv: &argv, ..*prog };
 		// The helper carries the filter: it reaches the program it execs.
 		let launched = launch(state, &wrapped, fds, place, seccomp);
 		// Only the helper holds the write end now: its exit ends the pipe.
