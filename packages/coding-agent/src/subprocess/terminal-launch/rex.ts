@@ -11,7 +11,10 @@ const capabilities = {
 } as const satisfies SupportedMultiplexerCapabilities;
 
 export function resolveRexBlock(environment: Env): string | undefined {
-	return environment.REX_BLOCK?.trim() || undefined;
+	// A child terminal can inherit the outer Rex block ID.
+	if (environment.TERM_PROGRAM?.toLowerCase() !== "rex") return undefined;
+	const block = environment.REX_BLOCK?.trim();
+	return block?.startsWith("block:") ? block : undefined;
 }
 
 const launchRex: TerminalLaunchBackend<"rex", typeof capabilities> = async (
@@ -19,13 +22,14 @@ const launchRex: TerminalLaunchBackend<"rex", typeof capabilities> = async (
 	{ environment, platform, runCli },
 ) => {
 	const block = resolveRexBlock(environment);
-	if (!block) throw launchError(request, "target", "Rex launch requires REX_BLOCK.");
+	if (!block) throw launchError(request, "target", "Rex launch requires TERM_PROGRAM=rex and a REX_BLOCK ID.");
 
-	const operation = request.placement === "pane" ? "split" : "run";
+	const isPane = request.placement === "pane";
+	const operation = isPane ? "split" : "run";
 	const binDir = environment.REX_BIN_DIR?.trim();
 	const executable = binDir ? path.join(binDir, platform === "win32" ? "rex.exe" : "rex") : "rex";
 	const argv = [executable, "--autostart=false", operation];
-	if (request.placement === "pane") {
+	if (isPane) {
 		const direction =
 			request.direction === "up" ? "above" : request.direction === "down" ? "below" : request.direction;
 		argv.push("-b", block, "--split", direction ?? "right");
@@ -38,10 +42,11 @@ const launchRex: TerminalLaunchBackend<"rex", typeof capabilities> = async (
 	argv.push("-c", request.cwd, "--json", "--", ...request.command);
 
 	const stdout = await runStep(request, operation, argv, request.cwd, runCli);
-	const { block_ids: ids } = parseJson(request, operation, stdout);
-	const id: unknown = Array.isArray(ids) ? ids[0] : undefined;
-	if (typeof id !== "string" || !id.startsWith("block:")) {
-		throw launchError(request, operation, "Rex did not return a new block ID.");
+	const { block_ids: blocks, window_id: windowId } = parseJson(request, operation, stdout);
+	const kind = isPane ? "block" : "window";
+	const id: unknown = isPane ? (Array.isArray(blocks) ? blocks[0] : undefined) : windowId;
+	if (typeof id !== "string" || !id.startsWith(`${kind}:`)) {
+		throw launchError(request, operation, `Rex did not return a new ${kind} ID.`);
 	}
 	return { multiplexer: "rex", placement: request.placement, id };
 };

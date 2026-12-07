@@ -1178,8 +1178,10 @@ Targets are provider-native IDs/refs, with different meanings by placement:
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
   insufficient to detect an Orca session. Targets, titles, and commands are passed
   as `--flag=value`, so a value starting with `--` stays data.
-- Rex uses `REX_BLOCK` for the current pane or its owning session. Both
-  placements reject an explicit target. Rex runs argv in the login environment.
+- Rex launch requires `TERM_PROGRAM=rex` and a `REX_BLOCK` ID for the current
+  pane or its owning session. Both placements reject an explicit target. Rex
+  runs argv in the login environment and returns a block ID for a new pane or
+  a window ID for a new tab.
 - CMUX pane placement targets a surface ID; workspace placement targets a window
   ID. Both targets may be omitted when the corresponding CMUX context is active.
   An explicit surface target is authoritative and is not combined with the ambient

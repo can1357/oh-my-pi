@@ -23,6 +23,7 @@ import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "../../tools/t
 
 let tempDirectory: string;
 let sourceSessionFile: string;
+const REX = { TERM_PROGRAM: "rex", REX_BLOCK: "block:parent" };
 
 beforeEach(async () => {
 	tempDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-fork-command-"));
@@ -241,7 +242,7 @@ describe("/fork terminal placement", () => {
 	it("bare /fork opens a Rex pane while the original reply is streaming", async () => {
 		const manager = SessionManager.create(tempDirectory, path.join(tempDirectory, "sessions"));
 		const { controller, ctx, session, launchTerminal } = createContext({
-			environment: () => ({ REX_BLOCK: "block:parent" }),
+			environment: () => REX,
 			sessionManager: manager,
 			streaming: true,
 		});
@@ -263,7 +264,7 @@ describe("/fork terminal placement", () => {
 
 	it("bare /fork reports a Rex launch failure without interrupting the original reply", async () => {
 		const { controller, ctx, session, launchTerminal } = createContext({
-			environment: () => ({ REX_BLOCK: "block:parent" }),
+			environment: () => REX,
 			streaming: true,
 		});
 		launchTerminal.mockRejectedValueOnce(new Error("Rex unavailable"));
@@ -274,16 +275,25 @@ describe("/fork terminal placement", () => {
 		expect(session.fork).not.toHaveBeenCalled();
 	});
 
+	it("keeps bare /fork in place when another terminal inherits the Rex block ID", async () => {
+		const { controller, session, expectNothingLaunched } = createContext({
+			environment: () => ({ ...REX, TERM_PROGRAM: "vscode" }),
+		});
+		await controller.handleForkCommand();
+		expect(session.fork).toHaveBeenCalledTimes(1);
+		expectNothingLaunched();
+	});
+
 	it("keeps an inner tmux session as the target for explicit fork placement", async () => {
 		const { controller, launchTerminal } = createContext({
-			environment: () => ({ REX_BLOCK: "block:parent", TMUX: "server,1,0", TMUX_PANE: "%1" }),
+			environment: () => ({ ...REX, TMUX: "server,1,0", TMUX_PANE: "%1" }),
 		});
 		await controller.handleForkCommand("pane");
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
 	});
 
 	it("keeps bare /fork in place and rejects explicit Rex placement on Windows", async () => {
-		const options: ContextOptions = { platform: "win32", environment: () => ({ REX_BLOCK: "block:parent" }) };
+		const options: ContextOptions = { platform: "win32", environment: () => REX };
 		const bare = createContext(options);
 		await bare.controller.handleForkCommand();
 		expect(bare.session.fork).toHaveBeenCalledTimes(1);
@@ -519,11 +529,7 @@ describe("/fork inside Tern", () => {
 	const declined: FakeAnswer = { error: { kind: "not_agent", message: "no session file" } };
 
 	it("forks into a new pane while a turn is running, leaving the running session in place", async () => {
-		const { tern, controller, ctx, session } = await inTern(
-			{ ok: { block: 9 } },
-			{ streaming: true },
-			{ REX_BLOCK: "block:outer" },
-		);
+		const { tern, controller, ctx, session } = await inTern({ ok: { block: 9 } }, { streaming: true }, REX);
 		await controller.handleForkCommand();
 		expect(tern.forks).toEqual([{ id: 1, op: { block: 5 } }]);
 		expect(session.flushToDisk).toHaveBeenCalledTimes(1);
@@ -542,11 +548,7 @@ describe("/fork inside Tern", () => {
 	});
 
 	it("opens /fork window as a Tern tab when no multiplexer is detected", async () => {
-		const { tern, controller, ctx, session, launchTerminal } = await inTern(
-			{ ok: { block: 9, tab: 4 } },
-			{},
-			{ REX_BLOCK: "block:outer" },
-		);
+		const { tern, controller, ctx, session, launchTerminal } = await inTern({ ok: { block: 9, tab: 4 } }, {}, REX);
 		await controller.handleForkCommand("window");
 		expect(tern.forks).toEqual([{ id: 1, op: { block: 5, tab: true } }]);
 		expect(launchTerminal).not.toHaveBeenCalled();
