@@ -138,6 +138,19 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		expect(result429.errorStatus).toBe(429);
 	});
 
+	it("replays a Google 503 once, then leaves backoff to the agent retry loop", async () => {
+		const fetch = makeFetch(() => new Response("overloaded", { status: 503 }));
+		const result = await streamGoogle(googleModel, googleContext, {
+			apiKey: "k",
+			fetch,
+			providerRetryWait: noWait,
+		}).result();
+
+		expect(fetch.calls()).toBe(2);
+		expect(result.errorStatus).toBe(503);
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(false);
+	});
+
 	it("strips mismatched closing tags inside script/style blocks and honors RetriesExhausted veto", () => {
 		const trickyHtml =
 			"<!DOCTYPE html><body><script>const x = '</style>'; leak();</script><p>Gateway timeout</p></body>";

@@ -1206,6 +1206,9 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 				let clearWatchdog: (() => void) | undefined;
 				let watchdogSignal: AbortSignal | undefined;
 				let response: Response;
+				// The verdict describes the latest request only: a regional 404's veto must not
+				// leak into the global fallback attempt.
+				skipOuterProviderRetry = false;
 				try {
 					response = await fetchWithRetry(requestUrl, {
 						method: "POST",
@@ -1347,21 +1350,24 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 	return stream;
 }
 
+const GOOGLE_PROVIDER_ERROR_RETRIES = 1;
+
 export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
+	context: Context;
 	options: GoogleSharedStreamOptions | undefined;
 	api: T;
 	prepare: () => GoogleGenAIRequestPlan | Promise<GoogleGenAIRequestPlan>;
 }): AssistantMessageEventStream {
 	return withReplaySafeStreamRetry(
 		args.model,
-		{ messages: [] },
+		args.context,
 		args.options,
 		(_model, _context, attemptOptions) => streamGoogleGenAIOnce({ ...args, options: attemptOptions }),
 		{
 			retryEmptyCompletion: false,
 			retryProviderErrors: true,
-			maxProviderErrorRetries: 1,
+			maxProviderErrorRetries: GOOGLE_PROVIDER_ERROR_RETRIES,
 		},
 	);
 }
