@@ -248,7 +248,8 @@ pub struct Response {
 	pub url:       String,
 	/// Response headers.
 	pub headers:   Vec<(String, String)>,
-	/// Body after HTTP content decoding, possibly cut at the request's `max_bytes`.
+	/// Body after HTTP content decoding, possibly cut at the request's
+	/// `max_bytes`.
 	pub body:      Vec<u8>,
 	/// True when the body was cut.
 	pub truncated: bool,
@@ -583,7 +584,8 @@ impl Reader {
 		// curl or a bot sending `Sec-Fetch-*` is an inconsistent fingerprint.
 		let agent = self.agent();
 		if agent.contains("AppleWebKit/") || agent.contains("Gecko/") {
-			headers.extend(NAVIGATION_HEADERS.map(|(name, value)| (name.to_owned(), value.to_owned())));
+			headers
+				.extend(NAVIGATION_HEADERS.map(|(name, value)| (name.to_owned(), value.to_owned())));
 		}
 		Step::fetch(Request {
 			url,
