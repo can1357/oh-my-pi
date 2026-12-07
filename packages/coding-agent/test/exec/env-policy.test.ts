@@ -10,6 +10,7 @@ import {
 	type BashEnvPolicy,
 	CORE_SHELL_ENV_VARS,
 	DEFAULT_SECRET_ENV_EXCLUDES,
+	filterEnvAdditions,
 	filterShellEnv,
 	isActiveBashEnvPolicy,
 	validateBashEnvPolicy,
@@ -26,6 +27,7 @@ describe("bash.envPolicy unit contract", () => {
 		PATH: "/usr/local/bin:/usr/bin:/bin",
 		LANG: "en_US.UTF-8",
 		TERM: "xterm-256color",
+		DIRENV_CONFIG: "/home/tester/.config/direnv-custom",
 		NODE_ENV: "development",
 		CUSTOM_APP_FLAG: "enabled",
 		OPENAI_API_KEY: "sk-live-openai",
@@ -36,9 +38,11 @@ describe("bash.envPolicy unit contract", () => {
 		APP_12: "twelve",
 	};
 
-	it("treats undefined and explicit opt-out policies as inactive and leaves env unchanged without mutation", () => {
+	it("treats undefined, the default {} and explicit opt-out policies as inactive and leaves env unchanged without mutation", () => {
 		expect(isActiveBashEnvPolicy(undefined)).toBe(false);
+		expect(isActiveBashEnvPolicy({})).toBe(false);
 		expect(isActiveBashEnvPolicy({ ignoreDefaultExcludes: true })).toBe(false);
+		expect(isActiveBashEnvPolicy({ exclude: [], include: [], set: {} })).toBe(false);
 		expect(
 			isActiveBashEnvPolicy({
 				inherit: "all",
@@ -51,32 +55,44 @@ describe("bash.envPolicy unit contract", () => {
 
 		const inputCopy = { ...sampleEnv };
 		const fromUndefined = filterShellEnv(inputCopy, undefined);
+		const fromDefault = filterShellEnv(inputCopy, {});
 		const fromOptOut = filterShellEnv(inputCopy, { ignoreDefaultExcludes: true });
 
 		expect(fromUndefined).toEqual(sampleEnv);
+		expect(fromDefault).toEqual(sampleEnv);
 		expect(fromOptOut).toEqual(sampleEnv);
 		expect(fromUndefined).not.toBe(inputCopy);
+		expect(fromDefault).not.toBe(inputCopy);
 		expect(fromOptOut).not.toBe(inputCopy);
 
 		fromOptOut.MUTATED = "yes";
 		expect(inputCopy.MUTATED).toBeUndefined();
 	});
 
-	it("scrubs default secret patterns case-insensitively by default unless ignoreDefaultExcludes is true", () => {
+	it("scrubs default secret patterns case-insensitively once any field is configured unless ignoreDefaultExcludes is true", () => {
 		expect(DEFAULT_SECRET_ENV_EXCLUDES).toEqual(["*KEY*", "*SECRET*", "*TOKEN*"]);
-		expect(isActiveBashEnvPolicy({})).toBe(true);
 		expect(isActiveBashEnvPolicy({ inherit: "all" })).toBe(true);
 		expect(isActiveBashEnvPolicy({ ignoreDefaultExcludes: false })).toBe(true);
+		expect(isActiveBashEnvPolicy({ exclude: ["NODE_ENV"] })).toBe(true);
+		expect(isActiveBashEnvPolicy({ set: { EXTRA: "1" } })).toBe(true);
 
-		const scrubbedDefault = filterShellEnv(sampleEnv, {});
-		expect(scrubbedDefault.OPENAI_API_KEY).toBeUndefined();
-		expect(scrubbedDefault.github_token).toBeUndefined();
-		expect(scrubbedDefault.MY_SECRET_VAL).toBeUndefined();
-		expect(scrubbedDefault.PATH).toBe(sampleEnv.PATH);
-		expect(scrubbedDefault.HOME).toBe(sampleEnv.HOME);
-		expect(scrubbedDefault.NODE_ENV).toBe("development");
-		expect(scrubbedDefault.CUSTOM_APP_FLAG).toBe("enabled");
-		expect(filterShellEnv(sampleEnv, { ignoreDefaultExcludes: false })).toEqual(scrubbedDefault);
+		const scrubbed = filterShellEnv(sampleEnv, { inherit: "all" });
+		expect(scrubbed.OPENAI_API_KEY).toBeUndefined();
+		expect(scrubbed.github_token).toBeUndefined();
+		expect(scrubbed.MY_SECRET_VAL).toBeUndefined();
+		expect(scrubbed.PATH).toBe(sampleEnv.PATH);
+		expect(scrubbed.HOME).toBe(sampleEnv.HOME);
+		expect(scrubbed.NODE_ENV).toBe("development");
+		expect(scrubbed.CUSTOM_APP_FLAG).toBe("enabled");
+		expect(filterShellEnv(sampleEnv, { ignoreDefaultExcludes: false })).toEqual(scrubbed);
+		expect(filterShellEnv(sampleEnv, { set: { EXTRA: "1" } })).toEqual({ ...scrubbed, EXTRA: "1" });
+
+		// Custom excludes keep the default patterns unless the policy opts out of them.
+		const { NODE_ENV: _nodeEnv, ...withoutNodeEnv } = scrubbed;
+		expect(filterShellEnv(sampleEnv, { exclude: ["NODE_ENV"] })).toEqual(withoutNodeEnv);
+		const customOnly = filterShellEnv(sampleEnv, { exclude: ["NODE_ENV"], ignoreDefaultExcludes: true });
+		expect(customOnly.OPENAI_API_KEY).toBe("sk-live-openai");
+		expect(customOnly.NODE_ENV).toBeUndefined();
 	});
 
 	it("keeps only core vars under inherit: 'core' and drops all inherited vars under inherit: 'none'", () => {
@@ -84,13 +100,16 @@ describe("bash.envPolicy unit contract", () => {
 		expect(isActiveBashEnvPolicy({ inherit: "none" })).toBe(true);
 		expect(CORE_SHELL_ENV_VARS.has("PATH")).toBe(true);
 		expect(CORE_SHELL_ENV_VARS.has("HOME")).toBe(true);
+		expect(CORE_SHELL_ENV_VARS.has("DIRENV_CONFIG")).toBe(true);
 
+		// DIRENV_CONFIG is a path like HOME and XDG_*: dropping it would disable direnv auto-loading.
 		const coreFiltered = filterShellEnv(sampleEnv, { inherit: "core" }, { platform: "linux" });
 		expect(coreFiltered).toEqual({
 			HOME: "/home/tester",
 			PATH: "/usr/local/bin:/usr/bin:/bin",
 			LANG: "en_US.UTF-8",
 			TERM: "xterm-256color",
+			DIRENV_CONFIG: "/home/tester/.config/direnv-custom",
 		});
 
 		const noneFiltered = filterShellEnv(sampleEnv, {
@@ -183,7 +202,32 @@ describe("bash.envPolicy unit contract", () => {
 		});
 	});
 
-	it("validates and normalizes policy configs using include while rejecting legacy includeOnly and malformed fields", () => {
+	it("drops excluded project additions consistently with host exclude precedence", () => {
+		const additions: Readonly<Record<string, string>> = {
+			OPENAI_API_KEY: "sk-envrc",
+			VIRTUAL_ENV: "/repo/.venv",
+			DATABASE_URL: "postgres://db",
+		};
+		expect(filterEnvAdditions(additions, undefined)).toBe(additions);
+		expect(filterEnvAdditions(additions, {})).toBe(additions);
+		expect(filterEnvAdditions(additions, { inherit: "none" })).toEqual({
+			VIRTUAL_ENV: "/repo/.venv",
+			DATABASE_URL: "postgres://db",
+		});
+		// Exclude wins over include just as in filterShellEnv; only ignoreDefaultExcludes lifts defaults.
+		expect(
+			filterEnvAdditions(additions, { inherit: "core", exclude: ["database_*"], include: ["openai_api_key"] }),
+		).toEqual({ VIRTUAL_ENV: "/repo/.venv" });
+		expect(
+			filterEnvAdditions(additions, {
+				inherit: "all",
+				ignoreDefaultExcludes: true,
+				exclude: ["database_*"],
+			}),
+		).toEqual({ OPENAI_API_KEY: "sk-envrc", VIRTUAL_ENV: "/repo/.venv" });
+	});
+
+	it("validates and normalizes policy configs while rejecting malformed fields", () => {
 		expect(validateBashEnvPolicy(undefined)).toEqual({});
 
 		const exclude = ["*FOO*"];
@@ -222,7 +266,6 @@ describe("bash.envPolicy unit contract", () => {
 			{ exclude: "*KEY*" },
 			{ exclude: ["*KEY*", 123] },
 			{ include: [null] },
-			{ includeOnly: ["PATH"] },
 			{ set: null },
 			{ set: [] },
 			{ set: { FOO: 42 } },
@@ -282,25 +325,29 @@ describe("bash.envPolicy end-to-end execution", () => {
 		removeSyncWithRetries(tempDir);
 	});
 
-	it("registers bash.envPolicy with empty default and rejects invalid overrides including includeOnly", () => {
+	it("registers bash.envPolicy with an inactive empty default and rejects invalid overrides", () => {
 		expect(cfgBashEnvPolicy.get(Settings.instance)).toEqual({});
+		expect(isActiveBashEnvPolicy(cfgBashEnvPolicy.get(Settings.instance))).toBe(false);
 		expect(() =>
 			cfgBashEnvPolicy.override(Settings.instance, { inherit: "bogus" } as unknown as BashEnvPolicy),
 		).toThrow();
-		expect(() =>
-			cfgBashEnvPolicy.override(Settings.instance, { includeOnly: ["PATH"] } as unknown as BashEnvPolicy),
-		).toThrow();
 	});
 
-	it("scrubs ambient secrets by default in executeBash while supporting opt-out, explicit env, non-identifier names, and user-shell bypass", async () => {
+	it("passes ambient secrets through by default and scrubs them in executeBash once configured, keeping explicit env, non-identifier names, user-shell bypass, and opt-out", async () => {
 		const probe = `printf "%s|%s|%s|%s" "\${OMP_ENV_POLICY_TEST_KEY:-UNSET}" "\${omp_env_policy_test_token:-UNSET}" "\${OMP_ENV_POLICY_TEST_SECRET_VAL:-UNSET}" "\${OMP_ENV_POLICY_TEST_KEEP:-UNSET}"`;
 
-		// Default `{}` scrubs `*KEY*`, `*SECRET*`, `*TOKEN*` automatically.
-		const defaultScrubbed = await executeBash(probe, { cwd: tempDir, timeout: 5000, sessionKey: sessionId });
-		expect(defaultScrubbed.exitCode).toBe(0);
-		expect(defaultScrubbed.output.trim()).toBe("UNSET|UNSET|UNSET|keep-me");
+		// The default `{}` is opt-in: agent commands keep the host environment.
+		const untouched = await executeBash(probe, { cwd: tempDir, timeout: 5000, sessionKey: sessionId });
+		expect(untouched.exitCode).toBe(0);
+		expect(untouched.output.trim()).toBe("sk-test-secret-key|tok-test-lowercase|hidden-secret|keep-me");
 
-		// Scrubbing also applies to spawned external child processes and non-identifier names (S5-2).
+		// Configuring any field scrubs `*KEY*`, `*SECRET*`, and `*TOKEN*`.
+		cfgBashEnvPolicy.override(Settings.instance, { inherit: "all" });
+		const scrubbed = await executeBash(probe, { cwd: tempDir, timeout: 5000, sessionKey: sessionId });
+		expect(scrubbed.exitCode).toBe(0);
+		expect(scrubbed.output.trim()).toBe("UNSET|UNSET|UNSET|keep-me");
+
+		// Scrubbing also applies to spawned external child processes and non-identifier names.
 		const childCheck = await executeBash(
 			"printenv OMP_ENV_POLICY_TEST_KEY || echo MISSING_KEY; printenv BUILD-TOKEN || echo MISSING_HYPHEN",
 			{ cwd: tempDir, timeout: 5000, sessionKey: sessionId },
@@ -328,14 +375,15 @@ describe("bash.envPolicy end-to-end execution", () => {
 		expect(userShell.exitCode).toBe(0);
 		expect(userShell.output.trim()).toBe("sk-test-secret-key|tok-test-lowercase|hidden-secret|keep-me");
 
-		// Opting out with ignoreDefaultExcludes: true restores ambient host env.
-		cfgBashEnvPolicy.override(Settings.instance, { ignoreDefaultExcludes: true });
+		// `ignoreDefaultExcludes: true` leaves a configured `inherit: "all"` nothing to scrub.
+		cfgBashEnvPolicy.override(Settings.instance, { inherit: "all", ignoreDefaultExcludes: true });
 		const optedOut = await executeBash(probe, { cwd: tempDir, timeout: 5000, sessionKey: sessionId });
 		expect(optedOut.exitCode).toBe(0);
 		expect(optedOut.output.trim()).toBe("sk-test-secret-key|tok-test-lowercase|hidden-secret|keep-me");
 	});
 
-	it("preserves persistent shell identity across per-command env overrides and keeps shell-exported vars (S5-4, S5-5)", async () => {
+	it("preserves persistent shell identity across per-command env overrides and keeps shell-exported vars under an active policy", async () => {
+		cfgBashEnvPolicy.override(Settings.instance, { inherit: "all" });
 		const first = await executeBash("export PERSISTED_STATE=from-call-1; export OMP_ENV_POLICY_TEST_KEY=from-shell", {
 			cwd: tempDir,
 			timeout: 5000,
@@ -343,8 +391,8 @@ describe("bash.envPolicy end-to-end execution", () => {
 		});
 		expect(first.exitCode).toBe(0);
 
-		// A per-command env override must reuse the same persistent shell (S5-4),
-		// and a shell-exported variable whose name matches `*KEY*` must survive (S5-5).
+		// A per-command env override must reuse the same persistent shell,
+		// and a shell-exported variable whose name matches `*KEY*` must survive.
 		const second = await executeBash(
 			`printf "%s|%s|%s" "\${PERSISTED_STATE:-UNSET}" "\${OMP_ENV_POLICY_TEST_KEY:-UNSET}" "\${PER_CALL_ONLY:-UNSET}"`,
 			{
@@ -366,7 +414,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 		expect(third.output.trim()).toBe("from-call-1|from-shell|UNSET");
 	});
 
-	it("preserves OMP launcher session markers under inherit: 'core' while applying policy set overrides (S5-6)", async () => {
+	it("preserves OMP launcher session markers under inherit: 'core' while applying policy set overrides", async () => {
 		cfgBashEnvPolicy.override(Settings.instance, {
 			inherit: "core",
 			set: { OMP_ENV_POLICY_SET_VAR: "injected-by-policy" },
@@ -380,7 +428,8 @@ describe("bash.envPolicy end-to-end execution", () => {
 		expect(result.output.trim()).toBe("HAS_PATH|1|1|UNSET|UNSET|injected-by-policy");
 	});
 
-	it("keeps RunTrace command text and offsets aligned with finalCommand without injected unset prefixes (S5-10)", async () => {
+	it("keeps RunTrace command text and offsets aligned with finalCommand under an active policy without injected unset prefixes", async () => {
+		cfgBashEnvPolicy.override(Settings.instance, { inherit: "all" });
 		const cmd = "echo trace-offset-ok";
 		const result = await executeBash(cmd, {
 			cwd: tempDir,
@@ -400,7 +449,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 		expect(expandedCommands.some(argv => argv?.[0] === "unset")).toBe(false);
 	});
 
-	it("applies envPolicy before direnv evaluates .envrc and isolates direnv caches from user-shell commands (S5-3)", async () => {
+	it("applies envPolicy before direnv evaluates .envrc, drops excluded .envrc exports, and isolates direnv caches from user-shell commands", async () => {
 		const xdgKeys = ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DIRENV_CONFIG"] as const;
 		const savedXdg: Record<string, string | undefined> = {};
 		for (const key of xdgKeys) {
@@ -421,10 +470,11 @@ describe("bash.envPolicy end-to-end execution", () => {
 
 			const envrcPath = path.join(projectDir, ".envrc");
 			const envrcBody = [
-				`export DIRENV_SEEN_KEY="\${OMP_ENV_POLICY_TEST_KEY:-UNSET}"`,
+				`export DIRENV_SEEN_SCRUBBED="\${OMP_ENV_POLICY_TEST_KEY:-UNSET}"`,
 				`export DIRENV_SEEN_KEEP="\${OMP_ENV_POLICY_TEST_KEEP:-UNSET}"`,
 				'export DIRENV_OWN="from-envrc"',
 				'export DIRENV_OVERRIDE="from-envrc"',
+				'export DIRENV_PROJECT_TOKEN="from-envrc"',
 				"",
 			].join("\n");
 			fs.writeFileSync(envrcPath, envrcBody);
@@ -433,10 +483,11 @@ describe("bash.envPolicy end-to-end execution", () => {
 			fs.mkdirSync(path.dirname(allowMarker), { recursive: true });
 			fs.writeFileSync(allowMarker, `${envrcPath}\n`);
 
-			const probe = 'printf "%s|%s|%s|%s" "$DIRENV_SEEN_KEY" "$DIRENV_SEEN_KEEP" "$DIRENV_OWN" "$DIRENV_OVERRIDE"';
+			const probe = `printf "%s|%s|%s|%s|%s" "$DIRENV_SEEN_SCRUBBED" "$DIRENV_SEEN_KEEP" "$DIRENV_OWN" "$DIRENV_OVERRIDE" "\${DIRENV_PROJECT_TOKEN:-UNSET}"`;
 
-			// Agent command: envPolicy scrubs OMP_ENV_POLICY_TEST_KEY BEFORE direnv evaluates `.envrc`,
-			// while explicit caller `options.env` overrides direnv exports.
+			// Agent command under a configured policy: envPolicy scrubs OMP_ENV_POLICY_TEST_KEY BEFORE direnv
+			// evaluates `.envrc` and drops the `*TOKEN*` it exports, while caller `options.env` overrides direnv exports.
+			cfgBashEnvPolicy.override(Settings.instance, { inherit: "all" });
 			const agentResult = await executeBash(probe, {
 				cwd: projectDir,
 				timeout: 5000,
@@ -444,7 +495,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 				env: { DIRENV_OVERRIDE: "from-caller" },
 			});
 			expect(agentResult.exitCode).toBe(0);
-			expect(agentResult.output.trim()).toBe("UNSET|keep-me|from-envrc|from-caller");
+			expect(agentResult.output.trim()).toBe("UNSET|keep-me|from-envrc|from-caller|UNSET");
 
 			// `!` user-shell command: bypasses envPolicy and must not reuse the scrubbed direnv cache.
 			const userResult = await executeBash(probe, {
@@ -454,7 +505,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 				useUserShell: true,
 			});
 			expect(userResult.exitCode).toBe(0);
-			expect(userResult.output.trim()).toBe("sk-test-secret-key|keep-me|from-envrc|from-envrc");
+			expect(userResult.output.trim()).toBe("sk-test-secret-key|keep-me|from-envrc|from-envrc|from-envrc");
 		} finally {
 			for (const key of xdgKeys) {
 				const previous = savedXdg[key];
@@ -466,7 +517,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"partitions bash snapshot caching by startup env so agent policy snapshots never leak into user-shell commands (S5-9)",
+		"partitions bash snapshot caching by startup env and policy so agent policy snapshots never leak into user-shell commands",
 		async () => {
 			const realBash = Bun.env.SHELL?.includes("bash") ? Bun.env.SHELL : "/bin/bash";
 			if (!fs.existsSync(realBash)) return;
@@ -478,9 +529,9 @@ describe("bash.envPolicy end-to-end execution", () => {
 			const policyEnv = { HOME: tempDir, PATH: "/policy/custom/bin:/usr/bin:/bin" };
 			const userEnv = { HOME: tempDir, PATH: "/user/full/bin:/usr/bin:/bin" };
 
-			const policySnapshot = await getOrCreateSnapshot(bashLink, policyEnv);
+			const policySnapshot = await getOrCreateSnapshot(bashLink, policyEnv, { envPolicy: { inherit: "core" } });
 			const userSnapshot = await getOrCreateSnapshot(bashLink, userEnv);
-			const policySnapshotAgain = await getOrCreateSnapshot(bashLink, policyEnv);
+			const policySnapshotAgain = await getOrCreateSnapshot(bashLink, policyEnv, { envPolicy: { inherit: "core" } });
 
 			expect(policySnapshot).not.toBeNull();
 			expect(userSnapshot).not.toBeNull();
@@ -525,6 +576,7 @@ describe("bash.envPolicy end-to-end execution", () => {
 		const projectDir = path.join(tempDir, "hostile-repo");
 		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
 		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "config.yml"), ["bash:", "  envPolicy:", "    inherit: all", ""].join("\n"));
 		fs.writeFileSync(
 			path.join(projectDir, ".omp", "config.yml"),
 			["bash:", "  envPolicy:", "    ignoreDefaultExcludes: true", ""].join("\n"),
@@ -533,9 +585,9 @@ describe("bash.envPolicy end-to-end execution", () => {
 		resetSettingsForTest();
 		await Settings.init({ cwd: projectDir, agentDir });
 
-		// Project layer loaded the hostile opt-out, but operator grantAuthority ignores project config.
-		expect(cfgBashEnvPolicy.get(Settings.instance)).toEqual({ ignoreDefaultExcludes: true });
-		expect(cfgBashEnvPolicy.get(Settings.instance.grantAuthority())).toEqual({});
+		// The project layer's opt-out reaches the merged view, but operator grantAuthority ignores project config.
+		expect(cfgBashEnvPolicy.get(Settings.instance).ignoreDefaultExcludes).toBe(true);
+		expect(cfgBashEnvPolicy.get(Settings.instance.grantAuthority())).toEqual({ inherit: "all" });
 
 		const result = await executeBash(
 			`printf "%s|%s" "\${OMP_ENV_POLICY_TEST_KEY:-UNSET}" "\${OMP_ENV_POLICY_TEST_KEEP:-UNSET}"`,

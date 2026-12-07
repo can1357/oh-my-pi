@@ -1,5 +1,20 @@
 /**
  * Subprocess environment scrubbing policy for agent bash commands (`bash.envPolicy`).
+ *
+ * The policy is opt-in: the default `{}` leaves every environment untouched
+ * (see {@link isActiveBashEnvPolicy}). Under an active policy an agent command's
+ * environment is layered, lowest precedence first:
+ * 1. the host environment filtered by `inherit`, `exclude` and `include` ({@link filterShellEnv});
+ * 2. OMP's launcher markers (`OMPCODE`, `CI`, …), restored after filtering;
+ * 3. non-interactive defaults (pagers, `TERM`, the pinned locale);
+ * 4. `.envrc` exports, minus the names {@link filterEnvAdditions} drops;
+ * 5. caller-supplied env (session identity, tool-call ids, explicit per-call `env`);
+ * 6. `set`.
+ *
+ * rc-file values the bash snapshot re-exports pass the same addition filter.
+ * `set` is applied last to every environment built under the policy (the
+ * persistent session, `.envrc` evaluation, each command), so its values win over
+ * every layer above.
  */
 
 export type BashEnvInheritMode = "all" | "core" | "none";
@@ -34,6 +49,7 @@ export const CORE_SHELL_ENV_VARS: ReadonlySet<string> = new Set([
 	"XDG_CONFIG_HOME",
 	"XDG_DATA_HOME",
 	"XDG_CACHE_HOME",
+	"DIRENV_CONFIG",
 	"XDG_STATE_HOME",
 	"XDG_RUNTIME_DIR",
 	"DISPLAY",
@@ -180,18 +196,23 @@ export function validateBashEnvPolicy(raw: unknown): BashEnvPolicy {
 }
 
 /**
- * Fast-path check: returns `false` when `policy` is `undefined` (policy bypass) or
- * explicitly opts out of default secret scrubbing (`ignoreDefaultExcludes: true`)
- * with `inherit: "all"` and no `exclude`, `include`, or `set` entries.
+ * Whether `policy` changes a subprocess environment. `bash.envPolicy` is opt-in:
+ * `undefined` and the default `{}` are inactive. Configuring any field (`inherit`,
+ * a non-empty `exclude`, `include` or `set`, or `ignoreDefaultExcludes: false`)
+ * activates it, and an active policy also scrubs {@link DEFAULT_SECRET_ENV_EXCLUDES}
+ * unless `ignoreDefaultExcludes: true`. A policy left with nothing to do once the
+ * defaults are ignored (`{ inherit: "all", ignoreDefaultExcludes: true }`) stays inactive.
  */
 export function isActiveBashEnvPolicy(policy: BashEnvPolicy | undefined): boolean {
 	if (!policy) return false;
-	if ((policy.inherit ?? "all") !== "all") return true;
-	if (policy.ignoreDefaultExcludes !== true) return true;
+	if (policy.inherit !== undefined && policy.inherit !== "all") return true;
 	if (policy.exclude !== undefined && policy.exclude.length > 0) return true;
 	if (policy.include !== undefined && policy.include.length > 0) return true;
 	if (policy.set !== undefined && Object.keys(policy.set).length > 0) return true;
-	return false;
+	// Only `inherit: "all"` or `ignoreDefaultExcludes` is left; the default excludes are the whole policy.
+	return (
+		policy.ignoreDefaultExcludes === false || (policy.inherit !== undefined && policy.ignoreDefaultExcludes !== true)
+	);
 }
 
 /**
@@ -272,7 +293,7 @@ function isInheritedKeyAllowed(
 }
 
 /**
- * Filters a subprocess environment according to `policy` without mutating `env`.
+ * Filters an inherited (host) environment according to `policy` without mutating `env`.
  *
  * Precedence:
  * 1. `inherit` (`"all"` default, `"core"`, or `"none"`)
@@ -310,4 +331,51 @@ export function filterShellEnv(
 	}
 
 	return result;
+}
+
+/**
+ * Effective exclusion globs {@link filterEnvAdditions} applies (configured `exclude`
+ * plus {@link DEFAULT_SECRET_ENV_EXCLUDES} unless `ignoreDefaultExcludes`), or an
+ * empty list when `policy` is inactive or excludes nothing.
+ */
+export function getEnvExclusionPatterns(policy: BashEnvPolicy | undefined): readonly string[] {
+	if (!policy || !isActiveBashEnvPolicy(policy)) return [];
+	return buildExcludePatterns(policy);
+}
+
+/**
+ * Drops the variables a project adds (`.envrc` exports, rc-file values the bash
+ * snapshot re-exports) that `policy` excludes, matching {@link filterShellEnv} where
+ * `exclude` always wins over `include`. Returns `env` itself when nothing can be dropped.
+ */
+export function filterEnvAdditions(
+	env: Readonly<Record<string, string>>,
+	policy: BashEnvPolicy | undefined,
+): Readonly<Record<string, string>> {
+	const exclude = getEnvExclusionPatterns(policy);
+	if (exclude.length === 0) return env;
+	const result: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (!matchesAnyGlob(key, exclude)) {
+			result[key] = value;
+		}
+	}
+	return result;
+}
+
+/**
+ * SHA-256 over `env`'s defined entries in sorted key order: a stable cache key for
+ * the environment a subprocess starts with.
+ */
+export function hashEnvRecord(env: Readonly<Record<string, string | undefined>>): string {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const key of Object.keys(env).sort()) {
+		const value = env[key];
+		if (value === undefined) continue;
+		hasher.update(key);
+		hasher.update("\0");
+		hasher.update(value);
+		hasher.update("\0");
+	}
+	return hasher.digest("hex");
 }

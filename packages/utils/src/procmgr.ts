@@ -30,18 +30,31 @@ let cachedCustomShellConfig: ShellConfig | null = null;
 let capturedChildShellEnv: Record<string, string> | undefined;
 
 /**
+ * Variables {@link getShellConfig} layers over the inherited environment of every
+ * shell it resolves, besides `SHELL`: OMP's session markers and the non-interactive
+ * editor, GPG and CI settings. They are not host secrets, so callers that scrub the
+ * inherited environment restore them afterwards.
+ */
+export const SHELL_LAUNCHER_ENV_KEYS = ["GIT_EDITOR", "GPG_TTY", "OMPCODE", "CLAUDECODE", "CI"] as const;
+
+type ShellLauncherEnvKey = (typeof SHELL_LAUNCHER_ENV_KEYS)[number];
+
+/**
  * Build the spawn environment (cached).
  */
 function buildSpawnEnv(shell: string): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
-		SHELL: shell,
+	const launcherEnv: Partial<Record<ShellLauncherEnvKey, string>> = {
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
 		OMPCODE: "1",
 		CLAUDECODE: "1",
 		...(noCI ? {} : { CI: "true" }),
+	};
+	return {
+		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
+		SHELL: shell,
+		...launcherEnv,
 	} as Record<string, string>;
 }
 

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { BashEnvPolicy } from "@oh-my-pi/pi-coding-agent/exec/env-policy";
 import { getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
@@ -235,13 +236,46 @@ describe("getOrCreateSnapshot", () => {
 		expect((await replay(snapshotPath, "type -t ls; type -t lg")).stdout).toBe("file\nalias\n");
 	});
 
+	it.skipIf(posixBash)("does not re-export rc values the active bash.envPolicy excludes", async () => {
+		await fs.writeFile(
+			path.join(testRoot, ".bashrc"),
+			[
+				"export DATABASE_URL=postgres://db.internal/prod",
+				"export FOO_TEST_DIR=/opt/foo",
+				'db () { echo "$DATABASE_URL" "$FOO_TEST_DIR"; }',
+				"",
+			].join("\n"),
+		);
+		const shellLink = path.join(testRoot, "bash-omp-policy");
+		await fs.symlink(REAL_BASH, shellLink);
+		const snapshotText = async (envPolicy?: BashEnvPolicy): Promise<string> => {
+			const snapshotPath = await getOrCreateSnapshot(shellLink, env(), { envPolicy });
+			if (!snapshotPath) throw new Error("Expected a snapshot");
+			return fs.readFile(snapshotPath, "utf8");
+		};
+		const databaseExport = "export DATABASE_URL='postgres://db.internal/prod'";
+
+		expect(await snapshotText()).toContain(databaseExport);
+
+		const excluded = await snapshotText({ exclude: ["DATABASE_URL"] });
+		expect(excluded).not.toContain("export DATABASE_URL=");
+		expect(excluded).toContain("export FOO_TEST_DIR='/opt/foo'");
+		expect(excluded).toContain("db ()");
+
+		// Globs match case-insensitively and exclude wins over include, matching filterShellEnv.
+		expect(await snapshotText({ exclude: ["database_?rl"] })).not.toContain("export DATABASE_URL=");
+		expect(await snapshotText({ exclude: ["database_*"], include: ["DATABASE_URL"] })).not.toContain(
+			"export DATABASE_URL=",
+		);
+	});
+
 	it.each([
 		{ label: "exits with a non-zero code", shell: () => fakeShell("exit 1"), timeoutMs: undefined },
 		{ label: "fails to spawn", shell: async () => path.join(testRoot, "does-not-exist-shell"), timeoutMs: undefined },
 		// A short injected deadline exercises Bun's real process timeout without the 2 s production budget.
 		{ label: "execution times out", shell: () => fakeShell("sleep 1"), timeoutMs: 25 },
 	])("cleans up the empty snapshot file when the shell $label", async ({ shell, timeoutMs }) => {
-		expect(await getOrCreateSnapshot(await shell(), env(), timeoutMs)).toBeNull();
+		expect(await getOrCreateSnapshot(await shell(), env(), { timeoutMs })).toBeNull();
 		if (existsSync(snapshotDirIn(testRoot))) expect(await fs.readdir(snapshotDirIn(testRoot))).toEqual([]);
 	});
 

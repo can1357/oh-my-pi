@@ -228,7 +228,7 @@ export const cfgBashEnvPolicy = register({
 		group: "Bash",
 		label: "Bash Environment Policy",
 		description:
-			"Control inherited environment variables for agent bash commands (inherit: all/core/none, ignoreDefaultExcludes, exclude, include, set)",
+			"Opt-in scrubbing of the environment agent bash commands see (off by default). Setting inherit (all/core/none), exclude, include, set or ignoreDefaultExcludes: false turns it on, which also drops *KEY*, *SECRET* and *TOKEN* variables unless ignoreDefaultExcludes is true; set values win over everything else",
 	},
 });
 

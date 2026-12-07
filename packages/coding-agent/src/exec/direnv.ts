@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type * as Zlib from "node:zlib";
 import { Shell } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { hashEnvRecord } from "./env-policy";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
 let zlibCache: typeof Zlib | undefined;
@@ -169,18 +170,6 @@ function isDirenvDisabled(env: Readonly<Record<string, string | undefined>>): bo
 	return value === "1" || value?.toLowerCase() === "true";
 }
 
-function envCacheKey(candidate: string, base: Record<string, string>): string {
-	const keys = Object.keys(base).sort();
-	const hash = createHash("sha256");
-	for (const key of keys) {
-		hash.update(key);
-		hash.update("\0");
-		hash.update(base[key]);
-		hash.update("\0");
-	}
-	return `${candidate}\0${hash.digest("hex")}`;
-}
-
 function sameEnv(previous: Record<string, string>, current: Record<string, string>): boolean {
 	for (const name in previous) if (previous[name] !== current[name]) return false;
 	for (const name in current) if (!Object.hasOwn(previous, name)) return false;
@@ -286,7 +275,13 @@ export async function loadDirenvEnv(
 			// untrusted allow-store or re-injecting the host's real directories
 			// into `.envrc` execution.
 			for (const name of TRUST_ROOT_VARS) {
-				if (base[name] !== Bun.env[name]) return null;
+				if (base[name] !== Bun.env[name]) {
+					logger.debug("direnv: bash.envPolicy changes a trust root, skipping .envrc auto-load", {
+						variable: name,
+						cwd,
+					});
+					return null;
+				}
 			}
 		}
 		// XDG bases should be absolute. A relative base would allow a repository
@@ -296,7 +291,7 @@ export async function loadDirenvEnv(
 		for (const name of TRUST_ROOT_VARS) {
 			if (base[name] && !path.isAbsolute(base[name])) return null;
 		}
-		const cacheKey = envCacheKey(candidate, base);
+		const cacheKey = `${candidate}\0${hashEnvRecord(base)}`;
 		const cached = exportCache.get(cacheKey);
 		if (
 			cached &&

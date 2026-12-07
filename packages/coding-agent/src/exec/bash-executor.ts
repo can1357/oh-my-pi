@@ -24,7 +24,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { isCmdShell, isExecutable, SHELL_LAUNCHER_ENV_KEYS, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -45,7 +45,7 @@ import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
-import { type BashEnvPolicy, filterShellEnv, isActiveBashEnvPolicy } from "./env-policy";
+import { type BashEnvPolicy, filterEnvAdditions, filterShellEnv, isActiveBashEnvPolicy } from "./env-policy";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -227,9 +227,6 @@ export interface ShellForkOutcome {
  *  `unset`. `.envrc` never produces non-identifier names in practice. */
 const SAFE_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** Launcher/session markers synthesized by `procmgr.getShellConfig` (not ambient host secrets). */
-const OMP_LAUNCHER_ENV_KEYS = ["OMPCODE", "CLAUDECODE", "GPG_TTY", "GIT_EDITOR", "CI"] as const;
-
 function collectLiveProcessEnv(): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(Bun.env)) {
@@ -239,27 +236,23 @@ function collectLiveProcessEnv(): Record<string, string> {
 }
 
 /**
- * Applies `policy` to a host environment before re-layering OMP's own launcher
- * markers (`OMPCODE`, `CLAUDECODE`, etc.), then applies explicit `policy.set`
- * overrides last so `inherit: "core"` / `"none"` never drop OMP session markers.
+ * Applies `policy` to a host environment, then restores the launcher markers
+ * `procmgr.getShellConfig` synthesized ({@link SHELL_LAUNCHER_ENV_KEYS}) so
+ * `inherit: "core"`/`"none"` never drop them; a marker `policy.set` pins keeps
+ * the operator's value.
  */
 function applyBashEnvPolicyToEnv(
 	hostEnv: Readonly<Record<string, string>>,
 	policy: BashEnvPolicy,
 	launcherEnv: Readonly<Record<string, string>>,
 ): Record<string, string> {
-	const filtered = filterShellEnv(hostEnv, { ...policy, set: undefined });
-	for (const key of OMP_LAUNCHER_ENV_KEYS) {
-		if (Object.hasOwn(launcherEnv, key)) {
-			filtered[key] = launcherEnv[key];
+	const env = filterShellEnv(hostEnv, policy);
+	for (const key of SHELL_LAUNCHER_ENV_KEYS) {
+		if (Object.hasOwn(launcherEnv, key) && !(policy.set && Object.hasOwn(policy.set, key))) {
+			env[key] = launcherEnv[key];
 		}
 	}
-	if (policy.set) {
-		for (const [key, value] of Object.entries(policy.set)) {
-			filtered[key] = value;
-		}
-	}
-	return filtered;
+	return env;
 }
 
 /** A `scheme://` working directory: it exists only in the embedded shell's injected filesystem. */
@@ -312,6 +305,8 @@ export interface DirenvPreflightOptions {
 	baseEnv?: Record<string, string>;
 	/** Start the direnv evaluation shell with an empty host environment so only `baseEnv` is visible. */
 	clearEnv?: boolean;
+	/** Active `bash.envPolicy`: `.envrc` exports it excludes are dropped ({@link filterEnvAdditions}). */
+	envPolicy?: BashEnvPolicy;
 	/** Caller-supplied env overlay; these values win over direnv-provided ones. */
 	callerEnv?: Record<string, string>;
 	signal?: AbortSignal;
@@ -372,8 +367,8 @@ export async function applyDirenvPreflight(
 	if (!direnvDiff) {
 		return { command: withPrefix(command), env: opts.callerEnv };
 	}
-	// The caller's explicit env still wins over direnv-provided values.
-	const mergedEnv = { ...direnvDiff.set, ...opts.callerEnv };
+	// Policy-excluded `.envrc` exports are dropped; the caller's explicit env still wins over the rest.
+	const mergedEnv = { ...filterEnvAdditions(direnvDiff.set, opts.envPolicy), ...opts.callerEnv };
 	// direnv can also *remove* inherited variables (a `.envrc` doing
 	// `unset AWS_PROFILE`). An env overlay can only add/override, so prepend a
 	// real `unset` for those — unless the caller re-supplied the same var
@@ -851,14 +846,19 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
 	const { shell, args, env: rawShellEnv, prefix } = shellConfig;
-	const envPolicy = options?.useUserShell === true ? undefined : cfgBashEnvPolicy.get(settings.grantAuthority());
-	const envPolicyActive = isActiveBashEnvPolicy(envPolicy);
-	const shellEnv =
-		envPolicyActive && envPolicy ? applyBashEnvPolicyToEnv(rawShellEnv, envPolicy, rawShellEnv) : rawShellEnv;
-	const direnvBaseEnv =
-		envPolicyActive && envPolicy
-			? applyBashEnvPolicyToEnv(collectLiveProcessEnv(), envPolicy, rawShellEnv)
-			: undefined;
+	// `bash.envPolicy` is opt-in and skipped for `!` user-shell commands. Under an active
+	// policy, env layers stack as documented in `env-policy.ts`: the session env (also what
+	// the rc snapshot and `.envrc` evaluate against) is the filtered host env plus launcher
+	// markers, with `set` on top; each command's env then layers non-interactive defaults,
+	// filtered `.envrc` exports, caller env and `set` last, so operator values win over all.
+	const configuredEnvPolicy =
+		options?.useUserShell === true ? undefined : cfgBashEnvPolicy.get(settings.grantAuthority());
+	const envPolicy = isActiveBashEnvPolicy(configuredEnvPolicy) ? configuredEnvPolicy : undefined;
+	const envPolicyActive = envPolicy !== undefined;
+	const shellEnv = envPolicy ? applyBashEnvPolicyToEnv(rawShellEnv, envPolicy, rawShellEnv) : rawShellEnv;
+	const direnvBaseEnv = envPolicy
+		? applyBashEnvPolicyToEnv(collectLiveProcessEnv(), envPolicy, rawShellEnv)
+		: undefined;
 	const bashShell = isBashShell(shell);
 	// `!` hotkey commands on zsh/fish run in a real PTY: interactive shell
 	// startup (zle, job control, gitstatus) needs a TTY, and tools only emit
@@ -889,10 +889,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
 	const [snapshotPath, preflight] = await Promise.all([
-		bashShell && envPolicy?.inherit !== "none" ? getOrCreateSnapshot(shell, shellEnv) : null,
+		bashShell && envPolicy?.inherit !== "none" ? getOrCreateSnapshot(shell, shellEnv, { envPolicy }) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
 			baseEnv: direnvBaseEnv,
 			clearEnv: envPolicyActive,
+			envPolicy,
 			callerEnv: options?.env,
 			signal: options?.signal,
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
@@ -901,11 +902,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			commandPrefix: prefix,
 		}),
 	]);
-	const commandEnvOverrides =
-		envPolicyActive && envPolicy?.set && Object.keys(envPolicy.set).length > 0
-			? { ...envPolicy.set, ...preflight.env }
-			: preflight.env;
-	const commandEnv = buildNonInteractiveEnv(commandEnvOverrides, {
+	const commandEnv = buildNonInteractiveEnv(envPolicy?.set ? { ...preflight.env, ...envPolicy.set } : preflight.env, {
 		baseEnv: envPolicyActive ? shellEnv : undefined,
 		inheritLocale: options?.useUserShell === true,
 	});
