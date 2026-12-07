@@ -883,6 +883,16 @@ describe("AgentSession retry delay cap", () => {
 	])(
 		"recovers from a usage limit on $nextModel with $maxRetries same-model retries",
 		async ({ maxRetries, nextModel }) => {
+			let wall = Date.now();
+			let monotonic = performance.now();
+			vi.spyOn(Date, "now").mockImplementation(() => wall);
+			vi.spyOn(performance, "now").mockImplementation(() => monotonic);
+			const wait = vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+				options?.signal?.throwIfAborted();
+				wall += delay;
+				monotonic += delay;
+			});
+
 			await authStorage.credentials.set("opencode-go", apiKeys(["opencode-go-key-1", "opencode-go-key-2"]));
 			authStorage.keys.setRuntime("openai", "openai-test-key");
 			await modelRegistry.getApiKeyForProvider("opencode-go", "other-session");
@@ -890,9 +900,10 @@ describe("AgentSession retry delay cap", () => {
 			expect(blocked.switched).toBe(true);
 			const markSpy = vi.spyOn(authStorage.limits, "markReached");
 
-			const { session, requested, events, waits } = await run({
+			const { session, requested, events } = await run({
 				model: GO_FLASH,
 				pool: true,
+				clock: false,
 				replies: [
 					{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=3242000" },
 					{ content: ["recovered"] },
@@ -910,7 +921,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(requested).toEqual([GO_FLASH, nextModel]);
 			if (maxRetries > 0) {
 				expect(events("retry_fallback_applied")).toEqual([]);
-				expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+				expect(wait.mock.calls.some(([ms]) => ms >= 1_000 && ms <= 3_000)).toBe(true);
 			} else {
 				expect(events("retry_fallback_applied")).toHaveLength(1);
 			}
