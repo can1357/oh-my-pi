@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
