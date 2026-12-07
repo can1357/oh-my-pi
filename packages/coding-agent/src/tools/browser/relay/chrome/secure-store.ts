@@ -7,9 +7,10 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { chromiumDeviceId } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../../../../utils/atomic-file";
-import { authenticator, authenticatorSamples, deviceId, discoverSeed, plainHash } from "./authenticators";
+import { authenticator, authenticatorSamples, discoverSeed, plainHash } from "./authenticators";
 import type { JsonValue } from "./canonical-json";
 import { encryptString } from "./oscrypt";
 import { type ChromiumBrowser, seedPaks } from "../chromium-profiles";
@@ -120,7 +121,7 @@ export async function registerUnpackedExtension(
 
 	let mode: AuthenticatorMode = "unauthenticated";
 	if (protectedStore) {
-		const device = await deviceId();
+		const device = chromiumDeviceId();
 		const protection = child(files.secure, "protection");
 		const macs = child(protection, "macs");
 		const seed = await discoverSeed(
