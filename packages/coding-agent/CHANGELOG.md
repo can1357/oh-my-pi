@@ -17,6 +17,7 @@
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
 - Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
+- Once a `web_search` call finds every backend unreachable over the network (DNS lookup or route failure), later calls in that session return an offline notice that names the minutes left, without contacting any backend, and re-probe after 5 minutes ([#21989](https://github.com/can1357/oh-my-pi/pull/21989) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
