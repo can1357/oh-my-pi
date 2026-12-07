@@ -165,7 +165,7 @@ import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
 import { cfgEvalAutoBackgroundEnabled } from "./eval/settings";
 import { cfgBashAutoBackgroundEnabled, cfgBashReapBackground } from "./exec/settings";
-import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgTodoEnabled, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -199,6 +199,7 @@ import {
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
 	cfgOmitThinking,
+	cfgPrewalkAuto,
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
 	cfgSessionMaxCost,
@@ -323,6 +324,20 @@ function applyProtocolDefaults(host: ProtocolHost, targetSettings: Settings): vo
 	for (const setting of all()) {
 		if (setting.definition.protocolDefault?.includes(host)) setting.pinDefault(targetSettings);
 	}
+}
+
+/**
+ * Whether this launch asks for prewalk, whose plan nudge has the model write its plan with `todo`: `--prewalk`,
+ * `--prewalk-into`, `prewalk.enabled`, or a `prewalk.auto` that arms (`on`, `escalate`); `--no-prewalk` turns all off.
+ */
+function prewalkRequested(
+	parsed: Pick<Args, "prewalk" | "prewalkInto" | "noPrewalk">,
+	targetSettings: Settings,
+): boolean {
+	if (parsed.noPrewalk) return false;
+	if (parsed.prewalk === true || parsed.prewalkInto !== undefined) return true;
+	const auto = cfgPrewalkAuto.get(targetSettings);
+	return cfgPrewalkEnabled.get(targetSettings) || auto === "on" || auto === "escalate";
 }
 
 /** `--no-ui` only applies to RPC modes; reject it elsewhere (exit 1). */
@@ -2179,6 +2194,16 @@ export async function runRootCommand(
 				"SQLite lock protection is unavailable with this Bun build: reading omp's own databases from inside omp (e.g. `grep -r ~/.omp`, `cp ~/.omp/agent/agent.db`) can corrupt them. Avoid it, and report this with your Bun version (#15586).",
 			);
 		}
+		// A print run has no reader for a todo list: it only costs calls. Off only while nothing configures
+		// `todo.enabled`, and kept when `--tools` names it or prewalk is asked for. Decided here, after a resumed
+		// session's project is adopted, so that project's settings count. Only the main session's tools change:
+		// subagents inherit these settings, so one armed for prewalk keeps `todo` for its plan step.
+		const enableTodo =
+			isInteractive ||
+			isProtocolMode ||
+			parsedArgs.tools?.includes("todo") === true ||
+			cfgTodoEnabled.isConfigured(settingsInstance) ||
+			prewalkRequested(parsedArgs, settingsInstance);
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
 			const options = await logger.time(
 				"buildSessionOptions",
@@ -2198,6 +2223,8 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
+				printMode: !isInteractive && !isProtocolMode,
+				enableTodo,
 				autoTitle: isInteractive,
 				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
