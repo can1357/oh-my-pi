@@ -28,10 +28,29 @@ export class CompactionCancelledError extends Error {
  */
 export class NativeCompactionError extends Error {
 	override readonly name = "NativeCompactionError" as const;
-
-	constructor(cause: unknown) {
+	/**
+	 * @param transportRetried The failing protocol's transport already retried
+	 * transient failures (Anthropic Messages provider loop, V2 stream), so
+	 * replaying the request multiplies that budget; a single-shot transport (V1
+	 * `/responses/compact`) leaves retrying to the caller.
+	 */
+	constructor(
+		cause: unknown,
+		readonly transportRetried = false,
+	) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 	}
+}
+
+/**
+ * Manual compaction rejected as a no-op: the session is too small, or its
+ * branch already ends in a compaction entry. Thrown before the pass runs a
+ * method or appends anything, so the transcript is unchanged and already
+ * compact — unlike a hook cancel or a summarizer failure. Callers resume an
+ * interrupted turn and map it to the `"ok"` {@link CompactionOutcome}.
+ */
+export class ManualCompactionNoOpError extends Error {
+	override readonly name = "ManualCompactionNoOpError" as const;
 }
 
 /**
@@ -39,7 +58,8 @@ export class NativeCompactionError extends Error {
  * so callers (e.g. the plan-mode approval flow) can distinguish a deliberate abort
  * from an unrelated failure.
  *
- *   "ok"        — compaction completed; transcript was summarized.
+ *   "ok"        — compaction completed, or had nothing to compact
+ *                 (`ManualCompactionNoOpError`): the transcript is compact either way.
  *   "cancelled" — `CompactionCancelledError` was raised. Operator Esc, extension
  *                 hook, programmatic abort — all source-agnostic.
  *   "failed"    — any other rejection from `session.compact()`.

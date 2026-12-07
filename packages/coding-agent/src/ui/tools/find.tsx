@@ -21,7 +21,7 @@ import { countText, inlineErrorView, pathSpans } from "./search-common";
 /** The args find shows. */
 export interface FindArgs {
 	readonly query?: string;
-	readonly grep_keywords?: readonly string[];
+	readonly grep_keywords?: unknown;
 	readonly path?: string;
 }
 
@@ -125,9 +125,11 @@ function findHead(query: string | undefined, meta: readonly TspText[]): ToolHead
 }
 
 function callView(args: FindArgs | undefined, meta?: readonly TspText[]): ToolView {
-	const keywords = args?.grep_keywords ?? [];
+	const keywords = args?.grep_keywords;
 	const facts: string[] = [];
-	if (keywords.length > 0) facts.push(keywords.join(" "));
+	if (Array.isArray(keywords) && keywords.length > 0 && keywords.every(keyword => typeof keyword === "string")) {
+		facts.push(keywords.join(" "));
+	}
 	if (args?.path) facts.push(`in ${args.path}`);
 	return {
 		head: findHead(args?.query, meta ?? facts),

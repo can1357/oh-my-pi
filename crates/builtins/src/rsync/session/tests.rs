@@ -119,6 +119,43 @@ fn too_old_protocol_is_a_mismatch() {
 	);
 }
 
+/// The client of a local copy stops its server half while the half is in the
+/// protocol exchange: the half has sent its version and not yet read the
+/// client's. Upstream's child exits on that SIGUSR1 wherever it is, so the
+/// half's one line is `received SIGUSR1`, never the read the stop cancelled.
+/// `too_old_protocol_is_a_mismatch` takes this path when its half is slow.
+#[test]
+fn a_local_half_stopped_in_its_handshake_exits_as_signalled() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut host, cap) = crate::host::Host::for_test("rsync", Vec::new(), dir.path());
+	let io = HostIo::new(&mut host, Arc::new(HashMap::new()), OsString::from("rsync"));
+	let getenv = |_: &str| None;
+	let argv = ["--protocol=19", "-a", "src/", "d/"].map(OsString::from);
+	let Ok(Parsed::Run(opts)) = options::parse(&argv, &getenv) else { panic!("the operands parse") };
+	let mut sopts = options::local_server_options(&opts, &getenv).unwrap();
+	sopts.args = vec![OsString::from("."), OsString::from("d/")];
+	sopts.old_style_args = 2;
+	let kill = Arc::new(AtomicBool::new(false));
+	let (mut client, server) = transport::local_pair(Arc::clone(&kill));
+	let mut sio = io.clone();
+	sio.cancel = Arc::clone(&kill);
+	let local = LocalServer {
+		conn: server,
+		client_info: handshake::local_client_info(&opts, false),
+		filters: Filters::new(FilterConfig::default()),
+	};
+	let half = thread::spawn(move || server_main(&sio, sopts, Some(local)));
+	// The half's version arrives; the client's never does.
+	let mut version = [0u8; 4];
+	client.reader.read_exact(&mut version).unwrap();
+	kill.store(true, Ordering::Relaxed);
+	let code = half.join().unwrap();
+	assert_eq!(
+		(code, cap.err().as_str()),
+		(RERR_SIGNAL1, "rsync error: received SIGUSR1 (code 19) at main.c(1687) [Receiver=3.5.1]\n")
+	);
+}
+
 /// Captured from rsync 3.5.1: when the server half of a local copy fails while
 /// setting up, the client exits with its code and prints nothing of its own.
 #[test]
@@ -397,8 +434,12 @@ fn shared_writer_retries_would_block() {
 }
 
 /// Cancelling while the client waits on its peer (a remote shell that never
-/// answers) ends the run promptly with upstream's signal exit: code 20 and the
+/// answers) ends the run with upstream's signal exit: code 20 and the
 /// `received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874)` trailer.
+/// The run must end within 30 s of the cancel: the bound starts at the
+/// cancel, so a slow start does not count against it. The shell's
+/// `sleep 120` outlives the bound, so a run that missed the cancel fails it
+/// instead of ending inside it when the shell exits.
 #[cfg(unix)]
 #[test]
 fn cancel_mid_connection_exits_20_with_trailer() {
@@ -408,28 +449,42 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	let dir = tempfile::tempdir().unwrap();
 	make_tree(&dir.path().join("src"));
 	let rsh = dir.path().join("stuckrsh");
-	fs::write(&rsh, "#!/bin/sh\nexec sleep 30\n").unwrap();
+	fs::write(&rsh, "#!/bin/sh\nexec sleep 120\n").unwrap();
 	fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();
 	let canceller = std::thread::spawn(move || {
 		std::thread::sleep(Duration::from_millis(300));
+		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
+		cancelled_at
 	});
 	let rsh_arg = rsh.to_str().unwrap().to_string();
 	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "-e", &rsh_arg, "src/", "h:dst/"]).unwrap();
-	let started = Instant::now();
 	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
-	canceller.join().unwrap();
+	let run_ended_at = Instant::now();
+	let cancelled_at = canceller.join().unwrap();
 	assert_eq!(code, RERR_SIGNAL);
-	assert!(started.elapsed() < Duration::from_secs(10), "cancellation was not prompt");
 	assert_eq!(cap.err(), "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n");
+	let after_cancel = run_ended_at.saturating_duration_since(cancelled_at);
+	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
 }
 
 /// Cancelling a local copy mid-transfer: the client reports the signal, then
 /// stops its server half, whose generator reports SIGUSR1. Captured from
 /// rsync 3.5.1 (`rsync -a bigsrc/ dst/`, SIGTERM to the client), three runs:
 /// exactly these two lines, exit 20.
+///
+/// The test cancels once the copy is under way (the receiver's file in `dst`
+/// holds bytes), not at a fixed time, and asserts what the cancellation did:
+/// exit 20, both lines, a copy that stopped short, and a run that ended
+/// within 30 s of the cancel. `--bwlimit=100` makes the whole copy take about
+/// 80 s, so a slow machine lengthens the run but cannot finish the copy
+/// before the cancel. The 30 s is generous on purpose: the run ends a few
+/// seconds after the cancel, and a cancel noticed late but before the copy's
+/// end fails it. The client's own bound is in the second line: it waits at
+/// most 10 s for its server half to stop, and reports the first line alone
+/// when it does not.
 #[test]
 fn cancel_local_copy_reports_like_upstream() {
 	use clap::Parser as _;
@@ -438,22 +493,39 @@ fn cancel_local_copy_reports_like_upstream() {
 	fs::write(dir.path().join("bigsrc/f"), vec![0u8; 8 << 20]).unwrap();
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();
+	let ended = Arc::new(AtomicBool::new(false));
+	let (dst, run_ended) = (dir.path().join("dst"), Arc::clone(&ended));
 	let canceller = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(500));
+		let deadline = Instant::now() + Duration::from_secs(120);
+		let under_way = || {
+			fs::read_dir(&dst)
+				.into_iter()
+				.flatten()
+				.flatten()
+				.any(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
+		};
+		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
+		cancelled_at
 	});
-	// --bwlimit keeps the copy running well past the cancellation.
-	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "--bwlimit=500", "bigsrc/", "dst/"]).unwrap();
-	let started = Instant::now();
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "--bwlimit=100", "bigsrc/", "dst/"]).unwrap();
 	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
-	canceller.join().unwrap();
+	let run_ended_at = Instant::now();
+	ended.store(true, Ordering::Relaxed);
+	let cancelled_at = canceller.join().unwrap();
 	assert_eq!(code, RERR_SIGNAL);
-	assert!(started.elapsed() < Duration::from_secs(10), "cancellation was not prompt");
 	assert_eq!(
 		cap.err(),
 		"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n\
 		 rsync error: received SIGUSR1 (code 19) at main.c(1687) [generator=3.5.1]\n"
 	);
+	let copied = fs::metadata(dir.path().join("dst/f")).map_or(0, |meta| meta.len());
+	assert!(copied < 8 << 20, "the copy ran to its end: the cancellation did not stop it");
+	let after_cancel = run_ended_at.saturating_duration_since(cancelled_at);
+	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
 }
 
 /// A cancelled run ends with upstream's signal exit (code 20).
@@ -530,18 +602,20 @@ fn checksum_mode_catches_same_size_and_time() {
 	let dir = tempfile::tempdir().unwrap();
 	let src = dir.path().join("src");
 	make_tree(&src);
-	assert_eq!(run(&["-a", "src/", "dst/"], dir.path()).0, 0);
+	let (code, _, err) = run(&["-a", "src/", "dst/"], dir.path());
+	assert_eq!((code, err.as_str()), (0, ""));
 	let target = dir.path().join("dst/a");
 	let when = mtime(&target);
 	fs::write(&target, b"HELLO\n").unwrap();
 	fs::File::options().write(true).open(&target).unwrap().set_modified(when).unwrap();
 	// The quick check sees nothing to do.
-	let (_, out, _) = run(&["-ai", "src/", "dst/"], dir.path());
+	let (code, out, err) = run(&["-ai", "src/", "dst/"], dir.path());
+	assert_eq!((code, err.as_str()), (0, ""));
 	assert_eq!(out, "");
 	assert_eq!(fs::read(&target).unwrap(), b"HELLO\n");
 	// -c compares contents.
-	let (code, out, _) = run(&["-aic", "src/", "dst/"], dir.path());
-	assert_eq!(code, 0);
+	let (code, out, err) = run(&["-aic", "src/", "dst/"], dir.path());
+	assert_eq!((code, err.as_str()), (0, ""));
 	assert_eq!(out, ">fc........ a\n");
 	assert_eq!(fs::read(&target).unwrap(), b"hello\n");
 }

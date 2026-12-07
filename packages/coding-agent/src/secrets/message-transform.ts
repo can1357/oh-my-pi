@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
@@ -10,101 +10,13 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionContext } from "../session/session-context";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Display restore (inbound, persisted/provider → local display)
-// ═══════════════════════════════════════════════════════════════════════════
-
 /**
- * Restore secret placeholders for local display. Only message kinds the model
- * itself authored from obfuscated context carry placeholders — assistant
- * content and the LLM-written branch/compaction summaries. User, developer, and
- * tool-result messages are persisted with their literal text, so operator-authored
- * placeholder-shaped text must survive untouched; those roles are never walked.
- */
-export function deobfuscateSessionContext(
-	sessionContext: SessionContext,
-	obfuscator: SecretObfuscator | undefined,
-): SessionContext {
-	if (!obfuscator?.hasSecrets()) return sessionContext;
-	const messages = deobfuscateAgentMessages(obfuscator, sessionContext.messages);
-	return messages === sessionContext.messages ? sessionContext : { ...sessionContext, messages };
-}
-
-export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages: AgentMessage[]): AgentMessage[] {
-	const deob = (text: string): string => obfuscator.deobfuscate(text);
-	let changed = false;
-	const result = messages.map((message): AgentMessage => {
-		switch (message.role) {
-			case "assistant": {
-				const content = deobfuscateAssistantContent(obfuscator, message.content);
-				if (content === message.content) return message;
-				changed = true;
-				return { ...message, content };
-			}
-			case "branchSummary": {
-				const summary = deob(message.summary);
-				if (summary === message.summary) return message;
-				changed = true;
-				return { ...message, summary };
-			}
-			case "compactionSummary": {
-				const summary = deob(message.summary);
-				const shortSummary = message.shortSummary === undefined ? undefined : deob(message.shortSummary);
-				const blocks = message.blocks === undefined ? undefined : deobfuscateTextBlocks(obfuscator, message.blocks);
-				if (summary === message.summary && shortSummary === message.shortSummary && blocks === message.blocks) {
-					return message;
-				}
-				changed = true;
-				return { ...message, summary, shortSummary, blocks };
-			}
-			default:
-				return message;
-		}
-	});
-	return changed ? result : messages;
-}
-
-/**
- * Restore placeholders in assistant content: visible text and tool-call
- * arguments/intent/rawBlock. Thinking and signatures are opaque
- * provider-replay/hidden-reasoning data and pass through byte-identical.
- */
-export function deobfuscateAssistantContent(
-	obfuscator: SecretObfuscator,
-	content: AssistantMessage["content"],
-): AssistantMessage["content"] {
-	if (!obfuscator.hasSecrets()) return content;
-	const deob = (text: string): string => obfuscator.deobfuscate(text);
-	let changed = false;
-	const result = content.map((block): AssistantMessage["content"][number] => {
-		if (block.type === "text") {
-			const text = deob(block.text);
-			if (text === block.text) return block;
-			changed = true;
-			return { ...block, text };
-		}
-
-		if (block.type === "toolCall") {
-			const args = deobfuscateToolArguments(obfuscator, block.arguments);
-			const intent = block.intent === undefined ? undefined : deob(block.intent);
-			const rawBlock = block.rawBlock === undefined ? undefined : deob(block.rawBlock);
-			if (args === block.arguments && intent === block.intent && rawBlock === block.rawBlock) return block;
-			changed = true;
-			return { ...block, arguments: args, intent, rawBlock };
-		}
-		return block;
-	});
-	return changed ? result : content;
-}
-
-/**
- * Restore placeholders in model-authored argument values. Argument keys name
- * tool parameters and must remain unchanged.
+ * Restore keyed placeholders in argument values for the executing tool only.
+ * Argument keys name tool parameters and must remain unchanged.
  */
 export function deobfuscateToolArguments(
 	obfuscator: SecretObfuscator,
@@ -464,10 +376,15 @@ export function obfuscateNativeReplay<
 	T extends { providerPayload?: ProviderPayload; preserveData?: Record<string, unknown> },
 >(obfuscator: SecretObfuscator, message: T, sharedRegexSecretValues: ReadonlySet<string>): T {
 	if (!obfuscator.hasSecrets()) return message;
+	return transformNativeReplayText(message, text => obfuscator.obfuscate(text, sharedRegexSecretValues));
+}
+
+export function transformNativeReplayText<
+	T extends { providerPayload?: ProviderPayload; preserveData?: Record<string, unknown> },
+>(message: T, transform: (text: string) => string): T {
 	const payload = message.providerPayload;
 	const remote = message.preserveData?.openaiRemoteCompaction;
 	if (payload?.type !== "openaiResponsesHistory" && !isRecord(remote)) return message;
-	const transform = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 	const mapItem = (item: unknown): unknown => mapNativeReplayItem(item, transform);
 	const items = payload?.type === "openaiResponsesHistory" ? mapNativeArray(payload.items, mapItem) : undefined;
 	const providerPayload =
@@ -507,6 +424,121 @@ export function obfuscateNativeReplay<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
+/** Mask execution output before it crosses into hooks, events, or history. */
+export function obfuscateToolResult(
+	obfuscator: SecretObfuscator,
+	result: AgentToolResult<unknown>,
+): AgentToolResult<unknown> {
+	if (!obfuscator.obfuscates()) return result;
+	return obfuscator.batch(() => {
+		const sharedRegexSecretValues = new SecretValueSet();
+		const collect = (text: string): string => {
+			for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text))
+				sharedRegexSecretValues.add(value);
+			return text;
+		};
+		const content = result.content;
+		const metadata = result.providerMetadata;
+		for (const block of content) mapToolResultBlock(block, collect);
+		mapToolResultDetails(result.details, collect);
+		if (metadata) mapToolResultMetadata(metadata, collect);
+		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
+		let mappedContent: typeof content | undefined;
+		for (let index = 0; index < content.length; index++) {
+			const block = content[index];
+			const mapped = mapToolResultBlock(block, redact);
+			if (mapped === block) continue;
+			mappedContent ??= content.slice();
+			mappedContent[index] = mapped;
+		}
+		const details = mapToolResultDetails(result.details, redact);
+		const providerMetadata = metadata && mapToolResultMetadata(metadata, redact);
+		if (!mappedContent && details === result.details && providerMetadata === metadata) return result;
+		return { ...result, content: mappedContent ?? content, details, providerMetadata };
+	});
+}
+
+function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+	if (block.type === "text") {
+		const text = transform(block.text);
+		return text === block.text ? block : { ...block, text };
+	}
+	const { providerFile } = block;
+	const url = typeof block.url === "string" ? transform(block.url) : block.url;
+	let mappedFile = providerFile;
+	if (providerFile) {
+		const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
+		const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
+		if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+	}
+	return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
+}
+
+/** Details are tool-defined data, including dynamic keys (such as filenames). */
+function mapToolResultDetails(value: unknown, transform: (text: string) => string): unknown {
+	if (typeof value === "string") return transform(value);
+	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform));
+	if (value instanceof Headers) {
+		let mapped: Headers | undefined;
+		for (const [name, header] of value) {
+			const next = transform(header);
+			if (next === header) continue;
+			mapped ??= new Headers(value);
+			mapped.set(name, next);
+		}
+		return mapped ?? value;
+	}
+	if (!isRecord(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Blob)
+		return value;
+	let mapped: Record<string, unknown> | undefined;
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		const mappedKey = transform(key);
+		const child = value[key];
+		const binaryField =
+			(key === "data" && (value.type === "image" || value.type === "audio")) ||
+			(key === "blob" && typeof value.mimeType === "string");
+		const next = binaryField ? child : mapToolResultDetails(child, transform);
+		if (mappedKey === key && next === child) continue;
+		mapped ??= { ...value };
+		if (mappedKey !== key) delete mapped[key];
+		Object.defineProperty(mapped, mappedKey, { value: next, enumerable: true, configurable: true, writable: true });
+	}
+	return mapped ?? value;
+}
+
+function mapToolResultMetadata(
+	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
+	transform: (text: string) => string,
+): NonNullable<AgentToolResult["providerMetadata"]> {
+	const { screenshot, acknowledgedSafetyChecks } = metadata;
+	let mappedScreenshot = screenshot;
+	if (screenshot.file_id !== undefined) {
+		const file_id = transform(screenshot.file_id);
+		if (file_id !== screenshot.file_id) mappedScreenshot = { type: screenshot.type, file_id };
+	} else if (typeof screenshot.image_url === "string" && !screenshot.image_url.startsWith("data:")) {
+		const image_url = transform(screenshot.image_url);
+		if (image_url !== screenshot.image_url) mappedScreenshot = { type: screenshot.type, image_url };
+	}
+	let mappedChecks: typeof acknowledgedSafetyChecks | undefined;
+	for (let index = 0; index < acknowledgedSafetyChecks.length; index++) {
+		const check = acknowledgedSafetyChecks[index];
+		const id = transform(check.id);
+		const code = typeof check.code === "string" ? transform(check.code) : check.code;
+		const message = typeof check.message === "string" ? transform(check.message) : check.message;
+		if (id === check.id && code === check.code && message === check.message) continue;
+		mappedChecks ??= acknowledgedSafetyChecks.slice();
+		mappedChecks[index] = { ...check, id, code, message };
+	}
+	return mappedScreenshot === screenshot && !mappedChecks
+		? metadata
+		: {
+				...metadata,
+				screenshot: mappedScreenshot,
+				acknowledgedSafetyChecks: mappedChecks ?? acknowledgedSafetyChecks,
+			};
+}
+
 /**
  * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
@@ -527,22 +559,6 @@ export function obfuscateTextBlocks<C extends readonly (TextContent | ImageConte
 	return changed ? result : content;
 }
 
-/** Restore placeholders in `text` blocks of a content array; image and other blocks pass through. */
-function deobfuscateTextBlocks(
-	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
-): (TextContent | ImageContent)[] {
-	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
-		if (block.type !== "text") return block;
-		const text = obfuscator.deobfuscate(block.text);
-		if (text === block.text) return block;
-		changed = true;
-		return { ...block, text };
-	});
-	return changed ? result : content;
-}
-
 /**
  * Re-obfuscate assistant content before it returns to a provider after session
  * restoration, removing friendly prefixes made unsafe by this batch. A changed
@@ -556,36 +572,30 @@ function deobfuscateTextBlocks(
  * the raw reasoning text and every call's signature.
  * https://ai.google.dev/gemini-api/docs/thought-signatures
  */
-function obfuscateAssistantContentForReplay(
-	obfuscator: SecretObfuscator,
+export function transformAssistantReplayText(
 	content: AssistantMessage["content"],
-	sharedRegexSecretValues: ReadonlySet<string>,
+	transform: (text: string) => string,
 ): AssistantMessage["content"] {
-	const obfuscate = (text: string): string =>
-		obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
-			obfuscator.obfuscate(text, sharedRegexSecretValues),
-			sharedRegexSecretValues,
-		);
 	let changed = false;
 	let replayStateChanged = false;
 	const result = content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
-			const text = obfuscate(block.text);
+			const text = transform(block.text);
 			if (text === block.text) return block;
 			changed = true;
 			return { ...block, text };
 		}
 		if (block.type === "thinking") {
-			const thinking = obfuscate(block.thinking);
+			const thinking = transform(block.thinking);
 			if (thinking === block.thinking) return block;
 			changed = true;
 			replayStateChanged = true;
 			return { ...block, thinking, thinkingSignature: undefined };
 		}
 		if (block.type === "toolCall") {
-			const args = mapJsonStrings(block.arguments as JsonValue, obfuscate) as Record<string, unknown>;
-			const intent = block.intent === undefined ? undefined : obfuscate(block.intent);
-			const rawBlock = block.rawBlock === undefined ? undefined : obfuscate(block.rawBlock);
+			const args = mapJsonStrings(block.arguments as JsonValue, transform) as Record<string, unknown>;
+			const intent = block.intent === undefined ? undefined : transform(block.intent);
+			const rawBlock = block.rawBlock === undefined ? undefined : transform(block.rawBlock);
 			if (args === block.arguments && intent === block.intent && rawBlock === block.rawBlock) return block;
 			changed = true;
 			if (args === block.arguments) return { ...block, intent, rawBlock };
@@ -686,9 +696,8 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * developer messages of any attribution are obfuscated: agent-attributed
  * notices (background job results, hook and extension messages) carry command
  * text and output just like tool results do.
- * Assistant replay content is re-obfuscated too, because session restoration
- * expands keyed placeholders locally before the next provider request. Inline
- * image bytes are never walked.
+ * Assistant replay is also scanned for plaintext (including in legacy history).
+ * Inline image bytes are never walked.
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
@@ -721,7 +730,12 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 		}
 		if (current.role !== "user" && current.role !== "toolResult" && current.role !== "developer") {
 			if (current.role !== "assistant") return current;
-			const content = obfuscateAssistantContentForReplay(obfuscator, current.content, sharedRegexSecretValues);
+			const content = transformAssistantReplayText(current.content, text =>
+				obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(
+					obfuscator.obfuscate(text, sharedRegexSecretValues),
+					sharedRegexSecretValues,
+				),
+			);
 			if (content === current.content) return current;
 			changed = true;
 			return { ...current, content };

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Api, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -129,6 +130,24 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 		// elsewhere); a gateway without the route keeps the bundled roster.
 		expect(requests).toEqual(["http://127.0.0.1:18899/v1/pi/models"]);
 		expect(registry.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
+	});
+
+	test("a pi-native provider keeps its gateway roster when reloaded from the model cache", async () => {
+		using tempDir = TempDir.createSync("@omp-pi-native-cache-");
+		const modelsPath = await writeModelsYml(tempDir, { google: true });
+		const bundled = getBundledModels("google").find(model => model.id === "gemini-2.5-flash");
+		if (!bundled) throw new Error("bundled google catalog lacks gemini-2.5-flash");
+		const body = JSON.stringify({ models: [toPiNativeModelSpec(bundled)] });
+		const fetch = async () => new Response(body, { headers: { "content-type": "application/json" } });
+
+		const registry = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch });
+		await registry.refreshProvider("google", "online");
+		expect(registry.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
+
+		// A fresh registry over the populated cache must not filter the gateway roster
+		// as an additive models.dev cache and then prune the bundled fallback.
+		const reloaded = new ModelRegistry(await createAuthStorage(), modelsPath, { fetch });
+		expect(reloaded.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
 	});
 
 	test("scopes the catalog to providers with credentials", async () => {

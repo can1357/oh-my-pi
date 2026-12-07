@@ -44,7 +44,6 @@ function createHarness() {
 				persisted.push(args);
 			},
 		} as unknown as SessionManager,
-		model: () => undefined,
 		isDisposed: () => state.disposed,
 		promptGeneration: () => state.promptGeneration,
 		promptSequence: () => state.promptSequence,

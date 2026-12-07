@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ArchiveError } from "../../src/ar/error";
 import { DEFAULT_ARCHIVE_LIMITS } from "../../src/ar/limits";
 import { ArchiveReader } from "../../src/ar/reader";
-import { encodeZip, readZip, readZipEager, sniffZip } from "../../src/ar/zip";
+import { encodeZip, readZip, sniffZip } from "../../src/ar/zip";
 import {
 	countingSource,
 	expectLimitFailures,
@@ -75,7 +75,6 @@ test("encodeZip round-trips lazily and through the eager document-converter API,
 	] as const);
 	expect(sniffZip(encoded)).toBe(true);
 	expect(await readMember(findEntry(await entries(encoded), "small.bin"))).toEqual(new Uint8Array([0, 1, 2, 255]));
-	expect(DECODER.decode((await readZipEager(encoded)).get("nested/repeated.txt"))).toBe(repeated);
 	await expect(encodeZip([["../escape", new Uint8Array()]] as const)).rejects.toBeInstanceOf(ArchiveError);
 });
 

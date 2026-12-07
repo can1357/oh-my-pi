@@ -1,12 +1,26 @@
 // Provider-wire compat for "vllm".
 
 provider "vllm" {
+	endpoint-type "engine" {
+		// vLLM-derived servers and NIM's vLLM images serve this wire.
+		alias "aphrodite" "sonar" "nim"
+		// `/models` cards default `owned_by`; Sonar keeps its Aphrodite literal.
+		detect owned-by="vllm"
+		detect owned-by="aphrodite"
+	}
 	default-model "gpt-oss-20b"
 	env "VLLM_API_KEY"
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// Engine dialect: vLLM ignores top-level `enable_thinking`; thinking and
+		// effort ride `chat_template_kwargs`, with both `thinking` and
+		// `enable_thinking` sent so DeepSeek- and Qwen-style templates agree.
+		thinking-format "chat-template"
+	}
 	discovery label="vLLM" allow-unauthenticated=#true
 
-	class "qwen" {
-		// Replaces the vLLM Qwen thinking-format branch.
-		thinking-format "qwen-chat-template"
+	// Harmony reads top-level `reasoning_effort`, not template kwargs.
+	class "gpt-oss" priority=1 {
+		thinking-format "openai"
 	}
 }

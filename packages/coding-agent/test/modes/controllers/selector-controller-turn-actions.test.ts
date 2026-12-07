@@ -54,7 +54,15 @@ function harness(draft = "") {
 		clearTransientSessionUi: () => {},
 		composer: {
 			text: () => editor.text,
+			richText: () => [editor.text],
 			pendingImages: [],
+			pendingImageLinks: [],
+			setRichText: (rich: unknown[]) => {
+				editor.text = rich
+					.flat(Infinity)
+					.filter(part => typeof part === "string")
+					.join("");
+			},
 			setDraft: (text: string) => {
 				editor.text = text;
 			},
@@ -83,7 +91,7 @@ describe("SelectorController turn actions", () => {
 
 		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
 
-		expect(h.branchSession).toHaveBeenCalledWith("u2", { requireIdle: true });
+		expect(h.branchSession).toHaveBeenCalledWith("u2", { requireIdle: true, trigger: "retry" });
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
 	});
@@ -102,7 +110,7 @@ describe("SelectorController turn actions", () => {
 
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
 
-		expect(h.branchSession).toHaveBeenCalledWith("u1", { requireIdle: true });
+		expect(h.branchSession).toHaveBeenCalledWith("u1", { requireIdle: true, trigger: "edit" });
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		const [message, options] = h.statuses.at(-1)!;
 		expect(message).toBe("Rewound 2 turns in a new session");

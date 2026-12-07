@@ -5,12 +5,9 @@ import {
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, Model } from "@oh-my-pi/pi-ai";
-import { GeminiHeaderRunDetector } from "@oh-my-pi/pi-ai/utils/thinking-loop";
 import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -22,10 +19,7 @@ import {
 } from "./tool-call-loop-redirect";
 
 import { cfgEditStreamingAbort } from "../edit/settings";
-import { cfgModelLoopGuardEnabled, cfgModelLoopGuardToolCallReminder } from "./settings";
 
-const GEMINI_HEADER_INTERRUPT_REASON = "Interrupted: emit a tool call instead of more planning";
-const GEMINI_TOOL_REMINDER_TYPE = "gemini-tool-call-reminder";
 /** Abort reason (and aborted-message `errorMessage`) for a failed streamed edit preview. */
 const STREAMING_EDIT_ABORT_REASON = "Streaming edit preview failed";
 const STREAMING_EDIT_RECOVERY_TYPE = "streaming-edit-recovery";
@@ -49,7 +43,6 @@ export interface StreamGuardsHost {
 	agent: Agent;
 	settings: Settings;
 	sessionManager: SessionManager;
-	model(): Model | undefined;
 	isDisposed(): boolean;
 	promptGeneration(): number;
 	/** Monotonic per-prompt counter; changes on each user/agent prompt start. */
@@ -193,17 +186,9 @@ export class StreamingEditGuard {
 	}
 }
 
-/** Detects cross-turn tool loops and Gemini reasoning-header runaways. */
+/** Detects cross-turn tool loops. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
-	#geminiHeaderDetector: GeminiHeaderRunDetector | undefined;
-	/**
-	 * Prompt sequence whose header reminder is spent. Each interrupt discards the
-	 * whole reasoning turn, so re-tripping before the model acts would restart a
-	 * legitimately long reasoning pass forever; the guard stays disarmed until the
-	 * model starts a tool call or a new prompt begins.
-	 */
-	#headerReminderSequence: number | undefined;
 	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
 
 	constructor(host: StreamGuardsHost) {
@@ -214,22 +199,6 @@ export class LoopGuards {
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
 		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
-	}
-
-	/** Feeds a streamed assistant event to the Gemini header-runaway detector. */
-	onAssistantEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
-		if (event.type === "toolcall_start") this.#headerReminderSequence = undefined;
-		if (event.type === "thinking_start") {
-			this.#geminiHeaderDetector = this.#geminiHeaderGuardArmed() ? new GeminiHeaderRunDetector() : undefined;
-			return;
-		}
-		const detector = this.#geminiHeaderDetector;
-		if (!detector) return;
-		if (event.type === "thinking_delta") {
-			if (detector.push(event.delta)) this.#interruptGeminiHeaderRunaway(detector.count, message.timestamp);
-			return;
-		}
-		if (event.type === "text_start" || event.type === "toolcall_start") detector.reset();
 	}
 
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {

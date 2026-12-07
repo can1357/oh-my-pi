@@ -488,7 +488,7 @@ export class EventController {
 			agent_start: e => this.#handleAgentStart(e),
 			agent_pause: e => this.#handleAgentPause(e),
 			agent_end: e => this.#handleAgentEnd(e),
-			turn_start: async () => this.#handleTurnStart(),
+			turn_start: async () => {},
 			turn_end: async e => this.#handleTurnEnd(e),
 			message_start: e => this.#handleMessageStart(e),
 			message_update: e => this.#handleMessageUpdate(e),
@@ -1091,6 +1091,10 @@ export class EventController {
 		if (!this.ctx.session.isAborting && !this.#showingAsyncWait) this.ctx.setWorkingMessage(intent);
 	}
 
+	/**
+	 * Hand the working row from a finished call to the newest call still running.
+	 * With none left, the finished call's intent stays until another intent replaces it.
+	 */
 	#forgetToolIntent(toolCallId: string): void {
 		this.#runningToolIntents.delete(toolCallId);
 		if (this.#workingIntentCallId !== toolCallId) return;
@@ -1103,7 +1107,7 @@ export class EventController {
 			nextId = id;
 			nextIntent = intent.label;
 		}
-		this.#setWorkingToolIntent(nextId, nextIntent);
+		if (nextId !== undefined) this.#setWorkingToolIntent(nextId, nextIntent);
 	}
 
 	#resetToolIntents(): void {
@@ -1796,17 +1800,6 @@ export class EventController {
 	}
 
 	/**
-	 * A new turn means a fresh model request: drop the previous turn's tool
-	 * intent (e.g. a lone `todo init`) so the row stops naming finished work
-	 * while the provider is still thinking.
-	 */
-	#handleTurnStart(): void {
-		if (this.#workingIntent === undefined || this.#showingAsyncWait) return;
-		this.#resetToolIntents();
-		this.ctx.setWorkingMessage();
-	}
-
-	/**
 	 * End-of-turn vocalization: yield mode speaks the final assistant message in
 	 * one shot here (the only mode that is post-hoc); every other mode just makes
 	 * sure the live buffer's trailing partial gets flushed.
@@ -2452,6 +2445,7 @@ export class EventController {
 		if (this.#retractedToolCallIds.delete(event.toolCallId)) return;
 		this.#executionStartedCallIds.delete(event.toolCallId);
 		this.#showToolReplies(event.toolCallId, event.result.details);
+		this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.result.details);
 		// A synthetic aborted/error completion (agent-loop's placeholder for a
 		// never-run call on a terminal error/abort) settles the card in place so a
 		// terminal failure stays visible. Remember it so `#handleAutoRetryStart`
