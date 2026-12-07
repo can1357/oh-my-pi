@@ -5,6 +5,7 @@ import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -674,7 +675,7 @@ describe("restoreSession with a nested subagent", () => {
 });
 
 describe("restoreSession with a delivered result", () => {
-	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed"];
+	const ids = ["Woke", "Gone", "Rewound", "ViaMessage", "Failed", "Exact", "Live"];
 	let tempDir: TempDir | undefined;
 	let manager: AsyncJobManager | undefined;
 
@@ -702,7 +703,7 @@ describe("restoreSession with a delivered result", () => {
 	async function restoreChild(
 		id: string,
 		childAt: string,
-		deliver: (main: SessionManager, beforeDelivery: string) => void,
+		deliver: (main: SessionManager, beforeDelivery: string) => void | Promise<void>,
 	): Promise<string[]> {
 		setSystemTime(new Date("2026-10-16T00:00:00Z"));
 		tempDir = TempDir.createSync("@pi-restore-delivered-");
@@ -716,7 +717,7 @@ describe("restoreSession with a delivered result", () => {
 		await writeSubagent(mainFile, cwd, id, cutOff, "scout");
 		// The parent builds the delivery long after the job settled.
 		setSystemTime(new Date("2026-10-16T00:04:00Z"));
-		deliver(main, beforeDelivery);
+		await deliver(main, beforeDelivery);
 		recordSessionActivation(main);
 		await main.ensureOnDisk();
 		await main.close();
@@ -751,6 +752,43 @@ describe("restoreSession with a delivered result", () => {
 	it("skips a child whose last entry predates the job's end, however late the delivery was written", async () => {
 		const restored = await restoreChild("Gone", "2026-10-16T00:01:00Z", main => {
 			main.appendCustomMessageEntry("async-result", "Background job Gone has completed.", true, taskDetails("Gone"));
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it("skips a child whose last entry is exactly the job's end time", async () => {
+		const restored = await restoreChild("Exact", ENDED_AT, main => {
+			main.appendCustomMessageEntry(
+				"async-result",
+				"Background job Exact has completed.",
+				true,
+				taskDetails("Exact"),
+			);
+		});
+		expect(restored).toEqual([]);
+	});
+
+	it("skips a cut-off child whose job settled and delivered through a real job manager", async () => {
+		const restored = await restoreChild("Live", "2026-10-16T00:01:00Z", async main => {
+			const jobs = new AsyncJobManager({
+				onJobComplete: async (jobId, text, job) => {
+					const message = buildAsyncResultBatchMessage([{ jobId, result: text, job, durationMs: 1, epoch: 0 }]);
+					if (!message) throw new Error("Expected a delivery message");
+					main.appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						"agent",
+						message.timestamp,
+					);
+				},
+			});
+			setSystemTime(new Date(ENDED_AT));
+			jobs.register("task", "Live task", async () => "done", { id: "Live", agentId: "Live" });
+			await jobs.waitForAll();
+			await jobs.drainDeliveries({ timeoutMs: 2_000 });
+			await jobs.dispose({ timeoutMs: 1_000 });
 		});
 		expect(restored).toEqual([]);
 	});
