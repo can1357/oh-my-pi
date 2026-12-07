@@ -45,18 +45,27 @@ export function parseVeniceSearch(payload: unknown): SearchResponse {
  */
 export async function searchVenice(params: SearchParams): Promise<SearchResponse> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
-	const query = (parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query).slice(
-		0,
-		MAX_QUERY_LENGTH,
+	const query = parsed.hasDirectives ? formatQuery(parsed, GOOGLE_QUERY_SYNTAX) : params.query;
+	// Truncating would cut the directives `formatQuery` appends and run a billed, unscoped search.
+	if ([...query].length > MAX_QUERY_LENGTH) {
+		throw new SearchProviderError(
+			"venice",
+			`Venice search queries cannot exceed ${MAX_QUERY_LENGTH} characters`,
+			400,
+		);
+	}
+	// Venice types `limit` as an integer; the tool schema allows fractional counts.
+	const limit = Math.floor(
+		clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
 	);
-	const limit = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	return withAuth(
 		keyOrResolver,
 		async apiKey => {
+			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
 			const response = await (params.fetch ?? fetch)(`${params.model.baseUrl.replace(/\/+$/, "")}/augment/search`, {
 				method: "POST",
-				headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+				headers: { ...configuredHeaders, Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
 				body: JSON.stringify({ query, limit }),
 				signal: withHardTimeout(params.signal, params.timeoutMs),
 			});

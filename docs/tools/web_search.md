@@ -184,7 +184,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Parses answer and URL-citation annotations into sources/citations. Grounded responses without sources/citations are rejected by the orchestrator.
    - **Venice**: `packages/coding-agent/src/web/search/providers/venice.ts`
       - Availability: credentials for the selected `venice` model.
-      - Querying: POST `<model.baseUrl>/augment/search` with `query` (directives re-emitted, cut to 400 characters) and `limit` (`num_search_results ?? limit`, default `10`, max `20`); Venice's default Brave backend with zero data retention.
+      - Querying: POST `<model.baseUrl>/augment/search` with the model's configured headers, `query` (directives re-emitted) and `limit` (`num_search_results ?? limit`, default `10`, max `20`); Venice's default Brave backend with zero data retention. A query over Venice's 400-character limit is rejected with a 400 before any request, since truncating would drop the trailing directives and still bill an unscoped search.
       - `results[]` (`title`, `url`, `content`, `date`) become sources. No synthesized answer.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.
