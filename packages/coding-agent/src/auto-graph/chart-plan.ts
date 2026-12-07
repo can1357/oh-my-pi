@@ -38,7 +38,7 @@ export type Rivals = "rows" | "columns";
  * - `share`: a few parts of one whole in a single bar (items by status).
  * - `treemap`: many parts of one whole as tiles whose area shows each part's share (disk usage by location).
  * - `diverging`: signed changes around zero.
- * - `scatter`: two continuous measures per item.
+ * - `scatter`: tradeoffs between two measures across alternatives.
  * - `change`: metrics in different units against a baseline column (before/after), as factors.
  * - `progress`: scores out of a total (`12/12`), as filled tracks.
  * - `timeline`: one measure's rows laid end to end on one axis, in table order or at an offset column
@@ -291,6 +291,12 @@ export interface ChartSpec {
 		readonly dim: Dimension;
 		readonly unit: string;
 		readonly values: readonly number[];
+		/** The x figures as written, one per category. */
+		readonly texts: readonly string[];
+		/** Which way the x measure improves; absent when neutral. */
+		readonly polarity?: Polarity;
+		/** A scatter's notes where its x measure was not reported. */
+		readonly notes?: ChartSeries["notes"];
 	};
 	/** Total/summary rows, printed under the chart instead of skewing its scale. */
 	readonly caption?: string;
@@ -488,7 +494,8 @@ export const MAX_LINES = 6;
 /** Fewest rows a line joins: three points draw a bend, not a trend. */
 const MIN_LINE_ROWS = 4;
 
-/** Fewest points a scatter needs before their cloud can show a relationship. */
+/** A labelled tradeoff needs three alternatives; an unlabelled cloud needs more to show a relationship. */
+const MIN_TRADEOFF_ROWS = 3;
 const MIN_SCATTER_ROWS = 5;
 
 /** Most series grouped bars hold; more draw as a heatmap. */
@@ -989,6 +996,15 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	if (dims.size === 1 && measures.length >= 4 && rows.length >= 3)
 		return { ...plan("heatmap", measures), shading: guessShading(measures, rows) };
 	if (!label && measures.length === 2 && rows.length >= 6) return plan("scatter", measures);
+	if (label?.role === "label" && measures.length === 2 && dims.size === 2 && rows.length >= MIN_TRADEOFF_ROWS) {
+		// Put the burden on x (time, spend, footprint), the outcome on y (throughput, score).
+		const burden = (column: TableColumn) => {
+			if (column.dim === "duration" || column.dim === "currency" || column.dim === "bytes") return 1;
+			return dimPolarity(column.dim, column.unit, false, column.scores) === "higher" ? -1 : 0;
+		};
+		const [first, second] = measures;
+		return plan("scatter", burden(second!) > burden(first!) ? [second!, first!] : measures);
+	}
 	// Columns of one unit lying {@link QUANTITY_SPREAD}× apart count different things (`Tests` beside `Tokens`);
 	// timings and sizes spanning decades are one measurement, which dots placed on a log axis above.
 	if (dims.size >= 2 && rows.length <= MAX_SCORECARD_ROWS && measures.length <= MAX_PANELS)
@@ -1623,8 +1639,9 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		});
 		return buildChart(table, across ? { ...plan, kind: "multiples", transpose: true } : { ...plan, kind: "grouped" });
 	}
-	// Three or four points show no relationship: an ordered axis joins them, else they compare side by side.
-	if (plan.kind === "scatter" && table.rows.length < MIN_SCATTER_ROWS)
+	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
+	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;
+	if (plan.kind === "scatter" && table.rows.length < minScatter)
 		return buildChart(table, { ...plan, kind: ordered && longEnough ? "line" : "grouped" });
 	const columns = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
 	if (columns.length === 0) return undefined;
@@ -1719,7 +1736,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const skipped =
 		rows === listed ? undefined : `Not plotted: ${nameRows(namers, undefined, unplotted).names.join(", ")}`;
 	// Names nest by their leading part where the chart lists rows down a label column.
-	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "scatter" && plan.kind !== "treemap";
+	const nest = !plan.transpose && plan.kind !== "line" && plan.kind !== "treemap";
 	const naming = nameRows(namers, group, rows, nest);
 
 	let categories: readonly string[];
@@ -1759,7 +1776,15 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	let x: ChartSpec["x"];
 	if (plan.kind === "scatter" && series.length >= 2) {
 		const xs = series[0]!;
-		x = { name: xs.name, dim: xs.dim, unit: xs.unit, values: xs.points.map(entry => entry?.value ?? Number.NaN) };
+		x = {
+			name: xs.name,
+			dim: xs.dim,
+			unit: xs.unit,
+			values: xs.points.map(point => point?.value ?? Number.NaN),
+			texts: xs.points.map(point => point?.text ?? ""),
+			polarity: xs.polarity,
+			notes: xs.notes,
+		};
 		series = [series[1]!];
 	} else if (plan.kind === "line" && label && !plan.transpose) {
 		const values = rows.map(row => label.cells[row]).map(cell => (isNumber(cell) ? cell.value : Number.NaN));
@@ -1770,6 +1795,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 				dim: isNumber(first) ? first.dim : "count",
 				unit: label.unit,
 				values,
+				texts: rows.map(row => label.cells[row]?.text ?? ""),
 			};
 		}
 	}
@@ -2856,7 +2882,13 @@ function flowSpec(
 	const starts = offsets && rows.map(row => plainValue(offsets, row)?.value ?? Number.NaN);
 	const x =
 		offsets && starts?.every(Number.isFinite)
-			? { name: offsets.header, dim: offsets.dim ?? entry.dim, unit: offsets.unit, values: starts }
+			? {
+					name: offsets.header,
+					dim: offsets.dim ?? entry.dim,
+					unit: offsets.unit,
+					values: starts,
+					texts: rows.map(row => offsets.cells[row]?.text ?? ""),
+				}
 			: undefined;
 	const row = column && table.totals.find(at => plainValue(column, at));
 	const cell = row === undefined || !column ? undefined : plainValue(column, row);
