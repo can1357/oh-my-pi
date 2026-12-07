@@ -5259,7 +5259,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
 			const withContext = await extensionRunner.emitContext(current, signal);
-			return wrapSteeringForModel(withContext);
+			// A prompt change or tool addition kept through a compaction describes the earlier epoch.
+			return wrapSteeringForModel(session?.withoutEarlierAppendOnlyEpochs(withContext) ?? withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
 		// redacted from text before snapcompact rasterizes it into PNG frames. Clamp
@@ -5597,12 +5598,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
+				// An append-only model sends the prefix its conversation keeps, and records accepted changes to it.
+				const openAIResponsesPrefix = session?.openAIResponsesPrefix(streamModel);
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
 				const requestContext = persistentThinking.transform(context, streamModel, merged, session.runStartedAt);
 				const stream = primaryStreamFn(streamModel, requestContext, {
 					...merged,
 					...request.instrument(merged),
+					...(openAIResponsesPrefix ? { openAIResponsesPrefix } : {}),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(requestContext);
@@ -5663,7 +5667,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveToolCommandTool,
+			// A tool an append-only model's requests still declare but that is no longer active is refused, not run
+			// through the fallback (a mounted tool command of that name or an MCP alias).
+			resolveFallbackTool: (name, advertised) =>
+				session?.declaresWithdrawnTool(name) ? undefined : resolveToolCommandTool(name, advertised),
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,

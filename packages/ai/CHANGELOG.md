@@ -5,6 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Added `openAIResponsesPrefix` to the OpenAI Responses options and `isAppendOnlyResponsesModel()`: on a model whose reasoning binds its prompt prefix (GPT-6.2 and later with the developer role), a conversation sends its first accepted request's instructions, tools, reasoning and `text.format` again, and appends later prompt changes, added tools (`additional_tools`) and effort changes (`configuration_update`) as input items ([#22578](https://github.com/can1357/oh-my-pi/pull/22578) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 

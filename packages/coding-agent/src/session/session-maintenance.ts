@@ -70,7 +70,7 @@ import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isAppendOnlyResponsesModel, replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
@@ -1059,6 +1059,8 @@ export class SessionMaintenance {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
+		// An append-only model's reasoning binds every sent item: a blanked result breaks it even after a lapse.
+		if (isAppendOnlyResponsesModel(model)) return undefined;
 		const result = pruneToolOutputs(
 			branchEntries,
 			this.#tokenizer,
@@ -1101,6 +1103,7 @@ export class SessionMaintenance {
 		const branchEntries = this.#host.sessionManager.getBranchView();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
+		if (isAppendOnlyResponsesModel(model)) return undefined;
 		const result = pruneSupersededToolResults(
 			branchEntries,
 			this.#tokenizer,

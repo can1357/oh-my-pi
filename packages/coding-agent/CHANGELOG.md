@@ -19,6 +19,7 @@
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
 - Tern shows compaction results once, on the token divider. Model switches, speed changes, tool toggles and settings saves no longer repeat what’s on screen. Command output and warnings stay readable in chat.
+- GPT-6.2 sessions on OpenAI Responses no longer rewrite their cached prompt prefix: until the session compacts, every request keeps the first system prompt, tools, reasoning and effort, across restarts and model switches too, while prompt changes and new tools are appended as hidden messages and effort changes as `configuration_update` input items, calls to removed tools are refused, and tool results are not pruned ([#22578](https://github.com/can1357/oh-my-pi/pull/22578) by [@sjawhar](https://github.com/sjawhar))
 
 ### Removed
 

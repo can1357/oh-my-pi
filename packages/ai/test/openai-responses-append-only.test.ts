@@ -22,6 +22,10 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type {
+	OpenAIResponsesPrefix,
+	OpenAIResponsesPrefixStore,
+} from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 
 const OPENAI = "https://api.openai.com/v1";
 const GATEWAY = "http://gateway.example.test:4000/v1";
@@ -33,17 +37,10 @@ const NOTICE = "An ordinary transcript notice.";
 const utf8 = new TextEncoder();
 
 /** The request fields a session keeps for a prefix-bound Responses model, as the provider records them. */
-interface ResponsesPrefix {
-	tools?: unknown[];
-	reasoning?: unknown;
-	textFormat?: unknown;
-}
+type ResponsesPrefix = OpenAIResponsesPrefix;
 
 /** The session's store of the kept fields: the record so far, and each record the provider writes. */
-interface ResponsesPrefixStore {
-	previous: ResponsesPrefix | undefined;
-	record(prefix: ResponsesPrefix): void;
-}
+type ResponsesPrefixStore = OpenAIResponsesPrefixStore;
 
 /** Stream options with the session's prefix store, which a prefix-bound request reads and writes. */
 type AppendOnlyOptions = OpenAIResponsesOptions & { openAIResponsesPrefix?: ResponsesPrefixStore };

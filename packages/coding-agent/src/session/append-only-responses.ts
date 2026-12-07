@@ -1,0 +1,290 @@
+/**
+ * The session side of an append-only OpenAI Responses model (`isAppendOnlyResponsesModel`): its reasoning binds
+ * to the input prefix, so until the branch compacts or resets, every request repeats the first accepted
+ * request's leading developer items, tools, reasoning and `text.format`, and carries each later change as an
+ * item appended to the conversation.
+ *
+ * The provider reads and reports the kept prefix through {@link AppendOnlyResponses.store}; the session keeps it
+ * as an `openai-responses-prefix` custom entry per model and compaction epoch, so a restart, a cache lapse or a
+ * switch back to the model continues it. Prompt changes and added tools are hidden custom messages
+ * (`system-prompt-change`, `additional-tools`) placed in the transcript before the user turn they reach.
+ */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Model, Tool } from "@oh-my-pi/pi-ai";
+import type {
+	OpenAIResponsesPrefix,
+	OpenAIResponsesPrefixStore,
+} from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
+import { isAppendOnlyResponsesModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
+import { isRecord, prompt, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import systemPromptChangeTemplate from "../prompts/system/system-prompt-change.md" with { type: "text" };
+import type { CustomMessage } from "./messages";
+import { diffPromptSections, type PromptSectionChange, promptSectionKey, promptSections } from "./prompt-sections";
+import type { SessionEntry } from "./session-entries";
+import type { SessionManager } from "./session-manager";
+
+/** Custom entry: an append-only model's kept prefix for one compaction epoch, as its latest change left it. */
+export const OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE = "openai-responses-prefix";
+/** Hidden custom message: the sections of an append-only model's system prompt that changed. */
+export const SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE = "system-prompt-change";
+/** Hidden custom message: tools an append-only model gets declared at this place in its input. */
+export const ADDITIONAL_TOOLS_MESSAGE_TYPE = "additional-tools";
+
+/** Which model and compaction epoch a record or a hidden append-only message belongs to. */
+export interface AppendOnlyScope {
+	/** {@link appendOnlyModelKey} of the model. */
+	modelKey: string;
+	/** Id of the branch's latest compaction or reset boundary when it was written; empty before the first. */
+	epoch: string;
+}
+
+export interface SystemPromptChangeDetails extends AppendOnlyScope {
+	changes: PromptSectionChange[];
+}
+
+export interface AdditionalToolsDetails extends AppendOnlyScope {
+	/** The added declarations, as the main loop declares them. */
+	tools: Tool[];
+}
+
+type PrefixRecord = OpenAIResponsesPrefix & AppendOnlyScope;
+
+/** The model as the provider's prompt cache knows it: a different API, host or id starts another prefix. */
+export function appendOnlyModelKey(model: Model): string {
+	return `${model.provider}/${model.id} ${model.api} ${model.baseUrl}`;
+}
+
+/** The scope of a hidden `system-prompt-change` or `additional-tools` message; undefined for any other message. */
+export function appendOnlyMessageScope(message: AgentMessage): AppendOnlyScope | undefined {
+	if (message.role !== "custom") return undefined;
+	if (
+		message.customType !== SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE &&
+		message.customType !== ADDITIONAL_TOOLS_MESSAGE_TYPE
+	) {
+		return undefined;
+	}
+	const details = message.details;
+	return isRecord(details) && typeof details.modelKey === "string" && typeof details.epoch === "string"
+		? { modelKey: details.modelKey, epoch: details.epoch }
+		: undefined;
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
+function isPrefixRecord(value: unknown): value is PrefixRecord {
+	return (
+		isRecord(value) &&
+		typeof value.modelKey === "string" &&
+		typeof value.epoch === "string" &&
+		isStringArray(value.systemPrompt) &&
+		isStringArray(value.toolNames) &&
+		(value.tools === undefined || Array.isArray(value.tools)) &&
+		(value.effort === undefined || (isRecord(value.effort) && Array.isArray(value.effort.transitions)))
+	);
+}
+
+function isSectionChange(value: unknown): value is PromptSectionChange {
+	return (
+		isRecord(value) &&
+		typeof value.name === "string" &&
+		typeof value.ordinal === "number" &&
+		(value.text === undefined || typeof value.text === "string")
+	);
+}
+
+/** The details of `message` when it is a hidden append-only message of `customType` for `scope`. */
+function detailsIn(
+	message: AgentMessage,
+	customType: string,
+	scope: AppendOnlyScope,
+): Record<string, unknown> | undefined {
+	if (message.role !== "custom" || message.customType !== customType || !isRecord(message.details)) return undefined;
+	const { modelKey, epoch } = message.details;
+	return modelKey === scope.modelKey && epoch === scope.epoch ? message.details : undefined;
+}
+
+interface BranchScan {
+	branch: readonly SessionEntry[];
+	scanned: number;
+	epoch: string;
+	records: Map<string, PrefixRecord>;
+}
+
+/** The kept prefixes of the active branch's current compaction epoch, one per append-only model. */
+export class AppendOnlyResponses {
+	#scan: BranchScan | undefined;
+
+	constructor(private readonly sessionManager: SessionManager) {}
+
+	/** Reads the branch's entries appended since the last call; a different branch is read from its start. */
+	#read(): BranchScan {
+		const branch = this.sessionManager.getBranchView();
+		let scan = this.#scan;
+		if (scan?.branch !== branch) {
+			scan = { branch, scanned: 0, epoch: "", records: new Map() };
+			this.#scan = scan;
+		}
+		for (; scan.scanned < branch.length; scan.scanned++) {
+			const entry = branch[scan.scanned];
+			if (entry.type === "compaction" || entry.type === "reset_boundary") {
+				scan.epoch = entry.id;
+				scan.records.clear();
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE &&
+				isPrefixRecord(entry.data) &&
+				entry.data.epoch === scan.epoch
+			) {
+				scan.records.set(entry.data.modelKey, entry.data);
+			}
+		}
+		return scan;
+	}
+
+	/** Id of the active branch's latest compaction or reset boundary; empty before the first. */
+	get epoch(): string {
+		return this.#read().epoch;
+	}
+
+	/** `model`'s kept prefix in the current epoch, once its first request there was accepted. */
+	#kept(model: Model): PrefixRecord | undefined {
+		return isAppendOnlyResponsesModel(model) ? this.#read().records.get(appendOnlyModelKey(model)) : undefined;
+	}
+
+	/** Drops the branch view on session disposal. */
+	clear(): void {
+		this.#scan = undefined;
+	}
+
+	/**
+	 * The prefix store of a main request to `model`; undefined unless the model is append-only. `previous` is read
+	 * when the provider asks. A store whose session or epoch has moved on by the time its request is accepted
+	 * records nothing.
+	 */
+	store(model: Model): OpenAIResponsesPrefixStore | undefined {
+		if (!isAppendOnlyResponsesModel(model)) return undefined;
+		const modelKey = appendOnlyModelKey(model);
+		const { epoch } = this.#read();
+		const sessionId = this.sessionManager.getSessionId();
+		const current = () => {
+			const scan = this.#read();
+			return scan.epoch === epoch ? scan.records.get(modelKey) : undefined;
+		};
+		return {
+			get previous() {
+				return current();
+			},
+			record: prefix => {
+				if (this.sessionManager.getSessionId() !== sessionId || this.#read().epoch !== epoch) return;
+				const record: PrefixRecord = { modelKey, epoch, ...structuredCloneJSON(prefix) };
+				this.sessionManager.appendCustomEntry(OPENAI_RESPONSES_PREFIX_CUSTOM_TYPE, record);
+			},
+		};
+	}
+
+	/**
+	 * The hidden message naming each section of `systemPrompt`, the prompt the next request to `model` is built
+	 * with, that differs from the kept prompt as earlier changes in `messages` amended it. Undefined when nothing
+	 * changed or nothing is kept yet: the epoch's first request sends the prompt itself.
+	 */
+	promptChange(
+		model: Model,
+		systemPrompt: readonly string[],
+		messages: readonly AgentMessage[],
+	): CustomMessage<SystemPromptChangeDetails> | undefined {
+		const kept = this.#kept(model);
+		if (!kept) return undefined;
+		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };
+		const told = new Map(promptSections(kept.systemPrompt).map(section => [promptSectionKey(section), section]));
+		for (const message of messages) {
+			const details = detailsIn(message, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE, scope);
+			if (!details || !Array.isArray(details.changes)) continue;
+			for (const change of details.changes) {
+				if (!isSectionChange(change)) continue;
+				const key = promptSectionKey(change);
+				if (change.text === undefined) told.delete(key);
+				else told.set(key, { name: change.name, ordinal: change.ordinal, text: change.text });
+			}
+		}
+		const changes = diffPromptSections(told.values(), promptSections(normalizeSystemPrompts(systemPrompt)));
+		if (changes.length === 0) return undefined;
+		return {
+			role: "custom",
+			customType: SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE,
+			content: prompt.render(systemPromptChangeTemplate, {
+				changes: changes.map(({ name, ordinal, text }) => ({
+					name,
+					ordinal,
+					removed: text === undefined,
+					text: text ?? "",
+				})),
+			}),
+			details: { ...scope, changes },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * The hidden message declaring each of `tools`, the next request's declarations, that neither the kept
+	 * declarations nor an earlier addition in `messages` declare. Undefined when there is none or nothing is kept.
+	 */
+	toolAddition(
+		model: Model,
+		tools: readonly Tool[],
+		messages: readonly AgentMessage[],
+	): CustomMessage<AdditionalToolsDetails> | undefined {
+		const kept = this.#kept(model);
+		if (!kept) return undefined;
+		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };
+		const declared = new Set(kept.toolNames);
+		for (const message of messages) {
+			const details = detailsIn(message, ADDITIONAL_TOOLS_MESSAGE_TYPE, scope);
+			if (!details || !Array.isArray(details.tools)) continue;
+			for (const tool of details.tools) if (isRecord(tool) && typeof tool.name === "string") declared.add(tool.name);
+		}
+		const added = tools.filter(tool => !declared.has(tool.name));
+		if (added.length === 0) return undefined;
+		return {
+			role: "custom",
+			customType: ADDITIONAL_TOOLS_MESSAGE_TYPE,
+			content: `Tools added: ${added.map(tool => tool.name).join(", ")}`,
+			details: { ...scope, tools: structuredCloneJSON(added) },
+			attribution: "agent",
+			display: false,
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Whether `model`'s requests still declare `name`, in the kept declarations or an earlier addition in
+	 * `messages`. A call to such a tool that is no longer active is refused, not routed to another tool.
+	 */
+	declares(model: Model, name: string, messages: readonly AgentMessage[]): boolean {
+		const kept = this.#kept(model);
+		if (!kept) return false;
+		if (kept.toolNames.includes(name)) return true;
+		const scope: AppendOnlyScope = { modelKey: kept.modelKey, epoch: kept.epoch };
+		return messages.some(message => {
+			const tools = detailsIn(message, ADDITIONAL_TOOLS_MESSAGE_TYPE, scope)?.tools;
+			return Array.isArray(tools) && tools.some(tool => isRecord(tool) && tool.name === name);
+		});
+	}
+
+	/**
+	 * `messages` without hidden append-only messages from before the branch's latest compaction or reset: a kept
+	 * message of an earlier epoch describes a prompt and declarations the new epoch no longer has.
+	 */
+	withoutEarlierEpochs(messages: AgentMessage[]): AgentMessage[] {
+		const { epoch } = this.#read();
+		const current = (message: AgentMessage) => {
+			const scope = appendOnlyMessageScope(message);
+			return scope === undefined || scope.epoch === epoch;
+		};
+		return messages.every(current) ? messages : messages.filter(current);
+	}
+}
