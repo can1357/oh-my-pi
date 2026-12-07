@@ -140,14 +140,36 @@ describe("OpenAI API-billed Responses web search", () => {
 		expect(seen.body?.tools).toEqual([tool]);
 	});
 
-	it("maps -site: exclusions to blocked_domains when no site: allow list is present", async () => {
+	it("sends host-only -site: exclusions as blocked_domains alongside the allow list, never a path exclusion", async () => {
 		const { params, seen } = setup({
 			output: [searchCall({ type: "search", query: "bun" }), answer("Found it.")],
 		});
-		await searchOpenAIResponses({ ...params, query: "bun release -site:reddit.com -site:quora.com/answers" });
+		await searchOpenAIResponses({
+			...params,
+			query: "bun site:example.com -site:blog.example.com -site:quora.com/answers -site:reddit.com",
+		});
 		expect(seen.body?.tools).toEqual([
-			{ type: "web_search", filters: { blocked_domains: ["reddit.com", "quora.com"] } },
+			{
+				type: "web_search",
+				filters: { allowed_domains: ["example.com"], blocked_domains: ["blog.example.com", "reddit.com"] },
+			},
 		]);
+	});
+
+	it("sends at most the first 100 distinct hosts per domain filter", async () => {
+		const hosts = Array.from({ length: 101 }, (_, i) => `h${i}.example`);
+		const { params, seen } = setup({
+			output: [searchCall({ type: "search", query: "bun" }), answer("Found it.")],
+		});
+		await searchOpenAIResponses({
+			...params,
+			query: `bun ${hosts.map(h => `site:${h}`).join(" ")} ${hosts.map(h => `-site:x${h}`).join(" ")}`,
+		});
+		const [tool] = (seen.body?.tools ?? []) as Array<{
+			filters: { allowed_domains: string[]; blocked_domains: string[] };
+		}>;
+		expect(tool.filters.allowed_domains).toEqual(hosts.slice(0, 100));
+		expect(tool.filters.blocked_domains).toEqual(hosts.slice(0, 100).map(h => `x${h}`));
 	});
 
 	it("labels a LiteLLM search with the conversation session header", async () => {

@@ -43,12 +43,16 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	if (isSettingsInitialized() && !cfgProvidersOpenaiExternalWebAccess.get(settings)) {
 		tool.external_web_access = false;
 	}
-	// Up to 100 `allowed_domains` or up to 100 `blocked_domains`; an allow list
-	// already excludes everything else, so exclusions apply only without one.
+	// Up to 100 `allowed_domains` and 100 `blocked_domains`, sent together: an
+	// allow list does not cover an excluded subdomain inside it. A path exclusion
+	// (`-site:quora.com/answers`) must not block the whole host, so only host-only
+	// exclusions go upstream; the central post-filter enforces the rest.
 	const allowedDomains = siteHosts(sites).slice(0, MAX_DOMAIN_FILTERS);
-	const blockedDomains = allowedDomains.length === 0 ? siteHosts(excludedSites).slice(0, MAX_DOMAIN_FILTERS) : [];
-	if (allowedDomains.length > 0) tool.filters = { allowed_domains: allowedDomains };
-	else if (blockedDomains.length > 0) tool.filters = { blocked_domains: blockedDomains };
+	const blockedDomains = [...new Set(excludedSites.filter(site => !site.includes("/")))].slice(0, MAX_DOMAIN_FILTERS);
+	const filters: Record<string, string[]> = {};
+	if (allowedDomains.length > 0) filters.allowed_domains = allowedDomains;
+	if (blockedDomains.length > 0) filters.blocked_domains = blockedDomains;
+	if (Object.keys(filters).length > 0) tool.filters = filters;
 
 	const body: Record<string, unknown> = {
 		model: params.model.requestModelId ?? params.model.id,
