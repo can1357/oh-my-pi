@@ -1,4 +1,5 @@
 import { ToolError } from "../tool-errors";
+import type { ReadableExtractOptions, ReadableFormat } from "./readable";
 
 /** `tab.press(key, {selector})`; a `press(selector, key)` call (a string second argument) means the same. */
 export function pressArgs<S>(
@@ -12,8 +13,11 @@ export function pressArgs<S>(
 /**
  * An element lookup that can be used before it settles: every method call waits for the handle, then calls it, so
  * `tab.id(n).click()` works inside `tab.run` the way it does in the cell, and `(await tab.id(n)).click()` still does.
+ *
+ * It is a thenable, not a `Promise`: `bindRunFacade` collapses a native promise to its settled value, which would
+ * strip the element methods from the `tab` a run receives.
  */
-export type PendingElement<T extends object> = Promise<T> & {
+export type PendingElement<T extends object> = Pick<Promise<T>, "then" | "catch" | "finally"> & {
 	[K in keyof T]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 };
 
@@ -21,15 +25,17 @@ export type PendingElement<T extends object> = Promise<T> & {
 export function pendingElement<T extends object>(pending: Promise<T>): PendingElement<T> {
 	// A rejection surfaces where the caller awaits a method or the lookup; an unused lookup must not crash the run.
 	pending.catch(() => undefined);
-	return new Proxy(pending, {
+	const settlement: Record<PropertyKey, unknown> = {
+		// oxlint-disable-next-line unicorn/no-thenable -- the lookup is awaitable by design: `await tab.id(n)` resolves the handle.
+		then: pending.then.bind(pending),
+		catch: pending.catch.bind(pending),
+		finally: pending.finally.bind(pending),
+	};
+	return new Proxy(settlement, {
 		get(target, property) {
-			if (property === "then" || property === "catch" || property === "finally") {
-				const method = Reflect.get(target, property) as (...args: unknown[]) => unknown;
-				return method.bind(target);
-			}
-			if (typeof property === "symbol") return Reflect.get(target, property);
+			if (typeof property === "symbol" || Object.hasOwn(target, property)) return target[property];
 			return async (...args: unknown[]) => {
-				const handle = (await target) as Record<string, unknown>;
+				const handle = (await pending) as Record<string, unknown>;
 				const method = handle[property];
 				if (typeof method !== "function") throw new ToolError(`element.${property} is not a function`);
 				return await method.apply(handle, args);
@@ -56,6 +62,32 @@ export function optionalSelectorArgs<O extends object>(
 	if (opts === undefined && isPlainOptions(selector)) return { selector: undefined, opts: selector as O };
 	// A null selector (Python `ariaSnapshot(None, interactive=True)`) is an omitted one.
 	return { selector: selector ?? undefined, opts };
+}
+
+/** `tab.extract` options; `format` names the format when no positional one is given. */
+export interface ExtractOptions extends ReadableExtractOptions {
+	format?: ReadableFormat;
+}
+
+/**
+ * Split the arguments of `tab.extract(format?, opts?)` the way {@link optionalSelectorArgs} splits a selector: a plain
+ * object alone is the options, as Python keyword arguments pass it. A positional format wins over the options'
+ * `format`; a format other than `"markdown"` (the default) or `"text"` is refused.
+ */
+export function extractArgs(
+	formatArg: unknown,
+	optsArg: ExtractOptions | undefined,
+): { format: ReadableFormat; opts: ReadableExtractOptions } {
+	const { selector, opts } = optionalSelectorArgs(formatArg, optsArg);
+	const { format: optionsFormat, ...readable } = opts ?? {};
+	const format = selector ?? optionsFormat ?? "markdown";
+	if (format !== "markdown" && format !== "text") {
+		const got = typeof format === "string" ? JSON.stringify(format) : typeof format;
+		throw new ToolError(
+			`tab.extract() format must be "markdown" or "text", got ${got}; selector, outline and filter are options: extract(format?, {selector?, outline?, filter?})`,
+		);
+	}
+	return { format, opts: readable };
 }
 
 /** The delta keys `scroll({…})`/`wheel({…})` reads; an object with none of them names no scroll. */

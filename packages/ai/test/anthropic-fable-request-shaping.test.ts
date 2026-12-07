@@ -60,6 +60,9 @@ type CapturedPayload = {
 	};
 	context_management?: unknown;
 	tool_choice?: { type: string };
+	temperature?: number;
+	top_p?: number;
+	top_k?: number;
 	output_config?: { effort?: string };
 	system?: Array<{ cache_control?: { type: "ephemeral"; ttl?: "1h" | "5m" } }>;
 	messages?: Array<{
@@ -209,6 +212,36 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		}
 	});
 
+	it("splits string-content turn-scoped developer guidance from effort controls", async () => {
+		const payload = await capturePayload(
+			makeAnthropicModel("claude-fable-5-1"),
+			{ thinkingEnabled: true, reasoning: Effort.High },
+			{
+				...CONTEXT,
+				messages: [
+					{ role: "user", content: "first", timestamp: 1 },
+					{
+						role: "developer",
+						content: "Keep this turn brief.",
+						timestamp: 2,
+						providerPayload: {
+							type: "anthropicMessage",
+							clearAt: "next_user_message",
+							effort: "low",
+						},
+					},
+				],
+			},
+		);
+		const scoped = payload.messages?.find(m => JSON.stringify(m.content).includes("Keep this turn brief."));
+		expect(scoped?.role).toBe("system");
+		expect(scoped?.clear_at).toBe("next_user_message");
+		expect(scoped?.output_config).toBeUndefined();
+		const effortMsg = payload.messages?.find(m => m.output_config?.effort === "low");
+		expect(effortMsg?.role).toBe("system");
+		expect(effortMsg?.clear_at).toBeUndefined();
+	});
+
 	it.each([
 		["claude-fable-5-1", Effort.High, Effort.Low],
 		["claude-opus-5-5", undefined, Effort.High],
@@ -349,5 +382,180 @@ describe("MiniMax Anthropic adaptive thinking", () => {
 
 		expect(payload.thinking).toEqual({ type: "adaptive" });
 		expect(payload.output_config?.effort).toBe("low");
+	});
+	it.each([
+		[Effort.Low, "low"],
+		[Effort.High, "high"],
+		[Effort.XHigh, "xhigh"],
+		[Effort.Max, "max"],
+	] as const)("sends MiniMax-M4 %s effort as output_config.effort", async (effort, wire) => {
+		const payload = await capturePayload(makeMiniMaxAnthropicModel("MiniMax-M4", "minimax-code"), {
+			reasoning: effort,
+			thinkingEnabled: true,
+		});
+
+		expect(payload.thinking).toEqual({ type: "adaptive" });
+		expect(payload.output_config?.effort).toBe(wire);
+	});
+
+	it.each([
+		["an effort-less request", {}],
+		["a forced-off request", { forceReasoningOff: true }],
+		["a disabled-reasoning request", { disableReasoning: true }],
+	] as const)("clamps MiniMax-M4 %s to low effort with thinking on", async (_label, opts) => {
+		const model = makeMiniMaxAnthropicModel("MiniMax-M4", "minimax-code");
+
+		const payload = await simplePayload<CapturedPayload>(model, CONTEXT, opts);
+
+		expect(payload.thinking).toEqual({ type: "adaptive" });
+		expect(payload.output_config?.effort).toBe("low");
+	});
+
+	it("strips sampling params and context_management and demotes forced tool_choice on MiniMax-M4", async () => {
+		const payload = await capturePayload(makeMiniMaxAnthropicModel("MiniMax-M4", "minimax"), {
+			thinkingEnabled: true,
+			reasoning: Effort.High,
+			temperature: 0.7,
+			topP: 0.9,
+			topK: 40,
+			toolChoice: { type: "tool", name: "get_weather" },
+		});
+
+		expect(payload.temperature).toBeUndefined();
+		expect(payload.top_p).toBeUndefined();
+		expect(payload.top_k).toBeUndefined();
+		expect(payload.context_management).toBeUndefined();
+		expect(payload.tool_choice?.type).toBe("auto");
+	});
+
+	it("omits tools and tool_choice when toolChoice is none on MiniMax-M4, while Claude Fable keeps none", async () => {
+		const m4WithTools = await capturePayload(
+			makeMiniMaxAnthropicModel("MiniMax-M4", "minimax"),
+			{ thinkingEnabled: true, reasoning: Effort.Low, toolChoice: "none" },
+			{ ...CONTEXT, tools: [READ_TOOL] },
+		);
+		expect(m4WithTools.tools).toBeUndefined();
+		expect(m4WithTools.tool_choice).toBeUndefined();
+
+		const m4Ephemeral = await capturePayload(
+			makeMiniMaxAnthropicModel("MiniMax-M4", "minimax-code"),
+			{ thinkingEnabled: true, reasoning: Effort.Low, toolChoice: "none" },
+			{ ...CONTEXT, tools: [] },
+		);
+		expect(m4Ephemeral.tools).toBeUndefined();
+		expect(m4Ephemeral.tool_choice).toBeUndefined();
+
+		const fable = await capturePayload(
+			makeAnthropicModel("claude-fable-5"),
+			{ thinkingEnabled: true, reasoning: Effort.High, toolChoice: "none" },
+			{ ...CONTEXT, tools: [READ_TOOL] },
+		);
+		expect(fable.tools).toHaveLength(1);
+		expect(fable.tool_choice).toEqual({ type: "none" });
+
+		const gatewayWithToolChanges = makeAnthropicModel("claude-fable-5-1", {
+			compat: { supportsNoneToolChoice: false },
+		});
+		const stripped = await capturePayload(
+			gatewayWithToolChanges,
+			{ thinkingEnabled: true, reasoning: Effort.High, toolChoice: "none" },
+			{
+				...CONTEXT,
+				tools: [READ_TOOL],
+				messages: [
+					{ role: "user", content: "first", timestamp: 1 },
+					{
+						role: "developer",
+						content: "",
+						timestamp: 2,
+						providerPayload: {
+							type: "anthropicMessage",
+							toolChanges: [{ type: "tool_addition", name: READ_TOOL.name }],
+						},
+					},
+					replayedAssistant(
+						[{ type: "toolCall", id: "toolu_1", name: READ_TOOL.name, arguments: { path: "a.ts" } }],
+						{ model: gatewayWithToolChanges.id, timestamp: 2 },
+					),
+					{
+						role: "toolResult",
+						toolCallId: "toolu_1",
+						toolName: READ_TOOL.name,
+						content: [{ type: "text", text: "file body" }],
+						isError: false,
+						timestamp: 3,
+					},
+					{ role: "user", content: "follow-up", timestamp: 4 },
+					{
+						role: "developer",
+						content: "keep this guidance",
+						timestamp: 5,
+						providerPayload: {
+							type: "anthropicMessage",
+							clearAt: "next_user_message",
+							effort: "low",
+							toolChanges: [{ type: "tool_addition", name: READ_TOOL.name }],
+						},
+					},
+				],
+			},
+		);
+		expect(stripped.tools).toBeUndefined();
+		expect(stripped.tool_choice).toBeUndefined();
+		const serialized = JSON.stringify(stripped.messages);
+		expect(serialized).not.toContain("tool_addition");
+		expect(serialized).not.toContain("tool_reference");
+		expect(serialized).toContain("tool_use");
+		expect(serialized).toContain("tool_result");
+		const scopedMsg = stripped.messages?.find(m => JSON.stringify(m.content).includes("keep this guidance"));
+		expect(scopedMsg?.clear_at).toBe("next_user_message");
+		expect(scopedMsg?.output_config).toBeUndefined();
+		const effortMsg = stripped.messages?.find(m => m.output_config?.effort === "low");
+		expect(effortMsg).toBeDefined();
+		expect(effortMsg?.clear_at).toBeUndefined();
+	});
+
+	it("omits tools and tool_choice while preserving tool_use/tool_result history on MiniMax-M4 handoff turns", async () => {
+		const model = makeMiniMaxAnthropicModel("MiniMax-M4", "minimax-code");
+		const payload = await capturePayload(
+			model,
+			{ thinkingEnabled: true, reasoning: Effort.Low, toolChoice: "none" },
+			{
+				...CONTEXT,
+				tools: [READ_TOOL],
+				messages: [
+					{ role: "user", content: "Read a.ts", timestamp: 1 },
+					replayedAssistant(
+						[{ type: "toolCall", id: "toolu_1", name: READ_TOOL.name, arguments: { path: "a.ts" } }],
+						{ model: model.id, provider: model.provider, timestamp: 2 },
+					),
+					{
+						role: "developer",
+						content: "",
+						timestamp: 3,
+						providerPayload: {
+							type: "anthropicMessage",
+							toolChanges: [{ type: "tool_addition", name: READ_TOOL.name }],
+						},
+					},
+					{
+						role: "toolResult",
+						toolCallId: "toolu_1",
+						toolName: READ_TOOL.name,
+						content: [{ type: "text", text: "real file output" }],
+						isError: false,
+						timestamp: 4,
+					},
+					{ role: "user", content: "Summarize without calling tools.", timestamp: 5 },
+				],
+			},
+		);
+		expect(payload.tools).toBeUndefined();
+		expect(payload.tool_choice).toBeUndefined();
+		const serialized = JSON.stringify(payload.messages);
+		expect(serialized).toContain("tool_use");
+		expect(serialized).toContain("real file output");
+		expect(serialized).not.toContain("No result provided");
+		expect(serialized).not.toContain("tool_addition");
 	});
 });

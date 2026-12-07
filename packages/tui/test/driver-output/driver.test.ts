@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
-import type { KeyboardScreenModes, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
+import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, CURSOR_SHOW } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -80,8 +80,10 @@ class FakeInput implements TerminalInput {
 	setProgress(): void {}
 	setCursorShape(): void {}
 
-	keyboardScreenModes(): KeyboardScreenModes {
-		return { enterAlt: "<kbd-in>", leaveAltBefore: "<kbd-out>", leaveAltAfter: "<kbd-after>" };
+	switchScreen(alternate: boolean): ScreenSwitch {
+		return alternate
+			? { before: "<alt-before>", after: "<alt-after>" }
+			: { before: "<main-before>", after: "<main-after>" };
 	}
 
 	async queryCursor(): Promise<{ row: number; col: number } | null> {
@@ -140,13 +142,13 @@ describe("createTerminalDriver", () => {
 		expect(input.log).toEqual(["start", "stop"]);
 	});
 
-	it("wraps alternate-screen switches in the input half's keyboard bytes", async () => {
+	it("wraps alternate-screen switches in the input half's per-screen bytes", async () => {
 		const { driver, output } = await setup();
 
 		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
 		driver.present({ viewport: ["live"], cursor: null });
-		expect(output()).toContain("\x1b[?1049h<kbd-in>");
-		expect(output()).toContain("<kbd-out>\x1b[?1049l<kbd-after>");
+		expect(output()).toContain("<alt-before>\x1b[?1049h<alt-after>");
+		expect(output()).toContain("<main-before>\x1b[?1049l<main-after>");
 	});
 
 	it("delivers an input event only to listeners subscribed before it and still subscribed at their turn", async () => {
@@ -257,16 +259,37 @@ describe("createTerminalDriver terminal quirks", () => {
 
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
+		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
+			tmux: [{ multiplexer: "tmux" }, {}],
+			herdr: [{ multiplexer: "herdr" }, {}],
+			// herdr-core keeps history server-side; ED3 + replay would erase it (#21099).
+			herdrDesktop: [{}, { HC_TERMINAL_ID: "t7" }],
+			tmuxInsideHerdrDesktop: [{ multiplexer: "tmux" }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopConpty: [{ conpty: true }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopInOrca: [{ multiplexer: "orca" }, { HC_TERMINAL_ID: "t7" }],
+			// WSL counts as ConPTY, but there the core's Linux pty owns the history.
+			...(process.platform === "linux"
+				? { herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }] }
+				: {}),
+		};
 		const replays: Record<string, boolean | undefined> = {};
-		for (const multiplexer of ["tmux", "herdr"] as const) {
-			const { driver } = await setup({ multiplexer }, {}, { PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
+		for (const [name, [identity, env]] of Object.entries(cases)) {
+			const { driver } = await setup(identity, {}, { ...env, PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
 				driver.onReplay(() => {});
 			});
 
-			replays[multiplexer] = driver.replaysOnResize?.();
+			replays[name] = driver.replaysOnResize?.();
 			await driver.stop();
 		}
-		expect(replays).toEqual({ tmux: true, herdr: false });
+		expect(replays).toEqual({
+			tmux: true,
+			herdr: false,
+			herdrDesktop: false,
+			tmuxInsideHerdrDesktop: true,
+			herdrDesktopConpty: true,
+			herdrDesktopInOrca: false,
+			...(process.platform === "linux" ? { herdrDesktopWsl: false } : {}),
+		});
 	});
 
 	it("hands the terminal back once when it goes away, and reports why", async () => {

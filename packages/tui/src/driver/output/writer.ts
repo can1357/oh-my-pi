@@ -25,7 +25,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { widthEpoch } from "../../text/width";
 import type { FramePlan } from "../contract";
 import { alternatePlacement, rasterDamage } from "../images/viewport";
-import type { KeyboardScreenModes } from "../io";
+import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
 	ALT_LEAVE,
@@ -138,8 +138,8 @@ export interface FrameWriterOptions {
 	readonly schedule?: (callback: () => void, ms: number) => () => void;
 	/** Cursor position report, 0-based; null when the terminal does not answer in time. */
 	readonly queryCursor?: () => Promise<{ readonly row: number; readonly col: number } | null>;
-	/** Bytes keeping keyboard reporting alive across alternate-screen switches. */
-	readonly keyboardScreenModes?: () => KeyboardScreenModes;
+	/** Bytes keeping per-screen modes (keyboard reporting, alternate scroll) right across alternate-screen switches. */
+	readonly switchScreen?: (alternate: boolean) => ScreenSwitch;
 	readonly images?: FrameImages;
 	/** The frame source can answer `replay` invalidations (otherwise resizes never replay). */
 	readonly canReplay?: () => boolean;
@@ -865,11 +865,12 @@ export class FrameWriter {
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#visible = undefined;
 		this.#expectEcho = this.#echoes();
-		return `${ALT_ENTER}${this.#options.keyboardScreenModes?.().enterAlt ?? ""}`;
+		const modes = this.#options.switchScreen?.(true);
+		return `${modes?.before ?? ""}${ALT_ENTER}${modes?.after ?? ""}`;
 	}
 
 	#leaveAlt(): string {
-		const modes = this.#options.keyboardScreenModes?.();
+		const modes = this.#options.switchScreen?.(false);
 		this.#alt = false;
 		this.#fullscreen = false;
 		this.#altShown = null;
@@ -880,7 +881,7 @@ export class FrameWriter {
 		this.#visible = undefined;
 		this.#altPlacements = undefined;
 		this.#expectEcho = this.#echoes();
-		return `${modes?.leaveAltBefore ?? ""}${ALT_LEAVE}${modes?.leaveAltAfter ?? ""}`;
+		return `${modes?.before ?? ""}${ALT_LEAVE}${modes?.after ?? ""}`;
 	}
 
 	/** Warp re-reports its size on alternate-screen toggles (a multiplexer absorbs them). */

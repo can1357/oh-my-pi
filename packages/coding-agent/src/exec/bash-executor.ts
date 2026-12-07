@@ -21,7 +21,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatTimeoutNotice } from "../tools/details/bash";
+import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
@@ -148,6 +148,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -191,6 +193,11 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/**
+	 * The shell stopped delivering output before the command's output ended (the output
+	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 */
+	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
 	images?: ImageContent[];
 	/**
@@ -388,9 +395,10 @@ function trackAbortedShell(
 /** Wait for an agent session's cancelled commands to finish native TERM→KILL escalation before exit. */
 export async function drainAbortedShells(agentSessionKey: string | undefined): Promise<void> {
 	if (!agentSessionKey) return;
-	const pending = [...(abortedShells.get(agentSessionKey) ?? [])];
+	const asyncPrefix = `${agentSessionKey}:async:`;
+	const pending: Promise<void>[] = [];
 	for (const [key, cleanups] of abortedShells) {
-		if (key.startsWith(`${agentSessionKey}:async:`)) pending.push(...cleanups);
+		if (isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix)) pending.push(...cleanups);
 	}
 	await Promise.all(pending);
 }
@@ -857,6 +865,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -1191,7 +1200,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion
+		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
+		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
+		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
@@ -1200,9 +1211,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
+			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump()),
+			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {
 		resetSession = true;
