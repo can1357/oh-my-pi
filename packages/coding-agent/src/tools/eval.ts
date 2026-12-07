@@ -501,9 +501,19 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
+					const settledCellStatus = runSignal.aborted ? ("pending" as const) : ("error" as const);
+					const failedDetails = latestDetails?.cells?.some(cell => cell.status === "running")
+						? {
+								...latestDetails,
+								cells: latestDetails.cells.map(cell =>
+									cell.status === "running" ? { ...cell, status: settledCellStatus } : cell,
+								),
+							}
+						: latestDetails;
+					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
-					showJobFrame(message, latestDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...latestDetails, async: asyncState("failed") });
+					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
+					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
 					throw error;
 				}
 			},
