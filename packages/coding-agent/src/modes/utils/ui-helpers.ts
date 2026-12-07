@@ -1061,6 +1061,7 @@ export class UiHelpers {
 			transcript.commit({
 				preserve: options.preserveExistingChat === true,
 				history: options.clearTerminalHistory === true || staleRendererRows,
+				renew: options.renew === true,
 			});
 			this.#lastStatus = undefined;
 			committed = true;
