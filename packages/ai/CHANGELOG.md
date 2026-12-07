@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.8] - 2026-12-07
+
 ### Added
 
 - Native judgments expose `gatewayRoute`, the provider and model that Bifrost reports actually serving the request ([#21542](https://github.com/can1357/oh-my-pi/pull/21542) by [@Xytronix](https://github.com/Xytronix)).
