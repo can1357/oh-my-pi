@@ -3688,22 +3688,25 @@ function chartFacts(spec: ChartSpec): Fact[] {
 	} else if (spec.kind === "butterfly" && series.length === 2) {
 		facts.push(...butterflyFacts(spec));
 	} else if (spec.kind === "share" || spec.kind === "treemap") {
-		const top = byValue(series[0]!.points)[0];
-		const total = series[0]!.points.reduce((sum, point) => sum + Math.max(0, point?.value ?? 0), 0);
-		// Counts gain the share the table never wrote.
-		const share =
-			top && series[0]!.dim !== "percent" && total > 0
-				? `${top.point.text}, ${percentText((100 * top.point.value) / total)}`
-				: top?.point.text;
-		const majority = majorityPart(spec, series[0]!);
-		if (majority) facts.push(majority);
-		else if (top)
-			facts.push({
-				key: "share:top",
-				text: `${name(top.at)} is the largest share (${share})`,
-				weight: 1,
-				striking: false,
-			});
+		const entry = series[0]!;
+		const fact = leadingPart(spec, entry);
+		if (fact) facts.push(fact);
+		else {
+			const top = byValue(entry.points)[0];
+			const total = entry.points.reduce((sum, point) => sum + Math.max(0, point?.value ?? 0), 0);
+			if (top) {
+				const share =
+					entry.dim !== "percent" && total > 0
+						? `${top.point.text}, ${percentText((top.point.value / total) * 100)}`
+						: top.point.text;
+				facts.push({
+					key: "share:top",
+					text: `${name(top.at)} is the largest share (${share})`,
+					weight: 1,
+					striking: false,
+				});
+			}
+		}
 	} else {
 		// Earlier columns are what the table leads with: their facts weigh a little more.
 		series.slice(0, TAKEAWAY_SERIES).forEach((entry, index) => {
@@ -4080,7 +4083,7 @@ function butterflyFacts(spec: ChartSpec): Fact[] {
 	if (!(sums[high]! > 0)) return [];
 	const figure = (entry: ChartSeries, sum: number) =>
 		sumFigure(entry.points.flatMap(point => (point ? [point] : []))) || sum.toLocaleString("en-US");
-	const part = majorityPart(spec, big);
+	const part = leadingPart(spec, big);
 	const lead = part ? `; ${part.text.replace(/ of .*$/, ` of ${big.name}`)}` : "";
 	const factor = sums[low]! > 0 ? sums[high]! / sums[low]! : Number.POSITIVE_INFINITY;
 	return [
@@ -4097,25 +4100,32 @@ function butterflyFacts(spec: ChartSpec): Fact[] {
 const MAJORITY = 0.5;
 
 /**
- * The largest of a share's parts when it makes up a {@link MAJORITY} of their
- * sum (`missing is 51% of 1,543`), the sum written like the parts; striking at
- * twice the next part. Percent parts are of `the total`.
+ * The largest part's share of the whole (written like the parts). A treemap
+ * headlines a clear leader; a share bar needs a majority twice the next part.
  */
-function majorityPart(spec: ChartSpec, entry: ChartSeries): Fact | undefined {
-	// A part left out (`4.9+ GiB` unread) would shrink the sum it is a share of.
-	if (entry.points.some(point => !point || point.value < 0)) return undefined;
+function leadingPart(spec: ChartSpec, entry: ChartSeries): Fact | undefined {
+	let total = 0;
+	for (const point of entry.points) {
+		// A part left out (`4.9+ GiB` unread) shrinks the sum it is a share of.
+		if (!point || point.value < 0) return undefined;
+		total += point.value;
+	}
+	if (!(total > 0)) return undefined;
 	const [top, next] = byValue(entry.points);
-	const total = entry.points.reduce((sum, point) => sum + (point?.value ?? 0), 0);
-	if (!top || !(total > 0) || top.point.value / total < MAJORITY) return undefined;
+	if (!top) return undefined;
 	const part = top.point.value / total;
-	const sum = entry.dim === "percent" ? "" : sumFigure(entry.points.flatMap(point => (point ? [point] : [])));
+	const treemap = spec.kind === "treemap";
+	if (!treemap && part < MAJORITY) return undefined;
+	const sum = entry.dim === "percent" ? "" : sumFigure(entry.points.filter(point => point !== null));
 	// Parts under a thousand (`786`, `368`) sum past it without the separator a reader expects.
 	const whole = /^\d{4,}$/.test(sum) ? Number(sum).toLocaleString("en-US") : sum || "the total";
+	const figure = treemap && entry.dim === "percent" ? top.point.text : percentText(part * 100);
 	return {
 		key: "share:top",
-		text: `${spec.categories[top.at]} is ${percentText(part * 100)} of ${whole}`,
+		text: `${spec.categories[top.at]} ${treemap ? "holds" : "is"} ${figure} of ${whole}`,
 		weight: 1 + part,
-		striking: next !== undefined && top.point.value >= 2 * next.point.value,
+		striking:
+			next !== undefined && (treemap ? top.point.value > next.point.value : top.point.value >= 2 * next.point.value),
 	};
 }
 
