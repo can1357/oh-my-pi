@@ -5,6 +5,7 @@
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
+- Reduced the work done when a provider request is prepared again, so long sessions use less CPU and allocate less on retries and side requests, and the cache behind it is released as soon as the conversation changes ([#15225](https://github.com/can1357/oh-my-pi/pull/15225) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 
 ### Fixed
 
