@@ -17,6 +17,7 @@
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
 - Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
+- `/tree` in the terminal now lists the conversation as one path, as Tern does: a `[2/3]` counter marks each fork, ←/→ on that row switch branches, and consecutive tool calls fold into one row that Enter opens; a search still lists matches across branches ([#22174](https://github.com/can1357/oh-my-pi/pull/22174) by [@bigHippoZz](https://github.com/bigHippoZz))
 
 ### Fixed
 

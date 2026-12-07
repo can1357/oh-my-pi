@@ -5,6 +5,15 @@
  * user only, labeled, all) and fuzzy search over entry text. Enter switches
  * to the selected entry (Shift+Enter summarizes the abandoned branch first);
  * Shift+L labels it (the label editor takes the preview pane).
+ *
+ * The entry tabs list one path instead of the nested tree (a search lists its
+ * matches across branches): each fork shows the branch it takes and a `[2/3]`
+ * counter leading the row heading it, Left/Right on that row switching to the
+ * sibling branch.
+ * Consecutive tool calls fold into one row (open with Right or Enter, close
+ * with Left; on a row heading a fork, a run's own included, Left/Right switch
+ * the branch and only Enter opens or closes the run); every run starts closed,
+ * even one holding the current leaf.
  */
 import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
@@ -31,8 +40,9 @@ import { type ConversationRow, conversationRows } from "../../../modes/view-mode
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
 import { fuzzyMatch } from "../../../utils/fuzzy";
-import { replaceTabs } from "../../../utils/text-width";
+import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import "../../styles/pickers/tree";
+import { plainInlineMarkdown } from "../../styles/pickers/common";
 import type { TreeLookRow, TreeLookTerm } from "../../styles/pickers/tree";
 import { editLine, type LineState } from "../settings/line-edit";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -124,6 +134,13 @@ interface EntryPart {
 	readonly strong?: boolean;
 }
 
+/** A fork on the listed path: the live branches under `key` (a parent id, `""` for several roots) and the one taken. */
+interface Fork {
+	readonly key: string;
+	readonly siblings: readonly TreeSelectorNode[];
+	readonly index: number;
+}
+
 interface MessageLike {
 	role: string;
 	content?: unknown;
@@ -137,38 +154,87 @@ function messageOf(entry: SessionTreeEntry): MessageLike | undefined {
 	return entry.type === "message" && "message" in entry ? (entry.message as MessageLike) : undefined;
 }
 
+/** Whether `entry` is a tool call's row (its result, or a user's `!`/`$` run). */
+function isToolEntry(entry: SessionTreeEntry): boolean {
+	const role = messageOf(entry)?.role;
+	return role === "toolResult" || role === "bashExecution" || role === "pythonExecution";
+}
+
 const normalize = (text: string): string => text.replace(/[\n\t]/g, " ").trim();
+
+/** A table's rule row (`|---|:-:|`) or a thematic break (`---`). */
+const MD_RULE = /^\|?[\s:|-]*-[\s:|-]*\|?$/;
+/** A line's block marker: heading, quote, list bullet (with a task box) or number. */
+const MD_BLOCK = /^(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/;
+
+/**
+ * Message text as one plain line for a Tern row: block markers go, a table row's cells join with ` · `, rules and
+ * blank lines drop, and the inline markdown left reads as its text (no backticks, emphasis or link syntax).
+ */
+function plainLine(text: string): string {
+	const lines: string[] = [];
+	for (const raw of text.split("\n")) {
+		const line = raw.trim();
+		if (!line || MD_RULE.test(line)) continue;
+		const cells = line.length > 1 && line.startsWith("|") && line.endsWith("|");
+		const plain = cells
+			? line
+					.slice(1, -1)
+					.split("|")
+					.map(cell => cell.trim())
+					.filter(Boolean)
+					.join(" · ")
+			: line;
+		lines.push(plain.replace(MD_BLOCK, ""));
+	}
+	return plainInlineMarkdown(lines.join(" ")).replace(/\s+/g, " ").trim();
+}
 /** Text for a single-line row or header: line breaks fold to spaces, escapes and controls go, tabs expand. */
 const rowText = (text: string): string => replaceTabs(sanitizeText(text.replace(/[\r\n\u2028\u2029]/g, " ")));
+/** Cells a branch's gist keeps on a version chip and in the fork row's tooltip. */
+const GIST_WIDTH = 48;
+/** The space between a fork row's counter and its text. */
+const LEAD_GAP: TspSpan = { t: " " };
 
-/** An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. */
-function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, TreeToolCall>): EntryPart[] {
+/**
+ * An entry's row text as styled parts; a tool result is named by its call in `toolCalls`. With `roleIcons` (Tern,
+ * whose rows mark user and assistant messages with an icon) those carry their text alone, no role name, as plain
+ * text (`plainLine`).
+ */
+function entryParts(
+	entry: SessionTreeEntry,
+	toolCalls: ReadonlyMap<string, TreeToolCall>,
+	roleIcons: boolean,
+): EntryPart[] {
 	const message = messageOf(entry);
 	if (message) {
-		const content = normalize(joinTextContent(message.content, SEARCH_TEXT_LIMIT));
+		const raw = joinTextContent(message.content, SEARCH_TEXT_LIMIT);
+		const content = roleIcons ? plainLine(raw) : normalize(raw);
 		switch (message.role) {
 			case "user":
-				return [
-					{ t: "user: ", s: "accent", strong: true },
-					{ t: content, s: "accent", strong: true },
-				];
+				return roleIcons
+					? [{ t: content, s: "accent", strong: true }]
+					: [
+							{ t: "user: ", s: "accent", strong: true },
+							{ t: content, s: "accent", strong: true },
+						];
 			case "developer":
 				return [
 					{ t: "developer: ", s: "dim" },
 					{ t: content, s: "muted" },
 				];
 			case "assistant": {
-				const head: EntryPart = { t: "assistant: ", s: "success" };
+				const head: EntryPart[] = roleIcons ? [] : [{ t: "assistant: ", s: "success" }];
 				const presentation = resolveAssistantErrorPresentation(
 					message as Extract<AgentMessage, { role: "assistant" }>,
 				);
-				if (presentation.kind === "compact-recovered") return [head, { t: presentation.text, s: "dim" }];
-				if (content) return [head, { t: content }];
+				if (presentation.kind === "compact-recovered") return [...head, { t: presentation.text, s: "dim" }];
+				if (content) return [...head, { t: content }];
 				if (presentation.kind === "full") {
-					return [head, { t: normalize(presentation.text).slice(0, 80), s: "error" }];
+					return [...head, { t: normalize(presentation.text).slice(0, 80), s: "error" }];
 				}
-				if (message.stopReason === "aborted") return [head, { t: "(aborted)", s: "muted" }];
-				return [head, { t: "(no content)", s: "muted" }];
+				if (message.stopReason === "aborted") return [...head, { t: "(aborted)", s: "muted" }];
+				return [...head, { t: "(no content)", s: "muted" }];
 			}
 			case "toolResult": {
 				const call = message.toolCallId ? toolCalls.get(message.toolCallId) : undefined;
@@ -240,7 +306,19 @@ interface Row {
 	readonly guides: readonly boolean[];
 	/** A row of the Branches tab: a split or a branch's end, on the entry Enter switches to. */
 	readonly branch?: ConversationRow;
+	/** A run of tool calls on the path folded into this one row (its `node` the run's first). */
+	readonly group?: ToolGroup;
 }
+
+/** A run of consecutive tool calls on the listed path; `id` is its own (`tools:<first entry id>`). */
+interface ToolGroup {
+	readonly id: string;
+	readonly nodes: readonly TreeSelectorNode[];
+	readonly open: boolean;
+}
+
+/** A row's id: its entry's, or its tool group's. */
+const rowId = (row: Row): string => row.group?.id ?? row.node.entry.id;
 
 /**
  * The session's branches as its conversation tree (the Branches tab): every leaf of the session tree, the current
@@ -280,9 +358,11 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const toolCalls = collectToolCalls(props.roots);
 	// Item lists rebuild on every filter or search change; an entry's parts never change.
 	const partsCache = new Map<SessionTreeEntry, EntryPart[]>();
-	const partsOf = (entry: SessionTreeEntry): EntryPart[] => {
-		let parts = partsCache.get(entry);
-		if (!parts) partsCache.set(entry, (parts = entryParts(entry, toolCalls)));
+	const iconPartsCache = new Map<SessionTreeEntry, EntryPart[]>();
+	const partsOf = (entry: SessionTreeEntry, roleIcons = false): EntryPart[] => {
+		const cache = roleIcons ? iconPartsCache : partsCache;
+		let parts = cache.get(entry);
+		if (!parts) cache.set(entry, (parts = entryParts(entry, toolCalls, roleIcons)));
 		return parts;
 	};
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
@@ -306,15 +386,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	/**
 	 * Rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
 	 * Only `live` subtrees (those holding a row that shows) count as branches, so a fork whose other branches the
-	 * filter hides entirely reads as a linear chain; `shown` picks the rows emitted. `forks` collects the entries
-	 * whose branches nest.
+	 * filter hides entirely reads as a linear chain; `shown` picks the rows emitted.
 	 */
-	const layout = (
-		live: (node: TreeSelectorNode) => boolean,
-		shown: (node: TreeSelectorNode) => boolean,
-	): { rows: Row[]; forks: Set<string> } => {
+	const layout = (live: (node: TreeSelectorNode) => boolean, shown: (node: TreeSelectorNode) => boolean): Row[] => {
 		const out: Row[] = [];
-		const forks = new Set<string>();
 		const pending: Row[] = [];
 		/** Push the live `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
 		const pushSiblings = (
@@ -335,7 +410,6 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			if (shown(row.node)) out.push(row);
 			const { node, depth, parent, siblings, lastSibling, guides } = row;
 			const fork = node.children.filter(live).length > 1;
-			if (fork) forks.add(node.entry.id);
 			const childDepth = fork || (liveRoots > 1 && parent === undefined) ? depth + 1 : depth;
 			// A branch head keeps its fork's guide running down its own branch while siblings follow it:
 			// whatever the filter hides, the rows under it show where they hang.
@@ -348,12 +422,17 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			}
 			pushSiblings(node.children, childDepth, node.entry.id, below);
 		}
-		return { rows: out, forks };
+		return out;
 	};
 	const everyNode = (): boolean => true;
-	const { rows } = layout(everyNode, everyNode);
+	const rows = layout(everyNode, everyNode);
 	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
 	const branches = branchRows(props.roots, nodeById, leafId);
+	/** The Tern graph's rows with their names as plain text (the terminal's Branches tab keeps them as they are). */
+	const graphRows: ConversationRow[] = branches.map(row => {
+		const facts = row.branch!;
+		return { ...facts, label: plainLine(facts.label), ...(facts.detail ? { detail: plainLine(facts.detail) } : {}) };
+	});
 	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
 	/** `node`'s children as rendered (the branch holding the current leaf first). */
 	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
@@ -378,6 +457,12 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const labels = signal(new Map(rows.filter(row => row.node.label).map(row => [row.node.entry.id, row.node.label!])));
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
+	/** The listed path: the branch each fork takes, by fork key; a fork absent here takes its default. */
+	const choice = signal<ReadonlyMap<string, string>>(new Map());
+	/** Tool groups opened or closed by hand; a group absent here is closed. */
+	const toggled = signal<ReadonlyMap<string, boolean>>(new Map());
+	/** Each tool group's first entry, by group id, so a selected group resolves to an entry once it stops showing. */
+	const groupHead = new Map<string, string>();
 
 	const passes = (row: Row): boolean => {
 		const node = row.node;
@@ -415,7 +500,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const text = `${row.branch!.label} ${row.branch!.detail ?? ""} ${labels().get(row.node.entry.id) ?? ""}`;
 		return tokens.every(token => fuzzyMatch(token, text.toLowerCase()).matches);
 	};
-	/** The entry list as filtered: rows that pass, laid out over the branches that still show anything. */
+	/**
+	 * The entry list as filtered: rows that pass (`shown`), laid out over the branches that still show anything
+	 * (`live`).
+	 */
 	const entryLayout = computed(() => {
 		const shown = new Set<string>();
 		const live = new Set<string>();
@@ -425,26 +513,187 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			if (passes(rows[at]!)) shown.add(node.entry.id);
 			if (shown.has(node.entry.id) || node.children.some(child => live.has(child.entry.id))) live.add(node.entry.id);
 		}
-		return layout(
-			node => live.has(node.entry.id),
-			node => shown.has(node.entry.id),
-		);
+		return {
+			rows: layout(
+				node => live.has(node.entry.id),
+				node => shown.has(node.entry.id),
+			),
+			shown,
+			live,
+		};
 	});
-	const visible = computed(() => (filter() === "branches" ? branches.filter(passesBranch) : entryLayout().rows));
+	/**
+	 * The entry list: one path from a root to a leaf over the live branches. Each fork takes its chosen branch,
+	 * else the one holding the current leaf, else its newest; the fork rides on the first shown row of the branch
+	 * it takes. Two forks before any shown row keep only the nearer one (the graph still reaches the other).
+	 * Two or more consecutive tool calls fold into a group row (`groupOf` maps each folded entry to it). A tool
+	 * call's fork moves on to the next message row (the last row, when the path ends in tool calls), unless that row
+	 * heads a fork of its own or another tool fork comes first: then it stays on the row it parts on (a closed
+	 * group's row). A group with several forks carries only its last; the others stay on their own rows while it is
+	 * open, and its row takes the first while it is closed (the rest show once it opens).
+	 */
+	const versionPath = computed(() => {
+		const { shown, live } = entryLayout();
+		const chosen = choice();
+		const path: { node: TreeSelectorNode; fork?: Fork }[] = [];
+		let pending: Fork | undefined;
+		let parent: TreeSelectorNode | undefined;
+		let siblings = props.roots.filter(node => live.has(node.entry.id));
+		while (siblings.length > 0) {
+			const key = parent?.entry.id ?? "";
+			const picked = chosen.get(key);
+			let index = siblings.findIndex(node => node.entry.id === picked);
+			if (index < 0) index = siblings.findIndex(node => activePath.has(node.entry.id));
+			if (index < 0) index = siblings.length - 1;
+			const node = siblings[index]!;
+			if (siblings.length > 1) pending = { key, siblings, index };
+			if (shown.has(node.entry.id)) {
+				path.push(pending ? { node, fork: pending } : { node });
+				pending = undefined;
+			}
+			parent = node;
+			siblings = node.children.filter(child => live.has(child.entry.id));
+		}
+		const opened = toggled();
+		const out: Row[] = [];
+		const forkAt = new Map<string, Fork>();
+		const groupOf = new Map<string, string>();
+		/** A tool row's fork on its way to the next message row, with the row it parts on. */
+		let carried: { fork: Fork; from: string } | undefined;
+		/** Put `fork` on row `id` unless that row heads one already. */
+		const settle = (id: string, fork: Fork): void => {
+			if (!forkAt.has(id)) forkAt.set(id, fork);
+		};
+		const carry = (fork: Fork | undefined, from: string): void => {
+			if (!fork) return;
+			if (carried) settle(carried.from, carried.fork);
+			carried = { fork, from };
+		};
+		const row = (node: TreeSelectorNode, depth: number, group?: ToolGroup): Row => ({
+			node,
+			depth,
+			parent: undefined,
+			siblings: 1,
+			lastSibling: true,
+			guides: [],
+			...(group ? { group } : {}),
+		});
+		for (let at = 0; at < path.length;) {
+			let end = at;
+			while (end < path.length && isToolEntry(path[end]!.node.entry)) end++;
+			if (end - at < 2) {
+				const { node, fork } = path[at]!;
+				out.push(row(node, 0));
+				if (end > at) carry(fork, node.entry.id);
+				else if (fork) {
+					if (carried) settle(carried.from, carried.fork);
+					forkAt.set(node.entry.id, fork);
+					carried = undefined;
+				} else if (carried) {
+					forkAt.set(node.entry.id, carried.fork);
+					carried = undefined;
+				}
+				at = Math.max(end, at + 1);
+				continue;
+			}
+			const run = path.slice(at, end);
+			const id = `tools:${run[0]!.node.entry.id}`;
+			groupHead.set(id, run[0]!.node.entry.id);
+			const open = opened.get(id) === true;
+			const group: ToolGroup = { id, nodes: run.map(step => step.node), open };
+			out.push(row(run[0]!.node, 0, group));
+			const forks = run.filter(step => step.fork);
+			const lastFork = forks.pop();
+			if (open) for (const step of forks) settle(step.node.entry.id, step.fork!);
+			else if (forks[0]) settle(id, forks[0].fork!);
+			if (lastFork) carry(lastFork.fork, open ? lastFork.node.entry.id : id);
+			if (open) for (const { node } of run) out.push(row(node, 1));
+			else for (const step of run) groupOf.set(step.node.entry.id, id);
+			at = end;
+		}
+		const last = out.at(-1);
+		if (carried && last) settle(rowId(last), carried.fork);
+		return { rows: out, forkAt, groupOf };
+	});
+	const gistCache = new Map<TreeSelectorNode, string>();
+	/**
+	 * A branch as its version chip and its fork badge's tooltip read: its prompt, then the first reply under it
+	 * (the branches sharing a fork often open on the same prompt). The walk follows the branch the path would.
+	 */
+	const versionGist = (node: TreeSelectorNode): string => {
+		let gist = gistCache.get(node);
+		if (gist !== undefined) return gist;
+		const texts: string[] = [];
+		let at: TreeSelectorNode | undefined = node;
+		for (let steps = 0; at && texts.length < 2 && steps < 64; steps++) {
+			const message = messageOf(at.entry);
+			const prompt = texts.length === 0 && message?.role === "user";
+			if (prompt || message?.role === "assistant") {
+				const text = plainLine(joinTextContent(message!.content, SEARCH_TEXT_LIMIT));
+				if (text) texts.push(text);
+			}
+			at = at.children.find(child => activePath.has(child.entry.id)) ?? at.children.at(-1);
+		}
+		gist = truncateToWidth(rowText(texts.join(" → ")), GIST_WIDTH);
+		gistCache.set(node, gist);
+		return gist;
+	};
+	/** Entry tabs list the path; a search lists every match, across branches. */
+	const pathMode = (): boolean => filter() !== "branches" && search().text.trim() === "";
+	const visible = computed(() =>
+		filter() === "branches" ? branches.filter(passesBranch) : pathMode() ? versionPath().rows : entryLayout().rows,
+	);
+	/** Point every fork above `id` at the branch holding it, so the path runs through it. */
+	const reveal = (id: string | null): void => {
+		if (!id) return;
+		const next = new Map(choice());
+		let child = id;
+		for (let parent = parentOf.get(child); parent !== undefined; parent = parentOf.get(child)) {
+			const siblings = parent === null ? props.roots.length : (nodeById.get(parent)?.children.length ?? 0);
+			if (siblings > 1) next.set(parent ?? "", child);
+			if (parent === null) break;
+			child = parent;
+		}
+		choice.set(next);
+	};
 
 	/** The nearest visible row for `id`: itself, else its closest visible ancestor, else the first row. */
 	const nearestVisible = (id: string | null): string | null => {
-		const shown = new Set(visible().map(row => row.node.entry.id));
-		for (let at: string | null | undefined = id; at; at = parentOf.get(at)) if (shown.has(at)) return at;
-		return visible()[0]?.node.entry.id ?? null;
+		const shown = new Set(visible().map(rowId));
+		if (id && shown.has(id)) return id;
+		// A closed tool group stands for the entries folded into it.
+		const folded = pathMode() ? versionPath().groupOf : undefined;
+		for (let at: string | null | undefined = id && entryOf(id); at; at = parentOf.get(at)) {
+			if (shown.has(at)) return at;
+			const group = folded?.get(at);
+			if (group) return group;
+		}
+		const first = visible()[0];
+		return first ? rowId(first) : null;
 	};
+	/** The entry `id` stands on: a tool group's first, else `id` itself. */
+	const entryOf = (id: string): string => groupHead.get(id) ?? id;
+	/** The tool group showing with `id`, if `id` is one. */
+	const groupFor = (id: string | null): ToolGroup | undefined =>
+		id === null ? undefined : visible().find(row => row.group?.id === id)?.group;
+	/** Open or close a tool group; closing selects it. */
+	const toggleGroup = (group: ToolGroup, open: boolean): void => {
+		if (group.open === open) return;
+		batch(() => {
+			toggled.set(new Map(toggled()).set(group.id, open));
+			if (!open) anchor.set(group.id);
+		});
+	};
+	/** The open tool group the row `id` sits in. */
+	const openGroupHolding = (id: string): ToolGroup | undefined =>
+		visible().find(row => row.group?.open && row.group.nodes.some(node => node.entry.id === id))?.group;
 	/** The selection the user made; shown as its nearest visible row. */
 	const anchor = signal<string | null>(leafId ?? rows.at(-1)?.node.entry.id ?? null);
 	const selected = computed(() => nearestVisible(anchor()));
-	const index = (): number => visible().findIndex(row => row.node.entry.id === selected());
+	const index = (): number => visible().findIndex(row => rowId(row) === selected());
 	const selectAt = (at: number): void => {
 		const row = visible()[at];
-		if (row) anchor.set(row.node.entry.id);
+		if (row) anchor.set(rowId(row));
 	};
 	const move = (delta: number, wrap: boolean): void => {
 		const total = visible().length;
@@ -457,12 +706,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const moveTurn = (direction: -1 | 1): void => {
 		const shown = visible();
 		for (let at = index() + direction; at >= 0 && at < shown.length; at += direction) {
+			if (shown[at]!.group) continue;
 			const role = messageOf(shown[at]!.node.entry)?.role;
 			if (role === "user" || role === "assistant") return selectAt(at);
 		}
 	};
 	/** Re-anchor on what shows after a filter or search change (an empty result keeps the anchor). */
 	const settle = (): void => {
+		const at = anchor();
+		if (at) reveal(entryOf(at));
 		if (visible().length > 0) anchor.set(nearestVisible(anchor()));
 	};
 	// Each entry's graph row: the first row (top to bottom) at or under it. A split precedes its branches, so the
@@ -482,7 +734,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const setFilter = (mode: TreeFilterMode): void => {
 		batch(() => {
 			// Into the graph, the selected entry's branch row takes the selection; back out, that row's entry keeps it.
-			if (mode === "branches" && filter() !== "branches") anchor.set(rowOf(anchor()) ?? anchor());
+			const at = anchor();
+			if (mode === "branches" && filter() !== "branches" && at) anchor.set(rowOf(entryOf(at)) ?? at);
 			if (mode !== "branches") entryFilter = mode;
 			filter.set(mode);
 		});
@@ -496,6 +749,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	const confirm = (summarize: boolean): void => {
 		const id = selected();
+		// A tool group switches nowhere: Enter opens or closes it.
+		const group = groupFor(id);
+		if (group) return toggleGroup(group, !group.open);
 		if (id) props.onSelect(id, { summarize });
 	};
 	const escape = (): void => {
@@ -504,7 +760,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	const editLabel = (): void => {
 		const id = selected();
-		if (!id) return;
+		if (!id || groupFor(id)) return;
 		const current = labels().get(id) ?? "";
 		labelEditor.set({ entryId: id, line: { text: current, cursor: current.length } });
 	};
@@ -582,6 +838,12 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const moveBranch = (direction: -1 | 1): void => {
 		// The Branches tab lists only branches: the next one is the next row.
 		if (filter() === "branches") return move(direction, true);
+		// The path shows one branch per fork: the nearest fork at or above the selection switches instead.
+		if (pathMode()) {
+			const fork = forkAbove();
+			if (fork) takeVersion(fork, fork.index + direction);
+			return;
+		}
 		const id = selected();
 		if (!id) return;
 		const { targets, indexByHead } = branchTargets();
@@ -591,6 +853,24 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const next =
 			at < 0 ? (direction > 0 ? 0 : targets.length - 1) : (at + direction + targets.length) % targets.length;
 		anchor.set(targets[next]!);
+	};
+	/** The fork on the nearest row at or above the selection that heads one. */
+	const forkAbove = (): Fork | undefined => {
+		if (!pathMode()) return undefined;
+		const { forkAt } = versionPath();
+		const shown = visible();
+		for (let at = index(); at >= 0; at--) {
+			const fork = forkAt.get(rowId(shown[at]!));
+			if (fork) return fork;
+		}
+		return undefined;
+	};
+	/** Take `fork`'s branch number `at` (none past either end: Left/Right don't wrap) and select its head row. */
+	const takeVersion = (fork: Fork, at: number): void => {
+		const head = fork.siblings[at];
+		if (!head || at === fork.index) return;
+		choice.set(new Map(choice()).set(fork.key, head.entry.id));
+		for (const [id, forked] of versionPath().forkAt) if (forked.key === fork.key) return anchor.set(id);
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
@@ -641,13 +921,35 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				selectAt(visible().length - 1);
 				return true;
 			case "pageUp":
-			case "left":
 				move(-maxVisible, false);
 				return true;
 			case "pageDown":
-			case "right":
 				move(maxVisible, false);
 				return true;
+			case "left":
+			case "right": {
+				// On a row heading a fork of the path, Left/Right switch the branch (on a tool group's row or a call
+				// in an open one too: Enter opens and closes the group). Otherwise Right opens a closed tool group and
+				// Left closes the group the selection is on or in; elsewhere they page.
+				const at = selected() ?? "";
+				const fork = pathMode() ? versionPath().forkAt.get(at) : undefined;
+				if (fork) {
+					takeVersion(fork, fork.index + (id === "left" ? -1 : 1));
+					return true;
+				}
+				const group = groupFor(at);
+				if (group && id === "right") {
+					if (!group.open) toggleGroup(group, true);
+					return true;
+				}
+				const holder = id === "left" ? (group?.open ? group : openGroupHolding(at)) : undefined;
+				if (holder) {
+					toggleGroup(holder, false);
+					return true;
+				}
+				move(id === "left" ? -maxVisible : maxVisible, false);
+				return true;
+			}
 			case "shift+enter":
 				confirm(true);
 				return true;
@@ -685,9 +987,20 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 
 	const entryItems = (): TspPickerItem[] => {
-		const { rows: shown, forks } = entryLayout();
-		const depthOf = new Map(shown.map(row => [row.node.entry.id, row.depth]));
-		return rows.map(row => {
+		// Tern lists a path or flat search matches: no nesting beyond open tool groups, an `n/m` counter marks where
+		// branches part (the row's tooltip lists them). A user message leads with a person icon and reads in the
+		// accent, an assistant's with omp's mark: Tern draws icons in a fixed slot, so the text lines up whatever the
+		// font.
+		const path = pathMode() ? versionPath() : undefined;
+		const forkAt = path?.forkAt;
+		const nested = new Set<string>();
+		const groups: TspPickerItem[] = [];
+		for (const row of path?.rows ?? []) {
+			if (!row.group) continue;
+			if (row.group.open) for (const node of row.group.nodes) nested.add(node.entry.id);
+			groups.push(groupItem(row.group, forkAt?.get(row.group.id)));
+		}
+		const items = rows.map(row => {
 			const entry = row.node.entry;
 			const message = messageOf(entry);
 			let kind: TspPickerItem["node"] = "marker";
@@ -698,19 +1011,72 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			else if (message?.role === "bashExecution") [kind, role] = ["tool", "omp.tool.bash"];
 			else if (message?.role === "pythonExecution") [kind, role] = ["tool", "omp.tool.eval"];
 			const label = labels().get(entry.id);
+			const fork = forkAt?.get(entry.id);
+			const parts = partsOf(entry, true);
+			const icon = kind === "user" ? "user" : kind === "assistant" ? "app-omp" : undefined;
+			const text = parts.map(partSpan);
 			return {
 				id: entry.id,
-				label: partsOf(entry).map(partSpan),
-				depth: depthOf.get(entry.id) ?? row.depth,
+				label: fork ? [...forkLead(fork, false), ...text] : text,
+				...(fork ? { title: forkTitle(fork) } : {}),
+				depth: nested.has(entry.id) ? 1 : 0,
 				node: kind,
+				...(icon ? { icon } : {}),
 				...(role ? { role } : {}),
-				...(forks.has(entry.id) ? { open: true } : {}),
 				...(label ? { badges: [{ text: rowText(label), tone: "warning" as const }] } : {}),
-				...(activePath.has(entry.id) ? { dot: "accent" as const } : {}),
 			};
 		});
+		return groups.length > 0 ? [...items, ...groups] : items;
 	};
-	const items = computed<TspPickerItem[]>(() =>
+	/**
+	 * A fork's place as its row's lead spans, `[2/3]` in tabular figures (`mono`; `num` would recolor it) then a gap:
+	 * the branch's number bold in the accent, the brackets and the count gray. Before the text, since Tern cuts a long
+	 * label at its end and drops the badges after it. All bold on the selected row (`lit`).
+	 */
+	const forkLead = (fork: Fork, lit: boolean): TspSpan[] => {
+		const bold = lit ? " strong" : "";
+		return [
+			{ t: "[", s: `muted mono${bold}` },
+			{ t: `${fork.index + 1}`, s: "accent mono strong" },
+			{ t: `/${fork.siblings.length}]`, s: `muted mono${bold}` },
+			LEAD_GAP,
+		];
+	};
+	/** A fork row's tooltip: each branch by its gist. */
+	const forkTitle = (fork: Fork): string =>
+		fork.siblings.map((node, at) => `${at + 1}. ${versionGist(node)}`).join("\n");
+	/** A tool group's name as its tool calls run: `read ×2 · bash`. */
+	const toolTally = (group: ToolGroup): string => {
+		const counts = new Map<string, number>();
+		for (const { entry } of group.nodes) {
+			const message = messageOf(entry)!;
+			const name =
+				message.role === "bashExecution"
+					? "bash"
+					: message.role === "pythonExecution"
+						? "eval"
+						: ((message.toolCallId ? toolCalls.get(message.toolCallId)?.name : undefined) ??
+							message.toolName ??
+							"tool");
+			counts.set(name, (counts.get(name) ?? 0) + 1);
+		}
+		return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(" · ");
+	};
+	/** A tool group's row: a disclosure chevron, the call count and, dimmer, the tools it ran. */
+	const groupItem = (group: ToolGroup, fork: Fork | undefined): TspPickerItem => ({
+		id: group.id,
+		label: [
+			...(fork ? forkLead(fork, false) : []),
+			{ t: `${group.nodes.length} tool calls`, s: "muted" },
+			{ t: rowText(`  ·  ${toolTally(group)}`), s: "dim" },
+		],
+		...(fork ? { title: forkTitle(fork) } : {}),
+		depth: 0,
+		node: "tool",
+		icon: "wrench",
+		open: group.open,
+	});
+	const baseItems = computed<TspPickerItem[]>(() =>
 		filter() === "branches"
 			? branches.map(row => {
 					const facts = row.branch!;
@@ -730,6 +1096,43 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				})
 			: entryItems(),
 	);
+	const itemIndex = new Map(rows.map((row, at) => [row.node.entry.id, at]));
+	/**
+	 * The items with the selected row's fork lead in the accent (it is what Left/Right switch). Patched apart from
+	 * `baseItems` so a move rebuilds one item, not the list.
+	 */
+	const items = computed<TspPickerItem[]>(() => {
+		const base = baseItems();
+		const id = selected();
+		const fork = id && pathMode() ? versionPath().forkAt.get(id) : undefined;
+		if (!fork) return base;
+		// Tool groups follow the entries' items.
+		const at = itemIndex.get(id!) ?? base.findIndex(item => item.id === id);
+		const text = (base[at]!.label as TspSpan[]).slice(forkLead(fork, false).length);
+		const patched = base.slice();
+		patched[at] = { ...base[at]!, label: [...forkLead(fork, true), ...text] };
+		return patched;
+	});
+	/**
+	 * Tern: the branches of the fork on the selected row as clickable chips (`action strip`); the shown one is on.
+	 */
+	const versionStrip = (): { label: TspText; items: { id: string; label: TspText; on?: boolean }[] } | null => {
+		const fork = labelEditor() ? undefined : selectedFork();
+		if (!fork) return null;
+		return {
+			label: [{ t: "Branches", s: "muted" }],
+			items: fork.siblings.map((node, at) => ({
+				id: node.entry.id,
+				label: `${at + 1} · ${versionGist(node)}`,
+				...(at === fork.index ? { on: true } : {}),
+			})),
+		};
+	};
+	/** Tern: the fork on the selected row. */
+	const selectedFork = (): Fork | undefined => {
+		const id = selected();
+		return id && pathMode() ? versionPath().forkAt.get(id) : undefined;
+	};
 	const empty = (): TspText => {
 		if (rows.length === 0) return [{ t: "No entries found", s: "muted" }];
 		const query = search().text;
@@ -769,6 +1172,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				if (mode && mode !== filter()) setFilter(mode);
 				return;
 			}
+			case "strip": {
+				const fork = selectedFork();
+				if (fork)
+					takeVersion(
+						fork,
+						fork.siblings.findIndex(node => node.entry.id === value),
+					);
+				return;
+			}
 			case "switch":
 				return confirm(false);
 			case "summarize":
@@ -786,17 +1198,21 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	};
 	const term = (): TreeLookTerm => {
 		const shown = visible();
+		const forkAt = pathMode() ? versionPath().forkAt : undefined;
 		const lookRows: TreeLookRow[] = shown.map(row => {
-			const id = row.node.entry.id;
+			const id = rowId(row);
 			const facts = row.branch;
+			const fork = forkAt?.get(id);
+			const group = row.group;
 			return {
 				id,
 				depth: row.depth,
 				branch: row.siblings > 1,
 				last: row.lastSibling,
 				guides: row.guides,
-				active: activePath.has(id),
+				active: group ? group.nodes.some(node => activePath.has(node.entry.id)) : activePath.has(id),
 				label: labels().get(id),
+				...(fork ? { fork: { at: fork.index + 1, of: fork.siblings.length } } : {}),
 				...(facts
 					? {
 							graph: { cells: facts.shape.cells, split: facts.kind === "split" },
@@ -805,7 +1221,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 								...(facts.detail ? [{ t: rowText(` · ${facts.detail}`), s: "dim" }] : []),
 							],
 						}
-					: { parts: partsOf(row.node.entry) }),
+					: group
+						? {
+								open: group.open,
+								parts: [
+									{ t: `${group.nodes.length} tool calls`, s: "muted" },
+									{ t: rowText(`  ·  ${toolTally(group)}`), s: "dim" },
+								],
+							}
+						: { parts: partsOf(row.node.entry) }),
 			};
 		});
 		const editor = labelEditor();
@@ -837,20 +1261,21 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				tabs={FILTER_TABS}
 				tab={filter}
 				items={items}
-				order={() => visible().map(row => row.node.entry.id)}
+				order={() => visible().map(rowId)}
 				selected={selected}
 				current={leafId === null ? [] : [leafId]}
 				total={rows.length}
 				empty={empty}
 				focus={() => (labelEditor() ? "preview" : "list")}
 				actions={actions}
+				strip={versionStrip}
 				term={term}
 				onKey={onKey}
 				onSelect={id => {
-					if (!labelEditor() && visible().some(row => row.node.entry.id === id)) anchor.set(id);
+					if (!labelEditor() && visible().some(row => rowId(row) === id)) anchor.set(id);
 				}}
 				onActivate={id => {
-					if (labelEditor() || !visible().some(row => row.node.entry.id === id)) return;
+					if (labelEditor() || !visible().some(row => rowId(row) === id)) return;
 					anchor.set(id);
 					confirm(false);
 				}}
@@ -870,11 +1295,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		if (branches.length === 0 || !conversationGraphShown()) return null;
 		return (
 			<ConversationGraph
-				rows={() => branches.map(row => row.branch!)}
+				rows={() => graphRows}
 				currentLeaf={leafId ?? undefined}
-				selected={() => rowOf(selected())}
+				selected={() => {
+					const id = selected();
+					return rowOf(id && entryOf(id));
+				}}
 				onPick={(id, activate) => {
 					if (labelEditor()) return;
+					reveal(id);
 					anchor.set(id);
 					// The row's own entry, even where the tab's filter hides it.
 					if (activate) props.onSelect(id, { summarize: false });
@@ -893,6 +1322,12 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				<input text={editor.line.text} cursor={editor.line.cursor} prompt="> " sendable={false} />,
 			];
 		const id = selected();
+		const group = groupFor(id);
+		if (group)
+			return [
+				<text text={`${group.nodes.length} tool calls`} role="omp.picker.title" />,
+				...group.nodes.map(node => <text spans={partsOf(node.entry, true).map(partSpan)} />),
+			];
 		const row = rows.find(r => r.node.entry.id === id);
 		if (!row) return null;
 		const entry = row.node.entry;

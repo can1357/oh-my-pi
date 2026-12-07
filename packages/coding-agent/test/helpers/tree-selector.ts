@@ -28,10 +28,15 @@ export function mountTreeSelector(
 	);
 }
 
-/** The tree picker's plain screen over `props`, joined by newlines. */
-export function renderTreeSelector(props: TreeSelectorTestProps, size?: { columns?: number; rows?: number }): string {
+/** The tree picker's plain screen over `props` (with `query` typed into its search), joined by newlines. */
+export function renderTreeSelector(
+	props: TreeSelectorTestProps,
+	size?: { columns?: number; rows?: number },
+	query?: string,
+): string {
 	const term = mountTreeSelector(props, size);
 	try {
+		if (query) term.type(query);
 		return term.screen().join("\n");
 	} finally {
 		term.dispose();
@@ -41,10 +46,14 @@ export function renderTreeSelector(props: TreeSelectorTestProps, size?: { column
 /**
  * The tree's list rows as plain text, without the sheet's frame, header and
  * blank rows: what follows the cursor column (`› `), so a row reads
- * `  ├─ • user: text`.
+ * `  ├─ • user: text`. Entry tabs list one path; a `query` lists its matches as the nested tree.
  */
-export function treeListRows(props: TreeSelectorTestProps, size?: { columns?: number; rows?: number }): string[] {
-	const screen = renderTreeSelector(props, size).split("\n");
+export function treeListRows(
+	props: TreeSelectorTestProps,
+	size?: { columns?: number; rows?: number },
+	query?: string,
+): string[] {
+	const screen = renderTreeSelector(props, size, query).split("\n");
 	const start = screen.findIndex(row => row.startsWith("├"));
 	const end = screen.findIndex((row, index) => index > start && row.startsWith("╰"));
 	return screen

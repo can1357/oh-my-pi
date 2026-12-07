@@ -196,9 +196,9 @@ describe("selector navigation keybindings", () => {
 		expect(mountTree(roots, "first-user").press(ALT_DOWN, ALT_UP)).toEqual(["tool-result", "first-user"]);
 	});
 
-	it("uses rendered tree order for Home and End across branches", () => {
+	it("jumps Home and End along the listed path, the other branch off it", () => {
 		const roots = [node("root", [node("active-branch"), node("inactive-branch")])];
-		expect(mountTree(roots, "active-branch").press(END, HOME)).toEqual(["inactive-branch", "root"]);
+		expect(mountTree(roots, "active-branch").press(END, HOME)).toEqual(["active-branch", "root"]);
 	});
 
 	it("leaves branch navigation unbound by default and follows configured bindings", () => {
@@ -227,14 +227,14 @@ describe("selector navigation keybindings", () => {
 			["promoted-message", "active-branch"],
 		],
 		[
-			"wraps Shift+Left past a branch head that is itself a fork",
+			"switches the nearest fork above without wrapping past its ends",
 			[node("root", [node("a", [node("a1"), node("a2")]), node("b")])],
 			"a1",
-			Array(5).fill(SHIFT_LEFT),
-			["a", "b", "a2", "a1", "a"],
+			[SHIFT_LEFT, SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_LEFT],
+			["a1", "a2", "a2", "a1"],
 		],
 		[
-			"continues across nested fork depths",
+			"reaches an outer fork from the row heading it",
 			[
 				node("root", [
 					node("outer-active", [node("inner-active", [node("inner-leaf")]), node("inner-sibling")]),
@@ -242,8 +242,8 @@ describe("selector navigation keybindings", () => {
 				]),
 			],
 			"inner-leaf",
-			[SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_LEFT],
-			["inner-sibling", "outer-sibling", "inner-sibling"],
+			[SHIFT_RIGHT, "\x1b[A", SHIFT_RIGHT, SHIFT_LEFT],
+			["inner-sibling", "outer-active", "outer-sibling", "outer-active"],
 		],
 	])("branch navigation %s", (_name, roots, leaf, keys, expected) => {
 		setKeybindings(BRANCH_KEYBINDINGS);

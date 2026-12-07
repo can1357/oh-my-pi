@@ -124,9 +124,9 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			// The prompt sits above its reply, the last entry listed.
-			term.press("end");
+			// Right on the fork's row takes the other branch, selecting its prompt.
 			term.press("up");
+			term.press("right");
 			term.press("alt+b");
 			term.press("enter");
 			// A regression loses the row under the usage record and selects another branch.
@@ -184,9 +184,12 @@ describe("/tree Branches tab", () => {
 			{ columns: 120, rows: 40 },
 		);
 		try {
-			// The last entry listed is `table-driven`'s prompt; in the graph its branch's end takes the selection.
-			term.press("end");
-			term.press("up");
+			// Right on the first fork's row takes `table-driven`, selecting its prompt; in the graph its branch's end
+			// takes the selection.
+			term.press("home");
+			term.press("down");
+			term.press("down");
+			term.press("right");
 			term.press("alt+b");
 			term.press("enter");
 			// Back out, the list keeps its filter (`no-tools`) and the graph row's entry stays selected.

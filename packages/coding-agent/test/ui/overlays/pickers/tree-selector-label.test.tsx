@@ -1,11 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/** A tree row's text as Tern is sent it: one line, each line break of the entry a space (a blank line: two). */
+/** A tree row's text as Tern is sent it: one plain line, markdown markers, controls and line breaks gone. */
 import { expect, test } from "bun:test";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { mountOverlay } from "../../../helpers/overlay-terminal";
 
-test("a tree row keeps the entry's blank line as two spaces and expands its tabs", () => {
+test("a tree row reads as one plain line: heading marks, controls and line breaks go", () => {
 	const root: TreeSelectorNode = {
 		entry: {
 			type: "message",
@@ -31,7 +31,7 @@ test("a tree row keeps the entry's blank line as two spaces and expands its tabs
 		const items = (term.surface.focused()!.props() as { items: readonly TspPickerItem[] }).items;
 		const label = items[0]!.label;
 		const text = typeof label === "string" ? label : label.map(span => span.t).join("");
-		expect(text).toEndWith("# Parity answer  A paragraph  next");
+		expect(text).toBe("Parity answer A paragraph next");
 	} finally {
 		term.dispose();
 	}

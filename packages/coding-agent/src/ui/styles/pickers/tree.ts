@@ -42,6 +42,10 @@ export type TreeLookRow = {
 	readonly guides: readonly boolean[];
 	readonly active: boolean;
 	readonly label?: string;
+	/** The row heads a fork of the listed path: its branch's number `at` of `of`, drawn `[at/of]`. */
+	readonly fork?: { readonly at: number; readonly of: number };
+	/** A tool group's row: whether its calls are listed under it (a disclosure chevron). */
+	readonly open?: boolean;
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
 	/** A Branches-tab row: its lanes of the conversation's graph, drawn in place of the guides (a split hollow). */
 	readonly graph?: { readonly cells: readonly SessionGraphCell[]; readonly split: boolean };
@@ -78,7 +82,8 @@ function help(theme: Theme): string {
 		`${bindingGlyph("tui.select.confirm", "enter", theme)}: switch.`,
 		`${keyLabels(theme, ["alt+up", "alt+down"])}: previous/next turn.`,
 		...(branchKeys ? [`${branchKeys}: previous/next branch.`] : []),
-		`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)} (${keyLabels(theme, ["left", "right"])}): page.`,
+		`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)}: page.`,
+		`${keyLabels(theme, ["left", "right"])}: branch on a [n/m] row, close/open tool calls, else page.`,
 		`${keyLabels(theme, ["home", "end"])}: first/last item.`,
 		`${keyLabel(theme, "shift+enter")}: summarize & switch.`,
 		`${keyLabel(theme, "shift+l")}: label.`,
@@ -160,6 +165,10 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			const selected = row.id === props.selected;
 			// A Branches row marks the current branch on its node instead.
 			let marks = row.active && !row.graph ? theme.style("accent", `${theme.symbols.symbol("md.bullet")} `) : "";
+			if (row.open !== undefined)
+				marks += theme.style("muted", `${theme.symbols.symbol(row.open ? "nav.collapse" : "nav.expand")} `);
+			if (row.fork)
+				marks += `${theme.style("muted", "[")}${theme.style("accent strong", `${row.fork.at}`)}${theme.style("muted", `/${row.fork.of}]`)} `;
 			if (row.label) marks += theme.style("warning", `[${row.label}] `);
 			let text = "";
 			for (const part of row.parts) {

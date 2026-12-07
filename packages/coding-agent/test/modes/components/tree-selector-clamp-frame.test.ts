@@ -6,7 +6,10 @@ import { messageNode } from "../../helpers/ucodingagen12";
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-/** The list rows of a spine of 25 interrupted turns, each fork abandoning an assistant reply. */
+/**
+ * The list rows of a spine of 25 interrupted turns, each fork abandoning an assistant reply: searched, since a search
+ * lists the nested tree (`s` matches every message, by its role).
+ */
 function forkedSpineRows(): string[] {
 	const root = messageNode("user", "root question");
 	let cursor = root;
@@ -14,7 +17,7 @@ function forkedSpineRows(): string[] {
 		messageNode("assistant", `abandoned ${fork}`, cursor);
 		cursor = messageNode("user", `follow-up ${fork}`, cursor);
 	}
-	return treeListRows({ roots: [root], currentLeafId: cursor.entry.id }, { columns: 120, rows: 200 });
+	return treeListRows({ roots: [root], currentLeafId: cursor.entry.id }, { columns: 120, rows: 200 }, "s");
 }
 
 describe("clamped rows share one horizontal frame", () => {

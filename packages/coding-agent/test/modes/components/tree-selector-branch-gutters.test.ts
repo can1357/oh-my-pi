@@ -7,8 +7,9 @@ import { messageChain, messageNode, rowWith, treeNode } from "../../helpers/ucod
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
+/** A search lists its matches as the nested tree; `s` matches every message, by its role. */
 const rows = (roots: SessionTreeNode[], leaf: SessionTreeNode) =>
-	treeListRows({ roots, currentLeafId: leaf.entry.id }, { columns: 120, rows: 60 });
+	treeListRows({ roots, currentLeafId: leaf.entry.id }, { columns: 120, rows: 60 }, "s");
 
 /** `original → resp` forking into two user heads; the second is the active branch (renders first). */
 function forked() {

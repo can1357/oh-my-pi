@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import type { SessionMessageEntry } from "../../../../src/session/session-entries";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
+import { treeListRows } from "../../../helpers/tree-selector";
+import { messageNode, treeNode } from "../../../helpers/ucodingagen12";
 import { pickerSuite } from "./harness";
 
 function userNode(id: string, parentId: string | null, text: string, timestamp: number): TreeSelectorNode {
@@ -47,11 +49,35 @@ const tree = (roots: TreeSelectorNode[], leaf: string) => () => (
 	<TreeSelector roots={roots} currentLeafId={leaf} terminalHeight={30} onSelect={noop} onCancel={noop} />
 );
 
-test("the ASCII tree paints fork guides and active-path bullets", () => {
+test("the ASCII path paints the fork's counter and active-path bullets, the other branch off the list", () => {
 	const { roots, leaf } = build();
 	const rows = withPainted(tree(roots, leaf), paint => paint(120), { ascii: true });
-	expect(rows.find(row => row.includes("branch one"))).toContain("'- [mark] user: branch one");
-	expect(rows.find(row => row.includes("branch two"))).toContain("|- * user: branch two");
+	expect(rows.some(row => row.includes("branch one"))).toBe(false);
+	expect(rows.find(row => row.includes("branch two"))).toContain("* [2/2] user: branch two");
+});
+
+test("the terminal folds a run of tool calls into one row, its fork counted on the row it parts on", () => {
+	const root = messageNode("user", "look around");
+	const reply = messageNode("assistant", "on it", root);
+	const tool = (toolName: string, parent: TreeSelectorNode) =>
+		treeNode(
+			{
+				type: "message",
+				message: { role: "toolResult", toolCallId: `call-${toolName}`, toolName, content: [], timestamp: 0 },
+			},
+			parent as never,
+		);
+	const read = tool("read", reply);
+	messageNode("user", "stop", reply);
+	const done = messageNode("assistant", "done", tool("bash", read));
+	const rows = treeListRows({ roots: [root], currentLeafId: done.entry.id }, { columns: 100, rows: 30 });
+	// Closed, with a chevron: the calls stay off the list, and the run's fork moves on to the next message.
+	expect(rows.map(row => row.trim())).toEqual([
+		"• user: look around",
+		"• assistant: on it",
+		"• ▸ 2 tool calls  ·  read · bash",
+		"› • [1/2] assistant: done",
+	]);
 });
 
 test("a session thousands of entries deep opens on its newest entry", () => {
