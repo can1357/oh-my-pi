@@ -68,16 +68,21 @@ pub struct Backend {
 	pub kind:     Kind,
 	/// API key; only Jina can be used without one.
 	pub api_key:  Option<String>,
-	/// Service base URL; required for DeepSeek, including its `/v1` suffix.
+	/// Optional Firecrawl base URL override. DeepSeek requires its `/v1` API
+	/// root.
 	pub base_url: Option<String>,
 }
 
-fn base<'a>(backend: &'a Backend, default: &'a str) -> &'a str {
+fn configured_base(backend: &Backend) -> Option<&str> {
 	backend
 		.base_url
 		.as_deref()
 		.map(str::trim)
 		.filter(|s| !s.is_empty())
+}
+
+fn base<'a>(backend: &'a Backend, default: &'a str) -> &'a str {
+	configured_base(backend)
 		.unwrap_or(default)
 		.trim_end_matches('/')
 }
@@ -85,12 +90,7 @@ fn base<'a>(backend: &'a Backend, default: &'a str) -> &'a str {
 /// Firecrawl's `/scrape` endpoint under `base`: a configured base keeps an
 /// explicit `/v1` or `/v2` suffix and otherwise gets `/v2`.
 fn firecrawl_endpoint(backend: &Backend) -> Option<String> {
-	let configured = backend
-		.base_url
-		.as_deref()
-		.map(str::trim)
-		.filter(|s| !s.is_empty());
-	let Some(configured) = configured else {
+	let Some(configured) = configured_base(backend) else {
 		return Some(format!("{FIRECRAWL_DEFAULT_BASE}/scrape"));
 	};
 	let mut url = Url::parse(configured).ok()?;
@@ -152,7 +152,7 @@ fn key(backend: &Backend) -> Option<&str> {
 }
 
 /// The request asking `backend` to read `target`, or `None` when the backend
-/// lacks a key it needs or the target is not a plain http(s) URL.
+/// lacks required configuration or the target is not a plain http(s) URL.
 pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 	match backend.kind {
 		Kind::Jina if plain_target(target) => {
@@ -182,13 +182,20 @@ pub fn request(backend: &Backend, target: &Url) -> Option<Request> {
 			Retry::Transient,
 		)),
 		Kind::Parallel => parallel_request(backend, target, "Extract the main content"),
-		Kind::DeepSeek if plain_target(target) => Some(json_request(
-			format!("{}/tools/fetch", backend.base_url.as_deref()?),
-			vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
-			&json!({ "url": target.as_str() }),
-			// Like Jina and Parallel, continue to the next reader after a failure.
-			Retry::None,
-		)),
+		Kind::DeepSeek if plain_target(target) => {
+			let base = configured_base(backend)?.trim_end_matches('/');
+			if base.is_empty() {
+				return None;
+			}
+			Some(json_request(
+				format!("{base}/tools/fetch"),
+				vec![("Authorization".to_owned(), format!("Bearer {}", key(backend)?))],
+				&json!({ "url": target.as_str() }),
+				// Like Jina and Parallel, continue to the next reader after a
+				// failure.
+				Retry::None,
+			))
+		},
 		_ => None,
 	}
 }
@@ -355,7 +362,7 @@ mod tests {
 			})
 		);
 
-		let gateway = Some("https://gateway.test/proxy/v1");
+		let gateway = Some(" \thttps://gateway.test/proxy/v1/// \n");
 		let deepseek = backend(Kind::DeepSeek, Some("k"), gateway);
 		let fetch = request(&deepseek, &target).unwrap();
 		assert_eq!(fetch.url, "https://gateway.test/proxy/v1/tools/fetch");
@@ -365,6 +372,9 @@ mod tests {
 		let body: Value = serde_json::from_slice(fetch.body.as_deref().unwrap()).unwrap();
 		assert_eq!(body, json!({ "url": "https://x.test/post" }));
 		assert!(request(&backend(Kind::DeepSeek, None, gateway), &target).is_none());
+		for base in [None, Some(""), Some(" \t\n"), Some(" /// ")] {
+			assert!(request(&backend(Kind::DeepSeek, Some("k"), base), &target).is_none());
+		}
 
 		let credentialed = Url::parse("https://u:p@x.test/").unwrap();
 		assert!(request(&backend(Kind::Jina, None, None), &credentialed).is_none());

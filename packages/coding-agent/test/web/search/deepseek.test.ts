@@ -80,3 +80,26 @@ it("uses the official credential only for the default DeepSeek endpoint", async 
 		authStorage.close();
 	}
 });
+
+it.each([
+	["https://gateway.example.org", undefined, "Set DEEPSEEK_TOOLS_API_KEY"],
+	[undefined, "gateway-key", "Set DEEPSEEK_TOOLS_BASE_URL"],
+	["ftp://gateway.example.org", "gateway-key", "expected an HTTP or HTTPS URL"],
+	["https://user:secret@gateway.example.org", "gateway-key", "URL credentials are not allowed"],
+	["https://gateway.example.org/v1?tenant=example", "gateway-key", "query strings and fragments are not allowed"],
+	["https://gateway.example.org/v1#section", "gateway-key", "query strings and fragments are not allowed"],
+])("reports the gateway configuration error through web/deepseek (%s)", async (url, key, expected) => {
+	if (url !== undefined) process.env.DEEPSEEK_TOOLS_BASE_URL = url;
+	if (key !== undefined) process.env.DEEPSEEK_TOOLS_API_KEY = key;
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		authStorage.keys.setRuntime("deepseek", "official-key");
+		const result = await runSearchQuery(
+			{ query: "gateway query", model: "web/deepseek" },
+			{ authStorage, settings: Settings.isolated() },
+		);
+		expect(result.details.error).toContain(expected);
+	} finally {
+		authStorage.close();
+	}
+});

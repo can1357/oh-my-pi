@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added support for using DeepSeek Search and Fetch through a compatible gateway ([#22087](https://github.com/can1357/oh-my-pi/pull/22087) by [@DuckSoft](https://github.com/DuckSoft)).
+- Added `DEEPSEEK_TOOLS_BASE_URL` and `DEEPSEEK_TOOLS_API_KEY` for DeepSeek-compatible gateways and `providers.fetch: deepseek` for URL reads ([#22087](https://github.com/can1357/oh-my-pi/pull/22087) by [@DuckSoft](https://github.com/DuckSoft)).
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)

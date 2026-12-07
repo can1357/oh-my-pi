@@ -159,7 +159,8 @@ pub struct ReaderRemoteBackend {
 	pub kind:     String,
 	/// API key for the service.
 	pub api_key:  Option<String>,
-	/// Service base URL; required for DeepSeek, including its `/v1` suffix.
+	/// Optional Firecrawl base URL override. DeepSeek requires its `/v1` API
+	/// root.
 	pub base_url: Option<String>,
 }
 

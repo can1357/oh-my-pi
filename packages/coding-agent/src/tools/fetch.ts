@@ -210,7 +210,7 @@ function buildBinaryNotice(finalUrl: string, mime: string, byteLength?: number, 
 	return `[Binary content: ${mime || "application/octet-stream"}, ${size}${failure ? `; ${failure}` : ""}] ${finalUrl}`;
 }
 
-async function remoteReaderOptions(settings: Settings) {
+export async function remoteReaderOptions(settings: Settings) {
 	const storage = settings.getStorage();
 	const provider = cfgProvidersFetch.get(settings);
 	const remote: ReaderRemoteBackend[] = [];
@@ -223,17 +223,20 @@ async function remoteReaderOptions(settings: Settings) {
 	if (firecrawlKey) remote.push({ kind: "firecrawl", apiKey: firecrawlKey, baseUrl: configuredFirecrawlBaseUrl() });
 	const jinaKey = jinaCredential?.trim() || undefined;
 	if (jinaKey || cfgProvidersWebKeyless.get(settings)) remote.push({ kind: "jina", apiKey: jinaKey });
+	let warning: string | undefined;
 	if (provider === "deepseek") {
 		const tools = resolveDeepSeekTools();
-		if (tools) {
+		if ("error" in tools) {
+			warning = tools.error;
+		} else {
 			const apiKey = tools.apiKey ?? (await findCredential(storage, getEnvApiKey("deepseek"), "deepseek"));
 			if (apiKey) remote.push({ kind: "deepseek", baseUrl: tools.baseUrl, apiKey });
+			else warning = "Set DEEPSEEK_API_KEY or configure a DeepSeek credential to use DeepSeek Fetch.";
 		}
 	}
 	const preferredIndex = remote.findIndex(({ kind }) => kind === provider);
 	if (preferredIndex > 0) remote.unshift(...remote.splice(preferredIndex, 1));
-	const preferRemote = provider === "deepseek" ? preferredIndex >= 0 : provider !== "auto" && provider !== "local";
-	return { remote, preferRemote };
+	return { remote, preferRemote: provider !== "auto" && provider !== "local", warning };
 }
 
 /**
@@ -373,6 +376,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	url = repairCollapsedScheme(url);
 	if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
 
+	const { warning, ...readerOptions } = raw ? {} : await remoteReaderOptions(session.settings);
 	const output = await readUrl(url, {
 		raw,
 		hidden: "reachable",
@@ -381,13 +385,14 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		apiUserAgent: USER_AGENT,
 		nowMs: Date.now(),
 		...(!raw && (await siteReaderOptions(url, ctx))),
-		...(!raw && (await remoteReaderOptions(session.settings))),
+		...readerOptions,
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,
 		skipBody: shouldSkipBodyDownload,
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
+	if (warning) base.notes.push(`DeepSeek Fetch unavailable: ${warning}`);
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
 	const mime = normalizeMime(output.contentType ?? contentType ?? "") || "unknown";
 	if (output.status === 204) {

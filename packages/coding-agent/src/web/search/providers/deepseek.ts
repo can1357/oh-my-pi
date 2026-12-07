@@ -126,12 +126,7 @@ export async function searchDeepSeek(params: SearchParamsWithFetch): Promise<Sea
 	}
 
 	const tools = resolveDeepSeekTools();
-	if (!tools) {
-		throw new SearchProviderError(
-			"deepseek",
-			"Set both DEEPSEEK_TOOLS_BASE_URL (an HTTP(S) API root) and DEEPSEEK_TOOLS_API_KEY to use a gateway.",
-		);
-	}
+	if ("error" in tools) throw new SearchProviderError("deepseek", tools.error);
 	const key = tools.apiKey ?? params.authStorage.keys.resolver("deepseek", { sessionId: params.sessionId });
 	const data = await withAuth(key, apiKey => callDeepSeekSearch(tools.baseUrl, apiKey, query, count, params), {
 		signal: params.signal,
@@ -169,9 +164,10 @@ export class DeepSeekProvider extends SearchProvider {
 
 	isAvailable(authStorage: AuthStorage): boolean {
 		const tools = resolveDeepSeekTools();
+		// The search chain records configuration errors and can try the next provider.
+		if ("error" in tools) throw new SearchProviderError("deepseek", tools.error);
 		return (
-			tools !== undefined &&
-			(tools.apiKey !== undefined || authStorage.keys.source("deepseek") !== undefined || !!getEnvApiKey("deepseek"))
+			tools.apiKey !== undefined || authStorage.keys.source("deepseek") !== undefined || !!getEnvApiKey("deepseek")
 		);
 	}
 

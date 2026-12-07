@@ -4205,7 +4205,10 @@ export interface ReaderRemoteBackend {
   kind: "jina" | "firecrawl" | "parallel" | "deepseek"
   /** API key for the service. */
   apiKey?: string
-  /** Service base URL; required for DeepSeek, including its `/v1` suffix. */
+  /**
+   * Optional Firecrawl base URL override. DeepSeek requires its `/v1` API
+   * root.
+   */
   baseUrl?: string
 }
 

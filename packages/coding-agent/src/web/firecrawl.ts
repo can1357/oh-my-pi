@@ -7,6 +7,7 @@
 import { getEnvApiKey } from "@oh-my-pi/pi-ai";
 import type { AgentStorageApi } from "../session/agent-storage";
 import { findCredential } from "./search/providers/utils";
+import { parseWebServiceUrl } from "./service-url";
 
 const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev/v2";
 
@@ -23,25 +24,12 @@ export function configuredFirecrawlBaseUrl(): string | undefined {
 export function resolveFirecrawlUrl(endpoint: "/search" | "/scrape"): string {
 	const configured = configuredFirecrawlBaseUrl();
 	if (!configured) return `${FIRECRAWL_DEFAULT_BASE_URL}${endpoint}`;
-	let url: URL;
-	try {
-		url = new URL(configured);
-	} catch {
-		throw new Error("Invalid Firecrawl base URL: expected an HTTP or HTTPS URL");
-	}
-	if (url.protocol !== "http:" && url.protocol !== "https:") {
-		throw new Error("Invalid Firecrawl base URL: expected an HTTP or HTTPS URL");
-	}
-	if (url.username || url.password) {
-		throw new Error("Invalid Firecrawl base URL: URL credentials are not allowed");
-	}
+	const parsed = parseWebServiceUrl(configured, "Firecrawl base URL");
+	if ("error" in parsed) throw new Error(parsed.error);
+	const { url, path } = parsed;
 	url.search = "";
 	url.hash = "";
-	// Build the path in a local string: assigning "" to `URL.pathname` normalizes
-	// straight back to "/", so a bare origin would otherwise yield "//v2/scrape".
-	let basePath = url.pathname.replace(/\/+$/, "");
-	if (!/\/v[12]$/i.test(basePath)) basePath += "/v2";
-	url.pathname = basePath + endpoint;
+	url.pathname = (/\/v[12]$/i.test(path) ? path : `${path}/v2`) + endpoint;
 	return url.toString();
 }
 
