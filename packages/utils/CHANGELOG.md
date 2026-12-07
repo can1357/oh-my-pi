@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ptree.exec` and `wait` take a `stdout` mode (`capture` or `ignore`) plus a `maxStdoutBytes` cap, so a child that writes continuously cannot grow the retained buffer while the pipe stays drained ([#15337](https://github.com/can1357/oh-my-pi/pull/15337) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ### Fixed
 
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
