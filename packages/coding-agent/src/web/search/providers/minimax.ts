@@ -39,8 +39,9 @@ function rateLimitError(): SearchProviderError {
 
 /**
  * Map `organic` results; a non-zero `base_resp.status_code` is an API error on HTTP 200.
- * Results outside the query's `site:`/`inurl:` scope are dropped before `limit`
- * applies, so an off-scope hit cannot crowd out an in-scope one.
+ * Results inside the query's `site:`/`inurl:` scope rank ahead of the rest before
+ * `limit` applies, so an off-scope hit cannot crowd out an in-scope one; the central
+ * scope filter drops the remainder, which keeps an all-off-scope reply a scope miss.
  */
 export function parseMiniMaxSearch(payload: unknown, limit: number, parsed?: StructuredQuery): SearchResponse {
 	const response = asRecord(payload);
@@ -54,7 +55,6 @@ export function parseMiniMaxSearch(payload: unknown, limit: number, parsed?: Str
 	if (!Array.isArray(response?.organic)) {
 		throw new SearchProviderError("minimax", "MiniMax search returned no organic results array", 502);
 	}
-	const scope = parsed && scopeConstraints(parsed);
 	const sources: SearchSource[] = [];
 	const seen = new Set<string>();
 	for (const raw of response.organic) {
@@ -64,22 +64,23 @@ export function parseMiniMaxSearch(payload: unknown, limit: number, parsed?: Str
 		seen.add(url);
 		const snippet = normalizeSearchText(result?.snippet);
 		const publishedDate = normalizeSearchText(result?.date);
-		const source: SearchSource = {
+		sources.push({
 			title: normalizeSearchText(result?.title) ?? url,
 			url,
 			...(snippet ? { snippet } : {}),
 			...(publishedDate ? { publishedDate } : {}),
-		};
-		if (scope && !scope.matches(source)) continue;
-		sources.push(source);
-		if (sources.length >= limit) break;
+		});
 	}
+	const scope = parsed && scopeConstraints(parsed);
+	const ranked = scope
+		? [...sources.filter(scope.matches), ...sources.filter(source => !scope.matches(source))]
+		: sources;
 	const related = Array.isArray(response.related_searches)
 		? response.related_searches.flatMap(item => normalizeSearchText(asRecord(item)?.query) ?? [])
 		: [];
 	return {
 		provider: "minimax",
-		sources,
+		sources: ranked.slice(0, limit),
 		...(related.length > 0 ? { relatedQuestions: related } : {}),
 		usage: { searchRequests: 1 },
 		authMode: "api_key",

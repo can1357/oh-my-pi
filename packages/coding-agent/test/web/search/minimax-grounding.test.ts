@@ -154,12 +154,38 @@ describe("MiniMax Token Plan search grounding", () => {
 		expect((error as Error).message).toBe("MiniMax search error (HTTP 400)");
 	});
 
-	it("drops off-scope results before the result cap", async () => {
+	it("ranks in-scope results ahead of the result cap", async () => {
 		const { response } = await run("minimax", model, organic("https://example.com/bun", "https://bun.sh/docs"), {
 			query: "bun site:bun.sh",
 			numSearchResults: 1,
 		});
 		expect(response?.sources.map(source => source.url)).toEqual(["https://bun.sh/docs"]);
+	});
+
+	it("reports an all-off-scope reply as a scope miss, not a missing search backend", async () => {
+		const settings = await Settings.init({ inMemory: true });
+		try {
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (_input: unknown) =>
+				Response.json(organic("https://example.com/bun"))) as typeof fetch);
+			const authStorage = createInMemoryAuthStorage();
+			storages.push(authStorage);
+			authStorage.keys.setRuntime("minimax-code", KEY);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+			const result = await runSearchQuery(
+				{ query: "bun site:bun.sh" },
+				{
+					authStorage,
+					modelRegistry,
+					sessionModel: modelRegistry.find("minimax-code", "MiniMax-M4"),
+					settings: Settings.isolated({ "models.offline": true }),
+				},
+			);
+			expect(result.content[0]?.text).toBe("No results from MiniMax matched `site:bun.sh`.");
+			expect(result.details.error).toBeUndefined();
+			expect(result.details.response.sources).toEqual([]);
+		} finally {
+			resetSettingsForTest();
+		}
 	});
 
 	it.each([1.5, -3])("normalizes a requested count of %p to one result", async count => {
