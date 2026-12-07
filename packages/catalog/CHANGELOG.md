@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `moonshot` web-search grounding for Moonshot (Kimi Open Platform) models
+
 ### Fixed
 
 - Fixed local Qwen4 on llama.cpp, LM Studio and vLLM-style engines offering `medium` (which its chat template rejects) instead of `high`; the thinking levels are now low/high/xhigh ([#22030](https://github.com/can1357/oh-my-pi/issues/22030))
