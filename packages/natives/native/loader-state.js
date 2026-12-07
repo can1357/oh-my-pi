@@ -229,14 +229,84 @@ export function prepareNativeVersionDir(versionedDir) {
 }
 
 /**
- * Remove version-pinned native cache directories older than the loaded package.
- * Best-effort by design: permission errors and concurrent processes must not
- * abort startup after the native addon has already loaded successfully.
+ * Processes holding a file under `dir` mapped (Linux) or open (macOS), and
+ * whether the probe could inspect every process. Windows refuses to unlink a
+ * loaded DLL, so nothing there needs a probe.
  *
- * @param {{ nativesDir: string; currentVersion: string }} input
+ * @param {string} dir
+ * @returns {{ holders: number[]; complete: boolean }}
+ */
+export function nativeCacheHolders(dir) {
+	const holders = [];
+	if (process.platform === "darwin") {
+		const result = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-Fp", "+D", dir], { timeout: 1_000 });
+		for (const line of result.stdout.toString().split("\n")) {
+			if (line.startsWith("p")) holders.push(Number(line.slice(1)));
+		}
+		// lsof exits 1 with no output when no process holds a file in the tree.
+		// Failed, killed, or warning probes are incomplete.
+		const complete =
+			result.stderr.length === 0 && (result.exitCode === 0 || (result.exitCode === 1 && holders.length === 0));
+		return { holders, complete };
+	}
+	if (process.platform === "linux") {
+		// dlopen closes its descriptor, but the file remains in the process's
+		// memory map until it exits. /proc escapes newline in mapped paths.
+		const prefix = `${fs.realpathSync(dir)}/`.replaceAll("\n", "\\012");
+		for (const pid of fs.readdirSync("/proc")) {
+			if (!/^\d+$/.test(pid)) continue;
+			const procDir = `/proc/${pid}`;
+			try {
+				if (fs.readFileSync(`${procDir}/maps`, "utf8").includes(prefix)) holders.push(Number(pid));
+			} catch (err) {
+				// Exited, or unreadable: another user's process, PID 1 and system
+				// daemons, and same-uid processes holding capabilities we lack
+				// (`systemd --user`) all refuse an unprivileged reader. Counting
+				// those as holders would disable cleanup on every host, so a cache
+				// is reclaimed under sessions this process cannot inspect.
+				if (err.code === "ENOENT" || err.code === "ESRCH" || err.code === "EACCES" || err.code === "EPERM")
+					continue;
+				throw err;
+			}
+		}
+	}
+	return { holders, complete: true };
+}
+
+// Check the kernel rather than a loader-written lease: already running releases
+// do not know about the new cleanup policy. An incomplete probe must not
+// authorize deletion.
+function nativeCacheInUse(dir) {
+	const { holders, complete } = nativeCacheHolders(dir);
+	return holders.length > 0 || !complete;
+}
+
+function removeIdleNativeCache(dir, inUseProbe) {
+	const stat = fs.lstatSync(dir);
+	if (!stat.isDirectory() || Date.now() - stat.mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) return false;
+	const inUse = inUseProbe(dir);
+	// Startup may have touched or recreated the directory during the probe.
+	const after = fs.lstatSync(dir);
+	if (!after.isDirectory() || after.ino !== stat.ino || after.dev !== stat.dev || after.mtimeMs !== stat.mtimeMs)
+		return false;
+	if (inUse) {
+		// Avoid repeating the process scan on each launch while a session holds it.
+		const now = new Date();
+		fs.utimesSync(dir, now, now);
+		return false;
+	}
+	fs.rmSync(dir, { recursive: true, force: true });
+	return true;
+}
+
+/**
+ * Remove idle older release caches; a fresh or in-use directory is kept.
+ * Filesystem and process-probe failures cannot abort startup.
+ *
+ * @param {{ nativesDir: string; currentVersion: string; inUse?: (dir: string) => boolean }} input
  * @returns {string[]}
  */
-export function cleanupStaleNativeVersions({ nativesDir, currentVersion }) {
+export function cleanupStaleNativeVersions({ nativesDir, currentVersion, inUse = nativeCacheInUse }) {
 	const removed = [];
 	let entries;
 	try {
@@ -249,10 +319,7 @@ export function cleanupStaleNativeVersions({ nativesDir, currentVersion }) {
 		if (!entry.isDirectory() || !isOlderReleaseVersion(entry.name, currentVersion)) continue;
 		const targetPath = path.join(nativesDir, entry.name);
 		try {
-			const stat = fs.statSync(targetPath);
-			if (Date.now() - stat.mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) continue;
-			fs.rmSync(targetPath, { recursive: true, force: true });
-			removed.push(targetPath);
+			if (removeIdleNativeCache(targetPath, inUse)) removed.push(targetPath);
 		} catch {
 			// Stale caches are opportunistic cleanup only.
 		}
@@ -353,13 +420,10 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 }
 
 /**
- * Best-effort removal of `embedded-<hash>` directories left by other builds of
- * this version. A directory refreshed within `NATIVE_CACHE_CLEANUP_GRACE_MS`
- * belongs to a build that is starting (or started) concurrently and is kept;
- * a directory still loaded by a running process (Windows locks it) is skipped.
- * Both are retried on a later start.
+ * Best-effort removal of idle `embedded-<hash>` directories left by other
+ * builds of this version. Fresh or in-use directories are kept for a later start.
  */
-export function pruneStaleEmbeddedAddons({ targetDir, keepHash }) {
+export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCacheInUse }) {
 	const keep = `${EMBEDDED_ADDON_DIR_PREFIX}${keepHash}`;
 	const removed = [];
 	let entries;
@@ -372,11 +436,9 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash }) {
 		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || entry.name === keep) continue;
 		const dir = path.join(targetDir, entry.name);
 		try {
-			if (Date.now() - fs.statSync(dir).mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) continue;
-			fs.rmSync(dir, { recursive: true, force: true });
-			removed.push(dir);
+			if (removeIdleNativeCache(dir, inUse)) removed.push(dir);
 		} catch {
-			// In use by another process; retried on a later start.
+			// Cache cleanup must not prevent startup.
 		}
 	}
 	return removed;
@@ -848,12 +910,13 @@ export function loadNative() {
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			// Only the launched binary prunes: after a rebuild, a worker of a
 			// still-running session re-enters the older build's loader, whose
-			// "other builds" include the binary now on disk.
-			if (embeddedFile && Bun.isMainThread) {
-				pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
+			// "other builds" include the binary now on disk. Workers would also
+			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
+			if (Bun.isMainThread) {
+				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}
 			startupMarker("native:loadNative:done");
 			return bindings;

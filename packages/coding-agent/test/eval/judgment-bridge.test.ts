@@ -127,6 +127,15 @@ describe("eval judge() bridge", () => {
 		expect(spy.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true, temperature: 0 });
 	});
 
+	it("returns the answer for an own __proto__ question id", async () => {
+		const questions = JSON.parse('{"__proto__":{"type":"bool","instructions":"Does the request mention tests?"}}');
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("__proto__: yes"));
+		const result = await runEvalJudgment({ state: "add tests", questions }, { session: makeSession() });
+
+		expect(Object.keys(result.answers)).toEqual(["__proto__"]);
+		expect(Object.getOwnPropertyDescriptor(result.answers, "__proto__")?.value).toEqual({ type: "bool", bool: 1 });
+	});
+
 	it("rejects when the chat model answers off-format", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("I cannot decide."));
 		await expect(runEvalJudgment({ state: "x", questions: TESTS }, { session: makeSession() })).rejects.toThrow(

@@ -487,6 +487,38 @@ export const cfgToolsApprovalMode = register({
 	},
 });
 
+// Which keys answer an approval prompt in the interactive TUI.
+//   "default" — Enter takes the highlighted choice, arrows move it; with a draft, Enter
+//               sends it (denying the pending calls).
+//   "strict"  — only a click, `app.approval.approve` and Esc answer; Enter does nothing.
+export const cfgToolsApprovalKeys = register({
+	id: "tools.approvalKeys",
+	type: "enum",
+	values: ["default", "strict"] as const,
+	default: "default",
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Approval Keys",
+		description:
+			"Keys that answer an approval prompt. 'Strict' ignores Enter and leaves the arrow keys to the editor, so a habitual Enter cannot approve, deny, or send a half-written draft; approve with a click or the approve key (Ctrl+Enter), deny with Esc.",
+		options: [
+			{
+				value: "default",
+				label: "Default",
+				description:
+					"Enter takes the highlighted choice; with a draft, Enter sends it and denies the pending calls.",
+			},
+			{
+				value: "strict",
+				label: "Strict",
+				description:
+					"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.",
+			},
+		],
+	},
+});
+
 // Folders where every action asks, in every approval mode and whatever was remembered.
 export const cfgToolsRestrictedFolders = register({
 	id: "tools.restrictedFolders",
@@ -563,7 +595,7 @@ export const cfgTodoReminders = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Todo Reminders",
-		description: "Remind the agent to complete todos before stopping",
+		description: "Remind the agent about open todos before stopping and mid-run; off also disables mid-run nudges",
 	},
 });
 
@@ -594,7 +626,8 @@ export const cfgTodoMidRunNudges = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Mid-Run Todo Nudges",
-		description: "How often a long turn is reminded to update its todo list while it keeps changing things",
+		description:
+			"Requires Todo Reminders. How often a long turn is reminded to update its todo list while it keeps changing things",
 		options: [
 			{ value: "off", label: "Off", description: "Never nudge mid-run" },
 			{
@@ -907,6 +940,15 @@ export const cfgLaunchPersist = register({
 	id: "launch.persist",
 	type: "boolean",
 	default: false,
+});
+
+// Off: services this session starts or adopts are registered without an owner, so no
+// session receives their exit or notify events (status and logs stay in proc://). A
+// service started with an explicit `notify` regex keeps its owner so the regex can fire.
+export const cfgLaunchOwnerNotifications = register({
+	id: "launch.ownerNotifications",
+	type: "boolean",
+	default: true,
 });
 
 export const cfgSpeechgenEnabled = register({

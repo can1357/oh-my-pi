@@ -259,4 +259,37 @@ describe("running task progress in wait and jobs rows", () => {
 		const jobId = await running("task", "Cheap", [{ requests: 2, cost: 0.0031 }]);
 		expect(rowOf(jobId)).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
 	});
+
+	test("a task waiting on an automatic retry leads with the attempt, the remaining wait and the sanitized error", async () => {
+		const jobId = await running("task", "Limited", [
+			{
+				requests: 7,
+				retryState: {
+					attempt: 7,
+					maxAttempts: 10,
+					delayMs: 3_600_000,
+					startedAtMs: Date.now(),
+					errorMessage: "Codex error event: \x1b[31mThe usage limit\x1b[0m\nhas been reached",
+				},
+			},
+		]);
+		expect(rowOf(jobId)).toMatch(
+			/ — \S+ · retrying 7\/10 in (59m\S*|1h\S*): Codex error event: The usage limit has been reached · 7 req$/,
+		);
+	});
+
+	test("an elapsed retry reads as due and cuts a long error to one short line", async () => {
+		const jobId = await running("task", "Overdue", [
+			{
+				retryState: {
+					attempt: 1,
+					maxAttempts: 10,
+					delayMs: 1_000,
+					startedAtMs: Date.now() - 60_000,
+					errorMessage: "x".repeat(300),
+				},
+			},
+		]);
+		expect(rowOf(jobId)).toMatch(new RegExp(` — \\S+ · retry 1/10 due, last error: x{79}…$`));
+	});
 });

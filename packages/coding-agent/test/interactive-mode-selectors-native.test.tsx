@@ -6,6 +6,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
 import { TreeSelector, type TreeSelectorNode } from "../src/ui/overlays/pickers/tree-selector";
@@ -149,6 +150,23 @@ describe("inline selectors in a Tern terminal", () => {
 		).toBe("org-b");
 	});
 
+	it("/session unpin releases the pinned account so selection is automatic again", async () => {
+		await signInTwoAccounts();
+		const status = vi.spyOn(h.mode, "showStatus");
+		const runtime = { ctx: h.mode, draftDetached: true };
+		const pinned = h.authStorage.oauth.accounts("anthropic", h.session.sessionId).find(a => a.orgId === "org-b");
+		expect(h.session.pinCurrentProviderOAuthAccount(pinned!.credentialId)).toBe(true);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe(
+			"Unpinned org-b@example.test (org-b); Anthropic (Claude Pro/Max) account selection is automatic again.",
+		);
+		expect(h.authStorage.oauth.accounts("anthropic", h.session.sessionId).some(a => a.active)).toBe(false);
+
+		await executeBuiltinSlashCommand("/session unpin", runtime);
+		expect(status.mock.lastCall?.[0]).toBe("No Anthropic (Claude Pro/Max) account is pinned to this session.");
+	});
+
 	it("/effort is a hoisted picker whose row click highlights and whose confirm applies the level", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		h.mode.showThinkingSelector();
@@ -280,6 +298,38 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(await inline).toBe("Global");
 		expect(has(ui, "card")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
+	});
+
+	it("/secrets add rejects an inline value and doesn't display a short value supplied as its name", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		const warn = vi.spyOn(h.mode, "showWarning");
+		const runtime = { ctx: h.mode, draftDetached: true };
+		await executeBuiltinSlashCommand("/secrets add name misplaced-value", runtime);
+		expect(warn.mock.lastCall?.[0]).toBe(
+			"Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.",
+		);
+		expect(has(ui, "input")).toBe(false);
+
+		const adding = executeBuiltinSlashCommand("/secrets add x42", runtime);
+		ui.type("x42");
+		expect(ui.node("input").p).toMatchObject({ text: "•••" });
+		expect(JSON.stringify(ui.tree("dock"))).not.toContain("x42");
+		ui.type(ENTER);
+		await adding;
+		expect(warn.mock.lastCall?.[0]).toBe("The name resembles a secret value. Choose a different name.");
+		expect(has(ui, "input")).toBe(false);
+	});
+
+	it("masked hook input renders only bullets and maps a pasted astral character to one editable cell", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		const input = h.mode.showHookInput("Secret value", undefined, { secret: true });
+		const { id } = ui.node("input");
+		ui.send({ ev: "edit", sf: ui.sf, id, from: 0, to: 0, len: 0, text: "🔑abc", cursor: 5 });
+		expect(ui.node("input").p).toMatchObject({ text: "••••", cursor: 4 });
+		ui.send({ ev: "edit", sf: ui.sf, id, from: 1, to: 2, len: 4, text: "X", cursor: 2 });
+		expect(ui.node("input").p).toMatchObject({ text: "••••", cursor: 2 });
+		ui.type(ENTER);
+		expect(await input).toBe("🔑Xbc");
 	});
 
 	it("a hook confirm answers from its picker; hook input and editor take the composer's place with the keyboard", async () => {

@@ -47,7 +47,7 @@ async function reloadPlugins(cwd: string, settingsValues: Record<string, unknown
 		refreshSkillState: vi.fn(async () => {}),
 		refreshSlashCommandState: vi.fn(async () => {}),
 		showStatus,
-		composer: { setText: vi.fn(() => {}) },
+		composer: { clearDraft: vi.fn(() => {}) },
 	} as never as InteractiveModeContext;
 	expect(await executeBuiltinSlashCommand("/reload-plugins", { ctx })).toBe(true);
 	return { mcpManager, session, mcpTools, showStatus };
