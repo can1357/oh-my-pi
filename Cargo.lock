@@ -10235,9 +10235,9 @@ dependencies = [
 
 [[package]]
 name = "xutf"
-version = "2.4.0"
+version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb3f3695594ec0525f1522cb80795ff84f22ae1d4bcc86cf2bb02a8d28c2b683"
+checksum = "f38d906cdd77f8c80f410fbe0b10e3b200c05231fe68394c5f98785b99074ca4"
 
 [[package]]
 name = "xxhash-rust"
