@@ -59,11 +59,13 @@ describe("eval write() journaling", () => {
 		for (const cleanup of cleanups.splice(0)) await cleanup();
 		await cleanupTempDirs();
 	});
+	// dispose() may take IsolatedDaemon.DISPOSE_TIMEOUT_MS, more than the 5 s bun gives a hook by default;
+	// the contexts and kernels keep the 5 s they had.
 	afterAll(async () => {
 		await disposeAllVmContexts();
 		await disposeAllKernelSessions();
 		await daemon?.dispose();
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS + 5_000);
 
 	for (const language of ["js", "py"] as const) {
 		it.skipIf(language === "py" && !PY_KERNEL)(

@@ -66,7 +66,7 @@ describe("daemon speech module", () => {
 		for (const tunnel of tunnels.splice(0)) tunnel.close();
 		await daemon.dispose();
 		await fs.rm(tempDir, { recursive: true, force: true });
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	/** Start the isolated daemon, open the speech unit `key`, and return a way to attach tunnels to it. */
 	async function openSpeech(key: string): Promise<() => Promise<SpeechTunnel>> {
