@@ -43,9 +43,10 @@ const PROBE_TIMEOUT_MS = 30_000;
 /**
  * How long a server that answered `initialize` may still answer the
  * `server/discover` written after it. A server of both eras that answers both
- * on one connection is modern. One that refuses the method may pin its era to
- * the first request, so a fresh process is asked `server/discover` first; one
- * that ignores it is classified from the `initialize` session.
+ * on one connection is modern. One that refuses the method with any JSON-RPC
+ * error may pin its era to the first request, so a fresh process is asked
+ * `server/discover` first; one that ignores it is classified from the
+ * `initialize` session.
  */
 const PROBE_DISCOVER_GRACE_MS = 250;
 
@@ -899,10 +900,12 @@ function eraOfDiscoverError(error: unknown): McpEra | undefined {
  * Probe a subprocess with `initialize` first: the handshake era requires it as
  * the very first request — strict servers such as rmcp exit on anything else —
  * and `server/discover`, asked only once the handshake is done, names the
- * modern ones. A server that refuses that late `server/discover` as an unknown
- * method may still be of both eras with the era pinned by the first request,
- * as the TypeScript SDK v2's `serveStdio` does; a second process asked
- * `server/discover` first settles it.
+ * modern ones. A server that refuses that late `server/discover` may still be
+ * of both eras with the era pinned by the first request; a second process
+ * asked `server/discover` first settles it. The refusal is not keyed to one
+ * error code: the TypeScript SDK v2's `serveStdio` answers `-32601`, the
+ * Python SDK 2.x `-32600`. Only a refusal that itself lists handshake-era
+ * revisions alone skips the second process.
  */
 async function probeStdio(
 	spec: McpStdioSpec,
@@ -934,7 +937,9 @@ async function probeStdio(
 	if (!discovered) return { era: "legacy", discover: legacyDiscover(initialized.value) };
 	if ("error" in discovered) {
 		const refused =
-			discovered.error instanceof MCPTransportError && discovered.error.rpc?.code === MCPErrorCode.MethodNotFound;
+			discovered.error instanceof MCPTransportError &&
+			discovered.error.rpc !== undefined &&
+			eraOfDiscoverError(discovered.error) !== "legacy";
 		if (refused) {
 			await upstream.close();
 			const result = await discoverFirst(spec, deps, signal, 2 * startupMs + PROBE_DISCOVER_GRACE_MS);

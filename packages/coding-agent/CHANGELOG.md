@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed stdio MCP servers built on the Python SDK 2.x starting one process per session instead of one shared process: their refusal of a late `server/discover` (`-32600`) now triggers the same discover-first check as the TypeScript SDK's `-32601` ([#22041](https://github.com/can1357/oh-my-pi/issues/22041))
 - Fixed typing freezing for seconds while Mnemopi recalled, retained or consolidated memories on a large memory store; Mnemopi's database work now runs on a background thread ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
 - Fixed `tab.id(n)` and `tab.ref(id)` inside `tab.run` returning a value without the element methods, so `tab.id(n).click()` failed with `tab.id(...).click is not a function` ([#22073](https://github.com/can1357/oh-my-pi/issues/22073))
 - Bash `pgrep -f`, `pkill -f` and `pidwait -f` match a process with no command line, such as a zombie, by its name as the system tools do: `[name]` on Linux (`[name] <defunct>` for a zombie), which `pgrep -a` prints, and the kernel name on macOS, which `pgrep -lf` prints ([#21335](https://github.com/can1357/oh-my-pi/pull/21335) by [@sjawhar](https://github.com/sjawhar))
