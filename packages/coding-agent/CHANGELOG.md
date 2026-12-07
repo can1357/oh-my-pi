@@ -4,9 +4,8 @@
 
 ### Fixed
 
-- Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
-- Collab guest prompts now appear as user messages in `archive.messages`, open turns in `archive.transcript` and `read session://`, and match `archive.grep` searches of user text ([#21792](https://github.com/can1357/oh-my-pi/issues/21792))
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
+- Collab guest prompts now appear as user messages in `archive.messages`, open turns in `archive.transcript` and `read session://`, and match `archive.grep` searches of user text ([#21792](https://github.com/can1357/oh-my-pi/issues/21792), [#22117](https://github.com/can1357/oh-my-pi/pull/22117) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 
 ## [19.4.8] - 2026-12-07
