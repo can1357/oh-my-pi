@@ -42,6 +42,46 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
 	});
 
+	it("resumes after shaking assistant text and thinking while clamping a user image", () => {
+		const fence = "```ts\nconst oldSource = true;\n```";
+		const answer = assistantMessage(
+			[
+				{ type: "thinking", thinking: "old reasoning" },
+				{ type: "text", text: `Original answer\n${fence}\nKeep this` },
+			],
+			{ stopReason: "stop" },
+		);
+		const messages = [user([{ type: "text", text: `Analyze\n${fence}` }, img("A")]), answer];
+		const ledger = { entries: ledgerEntries(messages) };
+		const next = user("latest request");
+		const reduced = user([
+			{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+			{ type: "text", text: "[1 image omitted: provider image limit]" },
+		]);
+		const shaken = assistantMessage([{ type: "text", text: "Original answer\n[shaken ~10 tokens]\nKeep this" }]);
+		expect(planTurn([reduced, shaken, next], ledger)).toEqual({
+			kind: "resume",
+			toolResult: undefined,
+			input: [next],
+		});
+	});
+
+	it("reseeds if a shake placeholder conceals an edit to non-eligible text", () => {
+		const messages = [user("Please keep this instruction"), ...turn().slice(1)];
+		const ledger = { entries: ledgerEntries(messages) };
+		messages[0] = user("[shaken ~20 tokens]");
+		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("reseeds when dropping thinking also changes a tool call", () => {
+		const call = { type: "toolCall" as const, id: "agy_1", name: "read", arguments: { path: "foo" } };
+		const messages = [user("check foo"), assistantMessage([{ type: "thinking", thinking: "old" }, call])];
+		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: call.id };
+		const result = toolResultMessage(call.id);
+		const edited = assistantMessage([{ ...call, arguments: { path: "bar" } }]);
+		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
+	});
+
 	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
 		const reminder = { type: "text" as const, text: "<system-reminder>Today: 2026-12-05</system-reminder>" };
 		const messages: Message[] = [
