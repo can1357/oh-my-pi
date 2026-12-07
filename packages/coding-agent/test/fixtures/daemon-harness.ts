@@ -4,14 +4,14 @@
  * `OMP_DAEMON_DIR` is the only seam the client and server share, so it is set
  * (and `OMP_DAEMON_TCP` cleared) for the duration of one test and restored by
  * `dispose()`, which also shuts the daemon down, kills any process the test
- * tracked and every daemon started for the dir, and removes the dir.
+ * tracked and every daemon started for the dir, waits until those exited, and
+ * removes the dir.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, listProcessesWithEnvPrefix, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { isSameProcess } from "../../src/daemon/children";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
@@ -19,6 +19,10 @@ import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../../src/subprocess
 import { writeFileAtomically } from "../../src/utils/atomic-file";
 
 const TEARDOWN_TIMEOUT_MS = 10_000;
+/** How long dispose() waits for the processes it killed to exit before it removes the dir. */
+const KILLED_EXIT_TIMEOUT_MS = 3_000;
+/** Allowed skew between a recorded and an observed start time: `isSameProcess` (src/daemon/children.ts) allows it. */
+const START_TIME_TOLERANCE_MS = 1_000;
 /** Under a test's daemon dir: the launch records of {@link recordLaunchedDaemons}, one per write. */
 const LAUNCH_RECORDS_DIR = "test-launches";
 
@@ -114,31 +118,53 @@ async function recordedDaemons(dir: string): Promise<Process[]> {
 		if (!name.endsWith(".json")) continue;
 		const launched = (await Bun.file(path.join(records, name)).json()) as LaunchedDaemon[];
 		for (const { pid, startedAt } of launched) {
-			// Another start time, or no daemon: the pid names another process now.
-			const daemon = isSameProcess(pid, startedAt) ? Process.fromPid(pid) : null;
-			if (daemon?.args().includes(DAEMON_WORKER_ARG)) daemons.push(daemon);
+			// Null: the pid names another process now, or no daemon.
+			const daemon = openDaemon(pid, startedAt);
+			if (daemon) daemons.push(daemon);
 		}
 	}
 	return daemons;
 }
 
 /**
- * SIGKILL every daemon process started for `dir`, tracked or not. A client that cannot dial spawns
- * another daemon every second until one answers, so on a loaded machine a test can start daemons
- * nobody tracked; one that starts after `dir` is removed makes it again and takes its free lock.
- * Three sources find them. On Linux and macOS each has `dir` in its environment, which the process
- * list reads whoever parents the daemon; where no process environment is readable (Windows) that
- * list is empty. On every platform `started` holds the daemons this process started while `dir`
- * was set ({@link descendantDaemons}), among them each the client spawned, as the client runs in
- * this process, and those a launcher process the test started recorded in `dir`
- * ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited.
+ * The daemon `pid` names, if it is the process that started at `startedAt`, as a launch record or the
+ * process list saw it: the one reference opened is the one checked and the one returned. A pid passes
+ * to another process only after its own process exited, so a start time that still matches once the
+ * reference is open shows that it pins the process seen, and a signal through it reaches no other.
+ * The args are the process's own, read through that reference.
  */
-function killDaemonsOf(dir: string, started: readonly Process[]): void {
-	for (const daemon of listProcessesWithEnvPrefix(DAEMON_DIR_ENV, dir)) {
-		if (daemon.envValue !== dir || !daemon.command.split(" ").includes(DAEMON_WORKER_ARG)) continue;
-		Process.fromPid(daemon.pid)?.signal(os.constants.signals.SIGKILL);
+function openDaemon(pid: number, startedAt: number): Process | null {
+	const daemon = Process.fromPid(pid);
+	if (!daemon) return null;
+	const observed = daemon.startTime();
+	if (observed === null || Math.abs(observed - startedAt) > START_TIME_TOLERANCE_MS) return null;
+	return daemon.args().includes(DAEMON_WORKER_ARG) ? daemon : null;
+}
+
+/**
+ * SIGKILL each of `known` and every daemon process started for `dir`, tracked or not, and wait until
+ * each exited, for at most KILLED_EXIT_TIMEOUT_MS: a kill only starts the exit (on Windows
+ * `TerminateProcess` returns before the process is gone), and a daemon that still runs holds its
+ * database files and its cwd in `dir` open. A client that cannot dial spawns another daemon every
+ * second until one answers, so on a loaded machine a test can start daemons nobody tracked; one that
+ * starts after `dir` is removed makes it again and takes its free lock. Three sources find them. On
+ * Linux and macOS each has `dir` in its environment, which the process list reads whoever parents
+ * the daemon; where no process environment is readable (Windows) that list is empty. On every
+ * platform `known` holds, beside the processes the test tracked, the daemons this process started
+ * while `dir` was set ({@link descendantDaemons}), among them each the client spawned, as the client
+ * runs in this process, and those a launcher process the test started recorded in `dir`
+ * ({@link recordedDaemons}), which the walk no longer reaches once that launcher exited. Each is
+ * signalled and waited on through the one reference its source checked.
+ */
+async function killDaemonsOf(dir: string, known: readonly Process[]): Promise<void> {
+	const processes = [...known];
+	for (const listed of listProcessesWithEnvPrefix(DAEMON_DIR_ENV, dir)) {
+		if (listed.envValue !== dir) continue;
+		const daemon = openDaemon(listed.pid, listed.startedAt);
+		if (daemon) processes.push(daemon);
 	}
-	for (const daemon of started) daemon.signal(os.constants.signals.SIGKILL);
+	for (const target of processes) target.signal(os.constants.signals.SIGKILL);
+	await Promise.all(processes.map(target => target.waitForExit({ timeoutMs: KILLED_EXIT_TIMEOUT_MS })));
 }
 
 /** Whether a daemon currently holds this runtime dir's single-instance lock. */
@@ -150,7 +176,8 @@ export class IsolatedDaemon {
 	readonly dir: string;
 	readonly #previousDir: string | undefined;
 	readonly #previousTcp: string | undefined;
-	readonly #pids = new Set<number>();
+	/** The processes {@link track} opened, each signalled through that reference on teardown. */
+	readonly #tracked: Process[] = [];
 	/** The daemons this process had started, by pid, when create() set the dir: none is the dir's. */
 	readonly #earlierDaemons: ReadonlyMap<number, Process>;
 
@@ -159,7 +186,8 @@ export class IsolatedDaemon {
 	 * a hook 5 s by default). The shutdown request and the lock wait end TEARDOWN_TIMEOUT_MS after
 	 * dispose() starts. The probe is not cut short: it gives up by itself after a 250 ms dial and a
 	 * 10 s hello, so it can end just after that deadline. The other 5 s cover that, the client close,
-	 * the kills and the removal of the dir.
+	 * the kills, the wait of at most KILLED_EXIT_TIMEOUT_MS for the killed processes to exit and the
+	 * removal of the dir.
 	 */
 	static readonly DISPOSE_TIMEOUT_MS = TEARDOWN_TIMEOUT_MS + 5_000;
 
@@ -198,9 +226,17 @@ export class IsolatedDaemon {
 		);
 	}
 
-	/** Processes to kill on teardown if they are still alive (daemon, units). */
+	/**
+	 * Processes to kill on teardown if they are still alive (daemon, units). Each is opened here, as
+	 * the caller just saw it, and teardown signals and waits on that reference: by then the pid may
+	 * name another process.
+	 */
 	track(...pids: number[]): void {
-		for (const pid of pids) this.#pids.add(pid);
+		for (const pid of pids) {
+			if (pid === process.pid) continue;
+			const tracked = Process.fromPid(pid);
+			if (tracked) this.#tracked.push(tracked);
+		}
 	}
 
 	/**
@@ -234,6 +270,7 @@ export class IsolatedDaemon {
 			stderr: "ignore",
 			detached: true,
 		});
+		// Opened at once: the pid can name another process only once this process reaped its child.
 		this.track(daemon.pid);
 		for (;;) {
 			const probe = await probeDaemon();
@@ -255,7 +292,7 @@ export class IsolatedDaemon {
 			// or the user's: the probe follows the env, so only probe while it is ours.
 			const probe = process.env[DAEMON_DIR_ENV] === this.dir ? await probeDaemon() : undefined;
 			if (probe) {
-				this.#pids.add(probe.welcome.daemon.pid);
+				this.track(probe.welcome.daemon.pid);
 				try {
 					await probe.request({ op: "shutdown" }, AbortSignal.timeout(Math.max(0, deadline - Date.now())));
 				} catch {
@@ -267,15 +304,6 @@ export class IsolatedDaemon {
 			while (process.env[DAEMON_DIR_ENV] === this.dir && daemonLockHeld() && Date.now() < deadline) {
 				await Bun.sleep(25);
 			}
-			for (const pid of this.#pids) {
-				if (pid !== process.pid && isAlive(pid)) {
-					try {
-						process.kill(pid, "SIGKILL");
-					} catch {
-						// Exited meanwhile.
-					}
-				}
-			}
 		} finally {
 			// Once another test set its own dir, a daemon started since may be that test's: the
 			// descendants are this dir's only while the env still names it.
@@ -285,7 +313,7 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			killDaemonsOf(this.dir, [...started, ...(await recordedDaemons(this.dir))]);
+			await killDaemonsOf(this.dir, [...this.#tracked, ...started, ...(await recordedDaemons(this.dir))]);
 			await fs.rm(this.dir, { recursive: true, force: true });
 		}
 	}
