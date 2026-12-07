@@ -2101,6 +2101,13 @@ export class SessionManager {
 			{ epoch: startEpoch },
 		);
 		this.#queuedRewrite = { epoch: startEpoch, done };
+		// `work()` never runs when the scheduler rejects with a prior disk failure,
+		// so drop the entry once the task settles or later rewrites would join a dead promise.
+		void done
+			.finally(() => {
+				if (this.#queuedRewrite?.done === done) this.#queuedRewrite = undefined;
+			})
+			.catch(() => undefined);
 		await done;
 	}
 

@@ -177,7 +177,7 @@
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 ### Fixed
 
-- Fixed overlapping session journal rewrites publishing the same journal more than once (by [@brainage04](https://github.com/brainage04))
+- Fixed overlapping session journal rewrites publishing the same journal more than once ([#22125](https://github.com/can1357/oh-my-pi/pull/22125) by [@brainage04](https://github.com/brainage04))
 
 ## [19.4.8] - 2026-12-07
 
