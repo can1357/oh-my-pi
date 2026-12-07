@@ -5,9 +5,17 @@
 ### Added
 
 - Mistral requests to `api.mistral.ai` now send Mistral Vibe CLI attribution (`User-Agent` and `metadata`) so calls bill against the account's Vibe & Studio monthly allowance instead of the smaller API allowance (set `PI_MISTRAL_API_BILLING=1` to opt out), and `omp usage` now reports monthly Vibe & Studio and API allowances from `/v1/billing/budget` ([#22150](https://github.com/can1357/oh-my-pi/pull/22150) by [@eggpeat](https://github.com/eggpeat)).
+- Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
+
+### Changed
+
+- Tool-call validation errors for a missing or unknown argument now list the tool's expected parameters, marking which are required ([#21988](https://github.com/can1357/oh-my-pi/pull/21988) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 
+- Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
+- Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
+- Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07
