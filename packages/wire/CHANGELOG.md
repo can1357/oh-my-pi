@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `omp.tape.cmd` rows under an `omp.tape.span` (`t0`, `t1`, `state`, `label`, `runs`): the programs a shell call or job ran, oldest first. `AgentProgress` carries them, with the program's `name`, as `currentToolCommands` and `recentTools[].commands`.
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
