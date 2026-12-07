@@ -23,8 +23,17 @@ const BAIDU_UTC_OFFSET_MS = 8 * 3_600_000;
 const MAX_NUM_RESULTS = 50;
 /** Cap on the upstream error body and message carried into tool output. */
 const MAX_ERROR_BYTES = 8 * 1024;
+/** Baidu searches only the first 72 characters of the query, a Chinese character counting as two. */
+const MAX_QUERY_LENGTH = 72;
 /** Baidu's offset-less `YYYY-MM-DD HH:mm:ss` page date. */
 const BAIDU_DATE_PATTERN = /^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$/;
+
+/** Query length as Baidu counts it: GBK double-byte width, one per ASCII character and two per other. */
+function baiduQueryLength(query: string): number {
+	let length = 0;
+	for (const char of query) length += char.charCodeAt(0) < 0x80 ? 1 : 2;
+	return length;
+}
 
 /**
  * Baidu search on Qianfan (`POST /v2/ai_search/web_search`) with the
@@ -34,7 +43,8 @@ const BAIDU_DATE_PATTERN = /^(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$
  * `search_filter.range.page_time` window, which covers `day` and absolute dates
  * that the coarse `search_recency_filter` (week/month/semiyear/year) cannot.
  * Baidu ignores the window unless both bounds are present, so an open side
- * spans to the epoch or through today on Baidu's clock.
+ * spans to the epoch or through today on Baidu's clock. A query over Baidu's
+ * length limit is rejected rather than silently truncated upstream.
  */
 function buildRequestBody(params: SearchParams): Record<string, unknown> {
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
@@ -52,8 +62,16 @@ function buildRequestBody(params: SearchParams): Record<string, unknown> {
 		const upper = before ? { lt: before } : { lte: new Date(baiduNow).toISOString().slice(0, 10) };
 		searchFilter.range = { page_time: { gte: after ?? "1970-01-01", ...upper } };
 	}
+	const query = keywordQuery("qianfan", parsed, { phrases: true });
+	if (baiduQueryLength(query) > MAX_QUERY_LENGTH) {
+		throw new SearchProviderError(
+			"qianfan",
+			`Qianfan search queries cannot exceed ${MAX_QUERY_LENGTH} characters (non-ASCII characters count as two)`,
+			400,
+		);
+	}
 	return {
-		messages: [{ role: "user", content: keywordQuery("qianfan", parsed, { phrases: true }) }],
+		messages: [{ role: "user", content: query }],
 		search_source: "baidu_search_v2",
 		resource_type_filter: [{ type: "web", top_k: topK }],
 		...(Object.keys(searchFilter).length > 0 ? { search_filter: searchFilter } : {}),

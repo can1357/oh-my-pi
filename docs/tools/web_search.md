@@ -186,6 +186,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Availability: credentials for the selected `qianfan` model.
       - Querying: POST `<model.baseUrl>/ai_search/web_search` with the query as a user message, `search_source: "baidu_search_v2"`, and `resource_type_filter: [{ type: "web", top_k }]` (`num_search_results ?? limit`, default `10`, max `50`). `site:` hosts map to `search_filter.match.site`; `after:`/`before:` (or `recency`) map to a closed `search_filter.range.page_time` window (`gte` / `lt`), since Baidu ignores a range missing either bound: an open start becomes `1970-01-01` and an open end `lte` today (UTC+8).
       - Web `references[]` become sources; an error body (`code`, `message`) on HTTP 200 fails the candidate.
+      - Baidu searches only the first 72 characters of the query (non-ASCII characters count as two), so a longer rendered query is rejected with a 400 before any request.
    - **xAI** — `packages/coding-agent/src/web/search/providers/xai.ts`
       - Availability: credentials for the selected model's provider (`xai`, `xai-oauth`, or a compatible host). The role candidate chooses the provider; this adapter does not independently prefer OAuth over API-key models.
       - Querying: POSTs the Responses API with the selected `web` candidate's model id, `tools: [{ type: "web_search", ... }, { type: "x_search", ... }]`, and reasoning effort `low`; Grok decides per query whether to search the web, X posts, or both. A custom model-registry endpoint is supported, but official xAI OAuth credentials are refused for custom endpoints.
@@ -338,6 +339,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Firecrawl result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/firecrawl.ts`).
 - Kimi result count: default `10`, max `20`; request timeout field fixed to `30` seconds (`packages/coding-agent/src/web/search/providers/kimi.ts`).
 - Parallel result count: default `10`, max `40`; excerpt budget `100_000` chars across all results (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
+- Qianfan result count: default `10`, max `50`; query length max `72` characters, non-ASCII counting as two (`packages/coding-agent/src/web/search/providers/qianfan.ts`).
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - OpenAI API local sources/citations cap: `num_search_results` before `limit`, default `10`, max `100`; the count is not sent upstream (`packages/coding-agent/src/web/search/providers/openai.ts`).

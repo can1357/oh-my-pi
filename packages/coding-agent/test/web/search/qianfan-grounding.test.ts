@@ -134,6 +134,24 @@ describe("Qianfan Baidu search grounding", () => {
 		expect(seen.body?.resource_type_filter).toEqual([{ type: "web", top_k: topK }]);
 	});
 
+	// Baidu searches only the first 72 characters, a Chinese character counting
+	// as two, so a longer query must fail instead of returning truncated results.
+	it.each([
+		{ query: "a".repeat(72), rejected: false },
+		{ query: "a".repeat(73), rejected: true },
+		{ query: "天".repeat(36), rejected: false },
+		{ query: `${"天".repeat(36)}a`, rejected: true },
+	])("rejects a query over Baidu's 72-character limit: $query", async ({ query, rejected }) => {
+		const { error, seen } = await run("qianfan", model, { references: [] }, { query });
+		if (rejected) {
+			expect(error).toMatchObject({ provider: "qianfan", status: 400 });
+			expect(seen.body).toBeUndefined();
+		} else {
+			expect(error).toBeUndefined();
+			expect(seen.body?.messages).toEqual([{ role: "user", content: query }]);
+		}
+	});
+
 	// Baidu's offset-less dates are China Standard Time. Reduced to that calendar
 	// day, they parse as UTC midnight in every client timezone, so the shared
 	// post-filter keeps the same day Baidu's window used.
