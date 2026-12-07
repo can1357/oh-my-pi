@@ -1000,6 +1000,7 @@ describe("Agent", () => {
 		// the tool sees the cooperative steering signal before the abort lands.
 		const started = Promise.withResolvers<void>();
 		let steeringSignal: AbortSignal | undefined;
+		let detachSignal: AbortSignal | undefined;
 		const work = emptyTool<Record<string, never>>("work", async (_toolCallId, _params, signal) => {
 			const outcome = Promise.withResolvers<string>();
 			steeringSignal?.addEventListener("abort", () => outcome.resolve("detached"), { once: true });
@@ -1014,6 +1015,7 @@ describe("Agent", () => {
 				interruptMode: "wait",
 				getToolContext: call => {
 					steeringSignal = call?.steeringSignal;
+					detachSignal = call?.detachSignal;
 					return {};
 				},
 			},
@@ -1025,6 +1027,9 @@ describe("Agent", () => {
 		await running;
 
 		expect(toolResults(agent)[0]).toMatchObject({ isError: false, content: [{ type: "text", text: "detached" }] });
+		// A tool that cannot observe the cooperative signal first (its wait starts after the
+		// detach and the abort landed together) decides from the request itself.
+		expect(detachSignal?.aborted).toBe(true);
 	});
 
 	it.each(["done", "fail"] as const)(
