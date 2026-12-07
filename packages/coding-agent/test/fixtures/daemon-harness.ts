@@ -9,7 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FileLock, listProcessesWithEnvPrefix, Process } from "@oh-my-pi/pi-natives";
+import { FileLock, listProcessesWithEnvPrefix, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, DAEMON_WORKER_ARG, type DaemonClient } from "../../src/daemon/protocol";
@@ -43,16 +43,40 @@ export function isAlive(pid: number): boolean {
 }
 
 /**
+ * The daemon processes this process started, directly or through a process it started that still
+ * runs. A daemon a client spawns is a child of the client's process on every platform: `Bun.spawn`
+ * with `detached` only gives it a session of its own, and Windows records the process that called
+ * CreateProcess as the parent of one that broke away from its jobs (`spawnBreakaway`).
+ */
+function descendantDaemons(): Process[] {
+	const daemons: Process[] = [];
+	const visit = (parent: Process): void => {
+		for (const child of parent.children()) {
+			if (child.args().includes(DAEMON_WORKER_ARG)) daemons.push(child);
+			visit(child);
+		}
+	};
+	const self = Process.fromPid(process.pid);
+	if (self) visit(self);
+	return daemons;
+}
+
+/**
  * SIGKILL every daemon process started for `dir`, tracked or not. A client that cannot dial spawns
  * another daemon every second until one answers, so on a loaded machine a test can start daemons
- * nobody tracked; one that starts after `dir` is removed makes it again and takes its free lock. Each
- * has `dir` in its environment; where no process environment is readable (Windows) this finds none.
+ * nobody tracked; one that starts after `dir` is removed makes it again and takes its free lock.
+ * Two sources find them. On Linux and macOS each has `dir` in its environment, which the process
+ * list reads whoever parents the daemon; where no process environment is readable (Windows) that
+ * list is empty. On every platform `started` holds the daemons this process started while `dir`
+ * was set ({@link descendantDaemons}), among them each the client spawned, as the client runs in
+ * this process.
  */
-function killDaemonsOf(dir: string): void {
+function killDaemonsOf(dir: string, started: readonly Process[]): void {
 	for (const daemon of listProcessesWithEnvPrefix(DAEMON_DIR_ENV, dir)) {
 		if (daemon.envValue !== dir || !daemon.command.split(" ").includes(DAEMON_WORKER_ARG)) continue;
 		Process.fromPid(daemon.pid)?.signal(os.constants.signals.SIGKILL);
 	}
+	for (const daemon of started) daemon.signal(os.constants.signals.SIGKILL);
 }
 
 /** Whether a daemon currently holds this runtime dir's single-instance lock. */
@@ -65,6 +89,8 @@ export class IsolatedDaemon {
 	readonly #previousDir: string | undefined;
 	readonly #previousTcp: string | undefined;
 	readonly #pids = new Set<number>();
+	/** The daemons this process had started, by pid, when create() set the dir: none is the dir's. */
+	readonly #earlierDaemons: ReadonlyMap<number, Process>;
 
 	/**
 	 * How long {@link dispose} may take, and so the timeout an afterEach that calls it needs (bun gives
@@ -75,10 +101,16 @@ export class IsolatedDaemon {
 	 */
 	static readonly DISPOSE_TIMEOUT_MS = TEARDOWN_TIMEOUT_MS + 5_000;
 
-	private constructor(dir: string, previousDir: string | undefined, previousTcp: string | undefined) {
+	private constructor(
+		dir: string,
+		previousDir: string | undefined,
+		previousTcp: string | undefined,
+		earlierDaemons: ReadonlyMap<number, Process>,
+	) {
 		this.dir = dir;
 		this.#previousDir = previousDir;
 		this.#previousTcp = previousTcp;
+		this.#earlierDaemons = earlierDaemons;
 	}
 
 	static async create(): Promise<IsolatedDaemon> {
@@ -87,9 +119,21 @@ export class IsolatedDaemon {
 		const previousDir = process.env[DAEMON_DIR_ENV];
 		const previousTcp = process.env[DAEMON_TCP_ENV];
 		await closeDaemonClient();
+		// Read in the tick that sets the env, so a daemon started later is not among them.
+		const earlierDaemons = new Map(descendantDaemons().map(daemon => [daemon.pid, daemon]));
 		process.env[DAEMON_DIR_ENV] = dir;
 		delete process.env[DAEMON_TCP_ENV];
-		return new IsolatedDaemon(dir, previousDir, previousTcp);
+		return new IsolatedDaemon(dir, previousDir, previousTcp, earlierDaemons);
+	}
+
+	/**
+	 * The daemons this process started since create() set the dir: its descendant daemons but those
+	 * it had started before. A pid of one of those that exited since may name a new daemon.
+	 */
+	#startedDaemons(): Process[] {
+		return descendantDaemons().filter(
+			daemon => this.#earlierDaemons.get(daemon.pid)?.status() !== ProcessStatus.Running,
+		);
 	}
 
 	/** Processes to kill on teardown if they are still alive (daemon, units). */
@@ -171,12 +215,15 @@ export class IsolatedDaemon {
 				}
 			}
 		} finally {
+			// Once another test set its own dir, a daemon started since may be that test's: the
+			// descendants are this dir's only while the env still names it.
+			const started = process.env[DAEMON_DIR_ENV] === this.dir ? this.#startedDaemons() : [];
 			if (process.env[DAEMON_DIR_ENV] === this.dir) {
 				if (this.#previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			killDaemonsOf(this.dir);
+			killDaemonsOf(this.dir, started);
 			await fs.rm(this.dir, { recursive: true, force: true });
 		}
 	}
