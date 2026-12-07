@@ -7903,7 +7903,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
-			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
 			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
 			sharpshooterFlushed,
 		]);
@@ -7920,10 +7919,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#movedFromEmptySessionFile = undefined;
 		this.#closeAllProviderSessions("dispose");
 		this.#maintenance.cancelSpeculation();
-		// Detach before the drain so a late agent_end starts no auto-retain and the tool-retain
-		// queue takes no more items. The final retain below still runs on this disposed state:
-		// the transcript retain path must not require the session to own the state or the queue
-		// to be open (hindsight-auto-retain.test.ts pins this).
+		// Stop the live Hindsight drain before the bounded shutdown attempt below.
+		// The final transcript can still be published after the state is detached.
 		this.setHindsightSessionState(undefined);
 		hindsightState?.dispose();
 

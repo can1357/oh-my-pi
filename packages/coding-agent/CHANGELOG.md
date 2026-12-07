@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed Hindsight losing the last turns when a session closes before the server responds or a short session is resumed without new turns ([#22024](https://github.com/can1357/oh-my-pi/issues/22024), [#22116](https://github.com/can1357/oh-my-pi/pull/22116) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
 

@@ -138,6 +138,20 @@ async function retainAndFlush(session: HasState, content: string): Promise<void>
 	await state(session).flushRetainQueue();
 }
 
+async function settleAgentEnd(session: HasState & { emit: AgentSessionEventListener }): Promise<void> {
+	const current = state(session);
+	const settled = Promise.withResolvers<void>();
+	vi.spyOn(current, "flushRetainQueue").mockImplementationOnce(async () => {
+		try {
+			await current.retainQueue.flush();
+		} finally {
+			settled.resolve();
+		}
+	});
+	session.emit({ type: "agent_end", messages: [] });
+	await settled.promise;
+}
+
 const applyBankId = (session: HasState, settings: Settings, bankId: string) => {
 	cfgHindsightBankId.set(settings, bankId);
 	return hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
@@ -173,8 +187,7 @@ describe("hindsightBackend.start", () => {
 		] as const) {
 			entries.push({ role: "user", text: `${turn} user message that is long enough` });
 			entries.push({ role: "assistant", text: `${turn} assistant reply that is long enough` });
-			session.emit({ type: "agent_end", messages: [] });
-			await Bun.sleep(0);
+			await settleAgentEnd(session);
 			expect(retainSpy).toHaveBeenCalledTimes(calls);
 		}
 		expect(retainSpy.mock.calls[0]?.[2]?.timestamp).toBeInstanceOf(Date);
@@ -482,8 +495,7 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 		expect(state(session).bankId).toBe("live-Minigames-proj");
 		expect(session.listenerCount()).toBe(1);
 
-		session.emit({ type: "agent_end", messages: [] });
-		await Bun.sleep(0);
+		await settleAgentEnd(session);
 		expect(retainSpy).toHaveBeenCalledTimes(1);
 		expect(retainSpy.mock.calls[0][0]).toBe("live-Minigames-proj");
 	});
@@ -555,12 +567,15 @@ describe("hindsightBackend cwd rebind", () => {
 			await retainAndFlush(session, "destination fact");
 
 			expect(createBank).toHaveBeenCalledTimes(2);
-			expect(createBank).toHaveBeenLastCalledWith(bankId, {
-				reflectMission:
-					missionSetting === cfgHindsightBankMission ? "destination mission" : "original reflect mission",
-				retainMission:
-					missionSetting === cfgHindsightRetainMission ? "destination mission" : "original retain mission",
-			});
+			expect(createBank).toHaveBeenLastCalledWith(
+				bankId,
+				expect.objectContaining({
+					reflectMission:
+						missionSetting === cfgHindsightBankMission ? "destination mission" : "original reflect mission",
+					retainMission:
+						missionSetting === cfgHindsightRetainMission ? "destination mission" : "original retain mission",
+				}),
+			);
 		} finally {
 			session.getHindsightSessionState()?.dispose();
 		}

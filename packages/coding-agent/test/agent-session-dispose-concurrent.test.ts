@@ -67,7 +67,6 @@ describe("AgentSession concurrent disposal", () => {
 		});
 		const session = createSession({ ownedAsyncJobManager: owned });
 		const hindsight: HindsightSessionState = Object.create(HindsightSessionState.prototype);
-		vi.spyOn(hindsight, "flushRetainQueue").mockImplementation(writer("hindsight"));
 		vi.spyOn(hindsight, "retainRemainingTurns").mockImplementation(async () => {
 			order.push("hindsight-turns");
 		});
@@ -87,14 +86,15 @@ describe("AgentSession concurrent disposal", () => {
 		gate.resolve();
 		await dispose;
 
-		expect(startedTogether).toEqual(["async:start", "hindsight:start", "mnemopi:start"]);
+		expect(startedTogether).toEqual(["async:start", "mnemopi:start"]);
 		const closeAt = order.indexOf("session:close");
-		for (const end of ["async:end", "hindsight:end", "mnemopi:end"]) {
+		for (const end of ["async:end", "mnemopi:end"]) {
 			expect(closeAt).toBeGreaterThan(order.indexOf(end));
 		}
 		// Hindsight's final retain reads the transcript once the writers and the run have settled.
 		const finalRetainAt = order.indexOf("hindsight-turns");
-		expect(finalRetainAt).toBeGreaterThan(order.indexOf("hindsight:end"));
+		expect(finalRetainAt).toBeGreaterThan(order.indexOf("async:end"));
+		expect(finalRetainAt).toBeGreaterThan(order.indexOf("mnemopi:end"));
 		expect(closeAt).toBeGreaterThan(finalRetainAt);
 	});
 

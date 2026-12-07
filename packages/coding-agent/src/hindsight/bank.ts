@@ -138,6 +138,7 @@ export async function ensureBankExists(
 	bankId: string,
 	config: HindsightConfig,
 	banksSet: HindsightBankSet,
+	signal?: AbortSignal,
 ): Promise<void> {
 	if (banksSet.has(bankId)) return;
 
@@ -148,6 +149,7 @@ export async function ensureBankExists(
 		await client.createBank(bankId, {
 			reflectMission: mission || undefined,
 			retainMission: retainMission || undefined,
+			signal,
 		});
 		banksSet.add(bankId);
 		if (banksSet.size > MISSION_SET_CAP) {
