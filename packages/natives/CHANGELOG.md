@@ -12,6 +12,9 @@
 ### Changed
 
 - `VcsDiffOptions.maxBytes` now limits the rendered patch, while `maxInputBytes` limits the size of file contents before rendering. Use `skipLargeFiles` to omit oversized files from the diff ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+### Added
+
+- Added the `zai` remote reader kind (Z.AI Web Reader) and per-backend `headers` to `ReaderRemoteBackend` ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
 

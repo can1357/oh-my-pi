@@ -4321,11 +4321,13 @@ export interface ReaderOutput {
 /** Configuration for one remote reader. */
 export interface ReaderRemoteBackend {
   /** Remote reader service. */
-  kind: "jina" | "firecrawl" | "parallel"
+  kind: "jina" | "firecrawl" | "parallel" | "zai"
   /** API key for the service. */
   apiKey?: string
   /** Override the service's default base URL. */
   baseUrl?: string
+  /** Extra request headers; a header the reader sets itself keeps its value. */
+  headers?: Array<ReaderHeader>
 }
 
 /** Result of the requested fetch or browser load. */

@@ -155,12 +155,14 @@ pub struct ReaderSiteSetting {
 #[napi(object)]
 pub struct ReaderRemoteBackend {
 	/// Remote reader service.
-	#[napi(ts_type = "\"jina\" | \"firecrawl\" | \"parallel\"")]
+	#[napi(ts_type = "\"jina\" | \"firecrawl\" | \"parallel\" | \"zai\"")]
 	pub kind:     String,
 	/// API key for the service.
 	pub api_key:  Option<String>,
 	/// Override the service's default base URL.
 	pub base_url: Option<String>,
+	/// Extra request headers; a header the reader sets itself keeps its value.
+	pub headers:  Option<Vec<ReaderHeader>>,
 }
 
 /// An HTTP header. Repeated header names are preserved in the header array.
@@ -345,9 +347,19 @@ impl Reader {
 			.into_iter()
 			.map(|backend| {
 				let kind = remote::Kind::parse(&backend.kind).ok_or_else(|| {
-					Error::from_reason("Invalid remote kind: expected jina, firecrawl, or parallel")
+					Error::from_reason("Invalid remote kind: expected jina, firecrawl, parallel, or zai")
 				})?;
-				Ok(remote::Backend { kind, api_key: backend.api_key, base_url: backend.base_url })
+				Ok(remote::Backend {
+					kind,
+					api_key: backend.api_key,
+					base_url: backend.base_url,
+					headers: backend
+						.headers
+						.unwrap_or_default()
+						.into_iter()
+						.map(|header| (header.name, header.value))
+						.collect(),
+				})
 			})
 			.collect::<Result<Vec<_>>>()?;
 		Ok(Self {

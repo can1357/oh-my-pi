@@ -7,6 +7,7 @@
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Added native web search for Z.AI and Zhipu GLM models: a GLM session's `web_search` runs Z.AI's Web Search API on the session model's own key and endpoint ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
+- Added Z.AI's Web Reader as a URL reader for GLM sessions on `zai` or `zhipu-coding-plan`: it runs on the session model's own key and host after the other remote readers, or first with `providers.fetch: zai`; a `providers.fetch` reader the session cannot use now leaves the local rendering first ([#22134](https://github.com/can1357/oh-my-pi/pull/22134) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Changed
 
