@@ -1,22 +1,33 @@
 /**
- * OpenStreetMap places behind the `lookup` tool, keyless.
+ * OpenStreetMap places behind the `lookup` tool.
  *
  * Nominatim geocodes `location` and searches `query` inside its bounding box
  * (special phrases such as "cafe" or "pharmacy" match OSM tags, other words
  * match names). When that finds nothing, an Overpass tag search over the same
  * box looks for the words in names, brands and category tags.
  *
- * The public Nominatim instance allows one request per second from an
- * identified client and asks clients to cache results
- * (https://operations.osmfoundation.org/policies/nominatim/): requests to it
- * are spaced a second apart per process, carry omp's user agent, and every
- * response is cached for an hour. `NOMINATIM_URL` and `OVERPASS_URL` point at
- * self-hosted instances instead.
+ * The public Nominatim usage policy
+ * (https://operations.osmfoundation.org/policies/nominatim/) caps traffic per
+ * application and excludes built-in generic place search, so the backend joins
+ * the automatic order only with a configured `NOMINATIM_URL` (a self-hosted or
+ * otherwise authorized instance); the public instance is used only when the
+ * user selects `osm` in `providers.lookup`. Requests to the public instance are
+ * spaced a second apart in this process and carry omp's user agent, and replies
+ * are cached for an hour per transport. `OVERPASS_URL` replaces the public
+ * Overpass server.
  */
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { $env, sleepUntil, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { withHardTimeout } from "../../search/providers/utils";
-import { type LookupBackend, LookupError, type LookupItem, type LookupRequest, type LookupResponse } from "../types";
+import {
+	type LookupAvailability,
+	type LookupBackend,
+	LookupError,
+	type LookupItem,
+	type LookupRequest,
+	type LookupResponse,
+} from "../types";
 
 const NOMINATIM_PUBLIC_URL = "https://nominatim.openstreetmap.org";
 const OVERPASS_PUBLIC_URL = "https://overpass-api.de/api/interpreter";
@@ -72,23 +83,38 @@ interface BoundingBox {
 	east: number;
 }
 
-const cache = new Map<string, { expires: number; value: unknown }>();
+type Cache = Map<string, { expires: number; value: unknown }>;
+/**
+ * Response caches, one per transport: a reply fetched through one caller's `fetch` (which may carry
+ * credentials) is never served to a caller using another transport.
+ */
+let caches = new WeakMap<object, Cache>();
 /** Start of the next allowed request to the public Nominatim instance, shared by every lookup in this process. */
 let nextNominatimAt = 0;
 
-/** Clear the response cache and the request spacing, so tests neither wait on nor see each other. */
+/** Clear the response caches and the request spacing, so tests neither wait on nor see each other. */
 export function resetOsmStateForTests(): void {
-	cache.clear();
+	caches = new WeakMap();
 	nextNominatimAt = 0;
 }
 
+function cacheFor(transport: object): Cache {
+	let cache = caches.get(transport);
+	if (!cache) {
+		cache = new Map();
+		caches.set(transport, cache);
+	}
+	return cache;
+}
+
 /**
- * GET (or POST, for Overpass) a JSON document through the cache. Requests to
+ * GET (or POST, for Overpass) a JSON document through the transport's cache. Requests to
  * the public Nominatim instance wait for this process's next one-second slot;
- * slots are claimed in call order before waiting.
+ * slots are claimed in call order before waiting. `signal` already carries the lookup's hard timeout.
  */
 async function fetchJson<T extends object>(
 	request: LookupRequest,
+	signal: AbortSignal,
 	service: string,
 	url: string,
 	init: {
@@ -99,24 +125,25 @@ async function fetchJson<T extends object>(
 		failure?: (value: T) => string | undefined;
 	} = {},
 ): Promise<T> {
+	const transport = request.fetch ?? fetch;
+	const cache = cacheFor(transport);
 	const key = `${url}\n${init.body ?? ""}`;
 	const hit = cache.get(key);
 	if (hit && hit.expires > Date.now()) return hit.value as T;
 
-	const signal = withHardTimeout(request.signal, request.timeoutMs);
 	if (init.throttle) {
 		const now = Date.now();
 		const slot = Math.max(now, nextNominatimAt);
 		nextNominatimAt = slot + NOMINATIM_INTERVAL_MS;
 		if (slot > now) await sleepUntil(slot, signal);
 	}
-	const response = await (request.fetch ?? fetch)(url, {
+	const response = await transport(url, {
 		method: init.method ?? "GET",
 		body: init.body,
 		headers: { Accept: "application/json", "User-Agent": USER_AGENT },
 		signal,
 	});
-	const body = await readBoundedBody(response, response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES);
+	const body = await readBoundedBody(response, response.ok ? MAX_RESPONSE_BYTES : MAX_ERROR_BYTES, { signal });
 	const text = body ? new TextDecoder().decode(body.bytes) : "";
 	if (!response.ok) {
 		throw new LookupError(
@@ -139,11 +166,16 @@ async function fetchJson<T extends object>(
 	return value;
 }
 
-async function nominatimSearch(request: LookupRequest, params: Record<string, string>): Promise<NominatimPlace[]> {
+async function nominatimSearch(
+	request: LookupRequest,
+	signal: AbortSignal,
+	params: Record<string, string>,
+): Promise<NominatimPlace[]> {
 	const base = ($env.NOMINATIM_URL?.trim() || NOMINATIM_PUBLIC_URL).replace(/\/+$/, "");
 	const search = new URLSearchParams({ format: "jsonv2", ...params });
 	const places = await fetchJson<NominatimPlace[] | { error?: string }>(
 		request,
+		signal,
 		"OpenStreetMap Nominatim",
 		`${base}/search?${search}`,
 		{
@@ -177,6 +209,7 @@ function boundingBox(place: NominatimPlace): BoundingBox | undefined {
  */
 async function overpassSearch(
 	request: LookupRequest,
+	signal: AbortSignal,
 	query: string,
 	box: BoundingBox,
 	limit: number,
@@ -191,13 +224,19 @@ async function overpassSearch(
 	const bbox = `${box.south},${box.west},${box.north},${box.east}`;
 	const ql = `[out:json][timeout:25];nwr[~"${OVERPASS_SEARCH_KEYS}"~"${pattern}",i](${bbox});out center tags ${limit};`;
 	const url = $env.OVERPASS_URL?.trim() || OVERPASS_PUBLIC_URL;
-	// Overpass reports query timeouts and memory limits in `remark` beside partial or empty `elements`.
-	const reply = await fetchJson<{ elements?: OverpassElement[]; remark?: string }>(request, "Overpass", url, {
+	// Overpass reports query timeouts and memory limits in `remark` beside partial or empty `elements`;
+	// a reply without an `elements` array is not an Overpass result (a misconfigured endpoint, a proxy page).
+	const reply = await fetchJson<{ elements?: OverpassElement[]; remark?: string }>(request, signal, "Overpass", url, {
 		method: "POST",
 		body: new URLSearchParams({ data: ql }),
-		failure: value => (value.remark?.startsWith("runtime error") ? value.remark : undefined),
+		failure: value =>
+			value.remark?.startsWith("runtime error")
+				? value.remark
+				: Array.isArray(value.elements)
+					? undefined
+					: "reply has no `elements` array",
 	});
-	return Array.isArray(reply.elements) ? reply.elements : [];
+	return reply.elements!;
 }
 
 /** `amenity=fast_food` → `fast food (amenity)`. */
@@ -206,21 +245,32 @@ function categoryText(key: string | undefined, value: string | undefined): strin
 	return key ? `${value.replaceAll("_", " ")} (${key})` : value.replaceAll("_", " ");
 }
 
+/**
+ * Nominatim omits `osm_type` and `osm_id` for postcode hits, which still have coordinates and a
+ * display name; those link the map at the coordinates instead of an OSM object page.
+ */
 function nominatimItem(place: NominatimPlace): LookupItem | undefined {
-	if (!place.osm_type || place.osm_id === undefined) return undefined;
 	const tags = place.extratags;
 	const lat = Number(place.lat);
 	const lng = Number(place.lon);
+	const hasObject = Boolean(place.osm_type) && place.osm_id !== undefined;
+	const hasPoint = Number.isFinite(lat) && Number.isFinite(lng);
+	if (!hasObject && !hasPoint) return undefined;
 	return {
-		title: place.name || place.display_name?.split(",")[0]?.trim() || `${place.osm_type} ${place.osm_id}`,
-		url: `${OSM_BROWSE_URL}/${place.osm_type}/${place.osm_id}`,
+		title:
+			place.name ||
+			place.display_name?.split(",")[0]?.trim() ||
+			(hasObject ? `${place.osm_type} ${place.osm_id}` : `${lat}, ${lng}`),
+		url: hasObject
+			? `${OSM_BROWSE_URL}/${place.osm_type}/${place.osm_id}`
+			: `${OSM_BROWSE_URL}/?mlat=${lat}&mlon=${lng}#map=16/${lat}/${lng}`,
 		description:
 			[categoryText(place.category, place.type), tags?.website ?? tags?.["contact:website"]]
 				.filter(Boolean)
 				.join(" · ") || undefined,
 		address: place.display_name,
-		lat: Number.isFinite(lat) ? lat : undefined,
-		lng: Number.isFinite(lng) ? lng : undefined,
+		lat: hasPoint ? lat : undefined,
+		lng: hasPoint ? lng : undefined,
 		phone: tags?.phone ?? tags?.["contact:phone"],
 		times: tags?.opening_hours,
 		source: SOURCE,
@@ -257,22 +307,26 @@ function overpassItem(element: OverpassElement): LookupItem | undefined {
 	};
 }
 
-/** Search OpenStreetMap places: `query` within `location` when given, else anywhere. */
+/**
+ * Search OpenStreetMap places: `query` within `location` when given, else anywhere. One hard
+ * timeout covers the whole lookup (geocoding, the bounded search and Overpass), not each request.
+ */
 async function lookupPlaces(request: LookupRequest): Promise<LookupResponse> {
 	const query = request.query?.trim();
 	if (!query) throw new LookupError('lookup kind "places" needs `query` (what or which place).', "osm");
 	const limit = Math.min(Math.max(Math.floor(request.limit ?? DEFAULT_LIMIT), 1), MAX_LIMIT);
 	const details = { limit: String(limit), extratags: "1", addressdetails: "0" };
+	const signal = withHardTimeout(request.signal, request.timeoutMs);
 	const location = request.location?.trim();
 	if (!location) {
-		const places = await nominatimSearch(request, { q: query, ...details });
+		const places = await nominatimSearch(request, signal, { q: query, ...details });
 		return { provider: "osm", kind: "places", items: places.flatMap(place => nominatimItem(place) ?? []) };
 	}
 
-	const [area] = await nominatimSearch(request, { q: location, limit: "1" });
+	const [area] = await nominatimSearch(request, signal, { q: location, limit: "1" });
 	const box = area && boundingBox(area);
 	if (!box) throw new LookupError(`OpenStreetMap could not find the location "${location}".`, "osm", 404);
-	const places = await nominatimSearch(request, {
+	const places = await nominatimSearch(request, signal, {
 		q: query,
 		...details,
 		viewbox: `${box.west},${box.north},${box.east},${box.south}`,
@@ -289,7 +343,7 @@ async function lookupPlaces(request: LookupRequest): Promise<LookupResponse> {
 			warnings: [`No OpenStreetMap match; "${location}" is too large for a tag search, so name a city or district.`],
 		};
 	}
-	const elements = await overpassSearch(request, query, box, limit);
+	const elements = await overpassSearch(request, signal, query, box, limit);
 	return { provider: "osm", kind: "places", items: elements.flatMap(element => overpassItem(element) ?? []) };
 }
 
@@ -297,10 +351,14 @@ export class OsmLookupBackend implements LookupBackend {
 	readonly id = "osm";
 	readonly label = "OpenStreetMap";
 	readonly kinds = ["places"] as const;
-	readonly credentialHint = "nothing (keyless)";
+	readonly credentialHint = "NOMINATIM_URL (self-hosted Nominatim) or providers.lookup = osm for the public instance";
 
-	isAvailable(): boolean {
-		return true;
+	/**
+	 * The public Nominatim instance's usage policy rules out built-in generic place search, so the
+	 * backend needs a configured `NOMINATIM_URL` unless the user picked `osm` in `providers.lookup`.
+	 */
+	isAvailable(_authStorage: AuthStorage, context: LookupAvailability): boolean {
+		return context.selected || Boolean($env.NOMINATIM_URL?.trim());
 	}
 
 	lookup(request: LookupRequest): Promise<LookupResponse> {

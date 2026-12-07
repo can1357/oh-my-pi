@@ -5,7 +5,7 @@
 ### Added
 
 - Added the `lookup` tool (`lookup.enabled`): places, shopping, flights, hotels, images and companies or people as structured results with prices, ratings and links, served by Parallel ([#22072](https://github.com/can1357/oh-my-pi/pull/22072) by [@Xytronix](https://github.com/Xytronix))
-- Added a keyless OpenStreetMap backend (`osm`) for `lookup` places, so places work without a Parallel key: Nominatim, then an Overpass tag search, within the usage policy's one request per second ([#22078](https://github.com/can1357/oh-my-pi/pull/22078) by [@Xytronix](https://github.com/Xytronix))
+- Added an OpenStreetMap backend (`osm`) for `lookup` places: Nominatim, then an Overpass tag search. `auto` uses it only with a self-hosted Nominatim (`NOMINATIM_URL`); the public instance is used only when `providers.lookup` is set to `osm` ([#22078](https://github.com/can1357/oh-my-pi/pull/22078) by [@Xytronix](https://github.com/Xytronix))
 - Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 - Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
 

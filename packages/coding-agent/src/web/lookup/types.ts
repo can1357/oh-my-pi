@@ -87,17 +87,23 @@ export interface LookupRequest extends LookupQuery {
 	sessionId?: string;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
-	/** Hard timeout for the backend transport, in milliseconds. */
+	/** Hard timeout for the whole backend call, in milliseconds. */
 	timeoutMs?: number;
+}
+
+/** What `isAvailable` knows about the user's choice besides credentials. */
+export interface LookupAvailability {
+	/** The user named this backend in `providers.lookup`. */
+	selected: boolean;
 }
 
 export interface LookupBackend {
 	readonly id: LookupProviderId;
 	readonly label: string;
 	readonly kinds: readonly LookupKind[];
-	/** Environment variable or login that makes the backend available, named in "not configured" errors. */
+	/** Environment variable, login or setting that makes the backend available, named in "not configured" errors. */
 	readonly credentialHint: string;
-	isAvailable(authStorage: AuthStorage): boolean | Promise<boolean>;
+	isAvailable(authStorage: AuthStorage, context: LookupAvailability): boolean | Promise<boolean>;
 	lookup(request: LookupRequest): Promise<LookupResponse>;
 }
 

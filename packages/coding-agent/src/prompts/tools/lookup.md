@@ -1,6 +1,6 @@
 Structured vertical search: places, products, flights, hotels, images, companies and people. Returns normalized items (title, url, price, rating, address, times, source) instead of web pages.
 Per kind:
-- places: `query` (what or which place), optional `location`.
+- places: `query` (what or which place), optional `location`. `provider: "osm"` (OpenStreetMap) works only when the user configured it.
 - shopping: `query` (product), optional `location` as a 2-letter country code.
 - flights: `origin`, `destination` (IATA codes, comma-separated for alternatives), `depart`, optional `return`, `guests` (adults).
 - hotels: `location`, `checkin`, `checkout`, optional `guests`.

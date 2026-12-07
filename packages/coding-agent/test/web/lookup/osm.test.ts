@@ -277,4 +277,120 @@ describe("OpenStreetMap lookup backend", () => {
 		expect(outcome.response.provider).toBe("osm");
 		expect(outcome.response.items.map(item => item.title)).toEqual(["Coffee Room"]);
 	});
+
+	it("keeps the public Nominatim instance out of auto unless the user selects osm", async () => {
+		delete Bun.env.NOMINATIM_URL;
+		delete Bun.env.PARALLEL_API_KEY;
+		const http = osmFetch({ places: [COFFEE_ROOM] });
+
+		await expect(
+			runLookup({ kind: "places", query: "Coffee Room Berlin" }, { authStorage, fetch: http.fetch }),
+		).rejects.toThrow('No lookup backend for "places" is configured');
+		await expect(
+			runLookup(
+				{ kind: "places", query: "Coffee Room Berlin", provider: "osm" },
+				{ authStorage, fetch: http.fetch },
+			),
+		).rejects.toThrow("OpenStreetMap is not configured");
+		expect(http.requests).toHaveLength(0);
+
+		const outcome = await runLookup(
+			{ kind: "places", query: "Coffee Room Berlin" },
+			{ authStorage, fetch: http.fetch, preference: "osm" },
+		);
+		expect(outcome.response.provider).toBe("osm");
+		expect(http.requests.map(({ url }) => url.origin)).toEqual(["https://nominatim.openstreetmap.org"]);
+	});
+
+	it("falls back to OpenStreetMap with the failure recorded when a configured Parallel fails", async () => {
+		Bun.env.PARALLEL_API_KEY = "test-parallel-key";
+		const withKey = createInMemoryAuthStorage();
+		const http = osmFetch({ places: [COFFEE_ROOM] });
+		const fetch: FetchImpl = async (input, init) => {
+			if (String(input).startsWith("https://api.parallel.ai")) {
+				return Response.json({ error: { message: "upstream unavailable" } }, { status: 503 });
+			}
+			return http.fetch(input, init);
+		};
+
+		try {
+			const outcome = await runLookup(
+				{ kind: "places", query: "Coffee Room Berlin" },
+				{ authStorage: withKey, fetch },
+			);
+
+			expect(outcome.response.provider).toBe("osm");
+			expect(outcome.response.items.map(item => item.title)).toEqual(["Coffee Room"]);
+			expect(outcome.failures.map(failure => failure.provider)).toEqual(["parallel"]);
+			expect(outcome.failures[0]!.message).toContain("503");
+		} finally {
+			withKey.close();
+		}
+	});
+
+	it("does not serve one transport's cached reply to a caller with another transport", async () => {
+		const first = osmFetch({ places: [COFFEE_ROOM] });
+		const second = osmFetch({ places: [] });
+
+		await places({ query: "Coffee Room" }, first.fetch);
+		const other = await places({ query: "Coffee Room" }, second.fetch);
+
+		expect(second.requests).toHaveLength(1);
+		expect(other.items).toEqual([]);
+	});
+
+	it("bounds the whole lookup by one timeout signal, not one per request", async () => {
+		const http = osmFetch({ area: [MITTE], places: [], overpass: { elements: [] } });
+		const signals: (AbortSignal | null | undefined)[] = [];
+		const recording: FetchImpl = (input, init) => {
+			signals.push(init?.signal);
+			return http.fetch(input, init);
+		};
+
+		await places({ query: "ramen", location: "Berlin Mitte" }, recording);
+
+		// Geocoding, the bounded search and Overpass share one deadline instead of starting a fresh one each.
+		expect(signals).toHaveLength(3);
+		expect(signals[0]).toBeInstanceOf(AbortSignal);
+		expect(new Set(signals).size).toBe(1);
+	});
+
+	it("rejects an Overpass reply without an elements array and does not cache it", async () => {
+		const http = osmFetch({ area: [MITTE], places: [], overpass: { version: 0.6 } });
+
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await expect(places({ query: "ramen", location: "Berlin Mitte" }, http.fetch)).rejects.toThrow(
+				"Overpass error: reply has no `elements` array",
+			);
+		}
+		expect(http.requests.filter(({ url }) => url.pathname.endsWith("/interpreter"))).toHaveLength(2);
+	});
+
+	it("keeps a Nominatim hit without an OSM object, such as a postcode, with a map link", async () => {
+		const postcode = {
+			lat: "52.5385",
+			lon: "13.4110",
+			category: "place",
+			type: "postcode",
+			name: "",
+			display_name: "10435, Prenzlauer Berg, Berlin, Deutschland",
+		};
+		const http = osmFetch({ places: [postcode] });
+
+		const response = await places({ query: "10435" }, http.fetch);
+
+		expect(response.items).toEqual([
+			{
+				title: "10435",
+				url: "https://www.openstreetmap.org/?mlat=52.5385&mlon=13.411#map=16/52.5385/13.411",
+				description: "postcode (place)",
+				address: postcode.display_name,
+				lat: 52.5385,
+				lng: 13.411,
+				phone: undefined,
+				times: undefined,
+				source: "OpenStreetMap",
+			},
+		]);
+	});
 });

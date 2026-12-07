@@ -23,7 +23,8 @@ export const LOOKUP_BACKENDS: Readonly<Record<LookupProviderId, LookupBackend>> 
 
 /** Backends `auto` tries for each kind, in order. A kind with no entry has no backend yet. */
 export const LOOKUP_DEFAULT_ORDER: Readonly<Record<LookupKind, readonly LookupProviderId[]>> = {
-	// Keyless OpenStreetMap answers places when Parallel is not configured or fails.
+	// OpenStreetMap answers places when Parallel is not configured or fails, given a self-hosted
+	// Nominatim (`NOMINATIM_URL`) or `providers.lookup = osm`.
 	places: ["parallel", "osm"],
 	shopping: ["parallel"],
 	flights: ["parallel"],
@@ -88,7 +89,7 @@ export async function runLookup(
 				backend.id,
 			);
 		}
-		if (!(await backend.isAvailable(options.authStorage))) {
+		if (!(await backend.isAvailable(options.authStorage, { selected: options.preference === backend.id }))) {
 			throw new LookupError(`${backend.label} is not configured: set ${backend.credentialHint}.`, backend.id);
 		}
 		try {
@@ -115,7 +116,8 @@ export async function runLookup(
 	const backends = ids.map(id => LOOKUP_BACKENDS[id]);
 	const available: LookupBackend[] = [];
 	for (const backend of backends) {
-		if (await backend.isAvailable(options.authStorage)) available.push(backend);
+		if (await backend.isAvailable(options.authStorage, { selected: preferred === backend.id }))
+			available.push(backend);
 	}
 	if (available.length === 0) {
 		const hints = backends.map(backend => `${backend.credentialHint} (${backend.label})`);

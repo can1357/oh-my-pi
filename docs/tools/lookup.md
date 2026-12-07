@@ -56,24 +56,25 @@
 | `images`   | `POST /v1/images/search`             | `query`                                        |
 | `entities` | `POST /v1beta/findall/entity-search` | `query`                                        |
 
-5. The OpenStreetMap backend (`osm`, places only, keyless) runs after Parallel in the automatic order, so it answers places when no `PARALLEL_API_KEY` is set or Parallel fails. With a `location` it geocodes it with Nominatim, then searches `query` inside the location's bounding box (`viewbox`, `bounded=1`), widened to at least 0.02° (1–2 km) per side around its centre so an address or a single POI searches its surroundings; Nominatim matches special phrases such as "cafe" or "pharmacy" to OSM tags and other words to names. When that finds nothing and the box spans at most one degree, an Overpass query looks for the words in `name`, `brand`, and category tags (`amenity`, `shop`, `cuisine`, …) within the box. Without a `location` it runs one Nominatim search for `query`. Items link the OSM object page and carry the address, coordinates, phone, `opening_hours` as `times`, and the category and website as description; `source` is `OpenStreetMap`.
+5. The OpenStreetMap backend (`osm`, places only, keyless) runs after Parallel in the automatic order when `NOMINATIM_URL` names a self-hosted (or otherwise authorized) Nominatim, so it answers places when no `PARALLEL_API_KEY` is set or Parallel fails. The public instance at `nominatim.openstreetmap.org` is used only when `providers.lookup` is set to `osm`: its [usage policy](https://operations.osmfoundation.org/policies/nominatim/) caps traffic per application and excludes built-in generic place search, so `auto` never sends queries to it. With a `location` it geocodes it with Nominatim, then searches `query` inside the location's bounding box (`viewbox`, `bounded=1`), widened to at least 0.02° (1–2 km) per side around its centre so an address or a single POI searches its surroundings; Nominatim matches special phrases such as "cafe" or "pharmacy" to OSM tags and other words to names. When that finds nothing and the box spans at most one degree, an Overpass query looks for the words in `name`, `brand`, and category tags (`amenity`, `shop`, `cuisine`, …) within the box. Without a `location` it runs one Nominatim search for `query`. Items link the OSM object page (a map link at the coordinates for hits without an OSM object, such as postcodes) and carry the address, coordinates, phone, `opening_hours` as `times`, and the category and website as description; `source` is `OpenStreetMap`.
 
 ## Side Effects
 
 - Network: one request per tried backend; OpenStreetMap places with a `location` makes two Nominatim requests and, when they find nothing, one Overpass request. Parallel bills each call against the account of the configured key.
-- OpenStreetMap usage policy: requests to the public Nominatim instance are spaced 1.1 s apart per process and send omp's user agent (`omp/<version>`), and every Nominatim and Overpass reply is cached in memory for an hour. `NOMINATIM_URL` and `OVERPASS_URL` point the backend at self-hosted instances (no spacing for a non-public Nominatim).
+- OpenStreetMap: requests to the public Nominatim instance are spaced 1.1 s apart within one process and send omp's user agent (`omp/<version>`); this does not coordinate across processes or machines. Nominatim and Overpass replies are cached in memory for an hour, separately per caller-supplied `fetch` transport. `OVERPASS_URL` replaces the public Overpass server.
 
 ## Limits & Caps
 
 - `limit` defaults to 10; search kinds send at most 20 as `advanced_settings.max_results`. Entity search sends `match_limit` within 5..1000 and trims the reply to `limit`.
-- Each backend call has a 90 s hard timeout.
+- Each backend call has a 90 s hard timeout; for OpenStreetMap it covers geocoding, the bounded search, and Overpass together.
 - OpenStreetMap returns at most 40 places (Nominatim's cap); the public Overpass server is often at capacity, and its failures surface as backend errors.
 - Flight prices are in USD (the backend default).
 
 ## Errors
 
 - No backend serves the kind (`jobs`, `events`, `news`, `trends` until a backend adds them): `No lookup backend serves kind "<kind>" yet; supported kinds: …`.
-- No configured backend for the kind: `No lookup backend for "<kind>" is configured: set PARALLEL_API_KEY (Parallel).` OpenStreetMap needs no key, so `places` always has a backend.
+- No configured backend for the kind: `No lookup backend for "<kind>" is configured: set PARALLEL_API_KEY (Parallel).` For `places` the message also names `NOMINATIM_URL` or `providers.lookup = osm` (OpenStreetMap). Naming `provider: "osm"` without either fails with `OpenStreetMap is not configured: …`.
+- An Overpass reply without an `elements` array fails as `Overpass error: reply has no \`elements\` array` and is not cached.
 - Missing or malformed required field: `lookup kind "<kind>" needs \`<field>\` (…)`or`\`<field>\` must be a YYYY-MM-DD date`.
 - Backend HTTP errors surface as `Parallel API error (<status>): <detail>`, `OpenStreetMap Nominatim error (<status>): <detail>`, or `Overpass error (<status>): <detail>`; an unknown `location` reports `OpenStreetMap could not find the location "<location>".`
 
