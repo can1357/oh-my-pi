@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { completeSimple } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -589,6 +590,28 @@ describe("OpenCode provider discovery", () => {
 		});
 	});
 
+	test("replaces a warm Savant Chat Completions cache with the native Responses route on upgrade (#22008)", async () => {
+		await withTempDir(async dir => {
+			const id = "subq-savant-1.4-free";
+			const { specs } = await discover("opencode-go", [id]);
+			const stale = modelSpec(id, "openai-completions", "opencode-go", { baseUrl: GO_V1 });
+			const { options, cacheDbPath, upgrade } = await upgradeCache(dir, id, [stale], async () => specs);
+
+			const offline = await resolveProviderModels({ ...options, cacheDbPath }, "offline");
+			expect(offline.models.find(model => model.id === id)).toMatchObject({
+				api: "openai-responses",
+				baseUrl: GO_V1,
+			});
+
+			const { result, fetches } = await upgrade();
+			expect(fetches).toBe(1);
+			expect(result.models.find(model => model.id === id)).toMatchObject({
+				api: "openai-responses",
+				baseUrl: GO_V1,
+			});
+		});
+	});
+
 	test("replaces a cached $0 Go Flash alias with the reviewed rate card on upgrade (#15357)", async () => {
 		await withTempDir(async dir => {
 			// The alias row carries the gateway defaults, under the older binary's cache identity.
@@ -713,6 +736,82 @@ describe("OpenCode provider discovery", () => {
 		const { options, byId } = await discover(provider, [id]);
 		expect(byId.get(id)).toMatchObject({ api, ...(baseUrl ? { baseUrl } : {}) });
 		if (dropListed) expect(options.dropCachedModelIdsOnStaticMismatch).toContain(id);
+	});
+
+	test("posts Savant tool results directly to OpenCode Go Responses (#22008)", async () => {
+		const id = "subq-savant-1.4-free";
+		const { byId } = await discover("opencode-go", [id]);
+		const model = buildModel(byId.get(id)!);
+		const requests: Array<{ url: string; body: unknown }> = [];
+		const response = await completeSimple(
+			model,
+			{
+				messages: [
+					{ role: "user", content: "Check the temperature", timestamp: 0 },
+					{
+						role: "assistant",
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						content: [{ type: "toolCall", id: "call_temp|fc_temp", name: "temperature", arguments: {} }],
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { ...model.cost, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: 1,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "call_temp|fc_temp",
+						toolName: "temperature",
+						content: [{ type: "text", text: "15C" }],
+						isError: false,
+						timestamp: 2,
+					},
+				],
+			},
+			{
+				apiKey: "test-key",
+				fetch: async (input, init) => {
+					requests.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+					const item = { type: "message", id: "msg_temp", role: "assistant" };
+					const events = [
+						{ type: "response.output_item.added", item: { ...item, status: "in_progress", content: [] } },
+						{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+						{ type: "response.output_text.delta", delta: "15C" },
+						{
+							type: "response.output_item.done",
+							item: { ...item, status: "completed", content: [{ type: "output_text", text: "15C" }] },
+						},
+						{
+							type: "response.completed",
+							response: { status: "completed", usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } },
+						},
+					];
+					return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			},
+		);
+		expect(requests).toEqual([
+			{
+				url: `${GO_V1}/responses`,
+				body: expect.objectContaining({
+					model: id,
+					input: expect.arrayContaining([
+						expect.objectContaining({ type: "function_call", call_id: "call_temp", name: "temperature" }),
+						{ type: "function_call_output", call_id: "call_temp", output: "15C" },
+					]),
+				}),
+			},
+		]);
+		expect(response.stopReason).toBe("stop");
 	});
 
 	test("routes Go Argon and Zen Gemini 4 discovery to native Gemini with thinking levels (#17031, #15977)", async () => {
