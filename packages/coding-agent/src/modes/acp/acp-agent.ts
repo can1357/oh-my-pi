@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
@@ -66,6 +67,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
+import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
@@ -107,6 +109,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -406,6 +409,8 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
+	prePlanModel: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
+	planModelSync: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -1214,7 +1219,7 @@ export class AcpAgent implements Agent {
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		this.#applyModeChange(record, params.modeId);
+		await this.#applyModeChange(record, params.modeId);
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
@@ -1231,7 +1236,7 @@ export class AcpAgent implements Agent {
 
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
-				this.#applyModeChange(record, params.value);
+				await this.#applyModeChange(record, params.value);
 				break;
 			case MODEL_CONFIG_ID:
 				await this.#setModelById(record.session, params.value);
@@ -1312,6 +1317,7 @@ export class AcpAgent implements Agent {
 					await previousTurn.promise.catch(() => undefined);
 					await previousTurn.cleanup;
 				}
+				if (record.planModelSync) await record.planModelSync;
 				this.#throwIfRecordClosed(record);
 
 				const converted = this.#convertPromptBlocks(params.prompt);
@@ -2019,6 +2025,8 @@ export class AcpAgent implements Agent {
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
+			prePlanModel: undefined,
+			planModelSync: undefined,
 			promptTurn: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
@@ -2605,7 +2613,7 @@ export class AcpAgent implements Agent {
 		return session.getPlanModeState()?.enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID;
 	}
 
-	#applyModeChange(record: ManagedSessionRecord, modeId: string): void {
+	async #applyModeChange(record: ManagedSessionRecord, modeId: string): Promise<void> {
 		const session = record.session;
 		const availableModes = this.#getAvailableModes(session);
 		if (!availableModes.some(mode => mode.id === modeId)) {
@@ -2624,9 +2632,64 @@ export class AcpAgent implements Agent {
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			if (!previous?.enabled) await this.#syncPlanModel(record);
 		} else {
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
+			await this.#syncPlanModel(record);
+		}
+	}
+
+	#syncPlanModel(record: ManagedSessionRecord): Promise<void> | undefined {
+		const { session } = record;
+		if (!record.planModelSync && !record.prePlanModel && !session.settings.getModelRole("plan")) return;
+
+		// Approval can run inside the current turn. Wait for idle without blocking
+		// the tool result, and reconcile the latest mode rather than a stale switch.
+		const deferred = session.isStreaming;
+		const sync = Promise.resolve(record.planModelSync)
+			.then(async () => {
+				if (record.closedError) return;
+				if (session.isStreaming) await session.waitForIdle();
+				if (record.closedError) return;
+				await this.#applyPlanModel(record);
+				if (deferred && !record.lifetimeUpdatesReady && !record.closedError) {
+					await this.#pushConfigOptionUpdate(record);
+				}
+			})
+			.catch(error => {
+				logger.warn("Failed to reconcile ACP plan model", { acpSessionId: record.protocolSessionId, error });
+			})
+			.finally(() => {
+				if (record.planModelSync === sync) record.planModelSync = undefined;
+			});
+		record.planModelSync = sync;
+		return deferred ? undefined : sync;
+	}
+
+	async #applyPlanModel(record: ManagedSessionRecord): Promise<void> {
+		const { session } = record;
+		if (session.getPlanModeState()?.enabled) {
+			const current = session.model;
+			const resolved = session.resolveRoleModelWithThinking("plan");
+			if (!resolved.model) return;
+			if (current) {
+				record.prePlanModel ??= { model: current, thinkingLevel: session.configuredThinkingLevel() };
+			}
+			const transition = resolvePlanModelTransition(current, resolved, false);
+			if (transition.kind === "thinking") {
+				session.setThinkingLevel(transition.thinkingLevel);
+			} else if (transition.kind === "apply") {
+				await session.setModelTemporary(transition.model, transition.thinkingLevel);
+			}
+		} else if (record.prePlanModel) {
+			const { model, thinkingLevel } = record.prePlanModel;
+			if (routedModelsAreEqual(session.model, model)) {
+				session.setThinkingLevel(thinkingLevel);
+			} else {
+				await session.setModelTemporary(model, thinkingLevel);
+			}
+			record.prePlanModel = undefined;
 		}
 	}
 
@@ -2693,8 +2756,7 @@ export class AcpAgent implements Agent {
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
-		session.setPlanProposalHandler?.(null);
-		session.setPlanModeState(undefined);
+		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID);
 		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
 		let autosaveFailed = false;
 		try {
