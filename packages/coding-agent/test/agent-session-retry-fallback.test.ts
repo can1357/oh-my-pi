@@ -2305,7 +2305,11 @@ describe("AgentSession retry fallback", () => {
 					sel(model) === FABLE
 						? creditRefusal(token, {
 								content: [
-									{ type: "thinking", thinking: "Fable reasoning before refusal.", thinkingSignature: "fable-sig" },
+									{
+										type: "thinking",
+										thinking: "Fable reasoning before refusal.",
+										thinkingSignature: "fable-sig",
+									},
 								],
 							})
 						: { content: [answer] },
