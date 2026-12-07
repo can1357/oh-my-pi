@@ -114,16 +114,30 @@ describe("candidateCharts", () => {
 			has(drawn(activity, { c1: yes(0.9), c2: yes(0.1) }), 'Calendar heatmap: one cell per day for "Commits"'),
 		).toBe(true);
 	});
-	it("leads with every result on its own scale and never divides unlike columns", () => {
+
+	it("leads with a scorecard of the mixed-unit results and never divides unlike columns", () => {
 		// Median, Median tokens and the p-value share a unit (bare numbers) but not a quantity.
 		const charts = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.2) });
 		expect(charts[0]).toStartWith(
-			'Small multiples: one panel per column ("Median", "Runs with ≥10", "Median wall", "Median cost", "Median tokens")',
+			'Scorecard: one named row per Lane, with columns for "Median", "Runs with ≥10", "Median wall", "Median cost", "Median tokens".',
 		);
 		expect(has(charts, "Factors of change")).toBe(false);
 		// Only the judge reading them as one quantity under several conditions offers their factors.
 		const alike = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.9) });
 		expect(alike.some(chart => chart.startsWith("Factors of change") && chart.includes('than "Median"'))).toBe(true);
+	});
+
+	it("offers a scorecard of mixed-unit results even when an ordered table suggests a line", () => {
+		const days = request([
+			["Date", "Time", "Peak RSS"],
+			["2026-07-01", "40 ms", "22 MiB"],
+			["2026-07-02", "22 ms", "16 MiB"],
+			["2026-07-03", "62 ms", "18 MiB"],
+			["2026-07-04", "18 ms", "20 MiB"],
+		]);
+		const charts = drawn(days, { c1: yes(0.9), c2: yes(0.9) });
+		expect(charts[0]).toStartWith("Line chart");
+		expect(has(charts, 'Scorecard: one named row per Date, with columns for "Time", "Peak RSS".')).toBe(true);
 	});
 
 	it("offers no chart once the judge sees none helping", () => {

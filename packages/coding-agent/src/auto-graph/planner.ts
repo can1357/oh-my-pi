@@ -597,6 +597,7 @@ type Shape = Pick<ChartPlan, "kind" | "series"> &
  *   axis holds them all ({@link Reading.shared}); a heatmap of metric rows shades each row on its own.
  * - `multiples`: every result in its own panel, and each row in its own across the results on one
  *   axis (the rows being metrics of their own).
+ * - `scorecard`: mixed-unit results, as named rows with a figure and a bar on each column's own scale.
  *
  * The kinds a table's structure decides draw what that structure names:
  * - one quantity under several conditions (as the judge reads the columns, {@link comparesLike}; else
@@ -655,6 +656,15 @@ function kindShapes({ table, guess }: TableChartRequest, reading: Reading, kind:
 			if (composition && !composition.parts.includes(label?.index ?? -1))
 				return [{ kind, series: composition.parts, whole: composition.whole }];
 			return over(outcomeColumns(results));
+		}
+		case "scorecard": {
+			const different = results.find(column => column.dim !== lead.dim);
+			if (!different) return [];
+			const kept = capped(results, MAX_PANELS, lead);
+			// Keep the mixed units even when the first six results share a dimension.
+			if (kept.some(column => column.dim !== lead.dim)) return over(kept);
+			const last = kept.findLast(column => column !== lead);
+			return over(results.filter(column => column === different || (column !== last && kept.includes(column))));
 		}
 		case "multiples":
 			return [
