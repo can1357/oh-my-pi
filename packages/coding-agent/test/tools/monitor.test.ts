@@ -112,10 +112,10 @@ describe("monitor create", () => {
 		const harness = setup(() =>
 			Response.json({ success: true, data: { id: "01a24dc2-d0d8-74ed-9a2a-3950f19c2b8f" } }),
 		);
-		await harness.run({ op: "create", query: "AI coding assistant launches", frequency: "2d" });
+		await harness.run({ op: "create", query: "AI coding assistant launches", frequency: "1w" });
 		expect(harness.calls()[0]?.body).toMatchObject({
 			name: "AI coding assistant launches",
-			schedule: { cron: "0 0 */2 * *" },
+			schedule: { cron: "0 0 * * 0" },
 			goal: "AI coding assistant launches",
 			targets: [{ type: "search", queries: ["AI coding assistant launches"], searchWindow: "7d" }],
 		});
@@ -130,14 +130,17 @@ describe("monitor create", () => {
 		expect(harness.fetch).not.toHaveBeenCalled();
 	});
 
-	it("rejects Firecrawl intervals a cron schedule cannot express", async () => {
-		process.env.FIRECRAWL_API_KEY = "fc-key";
-		const harness = setup(() => Response.json({}));
-		await expect(harness.run({ op: "create", urls: ["https://example.com"], frequency: "36h" })).rejects.toThrow(
-			/whole hours under a day or whole days/,
-		);
-		expect(harness.fetch).not.toHaveBeenCalled();
-	});
+	it.each(["5h", "18h", "36h", "2d", "2w", "30d"])(
+		"rejects the Firecrawl interval %s that a cron schedule cannot repeat evenly",
+		async frequency => {
+			process.env.FIRECRAWL_API_KEY = "fc-key";
+			const harness = setup(() => Response.json({}));
+			await expect(harness.run({ op: "create", urls: ["https://example.com"], frequency })).rejects.toThrow(
+				`only repeat evenly every 1h, 2h, 3h, 4h, 6h, 8h, 12h, 1d or 1w; got ${frequency}.`,
+			);
+			expect(harness.fetch).not.toHaveBeenCalled();
+		},
+	);
 });
 
 describe("monitor events", () => {

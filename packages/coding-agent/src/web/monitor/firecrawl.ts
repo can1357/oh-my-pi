@@ -25,20 +25,20 @@ function headers(ctx: MonitorRequestContext): Record<string, string> {
 	return { Authorization: `Bearer ${ctx.apiKey}` };
 }
 
-/** Cron for a check interval: whole hours below a day, else whole days. */
+/**
+ * Cron for a check interval. Cron steps restart every day and month, so only
+ * hour steps that divide a day, a day and a week repeat at an even interval.
+ */
 export function firecrawlCron(frequency: MonitorFrequency): string {
 	const { hours } = frequency;
-	if (hours < 24) return hours === 1 ? "0 * * * *" : `0 */${hours} * * *`;
-	if (hours % 24 !== 0) {
-		throw new MonitorApiError(
-			"firecrawl",
-			`Firecrawl schedules need whole hours under a day or whole days; got ${frequency.text}.`,
-		);
-	}
-	const days = hours / 24;
-	if (days === 1) return "0 0 * * *";
-	if (days === 7) return "0 0 * * 0";
-	return `0 0 */${days} * *`;
+	if (hours === 1) return "0 * * * *";
+	if (hours < 24 && 24 % hours === 0) return `0 */${hours} * * *`;
+	if (hours === 24) return "0 0 * * *";
+	if (hours === 24 * 7) return "0 0 * * 0";
+	throw new MonitorApiError(
+		"firecrawl",
+		`Firecrawl schedules are UTC crons that only repeat evenly every 1h, 2h, 3h, 4h, 6h, 8h, 12h, 1d or 1w; got ${frequency.text}.`,
+	);
 }
 
 /** Recency window for search targets: the smallest allowed window that covers one interval. */
