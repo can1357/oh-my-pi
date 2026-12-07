@@ -905,7 +905,7 @@ describe("anthropic stream envelope handling", () => {
 
 	describe("demoted cross-model reasoning", () => {
 		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
-		// so both replay as text. Opus signed its own turn here: its unsigned block is the turn's own.
+		// so both are demoted. Opus signed its own turn here: its unsigned block is the turn's own.
 		const GEMINI_SPEC = "- `src/migrate.ts:12`: `schemaVersion = 3`";
 		const KIMI_SPEC = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
 		const CODEX_SPEC = "- `src/codex.ts:8`: `batchSize = 64`";
@@ -993,7 +993,10 @@ describe("anthropic stream envelope handling", () => {
 
 		it("reports relocated foreign reasoning blocks on a refused request", async () => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client }).result();
+			const result = await streamAnthropic(model, reasoningContext, {
+				client,
+				relocateDemotedReasoning: true,
+			}).result();
 
 			const sent = sentBody(calls);
 			for (const reasoning of [GEMINI_SPEC, KIMI_SPEC, "opus unsigned note"]) {
@@ -1004,9 +1007,15 @@ describe("anthropic stream envelope handling", () => {
 			expect(result.demotedReasoningBlocks).toBe(2);
 		});
 
-		it("leaves relocated foreign reasoning out under omitDemotedReasoning and keeps a turn's own", async () => {
+		it.each([
+			["by default", {}],
+			[
+				"under omitDemotedReasoning despite relocation",
+				{ relocateDemotedReasoning: true, omitDemotedReasoning: true },
+			],
+		])("leaves foreign reasoning out %s and keeps a turn's own", async (_, options) => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client, omitDemotedReasoning: true }).result();
+			const result = await streamAnthropic(model, reasoningContext, { client, ...options }).result();
 
 			const sent = sentBody(calls);
 			expect(sent).not.toContain(GEMINI_SPEC);
@@ -1047,15 +1056,15 @@ describe("anthropic stream envelope handling", () => {
 			};
 
 			const sent = refusingClient();
-			const refused = await streamAnthropic(model, thinkTextContext, { client: sent.client }).result();
+			const refused = await streamAnthropic(model, thinkTextContext, {
+				client: sent.client,
+				relocateDemotedReasoning: true,
+			}).result();
 			expect(sentBody(sent.calls)).toContain(CODEX_SPEC);
 			expect(refused.demotedReasoningBlocks).toBe(1);
 
 			const omitted = refusingClient();
-			await streamAnthropic(model, thinkTextContext, {
-				client: omitted.client,
-				omitDemotedReasoning: true,
-			}).result();
+			await streamAnthropic(model, thinkTextContext, { client: omitted.client }).result();
 			const body = sentBody(omitted.calls);
 			expect(body).not.toContain(CODEX_SPEC);
 			expect(body).not.toContain("<think>");
@@ -1102,7 +1111,10 @@ describe("anthropic stream envelope handling", () => {
 				explanation: null,
 				fallback_credit_token: "fct_carried",
 			});
-			const refused = await streamAnthropic(model, reasoningContext, { client: refusing.client }).result();
+			const refused = await streamAnthropic(model, reasoningContext, {
+				client: refusing.client,
+				relocateDemotedReasoning: true,
+			}).result();
 			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(2);
 
 			// The fallback model replays the frozen body, which carries the same reasoning.

@@ -143,7 +143,12 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
+import {
+	type DemotedReasoningOptions,
+	isMalformedToolCallName,
+	isValidToolCallId,
+	transformMessages,
+} from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -2125,7 +2130,7 @@ export function encodeResponsesToolName(name: string, naming: ResponsesToolNamin
 	return naming.maxLength !== undefined && wire.length > naming.maxLength ? name : wire;
 }
 
-export interface BuildResponsesInputOptions<TApi extends Api> {
+export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedReasoningOptions {
 	model: Model<TApi>;
 	context: Context;
 	strictResponsesPairing: boolean;
@@ -2164,8 +2169,6 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
 	 */
 	dropEncryptedReasoning?: boolean;
-	/** Drop demoted foreign reasoning instead of replaying or relocating it. */
-	omitDemotedReasoning?: boolean;
 }
 
 /** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
@@ -2420,7 +2423,11 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		options.context.messages,
 		options.model,
 		normalizeResponsesToolCallIdForTransform,
-		{ targetCompat: filteredCompat, omitDemotedReasoning: options.omitDemotedReasoning },
+		{
+			targetCompat: filteredCompat,
+			omitDemotedReasoning: options.omitDemotedReasoning,
+			relocateDemotedReasoning: options.relocateDemotedReasoning,
+		},
 	);
 	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
 		options.nativeHistory?.filterReasoning

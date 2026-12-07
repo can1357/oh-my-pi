@@ -81,7 +81,7 @@ function toolResultTexts(
 	target: Model<"anthropic-messages">,
 	opts: AnthropicConversionOptions = {},
 ): string[] {
-	const wire = convertAnthropicMessages(messages, target, false, opts);
+	const wire = convertAnthropicMessages(messages, target, false, { relocateDemotedReasoning: true, ...opts });
 	const texts: string[] = [];
 	for (const message of wire) {
 		if (message.role !== "user" || !Array.isArray(message.content)) continue;

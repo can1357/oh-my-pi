@@ -171,7 +171,7 @@ describe("Cursor → Claude unsigned thinking replay (#21933)", () => {
 			{ role: "user", content: "Next", timestamp: 3 },
 		];
 
-		const wireMessages = convertAnthropicMessages(messages, claudeTarget, false);
+		const wireMessages = convertAnthropicMessages(messages, claudeTarget, false, { relocateDemotedReasoning: true });
 		const [assistantWire] = wireMessages
 			.filter(param => param.role === "assistant")
 			.map(param => param.content as WireBlock[]);
