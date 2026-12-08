@@ -134,7 +134,7 @@ interface ContextOptions {
 }
 
 function createContext(overrides: ContextOptions = {}) {
-	const tempDir = TempDir.createSync("@omp-tan-controller-");
+	const tempDir = TempDir.createSync("omp-tan-controller-");
 	harnessTempDirs.push(tempDir);
 	const parentFile = path.join(tempDir.path(), "parent.jsonl");
 	// The clone nests inside the parent's artifact directory, like a subagent.

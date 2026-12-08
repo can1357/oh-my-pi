@@ -62,7 +62,7 @@ afterEach(() => {
 
 /** Run one auto-repair of a broken file; `respond` answers each provider call (1-based). */
 async function repairWith(session: ToolSession, respond: (call: number) => AssistantMessage) {
-	using tempDir = TempDir.createSync("@omp-edit-repair-");
+	using tempDir = TempDir.createSync("omp-edit-repair-");
 	const filePath = path.join(tempDir.path(), "sample.ts");
 	await Bun.write(filePath, BROKEN);
 	let providerCalls = 0;

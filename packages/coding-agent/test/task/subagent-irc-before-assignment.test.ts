@@ -17,7 +17,7 @@ const AGENT_ID = "EarlyIrc";
 const IRC_BODY = "which files do you own?";
 const ASSIGNMENT = "Target: src/gate.ts. Change: add the ownership gate.";
 const MOCK_API_SOURCE = "test/subagent-irc-before-assignment";
-const workspace = useMockWorkspace("@omp-irc-before-assignment-", MOCK_API_SOURCE);
+const workspace = useMockWorkspace("omp-irc-before-assignment-", MOCK_API_SOURCE);
 
 it.each([
 	{ label: "the parent", from: MAIN_AGENT_ID, ownTurn: false },

@@ -33,7 +33,7 @@ let server: Bun.Server<undefined>;
 const states: HindsightSessionState[] = [];
 
 beforeEach(() => {
-	temp = TempDir.createSync("@hindsight-outbox-test-");
+	temp = TempDir.createSync("hindsight-outbox-test-");
 	requests = [];
 	accepted = [];
 	status = 202;

@@ -49,7 +49,7 @@ function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
 
 let root: TempDir;
 beforeAll(() => {
-	root = TempDir.createSync("@pi-approval-cached-");
+	root = TempDir.createSync("pi-approval-cached-");
 });
 afterAll(() => {
 	root.removeSync();

@@ -17,7 +17,7 @@ describe("createAgentSession cwd after /move", () => {
 	let cwdB: string;
 	let agentDir: string;
 	beforeEach(() => {
-		kit = new LeanSessionKit("@pi-sdk-move-cwd-", { keys: ["openai"] });
+		kit = new LeanSessionKit("pi-sdk-move-cwd-", { keys: ["openai"] });
 		[cwdA, cwdB, agentDir] = ["cwd-a", "cwd-b", "agent"].map(name => kit.dir.join(name));
 	});
 	afterEach(async () => {

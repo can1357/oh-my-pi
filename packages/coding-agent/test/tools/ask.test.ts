@@ -678,7 +678,7 @@ describe("AskTool option note images", () => {
 		let tempDir: TempDir;
 
 		beforeEach(async () => {
-			tempDir = await TempDir.create("@omp-ask-describe-");
+			tempDir = await TempDir.create("omp-ask-describe-");
 			vi.spyOn(ai, "completeSimple").mockImplementation(
 				(async () =>
 					({

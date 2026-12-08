@@ -244,7 +244,7 @@ describe("eval tool description await markers", () => {
 	let tempDir: TempDir;
 
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@eval-description-await-");
+		tempDir = TempDir.createSync("eval-description-await-");
 		await Bun.write(path.join(tempDir.path(), "in.txt"), "probe\n");
 		await Bun.write(path.join(tempDir.path(), "probe.md"), "probe\n");
 	});

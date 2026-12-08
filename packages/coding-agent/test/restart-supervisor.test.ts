@@ -37,7 +37,7 @@ async function createJournal(cwd: string): Promise<string> {
 }
 
 test("two terminal restarts reopen the journal without retaining either previous runtime", async () => {
-	using dir = TempDir.createSync("@omp-supervised-restart-");
+	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
 	const args = [

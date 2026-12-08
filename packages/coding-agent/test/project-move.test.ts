@@ -25,7 +25,7 @@ let source: string;
 let destination: string;
 
 beforeEach(async () => {
-	temp = TempDir.createSync("@omp-project-move-");
+	temp = TempDir.createSync("omp-project-move-");
 	root = await fs.realpath(temp.path());
 	agentDir = path.join(root, "agent");
 	sessionRoot = getSessionsDir(agentDir);

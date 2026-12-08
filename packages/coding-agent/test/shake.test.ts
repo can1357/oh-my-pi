@@ -132,7 +132,7 @@ describe("AgentSession shake", () => {
 	let events: AgentSessionEvent[];
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-shake-");
+		tempDir = TempDir.createSync("pi-shake-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());

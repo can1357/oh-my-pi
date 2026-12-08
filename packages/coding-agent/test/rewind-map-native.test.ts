@@ -3,7 +3,7 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
-const fixture = interactiveFixture("@pi-rewind-map-");
+const fixture = interactiveFixture("pi-rewind-map-");
 
 it("in a Tern with program stylesheets, the rewind page docks the branch map above the bar and a click outlines that point", async () => {
 	const manager = fixture.session.sessionManager;

@@ -97,7 +97,7 @@ test("prefs actions under the advisor sheet open, edit and save shared instructi
 });
 
 test("an unavailable advisor model survives confirmation until a replacement is selected", async () => {
-	await using temp = await TempDir.create("@omp-advisor-picker-");
+	await using temp = await TempDir.create("omp-advisor-picker-");
 	const file = temp.join("WATCHDOG.yml");
 	const selector = "missing-provider/missing-model:high";
 	await Bun.write(file, `advisors:\n  - name: Reviewer\n    model: ${selector}\n`);

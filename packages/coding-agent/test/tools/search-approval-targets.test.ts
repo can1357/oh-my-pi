@@ -61,7 +61,7 @@ describe("search tool approval cache targets", () => {
 		resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
 
 	beforeEach(() => {
-		temp = TempDir.createSync("@omp-search-approval-");
+		temp = TempDir.createSync("omp-search-approval-");
 		cwd = temp.path();
 		srcDir = path.join(cwd, "src");
 		otherDir = path.join(cwd, "other");
@@ -184,7 +184,7 @@ describe("search tool approval cache targets", () => {
 	});
 
 	it("covers a later glob with the folder grant recorded from a grep", () => {
-		const agentDir = TempDir.createSync("@omp-search-approval-agent-");
+		const agentDir = TempDir.createSync("omp-search-approval-agent-");
 		try {
 			const store = getApprovalGrants(agentDir.path(), "s1");
 			const grepArgs = { pattern: "hello", path: "src" };

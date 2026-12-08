@@ -33,7 +33,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("capture failure across background and cancellation boundaries", () => {
 	it("retains the capture warning on a foreground bash abort", async () => {
-		await using temp = await TempDir.create("@capture-abort-");
+		await using temp = await TempDir.create("capture-abort-");
 		const controller = new AbortController();
 		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
 			controller.abort();
@@ -64,7 +64,7 @@ describe("capture failure across background and cancellation boundaries", () => 
 	});
 
 	it.each(["bash", "eval"] as const)("completes background %s even when output capture fails", async kind => {
-		await using temp = await TempDir.create("@capture-background-");
+		await using temp = await TempDir.create("capture-background-");
 		const deliveries: string[] = [];
 		const manager = new AsyncJobManager({
 			onJobComplete: async (_id, text) => {

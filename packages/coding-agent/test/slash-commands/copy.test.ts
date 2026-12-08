@@ -76,7 +76,7 @@ describe("/copy slash command", () => {
 	});
 
 	it("creates and copies the session's local:// directory with /copy local", async () => {
-		using tempDir = TempDir.createSync("@pi-copy-local-");
+		using tempDir = TempDir.createSync("pi-copy-local-");
 		const localRoot = path.join(tempDir.path(), "session", "local");
 		const h = harness([text("answer")]);
 		Object.assign(h.session, { localRoot });

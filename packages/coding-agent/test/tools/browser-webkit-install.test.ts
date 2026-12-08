@@ -17,7 +17,7 @@ const LATEST = "0.2.0";
 let temp: TempDir;
 
 beforeEach(async () => {
-	temp = await TempDir.create("@omp-webkit-install-");
+	temp = await TempDir.create("omp-webkit-install-");
 });
 
 afterEach(async () => {

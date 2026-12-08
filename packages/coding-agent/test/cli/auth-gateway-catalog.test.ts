@@ -53,7 +53,7 @@ async function gatewayIndex(providers: string[], settingsOverrides: Record<strin
 
 describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	test("resolves a discovery-only model absent from the bundled catalog", async () => {
-		using tempDir = TempDir.createSync("@omp-auth-gateway-catalog-");
+		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
 		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
 		// Simulate a model reached via provider discovery but not compiled into
 		// the bundle (e.g. a post-release id). registerProvider merges it into
@@ -85,7 +85,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("gateway registry ignores local models.yml credential and routing overrides", async () => {
-		using tempDir = TempDir.createSync("@omp-auth-gateway-catalog-");
+		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
 		// anthropic: a plain credential/baseUrl override (a key leak); openai: a pi-native self-routing loop.
 		const modelsPath = await writeModelsYml(tempDir, { anthropic: false, openai: true });
 
@@ -114,7 +114,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("a pi-native provider override lists models only through the gateway", async () => {
-		using tempDir = TempDir.createSync("@omp-pi-native-discovery-");
+		using tempDir = TempDir.createSync("omp-pi-native-discovery-");
 		const modelsPath = await writeModelsYml(tempDir, { google: true });
 		const requests: string[] = [];
 		const registry = new ModelRegistry(await createAuthStorage(), modelsPath, {
@@ -133,7 +133,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("a pi-native provider keeps its gateway roster when reloaded from the model cache", async () => {
-		using tempDir = TempDir.createSync("@omp-pi-native-cache-");
+		using tempDir = TempDir.createSync("omp-pi-native-cache-");
 		const modelsPath = await writeModelsYml(tempDir, { google: true });
 		const bundled = getBundledModels("google").find(model => model.id === "gemini-2.5-flash");
 		if (!bundled) throw new Error("bundled google catalog lacks gemini-2.5-flash");
@@ -151,7 +151,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("scopes the catalog to providers with credentials", async () => {
-		using tempDir = TempDir.createSync("@omp-auth-gateway-catalog-");
+		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
 		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
 		const all = registry.getAll();
 		const anthropicModel = all.find(m => m.provider === "anthropic");
@@ -175,7 +175,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("serves judge-kind models alongside chat and keeps unrouted kinds out", async () => {
-		using tempDir = TempDir.createSync("@omp-auth-gateway-catalog-");
+		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
 		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
 		const routable = gatewayRoutableModels(registry);
 		// `getAll()` alone is chat-only, which is what left `/v1/systemone` with

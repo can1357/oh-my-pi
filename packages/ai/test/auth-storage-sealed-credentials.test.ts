@@ -43,7 +43,7 @@ describe("sealed credential rows", () => {
 	}
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@pi-auth-sealed-");
+		dir = TempDir.createSync("pi-auth-sealed-");
 		dbPath = path.join(dir.path(), "agent.db");
 	});
 
@@ -104,7 +104,7 @@ describe("sealed credential rows", () => {
 		expect(rawRows().map(row => row.salt === null)).toEqual([true, true]);
 
 		dir.removeSync();
-		dir = TempDir.createSync("@pi-auth-sealed-");
+		dir = TempDir.createSync("pi-auth-sealed-");
 		dbPath = path.join(dir.path(), "agent.db");
 		const sealing = open({ cipher, encrypt: true });
 		await sealing.upsertAuthCredential(PROVIDER, login);

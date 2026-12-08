@@ -77,7 +77,7 @@ describe("session secret boundaries", () => {
 		extensions?: sdk.CreateAgentSessionOptions["extensions"],
 	): Promise<AgentSession> {
 		if (!dir) {
-			dir = await utils.TempDir.create("@omp-secrets-e2e-");
+			dir = await utils.TempDir.create("omp-secrets-e2e-");
 			registerMockApi(API_SOURCE);
 		}
 		const cwd = dir.path();

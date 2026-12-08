@@ -42,7 +42,7 @@ describe("local memory injection scope", () => {
 	});
 
 	it("injects the session project's memory when Settings is scoped to another directory", async () => {
-		tempDir = TempDir.createSync("@pi-memory-session-scope-");
+		tempDir = TempDir.createSync("pi-memory-session-scope-");
 		const agentDir = tempDir.join("agent");
 		const hostCwd = tempDir.join("host");
 		const projectCwd = tempDir.join("project");
