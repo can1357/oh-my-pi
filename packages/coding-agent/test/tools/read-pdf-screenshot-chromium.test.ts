@@ -136,29 +136,39 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("PDF page screenshots in Chromium", () => {
 			browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: testDir });
 			holdBrowser(browser);
 
-			for (let page = 1; page <= PAGE_COUNT; page++) {
-				const screenshot = await renderPdfPageScreenshot(session, pdfPath, page);
-				const { light, dark } = await countPagePixels(screenshot.dest).finally(() =>
-					fs.rm(screenshot.dest, { force: true }),
+			// Two independent tabs overlap viewer startup without launching all eight at once on busy CI hosts.
+			for (let firstPage = 1; firstPage <= PAGE_COUNT; firstPage += 2) {
+				const results = await Promise.allSettled(
+					Array.from({ length: Math.min(2, PAGE_COUNT - firstPage + 1) }, async (_, index) => {
+						const page = firstPage + index;
+						const screenshot = await renderPdfPageScreenshot(session, pdfPath, page);
+						const { light, dark } = await countPagePixels(screenshot.dest).finally(() =>
+							fs.rm(screenshot.dest, { force: true }),
+						);
+						// An unpainted frame is only the viewer's grey background. A
+						// painted one shows the white page, and the share of it the black
+						// square covers identifies which page was rendered. The letter page
+						// covers about 76% of the square tab (43% of a 1024x576 one).
+						const area = screenshot.width * screenshot.height;
+						const painted = light + dark > area / 10;
+						const squareShare = painted ? dark / (light + dark) : 0;
+						return {
+							page,
+							painted,
+							rightPage: Math.abs(squareShare - squareFraction(page) ** 2) < 0.015,
+							fillsShot: (light + dark) / area > 0.6,
+						};
+					}),
 				);
-				// An unpainted frame is only the viewer's grey background. A
-				// painted one shows the white page, and the share of it the black
-				// square covers identifies which page was rendered. The letter page
-				// covers about 76% of the square tab (43% of a 1024x576 one).
-				const area = screenshot.width * screenshot.height;
-				const painted = light + dark > area / 10;
-				const squareShare = painted ? dark / (light + dark) : 0;
-				expect({
-					page,
-					painted,
-					rightPage: Math.abs(squareShare - squareFraction(page) ** 2) < 0.015,
-					fillsShot: (light + dark) / area > 0.6,
-				}).toEqual({
-					page,
-					painted: true,
-					rightPage: true,
-					fillsShot: true,
-				});
+				for (const result of results) {
+					if (result.status === "rejected") throw result.reason;
+					expect(result.value).toEqual({
+						page: result.value.page,
+						painted: true,
+						rightPage: true,
+						fillsShot: true,
+					});
+				}
 			}
 		},
 		TEST_TIMEOUT_MS,

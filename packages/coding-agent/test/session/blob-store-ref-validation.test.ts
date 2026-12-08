@@ -26,7 +26,7 @@ it("parseBlobRef accepts only canonical blob refs", () => {
 });
 
 it("leaves a traversal ref unresolved instead of reading outside the blob dir, but resolves stored blobs", async () => {
-	using base = TempDir.createSync("blob-store-test-");
+	using base = TempDir.createSync("@blob-store-test-");
 	const blobDir = path.join(base.path(), "agent", "blobs", "data");
 	fs.mkdirSync(blobDir, { recursive: true });
 	fs.writeFileSync(path.join(base.path(), "secret.txt"), "TOP-SECRET-CONTENTS");

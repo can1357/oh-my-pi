@@ -94,7 +94,7 @@ function createSession(replies: string[] = [], config: Partial<AgentSessionConfi
 }
 
 async function createTaggedSkill() {
-	const dir = TempDir.createSync("omp-model-mention-skill-");
+	const dir = TempDir.createSync("@omp-model-mention-skill-");
 	cleanups.push(() => dir.remove());
 	const filePath = dir.join("SKILL.md");
 	await Bun.write(filePath, "Skill body: ^c/w");

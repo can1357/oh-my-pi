@@ -15,7 +15,7 @@ import { bareSessionOptions } from "../helpers/session-dirs-3";
 // `defaultThinkingLevel` seeds new sessions. A later write that is not the user's in-process choice
 // (config reload, another omp process, a parent session) must not re-steer a running session.
 describe("defaultThinkingLevel on running sessions", () => {
-	const dir = TempDir.createSync("pi-thinking-default-");
+	const dir = TempDir.createSync("@pi-thinking-default-");
 	const modelRegistryPromise = discoverAuthStorage(dir.path()).then(auth => new ModelRegistry(auth));
 	const sessions: AgentSession[] = [];
 

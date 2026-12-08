@@ -192,7 +192,7 @@ describe("composer completion sources", () => {
 	});
 
 	test("narrows @ files immediately, handles quoted paths and lists bare relative files only on Tab", async () => {
-		using dir = TempDir.createSync("omp-composer-files-");
+		using dir = TempDir.createSync("@omp-composer-files-");
 		await Promise.all(
 			["alpha.txt", "beta.txt", "two words.txt"].map(name => Bun.write(path.join(dir.path(), name), "")),
 		);
