@@ -109,7 +109,7 @@ const DROPDOWN_RIGHT_MARGIN = 2;
 /** Fewer cells than this after `Other: ` puts the answer on rows of its own under it. */
 const OTHER_INLINE_MIN = 8;
 /** A text block of at most this many rows right before a field is its caption: no blank row parts them. */
-const CAPTION_MAX_ROWS = 4;
+export const CAPTION_MAX_ROWS = 4;
 
 const NOTE_LAYOUT_LIMIT = 2048;
 type NoteDisplayLine = LineState & { readonly omittedBefore: boolean; readonly omittedAfter: boolean };

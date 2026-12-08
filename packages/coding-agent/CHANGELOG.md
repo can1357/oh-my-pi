@@ -38,6 +38,7 @@
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 - F5 (Alt+R) during a request aborts it and lets automatic retry send it again, instead of reporting "Nothing to retry".
 - Automatically named background jobs whose name is a single word are now numbered (`test-1`, `sleep-1`), so replies can mention them; two-word names such as `bun-test` are unchanged.
+- The `ask` tool's form now appears in the transcript while the model is still writing it, with its text, questions, and options, instead of showing "Waiting for your answer…" before the form exists.
 
 ### Fixed
 
