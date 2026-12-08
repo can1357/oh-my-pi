@@ -136,7 +136,7 @@ describe("omp models extension loading", () => {
 		`await Bun.write(${JSON.stringify(tmp.join(marker))}, "loaded");\nexport default function () {}\n`;
 
 	beforeAll(async () => {
-		tmp = await TempDir.create("@models-listing-");
+		tmp = await TempDir.create("models-listing-");
 		const compat = {
 			extraBody: { token: "private-default" },
 			whenThinking: { extraBody: { options: { token: "private-thinking" } } },

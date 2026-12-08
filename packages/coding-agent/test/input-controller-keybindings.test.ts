@@ -8,7 +8,7 @@ import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-sou
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { HtmlFormData } from "../src/tools/html-form/data";
+import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
 import type { Composer } from "../src/ui/composer/composer";
 import { HtmlFormModel } from "../src/ui/forms/html-form";
@@ -576,7 +576,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		tempDir = await TempDir.create("@omp-prompt-image-");
+		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
@@ -802,7 +802,7 @@ describe("InputController paste into an ask form", () => {
 	/** A focused one-field form wired like the extension UI controller's, its pastes routed through the shell. */
 	function mountForm(
 		clipboard: { image?: { data: Uint8Array; mimeType: string }; text?: string },
-		onSubmit: (data: HtmlFormData) => void = () => {},
+		onSubmit: (result: HtmlFormResult) => void = () => {},
 	) {
 		const t = createContext();
 		const controller = new InputController(t.ctx, {
@@ -843,14 +843,14 @@ describe("InputController paste into an ask form", () => {
 
 	it("holds Ctrl+V followed by Enter until the clipboard text arrives", async () => {
 		const submitted = Promise.withResolvers<HtmlFormData>();
-		const t = mountForm({ text: "from clipboard" }, data => submitted.resolve(data));
+		const t = mountForm({ text: "from clipboard" }, result => submitted.resolve(result.data));
 		t.press("ctrl+v");
 		t.press("enter");
 		expect(await submitted.promise).toEqual({ answer: "from clipboard" });
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("refuses a Ctrl+V image while no note is open", async () => {
+	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
 		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
 		const refused = nextCall(t.fn.showStatus);
 		t.press("ctrl+v");

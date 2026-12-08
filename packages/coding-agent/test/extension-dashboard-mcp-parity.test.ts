@@ -17,7 +17,7 @@ describe("MCP dashboard state", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		fixture = TempDir.createSync("@omp-mcp-dashboard-");
+		fixture = TempDir.createSync("omp-mcp-dashboard-");
 		cwd = fixture.join("project");
 		setAgentDir(fixture.join("agent"));
 		await Bun.write(

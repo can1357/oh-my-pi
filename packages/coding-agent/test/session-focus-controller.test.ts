@@ -77,6 +77,7 @@ function makeHarness(
 		eventController: {
 			handleEvent: async (event: unknown) => log.handled.push(event),
 			resetTranscriptAnchors: () => counts.resetAnchors++,
+			watchRequests() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
