@@ -38,6 +38,7 @@
 
 ### Fixed
 
+- Typing in an open `/settings` menu such as Dark Theme or Light Theme filters its choices again, as its "Type to search" hint says ([#22209](https://github.com/can1357/oh-my-pi/issues/22209)).
 - Images sent to Refuseless models are now sent inline instead of as remote image links, which Refuseless rejects with a 400 error.
 
 - `/shake thinking` keeps reasoning already held in the live Antigravity CLI conversation and no longer counts it as freed context ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).

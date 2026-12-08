@@ -327,7 +327,10 @@ export class FleetThreads implements FleetView {
 	/** The card item `ref` unfolds at: its agent's task card, else its own job card; undefined when neither is shown. */
 	#threadAt(
 		ref: string,
-	): { readonly agent: string; readonly card: ToolCall } | { readonly agent?: undefined; readonly card: ToolCall; readonly job: AsyncJob } | undefined {
+	):
+		| { readonly agent: string; readonly card: ToolCall }
+		| { readonly agent?: undefined; readonly card: ToolCall; readonly job: AsyncJob }
+		| undefined {
 		const job = this.#host.jobs()?.getJob(ref);
 		const agent = job?.agentId ?? (job ? undefined : ref);
 		if (agent !== undefined) {
