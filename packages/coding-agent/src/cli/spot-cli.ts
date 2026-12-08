@@ -33,6 +33,21 @@ const FILE_BYTES = 1024 * 1024;
  */
 const RANK_TIMEOUT_MS = 120_000;
 
+/** Cells of the heat bar beside each line's digit. */
+const BAR_CELLS = 3;
+
+/** Left-anchored block of 0–7 eighths of a cell. */
+const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+
+/** Heat bar of each digit `0`–`9`: (digit + 1) tenths of {@link BAR_CELLS} cells, space-padded to them. */
+const HEAT_BARS = Array.from({ length: 10 }, (_, heat) => {
+	const eighths = Math.round(((heat + 1) * BAR_CELLS * 8) / 10);
+	return `${"█".repeat(eighths >> 3)}${EIGHTHS[eighths & 7]}`.padEnd(BAR_CELLS);
+});
+
+/** Bar of an unscored line. */
+const NO_BAR = " ".repeat(BAR_CELLS);
+
 /** Text style of one heat digit: cold lines faint, hotter lines cyan → yellow → red. */
 function heatPaint(digit: string): (text: string) => string {
 	if (digit === "-") return chalk.dim;
@@ -44,12 +59,12 @@ function heatPaint(digit: string): (text: string) => string {
 	return chalk.dim;
 }
 
-/** The scored file, each line after its number, heat digit and a `│` rule, tinted by heat. */
+/** The scored file, each line after its number, heat digit, heat bar and a `│` rule, tinted by heat. */
 function printHeat(source: readonly string[], heat: string): void {
 	const digits = heat.padEnd(source.length, "-");
 	const width = String(source.length).length;
-	// Cut to the terminal on a TTY, past the `NNN d │ ` gutter; keep full lines when piped.
-	const room = process.stdout.isTTY ? Math.max(1, process.stdout.columns - width - 5) : undefined;
+	// Cut to the terminal on a TTY, past the `NNN d bar │ ` gutter; keep full lines when piped.
+	const room = process.stdout.isTTY ? Math.max(1, process.stdout.columns - width - BAR_CELLS - 6) : undefined;
 	const rule = chalk.dim("│");
 	const out: string[] = [];
 	for (let i = 0; i < source.length; i++) {
@@ -57,7 +72,11 @@ function printHeat(source: readonly string[], heat: string): void {
 		const paint = heatPaint(digit);
 		const text = replaceTabs(source[i]);
 		const shown = room === undefined ? text : truncateToWidth(text, room);
-		const gutter = `${chalk.dim(String(i + 1).padStart(width))} ${chalk.dim(paint(digit === "-" ? "·" : digit))} ${rule}`;
+		const mark =
+			digit === "-"
+				? `${chalk.dim("·")} ${NO_BAR}`
+				: `${chalk.dim(paint(digit))} ${paint(HEAT_BARS[digit.charCodeAt(0) - 48])}`;
+		const gutter = `${chalk.dim(String(i + 1).padStart(width))} ${mark} ${rule}`;
 		out.push(shown ? `${gutter} ${paint(shown)}` : gutter);
 	}
 	process.stdout.write(`${out.join("\n")}\n`);
