@@ -355,14 +355,16 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
 			return;
 		}
-		const rawName = name ?? (await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }));
+		const rawName =
+			name ??
+			(await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }, { kind: "user" }));
 		if (rawName === undefined) return;
 		const id = normalizeSecretId(rawName);
 		if (!id || isUnsafeSecretName(rawName, "")) {
 			ctx.showWarning("Invalid or unsafe secret name.");
 			return;
 		}
-		const value = await ctx.showHookInput("Secret value", undefined, { secret: true });
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true }, { kind: "user" });
 		if (value === undefined) return;
 		if (!value) {
 			ctx.showWarning("A secret value cannot be empty.");
