@@ -1253,11 +1253,13 @@ export class EventController {
 	 * the older end would tell OSC 7501 receivers such as Rex the agent finished
 	 * while it still works (#17307). A focused subagent still running keeps it too.
 	 */
-	#settleMainRun(generation: number, status: RunFlowStatus): void {
+	#settleMainRun(generation: number, status: RunFlowStatus, options?: { preserveCompacting?: boolean }): void {
 		if (generation !== this.#mainRunGeneration || this.ctx.session.isRunActive) return;
 		this.#mainRunning = false;
-		// A compaction does not outlive the run's end; a lost `auto_compaction_end` must not pin progress on.
-		this.#mainCompacting = false;
+		// A compaction does not outlive the run's end unless a snapshot explicitly reports it still active.
+		if (!options?.preserveCompacting) {
+			this.#mainCompacting = false;
+		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
 		else setRunStatus(status);
 		this.#syncTerminalProgress();
@@ -1274,18 +1276,58 @@ export class EventController {
 	}
 
 	/**
-	 * Align main's run with an activity snapshot whose `agent_start` or `agent_end`
-	 * never arrived (a collab guest across a reconnect).
+	 * Align main's run and compaction state with an activity snapshot whose
+	 * `agent_start`, `agent_end`, or `auto_compaction_end` never arrived (a collab
+	 * `#mainCompacting`; `isCompacting: false` clears it; `undefined` leaves it
+	 * untouched when main is already idle. `isRetrying: false` clears pending
+	 * retry latches.
 	 */
-	reconcileMainRun(running: boolean): void {
-		if (running === this.#mainRunning) return;
+	reconcileMainRun(running: boolean, options?: { isCompacting?: boolean; isRetrying?: boolean }): void {
+		if (options?.isRetrying === false) {
+			this.#mainRetryPending = false;
+			if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
+		}
 		if (!running) {
-			this.#settleMainRun(this.#mainRunGeneration, { state: "idle" });
+			if (this.#mainRunning) {
+				this.#settleMainRun(
+					this.#mainRunGeneration,
+					{ state: "idle" },
+					{ preserveCompacting: options?.isCompacting === true },
+				);
+				return;
+			}
+			if (options?.isCompacting === false && this.#mainCompacting) {
+				this.#mainCompacting = false;
+				this.#syncTerminalProgress();
+			}
 			return;
 		}
+		if (options?.isCompacting === false && this.#mainCompacting) {
+			this.#mainCompacting = false;
+		}
+		if (this.#mainRunning) return;
 		this.#mainRunning = true;
 		this.#mainRunGeneration++;
 		setRunStatus({ state: "working" });
+		this.#syncTerminalProgress();
+	}
+
+	/**
+	 * Unconditionally clear main's mirrored run and compaction state when leaving a
+	 * collab room after the replica took over. Bumps the run generation so any
+	 * queued host `agent_end` settlement cannot overwrite local status.
+	 */
+	resetMainRun(): void {
+		this.#mainRunGeneration++;
+		this.#mainRunning = false;
+		this.#mainCompacting = false;
+		this.#mainRetryPending = false;
+		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
+		this.#mainStoppedWaiting = false;
+		this.#heldMainStatus = undefined;
+		if (!this.#viewRunning) {
+			setRunStatus({ state: "idle" });
+		}
 		this.#syncTerminalProgress();
 	}
 
