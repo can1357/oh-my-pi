@@ -11,11 +11,24 @@
  * keys are away at an ask above).
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	type Cell,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type Hit,
+	type PaintContext,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { type ComposerChromeContext, type ComposerStatus, caretOverflow, composerShape } from "./shapes";
+import {
+	type ComposerChromeContext,
+	type ComposerStatus,
+	caretOverflow,
+	composerShape,
+	topStatusPlacement,
+} from "./shapes";
 
 /** Terminal-only facts of the composer node (its `term` prop). */
 export type ComposerTerm = {
@@ -31,6 +44,8 @@ export type ComposerTerm = {
 	readonly borderFaint?: boolean;
 	/** Dim every cell. */
 	readonly faint?: boolean;
+	/** Suppress pointer hits (an overlay or blocking dock dialog owns input). */
+	readonly blocked?: boolean;
 	/** Move the box bottom border to its own row while the hardware cursor is active (macOS IME preedit). */
 	readonly imeSafeCursor?: boolean;
 };
@@ -91,11 +106,26 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	};
 	const gutter = shape.gutter ? shape.gutter.slice(0, gutterWidth) : "";
 	const rows: string[] = [];
+	const hits: Hit[] = [];
+	const interactive = !term.faint && !term.blocked;
 	const top = shape.top?.(chrome);
-	if (top !== undefined) rows.push(top);
+	if (top !== undefined) {
+		rows.push(top);
+		if (interactive && status?.hits && status.hits.length > 0) {
+			const placed = topStatusPlacement(shape, chrome);
+			if (placed && placed.maxWidth > 0) {
+				for (const hit of status.hits) {
+					if (hit.col >= placed.maxWidth) continue;
+					const hitWidth = Math.min(hit.width, placed.maxWidth - hit.col);
+					if (hitWidth > 0) hits.push({ ...hit, row: 0, col: hit.col + placed.col, width: hitWidth });
+				}
+			}
+		}
+	}
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
+	const fieldStartRow = rows.length;
 	for (let i = 0; i < fieldRows.length; i++) {
 		const text = fieldRows[i]!;
 		const width = visibleWidth(text);
@@ -110,9 +140,10 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 			overflow: Math.max(0, width - contentWidth),
 		});
 		const textFirst = Array.isArray(rendered);
+		const textRowIndex = rows.length + (textFirst ? 0 : rendered.textRow);
 		if (block.cursor?.row === i) {
 			cursor = {
-				row: rows.length + (textFirst ? 0 : rendered.textRow),
+				row: textRowIndex,
 				col: side + gutterWidth + block.cursor.col,
 			};
 		}
@@ -120,6 +151,17 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	}
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
+	const bodyEndRow = rows.length;
+	if (cx.pointer && interactive && field && bodyEndRow > fieldStartRow) {
+		hits.push({
+			row: fieldStartRow,
+			col: 0,
+			width: cx.width,
+			height: bodyEndRow - fieldStartRow,
+			node,
+			act: "composer.focus",
+		});
+	}
 
 	// The popup covers the transcript above the composer rather than taking room from it.
 	const popup = node.children().find(child => {
@@ -134,6 +176,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		rows: term.faint ? rows.map(faint) : rows,
 		...(covering.length > 0 ? { covering: covering.length } : {}),
 		...(cursor ? { cursor } : {}),
+		...(hits.length > 0 ? { hits } : {}),
 	};
 }
 

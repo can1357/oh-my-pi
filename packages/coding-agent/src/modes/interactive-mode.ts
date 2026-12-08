@@ -1013,6 +1013,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
+		if (this.chromeBlocked()) return;
 		this.#inputController.handleInterrupt({ confirmed: true });
 	}
 
@@ -1993,9 +1994,30 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.hud.pills.onOpenJobs = () => this.showJobsSheet();
 		this.hud.jobs.onOpen = id => this.showJobsSheet(id);
 		this.hud.jobs.onCancel = id => this.session.cancelAsyncJob(id);
-		this.hud.subagents.onFocus = id => this.#focusSubagentFromHud(id);
-		this.hud.subagents.onToggle = () => this.#togglePinnedHudExpanded();
-		this.hud.queue.onEdit = () => this.handleDequeue();
+		this.hud.subagents.onFocus = id => {
+			if (!this.chromeBlocked()) this.#focusSubagentFromHud(id);
+		};
+		this.hud.subagents.onToggle = () => {
+			if (!this.chromeBlocked()) this.#togglePinnedHudExpanded();
+		};
+		this.hud.todo.onToggle = () => {
+			if (!this.chromeBlocked()) this.toggleTodoExpansion();
+		};
+		this.hud.todo.onClose = () => {
+			if (!this.chromeBlocked()) this.dismissTodoHud();
+		};
+		this.hud.queue.onEdit = () => {
+			if (!this.chromeBlocked()) this.handleDequeue();
+		};
+		this.hud.queue.onEditItem = (kind, index) => {
+			if (!this.chromeBlocked()) this.handleEditQueuedMessage(kind, index);
+		};
+		this.hud.queue.onSendItem = (kind, index) => {
+			if (!this.chromeBlocked()) void this.handleSendQueuedMessage(kind, index);
+		};
+		this.hud.queue.onDeleteItem = (kind, index) => {
+			if (!this.chromeBlocked()) this.handleDeleteQueuedMessage(kind, index);
+		};
 
 		this.#display.toolActivity.set(cfgDisplayToolActivity.get(settings));
 		this.#display.proseOnlyThinking.set(cfgProseOnlyThinking.get(settings));
@@ -2177,6 +2199,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				"thinking.set": value => this.#inputController.setThinkingFromComposer(value),
 				"session.move": dir => void this.handleMoveCommand(dir),
 				"dictation.toggle": () => void this.#toggleComposerDictation(),
+			},
+			terminalActions: {
+				"status.path": () => {
+					const cwd = this.sessionManager.getCwd();
+					void this.#copyToClipboardWithStatus(cwd, `Copied path to clipboard: ${shortenPath(cwd)}`);
+				},
+				"status.subagents": () => this.showAgentHub(),
+				"status.jobs": () => this.showJobsSheet(),
 			},
 			rate: () => (showRate() ? this.statusLine.composerRate() : undefined),
 			providerIcon: showProviderIcon,
@@ -4000,8 +4030,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.exitTranscript",
 				"tui.fullscreenMouse",
 			)
-		)
+		) {
 			this.#syncFrameSettings();
+			if (any("tui.screen", "tui.fullscreenMouse")) this.syncExtensionLinks();
+		}
 		if (any("tui.titleState")) setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
 		if (any("tui.titleSpinner")) setTerminalTitleSpinnerStyle(cfgTuiTitleSpinner.get(this.settings));
 		if (any("tui.titlePrefix")) setTerminalTitlePrefix(cfgTuiTitlePrefix.get(this.settings));
@@ -4043,13 +4075,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Schemes are registered, and either Tern routes their clicks back (its `links` feature) or, in a
-	 * plain terminal, a hint key or `tui.mouse` can pick links.
+	 * plain terminal, a hint key or active pointer capture can pick links.
 	 */
 	#extensionLinkClicksAvailable(): boolean {
 		const schemes = this.viewSession.extensionRunner?.getLinkSchemes() ?? [];
 		if (schemes.length === 0) return false;
 		if (this.shell.native()) return this.shell.host?.feature("links") === true;
-		return this.#mouseCapture || this.keybindings.keysFor("app.links.hint").length > 0;
+		const pointerActive =
+			this.#frame.screen.peek() === "fullscreen" ? this.#frame.fullscreenMouse.peek() : this.#mouseCapture;
+		return pointerActive || this.keybindings.keysFor("app.links.hint").length > 0;
 	}
 
 	/** Re-evaluate link routing (mouse capture, native rendering, bindings, schemes changed). */
@@ -7205,6 +7239,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#editorAreaDialog !== undefined;
 	}
 
+	/** Whether overlays or blocking dock dialogs currently own pointer/keyboard input over chrome controls. */
+	chromeBlocked(): boolean {
+		return this.#frame.chromeBlocked();
+	}
+
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
@@ -7350,10 +7389,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	async #copyToClipboardWithStatus(text: string): Promise<void> {
+	async #copyToClipboardWithStatus(text: string, status = "Copied to clipboard"): Promise<void> {
 		try {
 			await copyToClipboard(text);
-			this.showStatus("Copied to clipboard", feedback.receipt);
+			this.showStatus(status, feedback.receipt);
 		} catch (error) {
 			this.showWarning(`Failed to copy: ${errorMessage(error)}`);
 		}
@@ -8161,6 +8200,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.handleDequeue();
 	}
 
+	handleEditQueuedMessage(kind: "steering" | "follow-up", index: number): void {
+		this.#inputController.handleEditQueuedMessage(kind, index);
+	}
+
+	handleSendQueuedMessage(kind: "steering" | "follow-up", index: number): Promise<void> {
+		return this.#inputController.handleSendQueuedMessage(kind, index);
+	}
+
+	handleDeleteQueuedMessage(kind: "steering" | "follow-up", index: number): void {
+		this.#inputController.handleDeleteQueuedMessage(kind, index);
+	}
+
 	restoreCompactionQueueToEditor(status?: string): void {
 		this.#inputController.restoreCompactionQueueToEditor(status);
 	}
@@ -8356,6 +8407,32 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	toggleTodoExpansion(): void {
 		this.setTodoExpanded(!this.todoExpanded);
+	}
+
+	/** Hide the TODO HUD without deleting tasks (persisted like auto-clear; `/todo expand` reveals it again). */
+	dismissTodoHud(): void {
+		const owner = this.#todoPhasesOwner ?? this.viewSession;
+		this.#cancelTodoAutoClearTimer();
+		this.#todoHudHidden = true;
+		this.#renderTodoList();
+		const appendDismiss = (): boolean => {
+			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "dismissed");
+			if (data) owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
+			return data !== undefined;
+		};
+		let appended = true;
+		try {
+			appended = appendDismiss();
+		} catch (error) {
+			logger.warn("Failed to persist TODO HUD dismissal", { error });
+		}
+		if (!appended) {
+			const isCurrent = this.#todoHudSnapshot(owner);
+			void owner
+				.settleInFlightMessagePersistence()
+				.then(() => isCurrent() && appendDismiss())
+				.catch(error => logger.warn("Failed to persist TODO HUD dismissal", { error }));
+		}
 	}
 
 	setTodoExpanded(expanded: boolean): void {

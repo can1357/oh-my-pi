@@ -509,6 +509,8 @@ export class TermBackend {
 	readonly #clock: Signal<number> = signal(Date.now(), { equals: false });
 	/** The hit under the pointer, from the last mouse report. */
 	readonly #hover: Signal<PointerHover | null> = signal<PointerHover | null>(null);
+	/** Whether terminal pointer tracking is active (synced from `Host.setMouse`). */
+	readonly #pointerActive: Signal<boolean> = signal(false);
 	readonly #hyperlinks: Signal<boolean>;
 	readonly #textSizing: Signal<boolean>;
 	#tick: Timer | undefined;
@@ -603,6 +605,7 @@ export class TermBackend {
 			reduceMotion: options.reduceMotion ?? (() => false),
 			spinnerInterval: () => read(options.spinnerInterval ?? DEFAULT_SPINNER_INTERVAL_MS),
 			hover: this.#hover,
+			pointer: this.#pointerActive,
 			hyperlinks,
 			...(allowTextSizing ? { textSizing: () => allowTextSizing() && terminalTextSizing() } : {}),
 			...(options.images ? { images: options.images } : {}),
@@ -1122,7 +1125,7 @@ export class TermBackend {
 						? Math.max(0, rows.length - block.rows.length)
 						: Math.max(0, Math.floor((rows.length - block.rows.length) / 2));
 			const left = Math.max(0, Math.floor((width - overlayCols) / 2));
-			if (this.#window)
+			if (block.rows.length > 0)
 				this.#pointerCovers.push({
 					top,
 					bottom: top + block.rows.length,
@@ -1631,6 +1634,7 @@ export class TermBackend {
 			wheelLines: options.wheelLines ?? (() => 0),
 			copyOnSelect: options.copyOnSelect ?? (() => true),
 			copy: options.copySelection,
+			requestRender: () => this.requestRender(),
 		}));
 	}
 
@@ -1821,6 +1825,7 @@ export class TermBackend {
 	}
 
 	#onInput(event: InputEvent): void {
+		let render = true;
 		batch(() => {
 			switch (event.type) {
 				case "key":
@@ -1834,13 +1839,13 @@ export class TermBackend {
 					break;
 				}
 				case "mouse":
-					this.#onMouse(event.mouse);
+					render = this.#onMouse(event.mouse);
 					break;
 				default:
 					break;
 			}
 		});
-		this.requestRender();
+		if (render) this.requestRender();
 	}
 
 	#onKey(key: KeyEvent): void {
@@ -1854,25 +1859,23 @@ export class TermBackend {
 		this.#options.onKey?.(key);
 	}
 
-	#onMouse(mouse: MouseEvent): void {
+	#onMouse(mouse: MouseEvent): boolean {
 		if (this.#surface.layer() !== this.#hitLayer) {
 			this.clearHover();
-			return;
+			return false;
 		}
 		const viewportRow = this.#driver.viewportRow ? this.#driver.viewportRow(mouse.row) : mouse.row;
 		if (viewportRow === null) {
 			this.clearHover();
-			return;
+			return false;
 		}
 		const pointer =
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
-		if (pointer?.capture(mouse, viewportRow)) return;
-		const cover =
-			pointer &&
-			this.#pointerCovers.findLast(
-				rect =>
-					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
-			);
+		if (pointer?.capture(mouse, viewportRow)) return true;
+		const cover = this.#pointerCovers.findLast(
+			rect =>
+				viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
+		);
 		const firstHit = cover ? cover.firstHit : 0;
 		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
 		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
@@ -1886,22 +1889,23 @@ export class TermBackend {
 			const widget = widgetFor(hit.node);
 			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
 				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
-				return;
+				return true;
 			}
 			if (mouse.action === "press" && mouse.button === "left" && hit.act) {
 				pointer?.reset();
 				bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
-				return;
+				return true;
 			}
 			if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
 				pointer?.reset();
 				bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
-				return;
+				return true;
 			}
 		}
 		if (pointer && !cover) {
-			pointer.input(mouse, viewportRow);
+			return pointer.input(mouse, viewportRow);
 		}
+		return false;
 	}
 
 	/** Point the hover state at the topmost hit under the pointer (painters band it via `cx.hovered`). */
@@ -1922,6 +1926,12 @@ export class TermBackend {
 		const current = this.#hover.peek();
 		if (current?.node === next?.node && current?.item === next?.item && current?.act === next?.act) return;
 		this.#hover.set(next);
+	}
+
+	/** Record whether terminal pointer tracking is enabled; disabling it also clears hover. */
+	setPointerActive(active: boolean): void {
+		this.#pointerActive.set(active);
+		if (!active) this.clearHover();
 	}
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */

@@ -4,12 +4,14 @@
  * (no report would clear its band anymore).
  */
 import { expect, it } from "bun:test";
-import { createSurface } from "@oh-my-pi/pi-tui";
+import { createSurface, signal } from "@oh-my-pi/pi-tui";
+import type { FramePlan } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { memoryHost } from "../helpers/ttui1";
 
@@ -71,4 +73,140 @@ it("forgets the hovered hit when pointer tracking turns off", async () => {
 	expect(seen.at(-1)).toMatch(/^r[01]$/);
 	s.host.setMouse("off");
 	expect(await lastSeen()).toBeUndefined();
+});
+
+it("reflects active mouse tracking in PaintContext.pointer", async () => {
+	const seen: boolean[] = [];
+	defineRolePainter("canvas", "test.host-pointer-flag", (_node, cx) => {
+		seen.push(cx.pointer);
+		return { rows: [cx.pointer ? "ptr:on" : "ptr:off"] };
+	});
+	await using s = await memoryHost(() => ({ main: <canvas role="test.host-pointer-flag" paint={() => []} /> }));
+	await Bun.sleep(30);
+	expect(seen.at(-1)).toBe(false);
+	s.host.setMouse("any");
+	await Bun.sleep(40);
+	expect(seen.at(-1)).toBe(true);
+	s.host.setMouse("off");
+	await Bun.sleep(40);
+	expect(seen.at(-1)).toBe(false);
+});
+
+it("blocks non-modal overlay clicks from falling through to underlying dock hits in both inline and fullscreen modes", async () => {
+	for (const screenMode of ["inline", "fullscreen"] as const) {
+		const dockClicks: string[] = [];
+		const showOverlay = signal(false);
+		const memory = memoryTerminal({ columns: 30, rows: 10, driver: { resizeScrollback: "preserve" } });
+		const driver = createTerminalDriver(memory.options);
+		let lastFrame: FramePlan | undefined;
+		const origPresent = driver.present.bind(driver);
+		driver.present = frame => {
+			lastFrame = frame;
+			return origPresent(frame);
+		};
+		const surface = createSurface(() => ({
+			main: (
+				<rows lines={["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8", "line 9"]} />
+			),
+			dock: <button text="Stop" actions={{ click: "interrupt" }} onAction={act => dockClicks.push(act)} />,
+			layer: () =>
+				showOverlay() ? (
+					<overlay anchor="bottom" size="lg">
+						<rows lines={["sheet row 1", "sheet row 2", "sheet row 3"]} />
+					</overlay>
+				) : undefined,
+		}));
+		const backend = new TermBackend({
+			surface,
+			driver,
+			theme: () => loadThemeSync("dark"),
+			screen: () => screenMode,
+		});
+		await driver.start();
+		try {
+			backend.start();
+			backend.renderNow();
+			const rows = (lastFrame?.fullscreen ?? lastFrame?.viewport ?? []).map(stripEscapes);
+			const stopRowIdx = rows.findIndex(line => line.includes("Stop"));
+			expect(stopRowIdx).toBeGreaterThan(-1);
+			const stopColIdx = rows[stopRowIdx]!.indexOf("Stop");
+			const sgrRow = stopRowIdx + 1;
+			const sgrCol = stopColIdx + 1;
+			const clickSeq = `\x1b[<0;${sgrCol};${sgrRow}M\x1b[<0;${sgrCol};${sgrRow}m`;
+
+			// Control: without overlay, clicking the exact rendered Stop coordinates triggers the dock button.
+			memory.feed(clickSeq);
+			expect(dockClicks).toEqual(["interrupt"]);
+
+			// Shield: mounting a non-modal overlay over that exact row blocks clicks at the same coordinates.
+			dockClicks.length = 0;
+			showOverlay.set(true);
+			backend.renderNow();
+			const coveredRows = (lastFrame?.fullscreen ?? lastFrame?.viewport ?? []).map(stripEscapes);
+			expect(coveredRows[stopRowIdx]).not.toContain("Stop");
+			expect(coveredRows[stopRowIdx - 1]).toContain("sheet row");
+			memory.feed(clickSeq);
+			expect(dockClicks).toEqual([]);
+
+			// Control after dismiss: removing the overlay restores the dock click at the same coordinates.
+			showOverlay.set(false);
+			backend.renderNow();
+			memory.feed(clickSeq);
+			expect(dockClicks).toEqual(["interrupt"]);
+		} finally {
+			backend.stop();
+			await driver.stop();
+			surface.dispose();
+		}
+	}
+});
+
+it("skips redundant renders for no-op pointer moves in fullscreen blank areas and within the same hit", async () => {
+	const memory = memoryTerminal({ columns: 30, rows: 10, driver: { resizeScrollback: "preserve" } });
+	const driver = createTerminalDriver(memory.options);
+	let presentCalls = 0;
+	let lastFrame: FramePlan | undefined;
+	const origPresent = driver.present.bind(driver);
+	driver.present = frame => {
+		presentCalls++;
+		lastFrame = frame;
+		return origPresent(frame);
+	};
+	const surface = createSurface(() => ({
+		main: <rows lines={["line 1", "line 2"]} />,
+		dock: <canvas role="test.history-hits" paint={() => []} />,
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => loadThemeSync("dark"),
+		screen: () => "fullscreen",
+	});
+	await driver.start();
+	try {
+		backend.start();
+		backend.renderNow();
+		const rows = (lastFrame?.fullscreen ?? []).map(stripEscapes);
+		const hitRowIdx = rows.findIndex(line => line.trim() === "a");
+		expect(hitRowIdx).toBeGreaterThan(-1);
+
+		presentCalls = 0;
+		for (let col = 10; col < 15; col++) memory.feed(`\x1b[<35;${col};1M`);
+		await Bun.sleep(40);
+		expect(presentCalls).toBe(0);
+
+		// Moving onto a hover-reactive hit schedules a repaint once, and moving within the same hit does not redraw again.
+		memory.feed(`\x1b[<35;1;${hitRowIdx + 1}M`);
+		await Bun.sleep(40);
+		expect(presentCalls).toBe(1);
+
+		presentCalls = 0;
+		for (let col = 2; col <= 4; col++) memory.feed(`\x1b[<35;${col};${hitRowIdx + 1}M`);
+		await Bun.sleep(40);
+		expect(presentCalls).toBe(0);
+	} finally {
+		backend.stop();
+		await driver.stop();
+		surface.dispose();
+	}
 });

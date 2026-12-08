@@ -9,7 +9,7 @@
  *   (muted) where the working row's interrupt key stood.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { type ShimmerMode, type ShimmerTiers, shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
@@ -18,6 +18,7 @@ import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
 import { keyLabel } from "../../keys/hints";
+import { hoverDangerHighlight } from "../hover";
 import { termOf } from "../messages/fill";
 
 /** What the working row's terminal look reads (`term` of the `omp.working` row). */
@@ -127,6 +128,29 @@ function docked(body: string, bodyWidth: number, trailer: string | undefined, wi
 	return gap >= 2 ? `${body}${" ".repeat(gap)}${trailer}` : body;
 }
 
+/** Label of the right-docked stop control in the working row. */
+const STOP_LABEL = "[stop]";
+const STOP_WIDTH = STOP_LABEL.length;
+
+/** `body` (`bodyWidth` cells) with optional `trailer` and optional `[stop]` control docked right when room permits. */
+function dockedWithStop(
+	body: string,
+	bodyWidth: number,
+	trailer: string | undefined,
+	stopControl: string | undefined,
+	width: number,
+): { readonly row: string; readonly stopCol: number | undefined } {
+	if (stopControl) {
+		const right = trailer ? `${trailer}  ${stopControl}` : stopControl;
+		const rightWidth = trailer ? trailerWidth(trailer) + 2 + STOP_WIDTH : STOP_WIDTH;
+		const gap = width - bodyWidth - rightWidth;
+		if (gap >= 2) {
+			return { row: `${body}${" ".repeat(gap)}${right}`, stopCol: width - STOP_WIDTH };
+		}
+	}
+	return { row: docked(body, bodyWidth, trailer, width), stopCol: undefined };
+}
+
 function paintWorking(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<WorkingTerm>(node) as WorkingTerm;
 	const theme = cx.theme;
@@ -136,21 +160,90 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 	// Reading the clock repaints the row every frame; a still row reads it only for a live label.
 	const now = animated || term.live || term.countdown ? cx.now(term.shimmer !== undefined && !cx.reduceMotion) : 0;
 	const message = term.message(now, label);
+	const pad = " ".repeat(terminalPaddingX());
+	const pointer = cx.pointer;
+	const hover = pointer && term.key !== undefined ? cx.hovered(node) : undefined;
+	const hits: Hit[] = [];
 	let lead: string;
 	let text: string;
 	if (term.look === "maintenance") {
 		const frames = theme.symbols.spinnerFrames;
 		const frame = frames.length === 0 ? "" : frames[spinnerIndex(cx, frames.length)]!;
 		lead = theme.fg(term.tone, frame);
-		text = theme.fg("muted", message);
+		const cancelSuffix = pointer && term.key !== undefined ? `(${label(term.key)} to cancel)` : "";
+		if (cancelSuffix && message.endsWith(cancelSuffix)) {
+			const prefix = message.slice(0, message.length - cancelSuffix.length);
+			const cancelHovered = hover?.act === "interrupt" && hover.item === "cancel";
+			const cancelText = cancelHovered ? hoverDangerHighlight(theme, cancelSuffix) : theme.fg("muted", cancelSuffix);
+			text = `${theme.fg("muted", prefix)}${cancelText}`;
+			const cancelCol = pad.length + visibleWidth(lead) + 1 + visibleWidth(prefix);
+			const cancelWidth = visibleWidth(cancelSuffix);
+			if (cancelCol < cx.width && cancelWidth > 0) {
+				hits.push({
+					row: 1,
+					col: cancelCol,
+					width: Math.min(cancelWidth, cx.width - cancelCol),
+					height: 1,
+					node,
+					act: "interrupt",
+					item: "cancel",
+				});
+			}
+		} else {
+			text = theme.fg("muted", message);
+		}
+		const row = cut(`${cx.width}\0${pad}\0${lead}\0${message}`, `${pad}${lead} ${text}`, cx.width);
+		const finalRow = docked(row.body, row.width, term.trailer?.(), cx.width);
+		return hits.length > 0 ? { rows: ["", finalRow], hits } : { rows: ["", finalRow] };
+	}
+
+	const keyHovered = pointer && hover?.act === "interrupt" && hover.item === "key";
+	if (pointer && term.key !== undefined) {
+		const keyText = label(term.key);
+		lead = keyHovered ? ` ${hoverDangerHighlight(theme, keyText)}` : workingLead(theme, term.key, term.accent?.dim);
+		const keyCol = pad.length + 1;
+		const keyWidth = visibleWidth(keyText);
+		if (keyCol < cx.width && keyWidth > 0) {
+			hits.push({
+				row: 1,
+				col: keyCol,
+				width: Math.min(keyWidth, cx.width - keyCol),
+				height: 1,
+				node,
+				act: "interrupt",
+				item: "key",
+			});
+		}
 	} else {
 		lead = workingLead(theme, term.key, term.accent?.dim);
-		const looks = tiers(theme, term.accent);
-		text = term.shimmer && !cx.reduceMotion ? shimmerText(message, now, term.shimmer, looks) : looks.mid(message);
 	}
-	const pad = " ".repeat(terminalPaddingX());
-	const row = cut(`${cx.width}\0${pad}\0${lead}\0${message}`, `${pad}${lead} ${text}`, cx.width);
-	return { rows: ["", docked(row.body, row.width, term.trailer?.(), cx.width)] };
+	const looks = tiers(theme, term.accent);
+	text = term.shimmer && !cx.reduceMotion ? shimmerText(message, now, term.shimmer, looks) : looks.mid(message);
+	const row = cut(
+		`${cx.width}\0${pad}\0${term.key ?? ""}\0${keyHintPlatform()}\0${theme.symbols.preset}\0${message}`,
+		`${pad}${lead} ${text}`,
+		cx.width,
+	);
+	const stopHovered = pointer && hover?.act === "interrupt" && hover.item === "stop";
+	const stopControl =
+		pointer && term.key !== undefined
+			? stopHovered
+				? hoverDangerHighlight(theme, STOP_LABEL)
+				: theme.fg("dim", STOP_LABEL)
+			: undefined;
+	const { row: finalRow, stopCol } = dockedWithStop(row.body, row.width, term.trailer?.(), stopControl, cx.width);
+	if (stopCol !== undefined) {
+		hits.push({
+			row: 1,
+			col: stopCol,
+			width: STOP_WIDTH,
+			height: 1,
+			node,
+			act: "interrupt",
+			item: "stop",
+		});
+	}
+	return hits.length > 0 ? { rows: ["", finalRow], hits } : { rows: ["", finalRow] };
 }
 
 function paintRetryHint(node: UiNode, cx: PaintContext): Block {

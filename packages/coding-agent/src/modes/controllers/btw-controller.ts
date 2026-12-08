@@ -1,6 +1,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	isUiNode,
+	jsx,
+	type KeyEvent,
+	type PasteEvent,
+	type Signal,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
 import { logger, Snowflake, toError, withTimeout } from "@oh-my-pi/pi-utils";
@@ -1268,8 +1277,11 @@ export class BtwController {
 	}
 
 	#mountInline(request: BtwRequest): void {
-		this.ctx.shell.dock.slot("btw").set(() =>
-			BtwPanel({
+		let panelNode: UiNode | undefined;
+		const blocked = (): boolean =>
+			this.ctx.chromeBlocked() && (panelNode === undefined || this.ctx.shell.focused() !== panelNode);
+		this.ctx.shell.dock.slot("btw").set(() => {
+			const view = BtwPanel({
 				question: btwQuestionText(request),
 				images: request.images,
 				showImages: this.#showImages,
@@ -1277,14 +1289,36 @@ export class BtwController {
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
 				canInject: request.injectEnabled ? () => this.canInject() : undefined,
-				onCancel: () => this.handleCancel(),
-				onClose: () => this.#hideInline(),
-				onCopy: () => void this.handleCopy(),
-				onBranch: () => void this.handleBranch(),
-				onInject: () => this.handleInject(),
-				onFollowUp: () => this.handleFollowUp(),
-			}),
-		);
+				onFocus: node => {
+					if (!this.ctx.chromeBlocked()) this.ctx.shell.focus(node);
+				},
+				onCancel: () => {
+					if (!blocked()) this.handleCancel();
+				},
+				onClose: () => {
+					if (blocked()) return;
+					if (this.#branchInFlight) {
+						this.#hint("/btw branch is in progress");
+						return;
+					}
+					this.#hideInline();
+				},
+				onCopy: () => {
+					if (!blocked()) void this.handleCopy();
+				},
+				onBranch: () => {
+					if (!blocked()) void this.handleBranch();
+				},
+				onInject: () => {
+					if (!blocked()) this.handleInject();
+				},
+				onFollowUp: () => {
+					if (!blocked()) this.handleFollowUp();
+				},
+			});
+			if (isUiNode(view)) panelNode = view;
+			return view;
+		});
 	}
 
 	#persist(request: BtwRequest, retry = false): Promise<boolean> {
@@ -1421,6 +1455,8 @@ export class BtwController {
 		this.#visible = false;
 		if (wasVisible) this.ctx.shell.dismissDock("btw");
 		else this.ctx.shell.dock.slot("btw").clear();
+		const focused = this.ctx.shell.focused();
+		if (wasVisible && (focused === null || focused.disposed)) this.ctx.shell.focus(null);
 	}
 
 	#createNote(record: BtwHistoryRecord, folded: boolean): BtwNoteView {

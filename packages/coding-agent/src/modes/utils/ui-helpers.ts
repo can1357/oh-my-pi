@@ -50,7 +50,7 @@ import {
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { STEP_SUMMARY_PURPOSE, stepSummariesFromUsage } from "../../step-summary/step-summarizer";
-import type { QueuedMessageGroup } from "../../ui/dock/queue";
+import type { QueuedItemActions, QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
@@ -1580,11 +1580,14 @@ export class UiHelpers {
 
 	/** Feed the queued-message band: the session's steering and follow-ups, plus the compaction queue. */
 	updatePendingMessagesDisplay(): void {
-		const queued: QueueSnapshot = this.ctx.viewSession.getQueuedMessages();
+		const view = this.ctx.viewSession;
+		const local = isLocalAgentSession(view);
+		const queued: QueueSnapshot = view.getQueuedMessages();
 		const steering = queued.richText?.steering ?? queued.steering.map(text => legacyTextToRichText(text));
 		const followUp = queued.richText?.followUp ?? queued.followUp.map(text => legacyTextToRichText(text));
 		let steeringMessages: RichText[] | undefined;
 		let followUpMessages: RichText[] | undefined;
+		const hasYieldCompaction = !this.ctx.focusedAgentId && this.ctx.yieldCompaction !== undefined;
 		if (!this.ctx.focusedAgentId) {
 			if (this.ctx.yieldCompaction) followUpMessages = [...followUp, this.ctx.yieldCompaction.text];
 			for (const entry of this.ctx.compactionQueuedMessages) {
@@ -1595,10 +1598,69 @@ export class UiHelpers {
 		}
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
-		queue.onEdit = () => this.ctx.handleDequeue();
+		queue.onEdit ??= () => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleDequeue();
+		};
+		queue.onEditItem ??= (kind, index) => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleEditQueuedMessage?.(kind, index);
+		};
+		queue.onSendItem ??= (kind, index) => {
+			if (!this.ctx.chromeBlocked()) void this.ctx.handleSendQueuedMessage?.(kind, index);
+		};
+		queue.onDeleteItem ??= (kind, index) => {
+			if (!this.ctx.chromeBlocked()) this.ctx.handleDeleteQueuedMessage?.(kind, index);
+		};
+		const finalSteering = steeringMessages ?? steering;
+		const finalFollowUp = followUpMessages ?? followUp;
+		const deliveringFollowUp = queued.deliveringFollowUp ?? 0;
+
+		let steeringActions: QueuedItemActions[] | undefined;
+		if (!local && finalSteering.length > 0) {
+			const actions = finalSteering.map((_, index): QueuedItemActions => {
+				if (index < queued.liveSteered) return { edit: false, send: false, delete: false };
+				if (index < queued.steering.length) {
+					const canPop = index === queued.steering.length - 1;
+					return { edit: canPop, send: true, delete: canPop };
+				}
+				return { edit: true, send: true, delete: true };
+			});
+			if (actions.some((item, index) => index >= queued.liveSteered && (!item.edit || !item.send || !item.delete))) {
+				steeringActions = actions;
+			}
+		}
+
+		let followUpActions: QueuedItemActions[] | undefined;
+		if ((!local || hasYieldCompaction) && finalFollowUp.length > 0) {
+			const actions = finalFollowUp.map((_, index): QueuedItemActions => {
+				if (index < deliveringFollowUp) return { edit: false, send: false, delete: false };
+				if (index < queued.followUp.length) {
+					if (local) return { edit: true, send: true, delete: true };
+					const canPop = queued.steering.length <= queued.liveSteered && index === queued.followUp.length - 1;
+					return { edit: canPop, send: false, delete: canPop };
+				}
+				if (hasYieldCompaction && index === queued.followUp.length) {
+					return { edit: true, send: false, delete: true };
+				}
+				return { edit: true, send: true, delete: true };
+			});
+			if (actions.some((item, index) => index >= deliveringFollowUp && (!item.edit || !item.send || !item.delete))) {
+				followUpActions = actions;
+			}
+		}
+
 		const groups: QueuedMessageGroup[] = [
-			{ kind: "steering", messages: steeringMessages ?? steering },
-			{ kind: "follow-up", messages: followUpMessages ?? followUp },
+			{
+				kind: "steering",
+				messages: finalSteering,
+				...(queued.liveSteered > 0 ? { lockedCount: queued.liveSteered } : {}),
+				...(steeringActions ? { itemActions: steeringActions } : {}),
+			},
+			{
+				kind: "follow-up",
+				messages: finalFollowUp,
+				...(deliveringFollowUp > 0 ? { lockedCount: deliveringFollowUp } : {}),
+				...(followUpActions ? { itemActions: followUpActions } : {}),
+			},
 		];
 		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}

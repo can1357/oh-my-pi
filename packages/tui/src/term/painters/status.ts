@@ -46,6 +46,7 @@ interface Slot {
 	min: number | undefined;
 	text: string;
 	width: number;
+	hits: readonly Hit[] | undefined;
 }
 
 function extentCells(extent: TspExtent | undefined, width: number): number | undefined {
@@ -73,6 +74,7 @@ export interface FittedSeg {
 	readonly node: UiNode;
 	readonly text: string;
 	readonly width: number;
+	readonly hits?: readonly Hit[];
 }
 
 /** How {@link fitStatus} measures a bar. */
@@ -119,7 +121,8 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		const props = node.props() as TspSegProps;
 		const side = props.side === "right" ? "right" : "left";
 		if (groups !== "both" && side !== groups) continue;
-		const text = cx.paint(node, width).rows[0] ?? "";
+		const block = cx.paint(node, width);
+		const text = block.rows[0] ?? "";
 		if (!text) continue;
 		const list = side === "left" ? left : right;
 		list.push({
@@ -130,6 +133,7 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 			min: extentCells(props.min?.w, width),
 			text,
 			width: visibleWidth(text),
+			hits: block.hits,
 		});
 	}
 	const leftWidth = () => (left.length > 0 ? groupWidth(left, sepWidth) + extra.left : 0);
@@ -152,13 +156,15 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		}
 		if (elastic?.min !== undefined) {
 			const target = elastic.width - Math.min(elastic.width - elastic.min, total() - width);
-			const text = cx.paint(elastic.node, target).rows[0] ?? "";
+			const block = cx.paint(elastic.node, target);
+			const text = block.rows[0] ?? "";
 			const cut = visibleWidth(text);
 			// A look that cannot get narrower is treated as rigid from here on.
 			if (cut >= elastic.width) elastic.min = undefined;
 			else {
 				elastic.text = text;
 				elastic.width = cut;
+				elastic.hits = block.hits;
 			}
 			continue;
 		}
@@ -188,7 +194,12 @@ export function statusRow(cx: PaintContext, segs: readonly UiNode[], options: St
 		let col = at + 1;
 		const parts: string[] = [];
 		for (const slot of slots) {
-			if ("actions" in slot.node.props()) hits.push({ row: 0, col, width: slot.width, height: 1, node: slot.node });
+			const click = (slot.node.props() as { actions?: { readonly click?: string } }).actions?.click;
+			if (slot.hits && slot.hits.length > 0) {
+				for (const hit of slot.hits) hits.push({ ...hit, col: hit.col + col });
+			} else if (click) {
+				hits.push({ row: 0, col, width: slot.width, height: 1, node: slot.node, act: click });
+			}
 			parts.push(slot.text);
 			col += slot.width + sepWidth + 2;
 		}
