@@ -101,7 +101,19 @@ describe("AgentSession retry recovery", () => {
 			await created.session.waitForIdle();
 			await sessionManager.flush();
 		};
-		return { ...created, sessionManager, retryEndEvents, prompt, schedulerWait };
+		/** Holds the retry's scheduled continuation (its 1 ms dispatch delay) until `release()`. */
+		const holdRetryContinuation = () => {
+			const held = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const advanceClock = schedulerWait.getMockImplementation()!;
+			schedulerWait.mockImplementation(async (delayMs, options) => {
+				if (delayMs !== 1) return advanceClock(delayMs, options);
+				held.resolve();
+				await gate.promise;
+			});
+			return { held: held.promise, release: () => gate.resolve() };
+		};
+		return { ...created, sessionManager, retryEndEvents, prompt, schedulerWait, holdRetryContinuation };
 	}
 
 	it("waitForIdle waits for retry recovery event delivery", async () => {
@@ -303,6 +315,72 @@ describe("AgentSession retry recovery", () => {
 		await aborting;
 		await recoveringPrompt;
 		expect(retryEndEvents).toEqual([expect.objectContaining({ attempt: 1, success: true })]);
+	});
+
+	it("ends a retry cancelled on its own while the continuation is queued, without dispatching it", async () => {
+		const { session, agent, mock, retryEndEvents, prompt, holdRetryContinuation } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["answered the next prompt"] }] },
+		});
+		const continuation = holdRetryContinuation();
+		const retrying = session.prompt("Cancel the queued retry");
+		await continuation.held;
+		session.abortRetry();
+		continuation.release();
+		await retrying;
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+
+		await prompt("Ask a new question");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "answered the next prompt" }],
+		});
+		expect(retryEndEvents).toEqual([]);
+	});
+
+	it("ends a retry cancelled during its start notification without waiting or retrying", async () => {
+		const { session, mock, retryEndEvents, schedulerWait } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["must not be requested"] }] },
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") session.abortRetry();
+		});
+		await session.prompt("Cancel as the retry is announced");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		// No backoff was slept once the cancel arrived.
+		expect(schedulerWait.mock.calls.some(([delayMs]) => delayMs > 1)).toBe(false);
+		expect(retryEndEvents).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
+	});
+
+	it("does not retry again after a retry cancelled in flight fails", async () => {
+		const inFlight = Promise.withResolvers<void>();
+		const { session, mock, retryEndEvents } = start({
+			retry: { "retry.maxRetries": 3 },
+			mock: {
+				responses: [
+					{ throw: RETRIABLE_SERVER_ERROR },
+					() => {
+						inFlight.resolve();
+						return { throw: RETRIABLE_SERVER_ERROR, delayMs: 20 };
+					},
+					{ content: ["must not be requested"] },
+				],
+			},
+		});
+		const retrying = session.prompt("Cancel while the retried request is in flight");
+		await inFlight.promise;
+		session.abortRetry();
+		await retrying;
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(2);
+		expect(retryEndEvents).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: RETRIABLE_SERVER_ERROR }),
+		]);
 	});
 
 	it.each(["before dispatch", "in flight"])("ends a retry cancelled %s before the next prompt", async phase => {
