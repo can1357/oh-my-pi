@@ -185,6 +185,12 @@ export const cfgHindsightRetainOverlapTurns = register({
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
 
+export const cfgHindsightConversationTags = register({
+	id: "hindsight.conversationTags",
+	type: "array",
+	default: [] as string[],
+});
+
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",
 	env: "HINDSIGHT_RECALL_BUDGET",

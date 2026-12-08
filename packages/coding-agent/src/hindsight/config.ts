@@ -14,6 +14,7 @@ import {
 	cfgHindsightBankId,
 	cfgHindsightBankIdPrefix,
 	cfgHindsightBankMission,
+	cfgHindsightConversationTags,
 	cfgHindsightDebug,
 	cfgHindsightGlobalScope,
 	cfgHindsightMentalModelAutoSeed,
@@ -58,6 +59,7 @@ export interface HindsightConfig {
 	retainEveryNTurns: number;
 	retainOverlapTurns: number;
 	retainContext: string;
+	conversationTags: string[];
 
 	recallBudget: "low" | "mid" | "high";
 	recallMaxTokens: number;
@@ -111,6 +113,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		retainEveryNTurns: cfgHindsightRetainEveryNTurns.get(settings),
 		retainOverlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
 		retainContext: cfgHindsightRetainContext.get(settings),
+		conversationTags: cfgHindsightConversationTags.get(settings).filter(tag => typeof tag === "string" && tag.trim()),
 
 		recallBudget: cfgHindsightRecallBudget.get(settings),
 		recallMaxTokens: cfgHindsightRecallMaxTokens.get(settings),
