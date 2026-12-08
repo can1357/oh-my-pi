@@ -1212,7 +1212,10 @@ export interface TspPrefsProps {
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
-	/** Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset) for text rows. */
+	/**
+	 * Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset): a text
+	 * row's value, or the filter of a menu row, whose `options` the program then narrows to the matches.
+	 */
 	editing?: { row: string; draft?: string; cursor?: number; option?: string } | null;
 }
 
