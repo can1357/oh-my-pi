@@ -1043,27 +1043,42 @@ describe("AgentSession shake", () => {
 			expect(compactSpy).toHaveBeenCalledTimes(1);
 		});
 
-		it("hands idle maintenance to the next method while shake leaves usage at the idle threshold", async () => {
-			useShake({});
-			cfgCompactionKeepRecentTokens.set(session.settings, 1);
-			cfgCompactionIdleThresholdTokens.set(session.settings, 50_000);
-			sessionManager.appendMessage(userText("seed", Date.now() - 2));
-			sessionManager.appendMessage(
-				assistant([{ type: "text", text: "alpha beta gamma delta epsilon ".repeat(3_000) }], {
-					timestamp: Date.now() - 1,
-				}),
-			);
-			syncAgent();
-			const shakeSpy = shakeResult(1_000);
-			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 60_000, contextWindow: 200_000, percent: 30 });
-			const compactSpy = stubSoftSummary();
+		it.each([
+			// Under the 50k idle threshold but over its 40k recovery band: accepting this shake would let
+			// the next settled stretch re-arm idle maintenance and rewrite history again before summarizing.
+			{ tokens: 45_000, summarized: true },
+			{ tokens: 40_000, summarized: false },
+		])(
+			"summarizes at idle only while shake leaves usage above the idle recovery band ($tokens tokens)",
+			async ({ tokens, summarized }) => {
+				useShake({});
+				cfgCompactionKeepRecentTokens.set(session.settings, 1);
+				cfgCompactionIdleThresholdTokens.set(session.settings, 50_000);
+				sessionManager.appendMessage(userText("seed", Date.now() - 2));
+				sessionManager.appendMessage(
+					assistant([{ type: "text", text: "alpha beta gamma delta epsilon ".repeat(3_000) }], {
+						timestamp: Date.now() - 1,
+					}),
+				);
+				syncAgent();
+				const shakeSpy = shakeResult(1_000);
+				vi.spyOn(session, "getContextUsage").mockReturnValue({
+					tokens,
+					contextWindow: 200_000,
+					percent: (tokens / 200_000) * 100,
+				});
+				const compactSpy = stubSoftSummary();
 
-			await session.runIdleCompaction();
+				await session.runIdleCompaction();
 
-			expect(shakeSpy).toHaveBeenCalledTimes(1);
-			expect(compactSpy).toHaveBeenCalledTimes(1);
-			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "idle" });
-		});
+				expect(shakeSpy).toHaveBeenCalledTimes(1);
+				expect(compactSpy).toHaveBeenCalledTimes(summarized ? 1 : 0);
+				expect(events.filter(event => event.type === "auto_compaction_start")).toEqual([
+					expect.objectContaining({ reason: "idle", action: "shake" }),
+					...(summarized ? [expect.objectContaining({ reason: "idle", action: "context-full" })] : []),
+				]);
+			},
+		);
 	});
 
 	it("keeps the in-flight tool call and lowers context usage when shaking mid-turn", async () => {

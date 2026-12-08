@@ -7478,9 +7478,11 @@ export class SessionMaintenance {
 			// Same hazard for "incomplete" (the retry would re-hit the length cap) and
 			// for the existing "overflow + nothing reclaimed" case. In every recovery
 			// reason we advance to the next preferred method so the situation actually
-			// resolves. "idle" runs once per settled stretch, so it cannot loop either: it
-			// advances while usage stays at or over the idle threshold that armed it, or
-			// a shake listed ahead of handoff would leave idle maintenance unable to summarize.
+			// resolves. "idle" runs once per settled stretch, so it cannot loop either. It
+			// advances while usage stays above the recovery band of the idle threshold that
+			// armed it: otherwise a shake listed ahead of handoff would leave idle maintenance
+			// unable to summarize, and one landing just under the threshold would re-arm on
+			// the next settled stretch and rewrite history again before falling through.
 			//
 			// #2275: the post-shake check MUST stay provider-anchored when caller
 			// usage and local estimates diverge. The local estimator undercounts
@@ -7496,7 +7498,8 @@ export class SessionMaintenance {
 			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
 			if (reason === "idle") {
-				stillOverThreshold = (this.#host.getContextUsage()?.tokens ?? 0) >= compactionSettings.idleThresholdTokens;
+				const recoveryBand = Math.floor(compactionSettings.idleThresholdTokens * COMPACTION_RECOVERY_BAND);
+				stillOverThreshold = (this.#host.getContextUsage()?.tokens ?? 0) > recoveryBand;
 			} else if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
 					const correctedTokens = Math.max(0, triggerContextTokens - result.tokensFreed);
