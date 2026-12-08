@@ -1,0 +1,121 @@
+import { describe, expect, test } from "bun:test";
+import { withEnv } from "./helpers";
+import { diskAuthFixture } from "./helpers/uai1";
+
+const SUPPRESS_ANTHROPIC_ENV = {
+	ANTHROPIC_API_KEY: undefined,
+	ANTHROPIC_OAUTH_TOKEN: undefined,
+} as const;
+
+describe("AuthStorage config-override apiKey", () => {
+	const fixture = diskAuthFixture();
+
+	async function seedOAuth(provider: string, access: string): Promise<void> {
+		await fixture.auth.credentials.set(provider, [
+			{
+				type: "oauth",
+				access,
+				refresh: `${access}-refresh`,
+				expires: Date.now() + 60 * 60_000,
+			},
+		]);
+	}
+
+	test("setConfigApiKey beats OAuth access token for getApiKey", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await seedOAuth("anthropic", "oauth-from-broker");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+
+			expect(await fixture.auth.keys.get("anthropic")).toBe("gateway-bearer");
+			expect(await fixture.auth.keys.peek("anthropic")).toBe("gateway-bearer");
+		});
+	});
+
+	test("runtime override (--api-key) still beats setConfigApiKey", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await seedOAuth("anthropic", "oauth-from-broker");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			fixture.auth.keys.setRuntime("anthropic", "cli-flag-bearer");
+
+			expect(await fixture.auth.keys.get("anthropic")).toBe("cli-flag-bearer");
+		});
+	});
+
+	test("removeConfigApiKey restores OAuth resolution", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await seedOAuth("anthropic", "oauth-from-broker");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("gateway-bearer");
+
+			fixture.auth.keys.removeConfig("anthropic");
+			expect(await fixture.auth.keys.get("anthropic")).toBe("oauth-from-broker");
+		});
+	});
+
+	test("clearConfigApiKeys drops every config override at once", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await seedOAuth("anthropic", "oauth-anthropic");
+			await seedOAuth("openai-codex", "oauth-codex");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer-A");
+			fixture.auth.keys.setConfig("openai-codex", "gateway-bearer-B");
+
+			fixture.auth.keys.clearConfig();
+
+			expect(await fixture.auth.keys.get("anthropic")).toBe("oauth-anthropic");
+			expect(await fixture.auth.keys.get("openai-codex")).toBe("oauth-codex");
+		});
+	});
+
+	test("setConfigApiKey suppresses OAuth account_uuid attribution", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await fixture.auth.credentials.set("anthropic", [
+				{
+					type: "oauth",
+					access: "oauth-with-account",
+					refresh: "r",
+					expires: Date.now() + 60 * 60_000,
+					accountId: "acc-123",
+				},
+			]);
+			// Sanity: without override, accountId is exposed.
+			expect(fixture.auth.oauth.identity("anthropic")?.accountId).toBe("acc-123");
+
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			// With an explicit config bearer in play, OAuth account attribution
+			// must NOT leak — outbound auth is the gateway bearer, not OAuth.
+			expect(fixture.auth.oauth.identity("anthropic")?.accountId).toBeUndefined();
+		});
+	});
+
+	test("usage probes only the configured key when a stale login key is stored", async () => {
+		const provider = "configured-usage";
+		const probedKeys: string[] = [];
+		await fixture.auth.credentials.set(provider, { type: "api_key", key: "sk-stale", source: "login" });
+		fixture.auth.keys.setConfig(provider, "sk-configured");
+		fixture.auth.usage.setProvider(provider, {
+			id: provider,
+			async fetchUsage({ credential }) {
+				probedKeys.push(credential.apiKey ?? "");
+				return {
+					provider,
+					fetchedAt: Date.now(),
+					limits: [
+						{ id: "quota", label: "Quota", scope: { provider }, amount: { usedFraction: 0.4, unit: "percent" } },
+					],
+				};
+			},
+		});
+
+		const reports = await fixture.auth.usage.reports();
+		expect(reports?.filter(report => report.provider === provider)).toHaveLength(1);
+		expect(probedKeys).toEqual(["sk-configured"]);
+	});
+
+	test("describeCredentialSource reports config override", async () => {
+		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+			await seedOAuth("anthropic", "oauth-from-broker");
+			fixture.auth.keys.setConfig("anthropic", "gateway-bearer");
+			expect(fixture.auth.keys.describe("anthropic")).toBe("config override (models.yml)");
+		});
+	});
+});

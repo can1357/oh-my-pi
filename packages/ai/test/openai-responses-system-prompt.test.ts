@@ -1,0 +1,59 @@
+import { afterAll, beforeAll, expect, it } from "bun:test";
+import { configureCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import type { Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { captureRequest } from "./helpers/tai4";
+
+beforeAll(() => configureCredentialRedaction(true));
+afterAll(() => configureCredentialRedaction(false));
+
+const bundled = (id: string) => getBundledModel("openai", id) as Model<"openai-responses">;
+const onProxy = (model: Model<"openai-responses">): Model<"openai-responses"> =>
+	buildModel({
+		...model,
+		baseUrl: "https://proxy.example.com/v1",
+		compat: model.compatConfig,
+	} as ModelSpec<"openai-responses">);
+const DEVELOPER = [
+	{ role: "developer", content: "First." },
+	{ role: "developer", content: "Second." },
+];
+
+it.each([
+	[
+		"non-reasoning joins prompts into instructions",
+		bundled("gpt-4o-mini"),
+		["Primary.", "Secondary."],
+		"Primary.\n\nSecondary.",
+		[],
+	],
+	[
+		"instructions redact credentials",
+		bundled("gpt-4o-mini"),
+		["Token: gho_************************************"],
+		"Token: [github_token_redacted]",
+		[],
+	],
+	["no system prompt omits instructions", bundled("gpt-4o-mini"), undefined, undefined, []],
+	["reasoning on api.openai.com uses developer role", bundled("o4-mini"), ["First.", "Second."], undefined, DEVELOPER],
+	["reasoning on a proxy uses instructions", onProxy(bundled("o4-mini")), ["Proxy prompt."], "Proxy prompt.", []],
+	// GPT-6.2 bills `instructions` at the full input rate every turn (openai/codex#62312).
+	[
+		"GPT-6.2 on a proxy uses developer role",
+		onProxy(bundled("gpt-6.2-sol")),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+] as const)("%s", async (_label, model, systemPrompt, instructions, roleMessages) => {
+	const body = await captureRequest(model, {
+		systemPrompt: systemPrompt && [...systemPrompt],
+		messages: [{ role: "user", content: "hi", timestamp: 1 }],
+	});
+	expect(body.instructions).toBe(instructions);
+	const input = body.input as Array<{ role?: string }>;
+	expect<unknown[]>(input.filter(item => item.role === "developer" || item.role === "system")).toEqual([
+		...roleMessages,
+	]);
+});

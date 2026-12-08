@@ -1,0 +1,60 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chromiumAvailable } from "./chromium-probe";
+import { type UploadSite, uploadSite } from "../helpers/ucodingagen7";
+
+const CHROMIUM_AVAILABLE = await chromiumAvailable();
+
+// Every way a page asks for a file; `#log` records the name and contents each control received.
+const html = `<!doctype html>
+<style>button, label, div { display: block; margin: 8px; padding: 8px; }</style>
+<input id="direct" type="file" multiple>
+<label id="styled" for="hidden-input">Choose file</label><input id="hidden-input" type="file" style="display:none">
+<button id="trigger" type="button">Upload</button><input id="trigger-input" type="file" hidden>
+<div id="drop">Drop files here</div>
+<script>
+window.log = [];
+const record = async (id, files) =>
+  log.push({ id, files: await Promise.all([...files].map(async file => file.name + ":" + (await file.text()))) });
+for (const id of ["direct", "hidden-input", "trigger-input"]) {
+  const input = document.getElementById(id);
+  input.addEventListener("change", () => record(id, input.files));
+}
+document.getElementById("trigger").addEventListener("click", () => document.getElementById("trigger-input").click());
+const drop = document.getElementById("drop");
+drop.addEventListener("dragover", event => event.preventDefault());
+drop.addEventListener("drop", event => { event.preventDefault(); record("drop", event.dataTransfer.files); });
+</script>`;
+
+let fixture: UploadSite;
+
+beforeAll(async () => {
+	if (CHROMIUM_AVAILABLE) fixture = await uploadSite(html);
+});
+afterAll(async () => fixture?.close());
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser uploadFile", () => {
+	test("element handles fill inputs, chooser triggers and drop zones from session-relative paths", async () => {
+		await using tab = await fixture.open();
+		// Poll from the page's main world; the input's listeners read files asynchronously.
+		const received = await tab.run(`const errors = [];
+for (const [selector, files] of [["#direct", ["alpha.txt"]], ["#styled", ["alpha.txt"]], ["#trigger", ["beta.txt"]], ["#drop", ["alpha.txt", "beta.txt"]]]) {
+	try { await (await tab.waitFor(selector)).uploadFile(...files); }
+	catch (error) { errors.push(selector + ": " + (error instanceof Error ? error.message : String(error))); }
+}
+const logged = count => wait(async () => (await tab.evaluate(() => window.log.length)) >= count, { timeout: 5000 }).catch(() => undefined);
+await logged(4);
+await (await tab.waitFor("#direct")).uploadFile();
+await logged(5);
+return { errors, log: await tab.evaluate(() => window.log) };`);
+		expect(received).toEqual({
+			errors: [],
+			log: [
+				{ id: "direct", files: ["alpha.txt:alpha"] },
+				{ id: "hidden-input", files: ["alpha.txt:alpha"] },
+				{ id: "trigger-input", files: ["beta.txt:beta"] },
+				{ id: "drop", files: ["alpha.txt:alpha", "beta.txt:beta"] },
+				{ id: "direct", files: [] },
+			],
+		});
+	}, 60_000);
+});

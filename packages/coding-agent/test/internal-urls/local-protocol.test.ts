@@ -1,0 +1,202 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	InternalUrlRouter,
+	LocalProtocolHandler,
+	resolveLocalRoot,
+	listLocalFiles,
+	resolveLocalUrlToPath,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+describe("LocalProtocolHandler", () => {
+	let tmp: TempDir;
+	let router: InternalUrlRouter;
+
+	function reset() {
+		LocalProtocolHandler.resetOverrideForTests();
+		InternalUrlRouter.resetForTests();
+	}
+
+	beforeEach(() => {
+		reset();
+		tmp = TempDir.createSync("local-protocol-");
+		router = InternalUrlRouter.instance();
+	});
+
+	afterEach(async () => {
+		reset();
+		await tmp.remove();
+	});
+
+	const options = (dir = tmp.path()) => ({ getArtifactsDir: () => dir, getSessionId: () => "test-session" });
+	const context = (dir?: string) => ({ localProtocolOptions: options(dir) });
+
+	it("lists the root and reads a nested file through the session override", async () => {
+		await Bun.write(tmp.join("local", "subtasks", "trace.txt"), "trace");
+		LocalProtocolHandler.setOverride(options());
+		const listing = await router.resolve("local://");
+		expect(listing.contentType).toBe("text/markdown");
+		expect(listing.content).toContain("subtasks/trace.txt");
+		const file = await router.resolve("local://subtasks/trace.txt");
+		expect(file).toMatchObject({ content: "trace", contentType: "text/plain" });
+	});
+
+	it("locates files and the root directory, and nothing for missing entries", async () => {
+		const localFile = tmp.join("local", "report.json");
+		await Bun.write(localFile, '{"report":true}');
+		expect(await router.locate("local://report.json", context())).toBe(await fs.realpath(localFile));
+		expect(await router.locate("local://", context())).toBe(await fs.realpath(path.dirname(localFile)));
+		expect(await router.locate("local://missing.json", context())).toBeNull();
+	});
+
+	it("blocks plain and encoded path traversal", async () => {
+		for (const segment of ["..", "%2E%2E"]) {
+			await expect(router.resolve(`local://${segment}/secret.txt`, context())).rejects.toThrow(
+				"Path traversal (..) is not allowed in local:// URLs",
+			);
+		}
+	});
+
+	it("uses session id fallback root when artifacts dir is unavailable", async () => {
+		const root = resolveLocalRoot({ getSessionId: () => "session-fallback", getArtifactsDir: () => null });
+		expect(root).toContain(path.join("omp-local", "session-fallback"));
+		expect(resolveLocalUrlToPath("local://memo.txt", { getSessionId: () => "session-fallback" })).toBe(
+			path.join(root, "memo.txt"),
+		);
+	});
+
+	it("keeps the fallback root inside its own session dir under omp-local", () => {
+		for (const sessionId of ["..", "."]) {
+			const getSessionId = () => sessionId;
+			expect(resolveLocalRoot({ getSessionId, getArtifactsDir: () => null })).toBe(
+				path.join(os.tmpdir(), "omp-local", "session"),
+			);
+		}
+	});
+
+	it("uses a stable short temp root for long Windows artifact paths", async () => {
+		const longArtifactsDir = path.join(os.tmpdir(), "a".repeat(220), "artifacts");
+		const expectedRoot = path.join(os.tmpdir(), "omp-local", "session_long");
+		const options = {
+			getArtifactsDir: () => longArtifactsDir,
+			getSessionId: () => "session:long",
+		};
+		const root = resolveLocalRoot(options, "win32");
+		const resolved = resolveLocalUrlToPath("local://memo.txt", options, "win32");
+
+		expect(root).toBe(expectedRoot);
+		expect(resolved).toBe(path.join(expectedRoot, "memo.txt"));
+
+		// The short root must survive moves of the artifact directory so
+		// `local://PLAN.md` and handoff files written pre-move stay reachable
+		// after `SessionManager.moveTo()` updates `getArtifactsDir()`.
+		const movedOptions = {
+			getArtifactsDir: () => path.join(os.tmpdir(), "b".repeat(220), "artifacts"),
+			getSessionId: () => "session:long",
+		};
+		expect(resolveLocalRoot(movedOptions, "win32")).toBe(expectedRoot);
+	});
+
+	it("refuses reads and writes through escaping symlinks but permits missing safe paths", async () => {
+		if (process.platform === "win32") return;
+		const root = tmp.join("local");
+		const outside = tmp.join("outside");
+		await fs.mkdir(root);
+		await Bun.write(path.join(outside, "secret.txt"), "secret");
+		await fs.symlink(outside, path.join(root, "link"));
+		await fs.symlink(path.join(outside, "victim.txt"), path.join(root, "dangling"));
+		await expect(router.resolve("local://link/secret.txt", context())).rejects.toThrow(
+			"local:// URL escapes local root",
+		);
+		await expect(router.locate("local://link/newdir/f", context(), { create: true })).rejects.toThrow(
+			"local:// URL escapes local root",
+		);
+		await expect(router.locate("local://dangling", context(), { create: true })).rejects.toThrow(
+			"local:// URL goes through a dangling symlink",
+		);
+		expect(await router.locate("local://fresh/dir/f", context(), { create: true })).toBe(
+			path.join(root, "fresh", "dir", "f"),
+		);
+	});
+
+	it("names the URL, never the host path, when a write target cannot be created", async () => {
+		if (process.platform === "win32") return;
+
+		const tempDir = tmp.path();
+		const localRoot = path.join(tempDir, "local");
+		await fs.mkdir(localRoot, { recursive: true });
+		await fs.symlink(path.join(localRoot, "loopB"), path.join(localRoot, "loopA"));
+		await fs.symlink(path.join(localRoot, "loopA"), path.join(localRoot, "loopB"));
+		await Bun.write(path.join(localRoot, "file.txt"), "x");
+		const failure = async (url: string) => {
+			const error = await router.locate(url, context(), { create: true }).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(Error);
+			return error instanceof Error ? error.message : "";
+		};
+
+		const loop = await failure("local://loopA/x.md");
+		expect(loop).toBe("local:// URL goes through a symlink loop: local://loopA/x.md");
+		const notDir = await failure("local://file.txt/x.md");
+		expect(notDir).toBe("local:// URL goes through a file, not a directory: local://file.txt/x.md");
+	});
+
+	it("refuses write targets under a local root that is a dangling symlink", async () => {
+		if (process.platform === "win32") return;
+
+		const tempDir = tmp.path();
+		await fs.symlink(path.join(tempDir, "gone"), path.join(tempDir, "local"));
+
+		await expect(router.locate("local://x.md", context(), { create: true })).rejects.toThrow(
+			"local:// URL goes through a dangling symlink: local://x.md",
+		);
+		expect(await router.locate("local://x.md", context())).toBeNull();
+		// A merely missing root is created by the write.
+		const missing = { localProtocolOptions: { getArtifactsDir: () => path.join(tempDir, "fresh") } };
+		expect(await router.locate("local://x.md", missing, { create: true })).toBe(
+			path.join(tempDir, "fresh", "local", "x.md"),
+		);
+	});
+
+	it("uses the caller’s local root for both hits and misses, never the installed override (#1608)", async () => {
+		const stale = tmp.join("override");
+		const caller = tmp.join("caller");
+		const plan = path.join(caller, "local", "PLAN.md");
+		await Bun.write(path.join(stale, "local", "PLAN.md"), "# wrong session");
+		LocalProtocolHandler.setOverride(options(stale));
+		await Bun.write(plan, "# caller session");
+		const resource = await router.resolve("local://PLAN.md", context(caller));
+		expect(resource).toMatchObject({ content: "# caller session", sourcePath: await fs.realpath(plan) });
+		await fs.rm(plan);
+		await expect(router.resolve("local://PLAN.md", context(caller))).rejects.toThrow(
+			"Local file not found: local://PLAN.md",
+		);
+	});
+
+	it("listLocalFiles returns nested files newest first and [] for a missing root", async () => {
+		const tempDir = tmp.path();
+		const options = { getArtifactsDir: () => tempDir, getSessionId: () => "s" };
+		expect(await listLocalFiles(options)).toEqual([]);
+
+		const root = path.join(tempDir, "local");
+		const base = Date.now() / 1000 - 60;
+		for (const [name, offset] of [
+			["old.md", 0],
+			["sub/new.md", 2],
+			["mid.md", 1],
+		] as const) {
+			const filePath = path.join(root, name);
+			await Bun.write(filePath, name);
+			await fs.utimes(filePath, base + offset, base + offset);
+		}
+
+		const files = await listLocalFiles(options);
+		expect(files.map(file => file.url)).toEqual(["local://sub/new.md", "local://mid.md", "local://old.md"]);
+		expect(files[0]?.path).toBe(path.join(root, "sub", "new.md"));
+	});
+});

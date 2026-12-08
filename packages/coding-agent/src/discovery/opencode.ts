@@ -1,0 +1,364 @@
+/**
+ * OpenCode Discovery Provider
+ *
+ * Loads project-level OpenCode configuration:
+ * - mcps: the "mcp" key of `opencode.json[c]` at the project root and in `.opencode/`
+ * - skills: `.opencode/skills/`
+ * - slash-commands: `.opencode/commands/`
+ *
+ * OpenCode's user-level config (`~/.config/opencode`) is not read.
+ *
+ * Priority: 55 (tool-specific provider)
+ */
+import * as os from "node:os";
+import * as path from "node:path";
+import { isRecord, logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { JSONC } from "bun";
+import { registerProvider } from "../capability";
+import { readFile } from "../capability/fs";
+import { type MCPServer, mcpCapability } from "../capability/mcp";
+import { type Skill, skillCapability } from "../capability/skill";
+import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
+import type { LoadContext, LoadResult } from "../capability/types";
+import { settings } from "../config/settings";
+import { slashCommandFrontmatterDisplay } from "../extensibility/inventory/inspector-model";
+import { cfgCommandsEnableOpencodeProject } from "../extensibility/settings";
+import { createSourceMeta, getProjectPath, loadFilesFromDir, scanSkillsFromDir } from "./helpers";
+
+const PROVIDER_ID = "opencode";
+const DISPLAY_NAME = "OpenCode";
+const PRIORITY = 55;
+const CONFIG_FILENAMES = ["opencode.json", "opencode.jsonc"] as const;
+
+// =============================================================================
+// JSON Config Loading
+// =============================================================================
+
+async function loadJsonConfig(configPath: string): Promise<Record<string, unknown> | null> {
+	const content = await readFile(configPath);
+	if (!content) return null;
+
+	let parsed: unknown;
+	try {
+		parsed = JSONC.parse(await substituteConfigVars(content, configPath));
+	} catch {
+		logger.warn("Failed to parse OpenCode config", { path: configPath });
+		return null;
+	}
+	if (!isRecord(parsed)) {
+		logger.warn("Failed to parse OpenCode config", { path: configPath });
+		return null;
+	}
+	return parsed;
+}
+
+/**
+ * Apply OpenCode's config variable substitution to raw config text.
+ *
+ * OpenCode expands `{env:VAR}` (the env value, or an empty string when unset)
+ * and `{file:path}` (file contents, trimmed and JSON-escaped) at load time,
+ * before the JSON is parsed — see opencode `packages/opencode/src/config/variable.ts`.
+ * OMP loads the same config files, so it MUST honor the same syntax; the generic
+ * `${VAR}` expansion used elsewhere never matches, leaving a header like
+ * `Bearer {env:MCP_KEY}` to reach the MCP server verbatim and 401 (#8778).
+ *
+ * `{file:path}` resolves relative to the config file's directory, or from a `~`/
+ * absolute path. A token on a `//` comment line is left untouched, matching
+ * OpenCode. A missing file expands to an empty string (OpenCode's `missing:
+ * "empty"` mode) rather than aborting discovery.
+ */
+async function substituteConfigVars(text: string, configPath: string): Promise<string> {
+	const envExpanded = text.replace(/\{env:([^}]+)\}/g, (_, name: string) => Bun.env[name] ?? "");
+
+	const fileMatches = [...envExpanded.matchAll(/\{file:[^}]+\}/g)];
+	if (fileMatches.length === 0) return envExpanded;
+
+	const configDir = path.dirname(configPath);
+	let out = "";
+	let cursor = 0;
+	for (const match of fileMatches) {
+		const token = match[0];
+		const index = match.index ?? 0;
+		out += envExpanded.slice(cursor, index);
+		cursor = index + token.length;
+
+		// A `{file:...}` sitting on a JSONC comment line is not a real reference.
+		const lineStart = envExpanded.lastIndexOf("\n", index - 1) + 1;
+		if (envExpanded.slice(lineStart, index).trimStart().startsWith("//")) {
+			out += token;
+			continue;
+		}
+
+		let filePath = token.slice("{file:".length, -1);
+		if (filePath.startsWith("~/")) filePath = path.join(os.homedir(), filePath.slice(2));
+		const resolved = path.isAbsolute(filePath) ? filePath : path.resolve(configDir, filePath);
+
+		const fileContent = await readFile(resolved);
+		if (fileContent === null) {
+			logger.warn("OpenCode config references a missing file", { configPath, path: resolved });
+			continue;
+		}
+		// JSON-escape so multi-line/quoted contents stay valid inside the string literal.
+		out += JSON.stringify(fileContent.trim()).slice(1, -1);
+	}
+	out += envExpanded.slice(cursor);
+	return out;
+}
+
+/**
+ * OpenCode config files in ascending effective precedence (lowest first):
+ * project-root `opencode.json` → project-root `opencode.jsonc` →
+ * `.opencode/opencode.json` → `.opencode/opencode.jsonc`. This matches how
+ * OpenCode merges configs: `.opencode` overrides project-root config, and within
+ * a directory `opencode.jsonc` overrides `opencode.json`. `loadMCPServers`
+ * deep-merges each server across these layers (later overrides earlier).
+ */
+function getConfigPaths(ctx: LoadContext): string[] {
+	return [
+		...CONFIG_FILENAMES.map(filename => path.join(ctx.cwd, filename)),
+		...CONFIG_FILENAMES.map(filename => getProjectPath(ctx, "opencode", filename)),
+	];
+}
+
+// =============================================================================
+// MCP Servers (opencode.json/opencode.jsonc → mcp)
+// =============================================================================
+
+/** OpenCode MCP server config (from the "mcp" key) */
+interface OpenCodeMCPConfig {
+	type?: "local" | "remote";
+	command?: string | string[];
+	args?: string[];
+	env?: Record<string, string>;
+	environment?: Record<string, string>;
+	url?: string;
+	headers?: Record<string, string>;
+	enabled?: boolean;
+	timeout?: number;
+	oauth?: {
+		clientId?: string;
+		clientSecret?: string;
+		scope?: string;
+		callbackPort?: number;
+		redirectUri?: string;
+	};
+}
+
+function stringArray(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	for (const item of value) {
+		if (typeof item !== "string") return undefined;
+	}
+	return value;
+}
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+
+	const record: Record<string, string> = {};
+	for (const [key, item] of Object.entries(value)) {
+		if (typeof item !== "string") return undefined;
+		record[key] = item;
+	}
+	return record;
+}
+
+function normalizeOAuth(value: unknown): MCPServer["oauth"] | undefined {
+	if (!isRecord(value)) return undefined;
+
+	const oauth = {
+		clientId: typeof value.clientId === "string" ? value.clientId : undefined,
+		clientSecret: typeof value.clientSecret === "string" ? value.clientSecret : undefined,
+		scope: typeof value.scope === "string" ? value.scope : undefined,
+		callbackPort: typeof value.callbackPort === "number" ? value.callbackPort : undefined,
+		redirectUri: typeof value.redirectUri === "string" ? value.redirectUri : undefined,
+	};
+	return Object.values(oauth).some(item => item !== undefined) ? oauth : undefined;
+}
+
+function normalizeCommand(
+	commandValue: string | string[] | undefined,
+	argsValue: unknown,
+): { command: string | undefined; args: string[] | undefined } {
+	const configuredArgs = stringArray(argsValue);
+	if (Array.isArray(commandValue)) {
+		const [command, ...commandArgs] = commandValue;
+		const args = configuredArgs ? [...commandArgs, ...configuredArgs] : commandArgs;
+		return {
+			command: typeof command === "string" ? command : undefined,
+			args: args.length > 0 ? args : undefined,
+		};
+	}
+
+	return {
+		command: typeof commandValue === "string" ? commandValue : undefined,
+		args: configuredArgs && configuredArgs.length > 0 ? configuredArgs : undefined,
+	};
+}
+
+async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> {
+	const warnings: string[] = [];
+
+	// Deep-merge each server across config layers in ascending precedence, the
+	// way OpenCode itself merges configs, so a partial higher-precedence override
+	// (e.g. project opencode.jsonc setting only mcp.<name>.timeout) inherits the
+	// command/url from lower-precedence layers instead of shadowing the complete
+	// definition and being rejected by mcpCapability.validate.
+	const mergedByName = new Map<string, Record<string, unknown>>();
+	const sourceByName = new Map<string, string>();
+
+	for (const configPath of getConfigPaths(ctx)) {
+		const config = await loadJsonConfig(configPath);
+		if (!config || !isRecord(config.mcp)) continue;
+
+		// OpenCode v2 nests servers under mcp.servers; older configs use mcp directly.
+		// A flat server named "servers" still has a command or URL of its own.
+		const servers = config.mcp.servers;
+		const serverConfigs =
+			isRecord(servers) &&
+			typeof servers.command !== "string" &&
+			!Array.isArray(servers.command) &&
+			typeof servers.url !== "string"
+				? servers
+				: config.mcp;
+		for (const name in serverConfigs) {
+			const raw = serverConfigs[name];
+			if (!isRecord(raw)) {
+				warnings.push(`Invalid MCP config for "${name}" in ${configPath}`);
+				continue;
+			}
+			const previous = mergedByName.get(name);
+			mergedByName.set(name, previous ? mergeConfigRecords(previous, raw) : raw);
+			sourceByName.set(name, configPath);
+		}
+	}
+
+	const items: MCPServer[] = [];
+	for (const [name, config] of mergedByName) {
+		const serverConfig = config as OpenCodeMCPConfig;
+		const configPath = sourceByName.get(name)!;
+		items.push(buildMCPServer(name, serverConfig, configPath));
+	}
+
+	return { items, warnings };
+}
+
+/** Deep-merge two OpenCode config records; `override` wins, nested records recurse. */
+function mergeConfigRecords(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
+	const result: Record<string, unknown> = { ...base };
+	for (const key in override) {
+		const value = override[key];
+		const existing = result[key];
+		result[key] = isRecord(existing) && isRecord(value) ? mergeConfigRecords(existing, value) : value;
+	}
+	return result;
+}
+
+/** Translate one merged OpenCode MCP entry into the canonical MCPServer shape. */
+function buildMCPServer(name: string, serverConfig: OpenCodeMCPConfig, configPath: string): MCPServer {
+	// Determine transport from OpenCode's "type" field
+	let transport: "stdio" | "sse" | "http" | undefined;
+	if (serverConfig.type === "local") {
+		transport = "stdio";
+	} else if (serverConfig.type === "remote") {
+		transport = "http";
+	} else if (serverConfig.url) {
+		transport = "http";
+	} else if (serverConfig.command) {
+		transport = "stdio";
+	}
+
+	const command = normalizeCommand(serverConfig.command, serverConfig.args);
+	const env = stringRecord(serverConfig.environment) ?? stringRecord(serverConfig.env);
+
+	return {
+		name,
+		command: command.command,
+		args: command.args,
+		env,
+		url: typeof serverConfig.url === "string" ? serverConfig.url : undefined,
+		headers: serverConfig.headers && typeof serverConfig.headers === "object" ? serverConfig.headers : undefined,
+		enabled: serverConfig.enabled,
+		timeout: typeof serverConfig.timeout === "number" ? serverConfig.timeout : undefined,
+		oauth: normalizeOAuth(serverConfig.oauth),
+		transport,
+		_source: createSourceMeta(PROVIDER_ID, configPath, "project"),
+	};
+}
+
+// =============================================================================
+// Skills (skills/)
+// =============================================================================
+
+function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
+	return scanSkillsFromDir(ctx, {
+		dir: getProjectPath(ctx, "opencode", "skills"),
+		providerId: PROVIDER_ID,
+		level: "project",
+	});
+}
+
+// =============================================================================
+// Slash Commands (commands/)
+// =============================================================================
+
+/**
+ * Read the OpenCode project command-loading toggle. Falls back to true when
+ * settings are not initialized, e.g. inside discovery unit tests without Settings.init().
+ */
+function readOpencodeProjectCommandsToggle(): boolean {
+	try {
+		return cfgCommandsEnableOpencodeProject.get(settings);
+	} catch {
+		return true;
+	}
+}
+
+async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashCommand>> {
+	if (!readOpencodeProjectCommandsToggle()) return { items: [], warnings: [] };
+
+	return loadFilesFromDir<SlashCommand>(ctx, getProjectPath(ctx, "opencode", "commands"), PROVIDER_ID, "project", {
+		extensions: ["md"],
+		transform: (name, content, filePath, source) => {
+			const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+			const commandName = frontmatter.name || name.replace(/\.md$/, "");
+			return {
+				name: String(commandName),
+				path: filePath,
+				content: body,
+				...slashCommandFrontmatterDisplay(frontmatter),
+				...(frontmatter.side === true ? { side: true } : {}),
+				level: "project",
+				_source: source,
+			};
+		},
+	});
+}
+
+// =============================================================================
+// Provider Registration
+// =============================================================================
+
+registerProvider(mcpCapability.id, {
+	id: PROVIDER_ID,
+	displayName: DISPLAY_NAME,
+	description: "Load MCP servers from opencode.json[c] and .opencode/opencode.json[c]",
+	priority: PRIORITY,
+	load: loadMCPServers,
+});
+
+registerProvider(skillCapability.id, {
+	id: PROVIDER_ID,
+	displayName: DISPLAY_NAME,
+	description: "Load skills from .opencode/skills/",
+	priority: PRIORITY,
+	load: loadSkills,
+});
+
+registerProvider(slashCommandCapability.id, {
+	id: PROVIDER_ID,
+	displayName: DISPLAY_NAME,
+	description: "Load slash commands from .opencode/commands/",
+	priority: PRIORITY,
+	load: loadSlashCommands,
+});

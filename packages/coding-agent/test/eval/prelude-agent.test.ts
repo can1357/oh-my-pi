@@ -1,0 +1,269 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import * as vm from "node:vm";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	registerArtifactsDir,
+	resetRegisteredArtifactDirsForTests,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { createHelpers } from "../../src/eval/js/shared/helpers";
+import { callSessionTool } from "../../src/eval/js/tool-bridge";
+import { AgentRegistry } from "../../src/registry/agent-registry";
+import type { AgentSession } from "../../src/session/agent-session";
+import { loadPrelude, type PreludeBridge } from "../helpers/prelude-sandbox";
+
+/** Host side of the helpers' text writes, without a session to journal them. */
+async function writeText(file: string, text: string): Promise<void> {
+	await Bun.write(file, text);
+}
+
+/**
+ * Runs the shipped JS prelude against a stubbed host bridge and returns an evaluator for prelude code
+ * plus the bridge calls it made. Unknown bridge names fail loudly.
+ */
+function prelude(replies: Record<string, (args: Record<string, unknown>) => unknown>) {
+	const calls: Array<{ name: string; args: unknown }> = [];
+	const sandbox = loadPrelude(async (name, args) => {
+		calls.push({ name, args });
+		const reply = replies[name];
+		if (!reply) throw new Error(`unexpected bridge call ${name}`);
+		return reply(args);
+	});
+	const run = (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
+	return { sandbox, calls, run };
+}
+
+const agentReply =
+	(id = "a-1", agent = "task") =>
+	() => ({ id, agent });
+const waitReply = (text: string) => () => ({ items: [{ status: "completed", text }] });
+
+describe("eval js agent() handle", () => {
+	it("returns an AgentHandle carrying the bridge id, agent name, and agent:// uri", async () => {
+		const { calls, run } = prelude({ __agent__: agentReply("abc123") });
+		expect(await run('agent("say hi", { label: "Greeter" }).then(h => ({ ...h }))')).toMatchObject({
+			kind: "agent",
+			id: "abc123",
+			agent: "task",
+			handle: "agent://abc123",
+		});
+		expect(calls).toEqual([{ name: "__agent__", args: { prompt: "say hi", label: "Greeter" } }]);
+	});
+
+	it("maps positional args onto named options in order", async () => {
+		const { calls, run } = prelude({ __agent__: agentReply("legacy", "reviewer") });
+		const schema = { type: "object", properties: { ok: { type: "boolean" } } };
+		await run(
+			`agent("scout", "reviewer", "Legacy", ${JSON.stringify(schema)}, true, false, true, "strict", ["read"])`,
+		);
+		expect(calls[0]?.args).toEqual({
+			prompt: "scout",
+			agent: "reviewer",
+			label: "Legacy",
+			schema,
+			isolated: true,
+			apply: false,
+			merge: true,
+			schemaMode: "strict",
+			tools: ["read"],
+		});
+	});
+
+	it("throws when the bridge omits the handle id", async () => {
+		const { run } = prelude({ __agent__: () => ({ text: "lonely" }) });
+		await expect(run('agent("x")')).rejects.toThrow("agent() did not return a handle");
+	});
+
+	it("parses wait() text as JSON only when a schema was given", async () => {
+		const { run } = prelude({ __agent__: agentReply("id-9"), __wait__: waitReply('{"k":1}') });
+		expect(await run('agent("emit", { schema: { type: "object" } }).then(h => h.wait())')).toEqual({ k: 1 });
+		expect(await run('agent("emit").then(h => h.wait())')).toBe('{"k":1}');
+	});
+
+	// #10986: factories return immediately, so `const h = completion(...); await h.wait()` works un-awaited.
+	it("exposes handle methods on the un-awaited factory result and waits on it as one handle", async () => {
+		const { run } = prelude({
+			__completion__: () => ({ id: "c-1" }),
+			__agent__: agentReply("a-2"),
+			__wait__: waitReply("OK"),
+		});
+		expect(await run('completion("Return OK", { model: "smol" }).wait()')).toBe("OK");
+		expect(await run('wait(agent("go"))')).toEqual(["OK"]);
+	});
+});
+
+describe("eval js wait() timeout (issue #12549)", () => {
+	function waitPrelude() {
+		const env = prelude({ __agent__: agentReply(), __wait__: waitReply("done") });
+		const timeouts = () =>
+			env.calls
+				.filter(call => call.name === "__wait__")
+				.map(call => (call.args as { timeoutMs?: number }).timeoutMs);
+		return { ...env, timeouts };
+	}
+
+	it("treats positional timeouts as seconds and keeps the options-object form", async () => {
+		const { calls, run, timeouts } = waitPrelude();
+		expect(await run('agent("go").then(h => wait([h], 30))')).toEqual(["done"]);
+		expect(calls.at(-1)?.args).toEqual({ items: [{ kind: "agent", id: "a-1" }], timeoutMs: 30_000 });
+		// Each handle caches its result after the first wait, so use one per call.
+		expect(await run('agent("resolved").then(h => h.wait(45))')).toBe("done");
+		expect(await run('agent("pending").wait(5)')).toBe("done");
+		await run('agent("first").then(h => wait([h], { timeout: 10 }))');
+		await run('agent("second").then(h => h.wait({ timeout: 2 }))');
+		expect(timeouts()).toEqual([30_000, 45_000, 5_000, 10_000, 2_000]);
+	});
+
+	it.each([
+		'agent("x").then(h => wait([h], { timeout: 10 }, true))',
+		'agent("x").then(h => h.wait({ timeout: 1 }, 2))',
+		'agent("x").wait({ timeout: 1 }, 2)',
+	])("rejects mixing an options object with positional args: %s", async code => {
+		const { run, timeouts } = waitPrelude();
+		// The sandbox has its own TypeError constructor, so match on the message.
+		await expect(run(code)).rejects.toThrow(/do not mix both forms/);
+		expect(timeouts()).toEqual([]);
+	});
+});
+
+describe("eval js read() URI delegation", () => {
+	it("asks delegated URI paths for raw content, with line selectors", async () => {
+		const { sandbox, calls, run } = prelude({ read: () => ({ text: "resource contents" }) });
+		sandbox.__omp_helpers__ = { hasRoot: () => false };
+
+		expect(await run(`read("skill://demo/notes.md", { offset: 10, limit: 5 })`)).toBe("resource contents");
+		await run(`read("skill://demo/notes.md")`);
+		expect(calls).toEqual([
+			{ name: "read", args: { path: "skill://demo/notes.md:raw:10-14" } },
+			{ name: "read", args: { path: "skill://demo/notes.md:raw" } },
+		]);
+	});
+
+	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
+		// Over the 50 KB a bare `:raw` read through the read tool inlines, with a line wider than any column cap.
+		const largeSpill = ["head", "w".repeat(60_000), ...Array.from({ length: 3000 }, (_, i) => `row ${i}`), ""].join(
+			"\n",
+		);
+		using tmp = TempDir.createSync("eval-prelude-spill-");
+		await Bun.write(tmp.join("7.log"), largeSpill);
+		const { sandbox, calls, run } = prelude({});
+		sandbox.__omp_helpers__ = createHelpers({
+			cwd: () => process.cwd(),
+			env: new Map(),
+			localRoots: () => ({ local: tmp.path() }),
+			writeText,
+			emitStatus: () => {},
+		});
+
+		expect(await run(`read("local://7.log")`)).toBe(largeSpill);
+		expect(await run(`read("local://7.log", { offset: 2, limit: 2 })`)).toBe(`${"w".repeat(60_000)}\nrow 0`);
+		expect(calls).toEqual([]);
+	});
+});
+
+it("sends an exact workpool model selector through the shipped helper", async () => {
+	const { calls, run } = prelude({ __workpool__: () => ({ name: "chosen", agent: "scout", limit: 2 }) });
+	await run('workpool("scout", { name: "chosen", model: "p/chosen:high" })');
+	expect(calls).toEqual([
+		{ name: "__workpool__", args: { op: "create", agent: "scout", name: "chosen", model: "p/chosen:high" } },
+	]);
+});
+
+describe("eval js output() options (issue #17455)", () => {
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		resetRegisteredArtifactDirsForTests();
+	});
+
+	// Over the 50 KB the read tool pages agent:// at, so only a verbatim read reaches the tail.
+	const rows = Array.from({ length: 4000 }, (_, i) => `ROW ${i + 1} ${"x".repeat(20)}`);
+	const scout = `${rows.join("\n")}\n`;
+
+	/** The prelude behind the real eval bridge: schema validation, then the built-in read tool on agent://. */
+	async function outputPrelude(tmp: TempDir) {
+		const artifacts = tmp.join("artifacts");
+		await Bun.write(path.join(artifacts, "Scout.md"), scout);
+		await Bun.write(
+			path.join(artifacts, "Report.md"),
+			JSON.stringify({ files: [{ path: "a.ts" }, { path: "b.ts" }] }),
+		);
+		await Bun.write(path.join(artifacts, "Shell.md"), "\x1b[31mred\x1b[0m plain\n");
+		await Bun.write(path.join(artifacts, "Wide.md"), `${"w".repeat(60_000)}\nlast\n`);
+		registerArtifactsDir(artifacts);
+		const session: ToolSession = {
+			cwd: tmp.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getArtifactsDir: () => artifacts,
+			settings: Settings.isolated(),
+		};
+		const readTool = new ReadTool(session);
+		session.getToolByName = name => (name === "read" ? (readTool as unknown as AgentTool) : undefined);
+		const bridge: PreludeBridge = (name, args) => callSessionTool(name, args, { session });
+		const sandbox = loadPrelude(bridge);
+		sandbox.__omp_helpers__ = createHelpers({
+			cwd: () => tmp.path(),
+			env: new Map(),
+			localRoots: () => ({}),
+			writeText,
+			emitStatus: () => {},
+		});
+		return (code: string): Promise<unknown> => Promise.resolve(vm.runInContext(code, sandbox));
+	}
+
+	it("selects windows, queries JSON, and formats output", async () => {
+		using tmp = TempDir.createSync("eval-prelude-output-");
+		const out = await outputPrelude(tmp);
+
+		expect(await out(`output("Scout", { offset: 3990, limit: 2 })`)).toBe(`${rows[3989]}\n${rows[3990]}`);
+		expect(await out(`output("Scout")`)).toBe(scout);
+		expect(await out(`output("Wide", { offset: 2, limit: 1 })`)).toBe("last");
+		expect(await out(`output("Scout", "Shell", { limit: 1 })`)).toEqual([
+			{ id: "Scout", content: rows[0] },
+			{ id: "Shell", content: "\x1b[31mred\x1b[0m plain" },
+		]);
+		expect(await out(`output("Report", { query: ".files[1].path" })`)).toBe('"b.ts"');
+		expect(await out(`output("Report", { query: ".files[5]" })`)).toBe("null");
+		expect(await out(`output("Shell", { format: "stripped" })`)).toBe("red plain\n");
+		expect(await out(`output("Scout", { format: "json", offset: 2, limit: 1 })`)).toEqual({
+			id: "Scout",
+			path: path.join(tmp.path(), "artifacts", "Scout.md"),
+			line_count: 4000,
+			char_count: scout.length,
+			content: rows[1],
+			range: { start_line: 2, end_line: 2, total_lines: 4000 },
+		});
+		for (const [code, error] of [
+			[`output("Scout", { offset: 4001 })`, "Offset 4001 is beyond end of output (4000 lines) for Scout"],
+			[`output("Scout", { query: ".x" })`, "Output Scout is not valid JSON"],
+			[`output("Report", { query: ".files", limit: 1 })`, "query cannot be combined with offset/limit"],
+		]) {
+			await expect(out(code!)).rejects.toThrow(error);
+		}
+	});
+
+	it("keeps the previous-run banner while the agent streams a follow-up, but queries the published data", async () => {
+		using tmp = TempDir.createSync("eval-prelude-output-superseded-");
+		const out = await outputPrelude(tmp);
+		const registry = AgentRegistry.global();
+		for (const id of ["Scout", "Report"]) {
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: { isStreaming: true, runStartedAt: Date.now() } as AgentSession,
+				status: "running",
+			});
+		}
+
+		expect(await out(`output("Scout", { limit: 1 })`)).toContain("PREVIOUS run");
+		expect(await out(`output("Report", { query: ".files[0].path" })`)).toBe('"a.ts"');
+		registry.setStatus("Scout", "idle");
+		expect(await out(`output("Scout")`)).toBe(scout);
+	});
+});

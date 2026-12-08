@@ -1,0 +1,7 @@
+auth "devin-cli" {
+	name "Devin (adopt CLI credentials)"
+	logo "devin"
+	login "custom" hook="devin-cli"
+	refresh "none"
+	store-as "devin"
+}

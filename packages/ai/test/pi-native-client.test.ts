@@ -1,0 +1,425 @@
+import { afterEach, describe, expect, it, mock } from "bun:test";
+import type { BodyInit } from "bun";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
+import { encodeStream } from "@oh-my-pi/pi-ai/providers/pi-native-server";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	AssistantMessageEventStream,
+	Context,
+	FetchImpl,
+	Model,
+	ModelSpec,
+	OptionsForApi,
+	ProviderResponseMetadata,
+} from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+
+function sseEventBytes(event: AssistantMessageEvent): Uint8Array {
+	return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+function sse(body: BodyInit, headers?: Record<string, string>) {
+	return new Response(body, { headers: { "content-type": "text/event-stream", ...headers } });
+}
+
+function stalledBody(bytes: Uint8Array[] = []): ReadableStream<Uint8Array> {
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of bytes) controller.enqueue(chunk);
+		},
+	});
+}
+
+function delayedBody(chunks: Array<{ atMs: number; bytes: Uint8Array }>): ReadableStream<Uint8Array> {
+	let closed = false;
+	const timers: Timer[] = [];
+	const clearTimers = () => {
+		closed = true;
+		for (const timer of timers) clearTimeout(timer);
+		timers.length = 0;
+	};
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			const enqueue = (bytes: Uint8Array) => {
+				if (!closed) controller.enqueue(bytes);
+			};
+			for (const chunk of chunks) {
+				if (chunk.atMs <= 0) {
+					enqueue(chunk.bytes);
+				} else {
+					timers.push(setTimeout(() => enqueue(chunk.bytes), chunk.atMs));
+				}
+			}
+			timers.push(
+				setTimeout(
+					() => {
+						if (!closed) {
+							clearTimers();
+							controller.close();
+						}
+					},
+					Math.max(...chunks.map(chunk => chunk.atMs)) + 1,
+				),
+			);
+		},
+		cancel() {
+			clearTimers();
+		},
+	});
+}
+
+function fakeResponse(events: AssistantMessageEvent[], headers?: Record<string, string>): Response {
+	return sse(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, headers);
+}
+
+function baseAssistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: 0,
+		...overrides,
+	};
+}
+
+function fakeModel(overrides: Partial<Model<"anthropic-messages">> = {}): Model<"anthropic-messages"> {
+	return buildModel({
+		id: "claude-sonnet-4-5",
+		name: "Claude Sonnet 4.5",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "http://llm-gateway.internal:4000",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		contextWindow: 200000,
+		maxTokens: 64000,
+		transport: "pi-native",
+		...overrides,
+	} as ModelSpec<"anthropic-messages">);
+}
+function fakeBedrockModel(overrides: Partial<Model<"bedrock-converse-stream">> = {}): Model<"bedrock-converse-stream"> {
+	return buildModel({
+		id: "amazon.nova-lite-v1:0",
+		name: "Amazon Nova Lite",
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		baseUrl: "http://llm-gateway.internal:4000",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0.8, output: 2.4, cacheRead: 0.08, cacheWrite: 0.1 },
+		contextWindow: 300_000,
+		maxTokens: 5_000,
+		transport: "pi-native",
+		...overrides,
+	} as ModelSpec<"bedrock-converse-stream">);
+}
+
+const baseContext: Context = {
+	systemPrompt: ["you are helpful"],
+	messages: [{ role: "user", content: "hi", timestamp: 0 }],
+};
+
+async function collectEvents(stream: AsyncIterable<AssistantMessageEvent>): Promise<AssistantMessageEvent[]> {
+	const out: AssistantMessageEvent[] = [];
+	for await (const event of stream) out.push(event);
+	return out;
+}
+
+afterEach(() => {
+	mock.restore();
+});
+
+const key = { apiKey: "gw-bearer" };
+const endpoint = "http://llm-gateway.internal:4000/v1/pi/stream";
+const watchdog = { streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 20 };
+
+function native(fetch: FetchImpl, options?: OptionsForApi<"anthropic-messages">) {
+	return streamPiNative(fakeModel(), baseContext, { ...key, fetch, ...options });
+}
+
+function capture(headers?: Record<string, string>) {
+	const requests: Array<{ url: string; init?: RequestInit }> = [];
+	const fetch: FetchImpl = async (input, init) => {
+		requests.push({ url: String(input), init });
+		return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }], headers);
+	};
+	return { fetch, requests, body: () => JSON.parse(String(requests[0].init?.body)) };
+}
+
+const silent: FetchImpl = async () => sse(stalledBody());
+
+describe("streamPiNative request shape", () => {
+	it.each([
+		[{ authorization: "Bearer from-headers" }, "Bearer from-headers"],
+		[{ authorization: "" }, "Bearer gw-bearer"],
+		[{ Authorization: "Bearer model-wins", "x-omp-slot": "robomp-1" }, "Bearer model-wins"],
+	] as const)("sends exactly one credential for model headers %j", async (headers, expected) => {
+		const { fetch, requests } = capture();
+		await streamPiNative(fakeModel({ headers }), baseContext, { ...key, fetch }).result();
+		const sent = new Headers(requests[0].init?.headers);
+		expect(sent.get("authorization")).toBe(expected);
+		if ("x-omp-slot" in headers) expect(sent.get("x-omp-slot")).toBe(headers["x-omp-slot"]);
+	});
+
+	it.each(["", "///"])("POSTs the gateway envelope without duplicate slashes (%j)", async suffix => {
+		const { fetch, requests, body } = capture();
+		const model = fakeModel();
+		await streamPiNative(fakeModel({ baseUrl: model.baseUrl + suffix }), baseContext, {
+			...key,
+			fetch,
+			temperature: 0.7,
+		}).result();
+		expect(requests[0].url).toBe(endpoint);
+		// Disable Bun's earlier timeout while the configurable first-event watchdog governs (#17363).
+		expect(requests[0].init).toMatchObject({ method: "POST", timeout: false });
+		const headers = new Headers(requests[0].init?.headers);
+		expect(headers.get("content-type")).toBe("application/json");
+		expect(headers.get("accept")).toBe("text/event-stream");
+		expect(headers.get("authorization")).toBe("Bearer gw-bearer");
+		expect(body()).toMatchObject({
+			modelId: "anthropic/claude-sonnet-4-5",
+			context: baseContext,
+			stream: true,
+			options: { temperature: 0.7 },
+		});
+	});
+
+	it("omits unsupported OpenAI sampling overrides from the gateway envelope", async () => {
+		const { fetch, body } = capture();
+		const model = getBundledModel("openai", "gpt-4o-mini");
+		await streamSimple({ ...model, transport: "pi-native" }, baseContext, {
+			...key,
+			fetch,
+			temperature: 0.6,
+			topP: 0.9,
+			topK: 40,
+		}).result();
+		expect(body().options).toMatchObject({ temperature: 0.6, topP: 0.9 });
+		expect(body().options).not.toHaveProperty("topK");
+	});
+
+	it.each([undefined, "from-caller"])("merges Bedrock options and honors caller User-Agent %j", async agent => {
+		const { fetch, body } = capture();
+		const guardrail = {
+			guardrailIdentifier: "arn:aws:bedrock:eu-west-1:123456789012:guardrail/example",
+			guardrailVersion: "7",
+			guardrailTrace: "enabled_full",
+		} as const;
+		const model = fakeBedrockModel({
+			...guardrail,
+			requestMetadata: { team: "growth", environment: "prod" },
+			headers: { "User-Agent": "from-model" },
+		});
+		await streamSimple(model, baseContext, {
+			...key,
+			fetch,
+			requestMetadata: { environment: "staging", run: "42" },
+			headers: agent ? { "user-agent": agent } : undefined,
+		}).result();
+		const options = body().options;
+		expect(options).toMatchObject({
+			...guardrail,
+			requestMetadata: { team: "growth", environment: "staging", run: "42" },
+		});
+		expect(options.headers).toEqual(agent ? { "user-agent": agent } : { "User-Agent": "from-model" });
+	});
+
+	it("excludes secrets and runtime options from the body, and reports response metadata", async () => {
+		const headers = { "x-request-id": "gateway-request-id", "cf-aig-cache-status": "HIT" };
+		const { fetch, body } = capture(headers);
+		let metadata: ProviderResponseMetadata | undefined;
+		const excluded = {
+			...key,
+			fetch,
+			signal: new AbortController().signal,
+			onPayload: () => {
+				throw new Error("the gateway payload is unavailable to the client");
+			},
+			onResponse: (response: ProviderResponseMetadata) => {
+				metadata = response;
+			},
+			onSseEvent: () => undefined,
+			providerSessionState: new Map(),
+			providerOptions: { region: "eu" },
+			cwd: "/repo",
+		};
+		await native(fetch, { ...excluded, maxTokens: 1024 }).result();
+		const options = body().options;
+		for (const field of Object.keys(excluded)) expect(options).not.toHaveProperty(field);
+		expect(options.maxTokens).toBe(1024);
+		expect(metadata).toMatchObject({ status: 200, requestId: "gateway-request-id", headers });
+	});
+
+	it("rejects a missing gateway base URL", async () => {
+		await expect(streamPiNative(fakeModel({ baseUrl: "" }), baseContext, key).result()).rejects.toThrow(/baseUrl/);
+	});
+});
+
+describe("streamPiNative event flow", () => {
+	it("pushes parsed events verbatim and resolves `.result()` on terminal `done`", async () => {
+		const final = baseAssistant({
+			content: [{ type: "text", text: "hi" }],
+			usage: {
+				input: 4,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 6,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+		const partial = baseAssistant({ content: [{ type: "text", text: "hi" }] });
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: baseAssistant() },
+			{ type: "text_delta", contentIndex: 0, delta: "hi", partial },
+			{ type: "done", reason: "stop", message: final },
+		];
+		const stream = native(async () => fakeResponse(events));
+		const seen = await collectEvents(stream);
+		const result = await stream.result();
+
+		expect(seen).toEqual(events);
+		expect(result).toEqual(final);
+	});
+
+	it.each([
+		[401, '{"error":{"type":"authentication_error","message":"no credential"}}', /no credential/],
+		[502, "bad gateway", /502/],
+	] as const)("maps HTTP %i gateway errors", async (status, body, message) => {
+		await expect(native(async () => new Response(body, { status })).result()).rejects.toThrow(message);
+	});
+
+	it("rejects when SSE headers arrive without a first event", async () => {
+		await expect(native(silent, watchdog).result()).rejects.toThrow(/first event/);
+	});
+
+	it("uses PI_STREAM_FIRST_EVENT_TIMEOUT_MS for silent pi-native streams", async () => {
+		const previous = Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "20";
+		try {
+			await expect(native(silent).result()).rejects.toThrow(/first event/);
+		} finally {
+			if (previous === undefined) {
+				delete Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+			} else {
+				Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = previous;
+			}
+		}
+	});
+
+	it("rejects when a pi-native stream stalls after semantic progress", async () => {
+		const partial = baseAssistant({ content: [{ type: "text", text: "hi" }] });
+		const chunks = [
+			sseEventBytes({ type: "start", partial: baseAssistant() }),
+			sseEventBytes({ type: "text_delta", contentIndex: 0, delta: "hi", partial }),
+		];
+		const stream = native(async () => sse(stalledBody(chunks)), {
+			streamFirstEventTimeoutMs: 1_000,
+			streamIdleTimeoutMs: 20,
+		});
+		await expect(stream.result()).rejects.toThrow(/next event/);
+	});
+
+	it("does not time out a healthy pi-native stream that keeps making semantic progress", async () => {
+		const final = baseAssistant({ content: [{ type: "text", text: "hello world" }] });
+		const chunks = [
+			{ atMs: 0, bytes: sseEventBytes({ type: "start", partial: baseAssistant() }) },
+			{ atMs: 15, bytes: sseEventBytes({ type: "text_delta", contentIndex: 0, delta: "hello", partial: final }) },
+			{ atMs: 35, bytes: sseEventBytes({ type: "text_delta", contentIndex: 0, delta: " world", partial: final }) },
+			{ atMs: 55, bytes: sseEventBytes({ type: "done", reason: "stop", message: final }) },
+		];
+		const stream = native(async () => sse(delayedBody(chunks)), {
+			streamFirstEventTimeoutMs: 1_000,
+			streamIdleTimeoutMs: 1_000,
+		});
+
+		const result = await stream.result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([{ type: "text", text: "hello world" }]);
+	});
+
+	it("rejects when the SSE stream closes before a terminal event", async () => {
+		const stream = native(async () => sse(sseEventBytes({ type: "start", partial: baseAssistant() })));
+		const error = await stream.result().then(
+			() => null,
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(AIError.ProviderResponseError);
+		expect(error).toMatchObject({
+			message: "pi-native stream read error: stream closed before a terminal response event",
+			provider: "anthropic",
+			kind: "incomplete-stream",
+		});
+		const errorId = AIError.classify(error);
+		expect(AIError.is(errorId, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(errorId)).toBe(true);
+	});
+
+	it("bounds a gateway that never sends response headers by the first-event timeout", async () => {
+		const stream = native((_input, init) => {
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+			return promise;
+		}, watchdog);
+		await expect(stream.result()).rejects.toThrow(/timed out/);
+	});
+
+	it("resolves the gateway's payload-less failure frame as an error result", async () => {
+		// `encodeStream` emits `{type:"error",errorMessage}` without the
+		// `AssistantMessage` when the upstream iterator throws mid-turn.
+		const broken = (async function* () {
+			yield { type: "start", partial: baseAssistant() } satisfies AssistantMessageEvent;
+			throw new Error("upstream connection reset");
+		})() as unknown as AssistantMessageEventStream;
+		const result = await native(async () => sse(encodeStream(broken))).result();
+
+		expect(result).toMatchObject({
+			stopReason: "error",
+			errorMessage: "upstream connection reset",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+		});
+	});
+
+	it("fails fast when the caller's signal is already aborted before fetch fires", async () => {
+		const fetch = mock(silent);
+		const stream = native(fetch, { signal: AbortSignal.abort(new Error("pre-aborted")) });
+		await expect(stream.result()).rejects.toThrow(/pre-aborted/);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("forwards caller aborts to the underlying fetch signal", async () => {
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const controller = new AbortController();
+		const stream = native(
+			async (_input, init) => {
+				started.resolve(init?.signal ?? undefined);
+				return sse(stalledBody());
+			},
+			{ signal: controller.signal },
+		);
+		const signal = await started.promise;
+		expect(signal?.aborted).toBe(false);
+		controller.abort(new Error("caller aborted"));
+
+		const result = await stream.result();
+		expect(signal?.aborted).toBe(true);
+		expect(result.stopReason).toBe("aborted");
+	});
+});

@@ -1,0 +1,7 @@
+auth "devin-windsurf" {
+	name "Devin (Windsurf Enterprise)"
+	logo "devin"
+	login "custom" hook="devin-windsurf"
+	refresh "none"
+	store-as "devin"
+}

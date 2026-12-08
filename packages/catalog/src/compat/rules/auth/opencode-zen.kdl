@@ -1,0 +1,10 @@
+auth "opencode-zen" {
+	// OpenCode renamed Zen to OpenCode Console (pay-as-you-go); the provider id stays `opencode-zen`.
+	name "OpenCode Console"
+	login "api-key" {
+		// Both OpenCode services issue keys from the same console.
+		auth-url "https://opencode.ai/auth"
+		instructions "Log in to the OpenCode Console and copy your OpenCode Console API key"
+		prompt "Paste your OpenCode Console API key" placeholder="sk-..."
+	}
+}

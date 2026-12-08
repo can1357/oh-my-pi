@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { CacheWarmer, getPromptCacheTtlMs } from "../src/session/cache-warmer";
+import { offlineFetch, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
+
+const OPUS = "us.anthropic.claude-opus-4-8";
+const SHORT: SimpleStreamOptions = { cacheRetention: "short" };
+const originalAgentDir = getAgentDir();
+const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+
+const customProvider = (id: string, model: Record<string, unknown> = {}) => ({
+	baseUrl: `https://${id}.example.com/v1`,
+	apiKey: "TEST_KEY",
+	api: "anthropic-messages",
+	models: [{ id, name: id, input: ["text"], contextWindow: 100000, maxTokens: 8000, ...model }],
+});
+
+/**
+ * Bedrock provider serving OPUS with an optional custom lifetime; `promptCache: null` also drops the cache compat.
+ * `extra` may carry models.yml-only fields (modelOverrides, requestMetadata) for YAML use.
+ */
+function bedrock(promptCache?: Model["promptCache"] | null, extra: Record<string, unknown> = {}): ProviderConfigInput {
+	const model = {
+		id: OPUS,
+		name: "Claude Opus cache fixture",
+		input: ["text"],
+		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		contextWindow: 200000,
+		maxTokens: 8000,
+		...(promptCache && { promptCache }),
+		...(promptCache !== null && { compat: { promptCacheMode: "explicit", supportsLongPromptCacheRetention: true } }),
+	} as NonNullable<ProviderConfigInput["models"]>[number];
+	return {
+		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+		api: "bedrock-converse-stream",
+		apiKey: "TEST_KEY",
+		models: [model],
+		...extra,
+	} as ProviderConfigInput;
+}
+
+/** Asserts the TTLs of the model's lifetime and what a CacheWarmer schedules from it, without ever streaming. */
+function expectWarming(model: Model): void {
+	const ttlMs = model.promptCache?.short && model.promptCache.short * 1000;
+	expect(getPromptCacheTtlMs(model, SHORT)).toBe(ttlMs);
+	expect(getPromptCacheTtlMs(model, { cacheRetention: "long" })).toBe(
+		model.promptCache?.long && model.promptCache.long * 1000,
+	);
+	const stream = vi.fn(() => {
+		throw new Error("unexpected paid cache refresh in schedule-only test");
+	});
+	const warmer = new CacheWarmer({ stream, getPromptTokens: () => 100_000, getMode: () => "streaming" });
+	const startedAt = Date.now();
+	warmer.start({ model, context: { messages: [] }, options: SHORT }, () => undefined);
+	try {
+		if (ttlMs === undefined) {
+			expect(warmer.status.state).toBe("inactive");
+			vi.advanceTimersByTime(270_000);
+		} else {
+			expect(warmer.status.state).toBe("scheduled");
+			// Refresh 10% before expiry, but never later than 10s before it.
+			expect(warmer.status.nextWarmAt).toBe(startedAt + Math.min(ttlMs * 0.9, ttlMs - 10_000));
+		}
+		expect(stream).not.toHaveBeenCalled();
+	} finally {
+		warmer.cancel();
+	}
+}
+
+describe("ModelRegistry default custom models config", () => {
+	const fx = useRegistryFixture("model-registry-default-config-");
+	beforeEach(() => {
+		setAgentDir(fx.dir.path());
+	});
+	afterEach(() => {
+		setAgentDir(originalAgentDir);
+		if (originalAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = originalAgentDirEnv;
+	});
+
+	test.each([
+		{ files: ["models.yaml"], winner: "models.yaml" },
+		{ files: ["models.yml", "models.yaml"], winner: "models.yml" },
+		{ files: ["models.yaml", "models.json"], winner: "models.yaml" },
+	])("loads the default config $winner from $files", async ({ files, winner }) => {
+		for (const file of files) await writeProviders(fx.dir.join(file), { precedence: customProvider(file) });
+		const registry = new ModelRegistry(fx.auth);
+
+		for (const file of files) {
+			expect(registry.find("precedence", file)?.baseUrl).toBe(
+				file === winner ? `https://${file}.example.com/v1` : undefined,
+			);
+		}
+	});
+
+	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {
+		const compat = {
+			promptCacheMode: "explicit",
+			supportsLongPromptCacheRetention: false,
+			promptCacheMinimumTokens: 1024,
+			promptCacheMaximumCheckpoints: 4,
+		};
+		await writeProviders(fx.dir.join("models.yml"), {
+			"managed-primary": customProvider("local-vision", { imageInputDecoder: "stb" }),
+			"amazon-bedrock": { modelOverrides: { [OPUS]: { compat } } },
+		});
+		const registry = new ModelRegistry(fx.auth);
+
+		expect(registry.find("managed-primary", "local-vision")?.imageInputDecoder).toBe("stb");
+		expect(registry.find("amazon-bedrock", OPUS)?.compat).toMatchObject(compat);
+	});
+
+	describe("prompt cache lifetime configuration", () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const override = (config: Record<string, unknown>) => ({ modelOverrides: { [OPUS]: config } });
+		const CATALOG = { short: 300, long: 3600 };
+		test.each<{
+			name: string;
+			yaml?: object;
+			runtime?: ProviderConfigInput;
+			promptCache?: Model["promptCache"];
+			model?: Partial<Model>;
+		}>([
+			{ name: "the catalog default", promptCache: CATALOG },
+			{ name: "an explicit empty model override", yaml: override({ promptCache: {} }), promptCache: {} },
+			{
+				name: "a one-tier override without inheriting long",
+				yaml: override({ promptCache: { short: 90 }, compat: { supportsLongPromptCacheRetention: true } }),
+				promptCache: { short: 90 },
+			},
+			{
+				name: "a custom lifetime beside an unrelated override and provider fields",
+				yaml: bedrock(
+					{ short: 90 },
+					{ requestMetadata: { regression: "custom" }, ...override({ maxTokens: 4321 }) },
+				),
+				promptCache: { short: 90 },
+				model: { maxTokens: 4321, requestMetadata: { regression: "custom" } },
+			},
+			{
+				name: "a runtime replacement over YAML",
+				yaml: bedrock({ short: 90 }),
+				runtime: bedrock({ short: 180 }),
+				promptCache: { short: 180 },
+			},
+			{ name: "an empty runtime lifetime", yaml: bedrock({ short: 90 }), runtime: bedrock({}), promptCache: {} },
+			{ name: "an absent runtime lifetime", yaml: bedrock({ short: 90 }), runtime: bedrock(), promptCache: CATALOG },
+			{
+				name: "a runtime API replacement without cache policy",
+				runtime: bedrock(null, { api: "openai-completions", baseUrl: "https://openai-compatible.example.com/v1" }),
+				model: { api: "openai-completions" },
+			},
+			{
+				name: "a model override over runtime and YAML definitions",
+				yaml: bedrock({ short: 90, long: 3600 }, override({ promptCache: { short: 120 } })),
+				runtime: bedrock({ short: 180 }),
+				promptCache: { short: 120 },
+			},
+		])(
+			"$name sets the warming lifetime, also after an offline rebuild",
+			async ({ yaml, runtime, promptCache, model }) => {
+				const modelsPath = await writeProviders(fx.dir.join("models.yml"), yaml ? { "amazon-bedrock": yaml } : {});
+				const registry = new ModelRegistry(fx.auth, modelsPath, { fetch: offlineFetch });
+				if (runtime) registry.registerProvider("amazon-bedrock", runtime, "ext://runtime-cache-lifetime");
+				for (let rebuild = 0; rebuild < 2; rebuild++) {
+					if (rebuild) await registry.refresh("offline");
+					const opus = registry.find("amazon-bedrock", OPUS)!;
+					expect(opus).toMatchObject(model ?? {});
+					expect(opus.promptCache ?? {}).toEqual(promptCache ?? {});
+					expectWarming(opus);
+				}
+			},
+		);
+	});
+});

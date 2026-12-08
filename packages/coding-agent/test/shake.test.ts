@@ -1,0 +1,1087 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage, RESCUE_SHAKE_CONFIG, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Model,
+	ProviderSessionState,
+	ToolResultMessage,
+	Usage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
+import { type AgyConnection, AgyHost } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	cfgCompactionDropUseless,
+	cfgCompactionKeepRecentTokens,
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
+	cfgContextPromotionEnabled,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	convertToLlm,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
+import { formatShakeSummary } from "@oh-my-pi/pi-coding-agent/session/shake-types";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+
+const usage: Usage = {
+	input: 16,
+	output: 8,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 24,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+/** Usage anchoring the provider-reported context at 20,000 tokens. */
+const ANCHOR_USAGE: Usage = { ...usage, input: 20_000, totalTokens: 20_008 };
+const PNG: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
+const PRUNE = { excludeEncryptedReasoning: true };
+
+function bundled(provider: string, id: string): Model {
+	const model = getBundledModel(provider, id);
+	if (!model) throw new Error(`Expected bundled ${provider} test model to exist`);
+	return model;
+}
+
+const SONNET = bundled("anthropic", "claude-sonnet-4-5");
+const GLM47 = bundled("openrouter", "z-ai/glm-4.7");
+
+function assistant(
+	content: AssistantMessage["content"],
+	extra: Partial<AssistantMessage> = {},
+	model: Model = SONNET,
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		stopReason: "stop",
+		usage,
+		timestamp: Date.now(),
+		...extra,
+	};
+}
+
+const userText = (text: string, timestamp = Date.now()): UserMessage => ({
+	role: "user",
+	content: [{ type: "text", text }],
+	timestamp,
+});
+
+/** An assistant turn as a real Responses request stores it: reasoning items plus the answer item. */
+function nativeTurn(
+	model: Model,
+	thinking: string,
+	answer: string,
+	items: ReadonlyArray<Record<string, unknown>>,
+	extra: Partial<AssistantMessage> = {},
+): AssistantMessage {
+	return assistant(
+		[
+			{ type: "thinking", thinking },
+			{ type: "text", text: answer },
+		],
+		{
+			providerPayload: { type: "openaiResponsesHistory", provider: model.provider, dt: true, items: [...items] },
+			...extra,
+		},
+		model,
+	);
+}
+
+/** The native output item a real turn carries alongside its reasoning. */
+const answerItem = (text: string, id: string | undefined = "msg_answer") => ({
+	type: "message",
+	...(id ? { id } : {}),
+	role: "assistant",
+	status: "completed",
+	content: [{ type: "output_text", text, annotations: [] }],
+});
+const encryptedReasoning = (id: string) => ({
+	type: "reasoning",
+	id,
+	summary: [],
+	encrypted_content: "e".repeat(2_000),
+});
+
+describe("AgentSession shake", () => {
+	let tempDir: TempDir;
+	let session: AgentSession;
+	let sessionManager: SessionManager;
+	let authStorage: AuthStorage;
+	let events: AgentSessionEvent[];
+
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("pi-shake-");
+		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		events = [];
+		const agent = new Agent({ initialState: { model: SONNET, systemPrompt: ["Test"], tools: [], messages: [] } });
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": true, "compaction.autoContinue": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		session.subscribe(event => events.push(event));
+	});
+
+	afterEach(async () => {
+		if (session) await session.dispose();
+		authStorage.close();
+		try {
+			await tempDir.remove();
+		} catch {}
+		vi.restoreAllMocks();
+	});
+
+	/** Seed a user → assistant(toolCall) → toolResult turn carrying a heavy tool result. */
+	function seedToolResult(
+		text: string,
+		toolName = "bash",
+		args: Record<string, unknown> = { command: "ls" },
+		details?: unknown,
+	): void {
+		const toolCallId = `call_${toolName}_${Math.random().toString(36).slice(2)}`;
+		sessionManager.appendMessage(userText("do it", Date.now() - 3));
+		sessionManager.appendMessage(
+			assistant(
+				[
+					{ type: "text", text: "working" },
+					{ type: "toolCall", id: toolCallId, name: toolName, arguments: args },
+				],
+				{ stopReason: "toolUse", timestamp: Date.now() - 2 },
+			),
+		);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId,
+			toolName,
+			content: [{ type: "text", text }],
+			...(details === undefined ? {} : { details }),
+			isError: false,
+			timestamp: Date.now() - 1,
+		});
+	}
+
+	/** Enough recent content to place a seeded result outside manual shake's protected tail. */
+	const recentProtectedTail = (label: string) => `${label}\n${"tail ".repeat(4_000)}`;
+	const appendRecentProtectedTail = () =>
+		sessionManager.appendMessage(userText(recentProtectedTail("newer context"), Date.now() + 2));
+	const syncAgent = () => session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+
+	function branchToolResults(): ToolResultMessage[] {
+		return sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+	}
+
+	function branchUsers(): UserMessage[] {
+		return sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
+	}
+
+	function branchAssistants(manager = sessionManager): AssistantMessage[] {
+		return manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : []));
+	}
+
+	async function withPersisted<T>(read: (persisted: SessionManager) => T): Promise<T> {
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persisted shake session");
+		const persisted = await SessionManager.open(sessionFile, tempDir.path());
+		try {
+			return read(persisted);
+		} finally {
+			await persisted.close();
+		}
+	}
+
+	describe("elide", () => {
+		it("drops the tool result, offloads to an artifact, and embeds the recovery link", async () => {
+			seedToolResult("X".repeat(4000));
+			appendRecentProtectedTail();
+			const replaceSpy = vi.spyOn(session.agent, "replaceMessages");
+
+			const result = await session.shake("elide");
+
+			expect(result).toMatchObject({ mode: "elide", toolResultsDropped: 1 });
+			expect(result.artifactId).toBeString();
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(replaceSpy).toHaveBeenCalled();
+			const [toolResult] = branchToolResults();
+			expect(toolResult!.prunedAt).toBeGreaterThan(0);
+			const text = toolResult!.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(text).toContain(`local://${result.artifactId}.log`);
+			expect(text).toContain("shaken");
+		});
+
+		it("continues artifact-less when ordinary shake cannot allocate an artifact", async () => {
+			seedToolResult("X".repeat(4000));
+			appendRecentProtectedTail();
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValue(
+				new Error("artifact directory unavailable"),
+			);
+			vi.spyOn(sessionManager, "saveArtifact").mockResolvedValue(undefined);
+
+			const result = await session.shake("elide");
+
+			expect(result.toolResultsDropped).toBe(1);
+			expect(result.artifactId).toBeUndefined();
+			const [toolResult] = branchToolResults();
+			expect(toolResult!.content).toEqual([{ type: "text", text: expect.stringContaining("[shaken ~") }]);
+			expect(toolResult!.content).not.toEqual([{ type: "text", text: expect.stringContaining("local://") }]);
+		});
+
+		it("preserves mixed tool-result images while eliding only recoverable text", async () => {
+			const largeText = "mixed tool output ".repeat(2_000);
+			const image: ImageContent = {
+				type: "image",
+				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+				mimeType: "image/png",
+				detail: "original",
+				providerFile: { provider: "openai", id: "file_shake_image" },
+				url: "https://images.example.invalid/shake.png",
+			};
+			const imageSnapshot = structuredClone(image);
+			seedToolResult(largeText);
+			const [mixedResult] = branchToolResults();
+			mixedResult!.content = [{ type: "text", text: largeText }, image];
+			appendRecentProtectedTail();
+
+			const result = await session.shake("elide");
+
+			expect(result.toolResultsDropped).toBe(1);
+			expect(result.imagesDropped).toBeUndefined();
+			if (!result.artifactId) throw new Error("Expected shake artifact");
+			const placeholder = mixedResult!.content[0];
+			if (placeholder?.type !== "text") throw new Error("Expected shake placeholder text");
+			expect(placeholder.text).toContain("shaken");
+			expect(placeholder.text).toContain(`local://${result.artifactId}.log`);
+			expect(mixedResult!.content[1]).toBe(image);
+			expect(mixedResult!.content[1]).toEqual(imageSnapshot);
+			const tokenizer = new Tokenizer();
+			expect(result.tokensFreed).toBe(tokenizer.countTokens(largeText) - tokenizer.countTokens(placeholder.text));
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			const artifactPath = await sessionManager.getArtifactPath(result.artifactId);
+			expect(await Bun.file(artifactPath!).text()).toContain(largeText);
+			// The protected tail is untouched.
+			expect(branchUsers().at(-1)?.content).toEqual([{ type: "text", text: recentProtectedTail("newer context") }]);
+			const persistedImage = await withPersisted(persisted => {
+				const entry = persisted
+					.getBranch()
+					.find(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "toolResult" &&
+							entry.message.toolCallId === mixedResult!.toolCallId,
+					);
+				return entry?.type === "message" && entry.message.role === "toolResult"
+					? entry.message.content.find(block => block.type === "image")
+					: undefined;
+			});
+			expect(persistedImage).toEqual(imageSnapshot);
+
+			expect((await session.shake("images")).imagesDropped).toBe(1);
+			expect(mixedResult!.content.some(block => block.type === "image")).toBe(false);
+		});
+
+		it("saves the tokens it elides from an assistant turn with the turn", async () => {
+			const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+			sessionManager.appendMessage(userText("write it", Date.now() - 2));
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: `Here it is:\n${fence}\nDone.` }], { timestamp: Date.now() - 1 }),
+			);
+			appendRecentProtectedTail();
+
+			const result = await session.shake("elide");
+
+			expect(result.blocksDropped).toBe(1);
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(await withPersisted(persisted => branchAssistants(persisted)[0]?.elidedOutputTokens)).toBe(
+				result.tokensFreed,
+			);
+		});
+
+		it.each([false, true])(
+			"credits the rewrite to the provider-anchored usage it corrects (trailing response-only usage: %s)",
+			async responseOnly => {
+				seedToolResult("X".repeat(20_000));
+				sessionManager.appendMessage(
+					assistant([{ type: "text", text: recentProtectedTail("anchored") }], { usage: ANCHOR_USAGE }),
+				);
+				if (responseOnly) {
+					sessionManager.appendMessage(
+						assistant([{ type: "text", text: "response-only" }], {
+							usage: { ...usage, input: 0, output: 8, totalTokens: 8 },
+							timestamp: Date.now() + 1,
+						}),
+					);
+				}
+				syncAgent();
+				const before = session.getContextUsage()?.tokens ?? 0;
+				if (!responseOnly) expect(before).toBe(20_000);
+
+				const result = await session.shake("elide");
+
+				expect(result.tokensFreed).toBeGreaterThan(0);
+				expect(session.getContextUsage()?.tokens).toBe(before - result.tokensFreed);
+				const rewrites = branchAssistants().map(message => message.contextSnapshot?.historyRewriteTokensRemoved);
+				expect(rewrites.slice(-2)).toEqual(
+					responseOnly ? [result.tokensFreed, undefined] : [undefined, result.tokensFreed],
+				);
+			},
+		);
+
+		it("does not subtract remote-compacted entries omitted from the provider prompt", async () => {
+			seedToolResult("X".repeat(20_000));
+			const firstKeptEntryId = sessionManager.getBranch()[0]!.id;
+			sessionManager.appendCompaction("remote summary", undefined, firstKeptEntryId, 10_000, {
+				details: {},
+				preserveData: { openaiRemoteCompaction: { provider: "openai", replacementHistory: [] } },
+			});
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: recentProtectedTail("post-compaction") }], { usage: ANCHOR_USAGE }),
+			);
+			syncAgent();
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+
+			const result = await session.shake("elide");
+
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			expect(branchAssistants().at(-1)?.contextSnapshot?.historyRewriteTokensRemoved).toBeUndefined();
+		});
+
+		it("returns zero counts for an empty branch", async () => {
+			expect(await session.shake("elide")).toMatchObject({
+				toolResultsDropped: 0,
+				blocksDropped: 0,
+				tokensFreed: 0,
+			});
+		});
+	});
+
+	describe("images", () => {
+		it("mirrors dropImages and reports the removed image count", async () => {
+			const withImage: UserMessage = {
+				role: "user",
+				content: [{ type: "text", text: "look" }, PNG],
+				timestamp: Date.now(),
+			};
+			sessionManager.appendMessage(withImage);
+
+			const result = await session.shake("images");
+
+			expect(result).toMatchObject({ mode: "images", imagesDropped: 1 });
+			expect(JSON.stringify(branchUsers()[0]?.content)).not.toContain('"image"');
+		});
+
+		it.each([true, false])(
+			"credits the removed image tokens against the provider-anchored meter (image before the anchor: %s)",
+			async imageFirst => {
+				const withImage: UserMessage = {
+					role: "user",
+					content: [{ type: "text", text: "look" }, PNG],
+					timestamp: Date.now() + (imageFirst ? -1 : 1),
+				};
+				const anchor = assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE });
+				for (const message of imageFirst ? [withImage, anchor] : [anchor, withImage])
+					sessionManager.appendMessage(message);
+				syncAgent();
+				// What the image block alone costs: the same message with and without it.
+				const tokenizer = session.agent.tokenizer;
+				const imageTokens =
+					tokenizer.countMessage(withImage) -
+					tokenizer.countMessage({ ...withImage, content: [{ type: "text", text: "look" }] });
+				expect(imageTokens).toBeGreaterThan(0);
+				const before = session.getContextUsage()?.tokens ?? 0;
+				if (imageFirst) expect(before).toBe(20_000);
+				else expect(before).toBeGreaterThan(20_000);
+
+				const result = await session.shake("images");
+
+				expect(result.imagesDropped).toBe(1);
+				expect(result.tokensFreed).toBe(imageTokens);
+				expect(session.getContextUsage()?.tokens).toBe(before - imageTokens);
+				if (!imageFirst)
+					expect(branchAssistants().at(-1)?.contextSnapshot?.historyRewriteTokensRemoved).toBeUndefined();
+			},
+		);
+
+		it("drops images from custom messages through the projected message", async () => {
+			sessionManager.appendCustomMessageEntry("test-note", [{ type: "text", text: "note" }, PNG], true);
+			syncAgent();
+
+			const result = await session.shake("images");
+
+			expect(result.imagesDropped).toBe(1);
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			const custom = sessionManager.getBranch().find(entry => entry.type === "custom_message");
+			expect(JSON.stringify(custom)).not.toContain('"image"');
+		});
+	});
+
+	describe("thinking", () => {
+		const blockTypes = (messages: AssistantMessage[]) =>
+			messages.flatMap(message => message.content.map(block => block.type));
+
+		it("drops both thinking variants, keeps empty turns empty, and refreshes persisted and runtime state", async () => {
+			const mixed = assistant([
+				{ type: "thinking", thinking: "reasoning ".repeat(1_000) },
+				{ type: "redactedThinking", data: "opaque-reasoning" },
+				{ type: "text", text: "visible answer" },
+			]);
+			const thinkingOnly = assistant([{ type: "thinking", thinking: "private reasoning" }], {
+				timestamp: Date.now() + 1,
+			});
+			sessionManager.appendMessage(mixed);
+			sessionManager.appendMessage(thinkingOnly);
+			syncAgent();
+			const tokenizer = new Tokenizer();
+			const count = () => tokenizer.countMessage(mixed, PRUNE) + tokenizer.countMessage(thinkingOnly, PRUNE);
+			const before = count();
+
+			const result = await session.shake("thinking");
+
+			expect(result.thinkingBlocksDropped).toBe(3);
+			expect(mixed.content).toEqual([{ type: "text", text: "visible answer" }]);
+			expect(thinkingOnly.content).toEqual([]);
+			expect(before - count()).toBeGreaterThan(0);
+			expect(result.tokensFreed).toBe(before - count());
+			expect(formatShakeSummary(result)).toContain(`~${result.tokensFreed} tokens freed`);
+			const runtime = session.agent.state.messages.filter(
+				(message): message is AssistantMessage => message.role === "assistant",
+			);
+			for (const assistants of [runtime, await withPersisted(persisted => branchAssistants(persisted))]) {
+				expect(blockTypes(assistants)).toEqual(["text"]);
+				expect(assistants.some(message => message.content.length === 0)).toBe(true);
+			}
+		});
+
+		it("durably clears a surviving continuity note after its typed thinking was already shaken", async () => {
+			const model = bundled("openai", "gpt-5.2");
+			session.agent.setModel(model);
+			const quote = "interrupted reasoning ".repeat(80);
+			const noteId = sessionManager.appendCustomMessageEntry(INTERRUPTED_THINKING_MESSAGE_TYPE, quote, false);
+			const siblingId = sessionManager.appendMessageToBranch(
+				{ role: "user", content: "other branch", timestamp: Date.now() },
+				noteId,
+			);
+			const keepId = sessionManager.appendCustomMessageEntry("project-fact", "keep this fact", false);
+			const anchorId = sessionManager.appendMessage(
+				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
+			);
+			syncAgent();
+			expect(JSON.stringify(convertToLlm(session.agent.state.messages, model))).toContain(quote);
+			const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
+
+			const result = await session.shake("thinking");
+
+			expect(result.thinkingBlocksDropped).toBe(0);
+			expect(result.interruptedThinkingNotesDropped).toBe(1);
+			expect(result.tokensFreed).toBe(session.agent.tokenizer.countTokens(quote));
+			expect(session.getContextUsage()?.tokens).toBe(20_000 - result.tokensFreed);
+			expect(formatShakeSummary(result)).toContain("Dropped 1 interrupted-thinking note");
+			expect(JSON.stringify(session.agent.state.messages)).not.toContain(quote);
+			expect((await session.shake("thinking")).interruptedThinkingNotesDropped).toBe(0);
+			expect(rewrite).toHaveBeenCalledTimes(1);
+			expect(await Bun.file(sessionManager.getSessionFile()!).text()).not.toContain(quote);
+			await withPersisted(persisted => {
+				expect(persisted.getLeafId()).toBe(anchorId);
+				expect(persisted.getEntry(keepId)?.parentId).toBe(noteId);
+				expect(persisted.getBranch(siblingId).map(entry => entry.id)).toContain(noteId);
+				expect(
+					convertToLlm(persisted.buildSessionContext().messages, model).map(message => message.content),
+				).toEqual([[{ type: "text", text: "keep this fact" }], [{ type: "text", text: "latest answer" }]]);
+			});
+		});
+
+		it.each([true, false])(
+			"credits the quote only if replayed, not the demoted copy (eligible: %s)",
+			async eligible => {
+				const model = eligible ? bundled("openai", "gpt-5.2") : SONNET;
+				session.agent.setModel(model);
+				const reasoning = "my unfinished thought ".repeat(40);
+				sessionManager.appendMessage(
+					assistant(
+						[{ type: "thinking", thinking: reasoning }],
+						{ stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL },
+						model,
+					),
+				);
+				const quote = `Interrupted: ${reasoning}`;
+				sessionManager.appendCustomMessageEntry(INTERRUPTED_THINKING_MESSAGE_TYPE, quote, false);
+
+				const result = await session.shake("thinking");
+
+				expect(result.interruptedThinkingNotesDropped).toBe(1);
+				expect(result.thinkingBlocksDropped).toBe(1);
+				expect(result.tokensFreed).toBe(eligible ? session.agent.tokenizer.countTokens(quote) : 0);
+			},
+		);
+
+		it("does not inflate reported savings with opaque signature bytes", async () => {
+			const signed = assistant([
+				{ type: "thinking", thinking: "short", thinkingSignature: "S".repeat(20_000) },
+				{ type: "text", text: "answer" },
+			]);
+			sessionManager.appendMessage(signed);
+			syncAgent();
+			const tokenizer = new Tokenizer();
+			const before = tokenizer.countMessage(signed, PRUNE);
+			const rawBefore = tokenizer.countMessage(signed);
+
+			const result = await session.shake("thinking");
+
+			expect(result.thinkingBlocksDropped).toBe(1);
+			expect(result.tokensFreed).toBe(before - tokenizer.countMessage(signed, PRUNE));
+			expect(result.tokensFreed).toBeLessThan(rawBefore - tokenizer.countMessage(signed));
+		});
+
+		it("updates the provider-anchored context meter for earlier thinking", async () => {
+			sessionManager.appendMessage(
+				assistant(
+					[
+						{ type: "thinking", thinking: "old reasoning ".repeat(1_000) },
+						{ type: "text", text: "old answer" },
+					],
+					{ timestamp: Date.now() - 1 },
+				),
+			);
+			sessionManager.appendMessage(assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }));
+			syncAgent();
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+
+			const result = await session.shake("thinking");
+
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(session.getContextUsage()?.tokens).toBe(20_000 - result.tokensFreed);
+		});
+
+		it("does not credit thinking that the Responses request replays from native history", async () => {
+			const model = bundled("openrouter", "z-ai/glm-5.3-flash");
+			session.agent.setModel(model);
+			const prior = nativeTurn(
+				model,
+				"reasoning ".repeat(1_000),
+				"answer",
+				[
+					{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "reasoning" }] },
+					{ type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+				],
+				{ timestamp: Date.now() - 1 },
+			);
+			sessionManager.appendMessage(prior);
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
+			);
+			syncAgent();
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+
+			const result = await session.shake("thinking");
+
+			expect(result.tokensFreed).toBe(0);
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			expect(prior.content[0]?.type).toBe("thinking");
+			const wire = buildResponsesInput({
+				model,
+				context: { messages: [prior] },
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: false,
+				nativeHistory: { replay: true, filterReasoning: false },
+			});
+			expect(wire.some(item => item.type === "reasoning" && item.summary?.[0]?.text === "reasoning")).toBe(true);
+		});
+
+		it.each([
+			{ name: "an encrypted-reasoning turn", items: [encryptedReasoning("rs_replayed"), answerItem("answer")] },
+			// The payload carries the answer item and no reasoning item: the content thinking never reaches the wire.
+			{ name: "an answer-only turn", items: [answerItem("answer", "msg_x")] },
+			// A warmed-then-closed session: cold, but nothing in the items is bound to a connection.
+			{
+				name: "plaintext reasoning in a cold session",
+				model: bundled("openai", "gpt-5"),
+				cold: true,
+				items: [
+					{ type: "reasoning", summary: [], content: [{ type: "reasoning_text", text: "plaintext reasoning" }] },
+					answerItem("answer", undefined),
+				],
+			},
+		])("reports replayed thinking of $name as kept and rewrites nothing", async ({ items, model = GLM47, cold }) => {
+			if (cold) {
+				const state: ProviderSessionState & { nativeHistoryReplayWarmed: boolean } = {
+					close: () => {},
+					nativeHistoryReplayWarmed: false,
+				};
+				session.agent.providerSessionState = new Map<string, ProviderSessionState>([
+					["openai-responses:openai", state],
+				]);
+			}
+			session.agent.setModel(model);
+			const replayed = nativeTurn(model, "reasoning the payload replays ".repeat(1_000), "answer", items, {
+				timestamp: Date.now() - 1,
+			});
+			sessionManager.appendMessage(replayed);
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: "latest answer" }], { usage: ANCHOR_USAGE }, model),
+			);
+			syncAgent();
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			const contentBefore = structuredClone(replayed.content);
+			const spies = [
+				vi.spyOn(sessionManager, "rewriteEntries"),
+				vi.spyOn(session.agent, "replaceMessages"),
+				vi.spyOn(SessionStatsTracker.prototype, "recordAnchoredHistoryRewrite"),
+			];
+
+			const result = await session.shake("thinking");
+
+			expect(result).toMatchObject({ thinkingBlocksDropped: 0, thinkingBlocksKept: 1, tokensFreed: 0 });
+			expect(replayed.content).toEqual(contentBefore);
+			expect(session.getContextUsage()?.tokens).toBe(20_000);
+			// No rewrite at all: the transcript is what the wire already sends.
+			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+			// The wording is not part of this contract: it must say blocks were kept and must not claim a drop.
+			const summary = formatShakeSummary(result);
+			expect(summary).toContain("1 thinking block");
+			expect(summary).toContain("kept");
+			expect(summary).not.toContain("Dropped");
+		});
+
+		it("keeps live Antigravity thinking and sends only the next user message after block elisions", async () => {
+			const model = bundled("antigravity-cli", "gemini-4-neon");
+			session.agent.setModel(model);
+			const conversationId = crypto.randomUUID();
+			const prompts: ContentBlock[][] = [];
+			const stopped = Promise.withResolvers<number>();
+			const host = new AgyHost(tempDir.path(), {
+				startTransport: async options => {
+					const connection: AgyConnection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({ protocolVersion: 1 }),
+						newSession: async () => ({ sessionId: conversationId }),
+						loadSession: async () => ({}),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						cancel: async () => {},
+						prompt: async ({ prompt, sessionId }) => {
+							prompts.push(prompt);
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "reasoning" } },
+							});
+							options.onUpdate({
+								sessionId,
+								update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+							});
+							return { stopReason: "end_turn" };
+						},
+					};
+					return { connection, exited: stopped.promise, close: () => stopped.resolve(0) };
+				},
+			});
+			session.agent.providerSessionState?.set(`antigravity-acp:test:${session.sessionId}`, host);
+			const step = async () => {
+				const writer = new StepWriter(model, new AssistantMessageEventStream());
+				const messages = convertToLlm(sessionManager.buildSessionContext().messages, model);
+				await host.step(model, { messages }, {}, writer);
+				return writer.output;
+			};
+			try {
+				sessionManager.appendMessage(userText("start\n```ts\nconst old = true;\n```"));
+				sessionManager.appendCustomMessageEntry("notice", "<notice>\nold instructions\n</notice>", false);
+				const answer = await step();
+				sessionManager.appendMessage(answer);
+				syncAgent();
+
+				const elision = await session.shake("elide", {
+					config: { ...RESCUE_SHAKE_CONFIG, fenceMinTokens: 1 },
+				});
+				expect(elision.blocksDropped).toBe(2);
+				expect(await session.shake("thinking")).toMatchObject({
+					thinkingBlocksDropped: 0,
+					thinkingBlocksKept: 1,
+					tokensFreed: 0,
+				});
+				sessionManager.appendMessage(userText("latest request"));
+				await step();
+				expect(prompts[1]).toEqual([{ type: "text", text: "latest request" }]);
+				host.close();
+				expect(await session.shake("thinking")).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 0 });
+			} finally {
+				host.close();
+			}
+		});
+
+		// GitHub Copilot binds native items to one connection (an answer item with an id is bound), so the
+		// session starts cold and the turn is rebuilt from `content`: its thinking leaves the wire form.
+		it.each([
+			{ name: "answer-only", items: [answerItem("answer", "msg_x")] },
+			{ name: "encrypted-reasoning", items: [encryptedReasoning("rs_cold"), answerItem("answer")] },
+		])("drops thinking of an $name turn a cold session rebuilds from content", async ({ items }) => {
+			const model = bundled("github-copilot", "gpt-5.2");
+			session.agent.setModel(model);
+			const rebuilt = nativeTurn(model, "reasoning rebuilt from content ".repeat(1_000), "answer", items);
+			sessionManager.appendMessage(rebuilt);
+			syncAgent();
+			const before = session.agent.tokenizer.countMessage(rebuilt, PRUNE);
+
+			const result = await session.shake("thinking");
+
+			expect(result).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 0 });
+			expect(rebuilt.content).toEqual([{ type: "text", text: "answer" }]);
+			expect(result.tokensFreed).toBeGreaterThan(0);
+			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(rebuilt, PRUNE));
+		});
+
+		it("keeps a replayed turn while dropping a rebuilt one, and persists the payload", async () => {
+			const model = GLM47;
+			session.agent.setModel(model);
+			const items = [encryptedReasoning("rs_turn"), answerItem("first answer")];
+			const replayed = nativeTurn(model, "first reasoning ".repeat(1_000), "first answer", items, {
+				timestamp: Date.now() - 2,
+			});
+			// Same provider and payload shape, but the turn belongs to another model.
+			const rebuilt = nativeTurn(model, "second reasoning ".repeat(1_000), "second answer", items, {
+				model: "z-ai/glm-4.6",
+				timestamp: Date.now() - 1,
+			});
+			sessionManager.appendMessage(replayed);
+			sessionManager.appendMessage(rebuilt);
+			syncAgent();
+			const before = session.agent.tokenizer.countMessage(rebuilt, PRUNE);
+			const rewriteEntries = vi.spyOn(sessionManager, "rewriteEntries");
+
+			const result = await session.shake("thinking");
+
+			expect(result).toMatchObject({ thinkingBlocksDropped: 1, thinkingBlocksKept: 1 });
+			expect(replayed.content.map(block => block.type)).toEqual(["thinking", "text"]);
+			expect(rebuilt.content).toEqual([{ type: "text", text: "second answer" }]);
+			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(rebuilt, PRUNE));
+			expect(rewriteEntries).toHaveBeenCalledTimes(1);
+			const summary = formatShakeSummary(result);
+			expect(summary).toContain("Dropped 1 thinking block");
+			expect(summary).toContain("kept");
+
+			const assistants = await withPersisted(persisted => branchAssistants(persisted));
+			const keptTurn = assistants.find(message => message.content.some(block => block.type === "thinking"));
+			expect(keptTurn?.model).toBe(model.id);
+			// The reasoning item and its answer item are still exactly what the request replays.
+			expect(keptTurn?.providerPayload).toMatchObject({ type: "openaiResponsesHistory", items });
+			expect(blockTypes(assistants.filter(message => message.model === "z-ai/glm-4.6"))).toEqual(["text"]);
+		});
+	});
+
+	describe("protected tools", () => {
+		const firstTexts = () => branchToolResults().map(message => (message.content[0] as { text: string }).text[0]);
+
+		it("never shakes skill results", async () => {
+			seedToolResult("S".repeat(4000), "skill");
+			expect((await session.shake("elide")).toolResultsDropped).toBe(0);
+		});
+
+		it("rescue config never re-elides artifact recovery reads, by path or by source meta, but elides ordinary results", async () => {
+			seedToolResult("B".repeat(4000));
+			seedToolResult("R".repeat(4000), "read", { path: "local://0.log" });
+			seedToolResult(
+				"F".repeat(4000),
+				"read",
+				{ path: "/tmp/artifacts/3.shake.log" },
+				{
+					meta: { source: { type: "internal", value: "local://3.log" } },
+				},
+			);
+			const result = await session.shake("elide", { config: RESCUE_SHAKE_CONFIG });
+			expect(result.toolResultsDropped).toBe(1);
+			const texts = firstTexts();
+			expect(texts).not.toContain("B");
+			expect(texts).toContain("R");
+			expect(texts).toContain("F");
+		});
+	});
+
+	describe("auto-shake strategy", () => {
+		const shakeResult = (tokensFreed: number) =>
+			vi
+				.spyOn(session, "shake")
+				.mockResolvedValue({ mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed });
+
+		/** End an agent turn whose final assistant message reports `turnUsage`. */
+		function endTurn(turnUsage: Partial<Usage> = {}, extra: Partial<AssistantMessage> = {}): AssistantMessage {
+			const message = assistant([{ type: "text", text: "trigger" }], {
+				usage: { ...usage, input: 10_000, output: 1_000, totalTokens: 11_000, ...turnUsage },
+				...extra,
+			});
+			session.agent.emitExternalEvent({ type: "message_end", message });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+			return message;
+		}
+
+		const findEvent = (type: "auto_compaction_start" | "auto_compaction_end", action: string) =>
+			events.find(event => event.type === type && event.action === action);
+
+		function useShake(threshold: { percent?: number; tokens?: number }): void {
+			cfgCompactionMethodOrder.set(session.settings, ["shake", "soft"]);
+			if (threshold.percent !== undefined) cfgCompactionThresholdPercent.set(session.settings, threshold.percent);
+			if (threshold.tokens !== undefined) cfgCompactionThresholdTokens.set(session.settings, threshold.tokens);
+			cfgContextPromotionEnabled.set(session.settings, false);
+		}
+
+		it("dispatches the elide path and emits a shake action for threshold maintenance, with isCompacting already set", async () => {
+			useShake({ percent: 1 });
+			// Reclaim enough that the corrected (provider − tokensFreed) figure lands inside the
+			// 80% recovery band — otherwise the #2275 post-shake check falls back to context-full.
+			const shakeSpy = shakeResult(10_000);
+			// The controller backing isCompacting must be installed before auto_compaction_start is
+			// emitted, so a message typed as the loader appears is queued safely.
+			let capturedIsCompacting: boolean | undefined;
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") capturedIsCompacting = session.isCompacting;
+			});
+
+			endTurn();
+			await session.waitForIdle();
+
+			expect(shakeSpy).toHaveBeenCalledWith("elide", expect.anything());
+			expect(capturedIsCompacting).toBe(true);
+			const ofType = (type: string) => events.filter(event => event.type === type);
+			expect(ofType("auto_compaction_start")).toEqual([
+				expect.objectContaining({ reason: "threshold", action: "shake" }),
+			]);
+			expect(ofType("auto_compaction_end")).toEqual([expect.objectContaining({ action: "shake" })]);
+		});
+
+		it.each([
+			{
+				name: "an overflow error",
+				extra: { stopReason: "error", errorMessage: "prompt is too long: 250000 tokens > 200000 maximum" },
+				turnUsage: { input: 250_000, output: 0, totalTokens: 250_000 },
+			},
+			// Over threshold: the window, not the output cap, ran out, so recovery compacts.
+			{
+				name: "a length stop",
+				thresholdTokens: 10_000,
+				extra: { stopReason: "length" },
+				turnUsage: { input: 20_000, output: 5_000, totalTokens: 25_000 },
+			},
+		] as const)(
+			"keeps a successful shake retry after $name committed before retrying",
+			async ({ extra, turnUsage, thresholdTokens }) => {
+				useShake({ tokens: thresholdTokens });
+				if (thresholdTokens === undefined) {
+					// A real shake over a useless result.
+					seedToolResult("X ".repeat(20000));
+					branchToolResults()[0]!.useless = true;
+				} else {
+					shakeResult(20_000);
+				}
+				vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				vi.spyOn(session.agent, "continue").mockResolvedValue();
+				vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 1000, contextWindow: 200000, percent: 0.5 });
+				const compactionDone = Promise.withResolvers<void>();
+				session.subscribe(event => {
+					if (event.type === "auto_compaction_end" && event.action === "shake") compactionDone.resolve();
+				});
+
+				const failed = endTurn(turnUsage, extra);
+				await compactionDone.promise;
+				await session.waitForIdle();
+
+				expect(findEvent("auto_compaction_end", "shake")).toMatchObject({ willRetry: true });
+				const failedShape = { role: "assistant", stopReason: failed.stopReason, timestamp: failed.timestamp };
+				expect(sessionManager.getBranch()).not.toContainEqual(
+					expect.objectContaining({ type: "message", message: expect.objectContaining(failedShape) }),
+				);
+				expect(session.agent.state.messages).not.toContainEqual(expect.objectContaining(failedShape));
+			},
+		);
+
+		it.each([
+			// Regression #2119: the post-shake estimate stays well above the 1% threshold; the
+			// pre-fix bug auto-continued, re-triggering shake on every agent_end.
+			{ name: "shake cannot drop context below the threshold (#2119)", percent: 1, text: "x".repeat(40000) },
+			// Regression #2275: the local estimate (empty state) reads below the 5K threshold, but
+			// provider-reported usage (11K) stays above it — e.g. uncounted thinkingSignature payloads.
+			{ name: "provider usage stays above the threshold though the estimate is below it (#2275)", tokens: 5_000 },
+		])("advances to context-full when $name", async ({ text, percent, tokens }) => {
+			useShake({ percent, tokens });
+			session.agent.replaceMessages(text ? [userText(text)] : []);
+			const shakeSpy = shakeResult(10);
+
+			endTurn();
+			await session.waitForIdle();
+
+			// Shake fires once; a one-shot fallback replaces the loop.
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			const shakeEnd = findEvent("auto_compaction_end", "shake");
+			expect(shakeEnd?.type === "auto_compaction_end" && shakeEnd.errorMessage).toMatch(
+				/trying the next preferred compaction method/i,
+			);
+			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
+		it("counts pre-shake prune savings when deciding whether to fall back to context-full", async () => {
+			useShake({ tokens: 76384, percent: -1 });
+			cfgCompactionDropUseless.set(session.settings, true);
+			const now = Date.now();
+			sessionManager.appendMessage({
+				role: "user",
+				content: "Investigate every module of the project.",
+				timestamp: now - 200,
+			});
+			const bigCallId = "call-big-useless-for-shake";
+			sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: bigCallId, name: "grep", arguments: { pattern: "TODO" } }], {
+					stopReason: "toolUse",
+					timestamp: now - 180,
+				}),
+			);
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: bigCallId,
+				toolName: "grep",
+				content: [{ type: "text", text: "match line\n".repeat(20000) }],
+				isError: false,
+				useless: true,
+				timestamp: now - 170,
+			});
+			syncAgent();
+			const shakeSpy = shakeResult(100);
+
+			endTurn({ input: 5000, output: 1000, cacheRead: 85000, totalTokens: 91000 }, { timestamp: now });
+			await session.waitForIdle();
+
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(findEvent("auto_compaction_start", "context-full")).toBeUndefined();
+		});
+
+		it("falls back after pre-prompt shake when the floored stored conversation remains over threshold", async () => {
+			useShake({ tokens: 8_000 });
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			const seedUser: AgentMessage = userText("seed", Date.now() - 2);
+			const seedAssistant = assistant([{ type: "text", text: "alpha beta gamma delta epsilon ".repeat(3_000) }], {
+				usage: { ...usage, input: 1_000, output: 10, totalTokens: 1_010 },
+				timestamp: Date.now() - 1,
+			});
+			sessionManager.appendMessage(seedUser);
+			sessionManager.appendMessage(seedAssistant);
+			session.agent.replaceMessages([seedUser, seedAssistant]);
+			const shakeSpy = shakeResult(10);
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "pre-prompt shake fallback compacted",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+			expect(session.getContextUsage({ contextWindow: 200_000 })?.tokens).toBe(1_000);
+
+			await session.prompt("small pending prompt", { skipCompactionCheck: true });
+
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(compactSpy).toHaveBeenCalled();
+			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+	});
+
+	it("keeps the in-flight tool call and lowers context usage when shaking mid-turn", async () => {
+		seedToolResult("X".repeat(20_000));
+		appendRecentProtectedTail();
+		syncAgent();
+		const toolEntered = Promise.withResolvers<void>();
+		const releaseTool = Promise.withResolvers<void>();
+		session.agent.setTools([
+			{
+				name: "block",
+				label: "Block",
+				description: "Blocks until released",
+				parameters: type({}),
+				async execute() {
+					toolEntered.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: "released" }] };
+				},
+			},
+		]);
+		session.agent.streamFn = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "call_block", name: "block", arguments: {} }],
+					stopReason: "toolUse",
+					usage: { cacheRead: 50_000 },
+				},
+				{ content: ["done"], stopReason: "stop", usage: { cacheRead: 1_000 } },
+			],
+		}).stream;
+
+		const run = session.prompt("continue");
+		await toolEntered.promise;
+		expect(session.getContextUsage()?.tokens).toBe(50_000);
+		const result = await session.shake("elide");
+		expect(result.tokensFreed).toBeGreaterThan(0);
+		expect(session.getContextUsage()?.tokens).toBe(50_000 - result.tokensFreed);
+		releaseTool.resolve();
+		await run;
+
+		const messages = session.agent.state.messages;
+		const blockCall = messages.findIndex(
+			message =>
+				message.role === "assistant" &&
+				message.content.some(block => block.type === "toolCall" && block.id === "call_block"),
+		);
+		expect(blockCall).toBeGreaterThan(-1);
+		expect(messages[blockCall + 1]).toMatchObject({ role: "toolResult", toolCallId: "call_block" });
+	});
+
+	it("drops an earlier turn's unpaired tool call from a rebuild while the next turn streams", async () => {
+		const staleUser = userText("start", Date.now() - 2);
+		const staleAssistant = assistant(
+			[{ type: "toolCall", id: "call_stale", name: "bash", arguments: { command: "ls" } }],
+			{ stopReason: "toolUse", timestamp: Date.now() - 1 },
+		);
+		sessionManager.appendMessage(staleUser);
+		sessionManager.appendMessage(staleAssistant);
+		session.agent.replaceMessages([staleUser, staleAssistant]);
+		const promptRecorded = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "user") promptRecorded.resolve();
+		});
+		session.agent.streamFn = createMockModel({
+			responses: [{ content: ["done"], stopReason: "stop", delayMs: 5_000 }],
+		}).stream;
+
+		const run = session.prompt("continue");
+		await promptRecorded.promise;
+		expect(session.agent.state.isStreaming).toBe(true);
+		const rebuilt = session.buildDisplaySessionContext().messages;
+		await session.abort();
+		await run.catch(() => undefined);
+
+		expect(JSON.stringify(rebuilt)).not.toContain("call_stale");
+	});
+});

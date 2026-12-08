@@ -1,0 +1,223 @@
+import { describe, expect, it } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { runPrelude } from "./run-prelude";
+
+interface BridgeRequest {
+	session: string;
+	run: string;
+	name: string;
+	args: { path?: string } & Record<string, unknown>;
+}
+
+/** Runs `code` against a loopback tool bridge whose calls `respond` answers; returns output and bridge requests. */
+async function withBridge(
+	code: string,
+	respond: (request: BridgeRequest) => unknown,
+	env: Record<string, string> = {},
+): Promise<{ output: string; requests: BridgeRequest[] }> {
+	const requests: BridgeRequest[] = [];
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: async request => {
+			const body = (await request.json()) as BridgeRequest;
+			requests.push(body);
+			return Response.json({ ok: true, value: respond(body) });
+		},
+	});
+	try {
+		// No inherited local:// root (an Eval cell running these tests has one); tests that want one pass it.
+		const output = await runPrelude(code, {
+			PI_EVAL_LOCAL_ROOTS: "{}",
+			...env,
+			PI_TOOL_BRIDGE_URL: server.url.toString(),
+			PI_TOOL_BRIDGE_TOKEN: "test-token",
+			PI_TOOL_BRIDGE_SESSION: "test-session",
+		});
+		return { output, requests };
+	} finally {
+		server.stop(true);
+	}
+}
+
+const optionalInt = { anyOf: [{ type: "integer" }, { type: "null" }], default: null };
+
+describe("python prelude", () => {
+	it("infers eval tool schemas and replaces definitions by name", async () => {
+		const result = await runPrelude(
+			[
+				"from typing import Annotated, Literal, Optional",
+				"@tool",
+				"def word_count(text: Annotated[str, 'Text to split'], sep: Literal[' ', ','] = ' ', limit: Optional[int] = None) -> dict:",
+				'    """Count words in text."""',
+				"    return {'count': len(text.split(sep))}",
+				"first = __omp_tools__['word_count'].describe()",
+				"@tool(name='word_count', description='Replacement')",
+				"def replacement(text: str) -> dict:",
+				"    return {'count': 1}",
+				"print(json.dumps({'first': first, 'current': __omp_tools__['word_count'].describe(), 'defined': tool.defined()}, sort_keys=True))",
+				"print(tool.undefine('word_count'), tool.defined())",
+			].join("\n"),
+			{},
+		);
+		const [json, undefined_] = result.trim().split("\n");
+		const value = JSON.parse(json!);
+		expect(value.first).toEqual({
+			name: "word_count",
+			description: "Count words in text.",
+			parameters: {
+				type: "object",
+				properties: {
+					text: { type: "string", description: "Text to split" },
+					sep: { enum: [" ", ","], default: " " },
+					limit: optionalInt,
+				},
+				required: ["text"],
+				additionalProperties: false,
+			},
+		});
+		expect(value.current.description).toBe("Replacement");
+		expect(value.defined).toEqual(["word_count"]);
+		expect(undefined_).toBe("True []");
+	});
+
+	it("infers tool schemas on Pythons without types.UnionType", async () => {
+		// Python 3.9 has no types.UnionType. Hide it from the prelude's own `types` name (typing itself still
+		// needs it on 3.10+), so any interpreter runs this case.
+		const result = await runPrelude(
+			[
+				"from types import SimpleNamespace",
+				"types = SimpleNamespace(**{k: v for k, v in vars(types).items() if k != 'UnionType'})",
+				"from typing import Optional",
+				"@tool",
+				"def lookup(name: str, limit: Optional[int] = None) -> dict:",
+				"    return {}",
+				"print(json.dumps(__omp_tools__['lookup'].describe()['parameters'], sort_keys=True))",
+			].join("\n"),
+			{},
+		);
+		expect(JSON.parse(result)).toEqual({
+			type: "object",
+			properties: { name: { type: "string" }, limit: optionalInt },
+			required: ["name"],
+			additionalProperties: false,
+		});
+	});
+
+	it("appends line selectors to delegated URI paths", async () => {
+		const { output, requests } = await withBridge(`print(await read("mcp://server/resource", 10, 5))`, () => ({
+			text: "resource contents",
+			details: { resolvedPath: "/tmp/resource.txt" },
+		}));
+		expect(output).toBe("resource contents\n");
+		expect(requests).toEqual([
+			{ session: "test-session", run: "run", name: "read", args: { path: "mcp://server/resource:raw:10-14" } },
+		]);
+	});
+
+	it("reads a large spill local://<N>.log from the injected root without the read tool", async () => {
+		// Over the 50 KB a bare `:raw` read inlines, with a line wider than any column cap and a trailing newline.
+		const largeArtifact = [
+			"head",
+			"w".repeat(60_000),
+			...Array.from({ length: 3000 }, (_, i) => `row ${i}`),
+			"",
+		].join("\n");
+		using tmp = TempDir.createSync("omp-py-prelude-spill-");
+		await Bun.write(tmp.join("local", "7.log"), largeArtifact);
+		const out = tmp.join("out.txt");
+		const { output, requests } = await withBridge(
+			[
+				`open(${JSON.stringify(out)}, "w", newline="").write(read("local://7.log"))`,
+				`print(repr(read("local://7.log", offset=3, limit=2)))`,
+			].join("\n"),
+			() => ({ text: "from the read tool" }),
+			{ PI_EVAL_LOCAL_ROOTS: JSON.stringify({ local: tmp.join("local") }) },
+		);
+		expect(await Bun.file(out).text()).toBe(largeArtifact);
+		expect(output).toBe("'row 0\\nrow 1\\n'\n");
+		expect(requests).toEqual([]);
+	});
+
+	it("bypasses discovered proxies for loopback bridge calls", async () => {
+		let proxyRequests = 0;
+		const proxy = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				proxyRequests++;
+				return new Response("proxy intercepted", { status: 502 });
+			},
+		});
+		try {
+			const proxyUrl = proxy.url.toString();
+			// urllib also reads macOS SystemConfiguration; environment injection is the hermetic equivalent.
+			const { output } = await withBridge(
+				[
+					"async def main():",
+					"    results = []",
+					'    for path in ["one.ts", "two.ts", "three.ts"]:',
+					'        results.append(await tool.read({"path": path}))',
+					"    print(results)",
+					"await main()",
+				].join("\n"),
+				request => request.args.path,
+				{
+					HTTP_PROXY: proxyUrl,
+					http_proxy: proxyUrl,
+					ALL_PROXY: proxyUrl,
+					all_proxy: proxyUrl,
+					NO_PROXY: "",
+					no_proxy: "",
+				},
+			);
+			expect(output).toBe("['one.ts', 'two.ts', 'three.ts']\n");
+			expect(proxyRequests).toBe(0);
+		} finally {
+			proxy.stop(true);
+		}
+	});
+
+	it("reads a bridged tool result's fields as attributes and names the fields a missing one could be", async () => {
+		const { output } = await withBridge(
+			[
+				"r = await tool.grep({'pattern': 'x'})",
+				"print(r.text, r['text'], r.details['matchCount'], json.dumps(r, sort_keys=True))",
+				"try:",
+				"    r.hasErrors",
+				"except AttributeError as e:",
+				"    print(e)",
+			].join("\n"),
+			() => ({ text: "a.ts:1:x", details: { matchCount: 1 } }),
+		);
+		expect(output).toBe(
+			[
+				'a.ts:1:x a.ts:1:x 1 {"details": {"matchCount": 1}, "text": "a.ts:1:x"}',
+				"tool result has no 'hasErrors'; it has: text, details",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("runs functions.<name> as the same host tool call as tool.<name>", async () => {
+		const { output, requests } = await withBridge(
+			"print(await functions.read({'path': 'a.ts'}))",
+			request => `read ${request.args.path}`,
+		);
+		expect(output).toBe("read a.ts\n");
+		expect(requests).toEqual([{ session: "test-session", run: "run", name: "read", args: { path: "a.ts" } }]);
+	});
+
+	it("forwards an exact workpool model selector and preserves omission through the real Python bridge", async () => {
+		const { output, requests } = await withBridge(
+			'_ = workpool("scout", model="p/chosen:high")\n_ = workpool("scout")',
+			() => ({ name: "chosen", agent: "scout", limit: 2 }),
+		);
+		expect(output).toBe("");
+		expect(requests.map(request => request.args)).toEqual([
+			{ op: "create", agent: "scout", model: "p/chosen:high" },
+			{ op: "create", agent: "scout" },
+		]);
+		expect(requests.every(request => request.name === "__workpool__")).toBe(true);
+	});
+});
