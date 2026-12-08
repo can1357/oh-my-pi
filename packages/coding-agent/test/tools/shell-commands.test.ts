@@ -6,6 +6,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { traceCommands } from "@oh-my-pi/pi-coding-agent/tools/shell-commands";
 import { persistedShellTrace } from "@oh-my-pi/pi-coding-agent/tools/shell-viz";
+import type { ShellTrace } from "@oh-my-pi/pi-wire";
 
 describe("traceCommands", () => {
 	let dir: string;
@@ -22,41 +23,46 @@ describe("traceCommands", () => {
 		fs.rmSync(dir, { recursive: true, force: true });
 	});
 
-	it("breaks a persisted run into the programs it started, in order, without the shell's builtins", async () => {
-		const script = [
-			`cd ${dir} && rg -n foo a.txt | head -2`,
-			"FOO=1 2>/dev/null ls >/dev/null",
-			'for f in a.txt a.txt; do wc -l "$f"; done',
-			"echo between",
-			"timeout 5 cat a.txt >/dev/null",
-			'"cat" a.txt >/dev/null',
-			"/bin/echo absolute",
-			"nosuchcmd",
-		].join("; ");
-		const result = await executeBash(script, { cwd: dir, timeout: 10_000, onTrace: () => {} });
-		// The Tape reads a finished call's result, whose trace no longer holds the values the run expanded.
-		const trace = persistedShellTrace(result.trace!)!;
-		const start = 1_000_000;
-		const commands = traceCommands(trace, start);
+	it("leaves a quick loop with cd and ls as a plain Bash span", async () => {
+		const result = await executeBash("for ((i=0; i<100; i++)); do cd . && ls >/dev/null; done", {
+			cwd: dir,
+			timeout: 10_000,
+			onTrace: () => {},
+		});
+		expect(result.exitCode).toBe(0);
+		expect(traceCommands(persistedShellTrace(result.trace!)!, 0)).toEqual([]);
+	});
 
-		expect(commands.map(({ name, label, state, runs }) => ({ name, label, state, runs }))).toEqual([
-			{ name: "rg", label: "rg -n foo a.txt", state: "ok", runs: undefined },
-			{ name: "head", label: "head -2", state: "ok", runs: undefined },
-			// The command word follows its assignment and leading redirection.
-			{ name: "ls", label: "FOO=1 2>/dev/null ls >/dev/null", state: "ok", runs: undefined },
-			{ name: "wc", label: 'wc -l "$f"', state: "ok", runs: 2 },
-			// `timeout` stands for the command it ran.
-			{ name: "timeout", label: "timeout 5 cat a.txt >/dev/null", state: "ok", runs: undefined },
-			// A quoted command word names no program.
-			{ name: undefined, label: '"cat" a.txt >/dev/null', state: "ok", runs: undefined },
-			{ name: "echo", label: "/bin/echo absolute", state: "ok", runs: undefined },
-			{ name: "nosuchcmd", label: "nosuchcmd", state: "err", runs: undefined },
-		]);
-		const end = start + trace.t_ns / 1e6;
-		for (const [i, command] of commands.entries()) {
-			expect(command.t0).toBeGreaterThanOrEqual(i ? commands[i - 1]!.t0 : start);
-			expect(command.t1!).toBeGreaterThanOrEqual(command.t0);
-			expect(command.t1!).toBeLessThanOrEqual(Math.ceil(end));
-		}
+	it("highlights one slow iteration, never the loop's cumulative runtime", () => {
+		const second = 1e9;
+		const trace: ShellTrace = {
+			v: 1,
+			seq: 500,
+			status: 0,
+			t_ns: 20 * second,
+			script: "ls",
+			units: [
+				{
+					at: 0,
+					line: 1,
+					nodes: [
+						{
+							k: "simple",
+							lo: 0,
+							hi: 2,
+							state: "ok",
+							res: "native",
+							at: 19 * second,
+							ns: 10 * second,
+							runs: 100,
+						},
+					],
+				},
+			],
+			history: [{ seq: 500, kind: "CmdEnd", u: 0, n: 0, t_ns: 20 * second, dur_ns: second, status: 0 }],
+		};
+		expect(traceCommands(trace, 0)).toEqual([]);
+		trace.history!.unshift({ seq: 250, kind: "CmdEnd", u: 0, n: 0, t_ns: 9 * second, dur_ns: 5 * second, status: 0 });
+		expect(traceCommands(trace, 0)).toEqual([{ t0: 4000, t1: 9000, state: "ok", label: "ls" }]);
 	});
 });

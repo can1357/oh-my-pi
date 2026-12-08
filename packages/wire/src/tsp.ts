@@ -340,8 +340,7 @@ export type TspFleetKind = "agent" | "job";
 /** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
 export type TspTapeState = "run" | "ok" | "err";
 /**
- * A program a shell call ran, from the run's trace: an `omp.tape.cmd` row under its `omp.tape.span`, oldest
- * first. A command run more than once (a loop body) is one entry spanning its summed time, ending at its last run.
+ * A timed shell invocation. The Work Tape highlights at most one under its parent `omp.tape.span`.
  */
 export interface TspTapeCommand {
 	/** Epoch ms it began. */
