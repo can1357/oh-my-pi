@@ -12,6 +12,7 @@
  */
 
 import type { TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { shakeBlockRanges } from "@oh-my-pi/pi-utils/shake-text";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
@@ -105,11 +106,6 @@ export interface BlockShakeRegion {
 
 export type ShakeRegion = ToolResultShakeRegion | BlockShakeRegion;
 
-// Mirror prompt.ts top-level XML detection. Lowercase tag names only —
-// conservative by design (uppercase / mixed-case tags are ignored).
-const OPENING_XML = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
-const CLOSING_XML = /^<\/([a-z_-]+)>$/;
-
 function toolResultText(
 	message: ToolResultMessage,
 	tokenizer: Tokenizer,
@@ -139,88 +135,6 @@ function entryTokens(entry: SessionEntry, tokenizer: Tokenizer): number {
 	return 0;
 }
 
-/**
- * Locate fenced code blocks and top-level XML element spans inside `text`.
- * Returns character ranges `[start, end)` covering the full block (including the
- * opening and closing fence/tag lines, excluding the trailing newline).
- *
- * Conservative: unterminated fences/tags yield no range, and XML detection is
- * suppressed inside fences. Mirrors the toggling logic in
- * `@oh-my-pi/pi-utils` `format()` so behavior stays aligned with prompt rendering.
- */
-function scanTextForBlockRanges(text: string): Array<{ start: number; end: number }> {
-	const ranges: Array<{ start: number; end: number }> = [];
-	let inFence = false;
-	let fenceStart = -1;
-	const tagStack: string[] = [];
-	let xmlStart = -1;
-
-	let lineStart = 0;
-	for (let i = 0; i <= text.length; i++) {
-		if (i !== text.length && text[i] !== "\n") continue;
-		const line = text.slice(lineStart, i);
-		const lineEnd = i; // offset of the newline (or end of text); excludes the "\n"
-		const trimmedStart = line.trimStart();
-
-		const isFenceLine = trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~");
-		if (isFenceLine) {
-			if (!inFence) {
-				inFence = true;
-				fenceStart = lineStart;
-			} else {
-				inFence = false;
-				ranges.push({ start: fenceStart, end: lineEnd });
-				fenceStart = -1;
-			}
-			lineStart = i + 1;
-			continue;
-		}
-
-		if (!inFence) {
-			const isOpeningXml = line.length === trimmedStart.length && OPENING_XML.test(trimmedStart);
-			if (isOpeningXml) {
-				const match = OPENING_XML.exec(trimmedStart);
-				if (match) {
-					if (tagStack.length === 0) xmlStart = lineStart;
-					tagStack.push(match[1]);
-				}
-			} else {
-				const closingMatch = CLOSING_XML.exec(trimmedStart);
-				if (closingMatch && tagStack.length > 0 && tagStack[tagStack.length - 1] === closingMatch[1]) {
-					tagStack.pop();
-					if (tagStack.length === 0 && xmlStart >= 0) {
-						ranges.push({ start: xmlStart, end: lineEnd });
-						xmlStart = -1;
-					}
-				}
-			}
-		}
-
-		lineStart = i + 1;
-	}
-
-	return mergeRanges(ranges);
-}
-
-/**
- * Sort ascending by start and drop any range that overlaps an already-kept
- * range. Because fence/XML spans are always properly nested (XML detection is
- * suppressed inside fences), overlap means containment — keeping the
- * earlier-starting range keeps the outermost span.
- */
-function mergeRanges(ranges: Array<{ start: number; end: number }>): Array<{ start: number; end: number }> {
-	if (ranges.length <= 1) return ranges;
-	const sorted = [...ranges].sort((a, b) => a.start - b.start);
-	const kept: Array<{ start: number; end: number }> = [];
-	let lastEnd = -1;
-	for (const range of sorted) {
-		if (range.start < lastEnd) continue;
-		kept.push(range);
-		lastEnd = range.end;
-	}
-	return kept;
-}
-
 function pushBlockRegions(
 	entry: SessionMessageEntry | CustomMessageEntry,
 	blockIndex: number,
@@ -230,7 +144,7 @@ function pushBlockRegions(
 	label: string,
 	out: ShakeRegion[],
 ): void {
-	for (const range of scanTextForBlockRanges(text)) {
+	for (const range of shakeBlockRanges(text)) {
 		const slice = text.slice(range.start, range.end);
 		if (slice.length === 0) continue;
 		const tokens = tokenizer.countTokens(slice);

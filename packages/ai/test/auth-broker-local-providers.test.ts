@@ -45,9 +45,9 @@ describe("logins an auth broker stores but does not serve", () => {
 	const openAgentDb = (options?: { encrypt: false }) => SqliteAuthCredentialStore.open(temp.join("agent.db"), options);
 
 	/** A client process: broker store plus this machine's agent.db, as discovery opens it. */
-	const openClient = async () => {
+	const openClient = async (local?: SqliteAuthCredentialStore) => {
 		const storage = new AuthStorage(
-			new HybridAuthCredentialStore({ broker: await brokerClientStore(), local: await openAgentDb() }),
+			new HybridAuthCredentialStore({ broker: await brokerClientStore(), local: local ?? (await openAgentDb()) }),
 		);
 		await storage.credentials.reload();
 		return storage;
@@ -75,7 +75,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		});
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@auth-broker-local-providers-");
+		temp = await TempDir.create("auth-broker-local-providers-");
 		brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		handle = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });
 	});
@@ -120,7 +120,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		const restarted = await openClient();
 		try {
 			expect(await restarted.keys.get(UNSERVED)).toBe("access-2");
-			expect(refreshToken.mock.calls).toEqual([[expect.objectContaining({ refresh: "refresh-1" })]]);
+			expect(refreshToken.mock.calls.map(([credential]) => credential.refresh)).toEqual([LOGIN.refresh]);
 			expect(await restarted.keys.get("anthropic")).toBe("sk-broker");
 		} finally {
 			restarted.close();
@@ -128,6 +128,51 @@ describe("logins an auth broker stores but does not serve", () => {
 		expect(await readAgentDb(UNSERVED)).toEqual([
 			expect.objectContaining({ type: "oauth", access: "access-2", refresh: "refresh-2", email: "me@x.io" }),
 		]);
+	});
+
+	test("parallel clients keep a local login when the first client spends its refresh token", async () => {
+		const spent = Promise.withResolvers<void>();
+		const finishExchange = Promise.withResolvers<void>();
+		let exchanged = false;
+		registerUnserved(-60_000, {
+			async refreshToken(current) {
+				if (exchanged) throw new Error("HTTP 400 invalid_grant");
+				exchanged = true;
+				spent.resolve();
+				await finishExchange.promise;
+				return { ...current, access: "access-2", refresh: "refresh-2", expires: Date.now() + 3_600_000 };
+			},
+		});
+		stopServing();
+		const leader = await openClient();
+		await leader.oauth.login(UNSERVED, loginCallbacks);
+		const peerDb = await openAgentDb();
+		const peer = await openClient(peerDb);
+		// Hold the rotated token until the second client is waiting on the same row.
+		const contended = Promise.withResolvers<void>();
+		const acquire = peerDb.tryAcquireCredentialRefreshLease.bind(peerDb);
+		vi.spyOn(peerDb, "tryAcquireCredentialRefreshLease").mockImplementation((id, owner, expiresAtMs) => {
+			const acquired = acquire(id, owner, expiresAtMs);
+			if (!acquired) contended.resolve();
+			return acquired;
+		});
+		try {
+			const first = leader.keys.get(UNSERVED);
+			await Promise.race([spent.promise, first]);
+			const second = peer.keys.get(UNSERVED);
+			try {
+				await Promise.race([contended.promise, second]);
+			} finally {
+				finishExchange.resolve();
+			}
+			expect(await Promise.all([first, second])).toEqual(["access-2", "access-2"]);
+			expect(await readAgentDb(UNSERVED)).toEqual([
+				expect.objectContaining({ access: "access-2", refresh: "refresh-2" }),
+			]);
+		} finally {
+			leader.close();
+			peer.close();
+		}
 	});
 
 	test("a full snapshot hides broker rows for empty local routes and adopts a peer's next route", async () => {
@@ -158,8 +203,10 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	});
 
-	test("logging out of the last local login sends the next login back to the broker", async () => {
-		registerUnserved(3_600_000);
+	test("logging out of the last local login sends the next login and refresh back to the broker", async () => {
+		registerUnserved(-60_000, {
+			refreshToken: async current => ({ ...current, access: "broker-access", expires: Date.now() + 3_600_000 }),
+		});
 		const serving = stopServing();
 		const client = await openClient();
 		try {
@@ -169,7 +216,10 @@ describe("logins an auth broker stores but does not serve", () => {
 			// The broker serves the provider again (e.g. it was upgraded).
 			serving.mockRestore();
 			await client.oauth.login(UNSERVED, loginCallbacks);
-			expect(client.credentials.list(UNSERVED)).toHaveLength(1);
+			expect(await client.keys.get(UNSERVED)).toBe("broker-access");
+			expect(brokerStorage.credentials.list(UNSERVED).map(row => row.credential)).toEqual([
+				expect.objectContaining({ access: "broker-access" }),
+			]);
 		} finally {
 			client.close();
 		}

@@ -485,6 +485,7 @@ impl PiHost {
 					// from waiter threads.
 					exits: Exits::Thread,
 					umask: None,
+					warm_python: sessions == Sessions::Detach,
 				}),
 				streams:  StdStreams::default(),
 				observer: None,

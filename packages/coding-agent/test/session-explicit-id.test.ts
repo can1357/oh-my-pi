@@ -39,7 +39,7 @@ let sessionDir: string;
 const opened: SessionManager[] = [];
 
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-session-explicit-id-");
+	temp = TempDir.createSync("omp-session-explicit-id-");
 	cwd = temp.path();
 	sessionDir = path.join(cwd, "sessions");
 });
@@ -191,7 +191,7 @@ describe("RPC new_session sessionId", () => {
 	const sessions: AgentSession[] = [];
 
 	beforeAll(async () => {
-		shared = TempDir.createSync("@omp-session-explicit-id-shared-");
+		shared = TempDir.createSync("omp-session-explicit-id-shared-");
 		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
 	});

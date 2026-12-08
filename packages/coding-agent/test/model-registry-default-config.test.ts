@@ -71,7 +71,7 @@ function expectWarming(model: Model): void {
 }
 
 describe("ModelRegistry default custom models config", () => {
-	const fx = useRegistryFixture("@model-registry-default-config-");
+	const fx = useRegistryFixture("model-registry-default-config-");
 	beforeEach(() => {
 		setAgentDir(fx.dir.path());
 	});

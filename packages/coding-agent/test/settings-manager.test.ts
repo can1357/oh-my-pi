@@ -314,7 +314,7 @@ describe("Settings", () => {
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
 		// TempDir retries on EBUSY from SQLite handle release delays on Windows.
-		tempDir = TempDir.createSync("@pi-settings-test-");
+		tempDir = TempDir.createSync("pi-settings-test-");
 		agentDir = tempDir.join("agent");
 		projectDir = tempDir.join("project");
 		fs.mkdirSync(agentDir, { recursive: true });

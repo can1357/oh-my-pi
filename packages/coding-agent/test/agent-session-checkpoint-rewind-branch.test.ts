@@ -137,7 +137,7 @@ async function createHarness(
 	tools: AgentTool[] = directTools,
 	onAgentEnd?: (willContinue: boolean | undefined) => void,
 ) {
-	const tempDir = TempDir.createSync("@pi-checkpoint-rewind-branch-");
+	const tempDir = TempDir.createSync("pi-checkpoint-rewind-branch-");
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("mock", "test-key");
 	cleanups.push(() => {

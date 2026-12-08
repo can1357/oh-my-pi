@@ -2386,7 +2386,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw waitResult.error;
 			}
-			if (waitResult.kind === "aborted") {
+			// A detaching interrupt (`detachTools`) asks a backgroundable command to keep
+			// running: the detach and the hard abort land in the same tick, so the wait can
+			// still report the abort. The request decides, not which signal won the race.
+			const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
+			if (waitResult.kind === "aborted" && !detachRequested) {
 				autoBgManager.cancel(job.jobId);
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
@@ -2397,7 +2401,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.
 			const reason =
-				waitResult.kind === "steer"
+				waitResult.kind === "steer" || detachRequested
 					? "incoming message"
 					: waitResult.kind === "approval"
 						? "awaiting approval"

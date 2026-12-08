@@ -36,7 +36,7 @@ let relay: RelayServer | undefined;
 const sockets: WebSocket[] = [];
 
 beforeEach(async () => {
-	home = await TempDir.create("@omp-relay-installs-");
+	home = await TempDir.create("omp-relay-installs-");
 	registryFile = home.join("state", "installs.json");
 });
 
