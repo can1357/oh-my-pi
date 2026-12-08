@@ -552,7 +552,10 @@ export function withProbedThinking<TApi extends Api>(
 		// encodings here would test the ON shape under each dialect instead — and a
 		// dialect that happens to look silent can be mis-learned as an off switch,
 		// then reshape later effort requests (#22021).
-		if (thinking.requiresEffort && !thinking.suppressWhenOff) return run(model, context, options);
+		if (thinking.requiresEffort && !thinking.suppressWhenOff) {
+			const cached = readThinkingCapability(model, dbPath);
+			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
+		}
 		return dispatchLearned(
 			async () => applyThinkingCapability(model, await learnDisable(model, options, run)),
 			context,
