@@ -47,8 +47,7 @@ impl GitRepo {
 		if self.is_reftable() {
 			// Pin the `a/`/`b/` headers callers parse against `diff.noprefix` and
 			// friends.
-			let mut args = vec![
-				"diff".to_owned(),
+			let mut flags = vec![
 				"--no-ext-diff".to_owned(),
 				"--no-textconv".to_owned(),
 				"--no-color".to_owned(),
@@ -56,24 +55,12 @@ impl GitRepo {
 				"--dst-prefix=b/".to_owned(),
 			];
 			if options.binary {
-				args.push("--binary".to_owned());
+				flags.push("--binary".to_owned());
 			}
 			if let Some(context) = options.context {
-				args.push(format!("--unified={context}"));
+				flags.push(format!("--unified={context}"));
 			}
-			if let Some(base) = &options.base {
-				args.push("--end-of-options".to_owned());
-				args.push(base.clone());
-				if let Some(head) = &options.head {
-					args.push(head.clone());
-				}
-			} else if options.cached {
-				args.push("--cached".to_owned());
-			}
-			// Always end the revisions, so a branch named like a path is not
-			// ambiguous.
-			args.push("--".to_owned());
-			args.extend(options.files.iter().map(|file| literal_pathspec(file)));
+			let args = cli_diff_args(options, flags);
 			let limit = options.max_bytes.unwrap_or(cli::OUTPUT_LIMIT_BYTES);
 			let output = cli::run_sync_capped(self.root(), &args, cli::COMMAND_TIMEOUT, limit)?
 				.into_checked(&args)?;
@@ -107,6 +94,23 @@ impl GitRepo {
 
 	/// Return changed paths, using the destination path for renames.
 	pub fn changed_files(&self, options: &DiffOptions) -> Result<Vec<String>> {
+		if self.is_reftable() {
+			let args = cli_diff_args(options, vec!["--name-only".to_owned(), "-z".to_owned()]);
+			let output =
+				cli::run_sync(self.root(), &args, cli::COMMAND_TIMEOUT)?.into_checked(&args)?;
+			if cli::is_truncated(&output.stdout) {
+				return Err(Error::OutputTooLarge {
+					operation: "changedFiles",
+					limit:     cli::OUTPUT_LIMIT_BYTES,
+				});
+			}
+			return Ok(output
+				.stdout
+				.split('\0')
+				.filter(|path| !path.is_empty())
+				.map(str::to_owned)
+				.collect());
+		}
 		let repo = self.gix()?;
 		Ok(collect_changes(&repo, options)?
 			.into_iter()
@@ -179,7 +183,7 @@ impl GitRepo {
 	/// Render a same-path patch between blobs already stored in the object
 	/// database.
 	pub fn diff_blobs(&self, change: &BlobChange, binary: bool) -> Result<String> {
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		if change.old_id.is_none() && change.new_id.is_none() {
 			return Ok(String::new());
 		}
@@ -289,6 +293,26 @@ impl GitRepo {
 		}
 		Ok(ShowResult { bytes, truncated })
 	}
+}
+
+/// `git diff` argv for the comparison `options` selects: `flags`, then the
+/// revisions (or `--cached`), then `options.files` as literal pathspecs.
+fn cli_diff_args(options: &DiffOptions, flags: Vec<String>) -> Vec<String> {
+	let mut args = vec!["diff".to_owned()];
+	args.extend(flags);
+	if let Some(base) = &options.base {
+		args.push("--end-of-options".to_owned());
+		args.push(base.clone());
+		if let Some(head) = &options.head {
+			args.push(head.clone());
+		}
+	} else if options.cached {
+		args.push("--cached".to_owned());
+	}
+	// Always end the revisions, so a branch named like a path is not ambiguous.
+	args.push("--".to_owned());
+	args.extend(options.files.iter().map(|file| literal_pathspec(file)));
+	args
 }
 
 fn parse_blob_id(id: Option<&str>) -> Result<Option<gix::ObjectId>> {

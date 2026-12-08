@@ -113,7 +113,7 @@ impl GitRepo {
 			return Ok(());
 		}
 		let patches = parse_patch(patch_text).map_err(ApplyFailure::into_error)?;
-		let repo = self.gix()?;
+		let repo = self.gix_objects()?;
 		if options.cached {
 			// Locked before the read: another git process writing the index in
 			// between would otherwise have its entries overwritten by this map.
@@ -136,7 +136,7 @@ impl GitRepo {
 		let Ok(patches) = parse_patch(patch_text) else {
 			return Ok(false);
 		};
-		let repo = self.gix()?.with_object_memory();
+		let repo = self.gix_objects()?.with_object_memory();
 		let mut state = if options.cached {
 			index_map_at(&repo, options.index_path.as_deref())?
 		} else {
