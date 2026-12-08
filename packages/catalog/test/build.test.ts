@@ -393,9 +393,9 @@ describe("resolved compat detection", () => {
 		// Fireworks "Fast" variants route through the router namespace (like Fire Pass).
 		[chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast" }), { wireModelIdMode: "firepass" }],
 		[chatSpec(hosts.openrouter), { wireModelIdMode: "openrouter", ...thinkingHealer }],
-		// DeepSeek special tokens leak raw only from NVIDIA and DeepSeek hosts.
-		[chatSpec({ ...hosts.nvidia, id: "deepseek-ai/deepseek-v3.1" }), { stripDeepseekSpecialTokens: true }],
-		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), { stripDeepseekSpecialTokens: true }],
+		// No host strips chat-template-looking text; model output reaches the user verbatim.
+		[chatSpec({ ...hosts.nvidia, id: "deepseek-ai/deepseek-v3.1" }), { stripDeepseekSpecialTokens: false }],
+		[chatSpec({ provider: "deepseek", id: "deepseek-chat" }), { stripDeepseekSpecialTokens: false }],
 		[chatSpec({ ...hosts.openrouter, id: "deepseek/deepseek-v3.1" }), { stripDeepseekSpecialTokens: false }],
 		[chatSpec({ ...hosts.nvidia, id: "meta/llama-3.1" }), { stripDeepseekSpecialTokens: false }],
 		// DeepSeek V4.1 Flash is image-text-to-text although its id carries no `vision` token.
