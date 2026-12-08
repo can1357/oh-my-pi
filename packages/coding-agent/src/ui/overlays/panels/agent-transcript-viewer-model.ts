@@ -32,6 +32,7 @@ import { jobFrameResult, type JobResultData, jobResultOf } from "../../../sessio
 import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { sendOperatorMessage } from "../../../registry/agent-chat";
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
@@ -680,9 +681,8 @@ export class AgentTranscriptViewerModel {
 		if (!lifecycle) return;
 		void (async () => {
 			try {
-				// Revives a parked agent; steers a live one mid-turn.
-				const session = await lifecycle().ensureLive(id);
-				await session.prompt(text, { streamingBehavior: "steer" });
+				// Revives a parked agent; steers a live one mid-turn; an extension's agent gets it through its receiver.
+				await sendOperatorMessage(id, text, { lifecycle: lifecycle() });
 			} catch (error) {
 				this.notice = error instanceof Error ? error.message : String(error);
 			}

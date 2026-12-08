@@ -37,7 +37,15 @@ interface PersistedAgentMetadata {
 	history?: AgentHistorySummary;
 	/** True when the file is only a SessionManager header (no session_init, no messages). */
 	incomplete?: boolean;
+	/** The transcript of an agent an extension ran elsewhere (`ctx.startAgent`): see {@link EXTENSION_AGENT_ENTRY}. */
+	ranElsewhere?: boolean;
 }
+
+/**
+ * Custom entry type `ctx.startAgent` writes first into the transcript it keeps, so a scan after a restart knows the
+ * agent ran elsewhere (no local session to focus or revive) rather than guessing from a missing `session_init`.
+ */
+export const EXTENSION_AGENT_ENTRY = "extension-agent";
 
 interface PersistedTranscript {
 	id: string;
@@ -357,6 +365,7 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
+	let ranElsewhere = false;
 	try {
 		await visitEntriesFromFileStream(
 			sessionFile,
@@ -378,6 +387,10 @@ async function readPersistedAgentMetadata(
 				}
 				if (record.type === "message" || record.type === "custom_message") {
 					hasConversation = true;
+					return;
+				}
+				if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
+					ranElsewhere = true;
 					return;
 				}
 				if (record.type !== "session_init") return;
@@ -420,6 +433,7 @@ async function readPersistedAgentMetadata(
 		createdAt: createdAt ?? file?.birthtimeMs,
 		lastActivity: file?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
+		ranElsewhere,
 		history: {
 			...history,
 			...(hasOutput ? { outputPath } : {}),
@@ -670,6 +684,7 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
+					...(metadata.ranElsewhere ? { runsElsewhere: true as const } : {}),
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
 				if (vacated && registry.registerIfAvailable(input, null)) {

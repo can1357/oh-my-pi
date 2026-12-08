@@ -80,6 +80,9 @@ export class SessionFocusController {
 	async focusAgent(id: string): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
 		if (id === MAIN_AGENT_ID) return this.unfocus();
+		if (this.registry.get(id)?.runsElsewhere) {
+			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
+		}
 		return this.#focus(id, ++this.#focusRequestSeq);
 	}
 

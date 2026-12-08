@@ -47,6 +47,7 @@ describe("ExtensionContext async job access", () => {
 		expect(ctx.getAsyncJobSnapshot()).toBeNull();
 		expect(ctx.cancelAsyncJob("job-1")).toBe(false);
 		expect(ctx.startAsyncJob).toBeUndefined();
+		expect(ctx.startAgent).toBeUndefined();
 	});
 
 	it("cancels through the owning session", () => {
