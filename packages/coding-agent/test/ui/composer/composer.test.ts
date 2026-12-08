@@ -3,12 +3,13 @@
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
 import { describe, expect, test } from "bun:test";
-import { createRoot, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, signal, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	type AutocompleteItem,
@@ -641,5 +642,612 @@ describe("push-to-talk mic glyph", () => {
 		expect(cursor()).toBeUndefined();
 		composer.setCaretGlyph(undefined);
 		expect(cursor()).toBeDefined();
+	});
+});
+
+describe("composer mouse click and wheel", () => {
+	test.each(["band", "box", "claude", "pi", "borderless", "rule", "field", "rail"] as const)(
+		"clicking inside a multiline %s composer places the caret at the exact cell and clears transcript selection",
+		shape => {
+			const copied: string[] = [];
+			const composer = createRoot(() => new Composer({ text: "hello world\n中文ab", shape }));
+			const term = createTestTerminal(
+				() => ({
+					main: new UiNode("rows", { lines: ["transcript line"] }),
+					dock: composer.node,
+				}),
+				{
+					columns: 30,
+					rows: 10,
+					theme: loadThemeSync("dark"),
+					screen: () => "fullscreen",
+					copySelection: text => copied.push(text),
+					copyOnSelect: () => false,
+				},
+			);
+			try {
+				term.focus(composer.field);
+				term.render();
+				// Create a transcript selection first to verify clicking the composer clears it.
+				term.mouse({ action: "press", button: "left", row: 0, col: 0, mods: [] });
+				term.mouse({ action: "release", button: "left", row: 0, col: 5, mods: [] });
+				expect(term.backend.copySelection()).toBe(true);
+				// Locate where the two editor rows actually drew on screen.
+				const screen = term.screen();
+				const row0 = screen.findIndex(line => line.includes("hello world"));
+				const row1 = screen.findIndex(line => line.includes("中文ab"));
+				expect(row0).toBeGreaterThan(-1);
+				expect(row1).toBe(row0 + 1);
+				const helloCol = screen[row0]!.indexOf("hello world");
+				// Click on 'w' in "hello world".
+				term.mouse({ action: "press", button: "left", row: row0, col: helloCol + 6, mods: [] });
+				term.mouse({ action: "release", button: "left", row: row0, col: helloCol + 6, mods: [] });
+				expect(composer.cursor()).toBe(6);
+				expect(term.cursor()).toEqual({ row: row0, col: helloCol + 6 });
+				expect(term.backend.copySelection()).toBe(false);
+				// Click on 'a' after two 2-cell CJK characters "中文".
+				term.mouse({ action: "press", button: "left", row: row1, col: helloCol + 4, mods: [] });
+				term.mouse({ action: "release", button: "left", row: row1, col: helloCol + 4, mods: [] });
+				expect(composer.cursor()).toBe("hello world\n中文".length);
+			} finally {
+				term.dispose();
+			}
+		},
+	);
+
+	test.each(["box", "field", "rail"] as const)(
+		"clicking inside a %s composer with imeSafeCursor enabled maps exact cells",
+		shape => {
+			const composer = createRoot(
+				() => new Composer({ text: "first line\nsecond line", shape, caret: "terminal", imeSafeCursor: true }),
+			);
+			const term = createTestTerminal(() => ({ dock: composer.node }), {
+				columns: 30,
+				rows: 8,
+				theme: loadThemeSync("dark"),
+			});
+			try {
+				term.focus(composer.field);
+				term.render();
+				const screen = term.screen();
+				const row0 = screen.findIndex(line => line.includes("first line"));
+				const row1 = screen.findIndex(line => line.includes("second line"));
+				const col0 = screen[row0]!.indexOf("first line");
+				term.mouse({ action: "press", button: "left", row: row0, col: col0 + 6, mods: [] });
+				term.mouse({ action: "release", button: "left", row: row0, col: col0 + 6, mods: [] });
+				expect(composer.cursor()).toBe(6);
+				term.mouse({ action: "press", button: "left", row: row1, col: col0 + 7, mods: [] });
+				term.mouse({ action: "release", button: "left", row: row1, col: col0 + 7, mods: [] });
+				expect(composer.cursor()).toBe("first line\nsecond ".length);
+				if (shape === "box") {
+					// Detached bottom border row under `box` does not register as an editor hit.
+					const before = composer.cursor();
+					term.mouse({ action: "press", button: "left", row: row1 + 1, col: col0, mods: [] });
+					expect(composer.cursor()).toBe(before);
+				}
+			} finally {
+				term.dispose();
+			}
+		},
+	);
+
+	test("atomic paste chip snaps on click, selects whole on double-click, clears zero-width anchor on drag-back, and ignores faint clicks", () => {
+		const copied: string[] = [];
+		const composer = createRoot(() => new Composer({ shape: "box" }));
+		const term = createTestTerminal(() => ({ dock: composer.node }), {
+			columns: 50,
+			rows: 6,
+			theme: loadThemeSync("dark"),
+			copySelection: text => copied.push(text),
+		});
+		try {
+			term.focus(composer.field);
+			term.type("see ");
+			sendPaste(composer.node, composer.field, lines(12));
+			term.type(" end");
+			term.render();
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes(PASTE_LABEL));
+			const chipCol = screen[row]!.indexOf(PASTE_LABEL);
+			// Single-click inside the paste chip snaps to a chip boundary.
+			term.mouse({ action: "press", button: "left", row, col: chipCol + 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row, col: chipCol + 4, mods: [] });
+			expect(composer.cursor()).toBe(4);
+			// Double-clicking inside the paste chip selects and copies the complete chip, never a partial slice.
+			term.mouse({ action: "press", button: "left", row, col: chipCol + 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row, col: chipCol + 4, mods: [] });
+			expect(copied).toEqual([PASTE_LABEL]);
+			// Dragging from before the chip past it and back to its start clears the zero-width anchor
+			// so nothing copies and Right arrow is unblocked.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row, col: chipCol, mods: [] });
+			term.mouse({ action: "drag", button: "left", row, col: chipCol + 6, mods: [] });
+			term.mouse({ action: "drag", button: "left", row, col: chipCol, mods: [] });
+			term.mouse({ action: "release", button: "left", row, col: chipCol, mods: [] });
+			expect(composer.cursor()).toBe(4);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+			expect(copied).toEqual([PASTE_LABEL]);
+			// Faint composer (ask holds keys) does not register clicks, and turning faint mid-drag cancels capture.
+			term.mouse({ action: "press", button: "left", row, col: chipCol - 4, mods: [] });
+			term.mouse({ action: "drag", button: "left", row, col: chipCol - 2, mods: [] });
+			composer.setFaint(true);
+			term.render();
+			term.mouse({ action: "drag", button: "left", row, col: chipCol - 1, mods: [] });
+			term.mouse({ action: "release", button: "left", row, col: chipCol - 1, mods: [] });
+			expect(composer.cursor()).toBe(2);
+			expect(copied).toEqual([PASTE_LABEL]);
+			term.mouse({ action: "press", button: "left", row, col: chipCol - 3, mods: [] });
+			expect(composer.cursor()).toBe(2);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("fullscreen wheel scrolls an overflowing composer independently of the transcript and falls through when short", () => {
+		const longDraft = Array.from({ length: 10 }, (_, i) => `draft-${i}`).join("\n");
+		const transcript = Array.from({ length: 20 }, (_, i) => `msg-${i}`);
+		const composer = createRoot(() => new Composer({ text: longDraft, shape: "band" }));
+		composer.setMaxLines(3);
+		const term = createTestTerminal(
+			() => ({
+				main: new UiNode("rows", { lines: transcript }),
+				dock: composer.node,
+			}),
+			{
+				columns: 30,
+				rows: 10,
+				theme: loadThemeSync("dark"),
+				screen: () => "fullscreen",
+			},
+		);
+		try {
+			term.focus(composer.field);
+			term.render();
+			const editorRow = term.screen().findIndex(line => line.includes("draft-9"));
+			expect(editorRow).toBeGreaterThan(-1);
+			// Overflowing composer consumes wheel-up; transcript stays pinned to tail.
+			term.mouse({ action: "press", button: "wheel-up", row: editorRow, col: 5, mods: [] });
+			expect(term.backend.following).toBe(true);
+			expect(term.screen().some(line => line.includes("draft-5"))).toBe(true);
+			// Short draft does not overflow; wheel-up over composer scrolls the fullscreen transcript.
+			composer.setText("short");
+			term.render();
+			const shortRow = term.screen().findIndex(line => line.includes("short"));
+			term.mouse({ action: "press", button: "wheel-up", row: shortRow, col: 5, mods: [] });
+			expect(term.backend.following).toBe(false);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("non-contiguous custom shape wrapped in a container col resolves clicks, vertical drags, and edge auto-scroll accurately", () => {
+		const remove = registerComposerShape({
+			id: "test-spaced-rows",
+			sideBorders: false,
+			paddingX: 0,
+			sideWidth: () => 2,
+			row: ({ text, pad }) => ({ rows: ["---", `> ${text}${pad}`], textRow: 1 }),
+		});
+		const copied: string[] = [];
+		const draft = "row0\nrow1\nrow2\nrow3\nrow4";
+		const composer = createRoot(() => new Composer({ text: draft, shape: "test-spaced-rows" }));
+		composer.setMaxLines(2);
+		// Wrap composer.node in <col> just like InteractiveFrame.#mountDock (causes offsetBlock to shallow-copy hits).
+		const wrapped = createRoot(() => new UiNode("col", { children: [composer.node] }, "composer"));
+		const term = createTestTerminal(
+			() => ({
+				main: new UiNode("rows", { lines: ["transcript"] }),
+				dock: wrapped,
+			}),
+			{
+				columns: 20,
+				rows: 8,
+				theme: loadThemeSync("dark"),
+				screen: () => "fullscreen",
+				copySelection: text => copied.push(text),
+			},
+		);
+		try {
+			term.focus(composer.field);
+			term.render();
+			const screen = term.screen();
+			const firstRow = screen.findIndex(line => line.includes("row3"));
+			const secondRow = screen.findIndex(line => line.includes("row4"));
+			expect(secondRow - firstRow).toBe(2);
+			// Clicking row 0 ("row3") and row 1 ("row4") inside <col> resolves each row accurately.
+			term.mouse({ action: "press", button: "left", row: firstRow, col: 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row: firstRow, col: 4, mods: [] });
+			expect(composer.cursor()).toBe(draft.indexOf("row3") + 2);
+			term.mouse({ action: "press", button: "left", row: secondRow, col: 5, mods: [] });
+			term.mouse({ action: "release", button: "left", row: secondRow, col: 5, mods: [] });
+			expect(composer.cursor()).toBe(draft.indexOf("row4") + 3);
+			// Straight-vertical drag at the same column from row 0 to row 1 selects across rows.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row: firstRow, col: 4, mods: [] });
+			// Dragging onto the interior separator row between row 0 and row 1 does not trigger false auto-scroll.
+			term.mouse({ action: "drag", button: "left", row: firstRow + 1, col: 4, mods: [] });
+			expect(term.screen()[firstRow]).toContain("row3");
+			term.mouse({ action: "drag", button: "left", row: secondRow, col: 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row: secondRow, col: 4, mods: [] });
+			expect(copied.at(-1)).toBe("w3\nro");
+			// Dragging above the top visible row auto-scrolls up through row2 -> row1 -> row0 and clamps to start.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row: secondRow, col: 5, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: firstRow - 1, col: 5, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: firstRow - 1, col: 5, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: firstRow - 1, col: 5, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: firstRow - 1, col: 5, mods: [] });
+			term.mouse({ action: "release", button: "left", row: firstRow - 1, col: 5, mods: [] });
+			expect(term.screen().some(line => line.includes("row0"))).toBe(true);
+			expect(composer.cursor()).toBe(0);
+			// Dragging below the bottom visible row auto-scrolls down toward row4 and clamps to end.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row: firstRow, col: 2, mods: [] });
+			for (let i = 0; i < 4; i++) {
+				term.mouse({ action: "drag", button: "left", row: secondRow + 1, col: 2, mods: [] });
+			}
+			term.mouse({ action: "release", button: "left", row: secondRow + 1, col: 2, mods: [] });
+			expect(term.screen().some(line => line.includes("row4"))).toBe(true);
+			expect(composer.cursor()).toBe(draft.length);
+		} finally {
+			term.dispose();
+			remove();
+		}
+	});
+
+	test("drag, double-click, triple-click, and kill/yank wheel-pin clearing work in a boxed composer", () => {
+		const copied: string[] = [];
+		const draft = "hello world\nsecond line";
+		const composer = createRoot(() => new Composer({ text: draft, shape: "box", history: ["older entry"] }));
+		const term = createTestTerminal(
+			() => ({
+				main: new UiNode("rows", { lines: ["transcript"] }),
+				dock: composer.node,
+			}),
+			{
+				columns: 30,
+				rows: 10,
+				theme: loadThemeSync("dark"),
+				screen: () => "fullscreen",
+				copySelection: text => copied.push(text),
+			},
+		);
+		try {
+			term.focus(composer.field);
+			term.render();
+			const screen = term.screen();
+			const row0 = screen.findIndex(line => line.includes("hello world"));
+			const col0 = screen[row0]!.indexOf("hello world");
+			// Drag past left border of the box clamps to col 0 and selects "hello".
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 5, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: row0, col: 0, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: 0, mods: [] });
+			expect(copied).toEqual(["hello"]);
+			// Double-click selects "world"; triple-click selects full first line; typing replaces it.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
+			expect(copied.at(-1)).toBe("world");
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 7, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 7, mods: [] });
+			expect(copied.at(-1)).toBe("hello world");
+			term.type("replaced");
+			expect(composer.text()).toBe("replaced\nsecond line");
+
+			// Wheel pin cleared by Composer Ctrl+W must not revive after Ctrl+Y restores the exact same (text, cursor).
+			const tall = Array.from({ length: 8 }, (_, i) => `line-${i} tail`).join("\n");
+			composer.setText(tall);
+			composer.setMaxLines(3);
+			term.render();
+			const bottomRow = term.screen().findIndex(line => line.includes("line-7"));
+			for (let i = 0; i < 4; i++) {
+				term.mouse({ action: "press", button: "wheel-up", row: bottomRow, col: col0 + 2, mods: [] });
+			}
+			expect(term.screen().some(line => line.includes("line-0"))).toBe(true);
+			term.press("ctrl+w");
+			expect(term.screen().some(line => line.includes("line-7"))).toBe(true);
+			term.press("ctrl+y");
+			expect(composer.text()).toBe(tall);
+			expect(term.screen().some(line => line.includes("line-7"))).toBe(true);
+			expect(term.screen().some(line => line.includes("line-0"))).toBe(false);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("Vim Normal, Visual, and Replace modes preserve modal invariants on click and never revive wheel pin on k/j", () => {
+		const copied: string[] = [];
+		const draft = "hello\n\nline2\nline3\nline4\nline5\nline6\nline7";
+		const composer = createRoot(() => new Composer({ text: draft, shape: "box", vim: true }));
+		composer.setMaxLines(3);
+		const term = createTestTerminal(
+			() => ({
+				main: new UiNode("rows", { lines: ["transcript"] }),
+				dock: composer.node,
+			}),
+			{
+				columns: 30,
+				rows: 10,
+				theme: loadThemeSync("dark"),
+				screen: () => "fullscreen",
+				copySelection: text => copied.push(text),
+			},
+		);
+		try {
+			term.focus(composer.field);
+			term.render();
+			// Enter Vim Normal mode.
+			term.press("escape");
+			expect(composer.vimMode()).toBe("normal");
+			const bottomRow = term.screen().findIndex(line => line.includes("line7"));
+			const col0 = term.screen()[bottomRow]!.indexOf("line7");
+
+			// Clicking past the end of non-empty "line7" in Normal mode clamps to '7' (never past line end).
+			term.mouse({ action: "press", button: "left", row: bottomRow, col: col0 + 12, mods: [] });
+			term.mouse({ action: "release", button: "left", row: bottomRow, col: col0 + 12, mods: [] });
+			expect(composer.cursor()).toBe(draft.length - 1);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+
+			// Wheel up to line 0 ("hello"), then press Vim k and j: viewport returns to caret and never snaps back to top.
+			for (let i = 0; i < 4; i++) {
+				term.mouse({ action: "press", button: "wheel-up", row: bottomRow, col: col0 + 1, mods: [] });
+			}
+			expect(term.screen().some(line => line.includes("hello"))).toBe(true);
+			term.press("k");
+			expect(term.screen().some(line => line.includes("line6"))).toBe(true);
+			term.press("j");
+			expect(composer.cursor()).toBe(draft.length - 1);
+			expect(term.screen().some(line => line.includes("line7"))).toBe(true);
+			expect(term.screen().some(line => line.includes("hello"))).toBe(false);
+
+			// Wheel up again and click on "hello" and blank line in Normal mode, then delete clicked char with `x`.
+			for (let i = 0; i < 4; i++) {
+				term.mouse({ action: "press", button: "wheel-up", row: bottomRow, col: col0 + 1, mods: [] });
+			}
+			const helloRow = term.screen().findIndex(line => line.includes("hello"));
+			// Clicking past "hello" clamps to 'o' (offset 4), clicking blank line lands at offset 6.
+			term.mouse({ action: "press", button: "left", row: helloRow, col: col0 + 10, mods: [] });
+			term.mouse({ action: "release", button: "left", row: helloRow, col: col0 + 10, mods: [] });
+			expect(composer.cursor()).toBe(4);
+			term.mouse({ action: "press", button: "left", row: helloRow + 1, col: col0 + 3, mods: [] });
+			term.mouse({ action: "release", button: "left", row: helloRow + 1, col: col0 + 3, mods: [] });
+			expect(composer.cursor()).toBe(6);
+			// Double-click in Normal mode moves caret without creating a raw fieldSelection or copying.
+			term.mouse({ action: "press", button: "left", row: helloRow, col: col0 + 1, mods: [] });
+			term.mouse({ action: "release", button: "left", row: helloRow, col: col0 + 1, mods: [] });
+			term.mouse({ action: "press", button: "left", row: helloRow, col: col0 + 1, mods: [] });
+			term.mouse({ action: "release", button: "left", row: helloRow, col: col0 + 1, mods: [] });
+			expect(composer.cursor()).toBe(1);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+			expect(copied).toEqual([]);
+			term.press("x");
+			expect(composer.text().startsWith("hllo\n")).toBe(true);
+
+			// Enter Visual mode (`v`), click another char on the same line: Vim selection updates without raw anchor.
+			term.press("v");
+			expect(composer.vimMode()).toBe("visual");
+			term.mouse({ action: "press", button: "left", row: helloRow, col: col0 + 3, mods: [] });
+			term.mouse({ action: "release", button: "left", row: helloRow, col: col0 + 3, mods: [] });
+			expect(composer.cursor()).toBe(3);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+			term.press("d");
+			expect(composer.text().startsWith("h\n")).toBe(true);
+			expect(composer.vimMode()).toBe("normal");
+
+			// Enter Replace mode (`R`), click into line2, and overwrite a character.
+			const line2Row = term.screen().findIndex(line => line.includes("line2"));
+			term.mouse({ action: "press", button: "left", row: line2Row, col: col0, mods: [] });
+			term.mouse({ action: "release", button: "left", row: line2Row, col: col0, mods: [] });
+			term.press("shift+r", { text: "R" });
+			expect(composer.vimMode()).toBe("replace");
+			term.mouse({ action: "press", button: "left", row: line2Row, col: col0 + 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row: line2Row, col: col0 + 4, mods: [] });
+			term.type("9");
+			expect(composer.text()).toContain("line9");
+
+			// Clicking past a line ending in an atomic paste chip in Normal mode snaps to chip.from.
+			term.press("escape");
+			composer.setText("see ");
+			term.press("a");
+			sendPaste(composer.node, composer.field, lines(12));
+			// Drop the trailing provisional space so the line truly ends at the paste chip.
+			term.press("backspace");
+			term.press("escape");
+			expect(composer.vimMode()).toBe("normal");
+			composer.setCursor(0);
+			term.render();
+			const chipRow = term.screen().findIndex(line => line.includes(PASTE_LABEL));
+			term.mouse({ action: "press", button: "left", row: chipRow, col: 25, mods: [] });
+			term.mouse({ action: "release", button: "left", row: chipRow, col: 25, mods: [] });
+			expect(composer.cursor()).toBe(4);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("narrow composers and mid-drag submit/history keys stay safe without leaking drag capture", () => {
+		const copied: string[] = [];
+		const sent: string[] = [];
+		const composer = createRoot(
+			() =>
+				new Composer({
+					text: "submit me",
+					shape: "box",
+					history: ["previous entry"],
+					onSubmit: text => sent.push(text),
+				}),
+		);
+		const term = createTestTerminal(() => ({ dock: composer.node }), {
+			columns: 24,
+			rows: 6,
+			theme: loadThemeSync("dark"),
+			copySelection: text => copied.push(text),
+		});
+		try {
+			term.focus(composer.field);
+			term.render();
+			const row0 = term.screen().findIndex(line => line.includes("submit me"));
+			const col0 = term.screen()[row0]!.indexOf("submit me");
+			// Pressing Enter mid-drag submits and cancels capture so release never selects from the cleared draft.
+			term.mouse({ action: "press", button: "left", row: row0, col: col0, mods: [] });
+			term.mouse({ action: "drag", button: "left", row: row0, col: col0 + 4, mods: [] });
+			term.press("enter");
+			expect(sent).toEqual(["submit me"]);
+			expect(composer.text()).toBe("");
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 4, mods: [] });
+			expect(copied).toEqual([]);
+
+			// Pressing Up mid-drag on an empty draft recalls history and cancels capture cleanly.
+			const emptyRow = term.screen().findIndex(line => line.includes("╰"));
+			term.mouse({ action: "press", button: "left", row: emptyRow, col: col0, mods: [] });
+			term.press("up");
+			expect(composer.text()).toBe("submit me");
+			term.mouse({ action: "release", button: "left", row: emptyRow, col: col0 + 6, mods: [] });
+			expect(copied).toEqual([]);
+
+			// Narrow terminal (columns=4) renders and ignores out-of-bounds clicks safely.
+			composer.setText("abcd");
+			term.resize(4, 4);
+			term.mouse({ action: "press", button: "left", row: 1, col: 3, mods: [] });
+			term.mouse({ action: "release", button: "left", row: 1, col: 3, mods: [] });
+			expect(composer.cursor()).toBeGreaterThanOrEqual(0);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("column-by-column drag across an atomic paste chip stays monotonic in both directions", () => {
+		const copied: string[] = [];
+		const composer = createRoot(() => new Composer({ shape: "box" }));
+		const term = createTestTerminal(() => ({ dock: composer.node }), {
+			columns: 50,
+			rows: 6,
+			theme: loadThemeSync("dark"),
+			copySelection: text => copied.push(text),
+		});
+		try {
+			term.focus(composer.field);
+			term.type("see ");
+			sendPaste(composer.node, composer.field, lines(12));
+			term.type("end");
+			term.render();
+			const draft = composer.text();
+			const chipFrom = draft.indexOf(PASTE_LABEL);
+			const chipTo = chipFrom + PASTE_LABEL.length;
+			const chipWidth = visibleWidth(PASTE_LABEL);
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes(PASTE_LABEL));
+			const startCol = screen[row]!.indexOf("see ");
+			const chipCol = screen[row]!.indexOf(PASTE_LABEL);
+			const endCol = chipCol + chipWidth + (draft.length - chipTo);
+
+			// Drag rightward column-by-column from before "see " across the entire chip to the end.
+			term.mouse({ action: "press", button: "left", row, col: startCol, mods: [] });
+			const rightCursors: number[] = [];
+			for (let col = startCol + 1; col <= endCol; col++) {
+				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
+				rightCursors.push(composer.cursor());
+			}
+			term.mouse({ action: "release", button: "left", row, col: endCol, mods: [] });
+			for (let i = 1; i < rightCursors.length; i++) {
+				expect(rightCursors[i]!).toBeGreaterThanOrEqual(rightCursors[i - 1]!);
+			}
+			// Every column strictly inside the chip snaps to chipTo without parity oscillation.
+			for (let col = chipCol + 2; col < chipCol + chipWidth; col++) {
+				expect(rightCursors[col - startCol - 1]).toBe(chipTo);
+			}
+			expect(copied.at(-1)).toBe(draft);
+
+			// Drag leftward column-by-column from the end back across the entire chip to startCol.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row, col: endCol, mods: [] });
+			const leftCursors: number[] = [];
+			for (let col = endCol - 1; col >= startCol; col--) {
+				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
+				leftCursors.push(composer.cursor());
+			}
+			term.mouse({ action: "release", button: "left", row, col: startCol, mods: [] });
+			for (let i = 1; i < leftCursors.length; i++) {
+				expect(leftCursors[i]!).toBeLessThanOrEqual(leftCursors[i - 1]!);
+			}
+			// Every column strictly inside the chip snaps to chipFrom without parity oscillation.
+			for (let col = chipCol + chipWidth - 1; col >= chipCol + 2; col--) {
+				expect(leftCursors[endCol - 1 - col]).toBe(chipFrom);
+			}
+			expect(copied.at(-1)).toBe(draft);
+
+			// Stopping mid-chip on either direction copies the whole chip rather than an alternating slice.
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row, col: startCol, mods: [] });
+			for (let col = startCol + 1; col <= chipCol + 3; col++) {
+				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
+			}
+			term.mouse({ action: "release", button: "left", row, col: chipCol + 3, mods: [] });
+			expect(copied.at(-1)).toBe(`see ${PASTE_LABEL}`);
+
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row, col: endCol, mods: [] });
+			for (let col = endCol - 1; col >= chipCol + 3; col--) {
+				term.mouse({ action: "drag", button: "left", row, col, mods: [] });
+			}
+			term.mouse({ action: "release", button: "left", row, col: chipCol + 3, mods: [] });
+			expect(copied.at(-1)).toBe(draft.slice(chipFrom));
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("single-click within 500ms after Composer-consumed Ctrl+W or history recall does not trigger double-click", () => {
+		const copied: string[] = [];
+		const composer = createRoot(
+			() => new Composer({ text: "first draft", shape: "box", history: ["older entry", "newer entry"] }),
+		);
+		const term = createTestTerminal(() => ({ dock: composer.node }), {
+			columns: 30,
+			rows: 6,
+			theme: loadThemeSync("dark"),
+			copySelection: text => copied.push(text),
+		});
+		try {
+			term.focus(composer.field);
+			term.render();
+			const row0 = term.screen().findIndex(line => line.includes("first draft"));
+			const col0 = term.screen()[row0]!.indexOf("first draft");
+
+			// 1. Click col 2 -> Ctrl+W (consumed by Composer.#onKey) -> click same cell within 500ms.
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 2, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 2, mods: [] });
+			expect(composer.cursor()).toBe(2);
+			term.press("ctrl+w");
+			expect(composer.text()).toBe("rst draft");
+			term.tick(100);
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 2, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 2, mods: [] });
+			expect(composer.cursor()).toBe(2);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+			expect(copied).toEqual([]);
+
+			// 2. Recall history with Up -> click col 2 -> recall older history with Up -> click same cell within 500ms.
+			composer.setText("");
+			term.render();
+			term.press("up");
+			expect(composer.text()).toBe("newer entry");
+			term.tick(600);
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 2, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 2, mods: [] });
+			expect(composer.cursor()).toBe(2);
+			term.press("up");
+			expect(composer.text()).toBe("older entry");
+			term.tick(100);
+			term.mouse({ action: "press", button: "left", row: row0, col: col0 + 2, mods: [] });
+			term.mouse({ action: "release", button: "left", row: row0, col: col0 + 2, mods: [] });
+			expect(composer.cursor()).toBe(2);
+			expect(composer.field.fieldSelection?.anchor).toBeNull();
+			expect(copied).toEqual([]);
+		} finally {
+			term.dispose();
+		}
 	});
 });
