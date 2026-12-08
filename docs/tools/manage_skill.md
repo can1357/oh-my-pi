@@ -24,6 +24,7 @@
 | `name`        | `string`                           |           Yes | Managed skill name; trimmed and lowercased before path resolution, then validated against `[a-z0-9][a-z0-9-]{0,63}`. |
 | `description` | `string`                           | Create/update | One-line description used for skill discovery.                                                                       |
 | `body`        | `string`                           | Create/update | Markdown body for `SKILL.md`; do not include frontmatter.                                                            |
+| `distinct`    | `boolean`                          |            No | Create only: `true` skips the similar-skill check after the agent reviewed the listed skills.                         |
 
 ## Outputs
 
@@ -32,6 +33,7 @@
 - `update`: `content[0].text = "Updated managed skill \"<name>\" (managed-skills/<name>/SKILL.md)."`, `details = { action: "update", name }`
 - Result names echo the supplied `name`; create/update paths use its normalized on-disk spelling.
 - Authored-skill shadowing on create returns `isError: true` with `details = { action: "create", name, shadowed: true }`.
+- A create held back by the similar-skill check returns `isError: true` with `details = { name, similar: [<names>] }` and lists each similar skill with its description.
 
 ## Flow
 
@@ -39,8 +41,9 @@
 2. Schema validation requires both `description` and `body` for `create` / `update`; `delete` needs only `name`.
 3. `delete` calls `deleteManagedSkill(name)`, then refreshes active skills when the callback exists.
 4. `create` normalizes the name and checks whether an active authored skill already owns it; if yes, it returns an error result without writing.
-5. `create` / `update` call `writeManagedSkill(...)`, which normalizes/validates the name, sanitizes generated frontmatter, stamps provenance (see Notes), serializes same-name in-process writes, and writes `SKILL.md` under the managed-skills root.
-6. After a successful create/update, the tool refreshes active skills when the callback exists, so an interactive session can discover the change immediately.
+5. Unless `distinct: true`, `create` scores the name and description against every managed skill (diacritic-folded word overlap, `autolearn.similarSkillThreshold`, default `0.2`) and returns the up-to-5 best matches as an error result without writing.
+6. `create` / `update` call `writeManagedSkill(...)`, which normalizes/validates the name, sanitizes generated frontmatter, stamps provenance (see Notes), serializes same-name in-process writes, and writes `SKILL.md` under the managed-skills root.
+7. After a successful create/update, the tool refreshes active skills when the callback exists, so an interactive session can discover the change immediately.
    A refresh failure propagates after the filesystem mutation; it does not roll the skill back.
 
 ## Modes / Variants
@@ -83,5 +86,5 @@
 - Managed skills are generated under `<agent-dir>/managed-skills` and never edit authored skills.
 - Do not include YAML frontmatter in `body`; `writeManagedSkill(...)` generates normalized `name` and sanitized `description` frontmatter plus provenance.
 - Provenance frontmatter (`x-omp-provenance`, never rendered into the system prompt): `generator` (`manage_skill` or `learn`, the last writer), `created` (absent for skills written before provenance existed), `updated`, and `sessions` / `projects` — the contributing session ids and working directories, oldest first; a repeat contributor moves to the end. `update` carries the stored block forward.
-- Users review managed skills and their provenance with `/skills learned` and delete one with `/skills forget <name>`.
+- Users review managed skills and their provenance with `/skills learned`, group near-duplicates with `/skills learned --similar`, and delete one with `/skills forget <name>`.
 - `update` does not bypass authored-skill precedence: if an authored skill has the same name, the managed skill remains shadowed in discovery.

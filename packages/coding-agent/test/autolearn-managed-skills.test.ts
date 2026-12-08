@@ -193,6 +193,26 @@ describe("managed-skills primitives", () => {
 			expect(result.errors.join("\n")).toContain("does not exist");
 			expect(result.refreshed).toBe(0);
 		});
+
+		it("groups near-duplicate learned skills with --similar and rejects other flags", async () => {
+			await write("create", "crm-prod-bulk-undo", "b", "Hoàn tác mutation hàng loạt trên prod từ activity log");
+			await write(
+				"create",
+				"crm-undo-mass-mutation",
+				"b",
+				"Hoàn tác thay đổi hàng loạt trên prod bằng activity log",
+			);
+			await write("create", "docx-node-generation", "b", "Generate styled Word forms in Node with the docx library");
+
+			const listing = (await runSkills("learned --similar")).statuses.join("\n");
+			expect(listing).toContain("crm-prod-bulk-undo — Hoàn tác mutation");
+			expect(listing).toContain("crm-undo-mass-mutation — Hoàn tác thay đổi");
+			expect(listing).not.toContain("docx-node-generation");
+
+			const bogus = await runSkills("learned --bogus");
+			expect(bogus.errors).toHaveLength(1);
+			expect(bogus.statuses).toEqual([]);
+		});
 	});
 
 	it("sanitizeSkillName rejects traversal, slashes, spaces, and empty names; normalizes valid ones", () => {

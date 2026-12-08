@@ -5,6 +5,7 @@ import {
 	listManagedSkills,
 	type ManagedSkillEntry,
 } from "../autolearn/managed-skills";
+import { groupSimilarSkills } from "../autolearn/similar-skills";
 import { subcommands } from "./helpers/spec-handlers";
 import type { InteractiveModeContext } from "../modes/types";
 import { SkillshareClient } from "../skillshare/client";
@@ -33,6 +34,7 @@ const USAGE = [
 	"",
 	"Learned (auto-learn managed) skills:",
 	"  /skills learned                               Review learned skills and their provenance",
+	"  /skills learned --similar                     Group learned skills that look like near-duplicates",
 	"  /skills forget <name>                         Delete a learned skill",
 ].join("\n");
 
@@ -57,6 +59,20 @@ function formatManagedSkills(entries: readonly ManagedSkillEntry[]): string {
 		}
 		const latestSession = provenance.sessions.at(-1);
 		if (latestSession) lines.push(`    latest session: ${latestSession}`);
+	}
+	return lines.join("\n");
+}
+
+/** Render `/skills learned --similar`: groups of near-duplicate managed skills to merge or forget. */
+function formatSimilarGroups(entries: readonly ManagedSkillEntry[]): string {
+	const groups = groupSimilarSkills(entries);
+	if (groups.length === 0) return `No similar learned skills among ${entries.length}.`;
+	const lines = [
+		`${groups.length} ${pluralize("group", groups.length)} of similar learned skills (${entries.length} learned):`,
+	];
+	for (const [index, group] of groups.entries()) {
+		lines.push(`  ${index + 1}.`);
+		for (const entry of group) lines.push(`    ${entry.name} — ${entry.description || "(no description)"}`);
 	}
 	return lines.join("\n");
 }
@@ -109,7 +125,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
 			installed: "List installed registry skills",
 			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
-			learned: "Review learned (auto-learn) skills and their provenance",
+			learned: ["Review learned (auto-learn) skills and their provenance", "[--similar]"],
 			forget: ["Delete a learned skill", "<name>"],
 		}),
 		allowArgs: true,
@@ -168,7 +184,12 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						return;
 					}
 					case "learned": {
-						ctx.showStatus(formatManagedSkills(await listManagedSkills()));
+						if (rest && rest !== "--similar") {
+							ctx.showError("Usage: /skills learned [--similar]");
+							return;
+						}
+						const entries = await listManagedSkills();
+						ctx.showStatus(rest ? formatSimilarGroups(entries) : formatManagedSkills(entries));
 						return;
 					}
 					case "forget": {

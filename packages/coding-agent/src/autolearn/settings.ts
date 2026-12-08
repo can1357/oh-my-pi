@@ -38,3 +38,9 @@ export const cfgAutolearnAutoContinue = register({
 export const cfgAutolearnMinToolCalls = register({ id: "autolearn.minToolCalls", type: "number", default: 5 });
 // Config-file-only bound on one detached capture run: model requests before it is stopped.
 export const cfgAutolearnMaxTurns = register({ id: "autolearn.maxTurns", type: "number", default: 10 });
+// Config-file-only: similarity (0-1) at which a managed-skill create is held back to show similar skills; 0 turns it off.
+export const cfgAutolearnSimilarSkillThreshold = register({
+	id: "autolearn.similarSkillThreshold",
+	type: "number",
+	default: 0.2,
+});

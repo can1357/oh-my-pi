@@ -130,6 +130,48 @@ describe("manage_skill execute", () => {
 		// Nothing was written, so the managed skill can never surface.
 		expect(await Bun.file(path.join(getManagedSkillsDir(), "demo", "SKILL.md")).exists()).toBe(false);
 	});
+
+	describe("similar-skill check on create", () => {
+		const existing = {
+			action: "create",
+			name: "crm-prod-bulk-undo",
+			description: "Hoàn tác mutation hàng loạt trên prod từ activity log",
+			body: "# Undo",
+		} as const;
+		const reworded = {
+			action: "create",
+			name: "crm-undo-mass-mutation",
+			description: "Hoàn tác thay đổi hàng loạt trên prod bằng activity log",
+			body: "# Undo again",
+		} as const;
+		const newFile = () => Bun.file(path.join(getManagedSkillsDir(), reworded.name, "SKILL.md"));
+
+		it("holds back a near-duplicate and lists the similar skill", async () => {
+			await tool().execute("s1", existing);
+			const result = await tool().execute("s2", reworded);
+			expect(result.isError).toBe(true);
+			expect(result.details).toEqual({ name: reworded.name, similar: [existing.name] });
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			expect(text).toContain(`- ${existing.name}: ${existing.description}`);
+			expect(await newFile().exists()).toBe(false);
+		});
+
+		it("creates it once the agent confirms it is distinct", async () => {
+			await tool().execute("s3", existing);
+			const result = await tool().execute("s4", { ...reworded, distinct: true });
+			expect(result.isError).toBeUndefined();
+			expect(await newFile().exists()).toBe(true);
+		});
+
+		it("creates it when the threshold setting is 0", async () => {
+			await tool().execute("s5", existing);
+			const off = ManageSkillTool.createIf(
+				makeSession({ "autolearn.enabled": true, "autolearn.similarSkillThreshold": 0 }),
+			)!;
+			await off.execute("s6", reworded);
+			expect(await newFile().exists()).toBe(true);
+		});
+	});
 });
 
 describe("learn execute", () => {
@@ -172,6 +214,23 @@ describe("learn execute", () => {
 		expect(remembered).toEqual([lesson.memory]);
 		expect(await skillFile(skill.name).exists()).toBe(true);
 		expect(result.details).toEqual({ skill: skill.name, action: "create" });
+	});
+
+	it("stores the lesson but holds back a skill create similar to an existing managed skill", async () => {
+		await new LearnTool(learnSession()).execute("l-sim-1", lesson);
+		const result = await new LearnTool(learnSession()).execute("l-sim-2", {
+			memory: "Read the host stderr first.",
+			skill: {
+				action: "create",
+				name: "worker-host-stderr",
+				description: "Debug worker host stderr",
+				body: "# Again",
+			},
+		});
+		expect(remembered).toEqual([lesson.memory, "Read the host stderr first."]);
+		expect(result.isError).toBe(true);
+		expect(result.details).toEqual({ skill: null, similar: [skill.name] });
+		expect(await skillFile("worker-host-stderr").exists()).toBe(false);
 	});
 
 	it("reports both committed writes when refreshing session skills fails", async () => {
