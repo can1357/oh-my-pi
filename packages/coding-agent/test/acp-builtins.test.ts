@@ -118,6 +118,7 @@ function createRuntime() {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
 			awaitBackgroundRefresh: async () => {},
+			getAuthGatewayEndpoints: async () => [],
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},

@@ -23,6 +23,7 @@ describe("/usage with Z.AI credit quotas", () => {
 				settings: Settings.isolated(),
 				getSessionStats: () => ({}),
 				fetchUsageReports: async () => [report!],
+				modelRegistry: { getAuthGatewayEndpoints: async () => [] },
 			},
 		} as never);
 

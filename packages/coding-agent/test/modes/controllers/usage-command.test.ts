@@ -461,7 +461,7 @@ describe("interactive /usage account visibility", () => {
 				sessionId,
 				model: { provider: "anthropic" },
 				settings: Settings.isolated(),
-				modelRegistry: { authStorage },
+				modelRegistry: { authStorage, getAuthGatewayEndpoints: async () => [] },
 				fetchUsageReports,
 				getUsageReportingModelSelectors: () => [],
 				getSessionStats: () => ({}),

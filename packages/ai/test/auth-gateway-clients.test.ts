@@ -338,6 +338,42 @@ describe("auth-gateway scoped clients", () => {
 		expect(await answer(await chat(GATEWAY_TOKEN, "alpha/free"))).toBe("unbound");
 	});
 
+	it("serves /v1/usage to clients with `usage`, limited to the accounts they may use", async () => {
+		const accounts = storage.oauth.accounts("mock");
+		const idOf = (accountId: string) => accounts.find(account => account.accountId === accountId)!.credentialId;
+		const report = (provider: string, metadata: Record<string, unknown>) => ({
+			provider,
+			fetchedAt: Date.now(),
+			limits: [],
+			metadata,
+		});
+		vi.spyOn(storage.usage, "reports").mockResolvedValue([
+			report("mock", { credentialId: idOf("acc-a"), accountId: "acc-a" }),
+			report("mock", { credentialId: idOf("acc-b"), accountId: "acc-b" }),
+			report("mock", {}),
+			report("other", {}),
+		]);
+		await boot(
+			[],
+			[
+				{ ...CI_CLIENT, usage: true },
+				{ name: "wide", tokenSha256: hashAuthGatewayToken("wide-token"), models: ["mock/*"], usage: true },
+			],
+		);
+		interface UsageBody {
+			reports: Array<{ metadata?: { accountId?: string } }>;
+		}
+		const usage = async (token: string) => {
+			const body = (await (await get(token, "/v1/usage")).json()) as UsageBody;
+			return body.reports;
+		};
+
+		expect((await usage(CI_TOKEN)).map(r => r.metadata?.accountId)).toEqual(["acc-b"]);
+		expect(await usage("wide-token")).toHaveLength(3);
+		expect(await usage(GATEWAY_TOKEN)).toHaveLength(4);
+		expect((await get(CI_TOKEN, "/v1/credentials/check")).status).toBe(403);
+	});
+
 	it("keeps bearer auth on for an empty table and refuses a removed client's token", async () => {
 		const granted = createMockModel({ provider: "mock", id: "granted", handler: { content: ["ok"] } });
 		const { url, handle } = await boot([granted], [], { bearerTokens: [] });
@@ -483,7 +519,13 @@ describe("parseAuthGatewayClients", () => {
 			{ ci: { tokenSha256: digest }, ops: { tokenSha256: digest.toUpperCase() } },
 			"same",
 		],
+		["a non-boolean usage flag", { ci: { tokenSha256: digest, usage: "yes" } }, "ci.usage"],
 	])("rejects a whole file with %s", (_label, file, message) => {
 		expect(() => parseAuthGatewayClients(typeof file === "string" ? file : JSON.stringify(file))).toThrow(message);
+	});
+
+	it("parses the usage flag", () => {
+		const [client] = parseAuthGatewayClients(JSON.stringify({ ci: { tokenSha256: digest, usage: true } }));
+		expect(client.usage).toBe(true);
 	});
 });

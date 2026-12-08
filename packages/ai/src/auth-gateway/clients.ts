@@ -26,9 +26,11 @@
  * under a new session; requests the old version admitted keep resolving under
  * the old restriction until they finish, and only then is it lifted. A
  * version's requests share that session's account pin.
+ * - `usage`: `true` lets the client read `GET /v1/usage`, limited to the providers and accounts above.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
+import type { UsageReport } from "../usage";
 import type { Api, Model } from "../types";
 
 /** One scoped client. */
@@ -41,6 +43,8 @@ export interface AuthGatewayClient {
 	models?: readonly string[];
 	/** Provider id → OAuth identity keys the client's requests to that provider may use. */
 	accounts?: Readonly<Record<string, readonly string[]>>;
+	/** Whether the client may read `GET /v1/usage`, filtered to the accounts it may use. */
+	usage?: boolean;
 }
 
 /** An admitted scoped client, as the gateway's routes see it. */
@@ -72,9 +76,19 @@ export interface AuthGatewayClientScope {
 	 * `authenticate`, before a reload can retire the client.
 	 */
 	retain(): () => void;
+	/** Whether the client may read `GET /v1/usage` (its `usage` field). */
+	readonly readsUsage: boolean;
+	/**
+	 * Whether `report` covers an account the client may use: a provider its
+	 * `models` grant some model of (any provider when `models` is absent) and,
+	 * when `accounts` is given, one it lists; for a provider `accounts` binds,
+	 * only a stored OAuth account that list names. A bound provider's report
+	 * without a numeric `metadata.credentialId` is hidden.
+	 */
+	seesUsageReport(report: Pick<UsageReport, "provider" | "metadata">): boolean;
 }
 
-const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true };
+const CLIENT_FIELDS: Record<string, true> = { tokenSha256: true, models: true, accounts: true, usage: true };
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
 // C0 controls and DEL: a name is logged verbatim.
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
@@ -105,7 +119,7 @@ export function parseAuthGatewayClients(text: string): AuthGatewayClient[] {
 		for (const field of Object.keys(entry)) {
 			if (!Object.hasOwn(CLIENT_FIELDS, field)) throw invalid(name, `unknown field "${field}"`);
 		}
-		const { tokenSha256, models, accounts } = entry;
+		const { tokenSha256, models, accounts, usage } = entry;
 		if (typeof tokenSha256 !== "string") throw invalid(`${name}.tokenSha256`, "expected a hex SHA-256 digest");
 		const client: AuthGatewayClient = { name, tokenSha256 };
 		if (models !== undefined) {
@@ -127,6 +141,10 @@ export function parseAuthGatewayClients(text: string): AuthGatewayClient[] {
 			}
 			client.accounts = pools;
 		}
+		if (usage !== undefined) {
+			if (typeof usage !== "boolean") throw invalid(`${name}.usage`, "expected true or false");
+			client.usage = usage;
+		}
 		clients.push(client);
 	}
 	// Validate every entry here too, so a bad file fails where it is read.
@@ -139,19 +157,22 @@ export function hashAuthGatewayToken(token: string): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex");
 }
 
-type RestrictionSessions = Pick<SessionsApi, "restrict" | "unrestrict">;
+type RestrictionSessions = Pick<SessionsApi, "restrict" | "unrestrict" | "permits">;
 
 /** A validated client: its model grants compiled, its accounts restricted while it is admitted or still serving. */
 class ClientScope implements AuthGatewayClientScope {
 	readonly name: string;
 	readonly tokenSha256: string;
 	readonly limitsModels: boolean;
+	readonly readsUsage: boolean;
 	/** Equal for the same entry read again, so a reload that leaves it unchanged keeps the scope and its pin. */
 	readonly policy: string;
 	/** Exact `provider/id` grants. */
 	readonly #models = new Set<string>();
 	/** Providers granted with `provider/*`. */
 	readonly #providers = new Set<string>();
+	/** Providers with at least one exact `provider/id` grant. */
+	readonly #modelProviders = new Set<string>();
 	readonly #accounts = new Map<string, readonly string[]>();
 	/** Whether `models` was given; absent allows every served model `accounts` permits. */
 	readonly #grantsModels: boolean;
@@ -172,6 +193,7 @@ class ClientScope implements AuthGatewayClientScope {
 		if (!SHA256_HEX.test(client.tokenSha256)) throw invalid(`${name}.tokenSha256`, "expected 64 hex digits");
 		this.name = name;
 		this.tokenSha256 = client.tokenSha256.toLowerCase();
+		this.readsUsage = client.usage === true;
 		this.#grantsModels = client.models !== undefined;
 		this.#bindsAccounts = client.accounts !== undefined;
 		this.limitsModels = this.#grantsModels || this.#bindsAccounts;
@@ -189,7 +211,10 @@ class ClientScope implements AuthGatewayClientScope {
 				throw invalid(`${name}.models`, 'each grant must be "provider/id" or "provider/*"');
 			}
 			if (id === "*") this.#providers.add(provider);
-			else this.#models.add(grant);
+			else {
+				this.#models.add(grant);
+				this.#modelProviders.add(provider);
+			}
 		}
 		for (const [provider, keys] of Object.entries(client.accounts ?? {})) {
 			// A provider id that matches no request would leave that provider unbound, so it must be exact.
@@ -209,7 +234,13 @@ class ClientScope implements AuthGatewayClientScope {
 				throw invalid(`${name}.models`, `grants provider "${unbound}", which "accounts" does not list`);
 			}
 		}
-		this.policy = JSON.stringify([name, this.tokenSha256, client.models ?? null, client.accounts ?? null]);
+		this.policy = JSON.stringify([
+			name,
+			this.tokenSha256,
+			client.models ?? null,
+			client.accounts ?? null,
+			client.usage === true,
+		]);
 	}
 
 	allows(model: Model<Api>): boolean {
@@ -262,6 +293,16 @@ class ClientScope implements AuthGatewayClientScope {
 		this.#released = true;
 		for (const [provider, lease] of this.#leases) this.#sessions?.unrestrict(provider, this.#sessionId, lease);
 		this.#leases = [];
+	}
+
+	seesUsageReport(report: Pick<UsageReport, "provider" | "metadata">): boolean {
+		const { provider } = report;
+		if (this.#bindsAccounts && !this.#accounts.has(provider)) return false;
+		if (this.#grantsModels && !this.#providers.has(provider) && !this.#modelProviders.has(provider)) return false;
+		if (!this.#bindsAccounts) return true;
+		const credentialId = report.metadata?.credentialId;
+		if (typeof credentialId !== "number" || this.#released || !this.#sessions) return false;
+		return this.#sessions.permits(provider, this.#sessionId, credentialId);
 	}
 }
 

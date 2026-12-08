@@ -1,5 +1,5 @@
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
 import {
@@ -19,19 +19,33 @@ import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
-import type { AuthStorage } from "../../session/auth-storage";
+import type { ModelRegistry } from "../../config/model-registry";
+import { fetchGatewayUsageReports } from "../../session/gateway-usage";
 
 /**
  * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
  * `usage.refreshInterval` off, cached reports are dropped first so the read reaches the endpoint.
+ * Reports from the auth gateways the pi-native providers ride are appended; the session's own
+ * snapshot (which drives auto-reset sweeps) stays local.
  */
 export async function requestUsageReports(session: {
 	settings: Settings;
-	modelRegistry: { authStorage: AuthStorage };
+	modelRegistry: Pick<ModelRegistry, "authStorage" | "getAuthGatewayEndpoints">;
 	fetchUsageReports(): Promise<UsageReport[] | null>;
 }): Promise<UsageReport[] | null> {
 	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
-	return session.fetchUsageReports();
+	const [local, gateway] = await Promise.all([
+		session.fetchUsageReports(),
+		fetchGatewayUsageReports(session.modelRegistry, (endpoint, error) => {
+			logger.warn("Auth gateway usage unavailable", {
+				baseUrl: endpoint.baseUrl,
+				providers: endpoint.providers,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}),
+	]);
+	if (gateway.length === 0) return local;
+	return [...(local ?? []), ...gateway];
 }
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {

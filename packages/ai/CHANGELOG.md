@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `"usage": true` option for auth-gateway clients: the client token may read `GET /v1/usage`, filtered to the providers and accounts it may use ([#23887](https://github.com/can1357/oh-my-pi/pull/23887) by [@mora-unie-youer](https://github.com/mora-unie-youer)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

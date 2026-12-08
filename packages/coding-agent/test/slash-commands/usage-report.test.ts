@@ -13,6 +13,7 @@ const reportText = (reports: UsageReport[], extra: object = {}) =>
 			settings: Settings.isolated(),
 			fetchUsageReports: async () => reports,
 			getSessionStats: () => ({}),
+			modelRegistry: { getAuthGatewayEndpoints: async () => [] },
 			...extra,
 		},
 	} as never);
@@ -27,6 +28,7 @@ describe("requestUsageReports", () => {
 			await requestUsageReports({
 				settings: Settings.isolated({ "usage.refreshInterval": interval }),
 				modelRegistry: {
+					getAuthGatewayEndpoints: async () => [],
 					authStorage: {
 						usage: {
 							invalidate: async () => {
