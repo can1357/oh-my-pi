@@ -1041,11 +1041,15 @@ impl GitRepo {
 	/// - `after` is the blob HEAD records, or, for a deletion, neither HEAD nor
 	///   the index has the path.
 	///
-	/// A latest entry made by a commit never matches, so content written and
-	/// committed in one run counts as a change. Restoring HEAD's content over
-	/// uncommitted work (`git checkout -- path`, `git reset --hard`, an edit)
-	/// replaces content no previous HEAD recorded, so it counts too. Content
-	/// is compared as `git add` would stage it (clean filters, line endings).
+	/// The latest entry that moved HEAD never matches when a commit made it, so
+	/// content written and committed in one run counts as a change. A no-op
+	/// entry that leaves HEAD in place is skipped when the entry directly below
+	/// it created HEAD, as `git worktree add -b` leaves a `reset: moving to
+	/// HEAD`.
+	/// Restoring HEAD's content over uncommitted work (`git checkout -- path`,
+	/// `git reset --hard`, an edit) replaces content no previous HEAD recorded,
+	/// so it counts too. Content is compared as `git add` would stage it (clean
+	/// filters, line endings).
 	/// `false` without a HEAD reflog, for an unborn HEAD, and for reftable
 	/// repositories, which cannot be read in-process.
 	///
@@ -1069,15 +1073,30 @@ impl GitRepo {
 			return Ok(false);
 		}
 		let latest = match head.log_iter().rev() {
-			Ok(Some(mut lines)) => lines
-				.next()
-				.transpose()
-				.map_err(|e| Error::backend(OP, e))?,
-			Ok(None) => None,
+			Ok(Some(mut lines)) => {
+				let first = match lines.next() {
+					Some(Ok(line)) => line,
+					Some(Err(e)) => return Err(Error::backend(OP, e)),
+					None => return Ok(false),
+				};
+				// A no-op entry leaves HEAD where it was. `git worktree add -b`
+				// writes one (`reset: moving to HEAD`) directly on top of
+				// creating the worktree's HEAD; the creation below it is the
+				// move that checked the files out. Only that immediate creation
+				// is used: a later no-op of the user's own stays the latest
+				// entry, so a discarded edit still counts.
+				if first.previous_oid == first.new_oid {
+					match lines.next() {
+						Some(Ok(line)) if line.previous_oid.is_null() => line,
+						Some(Ok(_)) | None => first,
+						Some(Err(e)) => return Err(Error::backend(OP, e)),
+					}
+				} else {
+					first
+				}
+			},
+			Ok(None) => return Ok(false),
 			Err(e) => return Err(Error::backend(OP, e)),
-		};
-		let Some(latest) = latest else {
-			return Ok(false);
 		};
 		if latest.message.starts_with(b"commit") {
 			return Ok(false);
@@ -1655,6 +1674,21 @@ mod tests {
 		let worktree = GitRepo::require(&added)?;
 		assert!(worktree.checked_out("f.txt", None, two)?);
 		assert!(!worktree.checked_out("f.txt", None, one)?);
+
+		// A branch worktree's files are its HEAD's too, even though
+		// `worktree add -b` leaves a no-op `reset: moving to HEAD` on top of
+		// the branch creation in the worktree's HEAD reflog.
+		let branched = root.join("branched");
+		git(root, &["worktree", "add", "-q", "-b", "worktree-branch", "branched", "main"])?;
+		let worktree = GitRepo::require(&branched)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		assert!(!worktree.checked_out("f.txt", None, one)?);
+
+		// A later no-op reset in that worktree is not its creation: restoring a
+		// deleted file must still count.
+		fs::remove_file(branched.join("f.txt"))?;
+		git(&branched, &["reset", "-q", "--hard"])?;
+		assert!(!worktree.checked_out("f.txt", None, two)?);
 		Ok(())
 	}
 
