@@ -94,7 +94,7 @@ import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
-import { type BlockedKind, type BlockedStatus, holdBlockedStatus } from "../../utils/run-status";
+import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import {
 	type AskDialogPrompt,
@@ -1495,7 +1495,7 @@ export class ExtensionUiController {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
@@ -1543,13 +1543,14 @@ export class ExtensionUiController {
 		return result === "Yes";
 	}
 
-	/** Show a text input for hooks. */
+	/** Show a text input for hooks; it reports a `question` unless `extra.kind` says otherwise. */
 	showHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1579,21 +1580,24 @@ export class ExtensionUiController {
 		return Math.max(3, this.ctx.shell.size().rows - 12);
 	}
 
-	/** Show a multi-line editor for hooks (with Ctrl+G support). */
+	/**
+	 * Show a multi-line editor for hooks (with Ctrl+G support); it reports a `question` unless
+	 * `extra.kind` says otherwise.
+	 */
 	showHookEditor(
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
 						title,
 						prefill,
 						options: {
-							...editorOptions,
+							promptStyle: extra?.promptStyle,
 							externalEditor: this.#editDialogExternally,
 							maxHeight: this.#dialogEditorRows(),
 						},
@@ -1830,10 +1834,10 @@ export class ExtensionUiController {
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
 	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
 	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
-	 * `blocked` on `prompt` (OSC 7501 and the title).
+	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
 	 */
 	#presentDialog<T = string>(
-		prompt: Omit<BlockedStatus, "state">,
+		prompt: { readonly kind: DialogKind; readonly msg?: string },
 		signal: AbortSignal | undefined,
 		present: (settle: (value: T | undefined) => void) => () => void,
 	): Promise<T | undefined> {
@@ -1867,7 +1871,8 @@ export class ExtensionUiController {
 			started = true;
 			this.#dialogActive = true;
 			// Held before `present` so a synchronous settle still releases it.
-			release = holdBlockedStatus({ state: "blocked", ...prompt });
+			const { kind, msg } = prompt;
+			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
 			try {
 				hide = present(settle);
 			} catch (error) {

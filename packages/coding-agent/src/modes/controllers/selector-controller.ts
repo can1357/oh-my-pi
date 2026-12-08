@@ -1727,18 +1727,24 @@ export class SelectorController {
 			if (!turn && !summarize && cfgBranchSummaryEnabled.get(settings)) {
 				done();
 				while (true) {
-					const choice = await this.ctx.showHookSelector("Summarize branch?", [
-						"No summary",
-						"Summarize",
-						"Summarize with custom prompt",
-					]);
+					const choice = await this.ctx.showHookSelector(
+						"Summarize branch?",
+						["No summary", "Summarize", "Summarize with custom prompt"],
+						undefined,
+						{ kind: "user" },
+					);
 					if (choice === undefined) {
 						reopen?.();
 						return;
 					}
 					summarize = choice !== "No summary";
 					if (choice !== "Summarize with custom prompt") break;
-					customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
+					customInstructions = await this.ctx.showHookEditor(
+						"Custom summarization instructions",
+						undefined,
+						undefined,
+						{ kind: "user" },
+					);
 					// Cancelling the custom prompt returns to the summary choice.
 					if (customInstructions !== undefined) break;
 				}
