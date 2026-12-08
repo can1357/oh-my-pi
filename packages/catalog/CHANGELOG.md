@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Fixed
 
 - Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
