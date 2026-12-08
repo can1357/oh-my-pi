@@ -340,7 +340,6 @@ export interface TurnRecoveryHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
-		onSkip?: (reason: string) => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -436,9 +435,6 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
-	#retryGeneration = 0;
-	#retryStartEmitted = false;
-	#retryCancelled = false;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
@@ -2923,12 +2919,7 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		const retryGen = ++this.#retryGeneration;
-		this.#retryCancelled = false;
-		if (this.#retryAttempt === 0) {
-			this.#retryStartEmitted = false;
-			this.#genericAbortStreak = 0;
-		}
+		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
 		this.#retryAttempt++;
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
@@ -3061,7 +3052,7 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!resetAbortController.signal.aborted) throw error;
 					if (this.#retryAbortController !== resetAbortController) return false;
-					return this.#endCancelledRetry(this.#retryGeneration);
+					return this.#endCancelledRetry();
 				} finally {
 					if (this.#retryAbortController === resetAbortController) this.#retryAbortController = undefined;
 				}
@@ -3181,7 +3172,7 @@ export class TurnRecovery {
 			} catch (error) {
 				if (!rotateAbortController.signal.aborted) throw error;
 				if (this.#retryAbortController !== rotateAbortController) return false;
-				return this.#endCancelledRetry(this.#retryGeneration);
+				return this.#endCancelledRetry();
 			} finally {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
 			}
@@ -3493,15 +3484,8 @@ export class TurnRecovery {
 
 		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
-		if (this.#retryCancelled || this.#retryGeneration !== retryGen || this.#retryAttempt === 0) {
-			if (this.#retryGeneration === retryGen) {
-				return this.#endCancelledRetry(retryGen);
-			}
-			return false;
-		}
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
-		this.#retryStartEmitted = true;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
@@ -3510,17 +3494,8 @@ export class TurnRecovery {
 			errorMessage,
 			errorId: message.errorId,
 		});
-		if (
-			this.#retryCancelled ||
-			this.#retryGeneration !== retryGen ||
-			this.#retryAttempt === 0 ||
-			this.#host.abortInProgress() ||
-			this.#host.promptGeneration() !== generation
-		) {
-			if (this.#retryGeneration === retryGen) {
-				return this.#endCancelledRetry(retryGen);
-			}
-			return false;
+		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
+			return this.#endCancelledRetry();
 		}
 
 		// Resolved stream-stall tools and proven-unexecuted malformed/refused
@@ -3547,7 +3522,7 @@ export class TurnRecovery {
 				return false;
 			}
 			// Aborted during sleep - emit end event so UI can clean up
-			return this.#endCancelledRetry(this.#retryGeneration);
+			return this.#endCancelledRetry();
 		}
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
@@ -3574,10 +3549,7 @@ export class TurnRecovery {
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0 && this.#retryGeneration === retryGen && !this.#retryCancelled,
-			onSkip: () => {
-				if (this.#retryAttempt > 0 && this.#retryGeneration === retryGen) void this.#endCancelledRetry(retryGen);
-			},
+			shouldContinue: () => this.#retryAttempt > 0,
 			onError: error =>
 				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
@@ -3590,32 +3562,18 @@ export class TurnRecovery {
 	}
 
 	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
-	async #endCancelledRetry(generation: number): Promise<false> {
+	async #endCancelledRetry(): Promise<false> {
 		const attempt = this.#retryAttempt;
-		const shouldEmitEnd = this.#retryStartEmitted;
-		const resolve = this.#retryResolve;
-		if (this.#retryGeneration === generation) {
-			this.#retryGeneration++;
-			this.#retryAttempt = 0;
-			this.#retryAbortController = undefined;
-			this.#retryStartEmitted = false;
-			this.#retryCancelled = false;
-			this.#clearPendingRetryErrors();
-			this.#retryPromise = undefined;
-			this.#retryResolve = undefined;
-		}
-		if (shouldEmitEnd) {
-			await this.#host.emitSessionEvent({
-				type: "auto_retry_end",
-				success: false,
-				attempt,
-				finalError: "Retry cancelled",
-			});
-		}
-		if (this.#retryGeneration === generation + 1) {
-			this.resolveRetry();
-		}
-		resolve?.();
+		this.#retryAttempt = 0;
+		this.#retryAbortController = undefined;
+		await this.#host.emitSessionEvent({
+			type: "auto_retry_end",
+			success: false,
+			attempt,
+			finalError: "Retry cancelled",
+		});
+		this.#clearPendingRetryErrors();
+		this.resolveRetry();
 		return false;
 	}
 
@@ -3687,16 +3645,7 @@ export class TurnRecovery {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
-		this.#retryCancelled = true;
-		this.#retryGeneration++;
-		if (this.#retryAbortController) {
-			this.#retryAbortController.abort();
-		} else if (this.#retryAttempt > 0 && this.#retryStartEmitted) {
-			void this.#endCancelledRetry(this.#retryGeneration);
-		} else if (this.#retryAttempt > 0) {
-			this.#retryAttempt = 0;
-			this.#clearPendingRetryErrors();
-		}
+		this.#retryAbortController?.abort();
 		// Note: _retryAttempt is reset in the catch block of _autoRetry
 		this.resolveRetry();
 	}
