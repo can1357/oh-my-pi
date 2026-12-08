@@ -90,8 +90,9 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 			if (initial || step.purpose === "ua-retry" || step.purpose === "refresh") pageStatus = response.status;
 		}
 		if (signal?.aborted) throw new ToolAbortError();
-		// A remote reply can stand in for the page's content, not its transport metadata.
-		if (step.purpose !== "remote") source = response;
+		// A remote reply can stand in for the page's content, not its transport metadata; neither can a browser
+		// that never loaded the page (status 0), whose failure the reader already notes.
+		if (step.purpose !== "remote" && !(step.kind === "browse" && response.status === 0)) source = response;
 		step = await reader.resolve(response);
 	}
 	if (!step.output) throw new Error("Web reader done step is missing its output");

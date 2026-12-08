@@ -45,6 +45,7 @@ describe("InteractiveMode loop auto-submit", () => {
 	afterEach(async () => {
 		mode.disableLoopMode("Loop mode disabled.");
 		mode.cancelPendingSubmission();
+		mode.composer.setDraft("");
 		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await pendingInput;
 		pendingInput = undefined;
@@ -118,6 +119,49 @@ describe("InteractiveMode loop auto-submit", () => {
 			expect(mode.loopModeEnabled).toBe(true);
 		},
 	);
+
+	it("holds the next iteration while the composer has a draft, then submits once it empties", async () => {
+		const limit = { kind: "iterations", initial: 3, remaining: 3 } as const;
+		mode.loopLimit = { ...limit };
+		const resolved = armLoop("check progress");
+		mode.composer.setDraft("half-typed message");
+
+		await tick();
+		await tick();
+		expect(resolved).toHaveLength(0);
+		expect(mode.composer.text()).toBe("half-typed message");
+		expect(mode.loopLimit).toEqual(limit);
+
+		mode.composer.setDraft("");
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+		expect(mode.loopLimit).toEqual({ ...limit, remaining: 2 });
+	});
+
+	it("ends a loop whose time limit passed while the composer held a draft, keeping the draft", async () => {
+		mode.loopLimit = { kind: "duration", durationMs: 60_000, deadlineMs: Date.now() - 1 };
+		const resolved = armLoop("check progress");
+		mode.composer.setDraft("half-typed message");
+
+		await tick();
+		expect(resolved).toHaveLength(0);
+		expect(mode.loopModeEnabled).toBe(false);
+		expect(mode.composer.text()).toBe("half-typed message");
+	});
+
+	it("holds the next iteration for an image-only draft and resumes once its chip is deleted", async () => {
+		const resolved = armLoop("check progress");
+		mode.composer.attachImage({ type: "image", mimeType: "image/png", data: "AAAA" });
+
+		await tick();
+		expect(resolved).toHaveLength(0);
+
+		mode.composer.field.fieldSelection!.anchor = 0;
+		mode.composer.setCursor(mode.composer.text().length);
+		mode.composer.cutSelection();
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+	});
 
 	it("does not recompact when a compact loop turn starts another prompt before resubmitting", async () => {
 		cfgLoopMode.set(settings, "compact");

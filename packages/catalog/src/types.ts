@@ -307,6 +307,12 @@ export interface Usage {
 	 * token, and on transcripts recorded before the frame was read.
 	 */
 	aiuMissing?: boolean;
+	/**
+	 * Set when the provider finished without reporting token counts: the counts, `totalTokens` and `cost` are
+	 * unknown, not zero. `contextTokens` and `credits` may still be reported. Absent on calls that failed before
+	 * producing or billing anything.
+	 */
+	tokensMissing?: boolean;
 	cost: {
 		input: number;
 		output: number;
@@ -1531,6 +1537,7 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-responses"
 	| "azure-openai-responses"
 	| "openai-codex-responses"
+	| "openai-images"
 	? OpenAICompat
 	: TApi extends "anthropic-messages"
 		? AnthropicCompat
@@ -1549,19 +1556,22 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
 	: TApi extends "openai-completions"
 		? ResolvedOpenAICompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? ResolvedOpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? ResolvedAnthropicCompat
-				: TApi extends "bedrock-converse-stream"
-					? ResolvedBedrockCompat
-					: TApi extends "devin-agent"
-						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
-							? ResolvedGoogleCompat
-							: TApi extends "ollama-chat"
-								? ResolvedOllamaCompat
-								: undefined;
+		: // Image rows carry compat only when they configure `extraBody`.
+			TApi extends "openai-images"
+			? ResolvedOpenAICompat | undefined
+			: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
+				? ResolvedOpenAIResponsesCompat
+				: TApi extends "anthropic-messages"
+					? ResolvedAnthropicCompat
+					: TApi extends "bedrock-converse-stream"
+						? ResolvedBedrockCompat
+						: TApi extends "devin-agent"
+							? ResolvedDevinCompat
+							: TApi extends "google-generative-ai" | "google-vertex"
+								? ResolvedGoogleCompat
+								: TApi extends "ollama-chat"
+									? ResolvedOllamaCompat
+									: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name
