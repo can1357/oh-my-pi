@@ -1547,8 +1547,10 @@ export class EventController {
 		}
 		this.#ircExpiryTimers.clear();
 		this.#liveIrcCards.clear();
-		this.#displaceablePollComponent = undefined;
-		this.#displaceableTodo = undefined;
+		this.#resolveDisplaceablePoll();
+		this.#resolveDisplaceableTodo();
+		this.#showingAsyncWait = false;
+		this.#stoppedWaiting = false;
 		this.#todoSnapshotsInHistory.clear();
 		this.#lastTtsrNotification = undefined;
 		this.#streamingReveal.stop();
@@ -1607,6 +1609,27 @@ export class EventController {
 		if (!this.#terminalProgressActive) return;
 		this.ctx.setTerminalProgress(false);
 		this.#terminalProgressActive = false;
+	}
+
+	/** Reconcile tracked run/compaction progress against live session state after a UI or session reset. */
+	reconcileTerminalProgress(options?: { forceIdle?: boolean }): void {
+		const mirroredGuest = Boolean(this.ctx.collabGuest) && !options?.forceIdle;
+		const mainRunning = mirroredGuest ? this.#mainRunning : this.ctx.session.isRunActive;
+		const view = this.ctx.viewSession;
+		const other = view !== this.ctx.session;
+		const viewRunning = other && (view.isStreaming || view.runStartedAt !== undefined);
+		const wasMainRunning = this.#mainRunning;
+		this.#mainRunning = mainRunning;
+		this.#viewRunning = viewRunning;
+		if (options?.forceIdle) {
+			this.#mainCompacting = false;
+			this.#viewCompacting = other && view.isCompacting;
+		}
+		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
+		if (!mainRunning && !viewRunning && (wasMainRunning || options?.forceIdle)) {
+			setRunStatus({ state: "idle" });
+		}
+		this.#syncTerminalProgress();
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
