@@ -8,7 +8,8 @@ import {
 	writeManagedSkill,
 } from "../autolearn/managed-skills";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
-import { cfgAutolearnEnabled } from "../autolearn/settings";
+import { cfgAutolearnEnabled, cfgAutolearnSimilarSkillThreshold } from "../autolearn/settings";
+import { findSimilarManagedSkills, renderSimilarSkillsHeld } from "../autolearn/similar-skills";
 import manageSkillDescription from "../prompts/tools/manage-skill.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -19,6 +20,9 @@ const manageSkillSchema = type({
 		"one-line description of when to use the skill (required for create/update)",
 	),
 	"body?": type("string").describe("the SKILL.md body in markdown, no frontmatter (required for create/update)"),
+	"distinct?": type("boolean").describe(
+		"create only: true after a create listed similar skills and none covers this procedure",
+	),
 }).narrow(
 	(p, ctx) =>
 		p.action === "delete" ||
@@ -73,6 +77,20 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 				isError: true,
 				details: { action: "create", name: params.name, shadowed: true },
 			};
+		}
+		if (params.action === "create" && params.distinct !== true) {
+			const similar = await findSimilarManagedSkills(
+				sanitizeSkillName(params.name),
+				params.description,
+				cfgAutolearnSimilarSkillThreshold.get(this.session.settings),
+			);
+			if (similar.length > 0) {
+				return {
+					content: [{ type: "text", text: renderSimilarSkillsHeld(params.name, similar) }],
+					isError: true,
+					details: { name: params.name, similar: similar.map(skill => skill.name) },
+				};
+			}
 		}
 		const { path: skillPath } = await writeManagedSkill({
 			action: params.action,

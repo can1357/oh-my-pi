@@ -2,7 +2,8 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
-import { cfgAutolearnEnabled } from "../autolearn/settings";
+import { cfgAutolearnEnabled, cfgAutolearnSimilarSkillThreshold } from "../autolearn/settings";
+import { findSimilarManagedSkills, renderSimilarSkillsHeld } from "../autolearn/similar-skills";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
@@ -22,6 +23,9 @@ const skillField = {
 		name: type("string").describe("kebab-case skill name"),
 		description: type("string").describe("one-line description of when to use the skill"),
 		body: type("string").describe("the SKILL.md body in markdown (no frontmatter)"),
+		"distinct?": type("boolean").describe(
+			"create only: true after a create listed similar skills and none covers this procedure",
+		),
 	}).describe("also create or enhance a managed skill in the same call"),
 };
 
@@ -99,9 +103,24 @@ export class LearnTool implements AgentTool<LearnSchema> {
 				true,
 			);
 		}
+		const { distinct, ...write } = skill;
+		if (write.action === "create" && distinct !== true) {
+			const similar = await findSimilarManagedSkills(
+				write.name.trim().toLowerCase(),
+				write.description,
+				cfgAutolearnSimilarSkillThreshold.get(this.session.settings),
+			);
+			if (similar.length > 0) {
+				return textResult(
+					renderSimilarSkillsHeld(write.name, similar, memoryMessage),
+					{ skill: null, similar: similar.map(entry => entry.name) },
+					true,
+				);
+			}
+		}
 		try {
 			await writeManagedSkill({
-				...skill,
+				...write,
 				origin: { generator: "learn", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
 			});
 		} catch (err) {
