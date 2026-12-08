@@ -500,6 +500,8 @@ type Usage struct {
 	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+	// The provider reported no token counts: they and `cost` are unknown, not zero.
+	TokensMissing *bool `json:"tokensMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -527,6 +529,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("aiuMissing", &out.AiuMissing)
+	d.optional("tokensMissing", &out.TokensMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -3239,6 +3242,8 @@ type SessionStats struct {
 	Cost              float64         `json:"cost"`
 	SessionFile       *string         `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits `json:"credits,omitempty"`
+	// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	TokensMissingCalls *int64 `json:"tokensMissingCalls,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
@@ -3265,6 +3270,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cost", &out.Cost)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
+	d.optional("tokensMissingCalls", &out.TokensMissingCalls)
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
