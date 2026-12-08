@@ -52,7 +52,7 @@ import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { decodeStreamedToolArgs, streamingStringKeysForTool } from "../controllers/tool-args-reveal";
-import { recapBlock, usageRowBlock } from "../controllers/event-blocks";
+import { recapBlock } from "../controllers/event-blocks";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
@@ -102,6 +102,7 @@ export type ReplayTarget = Pick<
 	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
+	| "presentUsage"
 > & {
 	readonly shell: Pick<Shell, "transcript" | "native">;
 	/** Takes over the live state a mid-turn rebuild leaves; a replica has none. */
@@ -524,7 +525,7 @@ export class UiHelpers {
 				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
 				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				ctx.presentUsage({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed });
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;

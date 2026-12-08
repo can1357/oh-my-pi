@@ -10,6 +10,7 @@ import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspCardStatus } from "@oh-my-pi/pi-wire";
 import { expandKeyLabel } from "../../keys/hints";
 import { type ToolProps, toolProps } from "./look";
 
@@ -238,6 +239,19 @@ export function statusIcon(
 			// A still spinner draws the running glyph.
 			return cx.spinnerInterval === 0 ? symbol("status.running", "accent") : spinnerGlyph(cx);
 	}
+}
+
+const CARD_STATUS_ICON = {
+	pending: "pending",
+	running: "running",
+	done: "success",
+	error: "error",
+	cancelled: "aborted",
+} as const;
+
+/** The status icon of a card's status. */
+export function cardStatusIcon(cx: PaintContext, status: TspCardStatus): string {
+	return statusIcon(cx, CARD_STATUS_ICON[status]);
 }
 
 /**

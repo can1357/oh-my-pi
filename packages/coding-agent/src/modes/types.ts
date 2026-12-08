@@ -95,6 +95,7 @@ import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { StatusNoticeAction } from "./view-model/chrome/status-notice";
 import type { TrackSegment } from "./view-model/chrome/segment-track";
+import type { UsageRowProps } from "../ui/overlays/panels/usage-row";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
@@ -804,6 +805,8 @@ export interface InteractiveModeContext {
 	 * placeholder. The block stays live until `view.finalized.set(true)`.
 	 */
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView;
+	/** Mount a request's usage row, settled. In `grouped` tool activity it folds with the run of the calls above it. */
+	presentUsage(props: UsageRowProps): TranscriptBlock;
 	/**
 	 * Replay `entries` into a transcript of their own, drawn by the session's block presenters (the
 	 * rewind page's turns). `clipped`: the entries are a later part of the session, so the run they
