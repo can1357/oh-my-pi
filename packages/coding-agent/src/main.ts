@@ -270,8 +270,8 @@ async function writeRpcModelRestoreNotice(message: string): Promise<void> {
 	await promise;
 }
 
-/** Print a non-fatal startup warning, for launches without a UI to show it in. */
-function writeStartupWarning(warning: string): void {
+/** Print a non-fatal startup warning to stderr, for launches (and `omp render-system`) without a UI to show it in. */
+export function writeStartupWarning(warning: string): void {
 	process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 }
 
