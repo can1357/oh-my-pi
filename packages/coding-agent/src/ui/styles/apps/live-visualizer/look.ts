@@ -9,7 +9,7 @@ import { type Block, defineRolePainter, roleOf } from "@oh-my-pi/pi-tui/term/pai
 import { renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { TspInputProps, TspSpan, TspText, TspTextProps } from "@oh-my-pi/pi-wire";
+import type { TspInputProps, TspSpan, TspTextProps } from "@oh-my-pi/pi-wire";
 import type { LiveCardTerm } from "../../../apps/live-visualizer/live-visualizer";
 import { type LivePhase, PHASE_COLORS, PHASE_ICONS } from "../../../apps/live-visualizer/model";
 import { actionKeyId, keyLabel } from "../../../keys/hints";
