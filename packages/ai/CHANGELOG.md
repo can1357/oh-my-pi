@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp -p` with an Anthropic model exiting 1 with an uncaught `TimeoutError` about 10 seconds after start, and the Anthropic connection prewarm not leaving a reusable connection behind ([#22218](https://github.com/can1357/oh-my-pi/issues/22218))
+
 ## [19.4.9] - 2026-12-08
 
 ### Added
