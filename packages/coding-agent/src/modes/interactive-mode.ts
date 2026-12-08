@@ -203,7 +203,13 @@ import {
 	setProgramStatusSupported,
 	settleStartupRun,
 } from "../utils/run-status";
-import { buildResumeArgv, clearProgramResume, disposeProgramResume, initProgramResume } from "../utils/program-resume";
+import {
+	buildResumeArgv,
+	clearProgramResume,
+	disposeProgramResume,
+	initProgramResume,
+	reportProgramResume,
+} from "../utils/program-resume";
 import { getProgramResumeToken, OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 import {
 	disposeTerminalTitleState,
@@ -766,6 +772,7 @@ type PlanPreModelState = {
 
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
+	#ownsTerminalChrome = false;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -2404,6 +2411,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#bindShellHost();
 		pushTerminalTitle();
+		this.#ownsTerminalChrome = true;
 		// The one path that releases the teardown latch: a late title write after shutdown cannot reach the parent tab.
 		initTerminalTitleState();
 		setTerminalTitleStateEnabled(cfgTuiTitleState.get(this.settings));
@@ -6293,6 +6301,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#disposeInlineImageLimits?.();
 		this.#disposeInlineImageLimits = undefined;
 		this.#hideSessionInfo();
+		if (this.#ownsTerminalChrome) {
+			this.#ownsTerminalChrome = false;
+			disposeProgramResume();
+			// Stop the title spinner and latch writes off before handing the title back so no tick re-emits it.
+			disposeTerminalTitleState();
+			disposeProgramStatus();
+			popTerminalTitle();
+		}
 		if (this.#ownsStartedUi) {
 			void this.shell.stop().catch(error => {
 				logger.warn("Terminal hand-back failed during stop", { error: errorMessage(error) });
@@ -6527,13 +6543,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			clearTimeout(stillClosingTimer);
 		}
 
-		// No final render (disposed state could draw an empty frame); stop the title spinner before the title
-		// is handed back, so no tick re-emits it.
-		disposeTerminalTitleState();
-		disposeProgramStatus();
-		if (options?.clearResume) clearProgramResume();
-		else disposeProgramResume();
-		popTerminalTitle();
+		if (this.#ownsTerminalChrome) {
+			if (options?.clearResume) clearProgramResume();
+			else {
+				reportProgramResume();
+				disposeProgramResume();
+			}
+		}
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.
 		try {
