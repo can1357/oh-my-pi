@@ -196,13 +196,13 @@ function appendWriteLog(logPath: string, data: string): void {
 }
 
 /**
- * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a POSIX TTY writes
- * queue and go out as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks the
- * event loop; elsewhere they go straight to the stream.
+ * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a TTY (a Windows
+ * console included) writes queue and go out as asynchronous fd writes of up to 64 KiB, so a slow or
+ * stalled terminal never blocks the event loop; elsewhere they go straight to the stream.
  */
 export function streamSink(stream: TtyStream = process.stdout, options: StreamSinkOptions = {}): StreamSink {
 	const { conpty, logPath, onError } = options;
-	let useAsyncFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
+	let useAsyncFd = stream.isTTY === true && typeof stream.fd === "number";
 	const fd = stream.fd ?? -1;
 
 	const drained = (callback: () => void): void => {
