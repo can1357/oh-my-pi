@@ -930,7 +930,7 @@ impl GitRepo {
 		}
 
 		fs::create_dir_all(path)?;
-		let admin = register_worktree(path, &self.info().common_dir, &head)?;
+		let admin = register_worktree(path, &self.info().common_dir, &head, &repo, id)?;
 		let linked = Self::require(path)?;
 		let linked_repo = linked.gix()?;
 		checkout_tree(&linked, &linked_repo, id, true)?;
@@ -1038,7 +1038,7 @@ impl GitRepo {
 		let holes = self.clone_holes(path)?;
 		clone_tree_with_holes(omp_iso::backend(kind), self.root(), path, &holes, true)
 			.map_err(|err| Error::backend("git worktree add", err))?;
-		let admin = register_worktree(path, &self.info().common_dir, head)?;
+		let admin = register_worktree(path, &self.info().common_dir, head, &repo, id)?;
 		fs::copy(&source_index, admin.join("index"))?;
 
 		let (dirty_tracked, _) = collect_clone_reconciliation_paths(&repo)?;
@@ -2571,7 +2571,13 @@ fn with_causes(err: &dyn std::error::Error) -> String {
 	message
 }
 
-fn register_worktree(path: &Path, common: &Path, head: &str) -> Result<PathBuf> {
+fn register_worktree(
+	path: &Path,
+	common: &Path,
+	head: &str,
+	repo: &gix::Repository,
+	id: gix::hash::ObjectId,
+) -> Result<PathBuf> {
 	fs::create_dir_all(path)?;
 	let name = worktree_admin_name(common, path);
 	let admin = common.join("worktrees").join(name);
@@ -2580,6 +2586,27 @@ fn register_worktree(path: &Path, common: &Path, head: &str) -> Result<PathBuf> 
 	fs::write(admin.join("gitdir"), format!("{}\n", git_metadata_path(&path.join(".git"))))?;
 	fs::write(admin.join("commondir"), "../..\n")?;
 	fs::write(admin.join("HEAD"), format!("{head}\n"))?;
+	// Git records the creation in the worktree's HEAD reflog; the change
+	// collector uses that entry to recognize the checkout as Git's work.
+	// Without it, every file written by `omp worktree add` looks like an
+	// agent write.
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_secs());
+	let signature = if let Some(signature) = repo
+		.committer()
+		.transpose()
+		.map_err(|err| Error::backend("git worktree add", err))?
+	{
+		format!("{} <{}> {now} +0000", signature.name.to_str_lossy(), signature.email.to_str_lossy())
+	} else {
+		format!("omp <omp@localhost> {now} +0000")
+	};
+	fs::create_dir_all(admin.join("logs"))?;
+	fs::write(
+		admin.join("logs/HEAD"),
+		format!("0000000000000000000000000000000000000000 {} {signature}\n", id.to_hex()),
+	)?;
 	Ok(admin)
 }
 

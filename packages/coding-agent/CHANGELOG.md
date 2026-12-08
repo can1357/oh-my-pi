@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed a branch worktree created with `git worktree add -b` still showing every checked-out file as a Write or Edit card and recording it for `/commit`: the no-op `reset: moving to HEAD` written on top of the worktree's creation is now part of the checkout, while a later reset still counts ([#21612](https://github.com/can1357/oh-my-pi/issues/21612), [#22227](https://github.com/can1357/oh-my-pi/pull/22227) by [@Krontx](https://github.com/Krontx))
+- Fixed branch worktrees created with `git worktree add -b` or omp's own worktree command still showing every checked-out file as a Write or Edit card and recording it for `/commit`: omp now records the worktree's creation in its HEAD reflog, and that creation entry is recognized only by the run that created the worktree, so a later reset or restoration still counts ([#21612](https://github.com/can1357/oh-my-pi/issues/21612), [#22227](https://github.com/can1357/oh-my-pi/pull/22227) by [@Krontx](https://github.com/Krontx))
 
 ## [19.4.9] - 2026-12-08
 

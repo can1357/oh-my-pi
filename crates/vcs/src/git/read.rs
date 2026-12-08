@@ -1042,16 +1042,20 @@ impl GitRepo {
 	///   the index has the path.
 	///
 	/// The latest entry that moved HEAD never matches when a commit made it, so
-	/// content written and committed in one run counts as a change. A no-op
-	/// entry in a linked worktree that leaves HEAD in place is skipped when the
-	/// entry directly below it created HEAD, as `git worktree add -b` leaves a
-	/// `reset: moving to HEAD`.
+	/// content written and committed in one run counts as a change. A creation
+	/// entry is this run's checkout only while it was written at or after
+	/// `run_started` (with a small slack): a later restoration with the same
+	/// content must count. A no-op entry in a linked worktree that leaves HEAD
+	/// in place is skipped when the entry directly below it created HEAD in
+	/// this run, as `git worktree add -b` leaves a `reset: moving to HEAD`.
 	/// Restoring HEAD's content over uncommitted work (`git checkout -- path`,
 	/// `git reset --hard`, an edit) replaces content no previous HEAD recorded,
 	/// so it counts too. Content is compared as `git add` would stage it (clean
 	/// filters, line endings).
 	/// `false` without a HEAD reflog, for an unborn HEAD, and for reftable
 	/// repositories, which cannot be read in-process.
+	///
+	/// `run_started` is the change-collection run's start in epoch seconds.
 	///
 	/// # Errors
 	///
@@ -1062,8 +1066,12 @@ impl GitRepo {
 		path: &str,
 		before: Option<&[u8]>,
 		after: Option<&[u8]>,
+		run_started: u64,
 	) -> Result<bool> {
 		const OP: &str = "git ls-tree";
+		// Seconds of slack between a run's start and its first reflog entry,
+		// which covers the reflog's one-second resolution.
+		const CREATION_SLACK_SECONDS: u64 = 2;
 		if self.is_reftable() {
 			return Ok(false);
 		}
@@ -1079,16 +1087,35 @@ impl GitRepo {
 					Some(Err(e)) => return Err(Error::backend(OP, e)),
 					None => return Ok(false),
 				};
-				// A no-op entry leaves HEAD where it was. `git worktree add -b`
-				// writes one (`reset: moving to HEAD`) directly on top of
-				// creating a linked worktree's HEAD; the creation below it is
-				// the move that checked the files out. Scope this to linked
-				// worktrees: a clone's first reset sits directly above the
-				// clone's creation entry and must still count. A later no-op of
-				// the user's own stays the latest entry too.
-				if self.is_linked_worktree() && first.previous_oid == first.new_oid {
+				// A creation entry is this run's checkout only while the run
+				// started at or before it. A later restoration with the same
+				// content must count.
+				let created_in_run = |seconds: i64| {
+					u64::try_from(seconds).is_ok_and(|seconds| {
+						seconds >= run_started.saturating_sub(CREATION_SLACK_SECONDS)
+					})
+				};
+				if first.previous_oid.is_null() {
+					if created_in_run(first.signature.time.seconds) {
+						first
+					} else {
+						return Ok(false);
+					}
+				} else if self.is_linked_worktree() && first.previous_oid == first.new_oid {
+					// A no-op entry leaves HEAD where it was. `git worktree add -b`
+					// writes one (`reset: moving to HEAD`) directly on top of
+					// creating a linked worktree's HEAD; the creation below it is
+					// the move that checked the files out. Scope this to linked
+					// worktrees: a clone's first reset sits directly above the
+					// clone's creation entry and must still count. A later no-op
+					// of the user's own stays the latest entry too.
 					match lines.next() {
-						Some(Ok(line)) if line.previous_oid.is_null() => line,
+						Some(Ok(line))
+							if line.previous_oid.is_null()
+								&& created_in_run(line.signature.time.seconds) =>
+						{
+							line
+						},
 						Some(Ok(_)) | None => first,
 						Some(Err(e)) => return Err(Error::backend(OP, e)),
 					}
@@ -1610,8 +1637,15 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+	use crate::types::{WorktreeAddOptions, WorktreeClone};
 
 	type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+	fn now_epoch() -> u64 {
+		std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |elapsed| elapsed.as_secs())
+	}
 
 	fn git(cwd: &Path, args: &[&str]) -> std::result::Result<String, Box<dyn std::error::Error>> {
 		let output = Command::new("git").current_dir(cwd).args(args).output()?;
@@ -1652,47 +1686,56 @@ mod tests {
 
 		// A commit wrote f.txt: content written and committed in one run is a
 		// change.
-		assert!(!repo.checked_out("f.txt", one, two)?);
+		assert!(!repo.checked_out("f.txt", one, two, 0)?);
 
 		// A checkout rewrote f.txt and removed gone.txt, exactly as the move did.
 		git(root, &["checkout", "-q", "--detach", "HEAD~2"])?;
-		assert!(repo.checked_out("f.txt", two, one)?);
-		assert!(repo.checked_out("gone.txt", Some(b"gone\n"), None)?);
+		assert!(repo.checked_out("f.txt", two, one, 0)?);
+		assert!(repo.checked_out("gone.txt", Some(b"gone\n"), None, 0)?);
 		// Restoring HEAD's content over other content is not what the move did.
-		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one, 0)?);
 		// Deleting an untracked file is never Git's.
-		assert!(!repo.checked_out("draft.txt", Some(b"gone\n"), None)?);
+		assert!(!repo.checked_out("draft.txt", Some(b"gone\n"), None, 0)?);
 
 		// `reset --hard` over uncommitted work does not move HEAD: the discard
 		// counts.
 		git(root, &["reset", "-q", "--hard"])?;
-		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one, 0)?);
 
 		// A new worktree's files are its HEAD's, created where no previous HEAD
 		// was.
 		let added = root.join("added");
+		let added_started = now_epoch();
 		git(root, &["worktree", "add", "-q", "--detach", "added", "main"])?;
 		let worktree = GitRepo::require(&added)?;
-		assert!(worktree.checked_out("f.txt", None, two)?);
-		assert!(!worktree.checked_out("f.txt", None, one)?);
+		assert!(worktree.checked_out("f.txt", None, two, added_started)?);
+		assert!(!worktree.checked_out("f.txt", None, one, added_started)?);
 
 		// A branch worktree's files are its HEAD's too, even though
 		// `worktree add -b` leaves a no-op `reset: moving to HEAD` on top of
 		// the branch creation in the worktree's HEAD reflog.
 		let branched = root.join("branched");
+		let branch_started = now_epoch();
 		git(root, &["worktree", "add", "-q", "-b", "worktree-branch", "branched", "main"])?;
 		let worktree = GitRepo::require(&branched)?;
-		assert!(worktree.checked_out("f.txt", None, two)?);
-		assert!(!worktree.checked_out("f.txt", None, one)?);
+		assert!(worktree.checked_out("f.txt", None, two, branch_started)?);
+		assert!(!worktree.checked_out("f.txt", None, one, branch_started)?);
 
-		// A later no-op reset in that worktree is not its creation: restoring a
-		// deleted file must still count.
+		// A later manual restoration is not the creation: a deleted file
+		// recreated with HEAD's content in a later run must count.
+		let later = branch_started + 10;
+		fs::remove_file(branched.join("f.txt"))?;
+		fs::write(branched.join("f.txt"), "two\n")?;
+		assert!(!worktree.checked_out("f.txt", None, two, later)?);
+
+		// A later no-op reset in that worktree is not its creation either:
+		// restoring a deleted file must still count.
 		fs::remove_file(branched.join("f.txt"))?;
 		git(&branched, &["reset", "-q", "--hard"])?;
-		assert!(!worktree.checked_out("f.txt", None, two)?);
+		assert!(!worktree.checked_out("f.txt", None, two, later)?);
 
-		// A clone's first no-op reset is not its creation either: restoring a
-		// missing tracked file must still count.
+		// A clone's first no-op reset is not its creation: restoring a missing
+		// tracked file must still count.
 		let clone_dir = tempfile::tempdir()?;
 		let clone_dest = clone_dir.path().join("cloned");
 		git(root, &[
@@ -1704,9 +1747,27 @@ mod tests {
 			clone_dest.to_str().expect("temp path is UTF-8"),
 		])?;
 		let cloned = GitRepo::require(&clone_dest)?;
+		let clone_later = now_epoch() + 10;
 		fs::remove_file(clone_dest.join("f.txt"))?;
 		git(&clone_dest, &["reset", "-q", "--hard"])?;
-		assert!(!cloned.checked_out("f.txt", None, two)?);
+		assert!(!cloned.checked_out("f.txt", None, two, clone_later)?);
+
+		// omp's own worktree add writes the same creation entry the change
+		// collector expects, and a later manual restoration still counts.
+		let omp_worktree_path = root.join("omp-branch");
+		let omp_started = now_epoch();
+		repo.worktree_add(&omp_worktree_path, "main", WorktreeAddOptions {
+			detach:       false,
+			clone:        WorktreeClone::Off,
+			keep_changes: false,
+		})?;
+		let omp_worktree = GitRepo::require(&omp_worktree_path)?;
+		assert!(omp_worktree.checked_out("f.txt", None, two, omp_started)?);
+		assert!(!omp_worktree.checked_out("f.txt", None, one, omp_started)?);
+		fs::remove_file(omp_worktree_path.join("f.txt"))?;
+		fs::write(omp_worktree_path.join("f.txt"), "two\n")?;
+		let omp_later = omp_started + 10;
+		assert!(!omp_worktree.checked_out("f.txt", None, two, omp_later)?);
 		Ok(())
 	}
 

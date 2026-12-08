@@ -206,12 +206,32 @@ impl Tracked {
 	}
 }
 
-#[derive(Default)]
 struct Policy {
 	privacy: Privacy,
 	tracked: Mutex<Tracked>,
 	/// Repositories [`Policy::checked_out`] opened, by checkout root.
 	repos:   Mutex<HashMap<PathBuf, GitRepo>>,
+	/// Epoch seconds when this run began. A HEAD creation entry older than
+	/// this is not this run's checkout.
+	started: u64,
+}
+
+impl Default for Policy {
+	fn default() -> Self {
+		Self {
+			privacy: Privacy::default(),
+			tracked: Mutex::default(),
+			repos:   Mutex::default(),
+			started: epoch_seconds(),
+		}
+	}
+}
+
+/// Seconds since the Unix epoch, for comparing a run's start with reflog times.
+fn epoch_seconds() -> u64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl Policy {
@@ -259,7 +279,9 @@ impl Policy {
 		else {
 			return false;
 		};
-		repo.checked_out(&relative, before, after).unwrap_or(false)
+		repo
+			.checked_out(&relative, before, after, self.started)
+			.unwrap_or(false)
 	}
 }
 
