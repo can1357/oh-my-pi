@@ -47,7 +47,7 @@ In `/login`, the plan and the API key share one entry: **Google (Google AI Ultra
 
 ### Google AI Ultra plan
 
-Sign in with your Google Account to run Gemini on your Google AI Ultra plan. Requests count against the plan's daily per-model limits instead of per-token billing, and the model browser marks the plan's models **included**. You need an active Google AI Ultra subscription on the account you sign in with.
+Sign in with your Google Account to run Gemini models from Google on your Google AI Ultra plan. The plan includes a separate monthly allowance for third-party apps such as omp, which all four plan models share. It is separate from your Google AI Ultra limits in AI Studio and Antigravity. You need an active Google AI Ultra subscription on the account you sign in with; [upgrade at ai.dev/ultra](https://ai.dev/ultra). Google's guide to the plan in other apps is at [ai.dev/connect](https://ai.dev/connect).
 
 **Sign in**
 
@@ -69,15 +69,21 @@ After sign-in, omp lists the account as **Google AI Ultra plan** and shows **Usi
 
 Each model takes text and images, with a 1,048,576-token context window and up to 65,536 output tokens. Flash-Lite cannot turn thinking off. The plan serves only these four models; use a Gemini API key for any other.
 
-When no earlier `smol` default is available, background work runs on the plan's Flash-Lite, which leaves the Gemini 4 limits to your main session.
+When no earlier `smol` default is available, background work runs on the plan's Flash-Lite, which uses the shared allowance more slowly than the Gemini 4 models.
 
-**Daily limits**
+Costs omp shows for plan requests are what the same tokens would cost with a Gemini API key; the plan's allowance covers them.
 
-Each model has its own daily pool. When one runs out, omp says:
+**Monthly allowance**
 
-> You've reached today's per-user quota limit for `<model>`; it resets in `<time>`.
+The allowance renews on a rolling monthly cycle. Input, output, and thinking tokens count against it, cached input at a lower rate, so larger reasoning models use it faster than Flash-Lite. Short per-minute limits also apply; omp waits those out and retries on its own.
 
-Switch to another plan model, whose pool is separate; sign in another Google Account with the plan, and omp rotates between them; use a Gemini API key; or wait for the reset. Google publishes no usage numbers for the plan, so `/usage` has nothing to show for it.
+`/usage` and `omp usage` show how much of the allowance is left and when it resets.
+
+When the allowance runs out, omp stops sending requests to every plan model on that account and says:
+
+> You've reached your monthly Google AI Ultra allowance in third-party apps; it resets in `<time>`. Every Gemini model on the plan shares it: use a Gemini API key (GEMINI_API_KEY), or keep working in Antigravity (https://antigravity.google/) on your weekly Google AI Ultra limits.
+
+Switching to another plan model does not help, since they all share the allowance. Use a Gemini API key, continue in [Antigravity](https://antigravity.google/), or wait for the reset. The reset time appears when Google reports it.
 
 **Plan and API key together**
 
@@ -116,10 +122,10 @@ If Google can't revoke access right then, omp still removes the sign-in and poin
 
 | omp says | What to do |
 |---|---|
-| Using your Google AI Ultra plan in omp requires an active Google AI Ultra subscription. | Check that you signed in with the right account, upgrade at the link omp shows, or use a Gemini API key. |
+| Using your Google AI Ultra plan in omp requires an active Google AI Ultra subscription. | Check that you signed in with the right account, [upgrade at ai.dev/ultra](https://ai.dev/ultra), or use a Gemini API key. A plan that lapses during a sign-in shows this too. |
 | Your Google AI Ultra plan is off for this Google account | The Gemini permission was declined at sign-in or removed at Google Account Connections. Run `/login google-ai-ultra` and approve it. |
-| Model `<model>` is not supported for per-user quota requests | The plan has no daily allowance for that model. Pick another plan model or use a Gemini API key. |
-| Google has turned off Gemini access for this sign-in right now | Signing in again will not help. Try later, or use a Gemini API key. |
+| Model `<model>` is not supported for per-user quota requests | The plan does not cover that model or a feature the request used. Pick another plan model or use a Gemini API key. |
+| Google has turned off Gemini access for omp's sign-in right now | Signing in again will not help. Try later, or use a Gemini API key. |
 
 **Privacy**
 
