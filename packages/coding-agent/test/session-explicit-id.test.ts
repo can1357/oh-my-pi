@@ -5,6 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -14,7 +15,11 @@ import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-codin
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { resolveResumableSession, SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import {
+	listSessions,
+	resolveResumableSession,
+	SessionIdError,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -42,7 +47,7 @@ let sessionDir: string;
 const opened: SessionManager[] = [];
 
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-session-explicit-id-");
+	temp = TempDir.createSync("omp-session-explicit-id-");
 	cwd = temp.path();
 	sessionDir = path.join(cwd, "sessions");
 });
@@ -261,9 +266,82 @@ describe("--session-id project lookup", () => {
 		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(named);
 	});
 
+	it("reads a tied group whole when lookup reads headers in parallel batches", async () => {
+		// Over 64 files on two cores, lookup reads two headers at a time; the tied pair straddles the first batch's end.
+		vi.spyOn(os, "availableParallelism").mockReturnValue(2);
+		const newest = await savedSession(sessionDir, `2025-01-03T00-00-00-000Z_${OTHER_ID}.jsonl`, OTHER_ID);
+		const current = await savedSession(sessionDir, "current.jsonl", ID);
+		const named = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const content = await Bun.file(named).text();
+		await Bun.write(named, content.replaceAll("2025-02-01", "2025-03-01"));
+		const older = await Promise.all(
+			Array.from({ length: 63 }, (_, i) => savedSession(sessionDir, `older-${i}.jsonl`, OTHER_ID)),
+		);
+		for (const file of older) await fsp.utimes(file, 1, 1);
+		await fsp.utimes(newest, 3, 3);
+		await fsp.utimes(current, 2.0004, 2.0004);
+		await fsp.utimes(named, 2.0001, 2.0001);
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(named);
+	});
+
 	it("keeps matching a whole id in a differently named generated file's header", async () => {
 		const misnamed = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${OTHER_ID}.jsonl`, ID);
 		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(misnamed);
+	});
+
+	it("skips an unreadable newer local match for an older local copy, not another project's", async () => {
+		const localDir = sessionDirForCwd(cwd);
+		const readable = await savedSession(localDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID, "older local copy");
+		// Its header reads, but the listing rejects the file for the JSON `null` record after it.
+		const unreadable = await savedSession(localDir, "current.jsonl", ID, "newer local copy");
+		await fsp.appendFile(unreadable, "null\n");
+		const other = temp.join("other");
+		await fsp.mkdir(other);
+		const elsewhere = await savedSession(sessionDirForCwd(other), `2025-01-02T00-00-00-000Z_${ID}.jsonl`, ID);
+		await fsp.utimes(readable, 1, 1);
+		await fsp.utimes(unreadable, 2, 2);
+		await fsp.utimes(elsewhere, 3, 3);
+
+		expect(await resolveResumableSession(ID, cwd)).toMatchObject({ session: { path: readable }, scope: "local" });
+	});
+
+	it("skips a local match that names another session by its scan, for an older local copy", async () => {
+		const older = await savedSession(sessionDir, "current.jsonl", ID, "older local copy");
+		const changed = await savedSession(sessionDir, `2025-01-02T00-00-00-000Z_${OTHER_ID}.jsonl`, ID);
+		const rewritten = (await Bun.file(changed).text()).replace(`"id":"${ID}"`, `"id":"${OTHER_ID}"`);
+		await fsp.utimes(older, 1, 1);
+		await fsp.utimes(changed, 2, 2);
+		// Another writer restores the session its file name records after any header read, before the content scan.
+		const readTextSlices = FileSessionStorage.prototype.readTextSlices;
+		vi.spyOn(FileSessionStorage.prototype, "readTextSlices").mockImplementation(async function (
+			this: FileSessionStorage,
+			file,
+			prefixBytes,
+			suffixBytes,
+		) {
+			if (file === changed && suffixBytes > 0) await Bun.write(changed, rewritten);
+			return readTextSlices.call(this, file, prefixBytes, suffixBytes);
+		});
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(older);
+	});
+
+	it.each([
+		{ label: "another id's session", newer: `${JSON.stringify({ type: "session", version: 3, id: OTHER_ID })}\n` },
+		{ label: "a file that holds no session", newer: "{}\n" },
+	])("matches a whole id behind $label from a warm listing without reading a transcript", async ({ newer }) => {
+		const match = await savedSession(sessionDir, `2025-01-01T00-00-00-000Z_${ID}.jsonl`, ID);
+		const other = path.join(sessionDir, `2025-01-02T00-00-00-000Z_${OTHER_ID}.jsonl`);
+		await Bun.write(other, newer);
+		await fsp.utimes(match, 1, 1);
+		await fsp.utimes(other, 2, 2);
+		// The listing caches both scans, including the finding that a file holds no session.
+		await listSessions(sessionDir, new FileSessionStorage());
+		const slices = vi.spyOn(FileSessionStorage.prototype, "readTextSlices");
+
+		expect((await resolveResumableSession(ID, cwd, sessionDir))?.session.path).toBe(match);
+		expect(slices).not.toHaveBeenCalled();
 	});
 
 	it("--resume keeps global mtime order and explicit-directory exclusions", async () => {
@@ -313,7 +391,7 @@ describe("RPC new_session sessionId", () => {
 	const sessions: AgentSession[] = [];
 
 	beforeAll(async () => {
-		shared = TempDir.createSync("@omp-session-explicit-id-shared-");
+		shared = TempDir.createSync("omp-session-explicit-id-shared-");
 		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
 	});

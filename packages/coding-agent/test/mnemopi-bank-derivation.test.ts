@@ -13,7 +13,7 @@ let banksDir: string;
 let mainDbPath: string;
 
 beforeAll(async () => {
-	rootDir = await TempDir.create("@mnemopi-bank-derivation-");
+	rootDir = await TempDir.create("mnemopi-bank-derivation-");
 	dbDir = rootDir.join("mnemopi");
 	banksDir = path.join(dbDir, "banks");
 	await fs.mkdir(banksDir, { recursive: true });
@@ -40,7 +40,7 @@ function createBankFixture(bank: string, metadataRows: readonly Record<string, u
 describe("computeMnemopiBankScope (#2412)", () => {
 	// An ancestor `.git` appearing or disappearing used to repoint the same cwd to another bank.
 	it("returns the same per-project bank for one cwd regardless of git state", async () => {
-		await using baseDir = await TempDir.create("@mnemopi-stable-bank-");
+		await using baseDir = await TempDir.create("mnemopi-stable-bank-");
 		const project = baseDir.join("projects", "omp-workstation");
 		await fs.mkdir(project, { recursive: true });
 		const bank = () => computeMnemopiBankScope(undefined, project, "per-project").bank;
@@ -87,7 +87,7 @@ describe("extendRecallWithLegacyBanks (#2412)", () => {
 
 describe("legacy WAL bank recall (#16694)", () => {
 	it("does not create databases in empty bank directories", async () => {
-		await using dir = await TempDir.create("@mnemopi-missing-bank-");
+		await using dir = await TempDir.create("mnemopi-missing-bank-");
 		const bankDir = dir.join("banks", "empty");
 		await fs.mkdir(bankDir, { recursive: true });
 		expect(extendRecallWithLegacyBanks(["active"], dir.join("mnemopi.db"), dir.join("project"))).toEqual(["active"]);
@@ -95,7 +95,7 @@ describe("legacy WAL bank recall (#16694)", () => {
 	});
 
 	it("recalls a checkpointed WAL bank without sidecar files", async () => {
-		await using dir = await TempDir.create("@mnemopi-wal-recall-");
+		await using dir = await TempDir.create("mnemopi-wal-recall-");
 		const bankDir = dir.join("banks", "legacy");
 		await fs.mkdir(bankDir, { recursive: true });
 		const bankPath = path.join(bankDir, "mnemopi.db");
@@ -115,7 +115,7 @@ describe("legacy WAL bank recall (#16694)", () => {
 	});
 
 	it("does not recall a bank with another cwd in a live WAL", async () => {
-		await using dir = await TempDir.create("@mnemopi-live-wal-");
+		await using dir = await TempDir.create("mnemopi-live-wal-");
 		const bankDir = dir.join("banks", "legacy");
 		await fs.mkdir(bankDir, { recursive: true });
 		const bankPath = path.join(bankDir, "mnemopi.db");

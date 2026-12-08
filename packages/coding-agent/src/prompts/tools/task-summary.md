@@ -15,6 +15,14 @@
 {{preview}}
 </output>
 {% endif %}
+{% if handedOffJobs %}
+<handed-off-jobs>
+Still running when the agent finished; now yours: results arrive as your follow-ups. Not needed? Write `proc://<id>/kill` with empty `content`.
+{% for job in handedOffJobs %}
+- `{{job.id}}`: {{job.label}}
+{% endfor %}
+</handed-off-jobs>
+{% endif %}
 {% if mergeSummary %}
 <merge-summary>
 {{mergeSummary}}

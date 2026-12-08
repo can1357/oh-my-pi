@@ -370,7 +370,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		{ path: "an atomic rewrite (compaction, branch, entry discard)", tornTail: false },
 		{ path: "the synchronous rewrite an append runs on a session that needs repair", tornTail: true },
 	])("keeps another writer's entries in the file it owns after $path", async ({ tornTail }) => {
-		using tempDir = TempDir.createSync("@omp-session-rewrite-conflict-");
+		using tempDir = TempDir.createSync("omp-session-rewrite-conflict-");
 		const { file } = await createSession(tempDir.path());
 		// A torn line makes the next append replace the whole file.
 		if (tornTail) await fs.appendFile(file, '{"type":"message"\n');
@@ -409,7 +409,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	}
 
 	it("moves to a sibling instead of re-serializing forever when a writer without the lease races every retry", async () => {
-		using tempDir = TempDir.createSync("@omp-session-rewrite-raced-");
+		using tempDir = TempDir.createSync("omp-session-rewrite-raced-");
 		const { file } = await createSession(tempDir.path());
 		const storage = new RacedStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
@@ -480,7 +480,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 	])(
 		"moves to one sibling instead of writing a file another process owns, on $path",
 		async ({ firstTurns, firstWrite }) => {
-			using tempDir = TempDir.createSync("@omp-session-owned-elsewhere-");
+			using tempDir = TempDir.createSync("omp-session-owned-elsewhere-");
 			const { file: owned, sessionId: ownedId, artifactId } = await createSession(tempDir.path(), "tool output");
 			if (!artifactId) throw new Error("Expected artifact");
 			const ownedBytes = await Bun.file(owned).text();

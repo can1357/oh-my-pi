@@ -40,7 +40,7 @@ describe("read tool single-pass file access", () => {
 	let tmpDir: string;
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@read-single-pass-");
+		tmp = TempDir.createSync("read-single-pass-");
 		tmpDir = tmp.path();
 	});
 
