@@ -76,6 +76,9 @@ async function createFixture(overrides?: Record<string, unknown>) {
 		model,
 		modelRegistry,
 		refreshBaseSystemPrompt: vi.fn(async () => settled.resolve()),
+		// The startup adopts its summary in the session's registry mutation queue while no request bound the prompt.
+		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
+		promptUnanswered: () => true,
 	};
 	const start = (taskDepth = 0) =>
 		startMemoryStartupTask({

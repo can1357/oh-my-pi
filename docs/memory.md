@@ -23,7 +23,7 @@ memory:
 
 At session start, if a consolidated summary or manually captured lesson exists for the current project, it is injected into the system prompt as a **Memory Guidance** block. The summary and lessons share `memories.summaryInjectionTokenLimit`.
 
-If startup consolidation finishes after the first prompt build, the active session's summary snapshot is refreshed. Captured lessons remain pinned to the initial snapshot, so a concurrent `learn` call still affects only later sessions.
+If startup consolidation finishes after the first prompt build, the active session adopts the new summary together with the prompt rebuild that carries it, as long as no request has captured the prompt yet; the session file then records the new snapshot for a resumed process. Otherwise the session keeps the snapshot its prompt was built from, and the new summary waits for the next session. Advisors get the memory a prompt rebuild carried once that rebuild became the session's prompt, also under a fixed `systemPrompt`; after a failed switch to another session they get the session's own memory back, or none when a memory clear started meanwhile. Captured lessons remain pinned to the session's initial snapshot, so a concurrent `learn` call, or another session of the same project, affects only later sessions.
 
 - Treat memory as heuristic context — useful for process and prior decisions, not authoritative on current repo state.
 - Cite the memory artifact path when memory changes the plan, and pair it with current-repo evidence before acting.

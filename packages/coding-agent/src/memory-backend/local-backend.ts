@@ -1,7 +1,6 @@
 import {
 	buildMemoryToolDeveloperInstructions,
 	clearMemoryData,
-	clearMemoryToolDeveloperInstructionsCache,
 	enqueueMemoryConsolidation,
 	saveLearnedLesson,
 	startMemoryStartupTask,
@@ -30,8 +29,7 @@ export const localBackend: MemoryBackend = {
 		);
 	},
 	async clear(agentDir, cwd, session) {
-		clearMemoryToolDeveloperInstructionsCache(session);
-		await clearMemoryData(agentDir, cwd);
+		await clearMemoryData(agentDir, cwd, session);
 	},
 	async enqueue(agentDir, cwd) {
 		enqueueMemoryConsolidation(agentDir, cwd);

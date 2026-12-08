@@ -239,6 +239,7 @@ import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sh
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
+import { memoryClearsStarted } from "../memories";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
@@ -3161,6 +3162,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -8886,9 +8888,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#memory.settle();
 	}
 
-	/** Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. */
-	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
-		return this.#tools.refreshBaseSystemPrompt(commitIf);
+	/**
+	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild; `onPublished` runs in the
+	 * turn the rebuild's render becomes the base prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
+	 */
+	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: { onPublished?: () => void }): Promise<void> {
+		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
+	}
+
+	/**
+	 * Whether nothing binds the system prompt yet, on any model: the transcript holds no reply, and no primary model
+	 * call has captured the prompt (see {@link SessionTools.promptUnanswered}).
+	 */
+	promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered();
 	}
 
 	/** Replaces connected MCP tools, enabling new names without changing existing selections. */
@@ -15962,6 +15975,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		const previousBaseSystemPromptBeforeMemoryPromotion = this.#memory.promotionSnapshot;
+		// The memory block the advisors read: what this transcript's prompt published (a commit that makes a build the base
+		// prompt sets it, never a staged startup candidate), and the clears of the session's memory started so far.
+		const previousAdvisorMemoryPrompt = this.#advisors.memoryPrompt;
+		const previousMemoryClears = memoryClearsStarted(this);
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const previousTaskSiblingCandidate = this.sessionManager.getTaskSiblingCandidate();
@@ -16249,6 +16266,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.setTools(previousTools);
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
+			// The advisors read the memory this transcript's prompt published again, not the target's; after a clear of the
+			// session's memory started since, none until a build publishes what the clear left.
+			this.#advisors.setMemoryPrompt(
+				memoryClearsStarted(this) === previousMemoryClears ? previousAdvisorMemoryPrompt : undefined,
+			);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(

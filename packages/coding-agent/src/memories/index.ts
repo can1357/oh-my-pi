@@ -171,35 +171,93 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
+	sessionManager: Pick<
+		AgentSession["sessionManager"],
+		"getSessionFile" | "getSessionId" | "getCwd" | "getBranch" | "appendCustomEntry"
+	>;
 	agent?: { state: { messages: readonly unknown[] } };
 }
+
+/**
+ * A session whose startup adopts a consolidated summary
+ * ({@link refreshMemoryToolDeveloperInstructionsCacheAfterStartup}): it serializes the adoption with its prompt
+ * rebuilds, and tells whether a request has bound its prompt.
+ */
+type MemoryStartupSession = MemoryInstructionSession &
+	Pick<AgentSession, "runToolRegistryMutation" | "refreshBaseSystemPrompt" | "promptUnanswered">;
 
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
 	learned: string;
 }
 
-// The first user message means a request was built from the current prompt,
-// and any signed thinking it returns is bound to that prompt.
+// A transcript already holding input need not adopt startup changes. This is only an early exit: the first model
+// call can capture its prompt inside hooks before its user message is added, so publication checks promptUnanswered.
 function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
+/** The memory a session's prompt was built from, scoped to its identity, file and memory root, with its render. */
 interface CachedMemoryToolDeveloperInstructions {
+	sessionId: string;
 	sessionFile: string | undefined;
+	root: string;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
 	value: string | undefined;
 }
 
-const memoryToolDeveloperInstructionsBySession = new WeakMap<
-	MemoryInstructionSession,
+/**
+ * Keyed by the session manager: the SDK's first build, made before the session exists, and the session's later
+ * builds share it, so each reads the snapshot that session's prompt was built from, never another session's.
+ */
+const memoryToolDeveloperInstructionsBySessionManager = new WeakMap<
+	MemoryInstructionSession["sessionManager"],
 	CachedMemoryToolDeveloperInstructions
 >();
-const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+
+/** Per session manager, the clears of its memory that started and those still running ({@link clearMemoryData}). */
+const memoryClearsBySessionManager = new WeakMap<
+	MemoryInstructionSession["sessionManager"],
+	{ started: number; running: number }
+>();
+
+/**
+ * The clear generation of a read of the memory files starting now: undefined while a clear runs, whose removal of
+ * the files the read may see half done. A read records and caches what it read only while its generation is current.
+ */
+function memoryReadGeneration(session: MemoryInstructionSession): number | undefined {
+	const clears = memoryClearsBySessionManager.get(session.sessionManager);
+	if (!clears) return 0;
+	return clears.running > 0 ? undefined : clears.started;
+}
+
+/**
+ * How many clears of the session's memory have started ({@link clearMemoryToolDeveloperInstructionsCache}): a count
+ * taken before a session switch tells its rollback whether a clear started since.
+ */
+export function memoryClearsStarted(session: MemoryInstructionSession): number {
+	return memoryClearsBySessionManager.get(session.sessionManager)?.started ?? 0;
+}
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
+}
+
+/** The session's cached memory when it was read for the session's current file and `root`. */
+function cachedMemoryToolDeveloperInstructions(
+	session: MemoryInstructionSession,
+	root: string,
+): CachedMemoryToolDeveloperInstructions | undefined {
+	const cached = memoryToolDeveloperInstructionsBySessionManager.get(session.sessionManager);
+	if (
+		!cached ||
+		cached.sessionId !== session.sessionManager.getSessionId() ||
+		cached.sessionFile !== getMemoryInstructionSessionFile(session) ||
+		cached.root !== root
+	) {
+		return;
+	}
+	return cached;
 }
 
 // The session's branch records the snapshot its prompt was built from, so a resumed
@@ -240,6 +298,7 @@ function readPersistedMemoryToolDeveloperInstructionsSnapshot(
 async function readMemoryToolDeveloperInstructionsSnapshot(
 	memoryRoot: string,
 	settings: Settings,
+	mode: "all" | "summary" = "all",
 ): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
 	const cfg = loadMemoryConfig(settings);
 	if (!cfg.enabled) return undefined;
@@ -251,7 +310,7 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 		// Missing or unreadable summary — injection is best-effort; fall through
 		// so any captured lessons still surface on their own.
 	}
-	const learned = await readLearnedLessons(memoryRoot);
+	const learned = mode === "summary" ? "" : await readLearnedLessons(memoryRoot);
 	return { summary, learned };
 }
 
@@ -287,59 +346,96 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 function cacheMemoryToolDeveloperInstructions(
 	session: MemoryInstructionSession,
 	sessionFile: string | undefined,
+	root: string,
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
-): string | undefined {
+): CachedMemoryToolDeveloperInstructions {
 	const value = renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot, value });
-	return value;
+	const cached = { sessionId: session.sessionManager.getSessionId(), sessionFile, root, snapshot, value };
+	memoryToolDeveloperInstructionsBySessionManager.set(session.sessionManager, cached);
+	return cached;
 }
 
 /**
- * Drop the per-session memory instruction snapshot after explicit memory state
- * changes that must affect the active conversation immediately, such as
- * `/memory clear`.
+ * Invalidate the session's memory snapshot after an explicit memory change. Reads already in flight cannot refill it
+ * from the old files; {@link clearMemoryData} also excludes reads started during its asynchronous file removal.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
 	if (!session) return;
-	memoryToolDeveloperInstructionsBySession.delete(session);
+	const owner = session.sessionManager;
+	const clears = memoryClearsBySessionManager.get(owner) ?? { started: 0, running: 0 };
+	memoryClearsBySessionManager.set(owner, clears);
+	clears.started++;
+	memoryToolDeveloperInstructionsBySessionManager.delete(owner);
 	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
-	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
+	owner.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
 }
 
 /**
- * Refresh the active session's consolidated-memory snapshot after startup maintenance.
+ * Adopt the consolidated summary that startup maintenance wrote, together with the prompt rebuild that publishes it.
  *
- * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
- * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
- * It must not reread `learned.md`, because a `learn` call racing with startup
- * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ * Startup may finish after the first prompt build and write `memory_summary.md`. The session adopts that summary only
+ * while nothing binds its prompt: once a request went out, or a primary model call captured the prompt (the message
+ * count misses a first request still in its hooks), signed thinking may be bound to the prompt it carried, so the new
+ * summary waits for the next session, whose cache key (session file) differs. The summary becomes what the session's
+ * later builds read, and the snapshot its branch records for a resumed process, only when the rebuild publishes a
+ * prompt rendered from it, in the same turn; otherwise the cache goes back to the snapshot the session's prompt was
+ * built from, and the branch records nothing. A clear of the session's memory that starts before the publication
+ * wins. It must not reread `learned.md`: a `learn` call racing with startup belongs to the next session's memory
+ * prompt, not the active prompt-cache prefix, so the lessons are those the session's first build read.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-	session: MemoryInstructionSession,
+	session: MemoryStartupSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	isActive: () => boolean,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
+	const generation = memoryReadGeneration(session);
+	if (generation === undefined) return;
+	const owner = session.sessionManager;
+	const sessionId = owner.getSessionId();
 	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const root = getMemoryRoot(agentDir, cwd);
-	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
-	// This session's own record comes first: the per-root baseline is shared, and another session under
-	// the same root may have replaced it since this session's first build.
-	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
-	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
-	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
-	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
-	}
-	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings, "summary");
+	if (!isActive() || memoryConversationStarted(session)) return;
+	const cache = memoryToolDeveloperInstructionsBySessionManager;
+	const adoptable = () =>
+		session.sessionManager === owner &&
+		owner.getSessionId() === sessionId &&
+		getMemoryRoot(agentDir, owner.getCwd()) === root &&
+		getMemoryInstructionSessionFile(session) === sessionFile &&
+		isActive() &&
+		session.promptUnanswered() &&
+		memoryReadGeneration(session) === generation;
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const previous = cache.get(owner);
+		// This session's own record comes first, then the snapshot its first build cached.
+		const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+		const learned =
+			recorded?.learned ?? cachedMemoryToolDeveloperInstructions(session, root)?.snapshot?.learned ?? "";
+		const snapshot = current && { summary: current.summary, learned };
+		const staged = cacheMemoryToolDeveloperInstructions(session, sessionFile, root, snapshot, settings);
+		let published = false;
+		try {
+			await session.refreshBaseSystemPrompt(() => cache.get(owner) === staged && adoptable(), {
+				onPublished: () => {
+					published = true;
+					// Record only a change: the first build may have recorded this snapshot already.
+					if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
+						owner.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+					}
+				},
+			});
+		} finally {
+			if (!published && cache.get(owner) === staged) {
+				if (previous) cache.set(owner, previous);
+				else cache.delete(owner);
+			}
+		}
+	});
 }
 
 /**
@@ -347,7 +443,9 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
  *
  * `cwd` is the session's project directory, the same scope consolidation and
  * `learn` write to; never `settings.getCwd()`, which an embedding host may pin
- * to one directory for sessions spanning several projects.
+ * to one directory for sessions spanning several projects. A session reads its
+ * memory once per session file and memory root; the SDK's first build, made
+ * before the session exists, reads it for the session's manager.
  */
 export async function buildMemoryToolDeveloperInstructions(
 	agentDir: string,
@@ -357,37 +455,61 @@ export async function buildMemoryToolDeveloperInstructions(
 ): Promise<string | undefined> {
 	const root = getMemoryRoot(agentDir, cwd);
 	if (!session) {
-		const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-		memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+		return renderMemoryToolDeveloperInstructionsSnapshot(
+			await readMemoryToolDeveloperInstructionsSnapshot(root, settings),
+			settings,
+		);
 	}
+
+	const cached = cachedMemoryToolDeveloperInstructions(session, root);
+	if (cached) return cached.value;
 
 	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && cached.sessionFile === sessionFile) return cached.value;
-
+	const sessionId = session.sessionManager.getSessionId();
 	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
-	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
-	if (!persisted && snapshot) {
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	if (persisted) return cacheMemoryToolDeveloperInstructions(session, sessionFile, root, persisted, settings).value;
+	const generation = memoryReadGeneration(session);
+	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	// A clear that overlapped the read may have let it see files it was removing: record and cache nothing.
+	if (
+		generation === undefined ||
+		session.sessionManager.getSessionId() !== sessionId ||
+		memoryReadGeneration(session) !== generation ||
+		getMemoryInstructionSessionFile(session) !== sessionFile
+	) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 	}
-	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
-	// session's recorded snapshot.
-	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
+	if (snapshot) session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	return cacheMemoryToolDeveloperInstructions(session, sessionFile, root, snapshot, settings).value;
 }
 
 /**
- * Clear the persisted memory state and generated artifacts of one project.
+ * Clear the persisted memory state and generated artifacts of one project. With `session`, as `/memory clear` passes
+ * it, the session's memory snapshot is dropped too, and its branch records an empty one, so its next build, and a
+ * resumed process, read what the clear left: no read that overlaps the clear records or caches the files it removes.
  */
-export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
-	const db = openMemoryDb(getAgentDbPath(agentDir));
-	try {
-		clearMemoryDataInDb(db, cwd);
-	} finally {
-		closeMemoryDb(db);
+export async function clearMemoryData(
+	agentDir: string,
+	cwd: string,
+	session?: MemoryInstructionSession,
+): Promise<void> {
+	let clears: { started: number; running: number } | undefined;
+	if (session) {
+		clearMemoryToolDeveloperInstructionsCache(session);
+		clears = memoryClearsBySessionManager.get(session.sessionManager);
+		if (clears) clears.running++;
 	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
+	try {
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			clearMemoryDataInDb(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
+	} finally {
+		if (clears) clears.running--;
+	}
 }
 
 /**
@@ -426,10 +548,8 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => isMemoryStartupActive(options),
 	);
-	if (!isMemoryStartupActive(options)) return;
-	if (memoryConversationStarted(options.session)) return;
-	await options.session.refreshBaseSystemPrompt?.();
 }
 
 async function runPhase1(options: MemoryStartupOptions): Promise<void> {
