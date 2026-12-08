@@ -17,7 +17,7 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./agent-registry";
-import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -40,12 +40,6 @@ interface PersistedAgentMetadata {
 	/** The transcript of an agent an extension ran elsewhere (`ctx.startAgent`): see {@link EXTENSION_AGENT_ENTRY}. */
 	ranElsewhere?: boolean;
 }
-
-/**
- * Custom entry type `ctx.startAgent` writes first into the transcript it keeps, so a scan after a restart knows the
- * agent ran elsewhere (no local session to focus or revive) rather than guessing from a missing `session_init`.
- */
-export const EXTENSION_AGENT_ENTRY = "extension-agent";
 
 interface PersistedTranscript {
 	id: string;

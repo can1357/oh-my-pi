@@ -19,7 +19,7 @@ import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../../registry/agent-registry";
-import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-scan";
+import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
 import type { AgentOutputManager } from "../../task/output-manager";
 import {
