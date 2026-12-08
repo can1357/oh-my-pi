@@ -14,6 +14,7 @@ import { scoreBatches } from "../spotlight/shape/run";
 import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
 import { encodeHeat, SPOTLIGHT_VIEW_LINES } from "../tools/details/spotlight";
 import { lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 
 export interface SpotCommandArgs {
 	path: string;
@@ -43,15 +44,21 @@ function heatPaint(digit: string): (text: string) => string {
 	return chalk.dim;
 }
 
-/** The scored file, each line after its number and heat digit, tinted by heat. */
+/** The scored file, each line after its number, heat digit and a `│` rule, tinted by heat. */
 function printHeat(source: readonly string[], heat: string): void {
 	const digits = heat.padEnd(source.length, "-");
 	const width = String(source.length).length;
+	// Cut to the terminal on a TTY, past the `NNN d │ ` gutter; keep full lines when piped.
+	const room = process.stdout.isTTY ? Math.max(1, process.stdout.columns - width - 5) : undefined;
+	const rule = chalk.dim("│");
 	const out: string[] = [];
 	for (let i = 0; i < source.length; i++) {
 		const digit = digits[i];
 		const paint = heatPaint(digit);
-		out.push(`${chalk.dim(String(i + 1).padStart(width))} ${paint(digit === "-" ? "·" : digit)} ${paint(source[i])}`);
+		const text = replaceTabs(source[i]);
+		const shown = room === undefined ? text : truncateToWidth(text, room);
+		const gutter = `${chalk.dim(String(i + 1).padStart(width))} ${chalk.dim(paint(digit === "-" ? "·" : digit))} ${rule}`;
+		out.push(shown ? `${gutter} ${paint(shown)}` : gutter);
 	}
 	process.stdout.write(`${out.join("\n")}\n`);
 }
