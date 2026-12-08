@@ -3957,7 +3957,7 @@ export class Settings {
 			const imageSelector = (provider: string): string | undefined => {
 				// OpenRouter rows carry no gemini image-model swap (the gemini class
 				// binds to Google transports only), so its legacy target stays literal.
-				if (provider === "openrouter") return "openrouter/google/gemini-3-pro-image";
+				if (provider === "openrouter") return "openrouter/google/gemini-nano-banana-3";
 				const catalogProvider = legacyImageProviders[provider];
 				return catalogProvider ? bundledSelector(catalogProvider, model => model.imageModel) : undefined;
 			};
