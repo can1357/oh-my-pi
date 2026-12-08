@@ -16,7 +16,7 @@ import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-malformed-");
+installStatsTestIsolation("pi-stats-malformed-");
 
 const ENTRY_TIME = "2026-07-12T00:00:00.000Z";
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };

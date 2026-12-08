@@ -7,7 +7,7 @@ import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 it("restores nested-repo patch files beside a persisted transcript in capture order", async () => {
-	using tempDir = TempDir.createSync("@omp-artifacts-nested-");
+	using tempDir = TempDir.createSync("omp-artifacts-nested-");
 	const dir = tempDir.path();
 	const agentDir = path.join(dir, "main");
 	const transcript = [
@@ -53,7 +53,7 @@ it("counts a restored subagent in the subagent tree cost of the session whose tr
 	// Regression: a subagent restored from disk leaves its session's subagent tree cost when that total is taken
 	// by the session's id rather than its file (a run with no session file), or counts in another main
 	// session's total.
-	using tempDir = TempDir.createSync("@omp-artifacts-root-session-");
+	using tempDir = TempDir.createSync("omp-artifacts-root-session-");
 	const dir = tempDir.path();
 	const rootFile = path.join(dir, "main.jsonl");
 	await Bun.write(

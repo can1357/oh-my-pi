@@ -68,13 +68,16 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger, prompt, Snowflake, spillUrl, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { shakePlaceholder } from "@oh-my-pi/pi-utils/shake-text";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
@@ -152,7 +155,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -1131,25 +1134,13 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether the next request replays this turn's native Responses payload, so
-	 * its reasoning travels on the wire regardless of what `content` holds. The
-	 * same decision the tokenizer counts with, resolved from the live provider
-	 * session state exactly as the request resolves it.
-	 */
-	#replaysNativeHistory(message: AssistantMessage, nativeHistoryReplay: boolean): boolean {
-		return replaysNativeResponsesHistory(message, this.#model, { nativeHistoryReplay });
-	}
-
-	/**
 	 * Surgically reduce context by dropping heavy content ("shake").
 	 *
 	 * - `images` delegates to {@link dropImages}.
 	 * - `thinking` removes assistant reasoning blocks and their interrupted-thinking
-	 *   continuity quotes without replacement text. A turn whose native payload the request
-	 *   replays is left untouched instead: those blocks are not on the wire, so
-	 *   removing them would change nothing the model receives and would credit
-	 *   tokens that stay billed. Kept blocks are reported through
-	 *   {@link ShakeResult.thinkingBlocksKept}.
+	 *   continuity quotes without replacement text. Content the next request still
+	 *   replays natively is left untouched: removing it would save nothing at
+	 *   the provider. Kept blocks are reported through {@link ShakeResult.thinkingBlocksKept}.
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
 	 *   with short placeholders that embed a `local://N.log` recovery link.
 	 *
@@ -1186,6 +1177,11 @@ export class SessionMaintenance {
 			const countOptions = { excludeEncryptedReasoning: true } as const;
 			const model = this.#host.model();
 			const nativeHistoryReplay = openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState);
+			const agyDigests = antigravityCliReplayedDigests(
+				model,
+				this.#host.providerSessionState,
+				this.#host.sessionId(),
+			);
 			for (const [index, entry] of branchEntries.entries()) {
 				let saved: number;
 				if (entry.type === "message" && entry.message.role === "assistant") {
@@ -1195,9 +1191,11 @@ export class SessionMaintenance {
 						if (block.type === "thinking" || block.type === "redactedThinking") dropped++;
 					}
 					if (dropped === 0) continue;
-					// The native payload still supplies this turn; removing its typed
-					// blocks would not change what the provider receives.
-					if (this.#replaysNativeHistory(message, nativeHistoryReplay)) {
+					const payload = message.providerPayload;
+					if (
+						agyDigests?.has(payload?.type === "antigravityCli" ? payload.digest : transcriptDigest([message])) ||
+						replaysNativeResponsesHistory(message, model, { nativeHistoryReplay })
+					) {
 						replayedBlocks += dropped;
 						continue;
 					}
@@ -1223,7 +1221,9 @@ export class SessionMaintenance {
 					if (note?.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 					if (note.content === "" && note.excludeFromContext) continue;
 					const projected = "role" in note ? note : customMessageEntryMessage(note);
-					saved = projected ? this.#tokenizer.countMessages(convertToLlm([projected], model), countOptions) : 0;
+					const messages = projected ? convertToLlm([projected], model) : [];
+					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
+					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.
 					note.content = "";
@@ -1283,7 +1283,7 @@ export class SessionMaintenance {
 		}
 		let artifactId = reservedArtifact.id;
 		const calculateReplacementState = (id: string | undefined) => {
-			const replacements = regions.map((region, index) => this.#shakeElidePlaceholder(region, index, id));
+			const replacements = regions.map((region, index) => shakePlaceholder(region.tokens, index + 1, id));
 			const replacementTokenCounts = replacements.map(replacement =>
 				replacement.length > 0 ? this.#tokenizer.countTokens(replacement) : 0,
 			);
@@ -1412,12 +1412,6 @@ export class SessionMaintenance {
 		}
 	}
 
-	#shakeElidePlaceholder(region: ShakeRegion, index: number, artifactId: string | undefined): string {
-		if (artifactId) {
-			return `[shaken ~${region.tokens} tokens — recover: ${spillUrl(artifactId)} (region ${index + 1})]`;
-		}
-		return `[shaken ~${region.tokens} tokens]`;
-	}
 	/** Concatenate original regions into the persisted shake artifact body. */
 	#shakeArtifactText(regions: ShakeRegion[]): string {
 		const parts: string[] = [];
@@ -2902,11 +2896,6 @@ export class SessionMaintenance {
 					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
-					// Isolate from the live turn: remote compaction transports key
-					// sticky provider sessions by sessionId, and a speculation
-					// overlapping the live stream must never interleave with it.
-					sessionId: `${this.#host.sessionId()}:spec:${Snowflake.next()}`,
-					preferWebsockets: false,
 				},
 				candidates,
 				onAttempt,
@@ -4397,6 +4386,7 @@ export class SessionMaintenance {
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
+			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
 	}

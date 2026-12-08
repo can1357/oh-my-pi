@@ -26,7 +26,7 @@ async function settle(session: AgentSession) {
 // Guards the SDK/session boundary: browser and computer stay outside the tool
 // registry while their eval preludes follow live, session-local settings.
 describe("AgentSession eval preludes", () => {
-	const kit = new LeanSessionKit("@pi-computer-toggle-", { keys: ["google", "openai"] });
+	const kit = new LeanSessionKit("pi-computer-toggle-", { keys: ["google", "openai"] });
 	afterEach(() => kit.disposeSessions());
 	afterAll(() => kit[Symbol.asyncDispose]());
 
