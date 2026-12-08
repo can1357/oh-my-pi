@@ -117,7 +117,31 @@ describe("edit auto-repair", () => {
 			["edit-repair", "stop", 0.1],
 			["edit-repair", "stop", 0.1],
 		]);
-		expect(journaled[1]?.completion?.reply).toBe("(((");
+		expect(journaled.every(entry => entry.completion === undefined)).toBe(true);
 		expect(sessionManager.getUsageStatistics().cost).toBeCloseTo(0.6, 10);
 	}, 20_000);
+
+	it("skips writing the repair when the file changes concurrently on disk", async () => {
+		using tempDir = TempDir.createSync("omp-edit-repair-");
+		const filePath = path.join(tempDir.path(), "sample.ts");
+		await Bun.write(filePath, BROKEN);
+		const concurrentSave = "export function beta(b: number): number {\n\treturn b * 3;\n}\n";
+		let writethroughCalls = 0;
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			await Bun.write(filePath, concurrentSave);
+			return createAssistantMessage(PREV);
+		});
+		const session = repairSession(Settings.isolated({ "edit.autoRepair.enabled": true }), {});
+		const outcome = await attemptEditAutoRepair({
+			session,
+			snapshot: { path: filePath, prev: PREV, next: BROKEN },
+			writethrough: () => {
+				writethroughCalls++;
+				throw new Error("repair overwrote a concurrent save");
+			},
+		});
+		expect(outcome).toBeUndefined();
+		expect(writethroughCalls).toBe(0);
+		expect(await Bun.file(filePath).text()).toBe(concurrentSave);
+	});
 });
