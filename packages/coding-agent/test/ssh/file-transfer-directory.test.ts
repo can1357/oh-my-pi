@@ -16,7 +16,7 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 	let onSpawn: (() => void) | undefined;
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@ssh-directory-");
+		dir = TempDir.createSync("ssh-directory-");
 		fixture = dir.path();
 		onSpawn = undefined;
 		fakeSshTransport(

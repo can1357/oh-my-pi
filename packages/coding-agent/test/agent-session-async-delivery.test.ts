@@ -288,7 +288,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	});
 
 	it("keeps ACP follow-ups visible during final output and folds only completions after end_turn", async () => {
-		await using temp = await TempDir.create("@acp-async-delivery-");
+		await using temp = await TempDir.create("acp-async-delivery-");
 		const mock = createMockModel({
 			responses: [
 				{ content: ["First answer"] },
@@ -459,7 +459,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	});
 
 	it("keeps healthy follow-up output recoverable when another job's capture failed", async () => {
-		await using temp = await TempDir.create("@capture-followup-mixed-");
+		await using temp = await TempDir.create("capture-followup-mixed-");
 		const store = artifactStore(temp);
 		const { manager, settings } = await startSession({ agentId: "MixedCaptureOwner", sessionManager: store });
 		const complete = `${"healthy output\n".repeat(600)}FOLLOWUP-UNIQUE-MIDDLE\n${"healthy tail\n".repeat(600)}`;
@@ -507,7 +507,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	});
 
 	it("links a background bash follow-up to the sink's raw capture instead of its elided body", async () => {
-		await using temp = await TempDir.create("@bash-followup-raw-");
+		await using temp = await TempDir.create("bash-followup-raw-");
 		const store = artifactStore(temp);
 		const { manager, settings } = await startSession({
 			agentId: "RawCaptureOwner",
@@ -673,7 +673,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		}
 
 		it("cancels the outgoing session's background jobs when resuming another session", async () => {
-			using tempDir = TempDir.createSync("@pi-resume-async-jobs-");
+			using tempDir = TempDir.createSync("pi-resume-async-jobs-");
 			const { manager, mock, targetSessionFile } = await startResumableSession(tempDir);
 			const { gate, run } = gatedJob("PRIOR SESSION RESULT", true);
 			manager.register("bash", "outgoing session job", run, { id: "outgoing-job", ownerId: "Main" });
@@ -692,7 +692,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		});
 
 		it("does not start a turn for an outgoing job that finishes while the resumed session loads", async () => {
-			using tempDir = TempDir.createSync("@pi-resume-mid-switch-");
+			using tempDir = TempDir.createSync("pi-resume-mid-switch-");
 			const { manager, mock, targetSessionFile } = await startResumableSession(tempDir);
 			const { gate, run } = gatedJob("MID-SWITCH RESULT");
 			manager.register("bash", "outgoing session job", run, { id: "mid-switch-job", ownerId: "Main" });
@@ -716,7 +716,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		});
 
 		it("keeps background jobs across a same-session reload and a resume whose cwd is rejected", async () => {
-			using tempDir = TempDir.createSync("@pi-resume-cwd-reject-");
+			using tempDir = TempDir.createSync("pi-resume-cwd-reject-");
 			const { manager, targetSessionFile } = await startResumableSession(tempDir);
 			const target = await SessionManager.open(targetSessionFile);
 			target.setCwdWithoutRelocation(tempDir.join("other-project"));
@@ -736,7 +736,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		});
 
 		it("keeps a job that a session_switch hook starts for the resumed session", async () => {
-			using tempDir = TempDir.createSync("@pi-resume-hook-job-");
+			using tempDir = TempDir.createSync("pi-resume-hook-job-");
 			const { gate, run } = gatedJob("RESUMED SESSION RESULT");
 			const { manager, targetSessionFile } = await startResumableSession(tempDir, (pi, jobs) => {
 				pi.on("session_switch", () => {

@@ -63,13 +63,13 @@ export function useInteractiveMode(options: { streaming?: boolean; initialized?:
 	beforeAll(async () => {
 		initTheme();
 		resetSettingsForTest();
-		settingsDir = TempDir.createSync("@pi-mode-fixture-settings-");
+		settingsDir = TempDir.createSync("pi-mode-fixture-settings-");
 		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
 		authStorage = createInMemoryAuthStorage();
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-mode-fixture-");
+		tempDir = TempDir.createSync("pi-mode-fixture-");
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
 		session = new AgentSession({

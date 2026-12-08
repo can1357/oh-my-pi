@@ -2,7 +2,9 @@
  * Final async `task`/job snapshots vs. the tool call's own lifecycle. A final async frame arriving
  * BEFORE the call's end is partial: the block stays tracked so `tool_execution_end` still delivers the
  * result (the "disappearing task call"). One arriving AFTER an end that parked the block as
- * background finalizes and untracks it.
+ * background finalizes and untracks it. The files a backgrounded call's job changed show as cards
+ * once its settled frame lands; a rebuild from the session's record of that frame (a resume) shows
+ * the call's final output and those files.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -12,6 +14,7 @@ import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { JOB_RESULT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { type BashToolDetails, formatBackgroundNotice } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { isSettled } from "@oh-my-pi/pi-tui";
@@ -217,6 +220,7 @@ describe("EventController async update finalization", () => {
 			contentInHistory: node => term.backend.contentInHistory(node),
 			replayHistory: () => replays++,
 			redescribe: () => {},
+			renew: () => {},
 		});
 		const frame = async (...events: object[]) => {
 			await fixture.feed(...events);
@@ -394,5 +398,79 @@ describe("EventController async update finalization", () => {
 		expect(isSettled(card.block.node)).toBe(false);
 		await fixture.feed({ type: "agent_start" });
 		expect(isSettled(card.block.node)).toBe(true);
+	});
+
+	describe("files a backgrounded call's job changed", () => {
+		const changes = [
+			{
+				tool: "write",
+				mode: "execute",
+				exitCode: 0,
+				args: { path: "/repo/generated-notes.txt", content: "hello\n" },
+				inner: { resolvedPath: "/repo/generated-notes.txt" },
+			},
+		];
+		const lastFrame = {
+			content: [{ type: "text", text: "Generated the notes file." }],
+			details: { async: { state: "completed", jobId: "bash-1", type: "bash" }, exitCode: 0, changes },
+		};
+		const settled = (toolCallId: string) => update(toolCallId, "bash", lastFrame);
+		const args = { command: "./generate" };
+
+		it("draws them once the job settles", async () => {
+			const fixture = setup();
+			fixture.ctx.viewSession.messages.push(callMessage("tc-bash", "bash", args));
+			await fixture.start("tc-bash", "bash", args);
+			await fixture.feed(bashEnd());
+			expect(transcriptText(fixture.ctx.shell, 120)).not.toContain("generated-notes.txt");
+			await fixture.feed(settled("tc-bash"));
+			expect(transcriptText(fixture.ctx.shell, 120)).toContain("generated-notes.txt");
+		});
+
+		it("draws nothing for a job of a call the viewed conversation never made", async () => {
+			const fixture = setup();
+			await fixture.feed(settled("tc-elsewhere"));
+			expect(transcriptText(fixture.ctx.shell, 120)).not.toContain("generated-notes.txt");
+		});
+
+		it("shows the job's output and files after a rebuild from the session's record of its last frame", () => {
+			const fixture = setup();
+			fixture.ctx.toolOutputExpanded = true;
+			fixture.ctx.viewSession.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+				toolCallId: "tc-bash",
+				toolName: "bash",
+				result: lastFrame,
+			});
+			fixture.replayHelpers().renderSessionContext({
+				messages: [
+					callMessage("tc-bash", "bash", args),
+					toolResult("tc-bash", "bash", bashResult(formatBackgroundNotice("bash-1", 300))),
+				],
+			} as SessionContext);
+			const text = transcriptText(fixture.ctx.shell, 120);
+			expect(text).toContain("Generated the notes file.");
+			expect(text).not.toContain(formatBackgroundNotice("bash-1", 300));
+			expect(text).toContain("generated-notes.txt");
+		});
+
+		it("draws them once when a focus rebuild replays the recorded frame", async () => {
+			const fixture = setup();
+			fixture.ctx.viewSession.sessionManager.appendCustomEntry(JOB_RESULT_CUSTOM_TYPE, {
+				toolCallId: "tc-bash",
+				toolName: "bash",
+				result: lastFrame,
+			});
+			const call = callMessage("tc-bash", "bash", args);
+			fixture.ctx.viewSession.messages.push(call);
+			fixture.replayHelpers().renderSessionContext({
+				messages: [call, toolResult("tc-bash", "bash", bashResult(formatBackgroundNotice("bash-1", 300)))],
+			} as SessionContext);
+			const cards = () => transcriptText(fixture.ctx.shell, 120).split("generated-notes.txt").length - 1;
+			const rebuilt = cards();
+			expect(rebuilt).toBeGreaterThan(0);
+			// The session keeps the job's last frame among its active updates; focus replays it after the rebuild.
+			await fixture.feed(settled("tc-bash"));
+			expect(cards()).toBe(rebuilt);
+		});
 	});
 });

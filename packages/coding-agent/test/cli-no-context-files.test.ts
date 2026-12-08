@@ -33,7 +33,7 @@ describe("--no-context-files", () => {
 	const originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
 	beforeAll(async () => {
-		tempDir = await TempDir.create("@cli-no-context-files-");
+		tempDir = await TempDir.create("cli-no-context-files-");
 		// User-level discovery reads the process-global agent dir and home: point both at the
 		// fixture so neither run picks up the developer's own config.
 		setAgentDir(tempDir.join("home/.omp/agent"));

@@ -81,19 +81,30 @@ test("two terminal restarts reopen the journal without retaining either previous
 	try {
 		let previous: Process | undefined;
 		for (const command of ["/restart", "/restart", "/quit"]) {
-			while (!output.includes(answer) && !settled) {
+			if (previous) {
+				// The old runtime may redraw the answer after receiving /restart.
+				// Wait for it to exit rather than mistaking that output for the replacement.
+				expect(await previous.waitForExit({ timeoutMs: 15_000 })).toBe(true);
+				expect(previous.status()).toBe(ProcessStatus.Exited);
+			}
+			let children: Process[] = [];
+			let renderedAnswer = false;
+			while (!settled) {
+				// Teardown disables bracketed paste; the replacement enables it before
+				// its first frame. Ignore any delayed redraw from the old runtime.
+				const stopped = previous ? output.indexOf("\x1b[?2004l") : -1;
+				const started = previous && stopped >= 0 ? output.indexOf("\x1b[?2004h", stopped) : -1;
+				renderedAnswer = previous ? started >= 0 && output.indexOf(answer, started) >= 0 : output.includes(answer);
+				const launcher = Process.fromPid(pty.pid() ?? 0);
+				children = launcher?.children().filter(child => child.status() === ProcessStatus.Running) ?? [];
+				if (renderedAnswer && children.length > 0) break;
 				await changed.promise;
 				changed = Promise.withResolvers<void>();
 			}
-			if (!output.includes(answer)) throw new Error(`Saved answer did not appear: ${output.slice(-1200)}`);
-			const launcher = Process.fromPid(pty.pid() ?? 0);
-			const children = launcher?.children().filter(child => child.status() === ProcessStatus.Running);
+			if (!renderedAnswer) throw new Error(`Saved answer did not appear after restart: ${output.slice(-1200)}`);
 			expect(children).toHaveLength(1);
-			const runtime = children?.[0];
-			if (previous) {
-				expect(runtime?.pid).not.toBe(previous.pid);
-				expect(previous.status()).toBe(ProcessStatus.Exited);
-			}
+			const runtime = children[0];
+			if (previous) expect(runtime?.pid).not.toBe(previous.pid);
 			previous = runtime;
 			output = "";
 			pty.write(`${command}\r`);
