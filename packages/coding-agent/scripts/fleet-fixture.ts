@@ -473,7 +473,9 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		retryAgent: () => {},
 		retryJob: () => {},
 		cancelJob: () => {},
-		openThread: () => false,
+		openThread: () => {},
+		canOpenThread: () => false,
+		sheetJobs: () => new Set(),
 		showTape: () => {},
 	};
 	const feed = new TrayFeed(host, model);
