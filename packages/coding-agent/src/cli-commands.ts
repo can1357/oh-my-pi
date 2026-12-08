@@ -279,6 +279,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.renderHelp,
 	},
 	{
+		name: "render-system",
+		load: () => import("./commands/render-system").then(m => m.default),
+		help: commandHelp.renderSystemHelp,
+	},
+	{
 		name: "skill",
 		load: () => import("./commands/skill").then(m => m.default),
 		aliases: ["skills"],

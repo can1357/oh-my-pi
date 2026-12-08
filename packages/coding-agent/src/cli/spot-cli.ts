@@ -1,6 +1,6 @@
 /**
- * `omp spot`: Stencil Spotlight's attention over one file's lines, printed
- * with each line heat-tinted by its score.
+ * `omp spot`: Stencil Spotlight's attention over the lines of one file (or of
+ * text piped on stdin), printed with each line heat-tinted by its score.
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
@@ -13,17 +13,20 @@ import { shapeProbeFor } from "../spotlight/shape";
 import { scoreBatches } from "../spotlight/shape/run";
 import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
 import { encodeHeat, heatRanks, SPOTLIGHT_VIEW_LINES } from "../tools/details/spotlight";
-import { lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
+import { decodeText, lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 
 export interface SpotCommandArgs {
-	path: string;
+	/** File to score; unset or `-` reads stdin. */
+	path?: string;
+	/** Name Spotlight reads the text under (`read <name>`); defaults to the path, or `stdin`. */
+	name?: string;
 	/** Goal the lines should matter for; unset spots overall importance. */
 	query?: string;
 	json?: boolean;
 }
 
-/** Largest file read: past it the head is scored, and a note says so. */
+/** Largest file or stdin read: past it the head is scored, and a note says so. */
 const FILE_BYTES = 1024 * 1024;
 
 /**
@@ -146,19 +149,26 @@ function printHeat(source: readonly string[], ranks: readonly (number | null)[],
 	process.stdout.write(`${out.join("\n")}\n`);
 }
 
-/** Why a file could not be scored, phrased for the user. */
-function readFailure(path: string, error: ReadTextError): string {
-	if (error.kind === "binary") return `${path} is not a text file`;
-	if (error.kind === "empty") return `${path} is empty`;
+/** Why the input could not be scored, phrased for the user. */
+function readFailure(label: string, error: ReadTextError): string {
+	if (error.kind === "binary") return `${label} is not text`;
+	if (error.kind === "empty") return `${label} is empty`;
 	return error.message;
 }
 
-/** Run `omp spot`: read the file, rank its lines with Spotlight, and print them heat-tinted (or emit JSON). */
+/** Run `omp spot`: read the file or stdin, rank its lines with Spotlight, and print them heat-tinted (or emit JSON). */
 export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
-	if (!cmd.path.trim()) {
-		console.error(chalk.red("Error: path is required"));
+	// Unset reads stdin.
+	const path = cmd.path === "-" ? undefined : cmd.path;
+	if (path === undefined && process.stdin.isTTY) {
+		console.error(chalk.red("Error: pass a file to score, or pipe text on stdin"));
 		process.exit(1);
 	}
+	if (path !== undefined && !path.trim()) {
+		console.error(chalk.red("Error: path is empty"));
+		process.exit(1);
+	}
+	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
 	if (cfgNoSpotlight.get(settings) || cfgOffline.get(settings)) {
@@ -167,11 +177,13 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	}
 	let read: ReadText;
 	try {
-		const filesystem = new InternalUrlFilesystem({ context: { cwd }, tier: "read" });
-		read = await readText(filesystem, cmd.path, FILE_BYTES);
+		read =
+			path === undefined
+				? decodeText(await Bun.stdin.bytes(), FILE_BYTES)
+				: await readText(new InternalUrlFilesystem({ context: { cwd }, tier: "read" }), path, FILE_BYTES);
 	} catch (error) {
 		if (!(error instanceof ReadTextError)) throw error;
-		console.error(chalk.red(`Error: ${readFailure(cmd.path, error)}`));
+		console.error(chalk.red(`Error: ${readFailure(label, error)}`));
 		process.exit(1);
 	}
 	const all = splitLines(read.text);
@@ -186,7 +198,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	try {
 		const { index, batches } = scoreBatches(source);
 		if (!index.length) {
-			console.error(chalk.yellow(`${cmd.path}: no scorable lines`));
+			console.error(chalk.yellow(`${label}: no scorable lines`));
 			process.exitCode = 1;
 			return;
 		}
@@ -195,7 +207,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 			batches.map(batch =>
 				client.rank({
 					state: query ? { task: query, intent: query } : {},
-					source: `read ${cmd.path}`,
+					source: `read ${label}`,
 					items: batch.items,
 					questions: { line: shapeProbeFor(query) },
 					thinking,
@@ -213,7 +225,8 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		const cost = replies.reduce((total, reply) => total + reply.costUsd, 0);
 		if (cmd.json) {
 			const payload = {
-				path: cmd.path,
+				path: path ?? "-",
+				name: label,
 				model: client.model,
 				thinking,
 				lines: source.length,
@@ -227,14 +240,14 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 			return;
 		}
 		if (read.truncated) {
-			process.stderr.write(chalk.dim(`note: scored only the first ${formatBytes(read.bytes)} of ${cmd.path}\n`));
+			process.stderr.write(chalk.dim(`note: scored only the first ${formatBytes(read.bytes)} of ${label}\n`));
 		}
 		if (all.length > source.length) {
 			process.stderr.write(chalk.dim(`note: scored only the first ${source.length} of ${all.length} lines\n`));
 		}
 		process.stderr.write(
 			chalk.dim(
-				`spot ${cmd.path} · ${source.length} lines · ${client.model}/${thinking} · ${batches.length} request${batches.length === 1 ? "" : "s"} · ${formatDuration(ms)} · ${formatNumber(tokens)} tokens · $${cost.toFixed(4)}\n`,
+				`spot ${label} · ${source.length} lines · ${client.model}/${thinking} · ${batches.length} request${batches.length === 1 ? "" : "s"} · ${formatDuration(ms)} · ${formatNumber(tokens)} tokens · $${cost.toFixed(4)}\n`,
 			),
 		);
 		const ranks = heatRanks(scores);
