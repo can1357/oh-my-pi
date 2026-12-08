@@ -106,6 +106,7 @@ import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
+import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
@@ -665,10 +666,30 @@ export interface ExtensionModelQuery {
 /** Runtime host mode exposed to Pi-compatible extensions. */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
-/** Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`. */
+/**
+ * Host wiring for the owning session's async jobs, backing `ctx.getAsyncJobSnapshot`/`ctx.cancelAsyncJob`, and
+ * `ctx.startAsyncJob` when the session has a job manager.
+ */
 export interface ExtensionAsyncJobAccess {
 	getSnapshot(): AsyncJobSnapshot | null;
 	cancel(id: string): boolean;
+	/** The session's job manager; without it `ctx.startAsyncJob` is absent. */
+	manager?: AsyncJobManagerApi;
+}
+
+/** What a job body started by {@link ExtensionContext.startAsyncJob} receives. */
+export interface ExtensionAsyncJobRunContext {
+	/** Id of the job, as `wait`, `cancel`, and job listings show it. */
+	jobId: string;
+	/** Aborted when the job is cancelled (`cancel`, the job list, `ctx.cancelAsyncJob`) or the session ends. */
+	signal: AbortSignal;
+	/** Whether `signal` aborted because the session ended rather than a cancel: work elsewhere may keep running. */
+	isShutdown(): boolean;
+	/**
+	 * Replace the job's progress text, which job views show as its output while it runs. Like a background `bash`
+	 * job's output, only its last 50 KB (at most 3000 lines) is kept.
+	 */
+	reportProgress(text: string): Promise<void>;
 }
 
 /**
@@ -1008,6 +1029,19 @@ export interface ExtensionContext {
 	 * Optional: present only in hosts that run live sessions (currently interactive mode).
 	 */
 	startLive?(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
+	/**
+	 * Run `run` as a background job of this session's agent and return its id at once. `wait`, `cancel`,
+	 * `proc://` and the job list treat it like a native job: cancelling aborts `signal`, the string `run`
+	 * resolves to is delivered to the agent as the job's result, and a rejection fails the job with its message.
+	 * A result or message above `tools.artifactSpillThreshold` keeps its head and tail and links the full text
+	 * saved as a session artifact. `label` and `options.intent` are cut to one escape-free line of 120 characters.
+	 * Throws at the session's running-job limit. Optional: absent when the session has no job manager.
+	 */
+	startAsyncJob?(
+		label: string,
+		run: (job: ExtensionAsyncJobRunContext) => Promise<string>,
+		options?: { intent?: string },
+	): string;
 	/** Structured memory runtime for status/search/save across the configured backend. */
 	memory?: MemoryRuntimeContext;
 	/** `/annotate` as an API: build or collect annotation feedback on text and diffs. */

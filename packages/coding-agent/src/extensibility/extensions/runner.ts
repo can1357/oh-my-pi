@@ -51,6 +51,7 @@ import {
 	dropMalformedContextMessages,
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
+import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -2161,6 +2162,15 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const jobManager = this.#asyncJobs?.manager;
+		// Jobs belong to this runner's session agent, the only owner here with a delivery sink:
+		// an advisor-scoped `agent` would strand them where nothing waits, delivers, or cancels.
+		const jobHost = jobManager && {
+			manager: jobManager,
+			ownerId: this.agent.id,
+			settings: this.settings,
+			sessionManager: this.sessionManager,
+		};
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2229,6 +2239,7 @@ export class ExtensionRunner {
 					}
 				: undefined,
 			startLive: this.#startLiveFn,
+			startAsyncJob: jobHost ? (label, run, options) => startExtensionJob(jobHost, label, run, options) : undefined,
 			localProtocolOptions: this.localProtocolOptions,
 			memory: this.#getMemoryFn?.(),
 			// A getter, not a value: `createHandlerContext` scopes a handler via `Object.create(ctx)`, and
