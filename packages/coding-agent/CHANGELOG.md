@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed cross-project SQL, Redis, and memory session lookups in SDK hosts, including ACP hosts that pass `sessionStorage` ([#22212](https://github.com/can1357/oh-my-pi/pull/22212) by [@sjawhar](https://github.com/sjawhar)).
+- Cross-project stored sessions now appear in SDK and ACP hosts, and metadata reloads show current peer titles ([#22212](https://github.com/can1357/oh-my-pi/pull/22212) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.9] - 2026-12-08
 

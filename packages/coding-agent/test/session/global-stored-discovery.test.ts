@@ -5,7 +5,8 @@
  * through a real `AcpAgent`, including what another store wrote after this one opened. Memory and SQLite always run;
  * PostgreSQL, MariaDB/MySQL and Redis run when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
  * `OMP_TEST_REDIS_URL` name a server. Each case uses a table or key prefix of its own. A gated backend drives
- * `IndexedSessionStorage` through overlapping metadata reloads whose reads return newest first.
+ * `IndexedSessionStorage` through overlapping metadata reloads, whose mixed refresh and reconcile calls serialize,
+ * and through mutations that commit, fail or abandon publication on either side of a metadata application.
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -40,7 +41,12 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { loadPinnedSessionIds } from "@oh-my-pi/pi-coding-agent/session/session-pins";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	MemorySessionStorage,
+	type SessionStorage,
+	SessionWriteConflictError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -118,6 +124,11 @@ interface IndexReadHold {
 	release(): void;
 }
 
+interface BodyWriteHold {
+	captured: Promise<void>;
+	release(): void;
+}
+
 interface Store {
 	/** The storage the sessions are saved through. */
 	writer: SessionStorage;
@@ -127,6 +138,10 @@ interface Store {
 	refuseWrites(refuse: boolean): void;
 	/** Hold the next real SQL index result after its rows have been read. */
 	holdNextIndexRead?(): IndexReadHold;
+	/** Hold the next SQL body write before it reaches the real backend. */
+	holdNextBodyWrite?(): BodyWriteHold;
+	/** Actual SQL content queries or Redis GET/GETRANGE requests for this path. */
+	bodyReads(path: string): number;
 	/**
 	 * Whole-index reads the backend was asked for so far, failed ones included (SQL `SELECT path, mtime_ms, …`, Redis
 	 * `HGETALL <prefix>meta`).
@@ -145,14 +160,21 @@ function redisClient(
 	raw: RedisClient,
 	refused: () => boolean,
 	onHgetall: (key: string) => void,
+	onContentRead: (key: string) => void,
 ): RedisSessionStorageClient {
 	return {
 		send: (command, args) =>
 			refused() && /OMP_(WRITE_FULL|APPEND)/.test(args[0] ?? "")
 				? Promise.reject(new Error(WRITE_REFUSED))
 				: raw.send(command, args),
-		get: key => raw.get(key),
-		getrange: (key, start, end) => raw.getrange(key, start, end),
+		get: key => {
+			onContentRead(key);
+			return raw.get(key);
+		},
+		getrange: (key, start, end) => {
+			onContentRead(key);
+			return raw.getrange(key, start, end);
+		},
 		strlen: key => raw.strlen(key),
 		set: (key, value) => raw.set(key, value),
 		append: (key, value) => raw.append(key, value),
@@ -176,12 +198,18 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 			reopen: async () => memory,
 			refuseWrites: () => {},
 			indexReads: () => 0,
+			bodyReads: () => 0,
 			failNextIndexRead: () => {},
 			close: async () => {},
 		};
 	}
 	const tag = `omp_global_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const opened: SessionStorage[] = [];
+	const contentReads = new Map<string, number>();
+	const readContent = (path: string): void => {
+		contentReads.set(path, (contentReads.get(path) ?? 0) + 1);
+	};
+	const bodyReads = (path: string): number => contentReads.get(path) ?? 0;
 	let refusing = false;
 	const refuseWrites = (refuse: boolean): void => {
 		refusing = refuse;
@@ -206,6 +234,7 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 			key => {
 				if (key === `${tag}:meta`) readIndex();
 			},
+			key => readContent(key.slice(`${tag}:file:`.length)),
 		);
 		const reopen = async (): Promise<SessionStorage> => {
 			const storage = await RedisSessionStorage.create({ client, prefix: `${tag}:` });
@@ -224,6 +253,7 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 				reopen,
 				refuseWrites,
 				indexReads: () => indexReadCount,
+				bodyReads,
 				failNextIndexRead,
 				close,
 			};
@@ -249,7 +279,31 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 		});
 		return { captured: captured.promise, release };
 	};
+	const heldBodyWrites: Array<() => Promise<void>> = [];
+	const releaseBodyWrites = new Set<() => void>();
+	const holdNextBodyWrite = (): BodyWriteHold => {
+		const captured = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const release = (): void => {
+			gate.resolve();
+			releaseBodyWrites.delete(release);
+		};
+		releaseBodyWrites.add(release);
+		heldBodyWrites.push(async () => {
+			captured.resolve();
+			await gate.promise;
+		});
+		return { captured: captured.promise, release };
+	};
 	const run = async (executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
+		if (/^(INSERT|UPDATE) /.test(query) && query.includes("content")) {
+			const hold = heldBodyWrites.shift();
+			if (hold) await hold();
+		}
+		if (query.startsWith("SELECT content AS content") || query.includes(" AS head, ")) {
+			const path = values?.at(-1);
+			if (typeof path === "string") readContent(path);
+		}
 		if (refusing && /^(INSERT|UPDATE) /.test(query)) throw new Error(WRITE_REFUSED);
 		const isIndexRead = query.startsWith("SELECT path, mtime_ms, ");
 		if (isIndexRead) readIndex();
@@ -272,6 +326,7 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 	};
 	const close = async (): Promise<void> => {
 		for (const release of releaseIndexReads) release();
+		for (const release of releaseBodyWrites) release();
 		await Promise.allSettled(opened.map(storage => storage.drain()));
 		if (name !== "sqlite") await raw.unsafe(`DROP TABLE IF EXISTS ${tag}`).catch(() => undefined);
 		await raw.end();
@@ -282,6 +337,8 @@ async function openStore(name: BackendName, url: string): Promise<Store> {
 			reopen,
 			refuseWrites,
 			holdNextIndexRead,
+			holdNextBodyWrite,
+			bodyReads,
 			indexReads: () => indexReadCount,
 			failNextIndexRead,
 			close,
@@ -634,6 +691,247 @@ for (const { name: backend, url } of BACKENDS) {
 			},
 			TIMEOUT_MS,
 		);
+
+		it.skipIf(backend === "memory" || backend === "redis")(
+			"lists a peer's session after this store's conflicting create of it rolls back while a SQL listing snapshot is held",
+			async () => {
+				const reader = await store.reopen();
+				// Another process saves the session after the reader opened, so only the held read carries its row.
+				const peer = await save(store.writer, projectB, CREATED_ID, "peer question", "peer answer");
+				const held = store.holdNextIndexRead!();
+				const listing = reader.listBucketFiles!(root, "*.jsonl");
+				try {
+					expect(await held.captured).toEqual(expect.arrayContaining([expect.objectContaining({ path: peer })]));
+					// The reader creates the same file: the store's insert-if-missing refuses it and the reader rolls back.
+					const own = answered(CREATED_ID, projectB.cwd, "own question", "own answer");
+					const create = reader.writeTextAtomic(peer, own, { expectedSize: null });
+					await expect(create).rejects.toBeInstanceOf(SessionWriteConflictError);
+					expect(reader.existsSync(peer)).toBe(false);
+					held.release();
+					expect(await listing).toEqual([peer]);
+					expect(reader.statSync(peer).size).toBe(store.writer.statSync(peer).size);
+					expect(await reader.readText(peer)).toContain("peer question");
+				} finally {
+					held.release();
+					await Promise.allSettled([listing]);
+				}
+			},
+			TIMEOUT_MS,
+		);
+
+		for (const outcome of ["commits", "fails"] as const) {
+			it.skipIf(backend === "memory" || backend === "redis")(
+				`refresh drains a queued SQL publication that ${outcome} before reading metadata`,
+				async () => {
+					const reader = await store.reopen();
+					if (!(reader instanceof IndexedSessionStorage)) throw new Error("Expected an indexed store");
+					const saved = path.join(projectB.sessionDir, fileName(STAMP, OWN_ID));
+					const body = answered(OWN_ID, projectB.cwd, "queued question", "queued answer");
+					const write = store.holdNextBodyWrite!();
+					store.refuseWrites(outcome === "fails");
+					reader.writeTextSync(saved, body, { expectedSize: null });
+					const reads = store.indexReads();
+					const refreshed = reader.refresh();
+					let settled = false;
+					void refreshed.then(
+						() => {
+							settled = true;
+						},
+						() => {
+							settled = true;
+						},
+					);
+					try {
+						await write.captured;
+						await flush();
+						expect(settled).toBe(false);
+						expect(store.indexReads()).toBe(reads);
+						write.release();
+						if (outcome === "fails") {
+							await expect(refreshed).rejects.toThrow(WRITE_REFUSED);
+							expect(reader.existsSync(saved)).toBe(false);
+							expect(store.indexReads()).toBe(reads);
+						} else {
+							await refreshed;
+							expect(reader.listBucketFilesSync(root, "*.jsonl")).toEqual([saved]);
+							expect(reader.statSync(saved).size).toBe(Buffer.byteLength(body));
+							expect(await reader.readText(saved)).toBe(body);
+						}
+					} finally {
+						write.release();
+						await Promise.allSettled([refreshed]);
+						store.refuseWrites(false);
+					}
+				},
+				TIMEOUT_MS,
+			);
+		}
+
+		it.skipIf(backend === "memory" || backend === "redis")(
+			"keeps a peer's session when a conflicting SQL create rolls back after its listing snapshot applies",
+			async () => {
+				const reader = await store.reopen();
+				const peer = await save(store.writer, projectB, CREATED_ID, "peer question", "peer answer");
+				const held = store.holdNextIndexRead!();
+				const listing = reader.listBucketFiles!(root, "*.jsonl");
+				const write = store.holdNextBodyWrite!();
+				let create: Promise<void> | undefined;
+				try {
+					expect(await held.captured).toEqual(expect.arrayContaining([expect.objectContaining({ path: peer })]));
+					const own = answered(CREATED_ID, projectB.cwd, "own longer conflicting question", "own answer");
+					create = reader.writeTextAtomic(peer, own, { expectedSize: null });
+					await write.captured;
+					held.release();
+					expect(await listing).toEqual([peer]);
+					expect(reader.statSync(peer).size).toBe(Buffer.byteLength(own));
+					write.release();
+					await expect(create).rejects.toBeInstanceOf(SessionWriteConflictError);
+					expect(reader.listBucketFilesSync!(root, "*.jsonl")).toEqual([peer]);
+					expect(reader.statSync(peer).size).toBe(store.writer.statSync(peer).size);
+					expect(reader.existsConfirmedSync!(peer)).toBe(true);
+					expect(await reader.readText(peer)).toBe(await store.writer.readText(peer));
+				} finally {
+					held.release();
+					write.release();
+					await Promise.allSettled([listing, ...(create ? [create] : [])]);
+				}
+			},
+			TIMEOUT_MS,
+		);
+
+		it.skipIf(backend === "memory" || backend === "redis")(
+			"keeps a local SQL write that commits after its older listing snapshot applies",
+			async () => {
+				const saved = await save(store.writer, projectB, MOVED_ID, "old question", "old answer");
+				const reader = await store.reopen();
+				const held = store.holdNextIndexRead!();
+				const listing = reader.listBucketFiles!(root, "*.jsonl");
+				const write = store.holdNextBodyWrite!();
+				let update: Promise<void> | undefined;
+				try {
+					expect(await held.captured).toHaveLength(1);
+					const own = answered(MOVED_ID, projectB.cwd, "new longer local question", "new local answer");
+					update = reader.writeTextAtomic(saved, own, { expectedSize: reader.statSync(saved).size });
+					await write.captured;
+					held.release();
+					expect(await listing).toEqual([saved]);
+					expect(reader.statSync(saved).size).toBe(Buffer.byteLength(own));
+					write.release();
+					await update;
+					expect(reader.statSync(saved).size).toBe(Buffer.byteLength(own));
+					expect(reader.existsConfirmedSync!(saved)).toBe(true);
+					expect(await reader.readText(saved)).toBe(own);
+				} finally {
+					held.release();
+					write.release();
+					await Promise.allSettled([listing, ...(update ? [update] : [])]);
+				}
+			},
+			TIMEOUT_MS,
+		);
+
+		for (const settlement of ["before", "after"] as const) {
+			it.skipIf(backend === "memory" || backend === "redis")(
+				`keeps a peer's SQL session when a queued publication is abandoned ${settlement} its listing snapshot applies`,
+				async () => {
+					const reader = await store.reopen();
+					const peer = await save(store.writer, projectB, CREATED_ID, "peer question", "peer answer");
+					const held = store.holdNextIndexRead!();
+					const listing = reader.listBucketFiles!(root, "*.jsonl");
+					const write = store.holdNextBodyWrite!();
+					let atomic: Promise<void> | undefined;
+					let publicationAllowed = true;
+					let queuePredecessor = false;
+					try {
+						expect(await held.captured).toEqual(
+							expect.arrayContaining([expect.objectContaining({ path: peer })]),
+						);
+						const own = answered(CREATED_ID, projectB.cwd, "abandoned local question", "local answer");
+						const predecessor = answered(CREATED_ID, projectB.cwd, "refused predecessor", "answer");
+						atomic = reader.writeTextAtomic(peer, own, {
+							commitGuard: () => {
+								if (queuePredecessor) {
+									queuePredecessor = false;
+									// Queue while the atomic caller resumes from awaitPath, before it installs its frame.
+									reader.writeTextSync(peer, predecessor, { expectedSize: null });
+								}
+								return publicationAllowed;
+							},
+						});
+						queuePredecessor = true;
+						await write.captured;
+						// The atomic frame is visible but its final guard is still queued behind the held CAS.
+						expect(reader.statSync(peer).size).toBe(Buffer.byteLength(own));
+						if (settlement === "after") {
+							held.release();
+							expect(await listing).toEqual([peer]);
+						}
+						publicationAllowed = false;
+						write.release();
+						await atomic;
+						await expect(reader.drain()).rejects.toBeInstanceOf(SessionWriteConflictError);
+						if (settlement === "before") {
+							held.release();
+							expect(await listing).toEqual([peer]);
+						}
+						expect(reader.listBucketFilesSync!(root, "*.jsonl")).toEqual([peer]);
+						expect(reader.statSync(peer).size).toBe(store.writer.statSync(peer).size);
+						expect(reader.existsConfirmedSync!(peer)).toBe(true);
+						expect(await reader.readText(peer)).toBe(await store.writer.readText(peer));
+					} finally {
+						publicationAllowed = false;
+						held.release();
+						write.release();
+						await Promise.allSettled([listing, ...(atomic ? [atomic] : [])]);
+					}
+				},
+				TIMEOUT_MS,
+			);
+		}
+
+		for (const reload of ["reconcile", "refresh"] as const) {
+			it.skipIf(backend === "memory")(
+				`shows an equal-stat peer title after ${reload} without rereading an unchanged neighbor`,
+				async () => {
+					setSystemTime(new Date("2026-12-03T04:00:00.000Z"));
+					// This peer opened before the initial write, so both independent clocks allocate the same mtime.
+					const peer = await store.reopen();
+					const saved = path.join(projectB.sessionDir, fileName(STAMP, PRIVATE_ID));
+					const neighbor = path.join(projectB.sessionDir, fileName(STAMP, NEIGHBOR_ID));
+					const body = answered(PRIVATE_ID, projectB.cwd, "title question", "title answer");
+					const title = { source: "user", updatedAt: "2026-12-03T04:00:00.000Z" } as const;
+					await store.writer.writeText(saved, serializeTitleSlot({ ...title, title: "old title" }) + body);
+					await store.writer.writeText(
+						neighbor,
+						answered(NEIGHBOR_ID, projectB.cwd, "neighbor question", "neighbor answer"),
+					);
+					const reader = await store.reopen();
+					if (!(reader instanceof IndexedSessionStorage)) throw new Error("Expected an indexed store");
+					const previous = reader.statSync(saved);
+					const warm = await listAllSessions(reader, root);
+					expect(idsOf(warm)).toEqual([PRIVATE_ID, NEIGHBOR_ID]);
+					expect(warm.find(session => session.path === saved)?.title).toBe("old title");
+					const savedReads = store.bodyReads(saved);
+					const neighborReads = store.bodyReads(neighbor);
+					expect(savedReads).toBeGreaterThan(0);
+					expect(neighborReads).toBeGreaterThan(0);
+					await listAllSessions(reader, root);
+					expect(store.bodyReads(saved)).toBe(savedReads);
+					expect(store.bodyReads(neighbor)).toBe(neighborReads);
+
+					await peer.writeText(saved, serializeTitleSlot({ ...title, title: "new title" }) + body);
+					expect(peer.statSync(saved)).toMatchObject({ size: previous.size, mtimeMs: previous.mtimeMs });
+					await reader[reload]();
+					expect(reader.statSync(saved)).toMatchObject({ size: previous.size, mtimeMs: previous.mtimeMs });
+					const listed = await listAllSessions(reader, root, { reconciled: true });
+					expect(idsOf(listed)).toEqual([PRIVATE_ID, NEIGHBOR_ID]);
+					expect(listed.find(session => session.path === saved)?.title).toBe("new title");
+					expect(store.bodyReads(saved)).toBeGreaterThan(savedReads);
+					expect(store.bodyReads(neighbor)).toBe(neighborReads);
+				},
+				TIMEOUT_MS,
+			);
+		}
 
 		it(
 			"resumes by id or prefix locally first, then across projects unless an explicit directory excludes them",
@@ -1274,11 +1572,16 @@ for (const { name: backend, url } of BACKENDS) {
 	});
 }
 
-/** A backend whose index reads take their snapshot when called and, while `gate` holds, return when released. */
+/**
+ * A backend whose index reads take their snapshot when called and, while `gate` holds, return when released. While
+ * `refuseRemovals` holds, every removal rejects.
+ */
 class GatedBackend implements SessionStorageBackend {
 	/** The backend's rows now; a read snapshots them when it starts. */
 	rows: SessionStorageIndexEntry[];
 	gate = false;
+	refuseRemovals = false;
+	removalGate: Promise<void> | undefined;
 	/** Releases of the outstanding index reads, oldest first. */
 	readonly reads: Array<() => void> = [];
 
@@ -1304,7 +1607,11 @@ class GatedBackend implements SessionStorageBackend {
 	async append(): Promise<void> {}
 	async updateSessionTitle(): Promise<void> {}
 	async truncate(): Promise<void> {}
-	async remove(): Promise<void> {}
+	async remove(paths: string[]): Promise<void> {
+		if (this.removalGate) await this.removalGate;
+		if (this.refuseRemovals) throw new Error(WRITE_REFUSED);
+		this.rows = this.rows.filter(row => !paths.includes(row.path));
+	}
 	async move(): Promise<void> {}
 }
 
@@ -1333,5 +1640,149 @@ describe("overlapping metadata reloads of an indexed store", () => {
 
 		expect(storage.existsSync(key)).toBe(false);
 		expect(storage.listBucketFilesSync(root, "*.jsonl")).toEqual([]);
+	});
+
+	for (const [older, newer] of [
+		["refresh", "reconcile"],
+		["reconcile", "refresh"],
+	] as const) {
+		it(`keeps a path another process deleted absent when a newer ${newer} read returns before an older ${older} read`, async () => {
+			const root = "/sessions";
+			const key = `${root}/-bucket-/${fileName(STAMP, REMOVED_ID)}`;
+			const backend = new GatedBackend([{ path: key, size: 10, mtimeMs: 1 }]);
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			expect(storage.existsSync(key)).toBe(true);
+
+			backend.gate = true;
+			const first = storage[older]();
+			await flush();
+			// Another process deletes the session after the older read took its snapshot.
+			backend.rows = [];
+			const second = storage[newer]();
+			await flush();
+			// Release the newest outstanding read first, as a faster second query returns first.
+			while (backend.reads.length > 0) {
+				backend.reads.pop()!();
+				await flush();
+			}
+			await Promise.all([first, second]);
+
+			expect(storage.existsSync(key)).toBe(false);
+			expect(storage.listBucketFilesSync(root, "*.jsonl")).toEqual([]);
+		});
+	}
+
+	it("keeps a local removal absent when it commits after its older metadata snapshot applies", async () => {
+		const root = "/sessions";
+		const key = `${root}/-bucket-/${fileName(STAMP, REMOVED_ID)}`;
+		const backend = new GatedBackend([{ path: key, size: 10, mtimeMs: 1 }]);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		backend.gate = true;
+		const reload = storage.reconcile();
+		const removal = Promise.withResolvers<void>();
+		backend.removalGate = removal.promise;
+		let unlink: Promise<void> | undefined;
+		try {
+			await flush();
+			unlink = storage.unlink(key);
+			await flush();
+			backend.reads.pop()!();
+			await reload;
+			expect(storage.existsSync(key)).toBe(false);
+			removal.resolve();
+			await unlink;
+			expect(storage.listBucketFilesSync(root, "*.jsonl")).toEqual([]);
+			expect(backend.rows).toEqual([]);
+		} finally {
+			removal.resolve();
+			backend.gate = false;
+			for (const release of backend.reads.splice(0)) release();
+			await Promise.allSettled([reload, ...(unlink ? [unlink] : [])]);
+		}
+	});
+});
+
+describe("a metadata reload over an indexed store's failed removal", () => {
+	it("keeps an earlier failed removal unconfirmed across later metadata and title reloads", async () => {
+		const root = "/sessions";
+		const key = `${root}/-bucket-/${fileName(STAMP, REMOVED_ID)}`;
+		const backend = new GatedBackend([{ path: key, size: 10, mtimeMs: 1 }]);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+
+		backend.refuseRemovals = true;
+		await expect(storage.unlink(key)).rejects.toThrow(WRITE_REFUSED);
+		expect(storage.existsConfirmedSync(key)).toBe(false);
+		backend.rows = [{ path: key, size: 10, mtimeMs: 1, title: "peer title", titleUpdatedAt: "2026-12-03" }];
+		await storage.reconcile();
+		expect(storage.listBucketFilesSync(root, "*.jsonl")).toEqual([key]);
+		expect(storage.existsConfirmedSync(key)).toBe(false);
+		await storage.refresh();
+		expect(storage.existsConfirmedSync(key)).toBe(false);
+
+		// Only a successful full-body publication can confirm content the removal may have deleted.
+		await storage.writeText(key, "restored body");
+		expect(storage.existsConfirmedSync(key)).toBe(true);
+	});
+
+	it("keeps a removal that fails after metadata application unconfirmed", async () => {
+		const root = "/sessions";
+		const key = `${root}/-bucket-/${fileName(STAMP, REMOVED_ID)}`;
+		const backend = new GatedBackend([{ path: key, size: 10, mtimeMs: 1 }]);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		backend.gate = true;
+		const reload = storage.reconcile();
+		const removal = Promise.withResolvers<void>();
+		backend.removalGate = removal.promise;
+		backend.refuseRemovals = true;
+		let unlink: Promise<void> | undefined;
+		try {
+			await flush();
+			unlink = storage.unlink(key);
+			await flush();
+			expect(storage.existsSync(key)).toBe(false);
+			backend.reads.pop()!();
+			await reload;
+			expect(storage.existsConfirmedSync(key)).toBe(false);
+			removal.resolve();
+			await expect(unlink).rejects.toThrow(WRITE_REFUSED);
+			expect(storage.listBucketFilesSync(root, "*.jsonl")).toEqual([key]);
+			expect(storage.existsConfirmedSync(key)).toBe(false);
+			backend.gate = false;
+			await storage.reconcile();
+			expect(storage.existsConfirmedSync(key)).toBe(false);
+		} finally {
+			removal.resolve();
+			backend.gate = false;
+			for (const release of backend.reads.splice(0)) release();
+			await Promise.allSettled([reload, ...(unlink ? [unlink] : [])]);
+		}
+	});
+
+	it("keeps a path whose removal failed during a reconcile read unconfirmed after the read applies", async () => {
+		const root = "/sessions";
+		const key = `${root}/-bucket-/${fileName(STAMP, REMOVED_ID)}`;
+		const backend = new GatedBackend([{ path: key, size: 10, mtimeMs: 1 }]);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		// The backend no longer lists the path, so the reconcile's held snapshot omits it while the local index still
+		// holds it. Only the failed removal, which the reconcile counts as committed, keeps it when that snapshot applies.
+		backend.rows = [];
+
+		backend.gate = true;
+		const reload = storage.reconcile();
+		await flush();
+		// The removal fails after the read took its snapshot; a store may have deleted part of the path before failing.
+		backend.refuseRemovals = true;
+		await expect(storage.unlink(key)).rejects.toThrow(WRITE_REFUSED);
+		expect(storage.existsConfirmedSync(key)).toBe(false);
+		backend.reads.pop()!();
+		await reload;
+
+		expect(storage.existsSync(key)).toBe(true);
+		expect(storage.existsConfirmedSync(key)).toBe(false);
 	});
 });

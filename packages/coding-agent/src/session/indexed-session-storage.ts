@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { Serial, toError } from "@oh-my-pi/pi-utils";
+import { invalidateSessionScanCache } from "./_internal/scan-cache-invalidation";
 import {
 	bucketChildKeys,
 	directChildKeyName,
@@ -120,23 +121,26 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly defersSyncPublish = true;
 	readonly #backend: SessionStorageBackend;
-	readonly #index = new Map<string, IndexEntry>();
+	#index = new Map<string, IndexEntry>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
 	/**
-	 * Live optimistic index frames per path, oldest first. Every synchronous
-	 * index update whose backend op is still queued pushes a frame; settlement
-	 * drops it (success) or drops it and every frame queued behind it and
-	 * restores the earliest dropped frame's entry (failure). Rolling back to
-	 * the last durable entry instead of the immediately previous one keeps a
-	 * failed op in a chain from stranding later recovery rewrites on an
-	 * unreachable CAS token (rJDg).
+	 * Live optimistic index frames per path, oldest first. Settlement drops a
+	 * committed frame or rebases the next frame onto a failed/abandoned one's
+	 * previous entry. Reconciliation updates the oldest frame's previous entry
+	 * with the backend snapshot without replacing the optimistic local state.
+	 * A later failure therefore restores the discovered durable row, not a
+	 * stale pre-read entry or absence.
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
 	readonly #reloads = new Serial();
-	#reloadLocalChanges: Set<string> | undefined;
+	/**
+	 * Paths whose mutation committed while the running {@link reconcile}'s backend read was in flight, a failed
+	 * removal included (#failFrame); undefined while no reconcile reads.
+	 */
+	#reloadCommits: Set<string> | undefined;
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -156,42 +160,80 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.refresh();
 	}
 
+	/**
+	 * Wait for every queued publish ({@link drain}, rejecting with its error), then replace the whole index with the
+	 * backend's rows. The read and apply run in order with {@link reconcile}'s, so neither applies rows older than the
+	 * other's.
+	 */
 	async refresh(): Promise<void> {
 		await this.drain();
-		const rows = await this.#backend.loadIndex();
-		this.#index.clear();
-		for (const row of rows) this.#indexRow(row);
+		await this.#reloads.run(async () => {
+			const rows = await this.#backend.loadIndex();
+			const previous = this.#index;
+			this.#index = new Map();
+			for (const row of rows) this.#index.set(row.path, this.#reloadEntry(row, previous.get(row.path)));
+		});
 	}
 
-	#indexRow(row: SessionStorageIndexEntry): void {
-		this.#setIndex(row.path, row.size, row.mtimeMs, titleUpdateForIndex(row) ?? null);
+	#reloadEntry(row: SessionStorageIndexEntry, previous: IndexEntry | undefined): IndexEntry {
+		const title = titleUpdateForIndex(row);
+		if (
+			previous &&
+			previous.size === row.size &&
+			previous.mtimeMs === row.mtimeMs &&
+			(previous.title !== title?.title ||
+				previous.titleSource !== title?.source ||
+				previous.titleUpdatedAt !== title?.updatedAt)
+		) {
+			invalidateSessionScanCache(this, row.path);
+		}
+		if (row.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = row.mtimeMs;
+		return {
+			size: row.size,
+			mtimeMs: row.mtimeMs,
+			title: title?.title,
+			titleSource: title?.source,
+			titleUpdatedAt: title?.updatedAt,
+			// A metadata row cannot confirm content a failed removal may have deleted.
+			...(previous?.unconfirmed ? { unconfirmed: true } : {}),
+		};
 	}
 
 	/**
-	 * Bring the index to the backend's current rows without draining or settling queued publishes. Reloads read
-	 * and apply in order, so one reload cannot mistake another's rows for local writes. Only optimistic frames
-	 * mark paths changed during a read, including operations that commit before the read returns. Paths queued
-	 * as the read began or still queued also keep their local state; every other path takes the backend's state.
+	 * Bring the index to the backend's current rows without draining or settling queued publishes. Reloads,
+	 * {@link refresh} included, read and apply in order, so one reload cannot apply rows older than another's. A path
+	 * keeps its local state while a mutation of it is still queued or optimistic as the rows apply, and when a mutation
+	 * of it committed during the read, which the rows may predate. A failed removal counts as committed: it may have
+	 * deleted part of the path, so its unconfirmed entry stays. For a still-pending mutation, retain the read's row
+	 * as its rollback entry. Other failed or abandoned mutations take the backend's state like every other path.
 	 */
 	reconcile(): Promise<void> {
 		return this.#reloads.run(async () => {
-			const local = new Set([...this.#pathPending.keys(), ...this.#pendingFrames.keys()]);
-			this.#reloadLocalChanges = local;
+			const committed = new Set<string>();
+			this.#reloadCommits = committed;
 			try {
 				const rows = await this.#backend.loadIndex();
-				// Every frame pushed during the read added its path to `local` (#pushFrame), so `local` holds every path
-				// #pendingFrames holds now; a queued path need not have a frame, so the queue is checked too.
-				const keepsLocal = (path: string): boolean => local.has(path) || this.#pathPending.has(path);
 				const stored = new Set<string>();
 				for (const row of rows) {
 					stored.add(row.path);
-					if (!keepsLocal(row.path)) this.#indexRow(row);
+					if (committed.has(row.path)) continue;
+					const frame = this.#pendingFrames.get(row.path)?.[0];
+					const previous = frame ? frame.previous : this.#index.get(row.path);
+					const entry = this.#reloadEntry(row, previous);
+					if (frame) frame.previous = entry;
+					else this.#index.set(row.path, entry);
+				}
+				// A pending removal has no optimistic index row, so visit frames as well as the visible index.
+				for (const [path, frames] of this.#pendingFrames) {
+					if (!stored.has(path) && !committed.has(path)) frames[0]!.previous = undefined;
 				}
 				for (const path of this.#index.keys()) {
-					if (!stored.has(path) && !keepsLocal(path)) this.#index.delete(path);
+					if (!stored.has(path) && !committed.has(path) && !this.#pendingFrames.has(path)) {
+						this.#index.delete(path);
+					}
 				}
 			} finally {
-				this.#reloadLocalChanges = undefined;
+				this.#reloadCommits = undefined;
 			}
 		});
 	}
@@ -364,19 +406,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		// index or enqueueing the backend publish.
 		if (commitGuard && !commitGuard()) return;
 		this.#assertExpectedSize(path, options?.expectedSize);
-		const { previous, mtimeMs, title } = this.#indexWrite(path, content);
+		const { mtimeMs, title } = this.#indexWrite(path, content);
 		try {
 			await this.#enqueuePath(
 				path,
 				async () => {
-					// Final guard immediately before the backend actually publishes.
-					// If a concurrent writer has advanced the index past our
-					// optimistic entry, leave that newer state alone; otherwise
-					// restore the pre-write snapshot so readers do not observe a
-					// body we never wrote.
+					// Final guard immediately before publication. Abandonment restores the frame's latest
+					// rollback entry, including a peer row discovered while this publish was queued.
 					if (commitGuard && !commitGuard()) {
-						const current = this.#index.get(path);
-						if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
 						this.#abandonFrame(path, mtimeMs);
 						return;
 					}
@@ -384,12 +421,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				},
 				{ trackDrain: false },
 			);
-			this.#dropFrame(path, mtimeMs);
+			this.#commitFrame(path, mtimeMs);
 		} catch (err) {
 			const error = toError(err);
 			try {
 				if ((await this.#backend.readFull(path)) === content) {
-					this.#dropFrame(path, mtimeMs);
+					this.#commitFrame(path, mtimeMs);
 					return;
 				}
 			} catch {
@@ -416,8 +453,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
 		try {
 			await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
-			this.#dropFrame(src, entry.mtimeMs);
-			this.#dropFrame(dst, entry.mtimeMs);
+			this.#commitFrame(src, entry.mtimeMs);
+			this.#commitFrame(dst, entry.mtimeMs);
 		} catch (err) {
 			this.#failFrame(src, entry.mtimeMs);
 			this.#failFrame(dst, entry.mtimeMs);
@@ -433,7 +470,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 		try {
 			await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
-			this.#dropFrame(path, previous.mtimeMs);
+			this.#commitFrame(path, previous.mtimeMs);
 		} catch (err) {
 			this.#failFrame(path, previous.mtimeMs);
 			throw toError(err);
@@ -479,7 +516,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		let removeError: Error | undefined;
 		try {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			for (const [path] of previous) this.#commitFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
 			removeError = toError(err);
@@ -601,23 +638,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the entry it
-	 * replaced, the mtime and the title slot update the backend publish carries.
+	 * Index `content` at `path` optimistically under a fresh mtime and queue its frame; returns the mtime and
+	 * the title slot update the backend publish carries.
 	 */
-	#indexWrite(
-		path: string,
-		content: string,
-	): { previous: IndexEntry | undefined; mtimeMs: number; title: SessionTitleUpdate | undefined } {
+	#indexWrite(path: string, content: string): { mtimeMs: number; title: SessionTitleUpdate | undefined } {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
 		this.#pushFrame(path, { mtimeMs, previous });
-		return { previous, mtimeMs, title };
+		return { mtimeMs, title };
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {
-		this.#reloadLocalChanges?.add(path);
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);
@@ -636,13 +669,22 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Drop the frame of an op that never published. A newer frame was queued
-	 * on top of this op's unpublished entry, so it inherits this frame's
-	 * previous entry, keeping the oldest live frame's previous durable state.
+	 * Settle the frame of a mutation the backend accepted: its entry is durable. A reconcile whose read is in flight
+	 * keeps the path's local state, since its rows may predate this commit.
+	 */
+	#commitFrame(path: string, mtimeMs: number): void {
+		if (this.#dropFrame(path, mtimeMs)) this.#reloadCommits?.add(path);
+	}
+
+	/**
+	 * Drop an unpublished frame. Rebase its successor or restore its latest
+	 * rollback entry, but never replace an entry a newer writer installed.
 	 */
 	#abandonFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
-		if (dropped?.next) dropped.next.previous = dropped.frame.previous;
+		if (!dropped) return;
+		if (dropped.next) dropped.next.previous = dropped.frame.previous;
+		else if (this.#index.get(path)?.mtimeMs === mtimeMs) this.#restoreIndex(path, dropped.frame.previous);
 	}
 
 	/**
@@ -659,12 +701,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * bookkeeping) or our own optimistic entry still restores. Rebased
 	 * chains stay exact: the oldest live frame's previous is always
 	 * durable state. A failed removal may have deleted part of the path
-	 * before it failed, so the entry it hands on is marked unconfirmed.
+	 * before it failed, so the entry it hands on is marked unconfirmed, and
+	 * a reconcile whose read is in flight keeps it as if the removal had
+	 * committed (#reloadCommits).
 	 */
 	#failFrame(path: string, mtimeMs: number): void {
 		const dropped = this.#dropFrame(path, mtimeMs);
 		if (!dropped) return;
 		const { frame: failed, next } = dropped;
+		if (failed.removal) this.#reloadCommits?.add(path);
 		const previous =
 			failed.removal && failed.previous ? { ...failed.previous, unconfirmed: true as const } : failed.previous;
 		if (next === undefined) {
@@ -675,11 +720,11 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Settle an optimistic frame when its queued backend op settles: success
-	 * drops the frame (its entry is durable), failure folds it via #failFrame.
+	 * commits the frame (#commitFrame), failure folds it via #failFrame.
 	 */
 	#trackFrame(path: string, mtimeMs: number, tracked: Promise<void>): void {
 		void tracked.then(
-			() => this.#dropFrame(path, mtimeMs),
+			() => this.#commitFrame(path, mtimeMs),
 			() => this.#failFrame(path, mtimeMs),
 		);
 	}

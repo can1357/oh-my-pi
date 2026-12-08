@@ -19,6 +19,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { setSessionScanCacheInvalidator } from "./_internal/scan-cache-invalidation";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
 	parseSessionForkTrigger,
@@ -125,10 +126,9 @@ const SESSION_LIST_MAX_WORKERS = 16;
  * refreshes (resume picker opens, startup recent-sessions, cross-project
  * scans) skip the open+read+parse for unchanged files. The stat still
  * runs on every scan — it IS the invalidation check: a hit requires both
- * `mtimeMs` and `size` to match. This covers the two mutation paths:
- * - streaming appends grow `size` (and bump `mtimeMs`);
- * - `updateSessionTitle` rewrites the fixed-width title slot in place via
- *   `writeSync`, which leaves `size` unchanged but updates `mtimeMs`.
+ * `mtimeMs` and `size` to match. Appends grow `size`; local title-slot writes
+ * bump `mtimeMs`. Indexed stores also invalidate the changed path when a
+ * metadata reload discovers a title change with the same size and mtime.
  * Negative results (unparseable files) are cached too, as `undefined` info.
  * Budget the retained metadata and text rather than a fixed number of paths:
  * most rows are small, but first prompts and search excerpts vary in size.
@@ -172,7 +172,15 @@ interface StorageWithScanCache extends SessionStorage {
 function getSessionScanCache(storage: SessionStorage): SessionScanCache {
 	if (storage instanceof FileSessionStorage) return fileSessionScanCache;
 	const holder = storage as StorageWithScanCache;
-	if (!holder[kScanCache]) holder[kScanCache] = createSessionScanCache();
+	if (!holder[kScanCache]) {
+		const cache = createSessionScanCache();
+		holder[kScanCache] = cache;
+		setSessionScanCacheInvalidator(storage, path => {
+			cache.delete(`s\0${path}`);
+			cache.delete(`h\0${path}`);
+			cache.delete(`c\0${path}`);
+		});
+	}
 	return holder[kScanCache];
 }
 
