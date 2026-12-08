@@ -345,14 +345,6 @@ export type EditAutoRepairOutcome =
  * `undefined` when repair is unavailable, already parses, or is rejected by
  * validation.
  */
-function decodeDiskBytes(bytes: Uint8Array): string {
-	if (bytes.length >= 2) {
-		if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
-		if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
-	}
-	return new TextDecoder().decode(bytes);
-}
-
 export async function attemptEditAutoRepair(options: {
 	session: ToolSession;
 	snapshot: AppliedEditSnapshot;
@@ -389,7 +381,7 @@ export async function attemptEditAutoRepair(options: {
 	} catch {
 		return undefined;
 	}
-	const current = decodeDiskBytes(currentBytes);
+	const current = await new Blob([currentBytes]).text();
 	if (parsesSource(current, snapshot.path)) return undefined;
 
 	const modelName = `${model.provider}/${model.id}`;
