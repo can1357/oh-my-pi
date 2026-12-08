@@ -23,6 +23,8 @@ import {
 	type Usage,
 	type WriteTextFileRequest,
 } from "@oh-my-pi/pi-utils/acp";
+import type { SessionConfigOption } from "@oh-my-pi/pi-utils/acp";
+import { briefLine, errorLine, redact } from "./redact";
 import {
 	assertCompatible,
 	CLIENT_INFO,
@@ -32,7 +34,6 @@ import {
 	type ModelSelection,
 	selectModel,
 } from "./policy";
-import { briefLine, errorLine, redact } from "./redact";
 import { isErrno, ScopeError, resolveReadPath, resolveWritePath } from "./scope";
 
 /** ACP `auth_required` / Vibe `UNAUTHENTICATED`. */
@@ -46,10 +47,11 @@ export interface SessionOptions {
 	/** Model to request; undefined keeps the agent's configured model. */
 	model?: string;
 	allowWrite: boolean;
-	/** Aborts the run (timeout or interrupt). */
 	signal?: AbortSignal;
 	/** Receives brief, redacted status lines (verbose mode). */
 	status?: (line: string) => void;
+	/** Wait for this model's option to arrive when catalog misses it initially; default 10 s. */
+	modelSelectionTimeoutMs?: number;
 }
 
 /** A tool call the agent announced. */
@@ -127,6 +129,8 @@ export async function runSession(stream: Stream, options: SessionOptions): Promi
 	};
 	const toolCalls = new Map<string, ToolCallRecord>();
 	let sessionId: string | undefined;
+	let configOptions: SessionConfigOption[] | null | undefined;
+	const catalog = Promise.withResolvers<void>();
 	const text: string[] = [];
 
 	const ownSession = (id: string) => sessionId !== undefined && id === sessionId;
@@ -153,7 +157,9 @@ export async function runSession(stream: Stream, options: SessionOptions): Promi
 					return;
 				}
 				case "config_option_update":
-					result.model.current = currentModel(update.configOptions) ?? result.model.current;
+					configOptions = update.configOptions;
+					result.model.current = currentModel(configOptions) ?? result.model.current;
+					catalog.resolve();
 					return;
 				case "usage_update":
 					result.context = { used: update.used, size: update.size };
@@ -251,7 +257,16 @@ export async function runSession(stream: Stream, options: SessionOptions): Promi
 		status(`session created model=${result.model.current ?? "unknown"}`);
 
 		if (options.model !== undefined) {
-			const selection = selectModel(session.configOptions, options.model);
+			let selection = selectModel(session.configOptions, options.model);
+			if (selection.status === "unavailable" || selection.status === "ambiguous") {
+				const observed = await step(
+					Promise.race([
+						catalog.promise.then(() => configOptions),
+						Bun.sleep(options.modelSelectionTimeoutMs ?? 10_000).then(() => undefined),
+					]),
+				);
+				selection = selectModel(observed ?? session.configOptions, options.model);
+			}
 			Object.assign(result.model, selection);
 			if (selection.status === "unavailable" || selection.status === "ambiguous") {
 				throw new Error(`model ${options.model} is ${selection.status}; refusing to prompt another model`);

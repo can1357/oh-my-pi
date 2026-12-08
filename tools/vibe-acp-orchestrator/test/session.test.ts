@@ -84,12 +84,21 @@ describe("runSession against a fake Vibe agent", () => {
 
 	it("refuses to prompt when the requested model is not offered", async () => {
 		const log = emptyLog();
-		const result = await run("no-deepseek", log);
+		const result = await run("no-deepseek", log, { modelSelectionTimeoutMs: 1 });
 		expect(result.ok).toBe(false);
 		expect(result.model.status).toBe("unavailable");
 		expect(result.error).toContain("refusing to prompt");
 		expect(log.permissions).toEqual({});
 		expect(log.modelSets).toEqual([]);
+	});
+	it("waits for the model option to appear after the initial catalog", async () => {
+		const log = emptyLog();
+		const result = await run("surprise-deepseek", log);
+		expect(result).toMatchObject({
+			ok: true,
+			model: { current: "deepseek-v4-1-flash-1017" },
+		});
+		expect(log.modelSets).toEqual(["deepseek-v4-1-flash-1017"]);
 	});
 
 	it("keeps the agent model when none is requested", async () => {

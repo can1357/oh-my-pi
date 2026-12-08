@@ -11,9 +11,11 @@ import {
 	type PermissionOption,
 	RequestError,
 	type SessionConfigOption,
+	type StopReason,
 } from "@oh-my-pi/pi-utils/acp";
 
-export type FakeMode = "script" | "no-deepseek" | "auth" | "hang";
+/** `stop:<reason>` ends the prompt at once with that (possibly non-standard) stop reason. */
+export type FakeMode = "script" | "no-deepseek" | "surprise-deepseek" | "auth" | "hang" | `stop:${string}`;
 
 /** Vibe's permission options for a plain approval (agent `_permission_options`). */
 export const VIBE_PERMISSION_OPTIONS: PermissionOption[] = [
@@ -96,7 +98,18 @@ export function fakeAgent(conn: AgentSideConnection, mode: FakeMode, log: FakeLo
 		newSession: params => {
 			if (mode === "auth") throw new RequestError(-32000, "Missing API key for mistral provider.");
 			log.cwd = params.cwd;
-			return { sessionId: "fake-session", configOptions: configOptions(model, withDeepSeek) };
+			if (mode === "surprise-deepseek") {
+				Bun.sleep(5).then(() =>
+					conn.sessionUpdate({
+						sessionId: "fake-session",
+						update: { sessionUpdate: "config_option_update", configOptions: configOptions(model, true) },
+					}),
+				);
+			}
+			return {
+				sessionId: "fake-session",
+				configOptions: configOptions(model, withDeepSeek && mode !== "surprise-deepseek"),
+			};
 		},
 		setSessionConfigOption: params => {
 			if (params.configId !== "model" || typeof params.value !== "string") {
@@ -116,6 +129,11 @@ export function fakeAgent(conn: AgentSideConnection, mode: FakeMode, log: FakeLo
 		},
 		prompt: async ({ sessionId }) => {
 			log.onPrompt?.();
+			if (mode.startsWith("stop:")) {
+				// Deliberately outside the StopReason union: the client must refuse what it does not know.
+				const stopReason = mode.slice("stop:".length) as StopReason;
+				return { stopReason };
+			}
 			if (mode === "hang") {
 				// Grandchildren for the process-tree test: one in the agent's group, one in its own session.
 				if (pidFile) {

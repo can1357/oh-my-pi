@@ -19,16 +19,43 @@ or Vibe ACP runner existed, so this subtree adds one rather than duplicating it.
 Exit codes: `0` stop reason `end_turn`, `1` run failed, `2` usage or scope
 error (nothing spawned), `124` timeout, `130` interrupted.
 
+## OMP extension: `delegate_to_vibe`
+
+`src/extension.ts` is an extension factory (default export) that registers
+exactly **one** tool, `delegate_to_vibe`, and nothing else. It is **not a
+model provider**: it never calls `registerProvider`, never exposes other OMP
+tools to Vibe, and Vibe keeps its own tool loop inside the bounded cwd.
+
+- Parameters (via `pi.zod`): `task` (string), optional `cwd`, `model`,
+  `write` (boolean). Arguments are re-checked at runtime.
+- Scope: the allowed root is `resolveSessionRoot(ctx.cwd, ctx.cwd)`; `cwd` is
+  resolved against it and refused (before anything is spawned) when it falls
+  outside, including through symlinks.
+- Each call spawns one `vibe-acp` from `PATH` (no arguments, no other
+  binary), with the caller's prepared environment unchanged, runs
+  `runSession`, and always terminates the child's process tree. The caller's
+  abort signal is propagated (plus a 15-minute ceiling).
+- Supports **basic read/write tasks** only: reads inside cwd; writes inside cwd
+  only with `write: true`; **execute permissions and terminal requests are
+  rejected**, as are fetch, mode switches and unknown tool kinds.
+- Result: Vibe's final text (redacted) plus a one-line summary; `isError` for
+  every outcome except stop reason `end_turn` — other and unknown stop reasons
+  are refused. `details`: `outcome`, `stopReason`, `error`, `sessionId`, `cwd`
+  (relative), `model` (requested/status/current), tool-call, permission and
+  file-operation counts, refused requests, `usage`, `context`,
+  `agentExitCode`. No credentials, environment or raw protocol frames.
+- Approval tier: `write` when `write: true`, otherwise `read`.
+
 ## Wire flow
 
-| Step | ACP call | Runner behavior |
-| --- | --- | --- |
-| 1 | `initialize` | `protocolVersion: 1`; `clientCapabilities: { fs: { readTextFile, writeTextFile }, terminal: false }`; `clientInfo: omp-vibe-acp-orchestrator 0.1.0`. A different protocol version aborts the run. |
-| 2 | `session/new` | `cwd` = real path of `--cwd`, which must lie inside the real `--allowed-root`; `mcpServers: []`; no `additionalDirectories`. |
-| 3 | `session/set_config_option` | `configId: "model"`, only when the requested model differs from `currentValue`. |
-| 4 | `session/prompt` | One text block. |
-| 5 | `session/close` | When `agentCapabilities.sessionCapabilities.close` is advertised (Vibe does). |
-| — | `session/cancel` | Sent on timeout/interrupt before the process tree is killed. |
+| Step | ACP call                    | Runner behavior                                                                                                                                                                                   |
+| ---- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | `initialize`                | `protocolVersion: 1`; `clientCapabilities: { fs: { readTextFile, writeTextFile }, terminal: false }`; `clientInfo: omp-vibe-acp-orchestrator 0.1.0`. A different protocol version aborts the run. |
+| 2    | `session/new`               | `cwd` = real path of `--cwd`, which must lie inside the real `--allowed-root`; `mcpServers: []`; no `additionalDirectories`.                                                                      |
+| 3    | `session/set_config_option` | `configId: "model"`, only when the requested model differs from `currentValue`.                                                                                                                   |
+| 4    | `session/prompt`            | One text block.                                                                                                                                                                                   |
+| 5    | `session/close`             | When `agentCapabilities.sessionCapabilities.close` is advertised (Vibe does).                                                                                                                     |
+| —    | `session/cancel`            | Sent on timeout/interrupt before the process tree is killed.                                                                                                                                      |
 
 The runner never calls `authenticate`. An `auth_required` error (`-32000`,
 Vibe's `UNAUTHENTICATED`, e.g. "Missing API key for mistral provider.") is
@@ -42,6 +69,14 @@ aliases (e.g. `deepseek-v4-1-flash-1017`); names are display names. The
 default request is `DeepSeek V4.1 Flash`, matched as: exact value → same
 normalized key (lowercase alphanumerics) of value or name → unique prefix
 match (the dated alias). Results:
+
+When the initial model picker omits or ambiguously matches the requested model,
+one `config_option_update` is awaited for at most ten seconds (adjustable with
+`modelSelectionTimeoutMs`). The option appearing there updates the selection;
+continued unavailability, ambiguity, or timeout still fails closed without an
+inference attempt. A selector that never names a model is preserved as
+`unsupported`. A timeout falls back to the first `session/new` option list, not
+serving Mistral Large implicitly.
 
 - `active`: already current — no `set_config_option` call. Vibe implements the
   set with `config.write_model`, which persists to `VIBE_HOME`; skipping a
@@ -123,9 +158,11 @@ under its `accept-edits` policy.
 ## Evidence (2026-12-07/08, no credentials)
 
 - `bun test tools/vibe-acp-orchestrator/test` — scope, policy/normalization,
-  approval, in-process fake-agent transport, and CLI end-to-end (fake
-  `vibe-acp` over stdio, including timeout teardown of an in-group and a
-  separate-session grandchild).
+  approval, in-process fake-agent transport, CLI end-to-end (fake `vibe-acp`
+  over stdio, including timeout teardown of an in-group and a
+  separate-session grandchild), and the extension tool (single registration,
+  summary/usage, write gating, cwd refusal, stop-reason refusal, abort
+  teardown).
 - Real `vibe-acp` 3.2.1 under `env -i` with a scratch `VIBE_HOME` and no key:
   `initialize` → protocol 1, agent `@mistralai/mistral-vibe` 3.2.1, auth method
   `browser-auth`, capabilities `loadSession`, `promptCapabilities`,
