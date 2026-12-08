@@ -14,7 +14,6 @@
 import {
 	type Accessor,
 	computed,
-	effect,
 	type JSXNode,
 	type KeyEvent,
 	type PasteEvent,
@@ -59,7 +58,7 @@ export interface ApprovalDialogOptions {
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
-	/** The composer draft typing goes to (deny and steer). */
+	/** The composer draft typing goes to; submitting it does not answer the approval. */
 	readonly draft?: {
 		readonly hasDraft: Accessor<boolean>;
 		handleInput(key: KeyEvent): void;
@@ -140,16 +139,6 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	// Memoized so edits to an existing draft do not re-run the reset below; only its start does.
 	const drafting = computed(() => options.draft?.hasDraft() ?? false);
 	const strict = options.strictKeys === true;
-	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
-	// Navigating while drafting lifts that: the highlight follows the selection and
-	// Enter confirms it, so arrows reach the choices instead of a forced deny.
-	const navigated = signal(false);
-	// A fresh draft starts unnavigated: an arrow pressed before the draft existed
-	// must not turn this draft's Enter into an approval instead of a steer.
-	effect(() => {
-		if (drafting()) navigated.set(false);
-	});
-	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -178,7 +167,6 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const move = (delta: number) => {
 		const at = ids.indexOf(untrack(selected));
 		selected.set(ids[(at + delta + ids.length) % ids.length]!);
-		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
@@ -264,13 +252,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 						}
 					}
 					const submit = bindings.matches(key, "tui.input.submit");
-					// A navigated highlight off Deny confirms that choice; on Deny, Enter steers with the draft.
-					const highlighted = untrack(current);
-					if (submit && !strict && highlighted !== "deny") {
-						choose(highlighted);
-						return true;
-					}
-					// Strict: Enter never sends the draft, which would deny this call.
+					// Enter queues the draft; strict mode still leaves it unsent.
 					if (!(strict && submit)) draft.handleInput(key);
 					return true;
 				}
@@ -336,7 +318,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					</list>
 				)
 			}
-			<list key="choices" role="omp.approval.choices" selected={current} onSelect={choose} onActivate={choose}>
+			<list key="choices" role="omp.approval.choices" selected={selected} onSelect={choose} onActivate={choose}>
 				{ids.map(id => (
 					<item
 						key={id}

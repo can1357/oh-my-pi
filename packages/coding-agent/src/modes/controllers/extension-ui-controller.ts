@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	computed,
 	createRoot,
@@ -200,14 +199,6 @@ export class ExtensionUiController {
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
-	/**
-	 * The steering messages that last denied an approval. Steering waits for the tool batch to
-	 * end, so while any of them is still pending, later approvals of that batch (an exclusive call
-	 * asks only after the denied one settles) are denied by it as well. Tracked by identity: once
-	 * they are delivered, an equal-looking newer steer (another `[Image]` chip) predates its prompt
-	 * and does not answer it.
-	 */
-	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -593,8 +584,8 @@ export class ExtensionUiController {
 	/**
 	 * The tool-approval prompt in the composer's place (compact, the expand key shows the full one);
 	 * a collab guest answers it as a select with the same choices ({@link approvalChoiceLabels}). The
-	 * composer stays beneath and takes the typing: a user message queued as steering while the call
-	 * waits (even while still queued behind another dialog) denies it, telling the agent why.
+	 * composer stays beneath and takes the typing: queued messages do not answer the prompt.
+	 * The tool stays pending until an explicit choice, timeout, or cancellation.
 	 */
 	async showCollabAwareApproval(
 		prompt: ExtensionApprovalPrompt,
@@ -608,104 +599,76 @@ export class ExtensionUiController {
 			options: approvalChoiceLabels(prompt),
 			approval: true,
 		};
-		const session = this.ctx.session;
-		const agent = session.agent;
-		const pendingSteering = agent.peekSteeringQueue();
-		if (this.#denyingSteering?.some(message => pendingSteering.includes(message))) return "deny";
-		this.#denyingSteering = undefined;
-		const steered = new AbortController();
-		let steeringBaseline = session.getQueuedMessages().steering.length;
-		let knownSteering = new Set(pendingSteering);
-		const unsubscribe = session.subscribe(event => {
-			if (event.type !== "queue_update" || steered.signal.aborted) return;
-			const current = agent.peekSteeringQueue();
-			if (event.steering.length > steeringBaseline) {
-				const added = current.filter(message => !knownSteering.has(message));
-				this.#denyingSteering = added;
-				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
-				// message that denied this call must be the one that lands after the denial.
-				agent.prioritizeSteering(added);
-				steered.abort();
-			} else {
-				steeringBaseline = event.steering.length;
-				knownSteering = new Set(current);
-			}
-		});
-		try {
-			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
-				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
-					const composer = this.ctx.composer;
-					const grants = prompt.grants ?? [];
-					const answer = (choice: ApprovalChoice): void => {
-						if (choice.kind === "once") settle(onceLabel);
-						else if (choice.kind === "session") settle(sessionLabel);
-						else {
-							const grant = grants[choice.index];
-							settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
-						}
-					};
-					// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
-					const field = composer.field;
-					const path = pathTo([composer.node], field);
-					const fieldContext = () =>
-						widgetContext(path, {
-							focus: node => this.ctx.shell.focus(node),
-							pageRows: this.ctx.shell.size().rows,
-						});
-					this.ctx.closeLinkBrowser();
-					// Right over the composer, which stays and takes the typing the dialog hands it.
-					const slot = this.ctx.shell.dock.slot("approval");
-					let node: UiNode | undefined;
-					slot.set(
-						() =>
-							(node = singleNode(
-								ApprovalDialog({
-									prompt: prompt.compact,
-									onApprove: answer,
-									onDeny: () => settle("Deny"),
-									options: {
-										fullPrompt: prompt.full,
-										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
-										timeout: dialogOptions?.timeout,
-										onTimeout: dialogOptions?.onTimeout,
-										onTimeoutStart: dialogOptions?.onTimeoutStart,
-										onTimeoutReset: dialogOptions?.onTimeoutReset,
-										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
-										...(grants.length > 0 ? { grants } : {}),
-										draft: {
-											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
-											handleInput: key => {
-												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
-												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
-													void this.ctx.handleImagePaste();
-												else if (!composer.handleDraftKey(key))
-													widgetFor(field)?.key?.(field, key, fieldContext());
-											},
-											handlePaste: paste => {
-												if (!bubblePaste(path, paste))
-													widgetFor(field)?.paste?.(field, paste, fieldContext());
-											},
+		const choice = await this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
+			this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
+				const composer = this.ctx.composer;
+				const grants = prompt.grants ?? [];
+				const answer = (choice: ApprovalChoice): void => {
+					if (choice.kind === "once") settle(onceLabel);
+					else if (choice.kind === "session") settle(sessionLabel);
+					else {
+						const grant = grants[choice.index];
+						settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
+					}
+				};
+				// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
+				const field = composer.field;
+				const path = pathTo([composer.node], field);
+				const fieldContext = () =>
+					widgetContext(path, {
+						focus: node => this.ctx.shell.focus(node),
+						pageRows: this.ctx.shell.size().rows,
+					});
+				this.ctx.closeLinkBrowser();
+				// Right over the composer, which stays and takes the typing the dialog hands it.
+				const slot = this.ctx.shell.dock.slot("approval");
+				let node: UiNode | undefined;
+				slot.set(
+					() =>
+						(node = singleNode(
+							ApprovalDialog({
+								prompt: prompt.compact,
+								onApprove: answer,
+								onDeny: () => settle("Deny"),
+								options: {
+									fullPrompt: prompt.full,
+									strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
+									timeout: dialogOptions?.timeout,
+									onTimeout: dialogOptions?.onTimeout,
+									onTimeoutStart: dialogOptions?.onTimeoutStart,
+									onTimeoutReset: dialogOptions?.onTimeoutReset,
+									...(sessionLabel ? { session: { label: sessionLabel } } : {}),
+									...(grants.length > 0 ? { grants } : {}),
+									draft: {
+										hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+										handleInput: key => {
+											if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
+											else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
+												void this.ctx.handleImagePaste();
+											else if (!composer.handleDraftKey(key))
+												widgetFor(field)?.key?.(field, key, fieldContext());
+										},
+										handlePaste: paste => {
+											if (!bubblePaste(path, paste)) widgetFor(field)?.paste?.(field, paste, fieldContext());
 										},
 									},
-								}),
-							)),
-					);
-					if (node) this.ctx.shell.focus(node);
-					// Its submissions steer this (main) session, even from a focused agent's view.
-					this.ctx.approvalOwnsComposer = true;
-					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
-					return () => {
-						this.ctx.approvalOwnsComposer = false;
-						releaseComposerOwner();
-						slot.clear();
-						this.#focusComposer();
-					};
-				}),
-			);
-			return approvalAnswerForChoice(prompt, choice);
-		} finally {
-			unsubscribe();
-		}
+								},
+							}),
+						)),
+				);
+				if (node) this.ctx.shell.focus(node);
+				// Its submissions queue in this (main) session, even from a focused agent's view.
+				this.ctx.approvalOwnsComposer = true;
+				const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
+				return () => {
+					this.ctx.approvalOwnsComposer = false;
+					releaseComposerOwner();
+					slot.clear();
+					this.#focusComposer();
+				};
+			}),
+		);
+		return approvalAnswerForChoice(prompt, choice);
 	}
 
 	async showAskDialog(
