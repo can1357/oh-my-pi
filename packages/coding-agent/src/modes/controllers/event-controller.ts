@@ -11,6 +11,8 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { AgentViewSession } from "../../session/agent-session-handle";
+import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
 	isSilentAbort,
@@ -431,6 +433,9 @@ export class EventController {
 	/** Whether a chained run is currently in flight (awaiting its own awaits). */
 	#dispatchInFlight = false;
 	#dispatchGeneration = 0;
+	/** The reply view a sent request holds until its assistant `message_start` adopts it (see #presentPendingReply). */
+	#pendingReply: AssistantView | undefined;
+	#unwatchRequests: (() => void) | undefined;
 	// Deltas already fed to speech at arrival by the coalescer. `#handleMessageUpdate`
 	// also vocalizes so the direct `handleEvent` path (tests, session focus replay)
 	// keeps working — the WeakSet makes the coalesced path speak each delta exactly
@@ -571,6 +576,8 @@ export class EventController {
 	}
 
 	dispose(): void {
+		this.#unwatchRequests?.();
+		this.#unwatchRequests = undefined;
 		this.#detachToolApprovalPreviewWaiter?.();
 		this.#detachToolApprovalPreviewWaiter = undefined;
 		this.#clearApprovalPreviewGates();
@@ -1138,6 +1145,55 @@ export class EventController {
 		// tests assert on. `message_update` enqueue is itself synchronous and
 		// needs no serialization.
 		this.ctx.unsubscribe = this.ctx.session.subscribe(event => this.dispatchSessionEvent(event));
+		this.watchRequests(this.ctx.session);
+	}
+
+	/**
+	 * Follow `session`'s main-loop requests: each one mounts its reply view as it
+	 * is sent, so the connection line can show before the provider answers.
+	 * Called when the UI subscribes and whenever focus re-points the transcript.
+	 */
+	watchRequests(session: AgentViewSession): void {
+		this.#unwatchRequests?.();
+		this.#unwatchRequests = session.requests?.subscribe(trace => {
+			void this.runSerialized(async () => {
+				// Queued work can outlive a focus change: only the viewed session's requests mount.
+				if (this.ctx.viewSession === session) this.#presentPendingReply(trace);
+			});
+		});
+	}
+
+	/**
+	 * Mount the reply view of a request the main loop just sent. Most providers
+	 * emit the reply's `message_start` only once they answer; until then this
+	 * view carries the request's connection line, and the `message_start` adopts it.
+	 */
+	#presentPendingReply(trace: RequestTrace): void {
+		this.#dropPendingReply();
+		if (trace.endedAt !== undefined) return;
+		const view = this.ctx.presentAssistant();
+		view.request.set(trace);
+		this.#pendingReply = view;
+	}
+
+	#dropPendingReply(): void {
+		const pending = this.#pendingReply;
+		if (!pending) return;
+		this.#pendingReply = undefined;
+		pending.finalized.set(true);
+		this.ctx.shell.transcript.remove(pending.block);
+	}
+
+	/** Drop a pending reply whose request ended without an assistant `message_start` (its loop threw). */
+	#dropStalePendingReply(): void {
+		if (this.#pendingReply?.request.peek()?.endedAt === undefined) return;
+		this.#dropPendingReply();
+	}
+
+	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
+	#repositionPendingReply(): void {
+		const trace = this.#pendingReply?.request.peek();
+		if (trace) this.#presentPendingReply(trace);
 	}
 
 	/**
@@ -1300,6 +1356,8 @@ export class EventController {
 		this.#pendingMessageUpdate = undefined;
 		this.#pendingMessageRestart = false;
 		this.#dispatchGeneration++;
+		// The transcript is rebuilt for the new view; the old pending reply goes with it.
+		this.#pendingReply = undefined;
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
@@ -1577,6 +1635,7 @@ export class EventController {
 				// live-region block boundaries. addMessageToChat materializes clickable image
 				// links via the synchronous putBlobSync fallback, so no await is needed here.
 				this.ctx.addMessageToChat(event.message);
+				this.#repositionPendingReply();
 			}
 
 			// Never clear the editor here. A local submission (optimistic or
@@ -1620,7 +1679,13 @@ export class EventController {
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
-			const view = this.ctx.presentAssistant();
+			const view = this.#pendingReply ?? this.ctx.presentAssistant();
+			this.#pendingReply = undefined;
+			// A reply restored mid-stream (focus) finds its request still live.
+			if (!view.request.peek()) {
+				const live = this.ctx.viewSession.requests?.live;
+				if (live && live.endedAt === undefined) view.request.set(live);
+			}
 			this.ctx.streaming = view;
 			this.ctx.streamingMessage = event.message;
 			const timeline = splitAssistantMessageToolTimeline(event.message);
@@ -2009,11 +2074,13 @@ export class EventController {
 				if (block?.type !== "toolCall" || this.#hasToolCompletion(block.id)) continue;
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
+				const tool = this.ctx.viewSession.getToolByName(block.name);
+				// A reply streams as prose, not work: its intent never labels the working row.
+				if (isReplyWrite(toolRenderName(block.name, tool), args) !== false) continue;
 				let intent: string | undefined;
 				if (INTENT_FIELD in args) {
 					intent = workingIntentLabel(args[INTENT_FIELD]);
 				} else {
-					const tool = this.ctx.viewSession.getToolByName(block.name);
 					if (typeof tool?.intent !== "function") continue;
 					try {
 						intent = normalizeIntent(tool.intent(args as never));
@@ -2247,7 +2314,13 @@ export class EventController {
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
-		if (!this.ctx.session.isAborting && !this.#hasToolCompletion(event.toolCallId)) {
+		const tool = this.ctx.viewSession.getToolByName(event.toolName);
+		const renderToolName = toolRenderName(event.toolName, tool);
+		if (
+			!this.ctx.session.isAborting &&
+			!this.#hasToolCompletion(event.toolCallId) &&
+			isReplyWrite(renderToolName, event.args) !== true
+		) {
 			const intent =
 				workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)) ??
 				(this.#workingIntentCallId === event.toolCallId ? this.#workingIntent : undefined);
@@ -2258,8 +2331,6 @@ export class EventController {
 				this.#setWorkingToolIntent(event.toolCallId, intent);
 			}
 		}
-		const tool = this.ctx.viewSession.getToolByName(event.toolName);
-		const renderToolName = toolRenderName(event.toolName, tool);
 		this.#resolveDisplaceablePoll(renderToolName);
 		if (!this.ctx.pendingTools.has(event.toolCallId) && !this.#toolTimelineComponents.has(event.toolCallId)) {
 			const stale = this.#priorTurnToolComponents.get(event.toolCallId);
@@ -2330,6 +2401,16 @@ export class EventController {
 	): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		this.#showToolReplies(event.toolCallId, event.partialResult.details);
+		if (isSettledJobFrame(event.partialResult.details)) {
+			// The files a backgrounded call's job changed ride on its settled frame, not the call's result. Its
+			// frames outlive `/new` and session switches: draw them only for a call this conversation made.
+			const made = this.ctx.viewSession.messages.some(
+				message =>
+					message.role === "assistant" &&
+					message.content.some(part => part.type === "toolCall" && part.id === event.toolCallId),
+			);
+			if (made) this.ctx.presentFileChanges(event.toolCallId, event.toolName, event.partialResult.details);
+		}
 		const component = this.ctx.pendingTools.get(event.toolCallId);
 		if (component) {
 			const parked = this.#backgroundCallIds.has(event.toolCallId);
@@ -2585,6 +2666,7 @@ export class EventController {
 	 * child agent resumes it (`yielded: true`), or the run's `agent_end` closes it.
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
+		this.#dropStalePendingReply();
 		if (event.yielded) this.showAsyncWait();
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
@@ -2595,6 +2677,7 @@ export class EventController {
 	}
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
+		this.#dropStalePendingReply();
 		const stoppedWaiting = this.#stoppedWaiting;
 		this.#stoppedWaiting = false;
 		const view = this.ctx.viewSession;

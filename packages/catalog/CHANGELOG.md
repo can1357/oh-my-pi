@@ -4,8 +4,27 @@
 
 ### Fixed
 
-- Fixed Claude models behind a LiteLLM proxy getting no prompt caching: requests now carry Anthropic `cache_control` breakpoints, which the proxy forwards ([#19927](https://github.com/can1357/oh-my-pi/pull/19927) by [@cassfij](https://github.com/cassfij))
+- SubQ Savant 1.4 on OpenCode Go now uses the Responses API, so tool calls no longer fail with a 400 validation error ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash))
 
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
+- Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
+- Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed the thinking levels offered for local Qwen4 models on llama.cpp, LM Studio, and vLLM-compatible engines: `low`, `high`, and `xhigh` are now available instead of the previous options that included the unsupported `medium` level ([#22030](https://github.com/can1357/oh-my-pi/issues/22030)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed Claude models behind a LiteLLM proxy getting no prompt caching: requests now carry Anthropic `cache_control` breakpoints, which the proxy forwards ([#19927](https://github.com/can1357/oh-my-pi/pull/19927) by [@cassfij](https://github.com/cassfij))
 
 ## [19.4.6] - 2026-12-06
 

@@ -34,6 +34,7 @@ import {
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
+import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
@@ -985,11 +986,6 @@ function resolveForeignSessionSource(
 
 function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex">): boolean {
 	return parsed.fromClaude === true || parsed.fromCodex === true;
-}
-
-/** A session arg naming a file rather than an id. */
-function isSessionPathArg(arg: string): boolean {
-	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
 }
 
 const SESSION_NOT_FOUND_HINT =
@@ -2198,7 +2194,9 @@ export async function runRootCommand(
 				allowSessionModelFallback: isInteractive,
 				settingsApproval: isInteractive,
 				tuiTranscript: isInteractive,
+				printMode: !isInteractive && !isProtocolMode,
 				autoTitle: isInteractive,
+				showsTitle: isProtocolMode,
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,

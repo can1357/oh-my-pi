@@ -346,7 +346,7 @@ describe("writing the omp extension", () => {
 	let home: TempDir;
 
 	beforeEach(async () => {
-		home = await TempDir.create("@omp-relay-self-update-");
+		home = await TempDir.create("omp-relay-self-update-");
 	});
 
 	afterEach(async () => {

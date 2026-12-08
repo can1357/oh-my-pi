@@ -461,6 +461,11 @@ export interface PersistedSessionInit {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
+	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
+	 */
+	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -471,6 +476,8 @@ export interface PersistedSessionInit {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether revival must retain only the explicitly persisted tool names. */
 	restrictToolNames?: boolean;
+	/** MCP servers the subagent was limited to (`[]` = none); absent = every server, or an older file. */
+	mcpServers?: string[];
 	/** Spawn allowlist the subagent ran with ("" = none, "*" = any, else CSV); absent on pre-spawns files. */
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */

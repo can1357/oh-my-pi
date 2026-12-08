@@ -110,7 +110,7 @@ setDefaultTimeout(30_000);
 let tempDir: TempDir;
 let original: string;
 beforeEach(async () => {
-	tempDir = TempDir.createSync("@omp-shared-session-file-");
+	tempDir = TempDir.createSync("omp-shared-session-file-");
 	original = await createSession();
 });
 afterEach(() => tempDir.removeSync());

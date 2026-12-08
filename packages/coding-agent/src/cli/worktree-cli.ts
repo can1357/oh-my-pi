@@ -4,7 +4,6 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { $ } from "bun";
 import { Settings } from "../config/settings";
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
@@ -37,13 +36,9 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 		throw new Error("fatal: options '-b' and '-B' cannot be used together");
 	}
 	const cwd = path.resolve(options.cwd ?? process.cwd());
-	const repository = vcs.git(cwd);
-	// The bash tool routes `git worktree add` here. A bare repository (or a `.git` dir) has no work
-	// tree to clone and the native layer cannot open it, so git runs the command as written.
-	if (!repository || (await insideGitDir(cwd, repository.info().repoRoot))) {
-		await gitWorktreeAdd(cwd, options);
-		return;
-	}
+	// The bash tool routes `git worktree add` here, so discovery stops at a bare repository (or a
+	// `.git` dir) as git does; worktrees from it get a plain checkout, having no work tree to clone.
+	const repository = vcs.requireGit(cwd, { gitDirs: true });
 	const worktreePath = path.resolve(cwd, options.path);
 	try {
 		const stat = await fs.stat(worktreePath);
@@ -109,34 +104,6 @@ export async function addWorktree(options: AddWorktreeOptions): Promise<void> {
 	process.stderr.write(hook.stdout);
 	process.stderr.write(hook.stderr);
 	if (hook.exitCode !== 0) process.exitCode = hook.exitCode;
-}
-
-/** Whether `dir`, or an ancestor up to `repoRoot`, is a git directory rather than part of the work tree. */
-async function insideGitDir(dir: string, repoRoot: string): Promise<boolean> {
-	const exists = (file: string) =>
-		fs.stat(file).then(
-			() => true,
-			() => false,
-		);
-	const root = path.resolve(repoRoot);
-	for (let current = path.resolve(dir); ; current = path.dirname(current)) {
-		const markers = await Promise.all(["HEAD", "objects", "refs"].map(entry => exists(path.join(current, entry))));
-		if (markers.every(Boolean)) return true;
-		if (current === root || current === path.dirname(current)) return false;
-	}
-}
-
-/** `git worktree add` with the same options, for a target omp cannot clone from. */
-async function gitWorktreeAdd(cwd: string, options: AddWorktreeOptions): Promise<void> {
-	const argv = ["worktree", "add"];
-	if (options.branch) argv.push("-b", options.branch);
-	if (options.forceBranch) argv.push("-B", options.forceBranch);
-	if (options.detach) argv.push("--detach");
-	if (options.quiet) argv.push("-q");
-	argv.push("--", options.path);
-	if (options.commit) argv.push(options.commit);
-	const result = await $`git -C ${cwd} ${argv}`.nothrow();
-	if (result.exitCode !== 0) process.exitCode = result.exitCode;
 }
 
 export async function listWorktrees(options: ListWorktreesOptions): Promise<void> {

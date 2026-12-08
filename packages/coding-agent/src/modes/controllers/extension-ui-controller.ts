@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
+	computed,
 	createRoot,
 	effect,
 	type JSXNode,
@@ -59,8 +60,8 @@ import {
 	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
+	type HtmlFormResult,
 	type HtmlFormValue,
-	type OptionNote,
 	textValue,
 } from "../../tools/html-form/data";
 import {
@@ -93,7 +94,7 @@ import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
-import { type BlockedKind, type BlockedStatus, holdBlockedStatus } from "../../utils/run-status";
+import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import {
 	type AskDialogPrompt,
@@ -163,10 +164,6 @@ function focusKind(...kinds: string[]): OverlayOptions {
 	};
 }
 
-function withNotes(data: HtmlFormData, notes: OptionNote[]): ExtensionFormDialogResult {
-	return { data, ...(notes.length ? { notes } : {}) };
-}
-
 /**
  * The clock an ask's countdown reads, ticking while one runs (`timeout` set). Call inside the ask's view: its
  * cleanup stops the ticks.
@@ -180,21 +177,17 @@ function askClock(timeout: number | undefined): () => number {
 	return now;
 }
 
-/** What a form held beyond its defaults (changed values, saved notes); undefined when nothing was given. */
-function givenFormAnswers(
-	form: HtmlForm,
-	current: HtmlFormData,
-	notes: OptionNote[],
-): ExtensionFormDialogResult | undefined {
+/** What a form held beyond its defaults (changed values, saved notes, pasted images); undefined when nothing was given. */
+function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormDialogResult | undefined {
 	const defaults = defaultFormData(form);
 	const data: HtmlFormData = {};
-	let changed = notes.length > 0;
-	for (const name in current) {
-		if (Bun.deepEquals(current[name], defaults[name])) continue;
-		data[name] = current[name]!;
+	let changed = (given.notes?.length ?? 0) > 0 || (given.images?.size ?? 0) > 0;
+	for (const name in given.data) {
+		if (Bun.deepEquals(given.data[name], defaults[name])) continue;
+		data[name] = given.data[name]!;
 		changed = true;
 	}
-	return changed ? withNotes(data, notes) : undefined;
+	return changed ? { ...given, data } : undefined;
 }
 
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
@@ -945,12 +938,12 @@ export class ExtensionUiController {
 			const model = new HtmlFormModel(
 				form,
 				{
-					onSubmit: (data, notes) => settle(withNotes(data, notes)),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
-					onTimeout: (data, notes) => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ ...withNotes(data, notes), timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -988,18 +981,19 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
-			// Option notes take pasted images while one is being written.
+			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
 			const askNode = this.#ask.peek()?.node;
-			const stopNotePaste =
+			const stopImagePaste =
 				dialogOptions.acceptImages && askNode
 					? createRoot(dispose => {
+							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+								node: askNode,
+								attachImage: (image, dims) => void model.attachImage(image, dims),
+								setText: text => void model.setBoxText(text),
+							};
+							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
-								if (model.note())
-									this.ctx.promptPasteTarget = {
-										node: askNode,
-										attachImage: (image, dims) => void model.attachNoteImage(image, dims),
-										setText: text => void model.setNoteText(text),
-									};
+								if (takesImages()) this.ctx.promptPasteTarget = target;
 								else this.#releasePromptPasteTarget(askNode);
 							});
 							return () => {
@@ -1009,10 +1003,10 @@ export class ExtensionUiController {
 						})
 					: undefined;
 			return () => {
-				stopNotePaste?.();
+				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), model.notes());
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1064,7 +1058,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
+					const given = givenFormAnswers(form, { data: model.data() });
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1501,7 +1495,7 @@ export class ExtensionUiController {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
@@ -1549,13 +1543,14 @@ export class ExtensionUiController {
 		return result === "Yes";
 	}
 
-	/** Show a text input for hooks. */
+	/** Show a text input for hooks; it reports a `question` unless `extra.kind` says otherwise. */
 	showHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1585,21 +1580,24 @@ export class ExtensionUiController {
 		return Math.max(3, this.ctx.shell.size().rows - 12);
 	}
 
-	/** Show a multi-line editor for hooks (with Ctrl+G support). */
+	/**
+	 * Show a multi-line editor for hooks (with Ctrl+G support); it reports a `question` unless
+	 * `extra.kind` says otherwise.
+	 */
 	showHookEditor(
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
 						title,
 						prefill,
 						options: {
-							...editorOptions,
+							promptStyle: extra?.promptStyle,
 							externalEditor: this.#editDialogExternally,
 							maxHeight: this.#dialogEditorRows(),
 						},
@@ -1836,10 +1834,10 @@ export class ExtensionUiController {
 	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
 	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
 	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
-	 * `blocked` on `prompt` (OSC 7501 and the title).
+	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
 	 */
 	#presentDialog<T = string>(
-		prompt: Omit<BlockedStatus, "state">,
+		prompt: { readonly kind: DialogKind; readonly msg?: string },
 		signal: AbortSignal | undefined,
 		present: (settle: (value: T | undefined) => void) => () => void,
 	): Promise<T | undefined> {
@@ -1873,7 +1871,8 @@ export class ExtensionUiController {
 			started = true;
 			this.#dialogActive = true;
 			// Held before `present` so a synchronous settle still releases it.
-			release = holdBlockedStatus({ state: "blocked", ...prompt });
+			const { kind, msg } = prompt;
+			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
 			try {
 				hide = present(settle);
 			} catch (error) {

@@ -443,7 +443,7 @@ function paintEval(node: UiNode, cx: PaintContext): Block {
 						index: i,
 						total: cells.length,
 						...(cell.title !== undefined ? { title: cell.title } : {}),
-						status: cx.spinnerInterval === 0 ? "pending" : "running",
+						status: props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running",
 						codeTail: true,
 						codeMaxLines: PREVIEW_WINDOW_ROWS,
 						expanded,

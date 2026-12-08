@@ -13,7 +13,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 const originalAgentDir = getAgentDir();
 let kit: LeanSessionKit;
 beforeEach(() => {
-	kit = new LeanSessionKit("@pi-sdk-mcp-defer-");
+	kit = new LeanSessionKit("pi-sdk-mcp-defer-");
 	// Discovery also reads user-level MCP config through the process agent dir and os.homedir(): point both at an
 	// empty home so only the fixtures are discovered.
 	fs.mkdirSync(kit.dir.join("home", ".omp", "agent"), { recursive: true });

@@ -1,8 +1,9 @@
 import { untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
+import { scopeMCPManager } from "../mcp/server-scope";
 import type { MCPElicitHandler, MCPResourceReadResult } from "../mcp/types";
 import mcpDoc from "../prompts/internal-urls/mcp.md" with { type: "text" };
-import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
+import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeHost, SchemeSpec } from "./types";
 
 export interface McpResourceReadOptions {
 	/** Match advertised resource URIs only, never URI templates. */
@@ -241,16 +242,22 @@ export class McpProtocolHandler implements ProtocolHandler {
 	readonly spec: SchemeSpec = { backing: "remote", selectors: "opaque", immutable: true };
 
 	/**
-	 * Always advertised: the system prompt is built before MCP discovery settles
+	 * Advertised whether or not servers are connected yet: the system prompt is built before MCP discovery settles
 	 * (`MCPManager.instance()` and its server set are populated asynchronously),
 	 * so there is no reliable synchronous "has servers" signal at prompt time.
+	 * Only an agent limited to no MCP server (`mcp: none`) leaves it out.
 	 */
-	promptDoc(): string {
-		return mcpDoc.trim();
+	promptDoc(host: SchemeHost): string | undefined {
+		return host.mcpUriAccess === false ? undefined : mcpDoc.trim();
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
-		const mcpManager = await MCPManager.load();
+		const scope = context?.session?.mcpServers;
+		// Not found, not an error: `read` takes an opaque `name:rest` that no server serves as a plain path.
+		if (scope?.length === 0) throw new McpResourceNotFoundError("This agent has no MCP servers (`mcp: none`).");
+		const loaded = await MCPManager.load();
+		// A caller limited by its agent's `mcp:` reads only its own servers' resources.
+		const mcpManager = loaded && scopeMCPManager(loaded, scope);
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}

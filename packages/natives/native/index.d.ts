@@ -1796,6 +1796,45 @@ export interface CaptureRegion {
   height: number
 }
 
+/**
+ * Chrome's device id for preference authenticators
+ * (`services/preferences/tracked/device_id_*.cc`).
+ *
+ * The `IOPlatformUUID` on macOS, the machine SID on Windows; empty on Linux,
+ * where Chrome has none, and when the lookup fails, as in Chrome.
+ */
+export declare function chromiumDeviceId(): string
+
+/**
+ * Asks every running instance of the browser at `executable` to quit the way
+ * its own Exit does; returns how many instances it reached.
+ *
+ * Instances are its processes without `--type=`. Exiting saves every window
+ * for session restore first, and "Leave site?" prompts can still hold the
+ * browser open. Windows gets Chrome's `IDC_EXIT` command: `WM_CLOSE` would
+ * close windows one by one as the user would, dropping all but the last from
+ * the session. macOS gets a quit Apple event, Linux SIGTERM.
+ */
+export declare function chromiumExit(executable: string, binaryName: string): number
+
+/** A running process of a Chromium browser. */
+export interface ChromiumProcess {
+  pid: number
+  /** Full command line; empty when unreadable. */
+  command: string
+}
+
+/**
+ * The caller's processes of the browser installed at `executable`, with
+ * their command lines; `binary_name` names the browser's own image (Linux).
+ *
+ * Windows matches processes in the caller's session whose image is
+ * `executable` (compared case-insensitively), macOS those whose image lies in
+ * its app bundle (helpers included), Linux those whose image is the browser
+ * rather than its launcher, and those whose command line names `executable`.
+ */
+export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
+
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -5695,7 +5734,18 @@ export declare function vcsDiscoverForDisplay(dir: string): VcsRepo | null
 export declare function vcsGitClone(url: string, target: string, options: VcsCloneOptions, signal?: unknown | undefined | null): Promise<void>
 
 /** Discover the Git checkout containing a directory. */
-export declare function vcsGitDiscover(dir: string): VcsGitRepo | null
+export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
+
+/** Git discovery options. */
+export interface VcsGitDiscoverOptions {
+  /**
+   * Stop at a git directory (a bare repository, or a `.git` directory) the
+   * walk reaches, as git does, instead of climbing to an enclosing checkout.
+   * The repository found that way has no work tree: use it only for
+   * operations that need none, such as `worktreeAdd`.
+   */
+  gitDirs?: boolean
+}
 
 /** Discover Git metadata without opening the repository. */
 export declare function vcsGitRepoInfo(dir: string): VcsGitRepoInfo | null

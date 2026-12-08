@@ -283,6 +283,8 @@ class Usage(TypedDict):
     aiu: NotRequired[JsonObject]
     aiuMissing: NotRequired[bool]
     """The model reports AI credits and this call's billing frame never arrived."""
+    tokensMissing: NotRequired[bool]
+    """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -664,6 +666,8 @@ class SessionState:
     steering_mode: QueueMode = "one-at-a-time"
     follow_up_mode: QueueMode = "one-at-a-time"
     interrupt_mode: InterruptMode = "immediate"
+    continue_shortcuts: tuple[str, ...] | None = None
+    """Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`."""
     session_file: str | None = None
     session_name: str | None = None
     auto_compaction_enabled: bool = False
@@ -925,6 +929,8 @@ class SessionStats:
     cost: float
     session_file: str | None = None
     credits: SessionCredits | None = None
+    tokens_missing_calls: int | None = None
+    """Calls whose provider reported no token counts: `tokens` and `cost` undercount them."""
     aiu: SessionAiu | None = None
     """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
@@ -2179,6 +2185,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         steering_mode=defaulted(payload, "steeringMode", _decode_queue_mode, path, "one-at-a-time"),
         follow_up_mode=defaulted(payload, "followUpMode", _decode_queue_mode, path, "one-at-a-time"),
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
+        continue_shortcuts=optional(payload, "continueShortcuts", array(decode_str), path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
@@ -2441,6 +2448,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         cost=required(payload, "cost", decode_float, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        tokens_missing_calls=optional(payload, "tokensMissingCalls", decode_int, path),
         aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),

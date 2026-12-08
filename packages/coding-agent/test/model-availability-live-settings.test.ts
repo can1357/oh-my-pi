@@ -10,7 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { useRegistryFixture } from "./helpers/t-model-3";
 
 describe("disabledProviders takes effect live", () => {
-	const fx = useRegistryFixture("@pi-model-availability-live-");
+	const fx = useRegistryFixture("pi-model-availability-live-");
 	let session: AgentSession | undefined;
 	afterEach(async () => {
 		await session?.dispose();

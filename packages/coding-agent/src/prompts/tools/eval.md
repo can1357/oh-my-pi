@@ -11,7 +11,7 @@ If blocked, leave `eval` and call `wait`.
 {% if py %}
 Python: plain Python subprocess, not IPython (no `get_ipython()`, `obj?`, or %matplotlib).
 Magics like %pip, %load, %time and `!cmd` are rewritten to Python.
-Top-level `await` works; `asyncio.run(…)` fails.
+Top-level `await` works; so does `asyncio.run(…)`, but its coroutine runs on a worker thread, where main-thread-only APIs (`loop.add_signal_handler`, `signal.signal`) fail.
 {% endif %}
 {% if js %}JS: Bun (Bun.file, Bun.write, Bun.$); top-level `await`/`return` work.{% endif %}
 On error, retry only the failed step; earlier steps may have taken effect.
