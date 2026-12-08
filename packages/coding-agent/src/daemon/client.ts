@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
 import {
+	filterChildShellEnv,
 	hasFsCode,
 	isEacces,
 	isEexist,
@@ -22,7 +23,8 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
+import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -200,7 +202,9 @@ function dial(): Promise<IpcConnection> {
  * {@link readOrCreateToken} before any spawn). It outlives this process and
  * serves every project, so it never inherits this process's cwd: on Windows a
  * running process's cwd cannot be removed or renamed. Only the no-host
- * fallback pins a cwd, because its entry path is relative to it.
+ * fallback pins a cwd, because its entry path is relative to it. For the same
+ * reason it starts without the launch project's dotenv values, which every unit
+ * it spawns would otherwise inherit for the daemon's whole life (issue #22264).
  *
  * On Windows a detached `Bun.spawn` still leaves the child in every job object
  * this process is in, and a terminal host that terminates its job on close
@@ -211,7 +215,7 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });
