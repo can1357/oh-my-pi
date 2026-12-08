@@ -272,7 +272,7 @@ export function RequestLine(props: {
 				}}
 			>
 				<row key="head" gap="sm" align="center">
-					<spinner key="spin" />
+					<spinner key="spin" style="orbit" />
 					<text key="text" spans={() => view()?.head ?? []} />
 				</row>
 				{() => (view()?.details ?? []).map((row, index) => <text key={`d${index}`} spans={row} />)}
