@@ -470,7 +470,7 @@ export async function readJson(
 
 	let queryOutput: string;
 	if ("content" in resolvedJsonPath) {
-		await using scratch = await TempDir.create("@omp-read-json-");
+		await using scratch = await TempDir.create("omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
 		queryOutput = await executeJsonQuery(inputPath, resolvedJsonPath.selector, signal);

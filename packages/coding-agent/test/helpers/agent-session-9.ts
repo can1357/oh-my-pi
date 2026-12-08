@@ -112,7 +112,7 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 	});
 
 	const getDir = (): TempDir => {
-		dir ??= TempDir.createSync("@pi-session-harness-");
+		dir ??= TempDir.createSync("pi-session-harness-");
 		return dir;
 	};
 	const getAuth = (): AuthStorage => {

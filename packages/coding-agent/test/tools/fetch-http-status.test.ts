@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { mockFetch } from "../helpers/fetch-mock";
+import * as browseModule from "@oh-my-pi/pi-coding-agent/web/browse";
+import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 import { toolSession } from "../helpers/ucodingagen7";
 
 function makeSession(fetch?: FetchImpl): ToolSession {
@@ -193,5 +194,45 @@ describe("read URL answered by a bot wall", () => {
 
 		expect(result.text).toContain("A challenge page carries markers");
 		expect(result.remoteCalls).toEqual([]);
+	});
+});
+
+describe("read URL behind a login wall when the headless browser cannot start", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("notes the login wall and the browser failure once each, without calling the 200 a failed fetch", async () => {
+		using server = Bun.serve({
+			port: 0,
+			fetch: request =>
+				new URL(request.url).pathname === "/issue"
+					? Response.redirect(new URL("/users/sign_in", request.url).href, 302)
+					: new Response("<html><body><form><input name=login><input type=password></form></body></html>", {
+							headers: { "content-type": "text/html" },
+						}),
+		});
+		const origin = `http://127.0.0.1:${server.port}`;
+		const daemonError =
+			"Shared browser daemon unavailable: Chrome exited with code 127 before it was ready; its last output: chrome: error while loading shared libraries: libnspr4.so";
+		spyOn(browseModule, "browse").mockResolvedValue({ status: 0, url: "", headers: [], error: daemonError });
+		// The browser step runs only on the default transport, so the page and the remote readers go through it.
+		const realFetch = globalThis.fetch;
+		spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch((input, init) =>
+				new URL(input instanceof Request ? input.url : String(input)).origin === origin
+					? realFetch(input, init)
+					: new Response("unavailable", { status: 503 }),
+			),
+		);
+
+		const result = await new ReadTool(makeSession()).execute("call", { path: `${origin}/issue` });
+		const notes = result.details?.notes ?? [];
+
+		expect(result.details?.method).toBe("blocked");
+		expect(notes).toContain("Blocked by bot protection (login wall, HTTP 200)");
+		expect(notes).toContain(`The headless browser failed: ${daemonError}`);
+		expect(notes.filter(note => note.includes(daemonError))).toHaveLength(1);
+		expect(notes.some(note => note.startsWith("Failed to fetch URL"))).toBe(false);
 	});
 });

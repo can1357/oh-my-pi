@@ -111,6 +111,27 @@ describe("ACP JSON-RPC transport", () => {
 		writer.releaseLock();
 		reader.releaseLock();
 	});
+
+	it("writes a notification with U+0085/U+2028/U+2029 as one splitlines-safe record", async () => {
+		const output = new TransformStream<Uint8Array, Uint8Array>();
+		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
+		const notification: AnyMessage = {
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: { text: `N:\u0085 L:\u2028 P:\u2029`, [`k\u2028`]: "v" },
+		};
+		const writer = stream.writable.getWriter();
+		const reader = output.readable.getReader();
+		const [chunk] = await Promise.all([reader.read(), writer.write(notification)]);
+		const wire = new TextDecoder().decode(chunk.value);
+		expect(wire.endsWith("\n")).toBe(true);
+		// Python `str.splitlines()` boundaries, as httpx `iter_lines` uses.
+		const records = wire.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/).filter(line => line.length > 0);
+		expect(records).toHaveLength(1);
+		expect(JSON.parse(records[0])).toEqual(notification);
+		writer.releaseLock();
+		reader.releaseLock();
+	});
 	it("drains accepted inbound requests before resolving closed on clean EOF", async () => {
 		const { stream, reader, writer } = rpcPair();
 		const sessionStarted = Promise.withResolvers<void>();

@@ -37,7 +37,7 @@ describe("startup-deferred extensions", () => {
 	};
 
 	beforeEach(() => {
-		kit = new LeanSessionKit("@omp-deferred-ext-");
+		kit = new LeanSessionKit("omp-deferred-ext-");
 	});
 	afterEach(async () => {
 		AgentStorage.close();

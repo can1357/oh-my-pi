@@ -58,7 +58,7 @@ let startupDir: TempDir;
 let startupAuthStorage: AuthStorage;
 
 beforeAll(() => {
-	startupDir = TempDir.createSync("@omp-acp-startup-shared-");
+	startupDir = TempDir.createSync("omp-acp-startup-shared-");
 	startupAuthStorage = createInMemoryAuthStorage();
 });
 
@@ -201,7 +201,7 @@ const writeScope = (dir: string, selector: string) =>
 
 /** An ACP launch from a temp cwd whose `.omp` scope enables `launchSelector`, with runtime credentials `keys`. */
 async function acpLaunch(launchSelector: string | undefined, keys: Record<string, string>) {
-	const dirs = [TempDir.createSync("@omp-acp-launch-")];
+	const dirs = [TempDir.createSync("omp-acp-launch-")];
 	const launch = dirs[0];
 	if (launchSelector) await writeScope(launch.path(), launchSelector);
 	const settings = await Settings.loadIsolated({ cwd: launch.path(), agentDir: launch.join("agent") });
@@ -214,7 +214,7 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 		sessions,
 		/** A workspace dir, scoped to `selector` when given. */
 		async workspace(selector?: string): Promise<string> {
-			const dir = TempDir.createSync("@omp-acp-workspace-");
+			const dir = TempDir.createSync("omp-acp-workspace-");
 			dirs.push(dir);
 			if (selector) await writeScope(dir.path(), selector);
 			return dir.path();
@@ -474,7 +474,7 @@ describe("ACP lazy startup", () => {
 	});
 
 	it("applies CLI runtime API keys after ACP lazy session creation resolves extension models", async () => {
-		using tempDir = TempDir.createSync("@omp-acp-lazy-api-key-");
+		using tempDir = TempDir.createSync("omp-acp-lazy-api-key-");
 		const cwd = tempDir.path();
 		await Bun.write(
 			path.join(cwd, "runtime-provider.ts"),

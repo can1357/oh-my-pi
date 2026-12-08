@@ -17,7 +17,7 @@ describe("document conversion cache", () => {
 	let tempDir: TempDir;
 	let testDir: string;
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@markit-cache-");
+		tempDir = TempDir.createSync("markit-cache-");
 		testDir = tempDir.path();
 		setAgentDir(path.join(testDir, "agent"));
 	});

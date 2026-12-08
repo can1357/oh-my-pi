@@ -38,7 +38,7 @@ import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { appendRetryAfterHint } from "../utils/retry-after";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { applyFinalizeResult } from "./assistant-stream";
@@ -738,6 +738,7 @@ const streamGoogleInteractionsOnce = (
 						headers,
 						body: bodyJson,
 						signal: options.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
@@ -765,6 +766,13 @@ const streamGoogleInteractionsOnce = (
 					delayMs !== undefined &&
 					PERMISSION_PROPAGATION_PATTERN.test(error?.message ?? bodyText)
 				) {
+					notifyProviderRetry(options, model, {
+						attempt: propagationRetry + 1,
+						maxAttempts: PERMISSION_PROPAGATION_RETRY_DELAYS_MS.length + 1,
+						status: response.status,
+						reason: error?.message ?? "permission propagation pending",
+						delayMs,
+					});
 					await waitForRetry(options.providerRetryWait, delayMs, options.signal);
 					continue;
 				}

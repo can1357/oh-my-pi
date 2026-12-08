@@ -33,6 +33,7 @@ import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeo
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import type {
 	Content,
 	FinishReason,
@@ -1215,6 +1216,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 						body: requestBody,
 						signal: options?.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);

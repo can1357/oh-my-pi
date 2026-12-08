@@ -34,6 +34,7 @@ import {
 	buildTransformedCodexRequestBody,
 	type OpenAICodexCompactionBody,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
@@ -1452,6 +1453,16 @@ describe("requestCompactionV2Streaming", () => {
 describe("Responses Lite remote compaction", () => {
 	const MID_TURN = { ...TEST_CODEX_COMPACTION, phase: "mid_turn" as const };
 	const LOCAL_ONLY = { remoteEnabled: false, remoteStreamingV2Enabled: false };
+	// Lite is a session transport choice: normal turns and compaction both read it here.
+	let previousLite: string | undefined;
+	beforeEach(() => {
+		previousLite = Bun.env.PI_CODEX_RESPONSES_LITE;
+		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
+	});
+	afterEach(() => {
+		if (previousLite === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
+		else Bun.env.PI_CODEX_RESPONSES_LITE = previousLite;
+	});
 
 	function makeCodexLiteModel(
 		overrides: Partial<ModelSpec<"openai-codex-responses">> = {},
@@ -1555,9 +1566,10 @@ describe("Responses Lite remote compaction", () => {
 	});
 
 	test.each([false, true])(
-		"V2 compaction preserves Codex input and disabled reasoning (Lite: %s)",
+		"V2 compaction matches the normal turn's shape on a Lite-flagged model (Lite session: %s)",
 		async responsesLite => {
-			const model = makeCodexLiteModel({ useResponsesLite: responsesLite });
+			Bun.env.PI_CODEX_RESPONSES_LITE = responsesLite ? "1" : "0";
+			const model = makeCodexLiteModel();
 			const systemPrompt = ["base instructions", "workspace instructions"];
 			const sessionId = "codex-cache-session";
 			const messages: UserMessage[] = [
@@ -1567,7 +1579,7 @@ describe("Responses Lite remote compaction", () => {
 			const normalBody = await buildTransformedCodexRequestBody(
 				model,
 				{ systemPrompt, messages },
-				{ sessionId, responsesLite, forceReasoningOff: true },
+				{ sessionId, forceReasoningOff: true },
 			);
 			const { fetch, requests } = recordFetch();
 
@@ -1580,8 +1592,10 @@ describe("Responses Lite remote compaction", () => {
 				{ fetch, remoteSystemPrompt: systemPrompt, sessionId, thinkingLevel: ThinkingLevel.Off },
 			);
 
-			const { body } = requests[0]!;
+			const { body, headers } = requests[0]!;
+			expect(headers.get("x-openai-internal-codex-responses-lite")).toBe(responsesLite ? "true" : null);
 			expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
+			expect(body.tools).toEqual(normalBody.tools);
 			expect(body.instructions).toEqual(normalBody.instructions);
 			expect(body.reasoning).toEqual(normalBody.reasoning);
 			expect(body.reasoning?.effort).toBe("none");
@@ -1589,7 +1603,8 @@ describe("Responses Lite remote compaction", () => {
 	);
 
 	test("V2 compaction replays native Codex calls with a normal turn's statuses", async () => {
-		const model = makeCodexLiteModel({ useResponsesLite: false });
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
 		const systemPrompt = ["base instructions"];
 		const sessionId = "codex-status-session";
 		const callId = "call_status|fc_status";
@@ -1637,7 +1652,112 @@ describe("Responses Lite remote compaction", () => {
 		expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
 	});
 
-	test("V2 compaction isolates its Lite WebSocket from the full Responses session", async () => {
+	test("V2 compaction sends the normal turn's text verbosity so the cached prefix matches", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
+		const systemPrompt = ["base instructions"];
+		const sessionId = "codex-verbosity-session";
+		const messages: UserMessage[] = [{ role: "user", content: "first user request", timestamp: 1 }];
+		const normalBody = await buildTransformedCodexRequestBody(
+			model,
+			{ systemPrompt, messages },
+			{ sessionId, forceReasoningOff: true, textVerbosity: "low" },
+		);
+		const { fetch, requests } = recordFetch();
+
+		await compact(
+			v2Preparation({ messagesToSummarize: messages }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				sessionId,
+				thinkingLevel: ThinkingLevel.Off,
+				textVerbosity: "low",
+			},
+		);
+
+		expect(normalBody.text).toMatchObject({ verbosity: "low" });
+		expect(requests[0]!.body.text).toEqual(normalBody.text);
+	});
+
+	test("V2 compaction replays a mid-session effort change and leaves the session's controls alone", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const live = { sessionId: "codex-effort-session", providerSessionState: new Map<string, ProviderSessionState>() };
+		const turn = (messages: UserMessage[], reasoning: "low" | "high") =>
+			buildTransformedCodexRequestBody(model, { systemPrompt, messages }, { ...live, reasoning });
+		const users = ["one", "two", "three"].map((content, i): UserMessage => ({
+			role: "user",
+			content,
+			timestamp: i + 1,
+		}));
+		const effortItems = (input: unknown[] | undefined) =>
+			(input ?? []).filter(item => isRecord(item) && item.type === "configuration_update");
+
+		await turn(users.slice(0, 1), "low");
+		const switched = await turn(users.slice(0, 2), "high");
+		const { fetch, requests } = recordFetch();
+		await compact(
+			v2Preparation({ messagesToSummarize: users.slice(0, 2) }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				...live,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				// Compaction's own effort differs from the session's: it must not become a recorded change.
+				thinkingLevel: ThinkingLevel.Medium,
+			},
+		);
+		const next = await turn(users, "high");
+
+		const { body } = requests[0]!;
+		expect(effortItems(switched.input)).toEqual([{ type: "configuration_update", reasoning: { effort: "high" } }]);
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(JSON.stringify(body.input?.slice(0, switched.input?.length))).toBe(JSON.stringify(switched.input));
+		expect(effortItems(next.input)).toEqual(effortItems(switched.input));
+	});
+
+	test("Responses V2 compaction replays a mid-session effort change", async () => {
+		const model = v2Model({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = { sessionId: "responses-effort-session", promptCacheKey: "responses-effort-session" };
+		const state = getOpenAIResponsesProviderSessionState(model, providerSessionState);
+		const users = ["one", "two"].map((content, i): UserMessage => ({ role: "user", content, timestamp: i + 1 }));
+		buildParams(model, { systemPrompt, messages: users.slice(0, 1) }, { ...options, reasoning: "low" }, state);
+		const { params: switched } = buildParams(
+			model,
+			{ systemPrompt, messages: users },
+			{ ...options, reasoning: "high" },
+			state,
+		);
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation({ messagesToSummarize: users }), model, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+			sessionId: options.sessionId,
+			promptCacheKey: options.promptCacheKey,
+			providerSessionState,
+			thinkingLevel: ThinkingLevel.High,
+		});
+
+		const { body } = requests[0]!;
+		expect(switched.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+	});
+
+	test("V2 compaction rides the live Lite WebSocket in the turn's shape and resets its append baseline", async () => {
 		const respond: CodexSocketResponder = (emit, request) => {
 			const events = JSON.stringify(request.input).includes('"compaction_trigger"')
 				? compactionEvents("enc-websocket", undefined, "response.done")
@@ -1663,16 +1783,21 @@ describe("Responses Lite remote compaction", () => {
 			);
 
 			expect(requests).toHaveLength(0);
-			expect(connections.map(sent => sent.length)).toEqual([1, 1]);
-			const [live, compaction] = connections.map(sent => sent[0]!);
-			expect(live.instructions).toBeUndefined();
-			expect(live.parallel_tool_calls).toBeUndefined();
-			expect(Array.isArray(live.input) ? live.input[0] : live.input).toMatchObject({
-				role: "developer",
-				content: [{ type: "input_text", text: "You are a helpful assistant." }],
-			});
-			expect(compaction).toMatchObject({ type: "response.create", parallel_tool_calls: false });
-			expect(compaction.instructions).toBeUndefined();
+			expect(connections.map(sent => sent.length)).toEqual([2]);
+			const [live, compaction] = connections[0]!;
+			for (const sent of [live!, compaction!]) {
+				expect(sent).toMatchObject({
+					type: "response.create",
+					parallel_tool_calls: false,
+					reasoning: { context: "all_turns" },
+				});
+				expect(sent.instructions).toBeUndefined();
+				expect(Array.isArray(sent.input) ? sent.input[0] : sent.input).toEqual({
+					type: "additional_tools",
+					role: "developer",
+					tools: [],
+				});
+			}
 			expect(JSON.stringify(compaction.input)).toEndWith('{"type":"compaction_trigger"}]');
 			expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-websocket" });
 			expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
