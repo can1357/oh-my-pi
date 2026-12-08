@@ -422,6 +422,7 @@ type ManagedSessionRecord = {
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
+	openToolCallIds: Set<string>;
 	extensionsConfigured: boolean;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
@@ -1651,7 +1652,28 @@ export class AcpAgent implements Agent {
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
-		const cleanup = this.#runCancelCleanup(record, promptTurn, reason);
+		const openToolCallIds = [...record.openToolCallIds];
+		record.openToolCallIds.clear();
+		record.toolArgsById.clear();
+		const notifyOpenTools = Promise.allSettled(
+			openToolCallIds.map(toolCallId =>
+				this.#connection.sessionUpdate({
+					sessionId: record.protocolSessionId,
+					update: {
+						sessionUpdate: "tool_call_update",
+						toolCallId,
+						status: "failed",
+					},
+				}),
+			),
+		).then(results => {
+			for (const result of results) {
+				if (result.status === "rejected") {
+					logger.warn("ACP cancel tool_call_update failed", { error: result.reason });
+				}
+			}
+		});
+		const cleanup = this.#runCancelCleanup(record, promptTurn, reason, notifyOpenTools);
 		promptTurn.cleanup = cleanup;
 		this.#finishPrompt(record, {
 			stopReason: "cancelled",
@@ -1660,18 +1682,24 @@ export class AcpAgent implements Agent {
 		return cleanup;
 	}
 
-	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState, reason: string): Promise<void> {
-		let timer: NodeJS.Timeout | undefined;
-		const timeout = new Promise<never>((_, reject) => {
-			timer = setTimeout(
-				() => reject(RequestError.resourceNotFound(record.protocolSessionId)),
-				this.#cancelCleanupTimeoutMs,
-			);
-		});
+	async #runCancelCleanup(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		reason: string,
+		notifyOpenTools: Promise<unknown>,
+	): Promise<void> {
+		const { promise: timeout, reject } = Promise.withResolvers<never>();
+		const timer = setTimeout(
+			() => reject(RequestError.resourceNotFound(record.protocolSessionId)),
+			this.#cancelCleanupTimeoutMs,
+		);
 		try {
-			await Promise.race([record.session.abort({ reason }), timeout]);
+			await Promise.all([
+				Promise.race([record.session.abort({ reason }), timeout]),
+				Promise.race([notifyOpenTools, timeout]).catch(() => {}),
+			]);
 		} finally {
-			if (timer) clearTimeout(timer);
+			clearTimeout(timer);
 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction
 			// branch matches what `#finishPrompt` saw if it ran first.
 			promptTurn.cleanup = undefined;
@@ -2033,6 +2061,7 @@ export class AcpAgent implements Agent {
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
+			openToolCallIds: new Set(),
 			extensionsConfigured: false,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
@@ -2203,6 +2232,14 @@ export class AcpAgent implements Agent {
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
+			if (notification.update.sessionUpdate === "tool_call") {
+				record.openToolCallIds.add(notification.update.toolCallId);
+			} else if (
+				notification.update.sessionUpdate === "tool_call_update" &&
+				(notification.update.status === "completed" || notification.update.status === "failed")
+			) {
+				record.openToolCallIds.delete(notification.update.toolCallId);
+			}
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
@@ -2393,6 +2430,8 @@ export class AcpAgent implements Agent {
 		}
 		promptTurn.settled = true;
 		promptTurn.unsubscribe?.();
+		record.openToolCallIds.clear();
+		record.toolArgsById.clear();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
 		// evicts the slot in its finally block once both flags say it's safe.
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
