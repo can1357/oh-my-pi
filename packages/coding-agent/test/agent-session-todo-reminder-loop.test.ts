@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -12,15 +12,11 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
- * Regression coverage for issue #2590: `#checkTodoCompletion` used to schedule
- * `agent.continue()` after appending its `<system-reminder>`, so any text-only
- * acknowledgement from the agent ("paused at your instruction") triggered another
- * `agent_end`, which incremented the counter and fired the next reminder — no
- * user input required. Within a single user pause that loop runs 1/3 → 2/3 → 3/3.
- *
- * The contract these tests defend: a reminder MUST NOT escalate inside a
- * self-continuation chain unless the agent has produced a tool-level result
- * (e.g. called `todo` or `edit`) between the prior reminder and the next stop.
+ * Regression coverage for the stop-time todo reminder. It used to append its
+ * `<system-reminder>` and schedule `agent.continue()`, so a final answer that
+ * left todos open started another turn with no user input. The contract now:
+ * the reminder is context for the next user turn and MUST NOT start or extend a
+ * turn after the final response.
  */
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
@@ -30,11 +26,13 @@ afterAll(() => {
 	sharedAuthStorage.close();
 });
 
-describe("AgentSession todo reminder self-continuation suppression", () => {
+describe("AgentSession stop-time todo reminder", () => {
 	let tempDir: TempDir;
 	let session: AgentSession;
 	let sessionManager: SessionManager;
 	let reminderAttempts: number[];
+	let agentStarts: number;
+	let continueSpy: Mock<typeof Agent.prototype.continue>;
 
 	function textOnlyAssistantMessage(text = "paused at your instruction"): AssistantMessage {
 		return {
@@ -110,6 +108,12 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		});
 	}
 
+	/** The reminder is model context for the next user turn, never a new run. */
+	function expectNoContinuation(): void {
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(agentStarts).toBe(0);
+	}
+
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-todo-reminder-loop-");
 		sessionManager = SessionManager.inMemory(tempDir.path());
@@ -150,9 +154,12 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		});
 
 		reminderAttempts = [];
+		agentStarts = 0;
 		session.subscribe((event: AgentSessionEvent) => {
 			if (event.type === "todo_reminder") reminderAttempts.push(event.attempt);
+			if (event.type === "agent_start") agentStarts++;
 		});
+		continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 
 		session.setTodoPhases([
 			{
@@ -173,27 +180,25 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("baseline: a single text-only stop fires reminder 1/3 and records it in the transcript", async () => {
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		emitTextOnlyStop();
+	it("does not start a turn after a final answer that leaves todos unfinished", async () => {
+		emitTextOnlyStop("Finished slice 81. Slice 82 is still open.");
 		await session.waitForIdle();
-		expect(reminderAttempts).toEqual([1]);
 
-		const reminderEntry = todoReminderTranscriptEntry();
-		expect(reminderEntry?.type).toBe("message");
+		expect(reminderAttempts).toEqual([1]);
+		expect(todoReminderTranscriptEntry()).toBeDefined();
+		expectNoContinuation();
 	});
 
 	it("stays silent when todo is not in the active roster", async () => {
 		await session.setActiveToolsByName([]);
 		expect(session.getActiveToolNames()).not.toContain("todo");
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 
 		emitTextOnlyStop();
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
 		expect(todoReminderTranscriptEntry()).toBeUndefined();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expectNoContinuation();
 	});
 
 	it("stays silent while the goal is budget-limited", async () => {
@@ -212,20 +217,18 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 				updatedAt: now,
 			},
 		});
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 
 		emitTextOnlyStop("budget reached; summary of progress");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
 		expect(todoReminderTranscriptEntry()).toBeUndefined();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expectNoContinuation();
 	});
 
 	it.each(["roster", "todo.reminders", "todo.enabled"] as const)(
 		"waits for progress across disabling and re-enabling %s",
 		async control => {
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 			emitTextOnlyStop();
 			await session.waitForIdle();
 			expect(reminderAttempts).toEqual([1]);
@@ -234,7 +237,7 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 			else (control === "todo.enabled" ? cfgTodoEnabled : cfgTodoReminders).override(session.settings, false);
 			emitTextOnlyStop();
 			await session.waitForIdle();
-			expect(continueSpy).toHaveBeenCalledTimes(1);
+			expect(reminderAttempts).toEqual([1]);
 
 			if (control === "roster") await session.setActiveToolsByName(["todo"]);
 			else (control === "todo.enabled" ? cfgTodoEnabled : cfgTodoReminders).override(session.settings, true);
@@ -242,60 +245,52 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 			emitTextOnlyStop();
 			await session.waitForIdle();
 			expect(reminderAttempts).toEqual([1]);
-			expect(continueSpy).toHaveBeenCalledTimes(1);
 
 			emitToolResult("todo", { phases: session.getTodoPhases() });
 			emitTextOnlyStop();
 			await session.waitForIdle();
 			expect(reminderAttempts).toEqual([1, 2]);
-			expect(continueSpy).toHaveBeenCalledTimes(2);
+			expectNoContinuation();
 		},
 	);
 
-	it("does not remind or continue when the assistant yields with a user-facing question", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	it("does not remind when the assistant yields with a user-facing question", async () => {
 		emitTextOnlyStop("I need your feedback before continuing. Which trade-off should I optimize for?");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
 		expect(todoReminderTranscriptEntry()).toBeUndefined();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expectNoContinuation();
 	});
 
 	it.each(["**What should I do next?**", "*What should I do next?*", "***What should I do next?***"])(
 		"does not remind when the assistant emphasizes its own question: %s",
 		async text => {
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
 			emitTextOnlyStop(text);
 			await session.waitForIdle();
 
 			expect(reminderAttempts).toEqual([]);
 			expect(todoReminderTranscriptEntry()).toBeUndefined();
-			expect(continueSpy).not.toHaveBeenCalled();
+			expectNoContinuation();
 		},
 	);
 
 	it("still reminds when the assistant strikes through its own question", async () => {
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-
 		emitTextOnlyStop("~~What should I do next?~~");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
 		expect(todoReminderTranscriptEntry()).toBeDefined();
+		expectNoContinuation();
 	});
 
-	it("does not remind or continue when the assistant yields with a non-English (Chinese) question", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	it("does not remind when the assistant yields with a non-English (Chinese) question", async () => {
 		emitTextOnlyStop("我遇到一个需要你决定的问题：是否应该继续删除旧的配置文件？");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
 		expect(todoReminderTranscriptEntry()).toBeUndefined();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expectNoContinuation();
 	});
 
 	it.each([
@@ -310,15 +305,13 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 			"I'd recommend 2. Offline mode would break mocks that use CDN assets.",
 		].join("\n"),
 		"Which approach?\n1. MCP tool\n2. Markdown fence\n\nI recommend the MCP tool.",
-	])("does not resume an unanswered choice prompt: %s", async text => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	])("does not remind on an unanswered choice prompt: %s", async text => {
 		emitTextOnlyStop(text);
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
 		expect(todoReminderTranscriptEntry()).toBeUndefined();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expectNoContinuation();
 	});
 
 	it.each([
@@ -331,14 +324,13 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		// detector has no lexicon for.
 		"Три агента остановлены, правки не проверены. Откатить их или оставить в рабочей копии? Отдельно скажите, коммитить ли документацию.",
 		"Откатить их или оставить в рабочей копии?\nОтдельно скажите, коммитить ли документацию.",
-	])("does not resume when the closing paragraph hands a decision to the user: %s", async text => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	])("does not remind when the closing paragraph hands a decision to the user: %s", async text => {
 		emitTextOnlyStop(text);
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([]);
-		expect(continueSpy).not.toHaveBeenCalled();
+		expect(todoReminderTranscriptEntry()).toBeUndefined();
+		expectNoContinuation();
 	});
 
 	it.each([
@@ -348,30 +340,25 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		// A one-line paragraph after a question may be its answer.
 		"Do you need to update anything?\n\nNo, the configuration remains compatible.",
 		"Finally, answer validation is complete.",
-	])("still resumes when no request is left open: %s", async text => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	])("still reminds when no request is left open: %s", async text => {
 		emitTextOnlyStop(text);
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expect(todoReminderTranscriptEntry()).toBeDefined();
+		expectNoContinuation();
 	});
 
-	it("still resumes unfinished work after a question-headed status list", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	it("still reminds unfinished work after a question-headed status list", async () => {
 		emitTextOnlyStop("Finished slice 81.\n\n**What's left?**\n- Slice 82\n- Slice 83");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
 		expect(todoReminderTranscriptEntry()).toBeDefined();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expectNoContinuation();
 	});
 
 	it("still reminds when the assistant answers its own prompt-shaped question", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
 		emitTextOnlyStop(
 			"Which configuration should this use?\nUse the existing default; the remaining todo items still need work.",
 		);
@@ -379,66 +366,47 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 
 		expect(reminderAttempts).toEqual([1]);
 		expect(todoReminderTranscriptEntry()).toBeDefined();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expectNoContinuation();
 	});
 
-	it("still reminds and continues when ordinary prose contains answer", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	it("still reminds when ordinary prose contains answer", async () => {
 		emitTextOnlyStop("Final answer: I summarized the work completed so far, but the todo items remain open.");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
 		expect(todoReminderTranscriptEntry()).toBeDefined();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expectNoContinuation();
 	});
 
-	it("still reminds and continues when TypeScript optional syntax appears in the assistant tail", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
+	it("still reminds when TypeScript optional syntax appears in the assistant tail", async () => {
 		emitTextOnlyStop("Tail note: the interface includes foo?: string, but the todo items remain open.");
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
 		expect(todoReminderTranscriptEntry()).toBeDefined();
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expectNoContinuation();
 	});
 
-	it("fires exactly one reminder per user pause when the agent only acknowledges", async () => {
-		// Each call to continue() mirrors what the bug-reported model did: emit another
-		// text-only stop ("paused at your instruction"), no tool calls in between.
-		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			emitTextOnlyStop();
-		});
-
+	it("does not re-escalate on repeated stops without tool-level progress", async () => {
 		emitTextOnlyStop();
 		await session.waitForIdle();
+		emitTextOnlyStop("paused at your instruction");
+		await session.waitForIdle();
 
-		// With the bug: reminderAttempts === [1, 2, 3] within a single user pause.
-		// With the fix: the second `agent_end` is suppressed because no tool action ran
-		// between the first reminder and the agent's text-only ack.
 		expect(reminderAttempts).toEqual([1]);
+		expectNoContinuation();
 	});
 
 	it("re-escalates after the agent makes tool-level progress between stops", async () => {
-		let continueCount = 0;
-		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
-			continueCount += 1;
-			if (continueCount === 1) {
-				// In response to reminder 1/3 the agent actually did work (called `todo`),
-				// then stopped again with todos still incomplete.
-				emitToolResult("todo", { phases: session.getTodoPhases() });
-				emitTextOnlyStop();
-				return;
-			}
-			// Subsequent continuations are bare acks — they must not escalate further.
-			emitTextOnlyStop();
-		});
+		emitTextOnlyStop();
+		await session.waitForIdle();
+		expect(reminderAttempts).toEqual([1]);
 
+		emitToolResult("todo", { phases: session.getTodoPhases() });
 		emitTextOnlyStop();
 		await session.waitForIdle();
 
-		// 1/3 fires, agent does work, 2/3 fires, agent acks → suppressed, no 3/3.
 		expect(reminderAttempts).toEqual([1, 2]);
+		expectNoContinuation();
 	});
 });

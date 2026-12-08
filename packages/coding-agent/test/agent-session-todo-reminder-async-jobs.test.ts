@@ -23,7 +23,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
  * the run instead of ending it, so both:
  *
  * - the todo reminder (`todo_reminder` event + injected `<system-reminder>`
- *   continuation in `#checkTodoCompletion`), and
+ *   next-turn context in `TodoTracker.checkCompletion`), and
  * - the `session_stop` extension hook pass (`#emitSessionStopEvent`)
  *
  * must stay silent and defer to the settle reached once the session is fully
@@ -221,13 +221,10 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		await session.waitForIdle();
 
 		expect(reminderAttempts).toEqual([1]);
-		// The reminder is the agent's own continuation: the loop pauses without yielding. The
-		// mocked continue never starts a loop, so nothing is left and the run ends once.
-		expect(pauses).toEqual([false]);
+		// The reminder is next-turn context only: the run ends without a continuation.
+		expect(pauses).toEqual([]);
 		expect(agentEnds).toBe(1);
-		// Extensions see the continuing loop, then the run's end.
-		expect(extensionEnds.map(event => event.willContinue)).toEqual([true, undefined]);
-		expect(extensionEnds[0]).not.toHaveProperty("awaitingAsyncWork");
+		expect(extensionEnds.map(event => event.willContinue)).toEqual([undefined]);
 	});
 
 	it("fires the reminder on the next stop once the owned job completes and its delivery drains", async () => {

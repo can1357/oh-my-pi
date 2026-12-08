@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The stop-time todo reminder no longer starts another turn after a final answer; it is context for the next user turn.
+
 ## [19.3.0] - 2026-11-28
 
 ### Breaking Changes

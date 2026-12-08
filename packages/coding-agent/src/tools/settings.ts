@@ -394,7 +394,7 @@ export const cfgTodoReminders = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Todo Reminders",
-		description: "Remind the agent to complete todos before stopping",
+		description: "Show incomplete todos to the agent on the next turn",
 	},
 });
 

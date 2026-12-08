@@ -2427,8 +2427,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.model,
 			agentKind: () => this.#agentKind,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
-			promptGeneration: () => this.#promptGeneration,
 			hasWakeSources: () => this.#wakeSources() !== undefined,
 			getActiveToolNames: () => this.getActiveToolNames(),
 			getEnabledToolNames: () => this.getEnabledToolNames(),
@@ -5754,12 +5752,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					endLoop({ continuing: true });
 					return;
 				}
-				const todoContinuationScheduled =
-					this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
-				if (todoContinuationScheduled) {
-					endLoop({ continuing: true });
-					return;
-				}
+				if (this.#stopTimeTodoRemindersEnabled) await this.#todo.checkCompletion(msg);
 				if (await this.#leftoverProcesses.remind()) {
 					this.#scheduleAgentContinue({ source: "leftover-processes", generation: this.#promptGeneration });
 					endLoop({ continuing: true });

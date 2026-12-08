@@ -90,8 +90,6 @@ export interface TodoTrackerHost {
 	model(): Model | undefined;
 	agentKind(): "main" | "sub";
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	scheduleAgentContinue(options: { source: string; generation?: number }): void;
-	promptGeneration(): number;
 	/** Something outside the model (a background job, child agent or queued peer message) will resume the run. */
 	hasWakeSources(): boolean;
 	getActiveToolNames(): string[];
@@ -248,15 +246,18 @@ export class TodoTracker {
 		return nudges;
 	}
 
-	/** Checks a terminal assistant turn and schedules continuation for incomplete todos. */
-	async checkCompletion(message: AssistantMessage): Promise<boolean> {
-		if (this.#host.consumeLastServedToolChoiceLabel() === "user-force") return false;
-		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited()) return false;
+	/**
+	 * Appends an incomplete-todo reminder after a terminal assistant turn. The reminder is
+	 * context for the next user turn; it never starts or extends a turn on its own.
+	 */
+	async checkCompletion(message: AssistantMessage): Promise<void> {
+		if (this.#host.consumeLastServedToolChoiceLabel() === "user-force") return;
+		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited()) return;
 		if (this.#reminderAwaitingProgress) {
 			logger.debug("Todo completion: prior reminder still awaiting agent action; staying silent", {
 				attempt: this.#reminderCount,
 			});
-			return false;
+			return;
 		}
 		if (
 			!cfgTodoReminders.get(this.#host.settings) ||
@@ -265,18 +266,18 @@ export class TodoTracker {
 		) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
-			return false;
+			return;
 		}
 		const remindersMax = cfgTodoRemindersMax.get(this.#host.settings);
 		if (this.#reminderCount >= remindersMax) {
 			logger.debug("Todo completion: max reminders reached", { count: this.#reminderCount });
-			return false;
+			return;
 		}
 		const phases = this.phases;
 		if (phases.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
-			return false;
+			return;
 		}
 		const incompleteByPhase = phases
 			.map(phase => ({
@@ -293,19 +294,19 @@ export class TodoTracker {
 		if (incomplete.length === 0) {
 			this.#reminderCount = 0;
 			this.#reminderAwaitingProgress = false;
-			return false;
+			return;
 		}
 		if (isAwaitingUserAnswer(message)) {
 			logger.debug("Todo completion: assistant is waiting for user input; skipping reminder", {
 				incomplete: incomplete.length,
 			});
-			return false;
+			return;
 		}
 		if (this.#host.hasWakeSources()) {
 			logger.debug("Todo completion: background work or child agents will resume the run; skipping reminder", {
 				incomplete: incomplete.length,
 			});
-			return false;
+			return;
 		}
 		this.#reminderCount++;
 		const todoList = incompleteByPhase
@@ -337,11 +338,6 @@ export class TodoTracker {
 		this.#reminderAwaitingProgress = true;
 		this.#host.agent.appendMessage(reminderMessage);
 		this.#host.sessionManager.appendMessage(reminderMessage);
-		this.#host.scheduleAgentContinue({
-			source: "todo-reminder",
-			generation: this.#host.promptGeneration(),
-		});
-		return true;
 	}
 
 	/** Takes the next hidden mid-run reconciliation nudge, if its budget and guards allow. */

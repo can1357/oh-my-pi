@@ -518,7 +518,7 @@ describe("advisor tool-call loop guard", () => {
 		expect(completions(reviewStarts.at(-1)!)).toBe(2);
 	});
 
-	it("reviews a todo-reminder continuation after a final review", async () => {
+	it("does not review a todo reminder as a continuation after a final review", async () => {
 		const { reviewStarts } = createAdvisor(
 			{
 				"advisor.syncBacklog": "1",
@@ -544,11 +544,10 @@ describe("advisor tool-call loop guard", () => {
 		await reminderRunEnded.promise;
 		expect(await live.waitForAdvisorCatchup(2_000)).toBe(true);
 
-		// The first final yield was reviewed; the reminder resumed the run, and
-		// its own final yield is reviewed too rather than treated like an
-		// advisor-started continuation.
-		expect(reviewStarts).toHaveLength(2);
-		expect(JSON.stringify(reviewStarts[1]!.messages)).toContain("incomplete todo");
+		// The reminder is next-turn context, not a continuation: the final yield is
+		// reviewed once and the reminder starts no run for a second review.
+		expect(reminded).toBe(true);
+		expect(reviewStarts).toHaveLength(1);
 	});
 
 	it("merges simultaneous terminal blockers into one continuation turn", async () => {
