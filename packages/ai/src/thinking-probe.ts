@@ -547,6 +547,12 @@ export function withProbedThinking<TApi extends Api>(
 			const cached = readThinkingCapability(model, dbPath);
 			return run(cached ? applyThinkingCapability(model, cached) : model, context, options);
 		}
+		// A mandatory-reasoning host clamps every disabled request to its lowest
+		// supported effort before dispatch, clearing `disableReasoning`. Probing off
+		// encodings here would test the ON shape under each dialect instead — and a
+		// dialect that happens to look silent can be mis-learned as an off switch,
+		// then reshape later effort requests (#22021).
+		if (thinking.requiresEffort && !thinking.suppressWhenOff) return run(model, context, options);
 		return dispatchLearned(
 			async () => applyThinkingCapability(model, await learnDisable(model, options, run)),
 			context,
