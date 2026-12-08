@@ -972,8 +972,10 @@ export class CollabGuestLink {
 		this.#socket = null;
 		// The host's terminal `agent_end` may never arrive (leave mid-run,
 		// disconnect, `bye`): unlatch the pane before the local session takes
-		// over so extensions do not stay stuck on the host's last `agent_start`.
+		// over so extensions do not stay stuck on the host's last `agent_start`,
+		// and the run status and progress do not stay on the host's run.
 		this.#reconcileLifecycle(false);
+		this.#ctx.eventController.reconcileMainRun(false);
 		this.#restoration = this.#runRestoreLocalSession();
 		this.#ctx.collabController?.resumeAfterGuest(this.#restoration);
 		return this.#restoration;

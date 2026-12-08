@@ -192,6 +192,25 @@ describe("collab guest extension lifecycle mirror", () => {
 		expect(setProgress.mock.calls.map(([busy]) => busy)).toEqual([true, false]);
 	});
 
+	it("drops the host's run from the run status and progress when the guest leaves mid-run", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		cfgTerminalShowProgress.set(settings, true);
+		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const setProgress = vi.fn((_busy: boolean) => {});
+		const controller = new EventController(createInteractiveModeContext({ setTerminalProgress: setProgress }));
+		const room = await openRoom({ eventController: controller });
+		sendEvents(room, { type: "agent_start" });
+		await room.barrier();
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		await room.guest.leave("mid-run");
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+		expect(setProgress.mock.calls.map(([busy]) => busy)).toEqual([true, false]);
+	});
+
 	it("applies a mirrored stream tail in order through the event controller", async () => {
 		const gate = Promise.withResolvers<void>();
 		const handled: string[] = [];
