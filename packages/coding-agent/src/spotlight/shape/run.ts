@@ -59,6 +59,57 @@ const CHUNK_CHARS = 32_000;
 /** Longest item sent: a line's head says what it is, and one huge line must not overflow a request. */
 const ITEM_CHARS = 4_000;
 
+/** A text's non-blank lines and the request-sized batches scoring them takes (see {@link scoreBatches}). */
+export interface ScoreBatches {
+	/** Positions of the non-blank lines, in order. */
+	index: number[];
+	/** One request each, in line order. */
+	batches: ScoreBatch[];
+}
+
+/** One Spotlight request's items: which non-blank lines of {@link ScoreBatches.index} it covers, and their text. */
+export interface ScoreBatch {
+	/** Position in {@link ScoreBatches.index} of the batch's first item. */
+	from: number;
+	/** One past its last position. */
+	to: number;
+	/** The item texts, in line order, each capped at {@link ITEM_CHARS}. */
+	items: string[];
+}
+
+/**
+ * Batches the non-blank lines of `lines` into the requests scoring them takes: at most {@link CHUNK_CHARS} characters
+ * of items per request, each item capped at {@link ITEM_CHARS}. Scores of different batches are compared as if they
+ * came from one request.
+ */
+export function scoreBatches(lines: readonly string[]): ScoreBatches {
+	const index: number[] = [];
+	lines.forEach((line, i) => {
+		if (line.trim()) index.push(i);
+	});
+	const spans: [number, number][] = [];
+	let from = 0;
+	let chars = 0;
+	index.forEach((line, k) => {
+		const size = Math.min(lines[line].length, ITEM_CHARS) + 1;
+		if (k > from && chars + size > CHUNK_CHARS) {
+			spans.push([from, k]);
+			from = k;
+			chars = 0;
+		}
+		chars += size;
+	});
+	spans.push([from, index.length]);
+	return {
+		index,
+		batches: spans.map(([a, b]) => ({
+			from: a,
+			to: b,
+			items: index.slice(a, b).map(i => lines[i].slice(0, ITEM_CHARS)),
+		})),
+	};
+}
+
 /**
  * Spotlight's score per line of `lines` (null for blank lines, which are not sent), or null when any request did not
  * answer or the scorer is score-free (nothing is sent): callers then fall back to a rule that needs no scores. Scores
@@ -72,36 +123,12 @@ export async function scoreLines(
 	origin?: Origin | null,
 ): Promise<(number | null)[] | null> {
 	if (run.scorer.scoreFree) return null;
-	const index: number[] = [];
-	lines.forEach((line, i) => {
-		if (line.trim()) index.push(i);
-	});
+	const { index, batches } = scoreBatches(lines);
 	const scores: (number | null)[] = lines.map(() => null);
 	if (!index.length) return scores;
-	const chunks: [number, number][] = [];
-	let from = 0;
-	let chars = 0;
-	index.forEach((line, k) => {
-		const size = Math.min(lines[line].length, ITEM_CHARS) + 1;
-		if (k > from && chars + size > CHUNK_CHARS) {
-			chunks.push([from, k]);
-			from = k;
-			chars = 0;
-		}
-		chars += size;
-	});
-	chunks.push([from, index.length]);
 	const started = performance.now();
-	const answers = await Promise.all(
-		chunks.map(([a, b]) =>
-			run.scorer.score(
-				index.slice(a, b).map(i => lines[i].slice(0, ITEM_CHARS)),
-				run.ctx,
-				run.signal,
-			),
-		),
-	);
-	bump(run, "spotlightCalls", chunks.length);
+	const answers = await Promise.all(batches.map(batch => run.scorer.score(batch.items, run.ctx, run.signal)));
+	bump(run, "spotlightCalls", batches.length);
 	bump(run, "spotlightItems", index.length);
 	bump(run, "spotlightMs", Math.round(performance.now() - started));
 	const failed = answers.filter(a => a === null).length;
@@ -110,9 +137,9 @@ export async function scoreLines(
 		bump(run, "fallbacks");
 		return null;
 	}
-	chunks.forEach(([a], c) => {
+	batches.forEach((batch, c) => {
 		(answers[c] as number[]).forEach((s, k) => {
-			scores[index[a + k]] = s;
+			scores[index[batch.from + k]] = s;
 		});
 	});
 	if (origin !== null) noteHeat(run, scores, origin ?? alignedTo(run, lines));

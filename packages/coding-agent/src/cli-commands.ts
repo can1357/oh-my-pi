@@ -285,6 +285,12 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.skillHelp,
 	},
 	{
+		name: "spot",
+		load: () => import("./commands/spot").then(m => m.default),
+		aliases: ["spotlight"],
+		help: commandHelp.spotHelp,
+	},
+	{
 		name: "ssh",
 		load: () => import("./commands/ssh").then(m => m.default),
 		help: commandHelp.sshHelp,
