@@ -632,7 +632,7 @@ async function adoptedListHeader(
 	size: number,
 ): Promise<SessionListHeader | undefined> {
 	try {
-		const [head] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0, { preserveBom: true });
+		const [head] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
 		return await listedHeader(file, storage, size, head);
 	} catch {
 		return undefined;
@@ -693,18 +693,16 @@ async function scanSessionFile(
 	}
 	try {
 		const adopted = storage instanceof FileSessionStorage || storage instanceof MemorySessionStorage;
-		const [head, suffix] = await storage.readTextSlices(
+		const [content, suffix] = await storage.readTextSlices(
 			file,
 			SESSION_LIST_PREFIX_BYTES,
 			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
-			adopted ? { preserveBom: true } : undefined,
 		);
-		// File text() drops exactly one leading BOM; memory's whole read preserves it.
-		const content =
-			adopted && storage instanceof FileSessionStorage && head.startsWith("\uFEFF") ? head.slice(1) : head;
 		const { size, mtime } = stat;
 		let entries = adopted ? undefined : parseJsonlLenient<Record<string, unknown>>(content);
-		const header = entries ? parseSessionListHeader(content, entries) : await listedHeader(file, storage, size, head);
+		const header = entries
+			? parseSessionListHeader(content, entries)
+			: await listedHeader(file, storage, size, content);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
@@ -1926,7 +1924,8 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		// Newest mtime first: every later file went quiet before the window opened.
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
-		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
+		// Another client's sessions are usually a few among many: rule them out by the origin of the header a load
+		// adopts. That reads the 4 KiB prefix, and reads further through the loader only when the prefix cannot settle it.
 		if (query.origin !== undefined && (await readSessionOrigin(file, storage, stat.size)) !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);

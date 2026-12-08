@@ -190,9 +190,11 @@ export function parseSessionContent(content: string): SessionLoadResult {
 }
 
 /**
- * The header normal loading adopts, reusing an already-read prefix with its leading BOM preserved.
- * A prefix is complete input only at the actual transcript end. Otherwise one parseChunk call may
- * settle its first record, but recovery or an unfinished record goes through the normal loader.
+ * The header normal loading adopts, reusing a prefix decoded like the storage's whole read. For a streamed file,
+ * a remaining BOM proves that the display decoder removed another; restore it before parsing bytes. Zero and one
+ * original BOM are adoption-equivalent for an ordinary first record; a blank physical first line uses the real
+ * stream instead. A prefix is complete input only at the transcript end; recovery and unfinished records also
+ * go through the normal loader.
  */
 export async function adoptedSessionHeader(
 	filePath: string,
@@ -202,22 +204,19 @@ export async function adoptedSessionHeader(
 	headBytes: number,
 ): Promise<SessionHeader | undefined> {
 	const streamed = shouldStreamEntries(storage, size);
-	const text = !streamed && storage instanceof FileSessionStorage && head.startsWith("\uFEFF") ? head.slice(1) : head;
-	let first: FileEntry | undefined;
+	const text = streamed && head.startsWith("\uFEFF") ? `\uFEFF${head}` : head;
 	if (!streamed && size <= headBytes) {
-		first = parseSessionContent(text).entries[0];
-	} else {
-		first = firstLoadedRecord(text, streamed);
-		if (first === undefined) {
-			if (streamed) {
-				await visitEntriesFromFileStream(filePath, entry => {
-					first = entry;
-					return false;
-				});
-			} else {
-				first = (await loadWithKnownSize(filePath, storage, size)).loaded.entries[0];
-			}
-		}
+		const [entry] = parseSessionContent(text).entries;
+		return isValidSessionHeader(entry) ? entry : undefined;
+	}
+	let first = firstLoadedRecord(text, streamed);
+	if (first === undefined && streamed) {
+		await visitEntriesFromFileStream(filePath, entry => {
+			first = entry;
+			return false;
+		});
+	} else if (first === undefined) {
+		first = (await loadWithKnownSize(filePath, storage, size)).loaded.entries[0];
 	}
 	return isValidSessionHeader(first) ? first : undefined;
 }
@@ -234,7 +233,10 @@ function firstLoadedRecord(head: string, streamed: boolean): FileEntry | undefin
 		const bytes = Buffer.from(head, "utf8");
 		const newline = bytes.indexOf(0x0a);
 		if (newline === -1) return undefined;
-		slot = titleUpdateFromSlot(parseTitleSlotLine(new TextDecoder().decode(bytes.subarray(0, newline)).trim()));
+		const firstLine = new TextDecoder().decode(bytes.subarray(0, newline)).trim();
+		// The display head cannot tell whether the file had a BOM before a blank first line.
+		if (!firstLine) return undefined;
+		slot = titleUpdateFromSlot(parseTitleSlotLine(firstLine));
 		const body = slot ? bytes.subarray(newline + 1) : bytes;
 		const end = body.lastIndexOf(0x0a);
 		if (end === -1) return undefined;

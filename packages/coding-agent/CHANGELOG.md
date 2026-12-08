@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- File and memory session lists now show the identities and titles used on load and omit files with rejected headers.
+- The welcome screen, resume picker and file and memory session lists now show the identity and title a session opens with, and omit files with a missing or rejected header, including zero-byte files the title index still names.
 
 ## [19.4.9] - 2026-12-08
 

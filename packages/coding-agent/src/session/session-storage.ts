@@ -209,15 +209,10 @@ export interface SessionStorage {
 	readTextSync?(path: string): string;
 	/**
 	 * Read the requested UTF-8 byte windows from the head and tail of the file.
-	 * File and memory storage can preserve the head's leading BOM for load-compatible header parsing.
-	 * Other backends keep their existing display-window behavior.
+	 * File and memory heads use their whole-read decoding: file text removes
+	 * one leading BOM, while memory text keeps it. Tail decoding is unchanged.
 	 */
-	readTextSlices(
-		path: string,
-		prefixBytes: number,
-		suffixBytes: number,
-		options?: { preserveBom?: boolean },
-	): Promise<[string, string]>;
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -1213,15 +1208,9 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.readFileSync(path, "utf8");
 	}
 
-	async readTextSlices(
-		path: string,
-		prefixBytes: number,
-		suffixBytes: number,
-		options?: { preserveBom?: boolean },
-	): Promise<[string, string]> {
-		const decoder = options?.preserveBom ? utf8DecoderWithBom : utf8Decoder;
+	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			decoder.decode(head),
+			utf8Decoder.decode(head),
 			utf8Decoder.decode(tail),
 		]);
 	}
@@ -1785,7 +1774,7 @@ function materializeMemoryEntry(entry: MemoryFileEntry): string {
 	return content;
 }
 
-function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number, preserveBom = false): string {
+function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number): string {
 	const limit = normalizeByteLimit(maxBytes, entry.size);
 	if (limit === 0) return "";
 	if (limit >= entry.size) return materializeMemoryEntry(entry);
@@ -1796,7 +1785,8 @@ function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number, preserveBom =
 	if (chunkEnd === limit) return joinChunkRange(entry.chunks, 0, boundaryIndex + 1);
 
 	const chunk = entry.chunks[boundaryIndex];
-	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart, preserveBom);
+	// A head is stored memory text, including a U+FEFF at the start of a cut chunk.
+	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart, true);
 	return joinChunkRange(entry.chunks, 0, boundaryIndex) + chunkPrefix;
 }
 
@@ -1912,18 +1902,10 @@ export class MemorySessionStorage implements SessionStorage {
 		return materializeMemoryEntry(entry);
 	}
 
-	readTextSlices(
-		path: string,
-		prefixBytes: number,
-		suffixBytes: number,
-		options?: { preserveBom?: boolean },
-	): Promise<[string, string]> {
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
-		return Promise.resolve([
-			sliceChunksHead(entry, prefixBytes, options?.preserveBom),
-			sliceChunksTail(entry, suffixBytes),
-		]);
+		return Promise.resolve([sliceChunksHead(entry, prefixBytes), sliceChunksTail(entry, suffixBytes)]);
 	}
 
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {

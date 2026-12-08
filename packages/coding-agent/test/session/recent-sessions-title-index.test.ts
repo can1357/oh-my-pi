@@ -33,14 +33,9 @@ class ReadCountingStorage extends FileSessionStorage {
 		return super.readTextSync(file);
 	}
 
-	override readTextSlices(
-		file: string,
-		prefixBytes: number,
-		suffixBytes: number,
-		options?: { preserveBom?: boolean },
-	): Promise<[string, string]> {
+	override readTextSlices(file: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		this.reads.push(["readTextSlices", file, prefixBytes, suffixBytes]);
-		return super.readTextSlices(file, prefixBytes, suffixBytes, options);
+		return super.readTextSlices(file, prefixBytes, suffixBytes);
 	}
 
 	override scanLines(file: string, visit: (line: string) => boolean): Promise<void> {
