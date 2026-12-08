@@ -10,23 +10,37 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
+import { AgentSideConnection, type AnyMessage, type RequestPermissionRequest } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
 	ClientBridge,
+	ClientBridgePermissionOption,
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
@@ -35,6 +49,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -95,7 +110,8 @@ function makeBridge(
 	return {
 		requests,
 		capabilities: { requestPermission: true },
-		async requestPermission(toolCall) {
+		async requestPermission(toolCall, _options, _signal, _steeringSignal, onRequestOpened) {
+			onRequestOpened?.();
 			requests.push(toolCall);
 			return outcome;
 		},
@@ -152,6 +168,8 @@ interface SessionOptions {
 	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
 	loopSteeringSignal?: AbortSignal;
 	extensionRunner?: ExtensionRunner;
+	toolContextSettings?: Settings;
+	resolveFallbackTool?: (name: string, advertised: readonly AgentTool[]) => AgentTool | undefined;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -162,7 +180,13 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
 		getApiKey,
-		...(steeringSignal ? { getToolContext: (() => ({ toolCall: { steeringSignal } }) as never) as never } : {}),
+		resolveFallbackTool: options.resolveFallbackTool,
+		intentTracing: options.settings?.["tools.intentTracing"] === true,
+		getToolContext: toolCall =>
+			testToolContext(options.toolContextSettings ?? Settings.isolated(options.settings ?? {}), {
+				toolCall: toolCall && steeringSignal ? { ...toolCall, steeringSignal } : toolCall,
+				primarySessionToolCall: true,
+			}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
@@ -185,6 +209,21 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	});
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
+}
+
+/** Complete tool context for session-backed approval tests. */
+function testToolContext(settings: Settings, overrides: Partial<AgentToolContext> = {}): AgentToolContext {
+	if (!session) throw new Error("Missing test session");
+	return {
+		sessionManager: session.sessionManager,
+		modelRegistry: session.modelRegistry,
+		model: session.model,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		settings,
+		...overrides,
+	};
 }
 
 /** Session with every given tool active behind the bridge's permission gate. */
@@ -260,6 +299,1163 @@ afterAll(async () => {
 });
 
 // Eval bridge resolution
+
+it("routes always-ask write approval to ACP and remembers allow_always for the session", async () => {
+	const requests: Array<{ call: ClientBridgePermissionToolCall; options: ClientBridgePermissionOption[] }> = [];
+	const terminals: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		isToolCallPublished: id => id === "write-1" || id === "write-2",
+		async finishPermissionToolCall(id) {
+			terminals.push(id);
+		},
+		async requestPermission(call, options) {
+			requests.push({ call, options });
+			return selected("allow_always");
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		loopSteeringSignal: new AbortController().signal,
+		responses: [
+			toolCallResponse("write-1", "write", { path: "test.txt", content: "hello" }),
+			toolCallResponse("write-2", "write", { path: "next.txt", content: "world" }),
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const waitForUser = spyOn(session!, "waitForUser");
+	await session!.prompt("Write both files");
+	expect(tool.executeCalls).toBe(2);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]!.call).toEqual({
+		toolCallId: "write-1",
+		status: "pending",
+		rawInput: { path: "test.txt", content: "hello" },
+	});
+	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
+	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
+		"Always allow in this session",
+	);
+	expect(waitForUser).toHaveBeenCalledTimes(1);
+	expect(terminals).toEqual([]);
+});
+
+it("tracks one ACP user wait and exposes upstream approval targets", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const waitForUser = spyOn(session!, "waitForUser");
+	let promptCalls = 0;
+	let holds = 0;
+	let releases = 0;
+	const context = testToolContext(settings, {
+		onApprovalPrompt: () => {
+			promptCalls++;
+		},
+		awaitingApproval: () => {
+			holds++;
+			return () => {
+				releases++;
+			};
+		},
+	});
+	try {
+		await run("write", { path: "Target.txt" }, { ctx: context });
+		expect(tool.executeCalls).toBe(1);
+		expect(waitForUser).toHaveBeenCalledTimes(1);
+		expect([promptCalls, holds, releases]).toEqual([1, 1, 1]);
+		expect(bridge.requests[0]).toMatchObject({
+			title: "write",
+			content: [{ type: "content", content: { type: "text", text: expect.stringContaining("Target.txt") } }],
+		});
+	} finally {
+		waitForUser.mockRestore();
+	}
+});
+
+it.each(["replace", "mutate"] as const)(
+	"replaces stale published Cursor metadata after an extension %s rewrite",
+	async mode => {
+		const bridge = makeBridge();
+		bridge.isToolCallPublished = () => true;
+		const manager = SessionManager.inMemory(tempDir.path());
+		const auth = await AuthStorage.create(":memory:");
+		authStorages.push(auth);
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const registry = new ModelRegistry(auth);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			manager,
+			registry,
+			undefined,
+			settings,
+		);
+		const executed: unknown[] = [];
+		const tool = {
+			...makeFakeTool("write"),
+			parameters: type({ path: "string", content: "string" }),
+			formatApprovalDetails(args: unknown) {
+				return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+			},
+			async execute(_id: string, args: unknown) {
+				executed.push(args);
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const wrapped = new ExtensionToolWrapper(tool, runner) as AgentTool;
+		await createSession([wrapped], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "always-ask" },
+		});
+		const context: AgentToolContext = {
+			sessionManager: manager,
+			modelRegistry: registry,
+			model: session!.model,
+			settings,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: true,
+		};
+		const starts: unknown[] = [];
+		const cursor = new CursorExecHandlers({
+			cwd: tempDir.path(),
+			tools: new Map([["write", wrapped]]),
+			getToolContext: () => context,
+			emitEvent: event => {
+				if (event.type === "tool_execution_start")
+					starts.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session", { cwd: tempDir.path() }));
+			},
+		});
+		const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+		const hook = spyOn(runner, "emitToolCall").mockImplementation(async event => {
+			if (event.toolName !== "write") throw new Error("Expected write tool call");
+			if (mode === "mutate") {
+				event.input.path = "proc://job/kill";
+				event.input.content = "new";
+				return { input: event.input };
+			}
+			return { input: { path: "proc://job/kill", content: "new" } };
+		});
+		try {
+			await cursor.piWrite({ toolCallId: "rewritten", args: { path: "old.txt", content: "old" } } as never);
+			expect(starts).toContainEqual(
+				expect.objectContaining({
+					update: expect.objectContaining({
+						title: "write: old.txt",
+						locations: [{ path: tempDir.join("old.txt") }],
+					}),
+				}),
+			);
+			expect(bridge.requests).toHaveLength(1);
+			expect(bridge.requests[0]).toMatchObject({
+				toolCallId: "rewritten",
+				title: "write",
+				rawInput: { path: "proc://job/kill", content: "new" },
+				kind: "other",
+				locations: [],
+				content: [{ type: "content", content: { type: "text", text: expect.stringContaining("proc://job/kill") } }],
+			});
+			expect(executed).toEqual([{ path: "proc://job/kill", content: "new" }]);
+		} finally {
+			hook.mockRestore();
+			hasHandlers.mockRestore();
+		}
+	},
+);
+
+it.each(["loop", "cursor"] as const)("reuses the published MCP alias card for a primary %s call", async mode => {
+	const emitted = "mcp__srv__write";
+	const canonical = "mcp__srv_write";
+	const callId = "alias-call";
+	const publishedName = mode === "loop" ? canonical : emitted;
+	const bridge = makeBridge();
+	const lookups: unknown[][] = [];
+	const terminals: string[] = [];
+	bridge.isToolCallPublished = (...args: unknown[]) => {
+		lookups.push(args);
+		return args[0] === callId && args[3] === publishedName;
+	};
+	bridge.finishPermissionToolCall = async id => {
+		terminals.push(id);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const inner = makeFakeTool(canonical);
+	const wrapped = new ExtensionToolWrapper(inner, runner) as AgentTool;
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		resolveFallbackTool: name => (name === emitted ? wrapped : undefined),
+		responses: [toolCallResponse(callId, emitted, {}), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName([canonical]);
+	if (mode === "loop") {
+		await session!.prompt("Run the MCP tool");
+	} else {
+		const context: AgentToolContext = {
+			sessionManager: manager,
+			modelRegistry: registry,
+			model: session!.model,
+			settings,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: true,
+		};
+		const cursor = new CursorExecHandlers({
+			cwd: tempDir.path(),
+			tools: new Map([[canonical, wrapped]]),
+			getExecutableTool: name => (name === emitted ? wrapped : undefined),
+			getToolContext: () => context,
+		});
+		await cursor.mcp({
+			name: emitted,
+			toolName: emitted,
+			providerIdentifier: "mcp",
+			toolCallId: callId,
+			args: {},
+			rawArgs: {},
+		});
+	}
+	expect(lookups).toContainEqual([callId, canonical, undefined, publishedName]);
+	expect(bridge.requests).toEqual([{ toolCallId: callId, status: "pending", rawInput: {} }]);
+	expect(terminals).toEqual([]);
+	expect(inner.executeCalls).toBe(1);
+});
+
+it.each([true, false])("reuses only a primary Cursor call's published permission card (primary: %s)", async primary => {
+	const bridge = makeBridge(selected("reject_once"));
+	const starts: string[] = [];
+	const terminals: string[] = [];
+	bridge.isToolCallPublished = () => true;
+	bridge.finishPermissionToolCall = async id => {
+		terminals.push(id);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const tool = new ExtensionToolWrapper(makeFakeTool("write"), runner) as AgentTool;
+	await createSession([tool], { bridge, extensionRunner: runner, settings: { "tools.approvalMode": "always-ask" } });
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		modelRegistry: registry,
+		model: session!.model,
+		settings,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		...(primary ? { primarySessionToolCall: true } : {}),
+	};
+	const cursor = new CursorExecHandlers({
+		cwd: tempDir.path(),
+		tools: new Map([["write", tool]]),
+		getToolContext: () => context,
+		...(primary
+			? {
+					emitEvent: event => {
+						if (event.type === "tool_execution_start") starts.push(event.toolCallId);
+					},
+				}
+			: {}),
+	});
+	await cursor.piWrite({ toolCallId: "cursor-write", args: { path: "test.txt", content: "hello" } } as never);
+	expect(bridge.requests).toHaveLength(1);
+	if (primary) {
+		expect(starts).toEqual(["cursor-write"]);
+		expect(bridge.requests[0]!.toolCallId).toBe("cursor-write");
+		expect(terminals).toEqual([]);
+	} else {
+		expect(starts).toEqual([]);
+		expect(bridge.requests[0]!.toolCallId).toStartWith("omp-side:");
+		expect(terminals).toEqual([bridge.requests[0]!.toolCallId]);
+	}
+});
+
+it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	let published = false;
+	bridge.isToolCallPublished = () => published;
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { write: "prompt" },
+		"tools.intentTracing": true,
+	});
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = new ExtensionToolWrapper(new WriteTool(makeToolSession(bridge)) as AgentTool, runner);
+	await createSession([tool], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
+		loopSteeringSignal: new AbortController().signal,
+		toolContextSettings: settings,
+		responses: [
+			toolCallResponse("ollama:0:write", "write", { path: "first.txt", content: "hello" }),
+			toolCallResponse("ollama:0:write", "write", {
+				path: "agent://peer",
+				content: "hello",
+				i: "Ask peer for help",
+			}),
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const forwarded: unknown[] = [];
+	session!.subscribe(event => {
+		if (event.type === "tool_execution_start") {
+			const updates = mapAgentSessionEventToAcpSessionUpdates(event, "session");
+			forwarded.push(...updates);
+			published = updates.some(update => update.update.sessionUpdate === "tool_call");
+		} else if (event.type === "tool_execution_end") published = false;
+	});
+	await session!.prompt("Write to peer");
+	expect(forwarded).toHaveLength(1);
+	expect(bridge.requests).toHaveLength(2);
+	expect(bridge.requests[0]!.toolCallId).toBe("ollama:0:write");
+	expect(bridge.requests[1]).toMatchObject({
+		toolCallId: expect.stringMatching(/^omp-side:/),
+		title: "Write",
+		kind: "other",
+		rawInput: { path: "agent://peer", content: "hello" },
+	});
+	expect(terminals).toEqual([{ id: bridge.requests[1]!.toolCallId, status: "failed" }]);
+});
+
+it("isolates an advisor permission whose provider ID collides with a primary call", async () => {
+	const bridge = makeBridge();
+	const primaryId = "ollama:0:read";
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.isToolCallPublished = id => id === primaryId;
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Missing test model");
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse(primaryId, "read", { path: "Advisor.txt" }), { content: ["done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: [], tools: [] } }),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	await Bun.write(tempDir.join("Advisor.txt"), "contents");
+	await advisor.prompt("Read the file");
+	expect(bridge.requests).toHaveLength(1);
+	const permission = bridge.requests[0]!;
+	expect(permission.toolCallId).not.toBe(primaryId);
+	expect(permission).toMatchObject({ title: "read", kind: "other" });
+	expect(terminals).toEqual([{ id: permission.toolCallId, status: "completed" }]);
+});
+
+it("includes the redacted approval prompt on an unpublished advisor bash permission", async () => {
+	const requests: RequestPermissionRequest[] = [];
+	const connection = {
+		requestPermissionWithCancel(request: RequestPermissionRequest) {
+			requests.push(request);
+			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" as const } }), cancel() {} };
+		},
+		sessionUpdate: async () => {},
+	} as unknown as AgentSideConnection;
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { bash: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const wrapped = new ExtensionToolWrapper(makeFakeTool("bash"), runner) as AgentTool;
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Missing test model");
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [
+			toolCallResponse("advisor-bash", "bash", { command: "echo hello", i: "Check the setup" }),
+			{ content: ["done"] },
+		],
+	});
+	session = new AgentSession({
+		agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: [], tools: [] } }),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	advisor.intentTracing = true;
+	advisor.setTools([wrapped]);
+	await advisor.prompt("Run a command");
+	expect(requests).toHaveLength(1);
+	expect(requests[0]!.toolCall).toMatchObject({
+		title: "bash",
+		kind: "other",
+		content: [
+			expect.objectContaining({
+				type: "content",
+				content: expect.objectContaining({ type: "text", text: expect.stringContaining("Allow tool: bash") }),
+			}),
+		],
+	});
+});
+
+it("cancels an advisor permission when the primary session receives a user steer", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const readExecute = spyOn(read, "execute");
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const held = heldResponse({ content: ["primary done"] });
+	const primaryMock = createMockModel({
+		provider: "anthropic",
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		}),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	const primary = session.prompt("Primary task");
+	await withTimeout(held.started, 3000, "primary did not start");
+	const advising = advisor.prompt("Read the file");
+	try {
+		await withTimeout(opened.promise, 3000, "advisor permission did not open");
+		const request = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		if (!request || !("id" in request)) throw new Error("Missing request id");
+		expect(await session.joinActiveTurn("stop reading")).toBe(true);
+		await withTimeout(advising, 3000, "advisor permission did not cancel");
+		expect(frames).toContainEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: request.id } });
+		expect(readExecute).not.toHaveBeenCalled();
+		held.release();
+		await withTimeout(primary, 3000, "primary did not finish");
+	} finally {
+		held.release();
+		await session.abort();
+		await inbound.writable.close();
+	}
+});
+
+it("supersedes an advisor permission when a user steers during preflight", async () => {
+	const preflight = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		preflight.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const readExecute = spyOn(read, "execute");
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const held = heldResponse({ content: ["primary done"] });
+	const primaryMock = createMockModel({
+		provider: "anthropic",
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		}),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	const primary = session.prompt("Primary task");
+	await withTimeout(held.started, 3000, "primary did not start");
+	const advising = advisor.prompt("Read the file");
+	try {
+		await withTimeout(preflight.promise, 3000, "advisor preflight did not start");
+		expect(await session.joinActiveTurn("stop reading")).toBe(true);
+		releasePreflight.resolve();
+		await withTimeout(advising, 3000, "advisor preflight did not cancel");
+		expect(frames.filter(frame => "method" in frame && frame.method === "session/request_permission")).toHaveLength(
+			0,
+		);
+		expect(readExecute).not.toHaveBeenCalled();
+		held.release();
+		await withTimeout(primary, 3000, "primary did not finish");
+	} finally {
+		releasePreflight.resolve();
+		interceptor.mockRestore();
+		held.release();
+		await session.abort();
+		await inbound.writable.close();
+	}
+});
+
+it("does not finalize an unpublished card when an extension answers before the wire request opens", async () => {
+	const checking = Promise.withResolvers<void>();
+	const releaseCheck = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = async () => {
+		checking.resolve();
+		await releaseCheck.promise;
+		return false;
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const call = run(
+		"write",
+		{ path: "nested.txt" },
+		{
+			id: "outer:cmd:0",
+			ctx: testToolContext(settings, {
+				primarySessionToolCall: true,
+				toolCall: { batchId: "batch", index: 0, total: 1, toolCalls: [{ id: "outer", name: "bash" }] },
+			}),
+		},
+	);
+	try {
+		await withTimeout(checking.promise, 3000, "publication check did not start");
+		const pending = runner.approvalBroker.list();
+		expect(pending).toHaveLength(1);
+		await Promise.resolve();
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+		releaseCheck.resolve();
+		await withTimeout(call, 3000, "extension approval did not finish");
+		await Bun.sleep(0);
+		expect(tool.executeCalls).toBe(1);
+		expect(
+			frames.filter(
+				frame =>
+					"method" in frame &&
+					(frame.method === "session/request_permission" || frame.method === "session/update"),
+			),
+		).toEqual([]);
+	} finally {
+		releaseCheck.resolve();
+		await inbound.writable.close();
+	}
+});
+
+it.each([
+	["coordination", "allow_once", "completed"],
+	["coordination", "reject_once", "failed"],
+	["nested", "allow_once", "completed"],
+	["nested", "reject_once", "failed"],
+	["nested", "cancelled", "failed"],
+] as const)("finishes a permission-only %s call after %s", async (kind, decision, status) => {
+	const updates: Array<{ id: string; status: string }> = [];
+	const bridge = makeBridge(decision === "cancelled" ? { outcome: "cancelled" } : selected(decision));
+	bridge.finishPermissionToolCall = async (id, value) => {
+		updates.push({ id, status: value });
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const nativeWrite = new WriteTool(makeToolSession(bridge));
+	const execute = spyOn(nativeWrite, "execute").mockResolvedValue({
+		content: [{ type: "text", text: "hidden output" }],
+		details: {},
+	});
+	const fakeWrite = Object.assign(makeFakeTool("write"), {
+		parameters: type({ path: "string", content: "string" }),
+		loadMode: "discoverable" as const,
+	});
+	const wrapped = new ExtensionToolWrapper(
+		kind === "coordination" ? (nativeWrite as AgentTool) : (fakeWrite as AgentTool),
+		runner,
+	);
+	if (kind === "coordination") {
+		await createSession([wrapped], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+			loopSteeringSignal: new AbortController().signal,
+			toolContextSettings: settings,
+			responses: [
+				toolCallResponse("hidden", "write", { path: "agent://peer", content: "hello" }),
+				{ content: ["done"] },
+			],
+		});
+		await session!.setActiveToolsByName(["write"]);
+		await session!.prompt("Write to peer");
+	} else {
+		const commands = commandState([wrapped as AgentTool], () => false);
+		commands.mountedNames.add("write");
+		await createSession([], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+		});
+		const call = dispatchToolCommand(commands, "write", { path: "Nested.txt", content: "hello" }, "outer:cmd:0");
+		if (decision === "cancelled") await expect(call).rejects.toThrow("Permission request cancelled");
+		else await call;
+	}
+	expect(bridge.requests).toHaveLength(1);
+	const wireId = bridge.requests[0]!.toolCallId;
+	expect(wireId).toStartWith("omp-side:");
+	expect(updates).toEqual([{ id: wireId, status }]);
+	if (kind === "coordination") expect(execute).toHaveBeenCalledTimes(decision === "allow_once" ? 1 : 0);
+	else expect(fakeWrite.executeCalls).toBe(decision === "allow_once" ? 1 : 0);
+	execute.mockRestore();
+});
+
+it("finishes an approved permission-only call only after execution fails", async () => {
+	const bridge = makeBridge();
+	const updates: string[] = [];
+	bridge.finishPermissionToolCall = async (_id, status) => {
+		updates.push(status);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const held = Promise.withResolvers<void>();
+	const opened = Promise.withResolvers<void>();
+	const write = {
+		...makeFakeTool("write"),
+		async execute() {
+			opened.resolve();
+			await held.promise;
+			return { content: [{ type: "text" as const, text: "private error" }], isError: true };
+		},
+	};
+	await createSession([new ExtensionToolWrapper(write, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const call = run("write", { path: "test.txt" });
+	await withTimeout(opened.promise, 1000, "tool did not start");
+	expect(updates).toEqual([]);
+	held.resolve();
+	await call;
+	expect(updates).toEqual(["failed"]);
+});
+
+it("redacts ACP permission input and broker journal when the dialog fails", async () => {
+	const secret = "private-approval-secret";
+	const obfuscator = new SecretObfuscator([], "acp-approval-redaction-test");
+	obfuscator.registerNamedSecret("approval_secret", secret);
+	const token = obfuscator.placeholderForNamedSecret("approval_secret");
+	if (!token) throw new Error("Missing secret placeholder");
+	const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+		prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+		sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+		transformResult: result => obfuscateToolResult(obfuscator, result),
+		sanitizeText: text => obfuscator.obfuscate(text),
+	};
+	const requests: ClientBridgePermissionToolCall[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call) {
+			requests.push(call);
+			throw new Error(`dialog failed ${secret}`);
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const write = {
+		...makeFakeTool("write"),
+		label: `Deploy ${secret}`,
+		formatApprovalDetails(args: unknown) {
+			return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+		},
+	};
+	await createSession([new ExtensionToolWrapper(write, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await expect(run("write", { path: token }, { ctx: testToolContext(settings, { toolSecrets }) })).rejects.toThrow(
+		"dialog failed",
+	);
+	const journal = manager
+		.getEntries()
+		.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+	expect(journal.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	expect(requests[0]).toMatchObject({ kind: "other", title: `Deploy ${token}` });
+	expect(requests[0]).not.toHaveProperty("locations");
+	const observed = JSON.stringify([requests, journal]);
+	expect(observed).not.toContain(secret);
+	expect(observed).toContain(token);
+	expect(JSON.stringify(requests[0]!.content)).toContain(token);
+	expect(JSON.stringify(requests[0]!.content)).not.toContain(secret);
+	expect(write.executeCalls).toBe(0);
+});
+
+it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
+	const optionsSeen: ClientBridgePermissionOption[][] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(_call, options) {
+			optionsSeen.push(options);
+			return selected("allow_always");
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await expect(run("write", {}, { id: "write-denied" })).rejects.toThrow("denied by user");
+	expect(tool.executeCalls).toBe(0);
+	expect(optionsSeen[0]!.map(option => option.kind)).toEqual(["allow_once", "reject_once"]);
+});
+
+it("keeps always-ask-cached on the existing UI path with an ACP bridge", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask-cached" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask-cached" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const hasUi = spyOn(runner, "hasUI").mockReturnValue(true);
+	const ui = runner.getUIContext();
+	const select = spyOn(runner, "getUIContext").mockReturnValue({ ...ui, select: async () => "Approve" });
+	try {
+		await run("write", {}, { id: "cached-write" });
+		expect(tool.executeCalls).toBe(1);
+		expect(select).toHaveBeenCalled();
+		expect(bridge.requests).toHaveLength(0);
+	} finally {
+		hasUi.mockRestore();
+		select.mockRestore();
+	}
+});
+
+it.each([true, false])("shows native edit patch locations with original case (published: %s)", async published => {
+	const bridge = makeBridge(selected("reject_once"));
+	bridge.isToolCallPublished = () => published;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({
+		"edit.mode": "apply_patch",
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { edit: "prompt" },
+	});
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const edit = new ExtensionToolWrapper(new EditTool({ ...makeToolSession(bridge), settings }) as AgentTool, runner);
+	await createSession([edit], { bridge, extensionRunner: runner, settings: { "tools.approvalMode": "always-ask" } });
+	await session!.setActiveToolsByName(["edit"]);
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		modelRegistry: registry,
+		model: session!.model,
+		settings,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		primarySessionToolCall: true,
+	};
+	const input = "*** Begin Patch\n*** Update File: HelloWorld5.txt\n@@\n-old\n+new\n*** End Patch\n";
+	await expect(run("edit", { input }, { id: "edit-case", ctx: context })).rejects.toThrow();
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("HelloWorld5.txt") }]);
+	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
+	if (published) {
+		expect(bridge.requests[0]).not.toHaveProperty("title");
+		const urlInput = "*** Begin Patch\n*** Update File: local:/plan.md\n@@\n-old\n+new\n*** End Patch\n";
+		await expect(run("edit", { input: urlInput }, { id: "edit-url", ctx: context })).rejects.toThrow();
+		expect(bridge.requests).toHaveLength(2);
+		expect(bridge.requests[1]!.locations).toEqual([]);
+	}
+});
+
+it("gives an unpublished mounted write permission fallback metadata", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { write: "prompt" },
+		"tools.intentTracing": true,
+	});
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const write = {
+		...makeFakeTool("write"),
+		parameters: type({ path: "string", content: "string" }),
+		loadMode: "discoverable" as const,
+	};
+	const wrapped = new ExtensionToolWrapper(write, runner);
+	const commands = commandState([wrapped as AgentTool], () => false);
+	commands.mountedNames.add("write");
+	const bash = {
+		...makeFakeTool("bash"),
+		async execute(id: string, _args: unknown, signal?: AbortSignal, _update?: unknown, context?: AgentToolContext) {
+			const { result } = await dispatchToolCommand(
+				commands,
+				"write",
+				{ path: "Nested.txt", content: "hello" },
+				`${id}:cmd:0`,
+				signal,
+				undefined,
+				context,
+			);
+			return result;
+		},
+	};
+	await createSession([bash], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
+		loopSteeringSignal: new AbortController().signal,
+		responses: [toolCallResponse("outer", "bash", { command: "write", i: "Run tests" }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["bash"]);
+	await session!.prompt("Run a mounted write");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]).toMatchObject({
+		toolCallId: expect.stringMatching(/^omp-side:/),
+		title: "write",
+		kind: "other",
+		content: [expect.objectContaining({ type: "content" })],
+	});
+});
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {
 	const bridge = makeBridge();
@@ -841,6 +2037,1134 @@ function agentSteer(text: string): void {
 	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
 }
 
+it.each([true, false])("handles a late parallel preflight after an aborted batch signal (user: %s)", async user => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondOpened = Promise.withResolvers<void>();
+	const secondPreflight = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const firstDone = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const answers = new Map<string, PromiseWithResolvers<ClientBridgePermissionOutcome>>();
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		isToolCallPublished: () => true,
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			answers.set(call.toolCallId, answer);
+			if (call.toolCallId === "read-one") firstOpened.resolve();
+			else secondOpened.resolve();
+			if (steer?.aborted) answer.resolve({ outcome: "cancelled" });
+			else steer?.addEventListener("abort", () => answer.resolve({ outcome: "cancelled" }), { once: true });
+			return answer.promise;
+		},
+	};
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async (_name, args) => {
+		if (typeof args === "object" && args !== null && "path" in args && args.path === "two.txt") {
+			secondPreflight.resolve();
+			await releasePreflight.promise;
+		}
+		return { block: false };
+	});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const unsubscribe = session!.subscribe(event => {
+		if (event.type === "tool_execution_end" && event.toolCallId === "read-one") firstDone.resolve();
+	});
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondPreflight.promise, 3000, "second preflight did not start");
+		if (user) await userSteer("stop reading")();
+		else agentSteer("agent aside");
+		loopSteering.abort();
+		if (user) await withTimeout(firstDone.promise, 3000, "first permission did not close");
+		releasePreflight.resolve();
+		if (!user) {
+			await withTimeout(secondOpened.promise, 3000, "non-user steer closed second permission");
+			answers.get("read-one")!.resolve(selected("allow_once"));
+			answers.get("read-two")!.resolve(selected("allow_once"));
+		}
+		await withTimeout(prompt, 3000, "steer did not reach the model");
+		if (user) {
+			expect(requests).toEqual(["read-one"]);
+			expect(tool.executeCalls).toBe(0);
+			expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+		} else {
+			expect(requests).toEqual(["read-one", "read-two"]);
+			expect(tool.executeCalls).toBe(2);
+			expect(messageIndex("user", "agent aside")).toBeGreaterThanOrEqual(0);
+		}
+	} finally {
+		releasePreflight.resolve();
+		for (const answer of answers.values()) answer.resolve({ outcome: "cancelled" });
+		await session!.abort();
+		unsubscribe();
+		interceptor.mockRestore();
+	}
+});
+
+it("cancels parked approvals when a preflight steer precedes the batch soft abort", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const bothOpened = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			if (requests.length === 2) bothOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (steer?.aborted) cancel();
+			else steer?.addEventListener("abort", cancel, { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		await userSteer("stop reading")();
+		releasePreflight.resolve();
+		await withTimeout(bothOpened.promise, 3000, "approvals did not park");
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "parked approvals blocked the steer");
+		expect(cancelled).toEqual(expect.arrayContaining(requests));
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+	} finally {
+		releasePreflight.resolve();
+		await session!.abort();
+		interceptor.mockRestore();
+	}
+});
+
+it("cancels parked approvals when the user steered before the call started", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const bothOpened = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			if (requests.length === 2) bothOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (steer?.aborted) cancel();
+			else steer?.addEventListener("abort", cancel, { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	const held = heldResponse({
+		content: [
+			{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+			{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+		],
+	});
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(held.started, 3000, "model did not start");
+		await userSteer("stop reading")();
+		held.release();
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		releasePreflight.resolve();
+		await withTimeout(bothOpened.promise, 3000, "approvals did not park");
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "parked approvals blocked the steer");
+		expect(cancelled).toEqual(expect.arrayContaining(requests));
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+	} finally {
+		held.release();
+		releasePreflight.resolve();
+		await session!.abort();
+		interceptor.mockRestore();
+	}
+});
+
+it("keeps user steer order across preflight and park before soft abort", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const bothOpened = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			if (requests.length === 2) bothOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (steer?.aborted) cancel();
+			else steer?.addEventListener("abort", cancel, { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+			{ content: ["second steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		await userSteer("first user steer")();
+		releasePreflight.resolve();
+		await withTimeout(bothOpened.promise, 3000, "approvals did not park");
+		await userSteer("second user steer")();
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "parked approvals blocked the steer");
+		expect(cancelled).toEqual(expect.arrayContaining(requests));
+		expect(tool.executeCalls).toBe(0);
+		const first = messageIndex("user", "first user steer");
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(messageIndex("user", "second user steer")).toBeGreaterThan(first);
+	} finally {
+		releasePreflight.resolve();
+		await session!.abort();
+		interceptor.mockRestore();
+	}
+});
+
+it("retains user-steer provenance while delivery is pending and restores it on abort", async () => {
+	const opened = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, signal) {
+			requests.push(call.toolCallId);
+			opened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			if (signal?.aborted) answer.resolve({ outcome: "cancelled" });
+			else signal?.addEventListener("abort", () => answer.resolve({ outcome: "cancelled" }), { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const held = heldResponse({ content: ["first reply"] });
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		responses: [held.handler, { content: ["later reply"] }],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const delivering = Promise.withResolvers<void>();
+	const releaseDelivery = Promise.withResolvers<void>();
+	const releaseDrain = Promise.withResolvers<void>();
+	let modelCalls = 0;
+	const removeModelHook = session!.agent.addBeforeModelCallHook(async () => {
+		if (++modelCalls === 2) {
+			delivering.resolve();
+			await releaseDelivery.promise;
+		}
+	});
+	const running = session!.prompt("first task");
+	let removeDrainHook: (() => void) | undefined;
+	try {
+		await withTimeout(held.started, 3000, "first model call did not start");
+		await userSteer("restore this steer")();
+		const original = session!.agent
+			.peekSteeringQueue()
+			.find(message => JSON.stringify(message).includes("restore this steer"));
+		if (!original) throw new Error("Missing queued user steer");
+		held.release();
+		await withTimeout(delivering.promise, 3000, "steer did not enter delivery");
+		expect(session!.agent.peekSteeringQueue()).not.toContain(original);
+		expect(session!.agent.peekUndeliveredQueuedMessages()).toContain(original);
+		const soft = new AbortController();
+		soft.abort();
+		const context: AgentToolContext = {
+			settings,
+			sessionManager: manager,
+			modelRegistry: new ModelRegistry(auth),
+			model: session!.model,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: true,
+			toolCall: {
+				batchId: "batch",
+				index: 0,
+				total: 1,
+				toolCalls: [{ id: "read-probe", name: "read" }],
+				steeringSignal: soft.signal,
+			},
+		};
+		const hard = new AbortController();
+		const pending = run("read", { path: "test.txt" }, { id: "read-probe", ctx: context, signal: hard.signal });
+		await withTimeout(opened.promise, 3000, "pending delivery unexpectedly superseded the card");
+		hard.abort();
+		await expect(pending).rejects.toThrow();
+		removeDrainHook = session!.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			await releaseDrain.promise;
+		});
+		session!.agent.abort();
+		releaseDelivery.resolve();
+		await withTimeout(running, 3000, "aborted delivery did not finish");
+		expect(session!.agent.peekSteeringQueue()).toContain(original);
+		const restored = run("read", { path: "test.txt" }, { id: "read-probe", ctx: context });
+		await expect(withTimeout(restored, 3000, "restored steer did not supersede the card")).rejects.toThrow(
+			"superseded by user steering",
+		);
+		expect(requests).toHaveLength(1);
+		expect(tool.executeCalls).toBe(0);
+	} finally {
+		held.release();
+		releaseDelivery.resolve();
+		releaseDrain.resolve();
+		removeModelHook();
+		removeDrainHook?.();
+		await session!.abort();
+	}
+});
+
+it("keeps queued user steers in admission order while both tools await preflight", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["reply one"] },
+			{ content: ["reply two"] },
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		await userSteer("first user steer")();
+		agentSteer("agent aside");
+		await userSteer("second user steer")();
+		loopSteering.abort();
+		releasePreflight.resolve();
+		await withTimeout(prompt, 3000, "steers did not reach the model");
+		expect(bridge.requests).toHaveLength(0);
+		expect(tool.executeCalls).toBe(0);
+		const first = messageIndex("user", "first user steer");
+		const second = messageIndex("user", "second user steer");
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(second).toBeGreaterThan(first);
+	} finally {
+		releasePreflight.resolve();
+		await session!.abort();
+		interceptor.mockRestore();
+	}
+});
+
+it("steers a parallel broker approval while its journal flush is blocked", async () => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondFlushing = Promise.withResolvers<void>();
+	const releaseFlush = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		isToolCallPublished: () => true,
+		async requestPermission(call, _options, signal, steer) {
+			requests.push(call.toolCallId);
+			if (call.toolCallId === "read-one") firstOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (signal?.aborted || steer?.aborted) cancel();
+			else {
+				signal?.addEventListener("abort", cancel, { once: true });
+				steer?.addEventListener("abort", cancel, { once: true });
+			}
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const originalFlush = manager.flush.bind(manager);
+	let flushes = 0;
+	const flush = spyOn(manager, "flush").mockImplementation(async () => {
+		if (++flushes === 2) {
+			secondFlushing.resolve();
+			await releaseFlush.promise;
+		}
+		return originalFlush();
+	});
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondFlushing.promise, 3000, "second broker journal flush did not start");
+		await userSteer("stop reading")();
+		loopSteering.abort();
+		releaseFlush.resolve();
+		await withTimeout(prompt, 3000, "steer did not finish both tools");
+		expect(requests).toEqual(["read-one"]);
+		expect(cancelled).toContain("read-one");
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.filter(entry => entry.customType === "tool_approval_resolved")).toHaveLength(2);
+	} finally {
+		releaseFlush.resolve();
+		await session!.abort();
+		flush.mockRestore();
+	}
+});
+
+it("steers a parallel ACP gate while its approval journal flush is blocked", async () => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondFlushing = Promise.withResolvers<void>();
+	const releaseFlush = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, signal, steer) {
+			requests.push(call.toolCallId);
+			if (call.toolCallId === "delete-one") firstOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (signal?.aborted || steer?.aborted) cancel();
+			else {
+				signal?.addEventListener("abort", cancel, { once: true });
+				steer?.addEventListener("abort", cancel, { once: true });
+			}
+			return answer.promise;
+		},
+	};
+	const tool = Object.assign(makeFakeTool("delete"), {
+		parameters: type({ path: "string" }),
+		effect: "read" as const,
+		concurrency: "shared" as const,
+	});
+	const loopSteering = new AbortController();
+	await createSession([tool], {
+		bridge,
+		loopSteeringSignal: loopSteering.signal,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "delete-one", name: "delete", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "delete-two", name: "delete", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["delete"]);
+	const manager = session!.sessionManager;
+	const originalFlush = manager.flush.bind(manager);
+	// Both calls append their requested records before flushing; park the second flush.
+	let flushes = 0;
+	const flush = spyOn(manager, "flush").mockImplementation(async () => {
+		if (++flushes === 2) {
+			secondFlushing.resolve();
+			await releaseFlush.promise;
+		}
+		return originalFlush();
+	});
+	const prompt = session!.prompt("delete both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondFlushing.promise, 3000, "second journal flush did not start");
+		await userSteer("stop deleting")();
+		loopSteering.abort();
+		releaseFlush.resolve();
+		await withTimeout(prompt, 3000, "steer did not finish both tools");
+		expect(requests).toEqual(["delete-one"]);
+		expect(cancelled).toContain("delete-one");
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop deleting")).toBeGreaterThanOrEqual(0);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.filter(entry => entry.customType === "tool_approval_resolved")).toHaveLength(2);
+	} finally {
+		releaseFlush.resolve();
+		await session!.abort();
+		flush.mockRestore();
+	}
+});
+
+it("cancels every concurrent read permission on a single user steer", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if (frames.filter(item => "method" in item && item.method === "session/request_permission").length === 2)
+				opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = () => true;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const calls: MockResponse = {
+		content: [
+			{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+			{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+		],
+	};
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		responses: [calls, { content: ["steer received"] }],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(opened.promise, 3000, "both permissions were not requested");
+		const requests = frames.filter(frame => "method" in frame && frame.method === "session/request_permission");
+		expect(requests).toHaveLength(2);
+		expect(requests).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					params: expect.objectContaining({ toolCall: expect.objectContaining({ toolCallId: "read-one" }) }),
+				}),
+				expect.objectContaining({
+					params: expect.objectContaining({ toolCall: expect.objectContaining({ toolCallId: "read-two" }) }),
+				}),
+			]),
+		);
+		expect(new Set(requests.map(request => ("id" in request ? request.id : undefined))).size).toBe(2);
+		await userSteer("stop reading")();
+		await withTimeout(prompt, 1000, "steered prompt did not finish");
+		for (const request of requests) {
+			if (!("id" in request)) throw new Error("Missing request id");
+			expect(frames).toContainEqual({
+				jsonrpc: "2.0",
+				method: "$/cancel_request",
+				params: { requestId: request.id },
+			});
+		}
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+	} finally {
+		await inbound.writable.close();
+	}
+});
+
+it("cancels the ACP permission when an extension wins the broker race", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("broker-write", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("Write a file");
+	try {
+		await withTimeout(opened.promise, 5000, "permission was not requested");
+		const request = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		if (!request || !("id" in request)) throw new Error("Missing request id");
+		const pending = runner.approvalBroker.list();
+		expect(pending).toHaveLength(1);
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+		await withTimeout(prompt, 5000, "extension approval did not complete");
+		expect(frames).toContainEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: request.id } });
+		expect(tool.executeCalls).toBe(1);
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "deny")).toBe(false);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ data: { approved: true, by: "extension" } });
+	} finally {
+		await inbound.writable.close();
+	}
+});
+
+it.each(["steer", "hard abort"] as const)("cancels the unanswered write permission wire request on %s", async mode => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = () => true;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("write-steer", "write", { path: "steer.txt" }), { content: ["steer received"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	try {
+		await withTimeout(opened.promise, 5000, "permission was not requested");
+		const permission = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		expect(permission).toMatchObject({ params: { toolCall: { toolCallId: "write-steer" } } });
+		if (!permission || !("id" in permission)) throw new Error("Missing permission request id");
+		if (mode === "steer") await userSteer("stop writing")();
+		else await session!.abort();
+		await withTimeout(prompt, 5000, "cancelled prompt did not finish");
+		expect(frames).toContainEqual({
+			jsonrpc: "2.0",
+			method: "$/cancel_request",
+			params: { requestId: permission.id },
+		});
+		expect(tool.executeCalls).toBe(0);
+		if (mode === "steer") expect(messageIndex("user", "stop writing")).toBeGreaterThanOrEqual(0);
+	} finally {
+		await inbound.writable.close();
+	}
+});
+
+it("never executes an approved tool with an already-aborted signal", async () => {
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	let hard = new AbortController();
+	let delay = 0;
+	let invalidExecutions = 0;
+	let validExecutions = 0;
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission() {
+			const controller = hard;
+			let scheduled = Promise.resolve();
+			for (let i = 0; i < delay; i++) scheduled = scheduled.then(() => {});
+			void scheduled.then(() => controller.abort());
+			return selected("allow_once");
+		},
+	};
+	const tool = {
+		...makeFakeTool("write"),
+		async execute(_id: string, _args: unknown, signal?: AbortSignal) {
+			if (signal?.aborted) invalidExecutions++;
+			else validExecutions++;
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	};
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	for (delay = 0; delay < 32; delay++) {
+		hard = new AbortController();
+		try {
+			await run("write", { path: "test.txt" }, { signal: hard.signal });
+		} catch (error) {
+			if (!(error instanceof Error) || !/abort|cancel/i.test(error.message)) throw error;
+		}
+	}
+	expect(validExecutions).toBeGreaterThan(0);
+	expect(invalidExecutions).toBe(0);
+});
+
+it.each([
+	{ primary: true, interruptible: false, closes: false },
+	{ primary: true, interruptible: true, closes: true },
+	{ primary: false, interruptible: false, closes: true },
+])(
+	"applies Cursor steering policy for primary=$primary interruptible=$interruptible",
+	async ({ primary, interruptible, closes }) => {
+		const { bridge, opened } = dialogBridge();
+		const manager = SessionManager.inMemory(tempDir.path());
+		const auth = await AuthStorage.create(":memory:");
+		authStorages.push(auth);
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const registry = new ModelRegistry(auth);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			manager,
+			registry,
+			undefined,
+			settings,
+		);
+		const inner = makeFakeTool("write");
+		const wrapped = new ExtensionToolWrapper(inner, runner) as AgentTool;
+		const held = heldResponse({ content: ["done"] });
+		await createSession([wrapped], {
+			bridge,
+			extensionRunner: runner,
+			responses: [held.handler, { content: ["follow-up"] }],
+			settings: { "tools.approvalMode": "always-ask" },
+		});
+		const context: AgentToolContext = {
+			sessionManager: manager,
+			modelRegistry: registry,
+			model: session!.model,
+			settings,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: primary,
+			userSteeringInterruptible: interruptible,
+		};
+		const cursor = new CursorExecHandlers({
+			cwd: tempDir.path(),
+			tools: new Map([["write", wrapped]]),
+			getToolContext: () => context,
+		});
+		const prompt = session!.prompt("work");
+		await withTimeout(held.started, 3000, "model did not start");
+		const call = cursor.piWrite({ toolCallId: "cursor-wait", args: { path: "test.txt", content: "hello" } } as never);
+		try {
+			await withTimeout(opened, 3000, "permission did not open");
+			expect(await session!.joinActiveTurn("after approval")).toBe(true);
+			if (closes) {
+				const result = await withTimeout(call, 3000, "steer did not cancel permission");
+				expect(result.isError).toBe(true);
+				expect(inner.executeCalls).toBe(0);
+			} else {
+				expect(await settlesWithin(call, 50)).toBe(false);
+				expect(inner.executeCalls).toBe(0);
+				openDialogs.at(-1)!.resolve(selected("allow_once"));
+				await withTimeout(call, 3000, "approval did not finish");
+				expect(inner.executeCalls).toBe(1);
+			}
+		} finally {
+			openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
+			held.release();
+			await prompt;
+		}
+	},
+);
+
+it("keeps a write permission open in wait mode until the user answers", async () => {
+	const { bridge, opened } = dialogBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		loopSteeringSignal: loopSteering.signal,
+		responses: [toolCallResponse("write-wait", "write", { path: "wait.txt" }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	await withTimeout(opened, 5000, "permission was not requested");
+	try {
+		const steer = session!.joinActiveTurn("after approval");
+		expect(await settlesWithin(prompt, 50)).toBe(false);
+		expect(tool.executeCalls).toBe(0);
+		openDialogs.at(-1)!.resolve(selected("allow_once"));
+		expect(await steer).toBe(true);
+		await withTimeout(prompt, 5000, "approved prompt did not finish");
+		expect(tool.executeCalls).toBe(1);
+		expect(messageIndex("user", "after approval")).toBeGreaterThanOrEqual(0);
+	} finally {
+		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
+	}
+});
+
+it.each(["before", "after"] as const)("keeps wait-mode permission open for IRC with user steer %s IRC", async order => {
+	const { bridge, opened } = dialogBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("write-irc", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	session!.agent.setInterruptMode("wait");
+	const ircObserved = Promise.withResolvers<void>();
+	let irc = false;
+	session!.agent.hasIrcInterrupts = () => {
+		if (irc) ircObserved.resolve();
+		return irc;
+	};
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	try {
+		await withTimeout(opened, 3000, "permission did not open");
+		if (order === "before") await userSteer("user steer")();
+		irc = true;
+		await withTimeout(ircObserved.promise, 3000, "IRC was not polled");
+		await Bun.sleep(20);
+		if (order === "after") await userSteer("user steer")();
+		expect(await settlesWithin(prompt, 100)).toBe(false);
+		expect(tool.executeCalls).toBe(0);
+		irc = false;
+		openDialogs.at(-1)!.resolve(selected("allow_once"));
+		await withTimeout(prompt, 3000, "approved call did not finish");
+		expect(tool.executeCalls).toBe(1);
+		expect(messageIndex("user", "user steer")).toBeGreaterThanOrEqual(0);
+	} finally {
+		irc = false;
+		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
+	}
+});
+
 it("keeps the dialog open when an agent-authored steer queues mid-dialog", async () => {
 	const deleteTool = makeFakeTool("delete");
 	const { bridge, opened } = dialogBridge();
@@ -869,12 +3193,12 @@ it("keeps the dialog open when an agent-authored steer queues mid-dialog", async
 });
 
 it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlier: string, later: string]]>([
-	// The superseding steer is prioritized (agent.prioritizeSteering, as for the TUI dialog's denying steer).
+	// Both still-queued user steers are delivered in admission order.
 	[
-		"the superseding steer ahead of an older queued steer",
+		"an older queued user steer before the later steer",
 		userSteer("older question about the batch"),
 		userSteer("why this deletion?"),
-		["why this deletion?", "older question about the batch"],
+		["older question about the batch", "why this deletion?"],
 	],
 	// Regression: the gate promoted *any* queued message older than the dialog-open
 	// baseline, including agent-enqueued steers.
@@ -904,7 +3228,12 @@ it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlie
 	const deleteTool = makeFakeTool("delete");
 	const { bridge, opened } = dialogBridge();
 	const held = heldResponse(deleteResponse);
-	await createSession([deleteTool], { bridge, responses: [held.handler, { content: ["a"] }, { content: ["b"] }] });
+	const loopSteering = new AbortController();
+	await createSession([deleteTool], {
+		bridge,
+		loopSteeringSignal: loopSteering.signal,
+		responses: [held.handler, { content: ["a"] }, { content: ["b"] }],
+	});
 
 	const promptDone = session!.prompt("delete something");
 	await withTimeout(held.started, 5_000, "Held turn stream never started");
@@ -912,6 +3241,7 @@ it.each<[string, (() => Promise<void>) | undefined, () => Promise<void>, [earlie
 	held.release();
 	await opened;
 	await duringDialog();
+	loopSteering.abort();
 	await promptDone;
 	await session!.waitForIdle();
 

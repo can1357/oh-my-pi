@@ -3841,6 +3841,7 @@ async function executeToolCalls(
 					toolCalls: toolCallInfos,
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
+					userSteeringInterruptible: softInterrupts,
 					detachSignal: config.detachSignal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {

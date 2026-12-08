@@ -263,7 +263,12 @@ function createToolResultMessage(
  * the caller's context only, because a missing context is what lets the
  * extension wrapper fall back to the session's approval settings.
  */
-function createBridgeToolContext(options: CursorExecBridgeOptions): {
+function createBridgeToolContext(
+	options: CursorExecBridgeOptions,
+	id: string,
+	name: string,
+	resolvedName: string,
+): {
 	context: AgentToolContext | undefined;
 	attach(message: ToolResultMessage): ToolResultMessage;
 } {
@@ -272,6 +277,7 @@ function createBridgeToolContext(options: CursorExecBridgeOptions): {
 	return {
 		context: base && {
 			...base,
+			cursorToolCall: { id, name, resolvedName },
 			rawImages: true,
 			addAdditionalContext: (value: string) => {
 				reported.push(value);
@@ -379,7 +385,7 @@ async function executeTool(
 			}
 		: undefined;
 
-	const bridgeContext = createBridgeToolContext(options);
+	const bridgeContext = createBridgeToolContext(options, toolCallId, toolName, tool.name);
 	const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 	const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 
@@ -876,7 +882,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			canStreamSanitizedDelta = false;
 		};
 
-		const bridgeContext = createBridgeToolContext(this.options);
+		const bridgeContext = createBridgeToolContext(this.options, toolCallId, toolName, tool.name);
 		const outcome = runBridgedTool(tool, toolCallId, toolName, toolArgs, onUpdate, bridgeContext.context);
 		const { result, isError } = outcome instanceof Promise ? await outcome : outcome;
 

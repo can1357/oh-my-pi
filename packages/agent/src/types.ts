@@ -777,6 +777,8 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/** Whether user steering may interrupt this tool batch. IRC can still abort the signal in wait mode. */
+	userSteeringInterruptible?: boolean;
 	/**
 	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
 	 * `detachTools`) just before the hard abort signal, so a tool that can move

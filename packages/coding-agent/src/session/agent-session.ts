@@ -422,6 +422,7 @@ import {
 	isSuccessfulCheckpointEntry,
 	semanticToolResult,
 } from "./checkpoint-entries";
+import { requestPermissionWithSteering } from "./acp-permission-steering";
 import type { ClientBridge } from "./client-bridge";
 import {
 	type ClaudeResetAction,
@@ -3154,9 +3155,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
-			steeringArrivalSeq: () => this.#steeringArrivalSeq(),
-			steeringArrivalAdmitted: since => this.#steeringArrivalAdmitted(since),
-			steeringArrivalRelease: seq => this.#steeringArrivalRelease(seq),
+			steeringArrivalAdmitted: () => this.#steeringArrivalAdmitted(),
+			steeringArrivalPromote: () => this.#steeringArrivalPromote(),
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			model: () => this.model,
@@ -3196,6 +3196,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
 		});
+		if (this.#extensionRunner) {
+			this.#extensionRunner.requestAcpPermission = (signal, context, request) =>
+				requestPermissionWithSteering(sessionToolsHost, signal, context, request);
+		}
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
 		const ttsrHost: TtsrCoordinatorHost = {
@@ -9461,6 +9465,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setClientBridge(bridge: ClientBridge | undefined): void {
 		this.#clientBridge = bridge;
+		if (this.#extensionRunner) this.#extensionRunner.clientBridge = bridge;
 		this.#tools.refreshAcpPermissionGates();
 	}
 
@@ -11963,93 +11968,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#steeringArrivalController = new AbortController();
 
-	/**
-	 * User-message groups admitted by steering arrivals, in admission order,
-	 * each tagged with its arrival's sequence number, not yet consumed by a
-	 * permission gate. A single latest-slot would let a second concurrent
-	 * admission (both landing while one dialog is open, before the gate's
-	 * abort wake runs) shadow the first group: the gate would promote only
-	 * the second and reorder the two steers. The sequence tags let the gate
-	 * drain exactly the arrivals fired after it parked (its park snapshot
-	 * from `#steeringArrivalSeq`), first post-dialog admission first, while
-	 * a steer that fired before the dialog opened keeps its natural queue
-	 * position instead of riding the promotion.
-	 */
-	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
-	/** Monotonic count of steering arrivals fired so far; see the field above. */
-	#steeringArrivalFireCount = 0;
-	/**
-	 * Park snapshots taken by live permission gates (via `#steeringArrivalSeq`)
-	 * that have not read yet. Only a gate whose snapshot precedes an arrival
-	 * can promote it, so an entry is inert once every live snapshot is at or
-	 * above it — `#fireSteeringArrival` prunes those instead of retaining one
-	 * group per steer for sessions that steer often but rarely supersede a
-	 * dialog. Released by the gate's read (`#steeringArrivalAdmitted`) or its
-	 * dialog-end release hook.
-	 */
-	#steeringArrivalParkSnapshots = new Set<number>();
+	/** User arrival groups retained in admission order while queued. */
+	#steeringArrivalPendingGroups: { group: readonly AgentMessage[] }[] = [];
 
-	/** Current {@link #steeringArrivalController} signal; see that field. */
 	#steeringArrivalSignal(): AbortSignal {
 		return this.#steeringArrivalController.signal;
 	}
 
-	/** Snapshot of {@link #steeringArrivalFireCount} for a parking listener's window. */
-	#steeringArrivalSeq(): number {
-		const seq = this.#steeringArrivalFireCount;
-		this.#steeringArrivalParkSnapshots.add(seq);
-		return seq;
+	#pruneSteeringArrivals(): void {
+		// Dequeued messages can still be restored after abort, including live steering.
+		const queued = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekUndeliveredQueuedMessages()]);
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry =>
+			entry.group.some(message => queued.has(message)),
+		);
 	}
 
-	/** Release a gate's park snapshot: its dialog ended without a read. */
-	#steeringArrivalRelease(seq: number): void {
-		this.#steeringArrivalParkSnapshots.delete(seq);
+	/** User messages still queued, in admission order. */
+	#steeringArrivalAdmitted(): readonly AgentMessage[] | undefined {
+		const queued = new Set(this.agent.peekSteeringQueue());
+		const messages = this.#steeringArrivalPendingGroups
+			.flatMap(entry => entry.group)
+			.filter(message => queued.has(message));
+		return messages.length > 0 ? messages : undefined;
 	}
 
-	/**
-	 * Drain the steering-arrival groups fired after `since` (a park
-	 * snapshot; `undefined` drains everything pending), flattened in
-	 * admission order — first post-park arrival first — or `undefined` when
-	 * none are in the window. Everything at or before `since` is dropped:
-	 * consumed by this read, or stale (fired before any parked listener's
-	 * window — a future gate snapshots a count at least this high). The ACP
-	 * permission gate promotes exactly these messages; entries whose
-	 * messages the queue no longer holds are filtered out by the gate's
-	 * intersection, so drained-but-stale groups are inert.
-	 */
-	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
-		const boundary = since ?? 0;
-		if (since !== undefined) {
-			this.#steeringArrivalParkSnapshots.delete(since);
-		}
-		const pending = this.#steeringArrivalPendingGroups;
-		this.#steeringArrivalPendingGroups = [];
-		// Entries at or below the boundary are consumed-or-stale for every
-		// future reader (a later gate snapshots a count at least this
-		// high); entries above it are this window's, in admission order.
-		const inWindow = pending.filter(entry => entry.seq > boundary).map(entry => entry.group);
-		return inWindow.length > 0 ? inWindow.flat() : undefined;
+	/** Promote all queued user arrivals in admission order. */
+	#steeringArrivalPromote(): void {
+		const messages = this.#steeringArrivalAdmitted();
+		if (messages) this.agent.prioritizeSteering(messages);
 	}
 
-	/** Record an admitted steering group and arm the next arrival signal. */
 	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
 		const previous = this.#steeringArrivalController;
-		// Prune inert history before recording: only a gate whose snapshot
-		// precedes an arrival can promote it, so with no live gate every
-		// prior entry is inert, and with live gates everything at or below
-		// the oldest live snapshot is inert for all of them. Without this,
-		// a session that steers often but rarely opens a dialog retains one
-		// group per steer for its lifetime.
-		if (this.#steeringArrivalParkSnapshots.size === 0) {
-			this.#steeringArrivalPendingGroups.length = 0;
-		} else {
-			let oldest = Infinity;
-			for (const snapshot of this.#steeringArrivalParkSnapshots) {
-				if (snapshot < oldest) oldest = snapshot;
-			}
-			this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > oldest);
-		}
-		this.#steeringArrivalPendingGroups.push({ seq: ++this.#steeringArrivalFireCount, group: admitted });
+		this.#pruneSteeringArrivals();
+		this.#steeringArrivalPendingGroups.push({ group: admitted });
 		this.#steeringArrivalController = new AbortController();
 		previous.abort();
 	}
@@ -12848,6 +12800,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#emitQueueUpdateIfChanged(): void {
+		this.#pruneSteeringArrivals();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =

@@ -9,12 +9,13 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { logger, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	type ApprovalOutcome,
+	type ApprovalUI,
 	approvalRestrictions,
 	denyError,
 	extensionAnswerable,
@@ -25,6 +26,10 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
+import { ToolAbortError } from "../../tools/tool-errors";
+import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import { EditTool } from "../../edit";
+import type { ClientBridge } from "../../session/client-bridge";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -258,36 +263,56 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		const secrets = context?.toolSecrets;
-		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		const permissionOnly: { bridge?: ClientBridge; toolCallId?: string } = {};
+		let status: "completed" | "failed" = "failed";
 		try {
-			const result = await withToolApprovalScope(() =>
-				this.#execute(
-					toolCallId,
-					params,
-					signal,
-					onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
-					context,
-				),
-			);
-			return secrets.transformResult(result, this.tool.name) as typeof result;
-		} catch (error) {
-			const original = toError(error);
-			const message = secrets.sanitizeText(original.message);
-			const name = secrets.sanitizeText(original.name);
-			const stack = original.stack === undefined ? undefined : secrets.sanitizeText(original.stack);
-			if (
-				message === original.message &&
-				name === original.name &&
-				stack === original.stack &&
-				original.cause === undefined
-			) {
-				throw error;
+			const secrets = context?.toolSecrets;
+			if (!secrets) {
+				const result = await withToolApprovalScope(() =>
+					this.#execute(toolCallId, params, signal, onUpdate, context, permissionOnly),
+				);
+				status = result.isError ? "failed" : "completed";
+				return result;
 			}
-			const safe = new Error(message);
-			safe.name = name;
-			safe.stack = stack;
-			throw safe;
+			try {
+				const result = await withToolApprovalScope(() =>
+					this.#execute(
+						toolCallId,
+						params,
+						signal,
+						onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
+						context,
+						permissionOnly,
+					),
+				);
+				status = result.isError ? "failed" : "completed";
+				return secrets.transformResult(result, this.tool.name) as typeof result;
+			} catch (error) {
+				const original = toError(error);
+				const message = secrets.sanitizeText(original.message);
+				const name = secrets.sanitizeText(original.name);
+				const stack = original.stack === undefined ? undefined : secrets.sanitizeText(original.stack);
+				if (
+					message === original.message &&
+					name === original.name &&
+					stack === original.stack &&
+					original.cause === undefined
+				) {
+					throw error;
+				}
+				const safe = new Error(message);
+				safe.name = name;
+				safe.stack = stack;
+				throw safe;
+			}
+		} finally {
+			if (permissionOnly.bridge?.finishPermissionToolCall) {
+				try {
+					await permissionOnly.bridge.finishPermissionToolCall(permissionOnly.toolCallId ?? toolCallId, status);
+				} catch (error) {
+					logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
+				}
+			}
 		}
 	}
 
@@ -299,9 +324,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	async #execute(
 		toolCallId: string,
 		params: Static<TParameters>,
-		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
-		context?: AgentToolContext,
+		signal: AbortSignal | undefined,
+		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
+		context: AgentToolContext | undefined,
+		permissionOnly: { bridge?: ClientBridge; toolCallId?: string },
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
@@ -359,6 +385,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// matches the loop's rule for context prepared at arg-prep time.
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
+		let replacementInputProvided = false;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -394,6 +421,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// input passed to `execute` (handler-owned; not re-normalized). `computer` calls carry a
 				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
 				if (applied.input !== undefined) {
+					replacementInputProvided = true;
 					effectiveParams = applied.input as typeof params;
 				}
 			} catch (err) {
@@ -525,46 +553,161 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
-			const hasUI = this.runner.hasUI();
+			const bridge = this.runner.clientBridge;
 			const safetyChecks = pendingSafetyChecks.length > 0;
+			const usePermission =
+				!!bridge?.capabilities.requestPermission &&
+				!!bridge.requestPermission &&
+				approvalMode !== "always-ask-cached" &&
+				resolved.source !== "restriction" &&
+				!safetyChecks;
+			const hasUI = this.runner.hasUI() || usePermission;
+			let parkedSteering: AbortSignal | undefined;
+			let brokerSignal = signal;
+			const acpUI: ApprovalUI | undefined =
+				usePermission && bridge?.requestPermission
+					? {
+							select: async () => undefined,
+							approve: async (prompt, dialogOptions) => {
+								const dialogSignal = dialogOptions?.signal;
+								const combinedSignal =
+									signal && dialogSignal ? AbortSignal.any([signal, dialogSignal]) : (signal ?? dialogSignal);
+								const options = PERMISSION_OPTIONS.filter(
+									option =>
+										option.kind === "allow_once" ||
+										option.kind === "reject_once" ||
+										(option.kind === "allow_always" && sessionScope !== undefined),
+								).map(option =>
+									option.kind === "allow_always"
+										? { ...option, name: "Always allow in this session" }
+										: option,
+								);
+								const primaryCall = context?.primarySessionToolCall === true;
+								const scheduled = context?.toolCall?.toolCalls[context.toolCall.index];
+								const cursorCall = context?.cursorToolCall;
+								const emittedName =
+									!inheritedLoopDispatch && loopDispatchedToolCall && scheduled?.id === toolCallId
+										? scheduled.name
+										: cursorCall?.id === toolCallId && cursorCall.resolvedName === this.tool.name
+											? cursorCall.name
+											: undefined;
+								const published =
+									primaryCall &&
+									((await bridge.isToolCallPublished?.(
+										toolCallId,
+										this.tool.name,
+										this.tool.customWireName,
+										emittedName,
+									)) ??
+										false);
+								// An unpublished call may reuse an ID from an earlier, completed card.
+								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
+								const label = this.tool.label || this.tool.name;
+								const editLocations =
+									this.tool instanceof EditTool
+										? extractPermissionLocations(
+												observableArgs,
+												this.runner.cwd,
+												this.tool
+													.approvalTargets(observableArgs)
+													.filter(path => !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)),
+											)
+										: [];
+								const request = (steeringSignal: AbortSignal | undefined) => {
+									return bridge.requestPermission!(
+										{
+											toolCallId: wireToolCallId,
+											status: "pending",
+											rawInput: observableArgs,
+											...(!published || replacementInputProvided
+												? {
+														title: secrets?.sanitizeText(label) ?? label,
+														kind: "other",
+														...(published ? { locations: [] } : {}),
+														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
+													}
+												: {}),
+											...(this.tool instanceof EditTool ? { locations: editLocations } : {}),
+										},
+										options,
+										combinedSignal,
+										steeringSignal,
+										() => {
+											if (!published) {
+												permissionOnly.bridge = bridge;
+												permissionOnly.toolCallId = wireToolCallId;
+											}
+										},
+									);
+								};
+								const answer = parkedSteering
+									? await request(parkedSteering)
+									: await this.runner.waitForUser(() => request(undefined));
+								if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
+								const option = options.find(candidate => candidate.optionId === answer.optionId);
+								return option?.kind === "allow_once"
+									? "once"
+									: option?.kind === "allow_always"
+										? "session"
+										: "deny";
+							},
+						}
+					: undefined;
 			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
 			let releaseApprovalWait: (() => void) | undefined;
 			try {
-				outcome = await this.runner.approvalBroker.request(
-					hasUI ? this.runner.getUIContext() : undefined,
-					() =>
-						buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
-							reason: approvalCheck.reason,
-							sanitizeText: secrets?.sanitizeText,
-							appendix: safetyChecks
-								? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
-								: [],
-							sessionSubject: sessionScope?.subject,
-							grants: cacheTargets,
-						}),
-					{
-						subject: {
-							sessionId: context?.sessionManager?.getSessionId() ?? "",
-							approvalId: crypto.randomUUID(),
-							toolName: this.tool.name,
-							toolCallId,
-							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-							approvalMode,
-							safetyChecks,
+				const askBroker = () =>
+					this.runner.approvalBroker.request(
+						acpUI ?? (hasUI ? this.runner.getUIContext() : undefined),
+						() =>
+							buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
+								reason: approvalCheck.reason,
+								sanitizeText: secrets?.sanitizeText,
+								appendix: safetyChecks
+									? [
+											"Provider safety checks:",
+											...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
+										]
+									: [],
+								sessionSubject: sessionScope?.subject,
+								grants: cacheTargets,
+							}),
+						{
+							subject: {
+								sessionId: context?.sessionManager?.getSessionId() ?? "",
+								approvalId: crypto.randomUUID(),
+								toolName: this.tool.name,
+								toolCallId,
+								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+								...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+								approvalMode,
+								safetyChecks,
+							},
+							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							...(brokerSignal ? { signal: brokerSignal } : {}),
+							...(secrets && { sanitizeText: secrets.sanitizeText }),
+							onDialog: () => {
+								context?.onApprovalPrompt?.();
+								releaseApprovalWait = context?.awaitingApproval?.();
+							},
 						},
-						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
-						...(signal ? { signal } : {}),
-						...(secrets && { sanitizeText: secrets.sanitizeText }),
-						onDialog: () => {
-							context?.onApprovalPrompt?.();
-							releaseApprovalWait = context?.awaitingApproval?.();
-						},
-					},
-				);
+					);
+				if (usePermission && this.runner.requestAcpPermission) {
+					let brokerOutcome: ApprovalOutcome | undefined;
+					await this.runner.requestAcpPermission(signal, context, async steering => {
+						parkedSteering = steering;
+						brokerSignal = signal ? AbortSignal.any([signal, steering]) : steering;
+						brokerOutcome = await askBroker();
+						return { outcome: "selected", optionId: "broker" };
+					});
+					if (!brokerOutcome) throw new ToolAbortError("Permission request cancelled");
+					outcome = brokerOutcome;
+				} else {
+					outcome = await askBroker();
+				}
 			} catch (err) {
 				cancelPreflight();
 				throw err;
@@ -625,9 +768,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, privateParams, signal, onUpdate, context),
-				),
+				withFileMutationSession(this.runner.sessionId, () => {
+					signal?.throwIfAborted();
+					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+				}),
 			);
 		} catch (err) {
 			executionError = toError(err);

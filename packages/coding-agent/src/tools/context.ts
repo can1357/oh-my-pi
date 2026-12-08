@@ -18,6 +18,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		hasUI?: boolean;
 		toolNames?: string[];
 		toolCall?: ToolCallContext;
+		/** The tool call belongs to this session's primary agent loop. */
+		primarySessionToolCall?: boolean;
+		/** Cursor bridge identity of the selected call, including its emitted spelling. */
+		cursorToolCall?: { id: string; name: string; resolvedName: string };
+		/** User-steering policy for a primary call dispatched outside the agent tool loop. */
+		userSteeringInterruptible?: boolean;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**
