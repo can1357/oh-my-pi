@@ -17,6 +17,13 @@ export interface PersistedScanOptions {
 }
 
 /**
+ * Custom entry type `ctx.startAgent` writes first into the transcript it keeps, so a scan after a restart knows the
+ * agent ran elsewhere (no local session to focus or revive) rather than guessing from a missing `session_init`.
+ * Lives here, not in the lazily loaded `persisted-scan`, so the writer does not pull the scanner into startup.
+ */
+export const EXTENSION_AGENT_ENTRY = "extension-agent";
+
+/**
  * Upper bound on remembered roster latches. Once the bound is reached, only
  * settled entries are forgotten (oldest first), so an in-flight scan is never
  * evicted and a root whose latch was pruned is simply re-scanned on its next

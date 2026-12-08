@@ -3,10 +3,12 @@ import {
 	formatBackgroundNotice,
 	formatWallTimeNotice,
 	formatExitCodeNotice,
+	formatOutputIncompleteNotice,
 	formatTimeoutClampNotice,
 	formatTimeoutNotice,
 	WALL_TIME_NOTICE_MIN_MS,
 } from "./details/bash";
+import { persistedShellTrace } from "./shell-viz";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,6 +31,7 @@ import {
 	PipeStreams,
 	repairHeredocContinuations,
 	type ShellCommands,
+	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
 import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
@@ -42,6 +45,7 @@ import {
 	resolveAutoBackgroundWaitMs,
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
+import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -67,6 +71,7 @@ import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./s
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
@@ -812,6 +817,54 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 	return commands > 0;
 }
 
+/**
+ * The release of one {@link AgentToolContext.awaitingVerdict} wait: `deadline` (the run's) pauses, since
+ * the user's time is not the run's, and `hold` (the waiting call's foreground hold) is taken, until the
+ * returned release runs once.
+ */
+function verdictWait(deadline: ShellDeadline | undefined, hold?: () => () => void): () => void {
+	deadline?.pause();
+	const release = hold?.();
+	let open = true;
+	return () => {
+		if (!open) return;
+		open = false;
+		release?.();
+		deadline?.resume();
+	};
+}
+
+/**
+ * Tool commands of one run waiting on a user's verdict the call must return
+ * ({@link AgentToolContext.awaitingVerdict}). Reference-counted: overlapping waits hold until the last
+ * releases.
+ */
+class VerdictHold {
+	#depth = 0;
+	#released = Promise.withResolvers<{ kind: "released" }>();
+
+	get held(): boolean {
+		return this.#depth > 0;
+	}
+
+	/** Settles when the current hold ends. */
+	get released(): Promise<{ kind: "released" }> {
+		return this.#released.promise;
+	}
+
+	acquire(): () => void {
+		this.#depth++;
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			if (--this.#depth > 0) return;
+			this.#released.resolve({ kind: "released" });
+			this.#released = Promise.withResolvers();
+		};
+	}
+}
+
 /** Tool command dispatches of one bash run, in invocation order. */
 class ToolCommandRecorder {
 	#records: Array<ToolCommandDispatch | undefined> = [];
@@ -1107,8 +1160,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			builtins: shellBuiltins(shellConfig.env),
 		});
 	}
-	/** Schema variant for the live `async.enabled` and `launch.enabled` settings and PTY availability. */
+	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
 	get parameters(): BashToolSchema {
+		const variant = this.#schemaVariant();
+		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+		if (!(maxTimeout > 0)) return variant;
+		// Name the configured ceiling so the model can request a timeout it can actually get (#21328).
+		if (this.#cappedParams?.variant !== variant || this.#cappedParams.maxTimeout !== maxTimeout) {
+			const ceiling = clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout);
+			const description = `${BASH_TIMEOUT_DESCRIPTION}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${ceiling}s)`;
+			// Same shape as the variant, only the description differs; merge on a union loses the inference.
+			const schema = variant.merge({
+				"timeout?": type("number").describe(description),
+			}) as unknown as BashToolSchema;
+			this.#cappedParams = { variant, maxTimeout, schema };
+		}
+		return this.#cappedParams.schema;
+	}
+	#cappedParams?: { variant: BashToolSchema; maxTimeout: number; schema: BashToolSchema };
+
+	#schemaVariant(): BashToolSchema {
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
 		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
@@ -1124,11 +1195,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	get #ptyAvailable(): boolean {
 		return this.session.hasUI && $env.PI_NO_PTY !== "1";
 	}
-	// Non-pty calls run alongside each other (the executor isolates overlapping
-	// runs on the same shell session); pty takes over the terminal UI and must
-	// run alone.
-	readonly concurrency = (args: Partial<BashToolInput>): "shared" | "exclusive" =>
-		args.pty === true ? "exclusive" : "shared";
 	readonly strict = true;
 
 	constructor(private readonly session: ToolSession) {}
@@ -1238,10 +1304,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): Promise<{ env: Record<string, string>; script: string }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
-		const quote = (file: string): string => `'${file.replaceAll("'", `'\\''`)}'`;
 		try {
 			const sessionKey = sessionId ?? "";
-			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quote(scriptPath)} 2>/dev/null`;
+			const dump = `env -0 > ${quotePosixArgument(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quotePosixArgument(scriptPath)} 2>/dev/null`;
 			const result = await executeBash(dump, {
 				cwd,
 				// The same shell options as the session's calls, so the copy is of that session's shell.
@@ -1291,6 +1356,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			sessionEnv: Record<string, string>;
 			timeoutMs: number | undefined;
 			signal: AbortSignal | undefined;
+			sanitizeOutput?: (text: string) => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
 		},
@@ -1303,19 +1369,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
 			return await runInteractiveBashPty(ui, {
-				command: run.command,
+				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
 				cwd: run.hostCwd,
 				env: { ...seed.env, ...run.sessionEnv },
 				timeoutMs: run.timeoutMs,
 				signal: run.signal,
 				allocateArtifact: this.session.allocateOutputArtifact,
+				sanitizeOutput: run.sanitizeOutput,
 				onStart: pid => {
 					board.entry = registerOnBoard({
 						kind: "external",
 						scope: { kind: "session", id: run.sessionId || `process-${process.pid}` },
 						key: `pty:${pid}`,
-						label: `pty: ${ptyBoardCommand(run.command)}`,
+						label: `pty: ${ptyBoardCommand(run.sanitizeOutput?.(run.command) ?? run.command)}`,
 						pid,
 					});
 				},
@@ -1380,6 +1447,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		options: {
 			command: string;
 			cwd: string;
+			sanitizeOutput?: (text: string) => string;
 			requestedTimeoutSec?: number;
 			notices?: readonly string[];
 			wallTimeMs?: number;
@@ -1395,11 +1463,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
 		const failedExit = exitCode !== undefined && exitCode !== 0;
+		const sanitizeOutput = options.sanitizeOutput;
+		const safeOutput = sanitizeOutput?.(result.output) ?? result.output;
+		if (safeOutput !== result.output) result = { ...result, output: safeOutput };
+		const command = sanitizeOutput?.(options.command) ?? options.command;
 
 		const shaped =
-			options.toolCallId === undefined
-				? undefined
-				: await this.#shapeOutput(result, options.toolCallId, options.command);
+			options.toolCallId === undefined ? undefined : await this.#shapeOutput(result, options.toolCallId, command);
 		const outputLines = [shaped?.text ?? this.#formatResultOutput(result)];
 		const notices: string[] = [];
 		const wallTimeMs = options.wallTimeMs;
@@ -1413,6 +1483,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 		}
 		if ("exited" in result && result.exited) notices.push(ENDED_BY_EXIT_NOTICE);
+		const outputIncomplete = "outputIncomplete" in result && result.outputIncomplete === true;
+		if (outputIncomplete) {
+			// executeBash leads its output with this notice; output shaped from the artifact does not carry it.
+			const notice = `[${formatOutputIncompleteNotice(exitCode)}]`;
+			const lead = outputLines[0];
+			if (lead !== notice && !lead.startsWith(`${notice}\n`)) notices.push(notice);
+		}
 		const resetNotice = formatShellResetNotice(result, this.session.cwd);
 		if (resetNotice) notices.push(resetNotice);
 		const fork = "fork" in result ? result.fork : undefined;
@@ -1445,12 +1522,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (failedExit) {
 			details.exitCode = exitCode;
 		}
+		if (outputIncomplete) details.outputIncomplete = true;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
-		if (options.access) Object.assign(details, options.access.details(options.toolCommands));
+		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
-		// Native history is bounded; retain it whole so persisted calls remain replayable.
-		const trace = "trace" in result ? result.trace : undefined;
+		const trace = "trace" in result && result.trace ? persistedShellTrace(result.trace) : undefined;
 		if (trace) details.trace = trace;
 
 		// Final-defense inline cap config, shared by the timeout and normal
@@ -1464,7 +1541,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			maxBytes: resolveInlineByteCapBudget(this.session.settings),
 			saveArtifact: result.artifactError
 				? undefined
-				: (full: string) => result.artifactId ?? saveOutputArtifact(this.session, full),
+				: (full: string) => result.artifactId ?? saveOutputArtifact(this.session, sanitizeOutput?.(full) ?? full),
 		};
 
 		if (isTimeout) {
@@ -1567,7 +1644,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const details: BashToolDetails = {
 			async: { state: "running", jobId, type: "bash" },
 		};
-		if (options.trace) details.trace = options.trace;
+		const trace = options.trace && persistedShellTrace(options.trace);
+		if (trace) details.trace = trace;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
 		if (timeoutSec === undefined) {
@@ -1626,13 +1704,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		context?: AgentToolContext;
 		/** A tool command is about to ask the user for approval while the call still waits on the run. */
 		onApprovalPrompt?: () => void;
+		/** A tool command waits on a user's verdict while the call still waits on the run; returns its release. */
+		onAwaitingVerdict?: () => () => void;
 	}): ManagedBashJobHandle {
 		const manager = this.session.asyncJobManager;
 		if (!manager) {
 			throw new ToolError("Background job manager unavailable for this session.");
 		}
 
-		const label = formatAsyncJobLabel(options.command);
+		const toolSecrets = options.context?.toolSecrets;
+		const sanitizeOutput = toolSecrets?.sanitizeText;
+		const observableCommand = sanitizeOutput?.(options.command) ?? options.command;
+		const observableCwd = sanitizeOutput?.(options.commandCwd) ?? options.commandCwd;
+		const label = formatAsyncJobLabel(observableCommand);
 		// Holds the run's Shell only while it runs: a retained reference would
 		// keep a finished `:async:` Shell (and its background children) alive.
 		let pids: () => readonly number[] = NO_PIDS;
@@ -1640,6 +1724,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const streams = new PipeStreams();
 		// The job's widget reads the command's own output and every pipe it opens.
 		const outputTap = new TextTap("out", "the command's own stdout+stderr");
+		const notifyTap = sanitizeOutput && options.notify ? new TextTap("notify", "private matcher input") : outputTap;
 		const pipeSources = new PipeTextSources(streams);
 		let latestText = "";
 		// When the command last wrote its own output: the jobs sheet follows whichever source flows.
@@ -1676,17 +1761,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				details: withReplies(latestProgressDetails ?? {}),
 			});
 		};
-		// A prompt only promotes the run while the call still waits on it; once backgrounded it just waits for the user.
-		const { onApprovalPrompt } = options;
-		const toolContext =
-			options.context && onApprovalPrompt
-				? {
-						...options.context,
-						onApprovalPrompt: () => {
-							if (!backgrounded) onApprovalPrompt();
-						},
-					}
-				: options.context;
+		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
+		// run while the call still waits on it; once backgrounded the run just waits for the user.
+		const deadline = options.timeoutMs ? new ShellDeadline(options.timeoutMs) : undefined;
+		const { onApprovalPrompt, onAwaitingVerdict } = options;
+		const toolContext: AgentToolContext | undefined = options.context && {
+			...options.context,
+			...(onApprovalPrompt && {
+				onApprovalPrompt: () => {
+					if (!backgrounded) onApprovalPrompt();
+				},
+			}),
+			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
+		};
 
 		const jobId = manager.register(
 			"bash",
@@ -1696,6 +1783,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// while the call still waits on it, the job frame (`details.async`) once
 				// backgrounded, so the card keeps filling and settles with the job.
 				const report = async (text: string, details: BashProgressDetails): Promise<void> => {
+					text = sanitizeOutput?.(text) ?? text;
+					const safe = toolSecrets?.transformResult({ content: [], details }, "bash");
+					details = (safe?.details ?? details) as BashProgressDetails;
 					latestText = text;
 					const reported = reportProgress(text, { ...details });
 					// `output` feeds job listings; the card already shows `text`.
@@ -1707,19 +1797,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					await reported;
 				};
 				// `#execute` refused the call when this session has no notify channel.
+				const notify = options.notify;
+				const emitNotify =
+					notify &&
+					this.session.openAsyncNotify?.({
+						id: jobId,
+						type: "bash",
+						command: observableCommand,
+						pattern: sanitizeOutput?.(notify.source) ?? notify.source,
+						running: () => manager.getJob(jobId)?.status === "running",
+					});
 				const notifier =
-					options.notify && this.session.openAsyncNotify
-						? new OutputNotifier(
-								options.notify,
-								outputTap,
-								this.session.openAsyncNotify({
-									id: jobId,
-									type: "bash",
-									command: options.command,
-									pattern: options.notify.source,
-									running: () => manager.getJob(jobId)?.status === "running",
-								}),
-							)
+					notify && emitNotify
+						? new OutputNotifier(notify, notifyTap, batch => {
+								if (!sanitizeOutput) return emitNotify(batch);
+								const text = sanitizeOutput(batch.lines.join("\n"));
+								emitNotify({ ...batch, lines: text.split("\n") });
+							})
 						: undefined;
 				// A cancelled job reports nothing more, even while its command is still shutting down.
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
@@ -1739,6 +1833,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						seedSessionKey: options.foreground ? undefined : (options.sessionId ?? ""),
 						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
 						timeout: options.timeoutMs ?? 0,
+						deadline,
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
@@ -1768,25 +1863,29 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							},
 						}),
 						allocateArtifact: this.session.allocateOutputArtifact,
+						sanitizeOutput,
 						onChunk: chunk => {
 							outputModified = Date.now();
-							outputTap.append(chunk);
+							if (!sanitizeOutput || notifier) notifyTap.append(chunk);
 							notifier?.poll();
 						},
 						onPreview: text => {
+							if (sanitizeOutput) outputTap.updateSnapshot(text);
 							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
 						},
 						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
 							? trace => {
-									liveTrace = trace;
+									liveTrace = (toolSecrets?.transformResult({ content: [], details: trace }, "bash").details ??
+										trace) as ShellTrace;
 									void report(latestText, {
 										output: latestText,
 										async: { state: "running", jobId, type: "bash" },
 									});
 								}
 							: undefined,
-						onMinimizedSave: originalText => saveOutputArtifact(this.session, originalText),
-						streams,
+						onMinimizedSave: originalText =>
+							saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
+						streams: sanitizeOutput ? undefined : streams,
 						onStart: probe => {
 							pids = probe;
 						},
@@ -1794,14 +1893,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						outputTap.close();
+						if (notifyTap !== outputTap) notifyTap.close();
 						// The result that follows carries the job's last output, matches included.
 						notifier?.stop();
 					});
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
-					const finalResult = await this.#buildCompletedResult(result, options.timeoutSec, {
-						command: options.command,
-						cwd: options.commandCwd,
+					const rawResult = await this.#buildCompletedResult(result, options.timeoutSec, {
+						command: observableCommand,
+						cwd: observableCwd,
+						sanitizeOutput,
 						requestedTimeoutSec: options.requestedTimeoutSec,
 						notices,
 						wallTimeMs,
@@ -1810,6 +1911,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						toolCommands: toolCommandRecorder.list(),
 						access,
 					});
+					const finalResult = (toolSecrets?.transformResult(rawResult, "bash") ?? rawResult) as typeof rawResult;
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
 					const images = finalResult.content.filter((block): block is ImageContent => block.type === "image");
@@ -1833,22 +1935,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					return finalText;
 				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					completion.resolve({ kind: "failed", error });
+					const rawMessage = error instanceof Error ? error.message : String(error);
+					const message = sanitizeOutput?.(rawMessage) ?? rawMessage;
+					const failure = message === rawMessage ? error : new Error(message);
+					completion.resolve({ kind: "failed", error: failure });
 					// Only a cancel aborts the job's own signal (deadlines end in a timed-out result).
 					await report(message, {
 						...latestProgressDetails,
 						async: { state: runSignal.aborted ? "cancelled" : "failed", jobId, type: "bash" },
 					});
-					throw error;
+					throw failure;
 				}
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				foreground: options.foreground,
 				process: {
-					command: options.command,
-					cwd: options.commandCwd,
+					command: observableCommand,
+					cwd: observableCwd,
 					pids: () => pids(),
 					streams,
 					outputModified: () => outputModified,
@@ -1859,7 +1963,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sources: () => [outputTap, ...pipeSources.list()],
 					brief: () => ({
 						kind: "bash",
-						command: options.command,
+						command: observableCommand,
 						timeoutSec: options.timeoutSec,
 						intent: options.intent,
 					}),
@@ -1929,6 +2033,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
+		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
+		// so it follows every earlier call, an earlier `ask` or pty included.
+		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the
@@ -1955,6 +2064,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// for a plain command. Only `async: true` or a `notify` regex is an async
 		// request, a blank `name` is no service name, and service-only fields
 		// with nothing in them are not a service request.
+		const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
 		const name = blankToUndefined(rawName);
 		const ready = normalizeReady(rawReady);
 		const notifySource = blankToUndefined(rawNotify);
@@ -2223,6 +2333,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			// A tool command about to ask the user promotes the run to the background at once.
 			const approvalPrompt = Promise.withResolvers<{ kind: "approval" }>();
+			const verdictHold = new VerdictHold();
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2240,6 +2351,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCommands: toolCommandNameList,
 				context: ctx,
 				onApprovalPrompt: () => approvalPrompt.resolve({ kind: "approval" }),
+				onAwaitingVerdict: () => verdictHold.acquire(),
 			});
 			if (startBackgrounded) {
 				return this.#buildBackgroundStartResult(job.jobId, "", timeoutSec, {
@@ -2252,12 +2364,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// The job was registered as foreground-backed: hidden from listings and
 			// delivery-suppressed until backgroundJob() promotes it, so a command
 			// finishing within the wait never surfaces as a background job.
-			const waitResult = await raceJobSettlement(
-				Promise.race([job.completion, approvalPrompt.promise]),
-				autoBackgroundWaitMs,
-				signal,
-				ctx?.toolCall?.steeringSignal,
-			);
+			const settlement = Promise.race([job.completion, approvalPrompt.promise]);
+			const steeringSignal = ctx?.toolCall?.steeringSignal;
+			let waitResult = await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal);
+			// The threshold counts the run's own time: while a tool command waits on the user's verdict the
+			// wait holds, and once the verdict is in a fresh window starts.
+			// A queued message waits for the verdict too: backgrounding the run mid-decision is what
+			// ends the turn undecided.
+			while (waitResult.kind === "running" && verdictHold.held) {
+				const held = await raceJobSettlement(Promise.race([settlement, verdictHold.released]), undefined, signal);
+				waitResult =
+					held.kind === "released"
+						? await raceJobSettlement(settlement, autoBackgroundWaitMs, signal, steeringSignal)
+						: held;
+			}
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				return waitResult.result;
@@ -2266,7 +2386,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw waitResult.error;
 			}
-			if (waitResult.kind === "aborted") {
+			// A detaching interrupt (`detachTools`) asks a backgroundable command to keep
+			// running: the detach and the hard abort land in the same tick, so the wait can
+			// still report the abort. The request decides, not which signal won the race.
+			const detachRequested = ctx?.toolCall?.detachSignal?.aborted === true;
+			if (waitResult.kind === "aborted" && !detachRequested) {
 				autoBgManager.cancel(job.jobId);
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
@@ -2277,7 +2401,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// the command (it keeps running) so the message injects promptly.
 			// "approval": a tool command is asking the user; the prompt stays open while the job runs on.
 			const reason =
-				waitResult.kind === "steer"
+				waitResult.kind === "steer" || detachRequested
 					? "incoming message"
 					: waitResult.kind === "approval"
 						? "awaiting approval"
@@ -2428,6 +2552,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						notices: pendingNotices,
 						wallTimeMs: performance.now() - bridgeWallTimeStart,
 						toolCallId,
+						sanitizeOutput,
 					});
 				}
 
@@ -2516,6 +2641,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							notices: pendingNotices,
 							wallTimeMs: performance.now() - bridgeWallTimeStart,
 							toolCallId,
+							sanitizeOutput,
 						});
 					}
 
@@ -2594,6 +2720,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					notices: bridgeNotices,
 					wallTimeMs: performance.now() - bridgeWallTimeStart,
 					toolCallId,
+					sanitizeOutput,
 				});
 			} finally {
 				clearTimeout(timeoutTimer);
@@ -2617,6 +2744,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			pendingNotices.push("[pty unavailable; ran without]");
 		}
 		const wallTimeStart = performance.now();
+		// The call is the run here: a verdict wait needs no foreground hold, only the deadline paused.
+		const deadline = timeoutMs && !interactiveUi ? new ShellDeadline(timeoutMs) : undefined;
 		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
 		const replies: string[] = [];
 		const toolCommandRecorder = new ToolCommandRecorder();
@@ -2645,6 +2774,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					timeoutMs,
 					signal,
 					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
+					sanitizeOutput,
 				})
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
@@ -2655,6 +2785,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
 					timeout: timeoutMs ?? 0,
+					deadline,
 					signal,
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),
@@ -2676,11 +2807,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					commands: this.#shellCommands(toolCommandNameList, {
 						toolCallId,
 						signal,
-						context: ctx,
+						context: ctx && { ...ctx, awaitingVerdict: () => verdictWait(deadline) },
 						recorder: toolCommandRecorder,
 						onChange: emitFrame,
 					}),
 					allocateArtifact: this.session.allocateOutputArtifact,
+					sanitizeOutput,
 					// Stream the sink's own inline view rather than re-buffering chunks.
 					onPreview: emitFrame
 						? text => {
@@ -2695,7 +2827,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									emitFrame();
 								}
 							: undefined,
-					onMinimizedSave: originalText => saveOutputArtifact(this.session, originalText),
+					onMinimizedSave: originalText =>
+						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
 				});
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
@@ -2727,6 +2860,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies,
 			toolCommands: toolCommandRecorder.list(),
 			toolCallId,
+			sanitizeOutput,
 			access,
 		});
 	}

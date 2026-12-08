@@ -564,7 +564,7 @@ describe("Cursor MCP StrReplace fallback", () => {
 });
 
 // An MCP frame's tool runs directly through the bridge, never the agent loop's batch scheduler, so the
-// provider's exec ordering alone keeps an exclusive tool from racing its neighbours. The first frame's
+// provider's exec ordering alone keeps a writing tool from racing its neighbours. The first frame's
 // tool is held open mid-call; the second must not start inside that window.
 describe("Cursor MCP exec ordering", () => {
 	type Slot = "bash" | "read" | "write" | "edit";
@@ -583,6 +583,7 @@ describe("Cursor MCP exec ordering", () => {
 		["MCP edit completes before a later shell reads the file", "edit", "bash", "orange"],
 		["MCP edit waits for an earlier read to finish", "read", "edit", "apple"],
 		["MCP write completes before a later read of the file", "write", "read", "orange"],
+		["MCP edit waits for an earlier shell to finish", "bash", "edit", "apple"],
 	])("%s", async (_, firstSlot, secondSlot, readerSees) => {
 		const target = await writeFixture("note.txt", "apple\n");
 		const s = testSession();
@@ -620,7 +621,7 @@ describe("Cursor MCP exec ordering", () => {
 		await Promise.all([first, second]);
 
 		expect(secondRanEarly).toBe(false);
-		const reader = firstSlot === "read" ? firstSlot : secondSlot;
+		const reader = firstSlot === "read" || firstSlot === "bash" ? firstSlot : secondSlot;
 		expect(resultText(`call-${reader}`)).toContain(readerSees);
 		expect(await Bun.file(target).text()).toBe("orange\n");
 	});
@@ -1360,7 +1361,7 @@ describe("CursorExecHandlers passive tool context", () => {
 
 describe("CursorExecHandlers.write edit materialization worktree notice", () => {
 	it("attaches checkoutNotice on details and content when materializing an edit into a sibling worktree", async () => {
-		using temp = TempDir.createSync("@omp-cursor-worktree-");
+		using temp = TempDir.createSync("omp-cursor-worktree-");
 		const fixture = await initWorktreeFixture(temp, [{ name: "linked", branch: "preview" }]);
 		const h = bridge({
 			cwd: fixture.cwd,

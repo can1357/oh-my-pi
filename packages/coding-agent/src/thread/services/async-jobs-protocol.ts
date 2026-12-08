@@ -89,6 +89,7 @@ export interface WireJobFeed {
 /** Registration options as they cross: live inputs replaced by {@link WireJobFeed}. */
 export interface WireRegisterOptions {
 	readonly id?: string;
+	readonly slug?: string;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
@@ -158,6 +159,7 @@ export type AsyncJobManagerProtocol = {
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
+	transferJobs: RpcMethod<[jobIds: string[], ownerId: string], string[]>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	getEvictedJob: RpcMethod<[id: string, filter: AsyncJobFilter | undefined], EvictedJob | undefined>;
 	getEvictedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], EvictedJob[]>;

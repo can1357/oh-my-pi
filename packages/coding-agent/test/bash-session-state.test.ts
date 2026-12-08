@@ -16,7 +16,7 @@ let cwd: string;
 let manager: AsyncJobManager;
 
 beforeEach(() => {
-	tmp = TempDir.createSync("@omp-bash-session-state-");
+	tmp = TempDir.createSync("omp-bash-session-state-");
 	cwd = tmp.path();
 	manager = new AsyncJobManager({});
 });
@@ -28,6 +28,20 @@ afterEach(async () => {
 });
 
 const posixIt = it.skipIf(process.platform === "win32");
+
+/**
+ * A command that holds the session shell until {@link release} is called, so the overlap does not depend on how
+ * long the calls in between take.
+ */
+function heldCommand(prefix = ""): { command: string; release: () => Promise<void> } {
+	const gate = `${cwd}/release-held-call`;
+	return {
+		command: `${prefix}while [ ! -e '${gate}' ]; do sleep 0.02; done`,
+		release: async () => {
+			await Bun.write(gate, "");
+		},
+	};
+}
 
 function bashTool(settings: Record<string, unknown> = {}, overrides: Partial<ToolSession> = {}): BashTool {
 	const session: ToolSession = {
@@ -80,9 +94,13 @@ posixIt("keeps state and options after a call that exits non-zero", async () => 
 posixIt(
 	"carries what calls overlapping a backgrounded one set back into the session shell",
 	async () => {
-		const tool = bashTool({ "bash.autoBackground.thresholdMs": 100 });
+		// Only the held call backgrounds after a short wait; the rest run under the default threshold, far
+		// beyond the test's own budget, so load never backgrounds them.
+		const backgrounding = bashTool({ "bash.autoBackground.thresholdMs": 100 });
+		const tool = bashTool();
 		await run(tool, "PI_STATE_VAR=kept; PI_BOTH_VAR=before");
-		expect((await run(tool, "PI_BOTH_VAR=owner; sleep 2")).async?.state).toBe("running");
+		const held = heldCommand("PI_BOTH_VAR=owner; ");
+		expect((await run(backgrounding, held.command)).async?.state).toBe("running");
 
 		const overlapping = await run(
 			tool,
@@ -92,6 +110,7 @@ posixIt(
 		// The next overlapping call sees it before the backgrounded one ends.
 		expect((await run(tool, 'printf "%s:" "$PI_STATE_VAR"; pi_fork_fn')).text).toBe("carried:fn");
 
+		await held.release();
 		await manager.waitForAll();
 		// The backgrounded call ended last, so its own state lands and it keeps the name both set.
 		expect((await run(tool, 'printf "%s %s:" "$PI_STATE_VAR" "$PI_BOTH_VAR"; pi_fork_fn')).text).toBe(
@@ -104,10 +123,12 @@ posixIt(
 posixIt(
 	"keeps background jobs an overlapping call starts alive and says they stay in its copy",
 	async () => {
-		const tool = bashTool({ "bash.autoBackground.thresholdMs": 100 });
-		expect((await run(tool, "sleep 2")).async?.state).toBe("running");
+		const held = heldCommand();
+		expect((await run(bashTool({ "bash.autoBackground.thresholdMs": 100 }), held.command)).async?.state).toBe(
+			"running",
+		);
 
-		const overlapping = await run(tool, "/bin/sleep 30 & printf %s $!");
+		const overlapping = await run(bashTool(), "/bin/sleep 30 & printf %s $!");
 		expect(overlapping.text).toContain("[jobs invisible to later calls]");
 		const pid = Number.parseInt(overlapping.text, 10);
 		try {
@@ -115,6 +136,7 @@ posixIt(
 			expect(() => process.kill(pid, 0)).not.toThrow();
 		} finally {
 			process.kill(pid, "SIGKILL");
+			await held.release();
 		}
 		await manager.waitForAll();
 	},

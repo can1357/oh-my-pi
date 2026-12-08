@@ -4,12 +4,13 @@
 //!
 //! A site handler ([`crate::sites`]) that owns the URL reads it first; when it
 //! declines, the page is read. Escalation order for the page itself: the
-//! user-agent ladder (rotating on refusal statuses and bot walls), then the
-//! headless browser (`Step::Browse`) when `Options::browser` is on, then the
-//! remote readers ([`crate::remote`]) for a 2xx challenge (never for a
-//! refusal). A readable HTML page then tries, in order: a page-specific
-//! Markdown alternate, `Accept: text/markdown` negotiation, the preferred
-//! remote reader when `Options::prefer_remote` is on, and the local rendering.
+//! user-agent ladder ([`agent_ladder`], rotating on refusal statuses and bot
+//! walls), then the headless browser (`Step::Browse`) when `Options::browser`
+//! is on, then the remote readers ([`crate::remote`]) for a 2xx challenge
+//! (never for a refusal). A readable HTML page then tries, in order: a
+//! page-specific Markdown alternate, `Accept: text/markdown` negotiation, the
+//! preferred remote reader when `Options::prefer_remote` is on, and the local
+//! rendering.
 //! A rendering with nothing in it tries the page's feed alternates, llms.txt
 //! candidates and its first linked document, then the browser for a JS shell,
 //! then the remote readers.
@@ -29,14 +30,28 @@ use crate::{
 	wall::{self, BLOCKED_STATUSES, MIN_RENDERED_CHARS, Verdict},
 };
 
+/// Chrome 131's stable release (2024-11-12), in ms since the Unix epoch.
+const CHROME_131_MS: u64 = 1_731_369_600_000;
+/// Chrome ships a stable major every four weeks.
+const CHROME_RELEASE_MS: u64 = 28 * 86_400_000;
+
 /// User agents a page fetch tries in turn while the site refuses the previous
 /// one.
-pub const USER_AGENTS: [&str; 3] = [
-	"curl/8.0",
-	"Mozilla/5.0 (compatible; TextBot/1.0)",
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
-	 Chrome/131.0.0.0 Safari/537.36",
-];
+///
+/// The last is Chrome's stable release at `now_ms`: edges such as Akamai
+/// refuse a Chrome major a few releases old over HTTP/1.1. Mirrors
+/// `latestMajor` in `packages/utils/src/headers.ts`.
+pub fn agent_ladder(now_ms: u64) -> [String; 3] {
+	let chrome = 131 + now_ms.saturating_sub(CHROME_131_MS) / CHROME_RELEASE_MS;
+	[
+		"curl/8.0".to_owned(),
+		"Mozilla/5.0 (compatible; TextBot/1.0)".to_owned(),
+		format!(
+			"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) \
+			 Chrome/{chrome}.0.0.0 Safari/537.36"
+		),
+	]
+}
 /// Page fetch attempts when transport errors repeat, even under a single user
 /// agent.
 const MIN_ATTEMPTS: usize = 3;
@@ -46,9 +61,16 @@ pub const MAX_REFRESH_HOPS: usize = 5;
 const MAX_REFRESH_DELAY_SECS: u32 = 10;
 /// Leading bytes handed to `sniff::classify`.
 const SNIFF_BYTES: usize = 4096;
-/// `Accept-Encoding` of a page refetched after its identity response arrived
-/// as undecodable bytes.
-const COMPRESSED_ENCODINGS: &str = "gzip, deflate, br";
+/// Headers a browser sends when navigating to a typed URL, sent with agents
+/// that claim a browser engine. Some edges (Akamai on `media.defense.gov`)
+/// refuse a browser agent without `Sec-Fetch-Dest`, `-Mode` and `-Site`.
+const NAVIGATION_HEADERS: [(&str, &str); 5] = [
+	("Sec-Fetch-Dest", "document"),
+	("Sec-Fetch-Mode", "navigate"),
+	("Sec-Fetch-Site", "none"),
+	("Sec-Fetch-User", "?1"),
+	("Upgrade-Insecure-Requests", "1"),
+];
 /// Failure statuses a browser load may get past besides the refusal statuses
 /// (401 is how some news sites refuse a fetch).
 const BROWSE_STATUSES: [u16; 1] = [401];
@@ -64,7 +86,7 @@ pub struct Options {
 	pub render:           render::Options,
 	/// Escalate walls, refusals and JS shells to the headless browser.
 	pub browser:          bool,
-	/// User-agent ladder; empty uses [`USER_AGENTS`]. A single entry (a
+	/// User-agent ladder; empty uses [`agent_ladder`]. A single entry (a
 	/// caller's own agent) never rotates on refusal.
 	pub user_agents:      Vec<String>,
 	/// Let site handlers ([`crate::sites`]) read the URLs they own.
@@ -112,9 +134,6 @@ pub enum Purpose {
 	Page,
 	/// The page again under the next user agent or after a transport error.
 	UaRetry,
-	/// The page again with compression negotiated, after its identity response
-	/// arrived as undecodable bytes.
-	Refetch,
 	/// A `Refresh` header or meta refresh target.
 	Refresh,
 	/// A page-specific Markdown alternate.
@@ -139,7 +158,6 @@ impl Purpose {
 		match self {
 			Self::Page => "page",
 			Self::UaRetry => "ua-retry",
-			Self::Refetch => "refetch",
 			Self::Refresh => "refresh",
 			Self::Alternate => "alternate",
 			Self::Negotiate => "negotiate",
@@ -210,6 +228,17 @@ pub enum Step {
 	Done(Output),
 }
 
+impl Step {
+	fn fetch(mut request: Request) -> Self {
+		if header(&request.headers, "accept-encoding").is_none() {
+			request
+				.headers
+				.push(("Accept-Encoding".to_owned(), "gzip, deflate, br, zstd".to_owned()));
+		}
+		Self::Fetch(request)
+	}
+}
+
 /// The caller's response to a `Fetch` or `Browse` step.
 #[derive(Debug, Clone, Default)]
 pub struct Response {
@@ -219,7 +248,8 @@ pub struct Response {
 	pub url:       String,
 	/// Response headers.
 	pub headers:   Vec<(String, String)>,
-	/// Body bytes read (possibly cut at the request's `max_bytes`).
+	/// Body after HTTP content decoding, possibly cut at the request's
+	/// `max_bytes`.
 	pub body:      Vec<u8>,
 	/// True when the body was cut.
 	pub truncated: bool,
@@ -378,8 +408,6 @@ pub struct Reader {
 	hops:       usize,
 	browsed:    bool,
 	probed:     bool,
-	/// The page was refetched with compression negotiated.
-	compressed: bool,
 	/// Next remote backend to try.
 	remote:     usize,
 	notes:      Vec<String>,
@@ -391,7 +419,7 @@ impl Reader {
 	/// A reader configured by `options`.
 	pub fn new(options: Options) -> Self {
 		let agents = if options.user_agents.is_empty() {
-			USER_AGENTS.iter().map(|&agent| agent.to_owned()).collect()
+			agent_ladder(options.now_ms).into()
 		} else {
 			options.user_agents.clone()
 		};
@@ -413,7 +441,6 @@ impl Reader {
 			hops: 0,
 			browsed: false,
 			probed: false,
-			compressed: false,
 			remote: 0,
 			notes: Vec::new(),
 			pending: Pending::Idle,
@@ -431,7 +458,6 @@ impl Reader {
 		self.hops = 0;
 		self.browsed = false;
 		self.probed = false;
-		self.compressed = false;
 		self.remote = 0;
 		self.notes.clear();
 		self.pending = Pending::Idle;
@@ -484,11 +510,8 @@ impl Reader {
 				if header(&headers, "user-agent").is_none() {
 					headers.push(("User-Agent".to_owned(), self.options.api_user_agent.clone()));
 				}
-				if header(&headers, "accept-encoding").is_none() {
-					headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
-				}
 				self.pending = Pending::Site(next);
-				Step::Fetch(Request {
+				Step::fetch(Request {
 					url: fetch.url,
 					method: fetch.method.to_owned(),
 					headers,
@@ -548,24 +571,26 @@ impl Reader {
 		// A rate-limited agent is rotated first; only the last one waits out a
 		// 429.
 		let retry = match purpose {
-			Purpose::Page | Purpose::UaRetry | Purpose::Refetch | Purpose::Refresh
-				if self.last_agent() =>
-			{
+			Purpose::Page | Purpose::UaRetry | Purpose::Refresh if self.last_agent() => {
 				Retry::RateLimit
 			},
 			_ => Retry::None,
 		};
-		Step::Fetch(Request {
+		let mut headers = vec![
+			("User-Agent".to_owned(), self.agent().to_owned()),
+			("Accept".to_owned(), accept.to_owned()),
+			("Accept-Language".to_owned(), "en-US,en;q=0.5".to_owned()),
+		];
+		// curl or a bot sending `Sec-Fetch-*` is an inconsistent fingerprint.
+		let agent = self.agent();
+		if agent.contains("AppleWebKit/") || agent.contains("Gecko/") {
+			headers
+				.extend(NAVIGATION_HEADERS.map(|(name, value)| (name.to_owned(), value.to_owned())));
+		}
+		Step::fetch(Request {
 			url,
 			method: "GET".to_owned(),
-			headers: vec![
-				("User-Agent".to_owned(), self.agent().to_owned()),
-				("Accept".to_owned(), accept.to_owned()),
-				("Accept-Language".to_owned(), "en-US,en;q=0.5".to_owned()),
-				// Cloudflare Markdown for Agents corrupts bytes when compression is
-				// negotiated.
-				("Accept-Encoding".to_owned(), "identity".to_owned()),
-			],
+			headers,
 			body: None,
 			max_bytes: strategy::MAX_BYTES,
 			purpose,
@@ -581,22 +606,6 @@ impl Reader {
 	fn retry(&mut self) -> Step {
 		self.attempt += 1;
 		self.fetch_page(Purpose::UaRetry)
-	}
-
-	/// The page again with compression negotiated: some servers compress
-	/// whatever `Accept-Encoding: identity` says, and only a negotiated encoding
-	/// gets their bytes decoded by the transport.
-	fn refetch_compressed(&mut self) -> Step {
-		self.compressed = true;
-		let mut step = self.fetch_page(Purpose::Refetch);
-		if let Step::Fetch(request) = &mut step {
-			for (name, value) in &mut request.headers {
-				if name.eq_ignore_ascii_case("accept-encoding") {
-					COMPRESSED_ENCODINGS.clone_into(value);
-				}
-			}
-		}
-		step
 	}
 
 	fn on_page(&mut self, response: Response) -> Step {
@@ -670,17 +679,6 @@ impl Reader {
 		let content_type_opt = (!content_type.is_empty()).then_some(content_type.as_str());
 		let prefix = &response.body[..response.body.len().min(SNIFF_BYTES)];
 		let kind = sniff::classify(content_type_opt, &page_url, prefix);
-		let declared_text = content_type
-			.trim_start()
-			.get(..5)
-			.is_some_and(|media| media.eq_ignore_ascii_case("text/"));
-		if ok
-			&& !self.compressed
-			&& (kind != Kind::Blob || declared_text)
-			&& sniff::looks_binary(content_type_opt, prefix)
-		{
-			return self.refetch_compressed();
-		}
 		let is_html = kind == Kind::Html;
 		let text = if kind == Kind::Blob {
 			String::new()
@@ -926,7 +924,7 @@ impl Reader {
 				// it.
 				self.remote = self.remote.max(1);
 				match remote::request(&self.options.remote[0], url) {
-					Some(request) => Step::Fetch(request),
+					Some(request) => Step::fetch(request),
 					None => return self.next_probe(html, queue),
 				}
 			},
@@ -1201,7 +1199,7 @@ impl Reader {
 			if let Some(request) = remote::request(backend, &url) {
 				self.pending =
 					Pending::Remote { backend: index, url, fallback: Box::new(fallback), reason };
-				return Step::Fetch(request);
+				return Step::fetch(request);
 			}
 		}
 		if tried {
@@ -1571,7 +1569,7 @@ mod tests {
 		assert!(run.page().content.contains("Revenue grew in the quarter"));
 		assert_eq!(run.purposes(), [Purpose::Page, Purpose::UaRetry, Purpose::Negotiate]);
 		// Probes keep the agent the site accepted.
-		assert_eq!(run.requests[2].2, USER_AGENTS[1]);
+		assert_eq!(run.requests[2].2, agent_ladder(0)[1]);
 	}
 
 	#[test]
@@ -1673,27 +1671,15 @@ mod tests {
 	}
 
 	#[test]
-	fn binary_bytes_under_a_text_type_are_refetched_compressed() {
+	fn binary_bytes_under_a_text_type_are_returned_without_repeating_the_request() {
 		let run = pump(
-			Options { raw: true, ..Options::default() },
-			"https://x.test/article",
-			|request| {
-				if request.purpose == Purpose::Refetch {
-					assert_eq!(header(&request.headers, "accept-encoding"), Some(COMPRESSED_ENCODINGS));
-					response(200, "text/html; charset=windows-1252", "<h1>Caf\u{e9}</h1>")
-				} else {
-					Response {
-						status: 200,
-						headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
-						body: vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03],
-						..Response::default()
-					}
-				}
-			},
+			Options::default(),
+			"https://x.test/download",
+			|_| response(200, "text/plain", "\0binary"),
 			no_browser,
 		);
-		assert_eq!(run.purposes(), [Purpose::Page, Purpose::Refetch]);
-		assert!(run.page().content.contains("Caf"));
+		assert!(matches!(run.output, Output::Blob { .. }));
+		assert_eq!(run.purposes(), [Purpose::Page]);
 	}
 
 	#[test]
@@ -1894,7 +1880,7 @@ mod tests {
 				.iter()
 				.any(|n| n == "Blocked by bot protection (Cloudflare)")
 		);
-		assert_eq!(run.requests.len(), USER_AGENTS.len());
+		assert_eq!(run.requests.len(), agent_ladder(0).len());
 	}
 
 	#[test]

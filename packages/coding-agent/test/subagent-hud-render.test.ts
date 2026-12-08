@@ -644,7 +644,7 @@ describe("InteractiveMode subagent observer UI sync", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-subagent-observer-");
+		tempDir = TempDir.createSync("pi-subagent-observer-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -668,12 +668,13 @@ describe("InteractiveMode subagent observer UI sync", () => {
 	});
 
 	afterEach(async () => {
+		// The terminal hand-back waits on a real timer.
+		vi.useRealTimers();
 		mode?.stop();
 		await mode?.shell.stop();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
-		vi.useRealTimers();
 		setSystemTime();
 		vi.restoreAllMocks();
 		setActiveTodoDescriptions([]);

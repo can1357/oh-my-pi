@@ -38,9 +38,10 @@ import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { appendRetryAfterHint } from "../utils/retry-after";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
+import { applyFinalizeResult } from "./assistant-stream";
 import {
 	type GoogleSharedStreamOptions,
 	isValidThoughtSignature,
@@ -377,48 +378,68 @@ export function parseInteractionsErrorBody(bodyText: string): InteractionError |
 }
 
 /**
- * User-facing message for a rejected request. Daily caps, missing allowances
- * and unsupported regions get omp's own copy: Google's text links a Gemini API
- * key tier upgrade, which does not apply to per-user quota. The text stays
- * classifiable: a daily cap reads as "reached today's … limit", a model without
- * an allowance as a per-user quota model refusal.
+ * Error for a rejected request. Daily caps, missing allowances and unsupported
+ * regions get omp's own copy: Google's text links a Gemini API key tier
+ * upgrade, which does not apply to per-user quota. A daily cap is marked
+ * model-scoped, since each model has its own daily pool, so it blocks only that
+ * model on the account; a model without an allowance reads as a per-user quota
+ * model refusal.
  */
-function describeHttpError(
+function httpError(
 	status: number,
 	error: InteractionError | undefined,
 	bodyText: string,
 	headers: Headers,
 	modelId: string,
-): string {
-	const detail = error?.message?.trim() || bodyText.trim() || "Unknown error";
+): AIError.GoogleApiError {
+	const detail =
+		error?.message?.trim() ||
+		AIError.summarizeHtmlErrorBody(bodyText, status, headers.get("content-type")) ||
+		bodyText.trim() ||
+		"Unknown error";
 	const code = error?.code !== undefined && error.code !== status ? ` ${error.code}` : "";
+	const fail = (message: string) =>
+		new AIError.GoogleApiError(message, status, {
+			headers,
+			code: typeof error?.code === "string" ? error.code : undefined,
+		});
 	if (status === 429 && (error?.perDayLimit !== undefined || AIError.isDailyQuotaCapText(detail))) {
 		if (
 			error?.perDayLimit === 0 ||
 			ZERO_DAILY_ALLOWANCE_PATTERN.test(detail) ||
 			(UPGRADE_TIER_PATTERN.test(detail) && !RETRY_IN_PATTERN.test(detail) && !headers.has("retry-after"))
 		) {
-			return `Model ${modelId} is not supported for per-user quota requests: your account has no daily allowance for it. Switch to another Gemini model or ${GEMINI_API_KEY_HINT}.`;
+			return fail(
+				`Model ${modelId} is not supported for per-user quota requests: your account has no daily allowance for it. Switch to another Gemini model or ${GEMINI_API_KEY_HINT}.`,
+			);
 		}
 		const resetMs = extractRetryHint(headers, detail);
 		const reset = resetMs !== undefined && resetMs > 0 ? `; it resets in ${formatDuration(resetMs)}` : "";
-		return appendRetryAfterHint(
-			`You've reached today's per-user quota limit for ${modelId}${reset}. Switch to another Gemini model, ${GEMINI_API_KEY_HINT}, or wait for the daily reset.`,
-			headers,
+		return AIError.markModelScopedLimit(
+			fail(
+				appendRetryAfterHint(
+					`You've reached today's per-user quota limit for ${modelId}${reset}. Switch to another Gemini model, ${GEMINI_API_KEY_HINT}, or wait for the daily reset.`,
+					headers,
+				),
+			),
 		);
 	}
 	// Copy stays classifiable: AIError.isClientAccessDisabledMessage keeps it out of refresh and rotation.
 	if (status === 403 && (error?.reason === "SERVICE_DISABLED" || CLIENT_NOT_AUTHORIZED_PATTERN.test(detail))) {
-		return `Google has turned off Gemini access for this sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`;
+		return fail(
+			`Google has turned off Gemini access for this sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`,
+		);
 	}
 	// The sign-in stays stored: a grant without the scope (declined, or turned off at Google) is off, not dead.
 	if (isScopeInsufficient(status, error, detail)) {
-		return "Gemini access is off for this Google sign-in (declined at sign-in or turned off at https://myaccount.google.com/permissions). Sign in again to turn it on.";
+		return fail(
+			"Gemini access is off for this Google sign-in (declined at sign-in or turned off at https://myaccount.google.com/permissions). Sign in again to turn it on.",
+		);
 	}
 	if (status === 400 && UNSUPPORTED_LOCATION_PATTERN.test(detail)) {
-		return `Gemini API access is not available in your region (${detail})`;
+		return fail(`Gemini API access is not available in your region (${detail})`);
 	}
-	return appendRetryAfterHint(`Gemini API error (${status}${code}): ${detail}`, headers);
+	return fail(appendRetryAfterHint(`Gemini API error (${status}${code}): ${detail}`, headers));
 }
 
 function streamError(error: InteractionError | undefined, provider: string): Error {
@@ -717,6 +738,7 @@ const streamGoogleInteractionsOnce = (
 						headers,
 						body: bodyJson,
 						signal: options.signal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						prepareInit: () => {
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
@@ -744,16 +766,19 @@ const streamGoogleInteractionsOnce = (
 					delayMs !== undefined &&
 					PERMISSION_PROPAGATION_PATTERN.test(error?.message ?? bodyText)
 				) {
+					notifyProviderRetry(options, model, {
+						attempt: propagationRetry + 1,
+						maxAttempts: PERMISSION_PROPAGATION_RETRY_DELAYS_MS.length + 1,
+						status: response.status,
+						reason: error?.message ?? "permission propagation pending",
+						delayMs,
+					});
 					await waitForRetry(options.providerRetryWait, delayMs, options.signal);
 					continue;
 				}
 				transportOwnedStatus = AIError.isTransientStatus(response.status);
 				transportRetriedStatus = response.status === 503 || response.status === 504;
-				throw new AIError.GoogleApiError(
-					describeHttpError(response.status, error, bodyText, response.headers, model.id),
-					response.status,
-					{ headers: response.headers, code: typeof error?.code === "string" ? error.code : undefined },
-				);
+				throw httpError(response.status, error, bodyText, response.headers, model.id);
 			}
 			await notifyProviderResponse(options, response, model, response.headers.get("x-goog-request-id"));
 			if (!response.body) {
@@ -807,17 +832,14 @@ const streamGoogleInteractionsOnce = (
 				signal: options.signal,
 				rawRequestDump,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
+			applyFinalizeResult(output, result);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			// The transport already spent its retries on this status; a replay would multiply them.
 			if (transportOwnedStatus) transportExhaustedMessages.add(output);
 			// A 503/504 already cost TRANSIENT_MAX_ATTEMPTS charged requests: no layer above may replay the turn.
 			if (transportRetriedStatus) output.errorId = AIError.addFlag(output.errorId, AIError.Flag.RetriesExhausted);
-			stream.push({ type: "error", reason: output.stopReason, error: output });
+			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		}
 	})();

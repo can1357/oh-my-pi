@@ -500,6 +500,18 @@ function migrateRetiredSpeechSettings(raw: RawSettings): void {
 	}
 }
 
+function migrateBooleanSecretsEnabled(raw: RawSettings): void {
+	const secrets = raw.secrets;
+	if (Object.hasOwn(raw, "secrets.enabled") && !(isRecord(secrets) && Object.hasOwn(secrets, "enabled"))) {
+		setByPath(raw, ["secrets", "enabled"], raw["secrets.enabled"]);
+	}
+	delete raw["secrets.enabled"];
+	const canonical = raw.secrets;
+	if (isRecord(canonical) && typeof canonical.enabled === "boolean") {
+		canonical.enabled = canonical.enabled ? "on" : "off";
+	}
+}
+
 function stringArrayFromUnknown(value: unknown): string[] {
 	if (typeof value === "string") return [value];
 	if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
@@ -3127,6 +3139,9 @@ export class Settings {
 		delete raw.collapseChangelog;
 		delete raw["startup.changelogMode"];
 
+		// encourageEdits was retired: the system prompt always forbids python edits.
+		delete raw.encourageEdits;
+
 		// Migrate old flat "theme" string to nested theme.dark/theme.light
 		if (typeof raw.theme === "string") {
 			const oldTheme = raw.theme;
@@ -3551,6 +3566,12 @@ export class Settings {
 			delete raw["power.preventDisplaySleep"];
 		}
 
+		// `images.autoResize` became the opt-out `images.noAutoResize`. An old value is dropped, not carried
+		// over: full-size images are an explicit opt-in under the new key.
+		const images = raw.images;
+		if (isRecord(images)) delete images.autoResize;
+		delete raw["images.autoResize"];
+
 		// Migration for renamed settings grep.* from search.*. (`find.*` is no
 		// longer migrated to `glob.*`: `find` is the semantic search tool now.)
 		// 1. Nested settings: search -> grep (per-property merge to avoid clobbering)
@@ -3740,6 +3761,7 @@ export class Settings {
 		);
 
 		migrateRetiredSpeechSettings(raw);
+		migrateBooleanSecretsEnabled(raw);
 
 		// BM25 tool discovery removal: tools.discoveryMode / tools.essentialOverride /
 		// mcp.discoveryMode / mcp.discoveryDefaultServers are gone with no

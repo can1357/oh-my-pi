@@ -45,4 +45,21 @@ describe("reachesBudgetedHost", () => {
 		expect(reachesBudgetedHost(opus)).toBe(true);
 		expect(reachesBudgetedHost(proxied)).toBe(false);
 	});
+
+	it("treats MiniMax bundled endpoints and the api.minimax.cn alias as official budgeted hosts", () => {
+		const intl = getBundledModel("minimax", "MiniMax-M4");
+		const cn = getBundledModel("minimax-cn", "MiniMax-M4");
+		const cnCode = getBundledModel("minimax-code-cn", "MiniMax-M4");
+		expect(reachesBudgetedHost(intl)).toBe(true);
+		expect(reachesBudgetedHost(cn)).toBe(true);
+		expect(reachesBudgetedHost(buildModel({ ...toModelSpec(cn), baseUrl: "https://api.minimax.cn/anthropic" }))).toBe(
+			true,
+		);
+		expect(
+			reachesBudgetedHost(buildModel({ ...toModelSpec(cnCode), baseUrl: "https://api.minimax.cn/anthropic" })),
+		).toBe(true);
+		expect(
+			reachesBudgetedHost(buildModel({ ...toModelSpec(intl), baseUrl: "https://minimax-proxy.example/anthropic" })),
+		).toBe(false);
+	});
 });

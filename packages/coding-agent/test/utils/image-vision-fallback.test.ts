@@ -81,7 +81,7 @@ function makeCompleteStub(text: string) {
 
 let artifacts: TempDir;
 beforeEach(() => {
-	artifacts = TempDir.createSync("@vision-fallback-");
+	artifacts = TempDir.createSync("vision-fallback-");
 });
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -362,8 +362,17 @@ describe("ImageDescriptions", () => {
 	it("describes the newest images first, so a history backlog cannot delay the current prompt's", async () => {
 		const stub = makeCompleteStub("A pixel.");
 		const current = image(Buffer.from("current prompt").toString("base64"));
+		// Requests hold until four are in flight, so the first four asked are the four started first,
+		// however long saving each image to disk takes.
+		let inFlight = 0;
+		const full = Promise.withResolvers<void>();
+		const gated = (async (...args: CompleteArgs) => {
+			if (++inFlight === 4) full.resolve();
+			await full.promise;
+			return stub.fn(...args);
+		}) as typeof completeSimple;
 
-		await transformer(() => [textModel, visionModel], stub.fn)(
+		await transformer(() => [textModel, visionModel], gated)(
 			{
 				systemPrompt: [],
 				messages: [
@@ -386,6 +395,8 @@ describe("ImageDescriptions", () => {
 		let requests = 0;
 		const hang = (async (_model, _context, options) => {
 			requests++;
+			// Saving the image can outlast the 30 ms timeout; a real request rejects on an already-aborted signal.
+			if (options?.signal?.aborted) throw options.signal.reason;
 			const { promise, reject } = Promise.withResolvers<never>();
 			options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
 			return promise;

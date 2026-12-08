@@ -1,19 +1,27 @@
 # Secret Obfuscation
 
-Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. When enabled, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored in model-authored tool arguments before execution and when local session context is rebuilt for display or resume.
+Redacts sensitive values (API keys, tokens, passwords) in conversation messages sent to LLM providers. With `on`, configured secrets and built-in credential-shaped token patterns are replaced in supported message and replay text fields. Static system prompts, static tool definitions, and binary payloads are not redacted by this subsystem. Reversible placeholders are restored in model-authored tool arguments before execution and when local session context is rebuilt for display or resume.
 
-## Enabling
+## Modes
 
-Disabled by default. Toggle via `/settings` UI or directly in `config.yml`:
+`secrets.enabled` is `auto` by default. Change it in `/settings` (Providers → Privacy → Hide Secrets) or in `config.yml`:
 
 ```yaml
 secrets:
-   enabled: true
+   enabled: "on" # "auto" (default) | "on" | "off"
 ```
+
+| Value            | Behavior                                                                                                                                  |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto` (default) | Pasted text that looks like a secret becomes a lock placeholder in the draft, and `@s:` saved secrets reach the model as placeholders.    |
+| `on`             | Everything `auto` does, plus the startup scan described in [How it works](#how-it-works).                                                 |
+| `off`            | No paste detection, no `@s:` secrets, no redaction: pasted text reaches the model verbatim.                                              |
+
+Legacy boolean values still load: `true` maps to `on`, `false` to `off`.
 
 ## How it works
 
-1. On session startup, secrets are collected from:
+1. With `on`, secrets are collected on session startup from:
    - **Environment variables** whose names match common secret patterns (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `OAUTH`) with values at least 8 characters long
    - **`secrets.yml` files** (see below)
    - Built-in reversible regexes for common credential shapes that appear only in session content or tool results: GitHub, GitLab, OpenAI, and Anthropic tokens, AWS access keys, Google API keys, Slack tokens, npm tokens, Stripe secret and restricted keys and webhook secrets, Hugging Face tokens, SendGrid keys, JWTs, Bearer header tokens, and PEM private key blocks

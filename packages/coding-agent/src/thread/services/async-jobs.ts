@@ -178,6 +178,7 @@ function toJobWires(jobs: readonly AsyncJob[]): AsyncJobWire[] {
 function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: JobFeedMirror | undefined) {
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
+		slug: options?.slug,
 		ownerId: options?.ownerId,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
@@ -250,6 +251,7 @@ function serveManager(
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
+		transferJobs: (manager, jobIds, ownerId) => manager.transferJobs(jobIds, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),

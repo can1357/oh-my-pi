@@ -8,14 +8,22 @@ import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-sou
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { HtmlFormData } from "../src/tools/html-form/data";
+import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
 import type { Composer } from "../src/ui/composer/composer";
 import { HtmlFormModel } from "../src/ui/forms/html-form";
 import type { OverlayHandle } from "../src/ui/shell";
 import type { InputHarness } from "./helpers/input-harness";
+import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { createInputContext, fakeNode, gate, type InputContextOptions, nextCall } from "./helpers/tcodingagen16";
+import {
+	createInputContext,
+	fakeNode,
+	gate,
+	type InputContextOptions,
+	nextCall,
+	submitDraft,
+} from "./helpers/tcodingagen16";
 import { key, sendKey } from "./ui/composer/harness";
 
 const KEYS: KeybindingsConfig = {
@@ -260,8 +268,8 @@ describe("InputController keybinding setup", () => {
 		enhancedTextPaste(enhanced, text);
 		await pasted;
 
-		expect(enhanced.editor.text()).toBe(bracketed.editor.text());
-		expect(enhanced.editor.chips().map(chip => chip.kind)).toEqual(["paste"]);
+		expect(enhanced.editor.richText()).toEqual(bracketed.editor.richText());
+		expect(enhanced.editor.richText()[0]).toMatchObject({ type: "paste" });
 		expect(enhanced.editor.expandedText()).toBe(`${text} `);
 	});
 
@@ -298,6 +306,48 @@ describe("InputController keybinding setup", () => {
 		expect(press("ctrl+shift+k")).toBe("composer");
 		expect(handler).toHaveBeenCalledTimes(1);
 	});
+	it.each([
+		[
+			"async rejection",
+			async () => {
+				throw new Error("boom");
+			},
+		],
+		[
+			"sync throw",
+			() => {
+				throw new Error("boom");
+			},
+		],
+	] as const)(
+		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
+		async (_name, handler) => {
+			const emitError = vi.fn();
+			const extensionRunner = {
+				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
+				isExtensionActive: () => true,
+				createCommandContext: () => ({}),
+				runScoped: <T>(run: () => T) => run(),
+				emitError,
+			};
+			const { press } = wired({ session: { extensionRunner } });
+			const tracker = trackUnhandled();
+			try {
+				expect(press("ctrl+shift+k")).toBe("composer");
+				// Let the event loop report any unhandled rejection before checking.
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+				expect(tracker.capture()).toEqual([]);
+			} finally {
+				tracker.release();
+			}
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
+			);
+		},
+	);
 
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
@@ -339,7 +389,8 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 		expect(handleCompactCommand).not.toHaveBeenCalled();
 		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.yieldCompaction).toEqual({
+		expect(ctx.yieldCompaction).toMatchObject({
+			richText: ["/compact keep the API notes"],
 			text: "/compact keep the API notes",
 			sessionId: "session-1",
 			leafId: "entry-7",
@@ -353,6 +404,7 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
 			preserveDraft: true,
+			richText: ["now continue"],
 		});
 
 		// A steer sent after the compaction lands before the yield.
@@ -398,7 +450,7 @@ describe("InputController keybinding setup", () => {
 			editor.setText("/compact");
 			const compact = controller.handleFollowUp();
 			let message: unknown;
-			if (viaEnter) message = editor.onSubmit?.("=> after the compaction");
+			if (viaEnter) message = submitDraft(editor, "=> after the compaction");
 			else {
 				editor.setText("after the compaction");
 				message = controller.handleFollowUp();
@@ -413,6 +465,7 @@ describe("InputController keybinding setup", () => {
 			else
 				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
 					preserveDraft: true,
+					richText: ["after the compaction"],
 				});
 		}
 	});
@@ -468,7 +521,7 @@ describe("InputController keybinding setup", () => {
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
 
-		const submitted = editor.onSubmit?.("=> sent with Enter");
+		const submitted = submitDraft(editor, "=> sent with Enter");
 		let dispatched = false;
 		const waiting = controller.waitForSubmissionDispatches().then(() => {
 			dispatched = true;
@@ -493,6 +546,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(session.prompt).toHaveBeenCalledWith("for the new conversation", {
+			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
 		});
@@ -505,9 +559,13 @@ describe("InputController keybinding setup", () => {
 		const onInput = vi.fn();
 		ctx.onInputCallback = onInput;
 		new InputController(ctx).setupEditorSubmitHandler();
-		await editor.onSubmit?.("c");
+		await submitDraft(editor, "c");
 		expect(onInput).not.toHaveBeenCalled();
-		expect(session.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
+		expect(session.prompt).toHaveBeenCalledWith("c", {
+			streamingBehavior: "steer",
+			images: undefined,
+			richText: ["c"],
+		});
 	});
 });
 
@@ -518,7 +576,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
 		await Settings.init({ inMemory: true });
-		tempDir = await TempDir.create("@omp-prompt-image-");
+		tempDir = await TempDir.create("omp-prompt-image-");
 	});
 
 	afterEach(async () => {
@@ -659,11 +717,11 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	/** A focused dialog with `owner` registered as the composer owner. */
 	function ownedDialog(owner?: (dialog: UiNode) => ComposerOwner) {
 		const t = createPrompt();
-		const insertAtom = vi.spyOn(t.editor, "insertAtom");
+		const attachImage = vi.spyOn(t.editor, "attachImage");
 		const dialog = fakeNode();
 		Object.assign(t.ctx, { composerOwner: owner?.(dialog) });
 		t.setFocused(dialog);
-		return { ...t, insertAtom };
+		return { ...t, attachImage };
 	}
 
 	it("sends an enhanced image paste to the main editor only for the dialog the composer owner owns", async () => {
@@ -676,10 +734,13 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		for (const row of rows) {
 			const t = ownedDialog(row.owner);
 			new InputController(t.ctx).setupKeyHandlers();
-			const settled = Promise.race([nextCall(t.insertAtom), nextCall(t.fn.showStatus)]);
+			const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
 			enhancedImagePaste(t);
 			await settled;
-			expect(t.insertAtom.mock.calls.length, row.name).toBe(row.toEditor ? 1 : 0);
+			expect(
+				t.editor.richText().some(part => typeof part !== "string" && part.type === "image"),
+				row.name,
+			).toBe(row.toEditor);
 			expect(t.fn.showStatus.mock.calls.length > 0, row.name).toBe(!row.toEditor);
 		}
 	});
@@ -697,10 +758,10 @@ describe("InputController image paste into an image-accepting prompt", () => {
 				`requests ${mime}`,
 			).toBe(true);
 
-			const attached = owns ? nextCall(t.insertAtom) : undefined;
+			const attached = owns ? nextCall(t.attachImage) : undefined;
 			osc(t, ["type=read:status=OK"], DATA(mime, base64(owns ? html : "see")), ["type=read:status=DONE"]);
 			await attached;
-			if (owns) expect(t.insertAtom).toHaveBeenCalledTimes(1);
+			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
 		}
 	});
@@ -741,7 +802,7 @@ describe("InputController paste into an ask form", () => {
 	/** A focused one-field form wired like the extension UI controller's, its pastes routed through the shell. */
 	function mountForm(
 		clipboard: { image?: { data: Uint8Array; mimeType: string }; text?: string },
-		onSubmit: (data: HtmlFormData) => void = () => {},
+		onSubmit: (result: HtmlFormResult) => void = () => {},
 	) {
 		const t = createContext();
 		const controller = new InputController(t.ctx, {
@@ -782,14 +843,14 @@ describe("InputController paste into an ask form", () => {
 
 	it("holds Ctrl+V followed by Enter until the clipboard text arrives", async () => {
 		const submitted = Promise.withResolvers<HtmlFormData>();
-		const t = mountForm({ text: "from clipboard" }, data => submitted.resolve(data));
+		const t = mountForm({ text: "from clipboard" }, result => submitted.resolve(result.data));
 		t.press("ctrl+v");
 		t.press("enter");
 		expect(await submitted.promise).toEqual({ answer: "from clipboard" });
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("refuses a Ctrl+V image while no note is open", async () => {
+	it("refuses a Ctrl+V image where the form takes no image pastes", async () => {
 		const t = mountForm({ image: { data: PNG_BYTES, mimeType: "image/png" } });
 		const refused = nextCall(t.fn.showStatus);
 		t.press("ctrl+v");

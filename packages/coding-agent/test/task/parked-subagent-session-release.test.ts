@@ -23,7 +23,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const AGENT_ID = "ParkedRelease";
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
 
-const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
+const workspace = useMockWorkspace("omp-parked-release-", MOCK_API_SOURCE);
 
 /** Kept out of the test body so no strong local binding outlives the capture. */
 function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
@@ -39,8 +39,11 @@ function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 	return new WeakRef(session.settings);
 }
 
-/** Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings. */
-async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void }> {
+/**
+ * Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings.
+ * `offline` runs under `models.offline`, which installs a dispatch-model guard on the session spec.
+ */
+async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{ release(): void; close(): void }> {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
 
@@ -72,10 +75,12 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 				"async.enabled": false,
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
+				...(opts.offline ? { "models.offline": true } : {}),
 			}),
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
+			...(opts.offline ? { parentActiveProvider: "mock" } : {}),
 		});
 		expect(result.exitCode).toBe(0);
 	} catch (error) {
@@ -92,22 +97,29 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 	};
 }
 
-it("releases a parked keep-alive subagent's session while the agent stays revivable", async () => {
-	const run = await runKeptAliveSubagent();
-	try {
-		const sessionRef = weakRefToLiveSession(AGENT_ID);
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
-		expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
+it.each([
+	{ name: "default", offline: false },
+	{ name: "models.offline dispatch guard", offline: true },
+])(
+	"releases a parked keep-alive subagent's session while the agent stays revivable ($name)",
+	async ({ offline }) => {
+		const run = await runKeptAliveSubagent({ offline });
+		try {
+			const sessionRef = weakRefToLiveSession(AGENT_ID);
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
+			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
 
-		run.release();
-		expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
-		// Still adopted after collection: the release did not come from dropping the reviver.
-		expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
-	} finally {
-		run.close();
-	}
-}, 30_000);
+			run.release();
+			expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
+			// Still adopted after collection: the release did not come from dropping the reviver.
+			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
+		} finally {
+			run.close();
+		}
+	},
+	30_000,
+);
 
 it("parks without retaining the run's settings overlay and revives with the settings it wrote", async () => {
 	const run = await runKeptAliveSubagent();

@@ -209,6 +209,15 @@ export interface ThinkingConfig {
 	 * `withoutUnverifiedThinking`).
 	 */
 	unverified?: boolean;
+	/**
+	 * The ladder is known but the host's wire dialect for it is not: a reasoning
+	 * chat-completions model on a provider with no endpoint type, catalog entry
+	 * or known host, and no rule- or config-set `thinkingFormat` /
+	 * `reasoningDisableMode` (loopback servers included). Requests learn the
+	 * host's on and off controls by probing; learned controls keep the flag so
+	 * a direction not yet probed can still be learned.
+	 */
+	dialectUnverified?: boolean;
 }
 
 /** Provider id; built-in ids are data in the compiled KDL rules, not a type-level union. */
@@ -330,8 +339,17 @@ export type OpenAIReasoningDisableMode =
 
 export type OpenAIStreamMarkupHealingPattern = "kimi" | "dsml" | "qwen" | "thinking";
 
+/** Sampling knobs whose availability can vary independently on a model or API. */
+export const SAMPLING_PARAMETER_NAMES = ["temperature", "top_p", "top_k"] as const;
+
+/** Wire name of a configurable sampling knob. */
+export type SamplingParameterName = (typeof SAMPLING_PARAMETER_NAMES)[number];
+
+/** Sampling knobs in the standard OpenAI API, without compatible-server extensions. */
+export const STANDARD_SAMPLING_PARAMETERS: readonly SamplingParameterName[] = ["temperature", "top_p"];
+
 /**
- * Compatibility settings for openai-completions API.
+ * Compatibility settings for OpenAI-compatible endpoints.
  * Use this to override URL-based auto-detection for custom providers.
  */
 export interface OpenAICompat {
@@ -570,6 +588,8 @@ export interface OpenAICompat {
 	toolStrictMode?: "all_strict" | "none";
 	/** Whether request shaping may send reasoning params at all. Default: auto-detected (disabled for GitHub Copilot chat-completions). */
 	supportsReasoningParams?: boolean;
+	/** Capture and replay `reasoning_opaque` with its summary on chat completions. Default: false unless enabled by provider policy. */
+	reasoningOpaqueReplay?: boolean;
 	/** Whether Responses requests may include `reasoning.summary`. Default: true except on known incompatible hosts. */
 	supportsReasoningSummary?: boolean;
 	/** Whether to chain OpenAI Responses turns using stored response ids. Unset uses the official-endpoint default; env and call options take precedence. */
@@ -583,6 +603,8 @@ export interface OpenAICompat {
 	 * model id. Default: true. Issue #5606.
 	 */
 	supportsSamplingParams?: boolean;
+	/** Which sampling knobs the route accepts when sampling is supported. Defaults to temperature and top_p. */
+	samplingParameters?: readonly SamplingParameterName[];
 	/**
 	 * Whether presence/frequency penalties and stop sequences may be sent.
 	 * First-party xAI `/v1/responses` rejects penalty fields for every model.
@@ -743,6 +765,13 @@ export interface AnthropicCompat {
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**
+	 * Whether the model writes progress updates between tool calls and the
+	 * endpoint accepts `thinking.display: "updates"` (beta
+	 * `thinking-display-updates-2026-08-18`), which returns those updates as
+	 * text while keeping reasoning omitted.
+	 */
+	supportsThinkingDisplayUpdates?: boolean;
+	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
 	 */
@@ -762,6 +791,14 @@ export interface AnthropicCompat {
 	 * When unset, auto-detected from the model id. Default: true.
 	 */
 	supportsForcedToolChoice?: boolean;
+	/**
+	 * Whether the Anthropic endpoint honors `tool_choice: { type: "none" }`.
+	 * MiniMax's Anthropic-compatible endpoint supports only `auto` and ignores
+	 * `none` (still emitting `tool_use` when `tools` are attached); when false,
+	 * `toolChoice: "none"` omits both `tools` and `tool_choice` instead.
+	 * Default: unset (honors `{ type: "none" }`).
+	 */
+	supportsNoneToolChoice?: boolean;
 	/**
 	 * Whether the model accepts sampling parameters (`temperature`, `top_p`,
 	 * `top_k`). Opus 4.7+ and Fable/Mythos reject them with a 400. When unset,
@@ -899,6 +936,8 @@ export interface BedrockCompat {
 	promptCacheMode?: "none" | "automatic" | "explicit";
 	/** Whether this wire may revise already-streamed text (`stream-revision` axis). Unassigned: append-only. */
 	streamRevision?: "none" | "possible";
+	/** Whether the model can return a readable reasoning summary (Converse `reasoning.summary`). */
+	supportsReasoningSummary?: boolean;
 	/** Whether explicit cachePoint blocks accept `ttl: "1h"`; omitted TTL means Bedrock's 5-minute default. */
 	supportsLongPromptCacheRetention?: boolean;
 	/**
@@ -952,6 +991,8 @@ export interface ResolvedBedrockCompat {
 	promptCacheMode: NonNullable<BedrockCompat["promptCacheMode"]>;
 	/** See {@link BedrockCompat.streamRevision}. */
 	streamRevision?: BedrockCompat["streamRevision"];
+	/** See {@link BedrockCompat.supportsReasoningSummary}. */
+	supportsReasoningSummary?: BedrockCompat["supportsReasoningSummary"];
 	supportsLongPromptCacheRetention: boolean;
 	promptCacheMinimumTokens: number;
 	promptCacheMaximumCheckpoints: number;
@@ -1015,6 +1056,7 @@ export interface ResolvedOpenAISharedCompat {
 	reasoningEffortMap: Partial<Record<Effort, string>>;
 	supportsReasoningParams: boolean;
 	supportsSamplingParams: boolean;
+	samplingParameters: readonly SamplingParameterName[];
 	supportsPenaltyAndStopParams: boolean;
 	thinkingFormat: OpenAIReasoningFormat;
 	/** Kimi Code transport selected by live per-model protocol metadata. */
@@ -1050,6 +1092,13 @@ export interface ResolvedOpenAISharedCompat {
 	 * after a function response with an empty `MALFORMED_RESPONSE`.
 	 */
 	foldUserAfterToolResult: boolean;
+	/**
+	 * Pre-wrap tool result text in a JSON object string (`{"output":…}` /
+	 * `{"error":…}`). Rule-owned: OpenRouter translates raw string tool outputs
+	 * into Gemini's `functionResponse.response` Struct with a loose parser that
+	 * extracts `{…}`, `}…{`, JSONL, and `k: "v"` fragments and drops surrounding text.
+	 */
+	wrapToolResultJson: boolean;
 	/**
 	 * Replay each call of a multi-call assistant turn as its own assistant
 	 * message followed by its result. Rule-owned: vLLM's Llama 3 chat templates
@@ -1113,6 +1162,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsReasoningSummary"
 			| "statefulResponses"
 			| "supportsSamplingParams"
+			| "samplingParameters"
 			| "supportsPenaltyAndStopParams"
 			| "thinkingFormat"
 			| "kimiApiFormat"
@@ -1303,6 +1353,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "additiveSessionHeader"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
+		| "supportsNoneToolChoice"
 	>
 > & {
 	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */
@@ -1319,6 +1370,8 @@ export type ResolvedAnthropicCompat = Required<
 	fastMode?: AnthropicCompat["fastMode"];
 	/** Additive host session header; undefined sends none. */
 	additiveSessionHeader?: AnthropicCompat["additiveSessionHeader"];
+	/** Opt-out when an Anthropic endpoint ignores `tool_choice: { type: "none" }`; undefined honors `none`. */
+	supportsNoneToolChoice?: AnthropicCompat["supportsNoneToolChoice"];
 	/**
 	 * Largest width or height a single image block may carry. Undefined defers
 	 * to the canonical Anthropic API limit applied by the request builder.
@@ -1434,6 +1487,8 @@ export interface GoogleCompat {
 	maxImagePayloadBytes?: number;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** Sampling knobs reported by discovery, when known. */
+	samplingParameters?: readonly SamplingParameterName[];
 }
 
 /** Fully-resolved google-API compat view, materialized once by `buildModel`. */
@@ -1443,6 +1498,7 @@ export type ResolvedGoogleCompat = Required<
 		| "streamFirstEventTimeoutMs"
 		| "streamIdleTimeoutMs"
 		| "supportsSamplingParams"
+		| "samplingParameters"
 		| "base64SkipThoughtSignature"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
@@ -1451,6 +1507,7 @@ export type ResolvedGoogleCompat = Required<
 	streamFirstEventTimeoutMs?: number;
 	streamIdleTimeoutMs?: number;
 	supportsSamplingParams?: boolean;
+	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
@@ -1460,9 +1517,12 @@ export type ResolvedGoogleCompat = Required<
 export interface OllamaCompat {
 	/** Omit assistant thinking when the deployment rejects it in history. */
 	stripThinkingHistory?: boolean;
+	/** See {@link BedrockCompat.supportsSamplingParams}. */
+	supportsSamplingParams?: boolean;
 }
 
-export type ResolvedOllamaCompat = Required<OllamaCompat>;
+export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
+	Pick<OllamaCompat, "supportsSamplingParams">;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
@@ -1686,6 +1746,8 @@ export interface Model<TApi extends Api = Api> {
 	requiresGlyphTokenization?: boolean;
 	/** Whether this model requires Cursor's tool-schema combiner projection. */
 	requiresCursorToolSchemaProjection?: boolean;
+	/** Whether Cursor history rebuilds this model's reasoning from its stored thinking blocks. */
+	replaysCursorThinkingFromContent?: boolean;
 	/** Whether advertised tool schemas occupy every model request's context (false for deferred catalogs). */
 	toolSchemasInContext?: boolean;
 	/** Whether this model requires tool-result images hoisted into sibling user content blocks. */
@@ -1887,7 +1949,10 @@ export interface Model<TApi extends Api = Api> {
 	transport?: "pi-native";
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
-	/** Codex Responses Lite transport: send the lite marker and carry instructions/tools as input items (mirrors codex-rs `use_responses_lite`). */
+	/**
+	 * Codex discovery's `use_responses_lite` (codex-rs sends Responses Lite for these models).
+	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
+	 */
 	useResponsesLite?: boolean;
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
@@ -1991,6 +2056,7 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "compatConfig"
 	| "requiresGlyphTokenization"
 	| "requiresCursorToolSchemaProjection"
+	| "replaysCursorThinkingFromContent"
 	| "toolSchemasInContext"
 	| "requiresToolResultImageHoisting"
 	| "supportsAssistantPrefill"

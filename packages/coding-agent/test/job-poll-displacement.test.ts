@@ -8,7 +8,7 @@ import { displaceableBy } from "@oh-my-pi/pi-coding-agent/modes/utils/displaceab
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { isSettled } from "@oh-my-pi/pi-tui";
+import { isSettled, isUiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
@@ -143,6 +143,7 @@ function attachTerminal(fixture: Fixture) {
 		contentInHistory: node => term.backend.contentInHistory(node),
 		replayHistory: () => replays++,
 		redescribe: () => {},
+		renew: () => {},
 	});
 	return {
 		term,
@@ -183,6 +184,20 @@ describe("wait and todo displacement", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		resetSettingsForTest();
+	});
+
+	// The card's call is made outside its block's scope: removing the block (compaction, a session
+	// switch, a fork) must retire what the call's presenter built, or every tool call of the process
+	// stays subscribed to the theme.
+	it("retires a card's presenter-built nodes when its block leaves the transcript", async () => {
+		const card = await run(fixture, "gone", "mystery_tool", {}, { content: [{ type: "text", text: "output" }] });
+		renderTranscript(fixture.ctx);
+		const body = [card.call?.view()?.body].flat().filter(isUiNode);
+		expect(body.length).toBeGreaterThan(0);
+		expect(body.some(node => node.disposed)).toBe(false);
+
+		fixture.ctx.shell.transcript.remove(card.block);
+		expect(body.every(node => node.disposed)).toBe(true);
 	});
 
 	it("keeps an all-running poll displaceable until sealed", async () => {

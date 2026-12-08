@@ -23,7 +23,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
-import { waitForRetry } from "../../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../../utils/retry-wait";
+import { applyFinalizeResult } from "../assistant-stream";
 import { decodeEventStream, type EventStreamMessage } from "../aws-eventstream";
 import { transformKiroRequest } from "./transform";
 
@@ -472,6 +473,12 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				} catch (error) {
 					transport.abort();
 					if (!shouldRetry(attempt, attemptNumber, error)) throw error;
+					notifyProviderRetry(options, model, {
+						attempt: attemptNumber,
+						maxAttempts: MAX_ATTEMPTS,
+						reason: error instanceof Error ? error.message : String(error),
+						delayMs: RETRY_DELAY_MS,
+					});
 					await waitForRetry(options.providerRetryWait, RETRY_DELAY_MS, options.signal);
 					continue;
 				} finally {
@@ -515,10 +522,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				signal: options.signal,
 			});
 			attempt.finalizeUsage(model);
-			attempt.output.stopReason = result.stopReason;
-			attempt.output.errorMessage = result.message;
-			attempt.output.errorStatus = result.status;
-			attempt.output.errorId = result.id;
+			applyFinalizeResult(attempt.output, result);
 			attempt.output.duration = performance.now() - startTime;
 			if (attempt.firstOutputTime !== undefined) attempt.output.ttft = attempt.firstOutputTime - startTime;
 			stream.push({ type: "error", reason: result.stopReason, error: attempt.output });

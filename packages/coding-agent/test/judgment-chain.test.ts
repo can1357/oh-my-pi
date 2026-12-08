@@ -187,9 +187,8 @@ function reply(model: Model<Api>, text: string): AssistantMessage {
 
 /** Prompted judges answer `text(model, context)` and report the attempt. */
 const mockChat = (text: (model: Model<Api>, context: Context) => string) =>
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context, options) => {
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context) => {
 		const response = reply(model, text(model, context));
-		options?.onAttempt?.(response);
 		return response;
 	});
 
@@ -965,6 +964,97 @@ describe("ChainJudge", () => {
 		expect(recordedHeaders).toEqual([["Bearer test-key", "router-1", "tenant-abc"]]);
 	});
 
+	describe("an unbilled Bifrost-routed answer", () => {
+		const ROUTED_JUDGE = {
+			...JEV_PREVIEW,
+			id: "judge",
+			provider: "bifrost",
+			baseUrl: "https://bifrost.example.test/typesafe",
+			cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} as Model<Api>;
+		const servedBy = (served: string, route?: { provider: string; model: string }) =>
+			mockFetch(() =>
+				Response.json(
+					{
+						model: served,
+						answers: { level: { type: "choice", choice: "high" } },
+						usage: { input_tokens: 1_000_000, output_tokens: 0 },
+					},
+					{
+						headers: route
+							? {
+									"x-bifrost-routing-info-requested-model": "judge",
+									"x-bifrost-routing-info-provider": route.provider,
+									"x-bifrost-routing-info-model": route.model,
+								}
+							: {},
+					},
+				),
+			);
+		const judgeRouted = async (options: Partial<JudgeDeps> = {}) => {
+			const onUsage = vi.fn();
+			const { judge } = setup([ROUTED_JUDGE], [ROUTED_JUDGE], { bifrost: "bifrost-key" });
+			const result = await judge({ onUsage, ...options }).judge(LEVEL_REQUEST);
+			expect(onUsage).toHaveBeenCalledWith(
+				expect.objectContaining({ usage: expect.objectContaining({ cost: result.usage.cost }) }),
+			);
+			return result;
+		};
+
+		it("is priced at the served model's catalog rates", async () => {
+			servedBy(ONLINE.id, { provider: ONLINE.provider, model: ONLINE.id });
+			const result = await judgeRouted();
+			expect(result.gatewayRoute).toEqual({ provider: ONLINE.provider, model: ONLINE.id });
+			expect(ONLINE.cost.input).not.toBe(ROUTED_JUDGE.cost.input);
+			expect(result.usage.cost.total).toBeCloseTo(ONLINE.cost.input);
+		});
+
+		it("is priced at the requested model's rates when the catalog does not price the served model", async () => {
+			servedBy("unlisted-model", { provider: "unlisted", model: "unlisted-model" });
+			const result = await judgeRouted();
+			expect(result.gatewayRoute).toEqual({ provider: "unlisted", model: "unlisted-model" });
+			expect(result.usage.cost.total).toBeCloseTo(ROUTED_JUDGE.cost.input);
+		});
+
+		it("is priced at the served model's declared free rates", async () => {
+			const free = {
+				...ONLINE,
+				provider: "bifrost",
+				id: "free/free-model",
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				pricingStatus: "free",
+			} as Model<Api>;
+			const find = ModelRegistry.prototype.find;
+			vi.spyOn(ModelRegistry.prototype, "find").mockImplementation(function (this: ModelRegistry, provider, id) {
+				return provider === free.provider && id === free.id ? free : find.call(this, provider, id);
+			});
+			servedBy("free-model", { provider: "free", model: "free-model" });
+			const result = await judgeRouted();
+			expect(result.gatewayRoute).toEqual({ provider: "free", model: "free-model" });
+			expect(result.usage.cost.total).toBe(0);
+		});
+
+		it("is priced at the requested model's rates when the gateway reports no route", async () => {
+			servedBy("judge");
+			const result = await judgeRouted();
+			expect(result.gatewayRoute).toBeUndefined();
+			expect(result.usage.cost.total).toBeCloseTo(ROUTED_JUDGE.cost.input);
+		});
+
+		it("is not cached", async () => {
+			using tempDir = TempDir.createSync("omp-judgment-cache-");
+			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
+			try {
+				const { spy } = servedBy(ONLINE.id, { provider: ONLINE.provider, model: ONLINE.id });
+				await judgeRouted({ cache });
+				await judgeRouted({ cache });
+				expect(spy).toHaveBeenCalledTimes(2);
+			} finally {
+				cache.close();
+			}
+		});
+	});
+
 	describe("judgment cache", () => {
 		const noul = (instructions: string): NoulQuestion => ({ type: "noul", instructions });
 		const openCache = (tempDir: TempDir) => {
@@ -973,7 +1063,7 @@ describe("ChainJudge", () => {
 		};
 
 		it("answers repeated questions from the cache and sends only the unanswered ones", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-cache-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			// $1000/M input tokens: 10 tokens per question bill $0.01 each.
@@ -1023,8 +1113,60 @@ describe("ChainJudge", () => {
 			expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM states").get()?.n).toBe(1);
 		});
 
+		it("keeps a __proto__ question id as an own answer through a cache miss and a cache hit", async () => {
+			using tempDir = TempDir.createSync("omp-judgment-proto-");
+			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
+			const { judge } = setup([JEV_PREVIEW]);
+			const sent: string[][] = [];
+			mockFetch((_url, body) => {
+				const ids = Object.keys(JSON.parse(body).questions as Record<string, NoulQuestion>);
+				sent.push(ids);
+				const answers = Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.4 }]));
+				return Response.json({ model: "jev-1.13.0", answers, usage: { input_tokens: 10 * ids.length } });
+			});
+			const chain = judge({ cache });
+			const state = { file: "a.ts", body: "x" };
+			const questions = JSON.parse(
+				'{"__proto__":{"type":"noul","instructions":"P?"},"normal":{"type":"noul","instructions":"N?"}}',
+			) as Record<string, NoulQuestion>;
+
+			const miss = await chain.judge({ state, questions });
+			const hit = await chain.judge({ state, questions });
+			cache.close();
+
+			expect(sent).toEqual([["__proto__", "normal"]]);
+			expect(Object.keys(miss.answers).sort()).toEqual(["__proto__", "normal"]);
+			expect(Object.keys(hit.answers).sort()).toEqual(["__proto__", "normal"]);
+		});
+
+		it("keeps a __proto__ question id as an own answer when the cache read throws", async () => {
+			using tempDir = TempDir.createSync("omp-judgment-proto-read-");
+			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
+			const cache = JudgmentCache.open(dbPath);
+			// Dropping the table makes the prepared lookup read fail inside lookup()'s try block.
+			using db = new Database(dbPath);
+			db.run("DROP TABLE oracle");
+			const { judge } = setup([JEV_PREVIEW]);
+			const sent: string[][] = [];
+			mockFetch((_url, body) => {
+				const ids = Object.keys(JSON.parse(body).questions as Record<string, NoulQuestion>);
+				sent.push(ids);
+				const answers = Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.4 }]));
+				return Response.json({ model: "jev-1.13.0", answers, usage: { input_tokens: 10 * ids.length } });
+			});
+			const questions = JSON.parse(
+				'{"__proto__":{"type":"noul","instructions":"P?"},"normal":{"type":"noul","instructions":"N?"}}',
+			) as Record<string, NoulQuestion>;
+
+			const result = await judge({ cache }).judge({ state: { file: "a.ts", body: "x" }, questions });
+			cache.close();
+
+			expect(sent).toEqual([["__proto__", "normal"]]);
+			expect(Object.keys(result.answers).sort()).toEqual(["__proto__", "normal"]);
+		});
+
 		it("journals a native judgment by reference: state id, headline answers, and cached count", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-journal-");
+			using tempDir = TempDir.createSync("omp-judgment-journal-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			const { judge } = setup([JEV_PREVIEW]);
@@ -1092,7 +1234,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("shares TypeSafe Jev image cache entries across ignored detail values", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-typesafe-image-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-typesafe-image-cache-");
 			using cache = openCache(tempDir);
 			const model = {
 				...JEV_PREVIEW,
@@ -1130,7 +1272,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("keys native answer caching by ordered image digests and detail without persisting payloads", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-image-cache-");
+			using tempDir = TempDir.createSync("omp-judgment-image-cache-");
 			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
 			const cache = JudgmentCache.open(dbPath);
 			const identity = (images: ImageContent[]) =>
@@ -1173,7 +1315,7 @@ describe("ChainJudge", () => {
 		});
 
 		it("rejects malformed image aliases before serving native cached answers", async () => {
-			using tempDir = TempDir.createSync("@omp-judgment-image-cache-validation-");
+			using tempDir = TempDir.createSync("omp-judgment-image-cache-validation-");
 			using cache = openCache(tempDir);
 			const { judge } = setup([OPENAI_DECISIONS]);
 			const request = { state: "same", questions: VISIBLE, images: [IMAGE_TWO] };
@@ -1198,10 +1340,9 @@ describe("ChainJudge", () => {
 	it("bills a chat-backed judgment once per completion attempt on the ledger and in telemetry", async () => {
 		const { judge } = setup([ONLINE]);
 		const replies = ["no idea", "level: high"];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context) => {
 			const response = reply(model, replies.shift() ?? "");
 			response.usage.cost = { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 };
-			options?.onAttempt?.(response);
 			return response;
 		});
 		const onUsage = vi.fn();

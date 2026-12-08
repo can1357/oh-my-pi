@@ -29,6 +29,15 @@ export declare class AudioPlayback {
   stop(): void
 }
 
+/** Reads the stdin console's input on a native thread until stopped. */
+export declare class ConsoleInputReader {
+  /**
+   * Stop reading. Input not yet read stays in the console for the next
+   * reader (another program after a handoff). Idempotent.
+   */
+  stop(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
   constructor(options?: DesktopSessionOptions | undefined | null)
@@ -843,6 +852,11 @@ export declare class RunTrace {
    * roundtrip.
    */
   present(options: ShellVizOptions): string
+  /**
+   * Render a finished run off the UI thread. Callers polling snapshots of a
+   * running command use `present` so a poll never waits behind this work.
+   */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** Persistent embedded bash engine shell session. */
@@ -913,12 +927,37 @@ export declare class Shell {
 }
 
 /**
+ * A run's deadline the host can suspend while the run waits on the user.
+ *
+ * Paused time (a tool command waiting on a verdict) does not count, and a
+ * resume continues with the time that was left. Pass it as
+ * [`ShellRunOptions::deadline`]; pauses nest.
+ */
+export declare class ShellDeadline {
+  /** A deadline `timeout_ms` from now. */
+  constructor(timeoutMs: number)
+  /** Stop the clock until the matching `resume()`. */
+  pause(): void
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
+  resume(): void
+  /** Milliseconds left before the deadline elapses; `null` while paused. */
+  remainingMs(): number | null
+}
+
+/**
  * Persisted native visualization, restored once rather than reparsed on each
  * frame.
  */
 export declare class ShellVisualization {
   constructor(snapshot: string)
+  /** Decode a persisted trace without blocking the UI thread. */
+  static restore(snapshot: string): Promise<ShellVisualization>
   present(options: ShellVizOptions): string
+  /** Reduce and render the stored trace off the UI thread. */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** One word-completion engine running on its own thread. */
@@ -968,39 +1007,52 @@ export declare class TextPredictor {
   persist(): Promise<void>
 }
 
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
 /**
- * Dedicated, cancellable terminal writer.
- *
- * The destination must be a TTY (reopened independently when possible, else
- * duplicated) on unix or a console on Windows; pipes and files are
- * deliberately rejected.
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
+ * as `ShellFilesystem.onFileChange` reports a command's changes. Only small
+ * non-ignored host text files inside a destination Git worktree qualify;
+ * new and unindexed files are eligible.
  */
-export declare class TtyWriter {
+export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string, privacy?: FileChangePrivacy | undefined | null): TouchSession
+  /** Snapshot a path before a host-side write, without registering a route. */
+  static snapshot(path: string, privacy?: FileChangePrivacy | undefined | null): Promise<TouchSession>
   /**
-   * Start a writer on its own handle to the terminal. onDrain runs when the
-   * pending bound crosses from above drainThreshold to at/below it, and on
-   * fatal writes even below the threshold. It does not retain the event loop.
+   * Snapshot one write independently, sharing this cell's destination
+   * worktree and privacy policy without draining its pending changes.
    */
-  constructor(fd: number, drainThreshold: number, onDrain: () => void)
+  beforeWrite(path: string): Promise<TouchSession>
   /**
-   * Copy UTF-16 into pooled storage without UTF-8 sizing or transcoding on
-   * JS's thread. Returns a conservative pending UTF-8 byte upper bound.
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
    */
-  write(data: string): number
-  /** Conservative UTF-8 bytes not yet written (tightened by the worker). */
-  pending(): number
-  /** True after a terminal write failed; all pending output is dropped. */
-  get dead(): boolean
-  /** Wait for queued output until the deadline. False on timeout or failure. */
-  flushSync(timeoutMs: number): boolean
-  /**
-   * Drain until the deadline, then cancel and join. Nothing is written after
-   * return, except one chunk whose write could not be aborted (a Windows
-   * console refusing to, a blocking duplicate on unix). Already
-   * queued JS callbacks may still run; callers must ignore callbacks from a
-   * stopped writer.
-   */
-  stop(flushTimeoutMs: number): void
+  flush(): Promise<Array<ShellFileChange>>
+  /** Unregisters the route and returns tracked changes since the last flush. */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /** In-process Git repository handle. */
@@ -1744,6 +1796,45 @@ export interface CaptureRegion {
   height: number
 }
 
+/**
+ * Chrome's device id for preference authenticators
+ * (`services/preferences/tracked/device_id_*.cc`).
+ *
+ * The `IOPlatformUUID` on macOS, the machine SID on Windows; empty on Linux,
+ * where Chrome has none, and when the lookup fails, as in Chrome.
+ */
+export declare function chromiumDeviceId(): string
+
+/**
+ * Asks every running instance of the browser at `executable` to quit the way
+ * its own Exit does; returns how many instances it reached.
+ *
+ * Instances are its processes without `--type=`. Exiting saves every window
+ * for session restore first, and "Leave site?" prompts can still hold the
+ * browser open. Windows gets Chrome's `IDC_EXIT` command: `WM_CLOSE` would
+ * close windows one by one as the user would, dropping all but the last from
+ * the session. macOS gets a quit Apple event, Linux SIGTERM.
+ */
+export declare function chromiumExit(executable: string, binaryName: string): number
+
+/** A running process of a Chromium browser. */
+export interface ChromiumProcess {
+  pid: number
+  /** Full command line; empty when unreadable. */
+  command: string
+}
+
+/**
+ * The caller's processes of the browser installed at `executable`, with
+ * their command lines; `binary_name` names the browser's own image (Linux).
+ *
+ * Windows matches processes in the caller's session whose image is
+ * `executable` (compared case-insensitively), macOS those whose image lies in
+ * its app bundle (helpers included), Linux those whose image is the browser
+ * rather than its launcher, and those whose command line names `executable`.
+ */
+export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
+
 /** Clipboard image payload encoded as PNG bytes. */
 export interface ClipboardImage {
   /** PNG-encoded image bytes. */
@@ -1761,6 +1852,19 @@ export interface ClipboardImage {
  * the host calls this from its exit handler.
  */
 export declare function closeDesktopEventTaps(): void
+
+/**
+ * One batch of console input: the text typed or pasted, and the window size
+ * when the batch resized the console.
+ */
+export interface ConsoleInputChunk {
+  /** Characters the batch typed, in order; empty for a resize alone. */
+  text: string
+  /** The console window's new column count; absent unless it resized. */
+  columns?: number
+  /** The console window's new row count; absent unless it resized. */
+  rows?: number
+}
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -1855,7 +1959,11 @@ export interface DesktopCapabilities {
   capturePermission: string
   inputPermission: string
   axPermission: string
-  displayCount: number
+  /**
+   * Displays capture and coordinate input can use; absent while the backend
+   * cannot tell yet: Wayland learns its monitor from the first capture.
+   */
+  displayCount?: number
   /**
    * The session is locked, or on Windows disconnected or on a secure
    * desktop. Linux reports `false`.
@@ -1941,6 +2049,13 @@ export interface DesktopDragResult {
    * [`DesktopFocusReturn`].
    */
   focusReturn?: DesktopFocusReturn
+  /**
+   * What the drag found about its outcome that it does not show by itself:
+   * on macOS, the value a web slider with no thumb position reads after the
+   * drag or after a press on its track at the path's end, and the
+   * straight-line value under the path's end when the two differ.
+   */
+  note?: string
 }
 
 /**
@@ -2306,6 +2421,12 @@ export declare function editAutoGeneratedMessage(absolutePath: string, displayPa
 /** Tool description markdown for `mode`. */
 export declare function editDescription(mode: string): string
 
+/**
+ * Render a numbered diff on the blocking pool, or `null` if it exceeds the
+ * line edit budget.
+ */
+export declare function editDiffPreview(oldText: string, newText: string, path: string, maxEdits: number): Promise<EditDiffResult | null>
+
 /** Numbered unified diff plus the first changed line. */
 export interface EditDiffResult {
   diff: string
@@ -2615,6 +2736,19 @@ export interface ExtractSegmentsResult {
   after: string
   /** Visible width of the `after` segment. */
   afterWidth: number
+}
+
+/**
+ * Host storage excluded from automatic shell and eval snapshots, including
+ * relocated session files.
+ */
+export interface FileChangePrivacy {
+  /** Private state directories, except for strictly nested work roots. */
+  stateRoots: Array<string>
+  /** Managed work directories which may live inside private state or a cache. */
+  workRoots: Array<string>
+  /** Always private, including descendants. Overrides a work root. */
+  privatePaths: Array<string>
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */
@@ -2954,6 +3088,13 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
+ * Whether the embedded shell traces external writes through Linux
+ * `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
+ * hook injection for bash runs.
+ */
+export declare function hasSeccompTracking(): boolean
+
+/**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
  *
@@ -3097,6 +3238,9 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/** Shared credential basename policy for host change tracking and jfind. */
+export declare function isCredentialFileName(name: string): boolean
 
 /** Kind enum of the backend selected by default for this build target. */
 export declare function isoBackend(): IsoBackendKind
@@ -3633,6 +3777,12 @@ export interface OpenedApplication {
   running: boolean
   pid?: number
   window?: DesktopWindow
+  /**
+   * On macOS, the application that was in front when an open without
+   * `activate` or `reveal` started, when the opened application is in
+   * front instead once the open returns; absent otherwise.
+   */
+  inFrontOf?: Application
 }
 
 /** Check syntax through the shared parse cache without constructing a summary. */
@@ -4242,10 +4392,13 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
@@ -4431,12 +4584,16 @@ export interface ShellFilesystem {
    * injected filesystem and receives every path, host paths included.
    */
   nativeLocalPaths?: boolean
+  /** Host-private files and state directories excluded from change reports. */
+  changePrivacy?: FileChangePrivacy
   /**
    * Called for each host text file a command changed itself: a builtin's
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-   * target of a redirection, once the command is done with it. Only files
-   * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each; what a spawned program writes on its own is not.
+   * target of a redirection, once the command is done with it. Eligible
+   * non-ignored host text files in Git worktrees are reported, at most
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**
@@ -4785,6 +4942,11 @@ export interface ShellRunOptions {
   env?: Record<string, string>
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
+  /**
+   * A deadline the host may pause while the run waits on the user; used in
+   * place of `timeout_ms` when given.
+   */
+  deadline?: ShellDeadline
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
@@ -4841,6 +5003,13 @@ export interface ShellRunResult {
    * with it off.
    */
   errexit: boolean
+  /**
+   * The output callback stopped receiving output before the command's
+   * output ended: a forward stalled past the per-chunk deadline or the
+   * callback failed, and later output was discarded so the child could not
+   * wedge. The exit status is still the command's own.
+   */
+  outputIncomplete: boolean
 }
 
 /** The application's speech synthesizer, injected into a shell run. */
@@ -4929,6 +5098,8 @@ export interface ShellVizOptions {
   speed: number
   selectedNode?: string
   expandedNodes: Array<string>
+  /** The caller supplies live output separately. */
+  omitOutput?: boolean
   /**
    * The script is a command still streaming in, not yet run: its
    * unfinished end is drawn as it will most likely continue.
@@ -5026,6 +5197,16 @@ export interface SpellingRange {
   /** UTF-16 length of the misspelled span. */
   length: number
 }
+
+/**
+ * Start reading the stdin console's input in batches, `callback` hearing each.
+ *
+ * Call after `enableConsoleVtInput`: without VT input the console reports
+ * keys without the sequences a terminal sends. `null` when stdin is not a
+ * console, and always off Windows; stop the reader before anything else reads
+ * stdin.
+ */
+export declare function startConsoleInputReader(callback: (err: null | Error, chunk: ConsoleInputChunk) => void): ConsoleInputReader | null
 
 /**
  * Unified-diff hunks with jsdiff
@@ -5553,7 +5734,18 @@ export declare function vcsDiscoverForDisplay(dir: string): VcsRepo | null
 export declare function vcsGitClone(url: string, target: string, options: VcsCloneOptions, signal?: unknown | undefined | null): Promise<void>
 
 /** Discover the Git checkout containing a directory. */
-export declare function vcsGitDiscover(dir: string): VcsGitRepo | null
+export declare function vcsGitDiscover(dir: string, options?: VcsGitDiscoverOptions | undefined | null): VcsGitRepo | null
+
+/** Git discovery options. */
+export interface VcsGitDiscoverOptions {
+  /**
+   * Stop at a git directory (a bare repository, or a `.git` directory) the
+   * walk reaches, as git does, instead of climbing to an enclosing checkout.
+   * The repository found that way has no work tree: use it only for
+   * operations that need none, such as `worktreeAdd`.
+   */
+  gitDirs?: boolean
+}
 
 /** Discover Git metadata without opening the repository. */
 export declare function vcsGitRepoInfo(dir: string): VcsGitRepoInfo | null

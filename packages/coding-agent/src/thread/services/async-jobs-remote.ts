@@ -220,6 +220,7 @@ export class RemoteAsyncJobManager
 		acknowledgeDeliveries: "callSync",
 		consumeJobResults: "callSync",
 		isJobResultConsumed: "callSync",
+		transferJobs: "callSync",
 		evictCompletedJobs: "callSync",
 		getEvictedJob: "callSync",
 		getEvictedJobs: "callSync",
@@ -283,6 +284,7 @@ export class RemoteAsyncJobManager
 		};
 		const wireOptions: WireRegisterOptions = {
 			id: options?.id,
+			slug: options?.slug,
 			ownerId: options?.ownerId,
 			agentId: options?.agentId,
 			onProgress: options?.onProgress,

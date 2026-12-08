@@ -1,10 +1,20 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	createRoot,
+	effect,
+	type JSXNode,
+	onCleanup,
+	type Signal,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -16,6 +26,7 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionAskDialogResultItem,
 	ExtensionCommandContextActions,
+	ExtensionComposerVimState,
 	ExtensionContextActions,
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
@@ -36,7 +47,9 @@ import { extensionLinkClicksAvailable } from "../../extensibility/extensions/lin
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
@@ -47,8 +60,8 @@ import {
 	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
+	type HtmlFormResult,
 	type HtmlFormValue,
-	type OptionNote,
 	textValue,
 } from "../../tools/html-form/data";
 import {
@@ -151,10 +164,6 @@ function focusKind(...kinds: string[]): OverlayOptions {
 	};
 }
 
-function withNotes(data: HtmlFormData, notes: OptionNote[]): ExtensionFormDialogResult {
-	return { data, ...(notes.length ? { notes } : {}) };
-}
-
 /**
  * The clock an ask's countdown reads, ticking while one runs (`timeout` set). Call inside the ask's view: its
  * cleanup stops the ticks.
@@ -168,21 +177,17 @@ function askClock(timeout: number | undefined): () => number {
 	return now;
 }
 
-/** What a form held beyond its defaults (changed values, saved notes); undefined when nothing was given. */
-function givenFormAnswers(
-	form: HtmlForm,
-	current: HtmlFormData,
-	notes: OptionNote[],
-): ExtensionFormDialogResult | undefined {
+/** What a form held beyond its defaults (changed values, saved notes, pasted images); undefined when nothing was given. */
+function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormDialogResult | undefined {
 	const defaults = defaultFormData(form);
 	const data: HtmlFormData = {};
-	let changed = notes.length > 0;
-	for (const name in current) {
-		if (Bun.deepEquals(current[name], defaults[name])) continue;
-		data[name] = current[name]!;
+	let changed = (given.notes?.length ?? 0) > 0 || (given.images?.size ?? 0) > 0;
+	for (const name in given.data) {
+		if (Bun.deepEquals(given.data[name], defaults[name])) continue;
+		data[name] = given.data[name]!;
 		changed = true;
 	}
-	return changed ? withNotes(data, notes) : undefined;
+	return changed ? { ...given, data } : undefined;
 }
 
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
@@ -291,6 +296,35 @@ export class ExtensionUiController {
 					if (id === undefined) this.ctx.syncComposerShape();
 					else this.ctx.composer.setShape(id, paddingX);
 				},
+				vimState: () => this.#vimState(),
+				onVimChange: listener => {
+					const dispose = createRoot(disposeRoot => {
+						let initial = true;
+						effect(() => {
+							const state = this.#vimState();
+							if (initial) {
+								initial = false;
+								return;
+							}
+							// A throwing extension listener must never abort the keystroke that changed the state.
+							untrack(() => {
+								try {
+									listener(state);
+								} catch (error) {
+									logger.warn("Extension Vim listener failed", { error: String(error) });
+								}
+							});
+						});
+						return disposeRoot;
+					});
+					// Torn down with the extension input listeners (session switch, shutdown), or by the caller.
+					const unsubscribe = (): void => {
+						this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+						dispose();
+					};
+					this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
+					return unsubscribe;
+				},
 			},
 			get theme() {
 				return extensionTheme(currentTheme());
@@ -377,6 +411,9 @@ export class ExtensionUiController {
 			getContextUsage: () => session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
@@ -628,6 +665,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
@@ -809,6 +847,16 @@ export class ExtensionUiController {
 		this.ctx.shell.focus(this.ctx.composer.field);
 	}
 
+	/** The composer's Vim state (reactive: reads its signals). */
+	#vimState(): ExtensionComposerVimState {
+		const composer = this.ctx.composer;
+		return {
+			mode: composer.vimMode(),
+			pending: composer.vimPendingText(),
+			selectedLines: composer.vimSelectedLines(),
+		};
+	}
+
 	#composerFocused(): boolean {
 		return this.ctx.shell.focused() === this.ctx.composer.field;
 	}
@@ -890,12 +938,12 @@ export class ExtensionUiController {
 			const model = new HtmlFormModel(
 				form,
 				{
-					onSubmit: (data, notes) => settle(withNotes(data, notes)),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
-					onTimeout: (data, notes) => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ ...withNotes(data, notes), timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -933,18 +981,19 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
-			// Option notes take pasted images while one is being written.
+			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
 			const askNode = this.#ask.peek()?.node;
-			const stopNotePaste =
+			const stopImagePaste =
 				dialogOptions.acceptImages && askNode
 					? createRoot(dispose => {
+							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+								node: askNode,
+								attachImage: (image, dims) => void model.attachImage(image, dims),
+								setText: text => void model.setBoxText(text),
+							};
+							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
-								if (model.note())
-									this.ctx.promptPasteTarget = {
-										node: askNode,
-										attachImage: (image, dims) => void model.attachNoteImage(image, dims),
-										setText: text => void model.setNoteText(text),
-									};
+								if (takesImages()) this.ctx.promptPasteTarget = target;
 								else this.#releasePromptPasteTarget(askNode);
 							});
 							return () => {
@@ -954,10 +1003,10 @@ export class ExtensionUiController {
 						})
 					: undefined;
 			return () => {
-				stopNotePaste?.();
+				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), model.notes());
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1009,7 +1058,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
+					const given = givenFormAnswers(form, { data: model.data() });
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1390,7 +1439,7 @@ export class ExtensionUiController {
 					host,
 					{
 						kind: "editor",
-						title: boundPromptTitle("Custom answer: ", displayQuestion),
+						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
 					},
 					signal,
 				);

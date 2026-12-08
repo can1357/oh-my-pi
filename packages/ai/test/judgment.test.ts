@@ -100,6 +100,12 @@ const luna = model("gpt-6-luna-decisions", "openai-decisions", "openai", "https:
 const clefUrl = "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run";
 const clef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl, TEXT_ONLY);
 const visionClef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl);
+const proxiedClef = model(
+	"@cf/cloudflare/clef",
+	"workers-ai-systemone",
+	"opencode-cf",
+	"https://clef-proxy.example/workers-ai/run",
+);
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
 
@@ -303,6 +309,15 @@ describe("TextJudge", () => {
 			level: { type: "choice", choice: "high", probabilities: { low: 0, high: 1 }, confidence: 1 },
 			sev: { type: "score", score: 1, probabilities: { "0": 0, "1": 1 }, confidence: 1 },
 		});
+	});
+
+	it("keeps a __proto__ question id as an own answer in the text judge", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { answers } = await new TextJudge(backend("__proto__: yes\nnormal: no")).judge({ state: "s", questions });
+		expect(Object.keys(answers).sort()).toEqual(["__proto__", "normal"]);
+		expect(Reflect.get(answers, "__proto__")).toEqual({ type: "noul", noul: 1 });
 	});
 
 	it("retries one malformed chat answer with the format-correction prompt", async () => {
@@ -630,6 +645,92 @@ describe("NativeJudge", () => {
 		expect(partial.cost.total).toBeCloseTo((5 * rates.input) / 1_000_000);
 	});
 
+	describe("Bifrost routing headers", () => {
+		const routedBy = (model: string, headers: Record<string, string>) =>
+			native({
+				model,
+				fetch: async () =>
+					Response.json(
+						{ model: "claude-sonnet-4-6", answers: { urgent: { type: "noul", noul: 0.92 } } },
+						{ headers },
+					),
+			}).judge(request);
+
+		it("records the model Bifrost reports serving in place of the sent selector", async () => {
+			const bare = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(bare.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+
+			const qualified = await routedBy("openai/judge", {
+				"x-bifrost-routing-info-requested-provider": "openai",
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(qualified.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+		});
+
+		it("reports no route for another request's headers, a same-model route, or no headers", async () => {
+			const foreign = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "other-judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			const resolvedOnly = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "judge",
+			});
+			const direct = await routedBy("judge", {});
+			for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
+		});
+
+		it("prices each chunk of a split judgment at its own route before summing", async () => {
+			const routed = { provider: "anthropic", model: "claude-sonnet-4-6" };
+			const judge = native({
+				model: "judge",
+				maxQuestions: 1,
+				fetch: async (_url, init) => {
+					const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
+					return Response.json(
+						{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
+						{
+							headers:
+								id === "a"
+									? {
+											"x-bifrost-routing-info-requested-model": "judge",
+											"x-bifrost-routing-info-provider": routed.provider,
+											"x-bifrost-routing-info-model": routed.model,
+										}
+									: {},
+						},
+					);
+				},
+			});
+			const priced: (typeof routed | undefined)[] = [];
+			const result = await judge.judge(
+				{
+					state: "s",
+					questions: { a: { type: "noul", instructions: "A?" }, b: { type: "noul", instructions: "B?" } },
+				},
+				{
+					priceUsage: (usage, route) => {
+						priced.push(route);
+						usage.cost.total = route ? 10 : 1;
+					},
+				},
+			);
+			expect(priced).toHaveLength(2);
+			expect(priced).toContainEqual(routed);
+			expect(priced).toContainEqual(undefined);
+			expect(result.usage.cost.total).toBe(11);
+			expect(result.gatewayRoute).toEqual(routed);
+		});
+	});
+
 	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
 		const details = ["auto", "low", "high", "original"] as const;
 		const images = details.map(detail => ({ type: "image" as const, data: JEV_PNG, mimeType: "image/png", detail }));
@@ -810,6 +911,19 @@ describe("NativeJudge", () => {
 			native({ maxQuestions: 8, fetch }).judge({ state: "s", questions: manyQuestions(20) }),
 		).rejects.toBeInstanceOf(JudgmentApiError);
 		expect(aborted).toBe(2);
+	});
+
+	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { fetch } = recorder(body =>
+			answered(Object.fromEntries(Object.keys(body.questions).map(id => [id, { type: "noul", noul: 0.5 }]))),
+		);
+		const whole = await native({ fetch }).judge({ state: "s", questions });
+		expect(Object.keys(whole.answers).sort()).toEqual(["__proto__", "normal"]);
+		const split = await native({ maxQuestions: 1, fetch }).judge({ state: "s", questions });
+		expect(Object.keys(split.answers).sort()).toEqual(["__proto__", "normal"]);
 	});
 
 	it("keeps at most four chunks of one split judgment in flight", async () => {
@@ -1168,6 +1282,19 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const judge = createNativeJudge(proxiedClef, { apiKey: "proxy-token", fetch });
+		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
+			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
+			expect(sent[0].url).toBe("https://clef-proxy.example/workers-ai/run/@cf/cloudflare/clef");
+			expect(sent[0].headers.get("authorization")).toBe("Bearer proxy-token");
+			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
+			expect(result.answers.urgent.noul).toBe(0.98);
+			expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+		});
 	});
 
 	it("describes the media data URLs Drex rejects in state, instructions and criteria, keeping other text verbatim", async () => {

@@ -72,7 +72,7 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 
 /** Route each completion by the state text embedded in the prompt; gated states block until released. */
 function mockJudge(answers: Record<string, string | Promise<string>>): void {
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 		const { prompt } = userPrompt(context);
 		let text = "tests: no";
 		for (const state in answers) {
@@ -82,7 +82,6 @@ function mockJudge(answers: Record<string, string | Promise<string>>): void {
 			}
 		}
 		const message = assistant({ text, cost: REPLY_COST });
-		options?.onAttempt?.(message);
 		return message;
 	});
 }
@@ -190,7 +189,7 @@ describe("judge_batch bridge", () => {
 	});
 
 	it("routes per-item images and keeps malformed images as per-item failures", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-batch-bad-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-batch-bad-image-");
 		const brokenPath = tempDir.join("broken.png");
 		await Bun.write(brokenPath, "not an image");
 		const { prompts, spy } = captureCompletions("tests: yes");
@@ -346,7 +345,7 @@ describe("judge_batch bridge", () => {
 
 describe("judgeBatch() JS runtime", () => {
 	it("routes mapped images and settles malformed attachments per item through the actual bridge", async () => {
-		const tempDir = TempDir.createSync("@omp-eval-judge-batch-js-");
+		const tempDir = TempDir.createSync("omp-eval-judge-batch-js-");
 		try {
 			const { prompts, spy } = captureCompletions("tests: yes");
 			const { session } = makeSession({ vision: true, jobs: false, cwd: tempDir.path() });
@@ -450,6 +449,7 @@ vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 		provider: "p",
 		model: "smol",
 		stopReason: "stop",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		content: [{ type: "text", text: prompt.includes("tests") || prompt.includes("image-") ? "tests: yes" : "tests: no" }],
 	};
 });
@@ -487,7 +487,7 @@ process.exit(0);
 
 describe("judge_batch() Python prelude", () => {
 	it("drains across cells and re-attaches by id", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-batch-py-");
+		using tempDir = TempDir.createSync("omp-eval-judge-batch-py-");
 		const result = await runPythonJudgeBatchInSubprocess(tempDir);
 		expect(result.exitCode).toBe(0);
 		const lines = result.output.trim().split("\n");

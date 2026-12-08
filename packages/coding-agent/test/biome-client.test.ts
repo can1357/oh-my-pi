@@ -27,7 +27,7 @@ let tmp: TempDir;
 let dir: string;
 
 beforeEach(() => {
-	tmp = TempDir.createSync("@omp-biome-client-test-");
+	tmp = TempDir.createSync("omp-biome-client-test-");
 	dir = fs.realpathSync(tmp.path());
 });
 afterEach(() => tmp.remove());

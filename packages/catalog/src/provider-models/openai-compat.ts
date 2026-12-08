@@ -31,9 +31,11 @@ import { bareModelId } from "../identity/id";
 import { resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
+import { datedCost } from "../pricing";
 import {
 	KIND_API_KINDS,
 	MODEL_KINDS,
+	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
 	type Model,
@@ -2082,8 +2084,14 @@ export function mistralModelManagerOptions(config?: ProviderConfig): ModelManage
 		},
 	});
 }
-const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/zen";
+/** OpenCode Console (formerly Zen) pay-as-you-go gateway; the legacy `/zen` path is superseded. */
+const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/inference";
 const OPENCODE_ZEN_GOOGLE_BASE_URL = "https://opencode.ai/inference/google/v1beta";
+
+/** Console's System One endpoint under an OpenCode base path (`/inference` → `/inference/systemone`). */
+function openCodeSystemOneBaseUrl(basePath: string): string {
+	return `${basePath}/systemone`;
+}
 
 function withoutV1Suffix(url: string): string {
 	return url.endsWith("/v1") ? url.slice(0, -3) : url;
@@ -2187,7 +2195,7 @@ function openCodeModelManagerOptions(
 								...defaults,
 								name,
 								api: "typesafe",
-								baseUrl: basePath,
+								baseUrl: openCodeSystemOneBaseUrl(basePath),
 								kind: "judge",
 								reasoning: false,
 								supportsTools: false,
@@ -2224,8 +2232,9 @@ function openCodeModelManagerOptions(
 				});
 				if (!discovered) return null;
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
+				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
 				const seeds = seedModels(providerId).map(seed =>
-					seed.baseUrl === defaultBasePath ? { ...seed, baseUrl: basePath } : seed,
+					seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
 				);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
@@ -2383,9 +2392,11 @@ export function fetchOpenRouterChatModels(
 				},
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
-				...(!params.includes("tool_choice") && {
-					compat: { ...baseModel.compat, supportsToolChoice: false },
-				}),
+				compat: {
+					...baseModel.compat,
+					...(!params.includes("tool_choice") && { supportsToolChoice: false }),
+					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
+				},
 			};
 		},
 		fetch: options.fetch,
@@ -3386,10 +3397,11 @@ function parseWireEfforts(value: unknown): Effort[] {
 		: [];
 }
 
-/** ai& rows carry capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
+/** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
 function mapAiandModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
 ): ModelSpec<"openai-completions"> {
 	const capabilities: unknown[] = Array.isArray(entry.capabilities) ? entry.capabilities : [];
 	const reasoning = Array.isArray(entry.capabilities) ? capabilities.includes("reasoning") : defaults.reasoning;
@@ -3408,7 +3420,8 @@ function mapAiandModel(
 	const usd = typeof entry.currency !== "string" || entry.currency === "usd";
 	return {
 		...defaults,
-		name: description ?? toModelName(entry.name, defaults.name),
+		name: toModelName(entry.name, reference?.name ?? defaults.name),
+		...(description && { description }),
 		reasoning,
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
 		cost: {
@@ -3961,20 +3974,23 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
 		: undefined;
 	const supportsTools = reportedFunctionCalling ?? reportedToolParams ?? reference?.supportsTools;
-	// Only provider-independent effort hints come from the reference: it resolves against the global
-	// catalog, so a colliding proxy alias must not inherit another provider's transport compat (#9938).
+	// Only effort hints come from the reference: it resolves against the global catalog, so a
+	// colliding proxy alias must not inherit another provider's transport compat (#9938). The effort
+	// map travels with the inherited ladder; whether `reasoning_effort` is sent at all is a host
+	// contract, so only a same-provider reference lends that.
 	const referenceCompat = reference?.compat as OpenAICompat | undefined;
+	const sameProviderCompat = reference?.provider === options.provider ? referenceCompat : undefined;
 	const compat: OpenAICompat = {
 		supportsStore: false,
 		supportsDeveloperRole: false,
 		...(supportedOpenAIParams !== undefined
 			? { supportsReasoningEffort: supportedOpenAIParams.includes("reasoning_effort") }
-			: referenceCompat?.supportsReasoningEffort !== undefined
-				? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+			: sameProviderCompat?.supportsReasoningEffort !== undefined
+				? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 				: {}),
 		...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-		...(referenceCompat?.omitReasoningEffort !== undefined
-			? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+		...(sameProviderCompat?.omitReasoningEffort !== undefined
+			? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 			: {}),
 		// The deployment's own vision declaration outranks id-keyed text-only class guards (#11982).
 		...(supportsVision === true ? { stripImageInput: false } : {}),
@@ -4506,28 +4522,86 @@ function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
 	return typeof type !== "string" || type === "chat";
 }
 
+/** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
+function roundCopilotCost(value: number): number {
+	return Math.round(value * 1e9) / 1e9 || 0;
+}
+
+/** Convert a Copilot `token_prices` figure (cents per `batch_size` tokens, default 1M) to USD per 1M tokens. */
+function copilotPriceToPerMillion(price: number, batchSize: number | undefined): number {
+	const raw =
+		batchSize === undefined || batchSize === 1_000_000 ? price / 100 : (price * 1_000_000) / (batchSize * 100);
+	return roundCopilotCost(raw);
+}
+
 /**
- * Price a Copilot tier (hundredths of a dollar per 1M tokens). Omitted cache legs are unknown, not free:
- * they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
+ * Price a Copilot tier (hundredths of a dollar per `batch_size` tokens, default 1M).
+ * `batch_size <= 0` marks an unpriced sentinel row (e.g. `gpt-5.4-nano`, legacy `gpt-4o`) and
+ * returns `undefined` so the bundled/reference price survives. Omitted cache legs are unknown,
+ * not free: they carry over from `inherited`, scaled by the input-price ratio under `tier-cache-follows-input`.
  */
 function copilotTierCost(
 	tier: unknown,
 	inherited: ModelSpec<Api>["cost"],
 	scaleCacheWithInput: boolean,
-): ModelSpec<Api>["cost"] | undefined {
+	batchSize: number | undefined,
+): TokenCost | undefined {
+	if (batchSize !== undefined && batchSize <= 0) return undefined;
 	if (!isRecord(tier)) return undefined;
 	const inputPrice = toNumber(tier.input_price);
 	const outputPrice = toNumber(tier.output_price);
-	const cachePrice = toNumber(tier.cache_price);
+	const cacheReadPrice = toNumber(tier.cache_read_price) ?? toNumber(tier.cache_price);
+	const cacheWritePrice = toNumber(tier.cache_write_price);
 	if (inputPrice === undefined || outputPrice === undefined) return undefined;
-	const input = inputPrice / 100;
+	const input = copilotPriceToPerMillion(inputPrice, batchSize);
 	const ratio = scaleCacheWithInput && inherited.input > 0 ? input / inherited.input : 1;
 	return {
 		input,
-		output: outputPrice / 100,
-		cacheRead: cachePrice !== undefined ? cachePrice / 100 : inherited.cacheRead * ratio,
-		cacheWrite: inherited.cacheWrite * ratio,
+		output: copilotPriceToPerMillion(outputPrice, batchSize),
+		cacheRead:
+			cacheReadPrice !== undefined
+				? copilotPriceToPerMillion(cacheReadPrice, batchSize)
+				: roundCopilotCost(inherited.cacheRead * ratio),
+		cacheWrite:
+			cacheWritePrice !== undefined
+				? copilotPriceToPerMillion(cacheWritePrice, batchSize)
+				: roundCopilotCost(inherited.cacheWrite * ratio),
 	};
+}
+
+/**
+ * Wrap a Copilot list-price card with its `billing.promo` discount and expiry timestamp so
+ * active sessions bill the promo rate now and automatically revert to list price after `ends_at`.
+ */
+function applyCopilotPromo(cost: TokenCost, promo: unknown): ModelSpec<Api>["cost"] {
+	if (!isRecord(promo)) return cost;
+	const discountPercent = toNumber(promo.discount_percent);
+	if (discountPercent === undefined || discountPercent <= 0 || discountPercent > 100) return cost;
+	const endsAt = typeof promo.ends_at === "string" ? Date.parse(promo.ends_at) : Number.NaN;
+	if (!Number.isFinite(endsAt)) return cost;
+	const factor = (100 - discountPercent) / 100;
+	const discounted: TokenCost = {
+		input: roundCopilotCost(cost.input * factor),
+		output: roundCopilotCost(cost.output * factor),
+		cacheRead: roundCopilotCost(cost.cacheRead * factor),
+		cacheWrite: roundCopilotCost(cost.cacheWrite * factor),
+	};
+	return datedCost(discounted, [{ effectiveFrom: endsAt, ...cost }]);
+}
+
+/** Preferred request API advertised by Copilot's `supported_endpoints` array, if present. */
+function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (!endpoints || endpoints.length === 0) return undefined;
+	const supported = new Set(endpoints.filter((ep): ep is string => typeof ep === "string"));
+	if (supported.has("/v1/messages")) return "anthropic-messages";
+	if (supported.has("/responses")) return "openai-responses";
+	if (supported.has("/chat/completions")) return "openai-completions";
+	return undefined;
+}
+
+function copilotLongContextLabel(tokens: number): string {
+	return tokens >= 1_000_000 ? `${Math.floor(tokens / 1_000_000)}M` : `${Math.round(tokens / 1_000)}K`;
 }
 
 /**
@@ -4539,6 +4613,7 @@ function createCopilotLongContextVariant(
 	fullContextWindow: number | null,
 	maxTokens: number | null,
 	longContext: unknown,
+	batchSize: number | undefined,
 ): ModelSpec<Api> | undefined {
 	const longContextMax = copilotTierContextMax(longContext);
 	if (longContextMax === undefined || longContextMax <= 0 || fullContextWindow === null || maxTokens === null) {
@@ -4550,7 +4625,7 @@ function createCopilotLongContextVariant(
 		...base,
 		id: `${base.id}-1m`,
 		requestModelId: base.id,
-		name: `${base.name} (1M)`,
+		name: `${base.name} (${copilotLongContextLabel(variantWindow)})`,
 		contextWindow: variantWindow,
 		contextPromotionTarget: undefined,
 	};
@@ -4566,7 +4641,7 @@ function createCopilotLongContextVariant(
 		});
 		return undefined;
 	}
-	const longCost = copilotTierCost(longContext, base.cost, scaleCache);
+	const longCost = copilotTierCost(longContext, base.cost, scaleCache, batchSize);
 	if (longCost) variant.cost = longCost;
 	return variant;
 }
@@ -4581,6 +4656,7 @@ function mapCopilotModel(
 	variants: ModelSpec<Api>[],
 ): ModelSpec<Api> {
 	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
 	const maxPromptTokens = toNumber(limits.max_prompt_tokens);
 	// The total window wins; max_prompt_tokens is only Copilot's prompt budget.
 	const contextWindow =
@@ -4593,19 +4669,36 @@ function mapCopilotModel(
 		toPositiveNumber(limits.max_non_streaming_output_tokens, reference?.maxTokens ?? defaults.maxTokens);
 	const name =
 		typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : (reference?.name ?? defaults.name);
-	const routedApi = apiRouteFor("github-copilot", defaults.id)?.api;
+	// Reviewed KDL routes own known Copilot model families; live `supported_endpoints` applies only when no explicit route matched.
+	const route = apiRouteFor("github-copilot", defaults.id);
+	const routedApi = route && !route.isDefault ? route.api : (copilotEndpointApi(entry) ?? route?.api);
 	const api: Api =
 		routedApi === "anthropic-messages" || routedApi === "openai-responses" ? routedApi : "openai-completions";
-	const supportsVision = toBoolean(nestedRecord(entry, "capabilities", "supports").vision);
+	const supportsVision = toBoolean(supports.vision);
 	const input: ModelSpec<Api>["input"] =
 		supportsVision === true
 			? ["text", "image"]
 			: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
 				? ["text"]
 				: (reference?.input ?? defaults.input);
+	const adaptiveThinking = toBoolean(supports.adaptive_thinking);
+	const maxThinkingBudget = toNumber(supports.max_thinking_budget);
+	const discoveredEfforts = parseWireEfforts(supports.reasoning_effort);
+	const advertisesReasoning =
+		adaptiveThinking === true ||
+		(maxThinkingBudget !== undefined && maxThinkingBudget > 0) ||
+		discoveredEfforts.length > 0;
+	// Real Copilot `/models` rows always include `streaming` or `tool_calls` in `capabilities.supports`;
+	// only unreferenced rows without reasoning flags are marked non-reasoning so reviewed/bundled reasoning
+	// models never lose their KDL thinking ladders when an account omits capability flags.
+	const advertisesCapabilities = supports.streaming !== undefined || supports.tool_calls !== undefined;
 	// Cap the base row to the default price tier (the long tier is the `-1m` sibling); on
 	// tiered legacy rows max_prompt_tokens may be tighter than the billed default (#13912).
-	const { default: defaultTier, long_context: longContext } = nestedRecord(entry, "billing", "token_prices");
+	const billing = isRecord(entry.billing) ? entry.billing : undefined;
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const batchSize = toNumber(tokenPrices.batch_size);
+	const { default: defaultTier, long_context: longContext } = tokenPrices;
+	const multiplier = billing ? toNumber(billing.multiplier) : undefined;
 	const billedDefaultMax = copilotTierContextMax(defaultTier);
 	const tieredPromptBudget = (copilotTierContextMax(longContext) ?? 0) > 0 ? (maxPromptTokens ?? 0) : 0;
 	const defaultContextMax =
@@ -4621,7 +4714,17 @@ function mapCopilotModel(
 		api === "openai-completions"
 			? { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false }
 			: undefined;
-	const served = { api, baseUrl: requestBaseUrl, name, input, contextWindow: defaultTierWindow, maxTokens };
+	const served = {
+		api,
+		baseUrl: requestBaseUrl,
+		name,
+		input,
+		contextWindow: defaultTierWindow,
+		maxTokens,
+		// Re-derived only if the synthesized `-1m` sibling resolves below.
+		contextPromotionTarget: undefined,
+		...(multiplier !== undefined && multiplier >= 0 && { premiumMultiplier: multiplier }),
+	};
 	const unreferencedIdentity =
 		reference === undefined && api === "anthropic-messages"
 			? classifyModel("github-copilot", defaults.id, { lenient: true })
@@ -4647,6 +4750,24 @@ function mapCopilotModel(
 					}),
 				...(completionsCompat && { compat: completionsCompat }),
 			};
+	if (advertisesReasoning) {
+		base.reasoning = true;
+	} else if (advertisesCapabilities && reference === undefined) {
+		base.reasoning = false;
+	}
+	if (discoveredEfforts.length > 0) {
+		const identity = classifyModel("github-copilot", defaults.id, { lenient: true });
+		const reviewedMode =
+			(reference?.provider === "github-copilot" ? base.thinking?.mode : undefined) ??
+			(identity.class !== "unknown"
+				? resolveModelPolicy({ ...base, thinking: undefined }).thinking?.mode
+				: undefined);
+		const mode =
+			reviewedMode ?? (api === "anthropic-messages" && adaptiveThinking === true ? "anthropic-adaptive" : "effort");
+		// Metadata baked for the reference's transport (effort map, routing, budgets) stays only on the
+		// same transport; a different mode starts bare so `buildModel` re-derives it from KDL.
+		base.thinking = { ...(base.thinking?.mode === mode && base.thinking), mode, efforts: discoveredEfforts };
+	}
 	// Cross-provider references carry wire routing (`requestModelId`, effort routing) that
 	// must not transfer; clone `thinking` so the shared reference keeps its routing.
 	if (reference && reference.provider !== "github-copilot") {
@@ -4656,12 +4777,23 @@ function mapCopilotModel(
 			delete base.thinking.effortRouting;
 		}
 	}
-	const defaultCost = copilotTierCost(defaultTier, base.cost, false);
-	if (defaultCost) base.cost = defaultCost;
-	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext);
+	// Price both tiers from undiscounted list prices first so inherited cache legs are never discounted twice.
+	const defaultCost = copilotTierCost(defaultTier, base.cost, false, batchSize);
+	if (defaultCost) {
+		base.cost = defaultCost;
+	} else if (batchSize !== undefined && batchSize <= 0 && reference?.provider !== "github-copilot") {
+		// An unpriced sentinel keeps only Copilot's own bundled price; another host's list price is not a Copilot charge.
+		base.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	}
+	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
+	const promo = billing?.promo;
+	if (defaultCost && promo) {
+		base.cost = applyCopilotPromo(defaultCost, promo);
+	}
 	if (variant) {
+		if (defaultCost && promo) variant.cost = applyCopilotPromo(variant.cost, promo);
 		variants.push(variant);
-		base.contextPromotionTarget ??= `github-copilot/${variant.id}`;
+		base.contextPromotionTarget = `github-copilot/${variant.id}`;
 	}
 	return base;
 }
@@ -4954,9 +5086,9 @@ function openCodeModelsDevDescriptor(
 
 const OPENCODE_GO_BASE_PATH = "https://opencode.ai/inference/go";
 
-/** OpenCode Go endpoint for one request API; the generator re-bases retained rows with it. */
-export function openCodeGoBaseUrlForApi(api: Api): string {
-	return openCodeBaseUrlForApi(api, OPENCODE_GO_BASE_PATH);
+/** OpenCode Go or Console endpoint for one request API; the generator re-bases retained rows with it. */
+export function openCodeProviderBaseUrlForApi(providerId: "opencode-go" | "opencode-zen", api: Api): string {
+	return openCodeBaseUrlForApi(api, providerId === "opencode-go" ? OPENCODE_GO_BASE_PATH : OPENCODE_ZEN_BASE_PATH);
 }
 
 const COPILOT_BASE_URL = "https://api.githubcopilot.com";

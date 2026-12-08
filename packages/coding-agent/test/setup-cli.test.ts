@@ -13,8 +13,13 @@ const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 // `<cwd>/.venv`), so probes that assert on the project venv must not see one.
 const ACTIVE_PYTHON_ENV_VARS = ["VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"] as const;
 
-async function runSetup(cwd: string, ...setupArgs: string[]) {
-	const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: path.join(cwd, "agent") };
+async function runSetup(cwd: string, setupArgs: string[], overrides?: NodeJS.ProcessEnv) {
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		...overrides,
+		NO_COLOR: "1",
+		PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+	};
 	for (const name of ACTIVE_PYTHON_ENV_VARS) delete env[name];
 	const proc = Bun.spawn([process.execPath, cliEntry, "setup", ...setupArgs], {
 		cwd,
@@ -62,7 +67,7 @@ describe("omp setup", () => {
 	let cwd: string;
 
 	beforeEach(() => {
-		projectDir = TempDir.createSync("@omp-setup-python-");
+		projectDir = TempDir.createSync("omp-setup-python-");
 		cwd = projectDir.path();
 	});
 
@@ -74,7 +79,7 @@ describe("omp setup", () => {
 	posixIt("python probes the project-configured interpreter instead of the PATH interpreter", async () => {
 		const interpreter = await stubPython(path.join(cwd, "configured-python"), 0);
 		await Bun.write(path.join(cwd, ".omp", "config.yml"), `python:\n  interpreter: ${interpreter}\n`);
-		const result = await runSetup(cwd, "python", "--json");
+		const result = await runSetup(cwd, ["python", "--json"]);
 		expect(result.error).toBe("");
 		expect(result.exitCode).toBe(0);
 		expect(JSON.parse(result.output)).toMatchObject({
@@ -82,6 +87,26 @@ describe("omp setup", () => {
 			pythonPath: interpreter,
 			usingManagedEnv: false,
 		});
+	});
+
+	posixIt("discovers a PATH Python shim that needs PROTO_HOME without exposing API keys", async () => {
+		const protoHome = path.join(cwd, "proto");
+		const shims = path.join(protoHome, "shims");
+		const interpreter = path.join(shims, "python3");
+		await Bun.write(
+			interpreter,
+			'#!/bin/sh\n[ -x "$PROTO_HOME/shims/python3" ] && [ -z "$OPENAI_API_KEY" ] || exit 53\n',
+		);
+		await fs.chmod(interpreter, 0o755);
+		const result = await runSetup(cwd, ["python", "--check", "--json"], {
+			HOME: cwd,
+			XDG_DATA_HOME: path.join(cwd, "data"),
+			PATH: shims,
+			PROTO_HOME: protoHome,
+			OPENAI_API_KEY: "test-key",
+		});
+		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(result.output)).toMatchObject({ available: true, pythonPath: interpreter });
 	});
 
 	posixIt("python prefers the project venv over the PATH interpreter", async () => {
@@ -116,7 +141,7 @@ describe("omp setup", () => {
 	// Regression: `setup --check --json` with no COMPONENT printed USAGE to stdout and exited 0,
 	// silently passing scripted health checks. It must fail loudly on stderr.
 	it.each([["--check"], ["--json"]])("fails on stderr with a non-zero exit for setup %s", async flag => {
-		const result = await runSetup(cwd, flag);
+		const result = await runSetup(cwd, [flag]);
 		expect(result.exitCode).not.toBe(0);
 		expect(result.output).toBe("");
 		expect(result.error).toContain("requires a COMPONENT");
