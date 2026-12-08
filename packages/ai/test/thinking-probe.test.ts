@@ -185,7 +185,7 @@ function harness(
 
 describe("unknown-dialect thinking off switch", () => {
 	it("learns the template-kwargs switch a host honors, sends it on the real turn, and caches it", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
 		expect((await test.off()).stopReason).toBe("stop");
 		expect(test.probes().map(offEncoding).sort()).toEqual([
@@ -209,7 +209,7 @@ describe("unknown-dialect thinking off switch", () => {
 	});
 
 	it("prefers a top-level none effort when the host honors it as well as template kwargs", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = harness(temp, honoring("none-effort", "chat-template-thinking-false"), deepseekModel());
 		await test.off();
 		expect(test.stored()?.disable?.mode).toBe("none-effort");
@@ -218,7 +218,7 @@ describe("unknown-dialect thinking off switch", () => {
 	});
 
 	it("records that nothing stops reasoning and keeps the resolved off request", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = harness(temp, honoring(), deepseekModel());
 		await test.off();
 		expect(test.stored()?.disable?.mode).toBe("none");
@@ -230,7 +230,7 @@ describe("unknown-dialect thinking off switch", () => {
 	});
 
 	it("caches a winner behind an unfinished preferred encoding only as partial", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const kwargs = honoring("chat-template-thinking-false");
 		const test = harness(
 			temp,
@@ -249,7 +249,7 @@ describe("unknown-dialect thinking off switch", () => {
 	] satisfies [string, Partial<ModelSpec<"openai-completions">>, SimpleStreamOptions][])(
 		"sends no probes for %s",
 		async (_case, spec, options) => {
-			await using temp = await TempDir.create("@thinking-probe-");
+			await using temp = await TempDir.create("thinking-probe-");
 			const test = harness(temp, honoring(), deepseekModel(spec));
 			await test.run(undefined, options);
 			expect(test.requests).toHaveLength(1);
@@ -258,7 +258,7 @@ describe("unknown-dialect thinking off switch", () => {
 	);
 
 	it("keeps a learned off switch when a later effort request learns the on controls within the known ladder", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
 		await test.off();
 		const offProbes = test.probes().length;
@@ -274,7 +274,7 @@ describe("unknown-dialect thinking off switch", () => {
 
 describe("unknown-model thinking negotiation", () => {
 	it("tests the full string ladder concurrently, persists rejections, and clamps later turns without probing again", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const gate = Promise.withResolvers<void>();
 		let seen = 0;
 		const test = probe(temp, async (body, signal) => {
@@ -308,7 +308,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("falls back from Anthropic adaptive effort to budget thinking and retains answer room", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = probe(
 			temp,
 			body => {
@@ -326,7 +326,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("falls back from Google levels to thinkingBudget and sends the learned budget on the real turn", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = probe(
 			temp,
 			body => {
@@ -343,7 +343,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("does not save a rate-limit failure as lack of thinking support", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		let calls = 0;
 		const test = probe(temp, () => (++calls <= 7 ? transientFailure() : chatSuccess()));
 		expect((await test.run(Effort.High)).stopReason).toBe("stop");
@@ -351,8 +351,41 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.saved()).toBeUndefined();
 	});
 
+	it("learns plain requests when a relay answers thinking fields with 5xx but serves the plain control (#21656)", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const thinkingFields = (body: Record<string, unknown>) =>
+			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
+		const crash = () =>
+			Response.json({ error: { message: "unexpected keyword argument 'reasoning'" } }, { status: 500 });
+		const test = probe(temp, body => (thinkingFields(body) ? crash() : chatSuccess()));
+		expect((await test.run(Effort.High)).stopReason).toBe("stop");
+		expect(thinkingFields(test.sent())).toBe(false);
+		expect(test.saved()?.format).toBe("none");
+	});
+
+	it("does not learn plain requests from an overloaded host that serves the plain control", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const thinkingFields = (body: Record<string, unknown>) =>
+			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
+		const overloaded = () => Response.json({ error: { message: "Service overloaded" } }, { status: 503 });
+		const test = probe(temp, body =>
+			isCapabilityProbe(body) && thinkingFields(body) ? overloaded() : chatSuccess(),
+		);
+		await test.run(Effort.High);
+		expect(test.saved()).toBeUndefined();
+	});
+
+	it("does not learn anything from 5xx answers when the plain control fails too", async () => {
+		await using temp = await TempDir.create("thinking-probe-");
+		const test = probe(temp, body =>
+			isCapabilityProbe(body) ? Response.json({ error: { message: "down" } }, { status: 503 }) : chatSuccess(),
+		);
+		await test.run(Effort.High);
+		expect(test.saved()).toBeUndefined();
+	});
+
 	it("shares one probe across simultaneous turns without letting one caller's abort cancel the other", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const ready = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		const controller = new AbortController();
@@ -374,7 +407,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("saves a finished alternate format when another format in the batch fails transiently", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		let sawTransient = false;
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
@@ -401,7 +434,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("caches accepted tiers of a partially failed ladder briefly instead of reprobing every turn", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = probe(temp, body => {
 			if (isCapabilityProbe(body) && body.reasoning_effort === "medium") {
 				return Response.json({ error: { message: "bad gateway" } }, { status: 502 });
@@ -424,7 +457,7 @@ describe("unknown-model thinking negotiation", () => {
 	it.each([true, false])(
 		"reprobes an unfinished preferred format after the retry window with accepted tiers=%s",
 		async alreadyAccepted => {
-			await using temp = await TempDir.create("@thinking-probe-");
+			await using temp = await TempDir.create("thinking-probe-");
 			const incomplete = alreadyAccepted ? "medium" : "high";
 			let failedOnce = false;
 			const test = probe(temp, body => {
@@ -465,7 +498,7 @@ describe("unknown-model thinking negotiation", () => {
 	);
 
 	it("uses an accepted effort from an unfinished ladder and does not repeat a rejected format", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		let sawTransient = false;
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
@@ -491,7 +524,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("skips thinking formats the probe already rejected when a later one did not finish", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
 			if (typeof body.reasoning_effort === "string") return rejection();
@@ -510,7 +543,7 @@ describe("unknown-model thinking negotiation", () => {
 	});
 
 	it("does not send an effort the probe already rejected when the rest of that ladder is inconclusive", async () => {
-		await using temp = await TempDir.create("@thinking-probe-");
+		await using temp = await TempDir.create("thinking-probe-");
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
 			if (typeof body.reasoning_effort === "string") return rejection();
@@ -530,7 +563,7 @@ describe("unknown-model thinking negotiation", () => {
 	it.each([true, false])(
 		"sends a plain request after all controls are rejected; completed plain probe=%s",
 		async plainSucceeded => {
-			await using temp = await TempDir.create("@thinking-probe-");
+			await using temp = await TempDir.create("thinking-probe-");
 			const hasControl = (body: Record<string, unknown>) =>
 				Boolean(
 					body.reasoning_effort ||

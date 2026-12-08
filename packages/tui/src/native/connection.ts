@@ -25,6 +25,7 @@ import {
 	type TspVerb,
 } from "@oh-my-pi/pi-wire";
 import type { InputEvent, TerminalDriver } from "../driver/contract";
+import { CONPTY_CHUNK_BYTES } from "../driver/output/sink";
 import { type Accessor, batch, type Signal, signal } from "../reactive";
 import {
 	decodeTspEvent,
@@ -32,6 +33,7 @@ import {
 	encodeHelloQuery,
 	encodeTsp,
 	type RawTspMessage,
+	stringifyTspJson,
 	TspChunkReader,
 	type TspHelloOptions,
 	type TspHelloReply,
@@ -106,8 +108,15 @@ type EventListener = (event: TspEvent) => void;
  */
 export type HelloConfirmation = "assumed" | "confirmed" | "unsupported";
 
+/**
+ * The largest APC body sent, whatever the terminal allows: with its header and terminator a chunk
+ * fits the smallest write the output sink makes, which then never ends inside one, where another
+ * writer's bytes would make the terminal reject the whole message.
+ */
+const MAX_APC_BODY = CONPTY_CHUNK_BYTES - 1024;
+
 function apcLimitOf(hello: TspHelloReply): number {
-	return hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT;
+	return Math.min(hello.apc !== undefined && hello.apc > 0 ? hello.apc : TSP_DEFAULT_APC_LIMIT, MAX_APC_BODY);
 }
 
 function creditsOf(hello: TspHelloReply): number {
@@ -276,7 +285,7 @@ export class TspConnection {
 	}
 
 	sendJson(verb: TspVerb, value: unknown): void {
-		this.send(verb, JSON.stringify(value));
+		this.send(verb, stringifyTspJson(value));
 	}
 
 	/**

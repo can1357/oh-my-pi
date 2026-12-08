@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
+### Added
+
+- Track which programs shell calls and jobs run, in execution order. Command details are available as `omp.tape.cmd` rows within `omp.tape.span` and by program name in `AgentProgress.currentToolCommands` and `AgentProgress.recentTools[].commands`.
+
+## [19.4.8] - 2026-12-07
+
+### Added
+
+- Added `continueShortcuts` to the collaboration `SessionState` API ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
+- Added `icon` and `meta` to `TspCardProps` so cards can show a named icon in the header and muted text after it.
+
+### Fixed
+
+- Collaboration clients can now restart an incremental transcript read if a transcript rewrite invalidates their cursor ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- `el` node kind (`TspElProps`: plain HTML elements styled by program stylesheets) and the `s` stylesheet verb (`TspStylesheet`)
+
+## [19.4.4] - 2026-12-04
+
+### Added
+
+- Added `chatPart` to every node's common props: the part a block of `main` plays in a transcript (`note`, `notice`, `reply` and the rest of Tern's chat parts) ([#21508](https://github.com/can1357/oh-my-pi/pull/21508) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

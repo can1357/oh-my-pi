@@ -2013,7 +2013,13 @@ async function runLoopBody(
 			yieldLaps.lap("steeringMs");
 			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
 			yieldLaps.lap("asidesMs");
-			const followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+			let followUpMessages: AgentMessage[];
+			try {
+				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+			} catch (error) {
+				discardAsides(asideMessages, toError(error));
+				throw error;
+			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
@@ -2137,6 +2143,8 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
+	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
+	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2149,7 +2157,7 @@ async function prepareProviderCall(
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
-		pruneDescriptions: !!config.pruneToolDescriptions && !ownedDialect,
+		pruneDescriptions: pruneToolDescriptions && !ownedDialect,
 		inheritedDescriptions: config.inheritedToolDescriptions,
 	};
 	let llmContext: Context;
@@ -3834,6 +3842,7 @@ async function executeToolCalls(
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
 					userSteeringInterruptible: softInterrupts,
+					detachSignal: config.detachSignal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
 						if (isNonBlankContext(context)) record.reportedContext.push(context);

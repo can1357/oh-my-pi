@@ -349,6 +349,87 @@ describe("TermBackend main surface", () => {
 		expect(render()).toEqual(["t0", "dock"]);
 	});
 
+	it.each([
+		[
+			"a transcript taller than the screen, through a fullscreen layer",
+			8,
+			3,
+			"layer",
+			["a7", "t0", "p0", "p1", "p2", "dock"],
+			["a4", "a5", "a6", "a7", "t0", "dock"],
+		],
+		[
+			"a short transcript, through a fullscreen layer",
+			2,
+			2,
+			"layer",
+			["a0", "a1", "t0", "p0", "p1", "dock"],
+			["a0", "a1", "t0", "dock"],
+		],
+		[
+			"a short history, in a frame that already replays",
+			2,
+			4,
+			"replay",
+			["t0", "p0", "p1", "p2", "p3", "dock"],
+			["x0", "a0", "a1", "t0", "dock"],
+		],
+	] as const)("a dismissed dock panel leaves no blank rows under %s", (_name, count, panelRows, via, open, closed) => {
+		const panel = signal(lines("p", panelRows));
+		const sheet = signal(false);
+		// A block inserted above settled ones makes the renderer replay history.
+		const inserted = signal(false);
+		const { surface, backend, render } = mount(() => ({
+			main: () => [
+				...(inserted() ? [<rows key="x" lines={["x0"]} />] : []),
+				<rows key="a" lines={lines("a", count)} />,
+				<rows key="tool" lines={["t0"]} />,
+			],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+			layer: () =>
+				sheet() ? (
+					<overlay key="sheet" size="full">
+						<rows key="body" lines={["sheet"]} />
+					</overlay>
+				) : null,
+		}));
+		settle(surface.main()[0]!);
+		expect(render()).toEqual([...open]);
+
+		panel.set([]);
+		backend.replayHistory({ ifHeld: true });
+		if (via === "layer") {
+			// Dismissed for a fullscreen layer (/btw history): the decision waits for the normal screen.
+			sheet.set(true);
+			render();
+			sheet.set(false);
+		} else {
+			inserted.set(true);
+			settle(surface.main()[0]!);
+		}
+		render();
+		expect(render()).toEqual([...closed]);
+	});
+
+	it("does not replay for a dismissed dock panel whose rows the transcript took", () => {
+		const panel = signal(lines("p", 3));
+		const tool = signal(["t0"]);
+		const { driver, surface, backend, render } = mount(() => ({
+			main: [<rows key="a" lines={lines("a", 8)} />, <rows key="tool" lines={tool} />],
+			dock: [<rows key="panel" lines={panel} />, <rows key="dock" lines={["dock"]} />],
+		}));
+		settle(surface.main()[0]!);
+		expect(render()).toEqual(["a7", "t0", "p0", "p1", "p2", "dock"]);
+
+		const frames = driver.frames.length;
+		panel.set([]);
+		tool.set(lines("t", 4));
+		backend.replayHistory({ ifHeld: true });
+		render();
+		expect(render()).toEqual(["a7", "t0", "t1", "t2", "t3", "dock"]);
+		expect(driver.frames.slice(frames).some(frame => frame.history?.kind === "replay")).toBe(false);
+	});
+
 	it("hides live rows under a covering dock popup instead of retiring them", () => {
 		// A composer whose completion popup (its last rows) draws over the transcript.
 		defineRolePainter("rows", "test.covering", node => {
@@ -592,7 +673,7 @@ describe("TermBackend main surface", () => {
 		expect(heights.length).toBe(runs);
 	});
 
-	it("keeps both covers and the composer on screen, giving the later cover the remaining rows", () => {
+	it("gives the later cover the remaining rows; an earlier cover the rest of the dock fills draws nothing", () => {
 		defineRolePainter("rows", "test.cut", (node, cx) => {
 			const rows = (node.props() as { lines: readonly string[] }).lines.slice(0, cx.height);
 			return { rows, covering: rows.length };
@@ -604,7 +685,7 @@ describe("TermBackend main surface", () => {
 				<rows key="composer" lines={[">"]} />,
 			],
 		}));
-		expect(render()).toEqual(["r0", ...lines("a", 4), ">"]);
+		expect(render()).toEqual([...lines("a", 5), ">"]);
 		expect(driver.viewport.length).toBe(driver.rows);
 	});
 

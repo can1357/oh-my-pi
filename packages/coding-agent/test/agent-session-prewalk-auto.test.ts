@@ -43,7 +43,7 @@ describe("AgentSession auto-prewalk", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-prewalk-auto-");
+		tempDir = TempDir.createSync("pi-prewalk-auto-");
 	});
 
 	afterEach(async () => {

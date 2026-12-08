@@ -461,6 +461,26 @@ export interface ProviderSessionState {
 	releaseSession?(sessionId: string): void;
 }
 
+/**
+ * A request attempt a provider retried on its own: the failure that ended it and
+ * the wait before the next. Reported through {@link StreamOptions.onProviderRetry}
+ * and kept on the reply as {@link AssistantMessage.providerRetries}.
+ */
+export interface ProviderRetry {
+	/** Epoch ms the wait began. */
+	at: number;
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Attempts the provider makes before surfacing the failure; undefined when it does not bound them. */
+	maxAttempts?: number;
+	/** HTTP status of the failed attempt, when it got a response. */
+	status?: number;
+	/** First line of the failure (at most 200 characters), when it has one. */
+	reason?: string;
+	/** Wait before the next attempt (ms). */
+	delayMs: number;
+}
+
 export interface ProviderResponseMetadata {
 	status: number;
 	headers: Record<string, string>;
@@ -582,6 +602,13 @@ export interface StreamOptions {
 	 * request. Anthropic Messages only; other providers ignore it.
 	 */
 	omitDemotedReasoning?: boolean;
+	/**
+	 * On models whose classifier refuses quoted reasoning (Claude), move the
+	 * structured items of other models' reasoning (code blocks, technical notes)
+	 * into the following tool result instead of leaving that reasoning out.
+	 * {@link omitDemotedReasoning} wins.
+	 */
+	relocateDemotedReasoning?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -706,6 +733,13 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Plan OpenAI `configuration_update` effort against a copy of this
+	 * session's controls: the request replays the conversation's recorded
+	 * updates, so it shares the turn's cached prefix, and its own effort never
+	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
+	 */
+	forkEffortControls?: boolean;
+	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message
 	 * effort, OpenAI `configuration_update`). Elsewhere the requested effort
@@ -791,6 +825,20 @@ export interface StreamOptions {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Optional observer of retries a provider makes on its own: called as it starts
+	 * waiting to resend a request whose attempt failed (overload, rate limit,
+	 * transport error). Covers provider retry loops and `fetchWithRetry`'s HTTP
+	 * retries. Diagnostic only: providers ignore observer failures.
+	 */
+	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Aborting this signal ends the request the way the stream idle watchdog does:
+	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
+	 * not a caller abort, so a host's automatic retry resends it. Honored by every
+	 * built-in provider (the shared stream forwarder in `register-builtins`).
+	 */
+	stallSignal?: AbortSignal;
+	/**
 	 * Optional cap on Codex SSE pre-response attempts, including the initial
 	 * request. WebSocket retries and outer agent retries have separate budgets.
 	 * Finite values below `1` and non-finite values are clamped to one request;
@@ -843,6 +891,14 @@ export interface StreamOptions {
 	 * observes limit headers, and decides capacity waits.
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
+	/**
+	 * Keep an Anthropic subscription session's 1-hour prompt cache warm with
+	 * `cache_touch` renewals while the session is active (beta
+	 * `cache-keepalive-2026-09-03`; first-party OAuth agent-loop requests with a
+	 * `sessionId`). While a record is live the cache lapses about five minutes
+	 * after the last touch rather than an hour after the last request.
+	 */
+	anthropicCacheKeepalive?: boolean;
 	/**
 	 * Prompt-cache pre-warm (Anthropic Messages only). The provider builds the
 	 * request exactly as it would otherwise (same `onPayload` hooks, auth, and
@@ -909,6 +965,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/**
+	 * Show the progress updates a model writes between tool calls instead of
+	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
+	 * "updates"`); reasoning comes back empty. Elsewhere summaries are unchanged.
+	 * {@link hideThinkingSummary} wins.
+	 */
+	thinkingProgressUpdates?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
@@ -1547,6 +1610,14 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
 	completedAt?: number;
+	/** Retries the provider made on its own before this response, oldest first; stamped by the session at message_end. */
+	providerRetries?: ProviderRetry[];
+	/**
+	 * Longest silence of the stream (ms): the widest gap between data frames after the
+	 * first, or from the last one to the end. Stamped by the session at message_end,
+	 * only when it reached the session's notice threshold.
+	 */
+	longestSilenceMs?: number;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {

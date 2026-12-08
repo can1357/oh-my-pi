@@ -81,7 +81,7 @@ function makeCompleteStub(text: string) {
 
 let artifacts: TempDir;
 beforeEach(() => {
-	artifacts = TempDir.createSync("@vision-fallback-");
+	artifacts = TempDir.createSync("vision-fallback-");
 });
 afterEach(async () => {
 	vi.restoreAllMocks();

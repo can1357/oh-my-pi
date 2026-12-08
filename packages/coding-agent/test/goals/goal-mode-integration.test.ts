@@ -17,7 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -60,7 +60,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-goal-mode-");
+		tempDir = TempDir.createSync("pi-goal-mode-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
@@ -363,6 +363,70 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(waiter.input()).toBeUndefined();
 		Reflect.deleteProperty(session, busyFlag);
 		submitInput("cleanup");
+		await waiter.done;
+	});
+
+	// Quitting within the 800ms window must not submit a hidden continuation into the disposing
+	// session while teardown (recorder, collab, memory flush, dispose) is still awaiting.
+	it("cancels an armed goal continuation when shutdown begins, even while teardown lingers", async () => {
+		await startGoal();
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(session, "dispose").mockImplementation(() => {
+			entered.resolve();
+			return release.promise;
+		});
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown({ cancellable: false });
+		await entered.promise;
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		release.resolve();
+		await shutdown;
+		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
+		await waiter.done;
+	});
+
+	// A turn settling while teardown awaits its pre-dispose steps (recorder, collab, live commands)
+	// delivers `agent_end` to the mode; it must not re-arm a continuation into the closing session.
+	it("does not re-arm a goal continuation from an agent_end delivered during teardown", async () => {
+		await initMode();
+		await startGoal();
+		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(mode.collabController, "shutdown").mockImplementation(() => {
+			entered.resolve();
+			return release.promise;
+		});
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter();
+
+		const shutdown = mode.shutdown({ cancellable: false });
+		await entered.promise;
+		const delivered = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") delivered.resolve();
+		});
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [createAssistantMessage("done")] });
+		await delivered.promise;
+		unsubscribe();
+		await waitForMicrotasks();
+		vi.advanceTimersByTime(800);
+		await waitForMicrotasks();
+
+		expect(waiter.input()).toBeUndefined();
+
+		vi.useRealTimers();
+		release.resolve();
+		await shutdown;
+		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await waiter.done;
 	});
 

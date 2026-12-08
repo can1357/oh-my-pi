@@ -121,6 +121,8 @@ describe("InteractiveMode tray", () => {
 	let term: ModeTerminal;
 	/** Whether the shell renders natively (on a tray host). */
 	const native = signal(true);
+	/** Whether the host advertises `tray` (Tern drops it while its Agents tray is off or an older Tern is attached). */
+	const trayFeature = signal(true);
 	const pending: Array<() => void> = [];
 	const sessions: AgentSession[] = [];
 	/** When TrayScan's current call started: 12s before {@link seed}, so the closer look times it. */
@@ -133,7 +135,8 @@ describe("InteractiveMode tray", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		native.set(true);
-		tempDir = TempDir.createSync("@pi-tray-");
+		trayFeature.set(true);
+		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();
@@ -197,7 +200,7 @@ describe("InteractiveMode tray", () => {
 		}
 		term = createModeTerminal({ columns: 120, rows: 40 });
 		await term.start();
-		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(name => name === "tray");
+		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(name => name === "tray" && trayFeature());
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
 		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
@@ -465,6 +468,22 @@ describe("InteractiveMode tray", () => {
 		expect(focused !== null && nodesOf(sheet.node).includes(focused)).toBe(true);
 	});
 
+	it("opens the jobs sheet on a main job from the main session's tree while a subagent whose tree lacks it is viewed", async () => {
+		const mode = await open();
+		await seed();
+		spyOn(session, "getAsyncJobTree").mockImplementation(options => asyncJobTree(manager, undefined, options));
+		const subagent = { getAsyncJobTree: () => ({ running: [], recent: [], agents: [] }) };
+		Object.defineProperty(mode, "viewSession", { get: () => subagent, configurable: true });
+		try {
+			mode.showJobsSheet("bg_2");
+			const sheet = mode.shell.overlays.top()!;
+			const listed = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
+			expect(listed.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+		} finally {
+			Reflect.deleteProperty(mode, "viewSession");
+		}
+	});
+
 	it("names the model a live agent's session runs on now, so a /switch shows on the next frame", async () => {
 		await open();
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -622,6 +641,31 @@ describe("InteractiveMode tray", () => {
 		trayAction("tray.peek", "done");
 		const rows = children(children(children(trayOf()).at(-1))[1]);
 		expect(rows.map(row => row.p?.ref)).toEqual(["TrayOld", "TrayScan"]);
+	});
+
+	it("brings a card that settled while Tern had dropped the tray up to date once it is back, with no view opened", async () => {
+		await open();
+		const registry = AgentRegistry.global();
+		sub("TrayScan", { displayName: "m2", status: "running" });
+		await traySynced();
+		const status = () => children(trayOf()).map(card => `${card.p?.ref}:${card.p?.status}`);
+		expect(status()).toEqual(["TrayScan:running"]);
+
+		// Tern drops `tray`: the pills count the agents again, and the agent finishes meanwhile.
+		trayFeature.set(false);
+		expect(dockNode("omp.hud")?.p?.hidden).toBeUndefined();
+		const agents = children(dockNode("omp.hud.pill")).find(seg => seg.key === "agents");
+		expect(agents?.p?.aria).toMatch(/^1 agent/);
+		registry.setStatus("TrayScan", "idle");
+		await traySynced();
+
+		// Back on a tray host, the card says how the agent ended without a Tape or a closer look asking.
+		trayFeature.set(true);
+		expect(dockNode("omp.hud")?.p?.hidden).toBe(true);
+		expect(dockNode("omp.hud.pill")).toBeUndefined();
+		await traySynced();
+		expect(status()).toEqual(["TrayScan:done"]);
+		expect(trayOf().p?.quiet).toBe(true);
 	});
 
 	it("keeps every card in place and the tray quiet while the user opens finished agents, reviving them to view", async () => {

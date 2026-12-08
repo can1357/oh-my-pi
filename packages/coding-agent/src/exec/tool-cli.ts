@@ -794,8 +794,15 @@ export async function parseToolArgs(
 			if (negative && inline !== undefined) {
 				throw new ToolCliUsageError(`invalid value for \`${argument}\`; expected a flag without a value`);
 			}
-			const value = inline === undefined ? !negative : coerce(leaf, inline, argument);
-			insertValue(overrides, leaf.path, value, false);
+			let value = inline;
+			if (value === undefined && !negative) {
+				const next = argv[index + 1];
+				if (next === "true" || next === "false") {
+					value = next;
+					index += 1;
+				}
+			}
+			insertValue(overrides, leaf.path, value === undefined ? !negative : coerce(leaf, value, argument), false);
 			continue;
 		}
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
@@ -824,6 +831,15 @@ function errorResult(name: string, message: string, exitCode: number): ToolCliRe
 	return { stdout: "", stderr: `${name}: ${message}\n`, exitCode };
 }
 
+/** Whether the command line requests help before the end-of-options marker. */
+export function requestsToolHelp(argv: readonly string[]): boolean {
+	for (const argument of argv) {
+		if (argument === "--") return false;
+		if (argument === "-h" || argument === "--help") return true;
+	}
+	return false;
+}
+
 /** Execute one tool command invocation against a live host. */
 export async function runToolCli(
 	request: ToolCliRequest,
@@ -833,10 +849,7 @@ export async function runToolCli(
 	const name = request.name;
 	const argv = request.argv;
 	try {
-		if (argv.some(argument => argument === "-h" || argument === "--help")) {
-			if (argv.length !== 1) {
-				return errorResult(name, "--help cannot be combined with invocation arguments", 2);
-			}
+		if (requestsToolHelp(argv)) {
 			return { stdout: renderToolHelp(await host.definition(name)), stderr: "", exitCode: 0 };
 		}
 		const definition = await host.definition(name);

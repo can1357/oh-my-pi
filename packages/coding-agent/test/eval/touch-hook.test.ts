@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { touchHookEnv } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/env";
 import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 // Probe a missing byte name: even Unix filesystems that forbid non-UTF-8 names can run this.
 const js = `const fs = require("node:fs");
@@ -307,3 +308,63 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 		expect(after).toBe("written");
 	},
 );
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"writes the touch hook preload into the XDG cache",
+	async () => {
+		using temp = TempDir.createSync("omp-touch-hook-xdg-");
+		const xdg = temp.join("xdg-cache");
+		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import * as os from "node:os";
+import * as path from "node:path";
+import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
+import { setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+const config = path.join(process.env.OMP_HOOK_TEST_ROOT, "config");
+process.env.PI_CONFIG_DIR = path.relative(os.homedir(), config);
+setAgentDir(path.join(config, "agent"));
+console.log(await touchHookDir());`,
+			],
+			{
+				cwd: import.meta.dir,
+				env: { ...process.env, BUN_OPTIONS: "", OMP_HOOK_TEST_ROOT: temp.path(), XDG_CACHE_HOME: xdg },
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		// stderr rides along so a failed import or resolver throw shows its cause.
+		expect({ code, stderr }).toMatchObject({ code: 0 });
+		const dir = stdout.trim();
+		expect(path.dirname(dir)).toBe(path.join(xdg, "omp", "cache", "touch-hook"));
+		expect(await Bun.file(path.join(dir, "_omp_preload.cjs")).exists()).toBe(true);
+	},
+);
+
+// Windows refuses to rename over a file another process holds open (#21819).
+it("keeps the hook file a concurrent call published when the rename over it is refused", async () => {
+	const temp = TempDir.createSync("omp-touch-hook-stage-");
+	const previousAgentDir = getAgentDir();
+	setAgentDir(temp.path());
+	const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (_staging, target) => {
+		await Bun.write(String(target), "published by a concurrent call");
+		throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+	});
+	try {
+		const dir = await touchHookDir();
+		expect(rename).toHaveBeenCalled();
+		expect(fs.readdirSync(dir).filter(name => name.endsWith(".tmp"))).toEqual([]);
+		expect(fs.readFileSync(path.join(dir, "sitecustomize.py"), "utf8")).toBe("published by a concurrent call");
+	} finally {
+		rename.mockRestore();
+		setAgentDir(previousAgentDir);
+		temp.removeSync();
+	}
+});

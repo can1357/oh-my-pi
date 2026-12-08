@@ -11,12 +11,12 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
+import type { MnemopiBank } from "@oh-my-pi/pi-coding-agent/mnemopi/bank";
 import { loadMnemopiConfig, type MnemopiBackendConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -48,7 +48,7 @@ beforeEach(() => {
 	resetSettingsForTest();
 	// Close any leaked default Mnemopi instance so its SQLite handle doesn't lock temp DBs on Windows.
 	resetMemoryForTests();
-	tmp = TempDir.createSync("@memory-tools-");
+	tmp = TempDir.createSync("memory-tools-");
 	originalAgentDir = getAgentDir();
 	setAgentDir(tmp.join("agent"));
 });
@@ -230,8 +230,15 @@ async function useBank(config: MnemopiBackendConfig, cwd: string, ...contents: s
 		);
 }
 
-const workingRows = (memory: MnemopiSessionState["memory"] | undefined) =>
-	memory?.beam.db.query("SELECT content FROM working_memory").all();
+/** Opens a bank's SQLite file on this thread; the store worker's committed writes are visible (WAL). */
+const bankDb = (memory: MnemopiBank) => new Database(memory.dbPath!);
+const workingRows = async (memory: MnemopiBank | undefined) => {
+	if (!memory) return undefined;
+	// The worker creates the schema on open; a bank nothing has used yet may still be opening.
+	await memory.opened();
+	using db = bankDb(memory);
+	return db.query("SELECT content FROM working_memory").all();
+};
 const userEntry = (content: string) => ({ type: "message", message: { role: "user", content } });
 const userTurns = (count: number) => Array.from({ length: count }, (_, index) => userEntry(`turn ${index + 1}`));
 const emit = (listeners: Set<AgentSessionEventListener>, event: Record<string, unknown>) => {
@@ -245,8 +252,9 @@ const transcriptCount = (db: Database) =>
 			"SELECT COUNT(*) AS count FROM working_memory WHERE source = 'coding-agent-transcript'",
 		)
 		.get()?.count;
-const sessionTranscriptRows = (state: MnemopiSessionState) =>
-	state.memory.beam.db
+const sessionTranscriptRows = (state: MnemopiSessionState) => {
+	using db = bankDb(state.memory);
+	return db
 		.prepare<{ content: string; retainedThroughUserTurn: number }, [string]>(`
 			SELECT content,
 				CAST(json_extract(metadata_json, '$.retained_through_user_turn') AS INTEGER) AS retainedThroughUserTurn
@@ -255,6 +263,7 @@ const sessionTranscriptRows = (state: MnemopiSessionState) =>
 			ORDER BY rowid
 		`)
 		.all(TEST_SESSION_ID);
+};
 
 describe("memory tool factories", () => {
 	it.each([
@@ -487,10 +496,10 @@ describe("Mnemopi retain and learn", () => {
 		const remember = memory.remember.bind(memory);
 		const storedIds: string[] = [];
 		let writes = 0;
-		vi.spyOn(memory, "remember").mockImplementation((content, options) => {
+		vi.spyOn(memory, "remember").mockImplementation(async (content, options) => {
 			writes += 1;
 			if (writes === 2) throw new Error("database or disk is full");
-			const id = remember(content, options);
+			const id = await remember(content, options);
 			storedIds.push(id);
 			return id;
 		});
@@ -507,7 +516,7 @@ describe("Mnemopi retain and learn", () => {
 		expect(message).toContain(`item 1 (id ${storedIds[0]})`);
 		expect(message).toContain("Later items were not attempted.");
 		expect(writes).toBe(2);
-		expect(memory.get(storedIds[0]!)).toMatchObject({ content: "fact kept" });
+		expect(await memory.get(storedIds[0]!)).toMatchObject({ content: "fact kept" });
 	});
 
 	it("stores explicitly global items and lessons only in the shared bank, reporting its failures", async () => {
@@ -518,15 +527,13 @@ describe("Mnemopi retain and learn", () => {
 		await LearnTool.createIf(session)!.execute("learn", { memory: "Use isolated temp dirs.", scope: "global" });
 
 		expect(result.content[0]).toEqual({ type: "text", text: "1 memory stored." });
-		expect(workingRows(state.memory)).toEqual([]);
-		expect(workingRows(state.globalMemory)).toEqual([
+		expect(await workingRows(state.memory)).toEqual([]);
+		expect(await workingRows(state.globalMemory)).toEqual([
 			{ content: "zsh across projects" },
 			{ content: "Use isolated temp dirs." },
 		]);
 
-		vi.spyOn(state.globalMemory!, "remember").mockImplementation(() => {
-			throw new Error("global bank unavailable");
-		});
+		vi.spyOn(state.globalMemory!, "remember").mockRejectedValue(new Error("global bank unavailable"));
 		const error = await retain(session, [{ content: "global item", scope: "global" }]).catch(
 			(caught: unknown) => caught,
 		);
@@ -549,7 +556,7 @@ describe("Mnemopi retain and learn", () => {
 
 		expect((error as Error).message).toMatch(/requires global or per-project-tagged scoping/i);
 		expect((error as Error).message).not.toContain("Mnemopi did not store the lesson");
-		expect(workingRows(state.memory)).toEqual([]);
+		expect(await workingRows(state.memory)).toEqual([]);
 		expect(await skillMinted()).toBe(false);
 	});
 });
@@ -613,7 +620,7 @@ describe("global memory scope exposure", () => {
 
 describe("Mnemopi backend lifecycle", () => {
 	it.each([
-		["turn-end retention", "agent_end", "Cannot use a closed database"],
+		["turn-end retention", "agent_end", "Mnemopi bank is closed."],
 		["agent_start recall", "agent_start", "session journal unavailable"],
 	])("contains %s failures from lifecycle listeners", async (operation, type, error) => {
 		const listeners = new Set<AgentSessionEventListener>();
@@ -625,7 +632,7 @@ describe("Mnemopi backend lifecycle", () => {
 			},
 		});
 		state.attachSessionListeners();
-		if (type === "agent_end") state.memory.beam.db.close();
+		if (type === "agent_end") await state.memory.close();
 		const warning = Promise.withResolvers<void>();
 		const warn = vi.spyOn(logger, "warn").mockImplementation(message => {
 			if (message === "Mnemopi: lifecycle hook failed") warning.resolve();
@@ -686,11 +693,15 @@ describe("Mnemopi backend lifecycle", () => {
 		const entries = [userEntry("explicitly retained turn")];
 		const state = registerMnemopiState(makeMnemopiConfig({ autoRetain: false }), { entries: () => entries });
 		const retainMemory = state.getScopedRetainTarget().memory;
-		const sleepSpy = vi.spyOn(retainMemory, "sleepAllSessions");
+		const sleepSpy = vi.spyOn(retainMemory, "sleep");
 
 		await mnemopiBackend.enqueue(tmp.path(), "/tmp", state.session);
-		expect(transcriptCount(retainMemory.beam.db)).toBe(1);
+		{
+			using db = bankDb(retainMemory);
+			expect(transcriptCount(db)).toBe(1);
+		}
 		expect(sleepSpy).toHaveBeenCalledTimes(1);
+		expect(sleepSpy).toHaveBeenCalledWith({ allSessions: true });
 
 		entries.push(userEntry("private turn"));
 		await state.dispose();
@@ -710,15 +721,18 @@ describe("Mnemopi backend lifecycle", () => {
 		});
 		const seed = registerMnemopiState(makeMnemopiConfig({ scoping: "global", bank: "default" }));
 		const seedMemory = seed.getScopedRetainTarget().memory;
-		const retainId = seedMemory.remember("aged durable lesson", {
+		const retainId = await seedMemory.remember("aged durable lesson", {
 			source: "coding-agent-retain",
 			scope: "bank",
 			extract: false,
 		});
-		seedMemory.beam.db.run("UPDATE working_memory SET timestamp = ? WHERE id = ?", [
-			new Date(Date.now() - 48 * 3_600_000).toISOString(),
-			retainId,
-		]);
+		{
+			using db = bankDb(seedMemory);
+			db.run("UPDATE working_memory SET timestamp = ? WHERE id = ?", [
+				new Date(Date.now() - 48 * 3_600_000).toISOString(),
+				retainId,
+			]);
+		}
 		await seed.dispose({ consolidate: false });
 		registeredMnemopiState = undefined;
 		resetMemoryForTests();
@@ -735,9 +749,9 @@ describe("Mnemopi backend lifecycle", () => {
 		registeredMnemopiState = getMnemopiSessionState(session);
 		const memory = registeredMnemopiState!.getScopedRetainTarget().memory;
 		// start promoted the row to episodic, so the TTL trim triggered by a later write skips it.
-		expect(memory.get(retainId)).not.toBeNull();
-		memory.remember("a fresh note after start", { source: "coding-agent-transcript", scope: "bank" });
-		expect(memory.get(retainId)).not.toBeNull();
+		expect(await memory.get(retainId)).not.toBeNull();
+		await memory.remember("a fresh note after start", { source: "coding-agent-transcript", scope: "bank" });
+		expect(await memory.get(retainId)).not.toBeNull();
 	});
 
 	it("does not re-store retained turns during consolidation or after resume", async () => {
@@ -784,13 +798,9 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(rows.at(-1)?.content.match(/turn \d+/g)).toEqual(["turn 7", "turn 8"]);
 	});
 
-	it("retains the full transcript under mnemopi.retain but extracts and embeds clean projections", async () => {
+	it("retains the full transcript but extracts and embeds clean projections", async () => {
 		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: ALPHA });
-		let phaseDuringRemember: string | undefined;
-		const rememberSpy = vi.spyOn(state, "rememberInScope").mockImplementation(() => {
-			phaseDuringRemember = currentLoopPhase();
-			return "memory-id";
-		});
+		const rememberSpy = vi.spyOn(state, "rememberInScope").mockResolvedValue("memory-id");
 
 		await state.retainMessages(
 			[
@@ -801,8 +811,7 @@ describe("Mnemopi backend lifecycle", () => {
 			"source-1",
 		);
 
-		// remember()'s SQLite writes and graph linking block the UI loop on large banks.
-		expect(phaseDuringRemember).toBe("mnemopi.retain");
+		// The retain's loop-phase label does not leak past it.
 		expect(currentLoopPhase()).toBeUndefined();
 		expect(rememberSpy).toHaveBeenCalledTimes(1);
 		const [storedTranscript, options] = rememberSpy.mock.calls[0];
@@ -822,8 +831,8 @@ describe("Mnemopi backend lifecycle", () => {
 	it("flushes extractions and closes every owned bank on shutdown, retaining without extraction (#2320)", async () => {
 		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA });
 		// Seed each owned bank so the consolidation path has rows to walk.
-		state.rememberInScope("project-alpha note", NOTE);
-		state.globalMemory?.remember("default-bank note", NOTE);
+		await state.rememberInScope("project-alpha note", NOTE);
+		await state.globalMemory?.remember("default-bank note", NOTE);
 		const retainSpy = vi.spyOn(state, "forceRetainCurrentSession").mockResolvedValue();
 		const perBank = ownedBanks(state).map(memory => ({
 			flush: vi.spyOn(memory, "flushExtractions"),
@@ -849,13 +858,19 @@ describe("Mnemopi backend lifecycle", () => {
 	it("dispose({ timeoutMs }) returns within the budget when consolidate stalls (#3641)", async () => {
 		const state = registerMnemopiState();
 		registeredMnemopiState = undefined;
+		// A shutting-down session's banks are long open; keep the worker's bank open out of the budget.
+		await state.opened();
 		const retainMemory = state.getScopedRetainTarget().memory;
+		const flushReached = Promise.withResolvers<void>();
 		const flushStall = Promise.withResolvers<void>();
-		const flushSpy = vi.spyOn(retainMemory, "flushExtractions").mockImplementation(() => flushStall.promise);
+		const flushSpy = vi.spyOn(retainMemory, "flushExtractions").mockImplementation(() => {
+			flushReached.resolve();
+			return flushStall.promise;
+		});
 		const closeDone = Promise.withResolvers<void>();
 		const close = retainMemory.close.bind(retainMemory);
-		const closeSpy = vi.spyOn(retainMemory, "close").mockImplementation(() => {
-			close();
+		const closeSpy = vi.spyOn(retainMemory, "close").mockImplementation(async () => {
+			await close();
 			closeDone.resolve();
 		});
 
@@ -867,6 +882,7 @@ describe("Mnemopi backend lifecycle", () => {
 		// The in-flight consolidate is detached, not awaited; the ceiling only catches a hang.
 		expect(elapsedMs).toBeLessThan(BUDGET_MS + 1_000);
 		expect(elapsedMs).toBeGreaterThanOrEqual(BUDGET_MS - 10);
+		await flushReached.promise;
 		expect(flushSpy).toHaveBeenCalledTimes(1);
 		// `close()` is deferred so SQLite writes don't race a closed handle, and runs once consolidate settles.
 		expect(closeSpy).not.toHaveBeenCalled();
@@ -875,32 +891,54 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("bounds synchronous SQLite lock waits on every owned bank during final retention (#7351)", async () => {
+	it("bounds SQLite lock waits on every owned bank so a locked bank cannot stall teardown (#7351)", async () => {
 		// Lock the shared bank so a retain-only busy-timeout fix would still stall teardown.
 		const config = taggedConfig();
 		const state = registerMnemopiState(config, { cwd: ALPHA, entries: () => [userEntry("hello")] });
 		registeredMnemopiState = undefined;
+		// Opening a bank writes its schema: open both before locking, so only teardown's write waits.
+		await state.opened();
 		const lock = new Database(getMnemopiScopedDbPaths(config).find(owned => owned === config.dbPath)!);
 		lock.exec("BEGIN IMMEDIATE");
 		const shared = state.globalMemory!;
 		const sharedFlushCalled = Promise.withResolvers<void>();
 		const sharedFlushSpy = vi.spyOn(shared, "flushExtractions").mockImplementation(async () => {
-			// Signal first: this write (a pending extraction commit) may throw SQLITE_BUSY.
+			// Signal first: this write (a pending extraction commit) waits on the lock, then throws SQLITE_BUSY.
 			sharedFlushCalled.resolve();
-			shared.beam.db.exec("PRAGMA user_version=7351");
+			await shared.remember("pending extraction commit", NOTE);
+		});
+		const closed = ownedBanks(state).map(memory => {
+			const close = memory.close.bind(memory);
+			const done = Promise.withResolvers<void>();
+			vi.spyOn(memory, "close").mockImplementation(async () => {
+				try {
+					await close();
+				} finally {
+					done.resolve();
+				}
+			});
+			return done.promise;
 		});
 
 		const started = performance.now();
+		let disposedMs: number;
+		let closedMs: number;
 		try {
 			await state.dispose({ timeoutMs: 50 });
+			disposedMs = performance.now() - started;
+			// A budget expiry detaches consolidate (#3641); it must still reach the shared bank.
+			await sharedFlushCalled.promise;
+			// A lock wait holds the store worker, so an unbounded one (SQLite's 5s default) would delay
+			// every later bank call there, the final close included, while the lock is still held.
+			await Promise.all(closed);
+			closedMs = performance.now() - started;
 		} finally {
 			lock.exec("ROLLBACK");
 			lock.close();
 		}
 
-		expect(performance.now() - started).toBeLessThan(500);
-		// A budget expiry detaches consolidate (#3641); once unlocked it must still reach the shared bank.
-		await sharedFlushCalled.promise;
+		expect(disposedMs).toBeLessThan(500);
+		expect(closedMs).toBeLessThan(2_000);
 		expect(sharedFlushSpy).toHaveBeenCalledTimes(1);
 	});
 
@@ -920,7 +958,7 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(child.aliasOf).toBe(parent);
 		const parentMemory = parent.getScopedRetainTarget().memory;
 		const flush = vi.spyOn(parentMemory, "flushExtractions");
-		const sleep = vi.spyOn(parentMemory, "sleepAllSessions");
+		const sleep = vi.spyOn(parentMemory, "sleep");
 		const close = vi.spyOn(parentMemory, "close");
 		const parentRetain = vi.spyOn(parent, "forceRetainCurrentSession");
 		const childRetain = vi.spyOn(child, "forceRetainCurrentSession");
@@ -931,7 +969,7 @@ describe("Mnemopi backend lifecycle", () => {
 		// must reach every shared bank or the user's enqueue silently no-ops.
 		expect(flush).toHaveBeenCalledTimes(1);
 		expect(sleep).toHaveBeenCalledTimes(1);
-		expect(sleep).toHaveBeenCalledWith(false);
+		expect(sleep).toHaveBeenCalledWith({ allSessions: true });
 		expect(childRetain).toHaveBeenCalledTimes(1);
 		expect(parentRetain).not.toHaveBeenCalled();
 
@@ -943,15 +981,12 @@ describe("Mnemopi backend lifecycle", () => {
 	it("clear() wipes scoped banks without consolidating; clear and enqueue rehydrate state with listeners (#2327)", async () => {
 		const listeners = new Set<AgentSessionEventListener>();
 		const state = registerMnemopiState(taggedConfig(), { cwd: ALPHA, listeners });
-		state.rememberInScope("project clear marker", NOTE);
-		state.globalMemory?.remember("global clear marker", NOTE);
+		await state.rememberInScope("project clear marker", NOTE);
+		await state.globalMemory?.remember("global clear marker", NOTE);
 		const skipped = [
 			vi.spyOn(state, "forceRetainCurrentSession"),
 			vi.spyOn(state, "consolidate"),
-			...ownedBanks(state).flatMap(memory => [
-				vi.spyOn(memory, "flushExtractions"),
-				vi.spyOn(memory, "sleepAllSessions"),
-			]),
+			...ownedBanks(state).flatMap(memory => [vi.spyOn(memory, "flushExtractions"), vi.spyOn(memory, "sleep")]),
 		];
 		const closes = ownedBanks(state).map(memory => vi.spyOn(memory, "close"));
 
@@ -966,7 +1001,7 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(listeners.size).toBe(1);
 		const remaining = await rehydrated.recallResultsScoped("clear marker");
 		expect(remaining.some(hit => String(hit.content).includes("clear marker"))).toBe(false);
-		expect(rehydrated.rememberScoped("after-clear", NOTE)).toEqual(expect.any(String));
+		expect(await rehydrated.rememberScoped("after-clear", NOTE)).toEqual(expect.any(String));
 
 		// enqueue likewise rehydrates a missing state and attaches its listeners.
 		setMnemopiSessionState(state.session, undefined);
@@ -990,7 +1025,7 @@ describe("Mnemopi backend lifecycle", () => {
 			context: `registry auth uses ${token}`,
 		});
 		expect(save).toMatchObject({ backend: "mnemopi", stored: 1, ids: [expect.any(String)] });
-		const db = state.getScopedRetainTarget().memory.beam.db;
+		using db = bankDb(state.getScopedRetainTarget().memory);
 		const row = db
 			.query<{ content: string; embed_text: string | null; metadata_json: string | null; veracity: string }, []>(
 				"SELECT content, embed_text, metadata_json, veracity FROM working_memory WHERE source = 'test-source'",
@@ -1031,9 +1066,7 @@ describe("Mnemopi backend lifecycle", () => {
 			count: 0,
 			message: "Search aborted.",
 		});
-		vi.spyOn(state, "rememberScoped").mockImplementation(() => {
-			throw new Error("database or disk is full");
-		});
+		vi.spyOn(state, "rememberScoped").mockRejectedValue(new Error("database or disk is full"));
 		await expect(mnemopiBackend.save!(ctx, { content: "memory that fails" })).resolves.toMatchObject({
 			backend: "mnemopi",
 			stored: 0,
@@ -1101,7 +1134,7 @@ describe("Mnemopi recall, reflect, and edit", () => {
 		await retain(mnemopiSession(), [{ content: "fish across projects", scope: "global" }]);
 		expect(registeredMnemopiState!.globalMemory).toBeUndefined();
 		await useBank(global, "/work/project-beta");
-		expect(workingRows(registeredMnemopiState!.memory)).toEqual([
+		expect(await workingRows(registeredMnemopiState!.memory)).toEqual([
 			{ content: "global memory survives project switches" },
 			{ content: "fish across projects" },
 		]);

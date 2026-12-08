@@ -66,7 +66,7 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -221,6 +221,8 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
+	/** Skill names an extension hid from the session's `<skills>` listing; subagents inherit them as hidden. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
 	 * rebuild. Tools with a provider-side `skill://` hint read this instead of
@@ -325,13 +327,16 @@ export interface ToolSession {
 	 * from back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
+	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */
+	advisor?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
-	 * Owning journal; full SDK managers also supply registered identity and the
-	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
+	 * Owning journal; full SDK managers also supply registered identity, the
+	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
+	 * the recap journal the archive's recaps view reads (`getRecapJournalPath`).
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
 		Partial<
@@ -343,6 +348,7 @@ export interface ToolSession {
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
+				| "getRecapJournalPath"
 			>
 		>;
 	/**
@@ -464,6 +470,8 @@ export interface ToolSession {
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers this session is limited to (agent `mcp:`); absent = every server, empty = none. */
+	mcpServers?: readonly string[];
 	/** Brings this session's MCP tools up to its shared manager's current view; set for sessions following a manager they do not own (the owner is refreshed by the manager itself). */
 	syncMCPTools?: () => Promise<void>;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
@@ -852,7 +860,7 @@ async function buildBuiltinToolPlan(
 		if (name === "wait") {
 			return (
 				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0)) ||
+				(session.enableIrc !== false && isSessionIrcEnabled(session)) ||
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}

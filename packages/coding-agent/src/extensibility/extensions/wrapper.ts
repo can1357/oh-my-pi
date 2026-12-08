@@ -657,6 +657,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
+			let releaseApprovalWait: (() => void) | undefined;
 			try {
 				const askBroker = () =>
 					this.runner.approvalBroker.request(
@@ -688,7 +689,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
-							onDialog: () => context?.onApprovalPrompt?.(),
+							onDialog: () => {
+								context?.onApprovalPrompt?.();
+								releaseApprovalWait = context?.awaitingApproval?.();
+							},
 						},
 					);
 				if (usePermission && this.runner.requestAcpPermission) {
@@ -707,6 +711,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			} catch (err) {
 				cancelPreflight();
 				throw err;
+			} finally {
+				releaseApprovalWait?.();
 			}
 
 			// Provider safety checks fail closed without an interactive prompt. Unlike

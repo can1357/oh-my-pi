@@ -31,7 +31,7 @@ describe("auto-learn skill notice", () => {
 		delete process.env.CLAUDE_CONFIG_DIR;
 		delete Bun.env.CLAUDE_CONFIG_DIR;
 		originalAgentDir = getAgentDir();
-		kit = new LeanSessionKit("@omp-skill-notice-", { keys: ["venice"] });
+		kit = new LeanSessionKit("omp-skill-notice-", { keys: ["venice"] });
 		cwd = kit.dir.join("work");
 		fs.mkdirSync(cwd);
 		spyOn(os, "homedir").mockReturnValue(kit.dir.path());
@@ -82,6 +82,32 @@ describe("auto-learn skill notice", () => {
 		const third = turns()[2]!;
 		expect(noticeCount(third)).toBe(2);
 		expect(JSON.stringify(wireMessages(third).at(-2)?.content)).toContain("file a deploy ticket");
+	});
+
+	it("announces an extension-hidden skill only once it is shown again (#21279)", async () => {
+		const session = await startSession();
+		await session.setSkillHidden(SKILL, true);
+		await learnBetweenTurns(session);
+		await session.setSkillHidden(SKILL, false);
+		await session.sendUserMessage("third");
+
+		const [first, second, third] = turns() as [string, string, string];
+		expect(noticeCount(second)).toBe(0);
+		expect(noticeCount(third)).toBe(1);
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
+	});
+
+	it("does not tell the model a skill it knows is gone when an extension hides it (#21279)", async () => {
+		const session = await startSession();
+		await learnBetweenTurns(session);
+		await session.setSkillHidden(SKILL, true);
+		await session.sendUserMessage("third");
+
+		const [, second, third] = turns() as [string, string, string];
+		expect(noticeCount(second)).toBe(1);
+		// Only the earlier announcement mentions it: no "No longer available" notice was added.
+		expect(noticeCount(third)).toBe(1);
 	});
 
 	it("sends no notice when no active tool can read skill://", async () => {

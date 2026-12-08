@@ -24,7 +24,7 @@ afterEach(() => {
 it("labels a pasted image with the composer's chip glyph, and its card with the same token", async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, overrides: { "images.noAutoResize": true } });
-	using dir = TempDir.createSync("@omp-image-chip-");
+	using dir = TempDir.createSync("omp-image-chip-");
 	const nerd = presetSymbols("nerd");
 	const composer = new Composer({ symbol: key => nerd[key] ?? "" });
 	const ctx = {

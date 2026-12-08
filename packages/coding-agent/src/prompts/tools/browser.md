@@ -18,7 +18,7 @@ await browser.close({name, all, kill, timeout})
 
 BrowserTab, every helper awaited:
 navigation: url title goto back forward reload pushState
-inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract(format?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
+inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract("markdown"|"text"?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
 capture: screenshot({selector?, fullPage?, silent?, annotate?, format?, quality?, ifChanged?, threshold?}) diffScreenshot(baselinePath, {threshold?, output?}) pdf({path?, format?, landscape?, scale?, printBackground?, margin?, pageRanges?})
 interaction: click(selector, {button?, count?, waitUnobscured?}) dblclick(selector, {waitUnobscured?}) hover focus check uncheck type(selector, text) fill(selector, text) press(key, {selector?}) keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?}) wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView select(selector, …values) uploadFile(selector, …paths)
 waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText
@@ -161,7 +161,7 @@ WebKit (open result: `omp's headless WebKit browser`, or `omp's WebKit browser (
 Relay (`app: "relay"`: the user's Chrome through the omp relay):
 - No `target`: a new name opens omp's own background tab, leaving the user's tab alone (an outdated relay extension selects it instead).
   - `url` navigates that tab.
-- `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
+- `target` borrows an existing tab by URL/title substring. Reopening a name you or a parent opened keeps its tab.
 - With the extension in several Chrome profiles, a relay runs per profile: `targets()` lists the pages of each (only that relay's when `app` is a relay's URL), `target` adopts a page from whichever relay has it, and a new tab opens in the most recently started relay unless `app` is another relay's URL.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.

@@ -30,22 +30,29 @@ export async function generateOpenAIImage(
 	// Hand-built image models (SDK callers, tests) may skip `buildModel` and carry no identity.
 	const isGptImage = model.identity?.family === "gpt-image";
 	const isXAI = model.provider === "xai" || model.provider === "xai-oauth";
-	const generationBody = isXAI
-		? {
-				model: wireModelId,
-				prompt: request.prompt,
-				aspect_ratio: request.aspectRatio ?? "1:1",
-				resolution: resolveXAIResolution(request.imageSize),
-				n: count,
-				...(isGptImage ? {} : { response_format: "b64_json" }),
-			}
-		: {
-				model: wireModelId,
-				prompt: request.prompt,
-				n: count,
-				...(isGptImage ? {} : { response_format: "b64_json" }),
-				...(size ? { size } : {}),
-			};
+	// Provider-specific body params (e.g. `watermark: false` for SenseNova) ride the
+	// same `compat.extraBody` knob chat transports honor.
+	// Hand-built models may carry no resolved compat.
+	const extraBody = (model as Model<"openai-images">).compat?.extraBody;
+	const generationBody: Record<string, unknown> = {
+		...(isXAI
+			? {
+					model: wireModelId,
+					prompt: request.prompt,
+					aspect_ratio: request.aspectRatio ?? "1:1",
+					resolution: resolveXAIResolution(request.imageSize),
+					n: count,
+					...(isGptImage ? {} : { response_format: "b64_json" }),
+				}
+			: {
+					model: wireModelId,
+					prompt: request.prompt,
+					n: count,
+					...(isGptImage ? {} : { response_format: "b64_json" }),
+					...(size ? { size } : {}),
+				}),
+		...extraBody,
+	};
 	const inputImages = request.inputImages ?? [];
 	if (isXAI && inputImages.length > XAI_MAX_EDIT_IMAGES) {
 		throw new AIError.ValidationError(
@@ -90,6 +97,12 @@ export async function generateOpenAIImage(
 				form.set("n", String(count));
 				if (!isGptImage) form.set("response_format", "b64_json");
 				if (size) form.set("size", size);
+				// Multipart carries scalars only; nested values stay on the JSON routes.
+				for (const [key, value] of Object.entries(extraBody ?? {})) {
+					if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+						form.set(key, String(value));
+					}
+				}
 				// 重复的标量 `image` 字段会被判为 `duplicate_parameter`；多图须使用官方 SDK
 				// 同款的 `image[]` 数组语法。单图保留标量字段，兼容只接受 `image` 的端点。
 				const imageField = inputImages.length === 1 ? "image" : "image[]";

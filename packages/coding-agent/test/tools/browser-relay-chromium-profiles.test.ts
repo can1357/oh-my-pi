@@ -5,7 +5,7 @@ import { findUnpackedInstalls } from "../../src/tools/browser/relay/chromium-pro
 const ID = "abcdefghijklmnopabcdefghijklmnop";
 
 it("reports per profile whether the unpacked extension is loaded, switched on, and Developer mode", async () => {
-	await using home = await TempDir.create("@omp-chromium-profiles-");
+	await using home = await TempDir.create("omp-chromium-profiles-");
 	const write = (file: string, data: unknown) =>
 		Bun.write(home.join("Library/Application Support", file), typeof data === "string" ? data : JSON.stringify(data));
 	const extension = (setting: object) => ({ extensions: { settings: { [ID]: setting } } });

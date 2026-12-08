@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
@@ -12,6 +13,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -45,6 +47,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
@@ -69,7 +72,7 @@ import {
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
-import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
+import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
@@ -101,6 +104,7 @@ const TEST_MODELS: Model[] = [
 	testModel("claude-sonnet-4-20250514", "Claude Sonnet", "anthropic-messages", "anthropic"),
 	testModel("gpt-5.4", "GPT-5.4", "openai-responses", "openai"),
 ];
+const MODEL_A = `${TEST_MODELS[0]!.provider}/${TEST_MODELS[0]!.id}`;
 const MODEL_B = `${TEST_MODELS[1]!.provider}/${TEST_MODELS[1]!.id}`;
 
 function makeAssistantMessage(text: string, thinking?: string) {
@@ -162,7 +166,7 @@ class FakeAgentSession {
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
-	thinkingLevel: string | undefined;
+	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
@@ -281,7 +285,15 @@ class FakeAgentSession {
 		return true;
 	}
 
-	setThinkingLevel(level: string | undefined): void {
+	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.thinkingLevel;
+	}
+
+	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
+	}
+
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
@@ -291,6 +303,11 @@ class FakeAgentSession {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
+	}
+
+	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+		await this.setModel(model);
+		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
 	}
 
 	async retry(): Promise<boolean> {
@@ -867,6 +884,39 @@ describe("ACP agent", () => {
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
 	});
 
+	it("keeps an unprompted session/new out of session/list and deletes it on close", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+		expect(fs.existsSync(sessionFile)).toBe(true);
+
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).not.toContain(sessionId);
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(false);
+	});
+
+	it("keeps an unprompted session/new loadable after the connection ends", async () => {
+		const { harness, session } = await openSession();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.dispose();
+		expect(fs.existsSync(sessionFile)).toBe(true);
+	});
+
+	it("lists and keeps a session/new once it holds a conversation", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.sessionManager.appendMessage(userMessage("hi"));
+		session.sessionManager.appendMessage(makeAssistantMessage("hello"));
+		await session.sessionManager.flush();
+		const sessionFile = session.sessionManager.getSessionFile()!;
+
+		await harness.agent.closeSession({ sessionId });
+		expect(fs.existsSync(sessionFile)).toBe(true);
+		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
+	});
+
 	it("supports multiple live ACP sessions with model and lifecycle handlers", async () => {
 		const harness = await createHarness();
 		const first = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
@@ -940,11 +990,64 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 	});
 
-	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession({
-			elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+	it("reports the configured plan model and restores the active model and effort on Default", async () => {
+		const { harness, sessionId } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
 		});
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "auto" });
+		const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+		expect([configValue(entered, "mode"), configValue(entered, "model"), configValue(entered, "thinking")]).toEqual([
+			"plan",
+			MODEL_B,
+			"high",
+		]);
+		const planUpdate = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(planUpdate, "model"), configValue(planUpdate, "thinking")]).toEqual([MODEL_B, "high"]);
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([
+			configValue(restored, "mode"),
+			configValue(restored, "model"),
+			configValue(restored, "thinking"),
+		]).toEqual(["default", MODEL_A, "auto"]);
+	});
+
+	it("defers the plan model switch until the current ACP turn ends", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
+		});
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		try {
+			const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
+			expect([configValue(entered, "mode"), configValue(entered, "model")]).toEqual(["plan", MODEL_A]);
+			session.isStreaming = false;
+			const nextTurn = promptText(harness, sessionId, "Draft a plan");
+			expect(await settlesThisTick(nextTurn)).toBe(false);
+			idle.resolve();
+			expect((await nextTurn).stopReason).toBe("end_turn");
+		} finally {
+			session.isStreaming = false;
+			idle.resolve();
+		}
+
+		const applied = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(applied, "model"), configValue(applied, "thinking")]).toEqual([MODEL_B, "high"]);
+	});
+
+	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
+		const { harness, session, writePlan } = await openPlanSession(
+			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
+			() => Settings.instance.setModelRole("plan", `${MODEL_A}:high`),
+		);
 		const planPath = await writePlan("words-counter-plan.md");
+		const entered = updatesOf(harness, "config_option_update").at(-1)!;
+		expect(configValue(entered, "thinking")).toBe("high");
 		const before = harness.updates.length;
 		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
 
@@ -959,7 +1062,8 @@ describe("ACP agent", () => {
 		expect(session.planProposalHandler).toBeUndefined();
 		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
 		expect(modeIds(harness, before)).toContain("default");
-		expect(configValue(updatesOf(harness, "config_option_update", undefined, before)[0]!, "mode")).toBe("default");
+		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
+		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
 	});
 
 	it("plan-proposal without elicitation form does not exit plan mode", async () => {
@@ -1061,6 +1165,31 @@ describe("ACP agent", () => {
 		expect(modeIds(harness, before)).not.toContain("default");
 	});
 
+	it("keeps running when the client is gone before the bootstrap updates go out", async () => {
+		// A client that disconnects right after `session/new` fails every later write.
+		let disconnected = false;
+		const refused = Promise.withResolvers<void>();
+		const { harness, sessionId } = await openWithFakeTimers(
+			{
+				sessionUpdateHook: () => {
+					if (!disconnected) return;
+					refused.resolve();
+					throw new TypeError("Cannot write to a WritableStream that is closing or closed");
+				},
+			},
+			false,
+		);
+		disconnected = true;
+		await advanceBootstrapGuard();
+		vi.useRealTimers();
+		// Building the command list reads skills and commands from disk: the first write lands later.
+		// An unhandled rejection from that write fails this test.
+		await refused.promise;
+		await Bun.sleep(1);
+		// The session survives the failed delivery.
+		expect(harness.findSession(sessionId)).toBeDefined();
+	});
+
 	it("buffers compaction notifications until the client knows the session", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
 		session.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
@@ -1087,7 +1216,7 @@ describe("ACP agent", () => {
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
-		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel("high") },
+		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },
 		{ configId: "model", value: MODEL_B, change: (s: FakeAgentSession) => s.setModel(TEST_MODELS[1]!) },
 	])("pushes config_option_update when $configId changes internally", async ({ configId, value, change }) => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
@@ -1105,7 +1234,7 @@ describe("ACP agent", () => {
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.setThinkingLevel("medium");
+		session.setThinkingLevel(ThinkingLevel.Medium);
 		expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
 		// A prompt establishes that the client knows the session: /effort pushes exactly one update before the timer.
 		await promptText(harness, sessionId, "/effort high");
@@ -1148,7 +1277,7 @@ describe("ACP agent", () => {
 			const updates = updatesOf(harness, "config_option_update", undefined, before);
 			expect(updates).toHaveLength(1);
 			expect(configValue(updates[0]!, "thinking")).toBe("high");
-			expect(session.thinkingLevel).toBe("high");
+			expect(session.thinkingLevel).toBe(ThinkingLevel.High);
 		} finally {
 			release.resolve();
 			await prompt;
@@ -1379,6 +1508,17 @@ describe("ACP agent", () => {
 				queue: "steering",
 			});
 		}
+	});
+
+	it("replays stored plain-string user prompts without changing their text", async () => {
+		const text = " \tKeep this spacing.\r\nSecond line.\n\n";
+		const { harness } = await replay([userMessage(text), userMessage(""), makeAssistantMessage("Stored reply.")]);
+		const chunks = updatesOf(harness, "user_message_chunk");
+
+		expect(chunks.map(update => update.content)).toEqual([{ type: "text", text }]);
+		expect(getChunkMessageId(chunks[0]!)).toBeDefined();
+		expect(chunkTexts(harness)).toEqual(["Stored reply."]);
+		expectAcpNotifications(harness.updates);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
@@ -2918,6 +3058,34 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		}
 	}, 15_000);
 
+	it("loads on-disk servers named in mcp.acpServers alongside the host's, host winning on a name clash (#16783)", async () => {
+		const harness = await createHarness();
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpAcpServers.set(Settings.instance, ["delayed", "omp_acp_disk_16783"]);
+		const fixture = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+		await Bun.write(
+			path.join(harness.cwdA, ".mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					// The host's `delayed` must win: this on-disk entry would never connect.
+					delayed: { type: "stdio", command: "/nonexistent/omp-fixture-binary" },
+					omp_acp_disk_16783: fixture,
+					omp_acp_unlisted_16783: fixture,
+				},
+			}),
+		);
+		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			expect(namesOf(refreshSpy.mock.calls[0]?.[0]).sort()).toEqual([
+				`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`,
+				`mcp__omp_acp_disk_16783_${DELAYED_MCP_TOOL_NAME}`,
+			]);
+		} finally {
+			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
 	it("binds a slow server's tools before session/new returns when mcp.startupTimeoutMs covers it (#19253)", async () => {
 		const harness = await createHarness();
 		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
@@ -3009,8 +3177,12 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expires: Date.now() + 3_600_000,
 		});
 		const url = `http://127.0.0.1:${server.port}/mcp`;
+		const refreshGate = Promise.withResolvers<void>();
 		try {
 			const harness = await createHarness({ authStorage });
+			// Start reauth after the initial unauthenticated connection has failed,
+			// even when the MCP host takes longer than the default startup window.
+			cfgMcpStartupTimeoutMs.set(Settings.instance, 0);
 			const created = await harness.agent.newSession({
 				cwd: harness.cwdA,
 				mcpServers: [{ name: "expired", type: "http", url, headers: [] }],
@@ -3019,12 +3191,13 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			const session = harness.findSession(created.sessionId)!;
 
 			// Gate non-empty refreshes so the reauth prompt cannot settle while the refresh is in flight.
-			const refreshGate = Promise.withResolvers<void>();
+			const refreshStarted = Promise.withResolvers<void>();
 			const events: string[] = [];
 			session.refreshMCPTools = async tools => {
 				const names = namesOf(tools);
 				if (names.length === 0) return;
 				events.push(`refresh:start:${names.join(",")}`);
+				if (names.includes("mcp__expired_recovered_tool")) refreshStarted.resolve();
 				await refreshGate.promise;
 				events.push("refresh:done");
 			};
@@ -3034,7 +3207,14 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				return response;
 			});
 
-			await pollUntil(() => events.some(event => event.includes("mcp__expired_recovered_tool")));
+			await Promise.race([
+				refreshStarted.promise,
+				reauth.then(() => {
+					throw new Error(
+						`Reauth completed before binding recovered tools: ${harness.updates.map(chunkText).join("\n")}`,
+					);
+				}),
+			]);
 			await Bun.sleep(25);
 			expect(reauthSettled).toBe(false);
 
@@ -3047,6 +3227,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				access: "fresh-access",
 			});
 		} finally {
+			refreshGate.resolve();
 			loginSpy.mockRestore();
 			await server.stop(true);
 			database.close();

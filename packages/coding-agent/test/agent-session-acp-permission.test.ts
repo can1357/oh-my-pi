@@ -282,7 +282,7 @@ function messageIndex(role: "user" | "assistant", needle: string): number {
 }
 
 beforeAll(() => {
-	tempDir = TempDir.createSync("@pi-acp-permission-test-");
+	tempDir = TempDir.createSync("pi-acp-permission-test-");
 });
 
 afterEach(async () => {
@@ -356,6 +356,57 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
 	expect(terminals).toEqual([]);
+});
+
+it("tracks one ACP user wait and exposes upstream approval targets", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const waitForUser = spyOn(session!, "waitForUser");
+	let promptCalls = 0;
+	let holds = 0;
+	let releases = 0;
+	const context = testToolContext(settings, {
+		onApprovalPrompt: () => {
+			promptCalls++;
+		},
+		awaitingApproval: () => {
+			holds++;
+			return () => {
+				releases++;
+			};
+		},
+	});
+	try {
+		await run("write", { path: "Target.txt" }, { ctx: context });
+		expect(tool.executeCalls).toBe(1);
+		expect(waitForUser).toHaveBeenCalledTimes(1);
+		expect([promptCalls, holds, releases]).toEqual([1, 1, 1]);
+		expect(bridge.requests[0]).toMatchObject({
+			title: "write",
+			content: [{ type: "content", content: { type: "text", text: expect.stringContaining("Target.txt") } }],
+		});
+	} finally {
+		waitForUser.mockRestore();
+	}
 });
 
 it.each(["replace", "mutate"] as const)(

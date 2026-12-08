@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,13 +12,18 @@ import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions, holdApiKey, onDispose } from "./helpers/t-agent-session-7";
 
 type PromptCustomMessage = RpcSkillCommandSession["promptCustomMessage"];
 
 const BODY = "Review the supplied code carefully.";
 const image = { type: "image" as const, data: "fake-png", mimeType: "image/png" };
+const WAIT_MS = 5_000;
 
 let dir: string;
 let skillPath: string;
@@ -30,6 +35,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
+	await disposeTestSessions();
 	await removeWithRetries(dir);
 });
 
@@ -98,21 +105,28 @@ async function settleUntil(condition: () => boolean, timeoutMs = 5000): Promise<
 }
 
 describe("dispatchRpcSkillPrompt", () => {
-	/** Dispatch `message` for an idle session; prompt-result frames land in `frames`. */
+	/** Dispatch `message` using an idle stub, or observe a real session when provided. */
 	function dispatch(
 		session: RpcSkillCommandSession,
 		options: {
 			message?: string;
-			frames?: object[];
+			onResult?: (frame: RpcPromptResultFrame) => void;
+			real?: AgentSession;
 			onError?: (error: Error) => void;
 			images?: (typeof image)[];
 			isCurrent?: () => boolean;
 		} = {},
 	) {
 		const results = new RpcPromptResults(
-			{ isRunActive: false, isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0 },
-			frame => options.frames?.push(frame),
+			options.real ?? {
+				isRunActive: false,
+				isStreaming: false,
+				hasAdmittedSubmission: false,
+				queuedMessageCount: 0,
+			},
+			frame => options.onResult?.(frame),
 		);
+		if (options.real) onDispose(options.real.subscribe(event => results.observe(event)));
 		return dispatchRpcSkillPrompt({
 			ticket: results.begin("cmd"),
 			results,
@@ -124,6 +138,22 @@ describe("dispatchRpcSkillPrompt", () => {
 			images: options.images,
 			isCurrent: options.isCurrent,
 		});
+	}
+
+	function recordDispatch(session: RpcSkillCommandSession, real?: AgentSession, images?: (typeof image)[]) {
+		const frames: object[] = [];
+		const reported = Promise.withResolvers<void>();
+		const response = dispatch(session, {
+			real,
+			images,
+			onResult: frame => {
+				frames.push(frame);
+				reported.resolve();
+			},
+		}).then(data => {
+			frames.push({ type: "response", id: "cmd", data });
+		});
+		return { frames, response, reported: reported.promise };
 	}
 
 	test("answers the prompt command once admitted, before the skill dispatch completes", async () => {
@@ -208,21 +238,92 @@ describe("dispatchRpcSkillPrompt", () => {
 		expect(calls).toHaveLength(0);
 	});
 
-	test("emits a non-invoked completion frame when the dispatch bails before the turn starts", async () => {
-		// The abort-overtakes-preflight race: promptCustomMessage bails before agent.prompt(),
-		// so no agent_end is ever emitted.
-		const frames: object[] = [];
-		expect(
-			await dispatch(
-				skillSession(async () => false),
-				{ frames },
-			),
-		).toEqual({ agentInvoked: true });
-		await settleUntil(() => frames.length === 1);
-		expect(frames).toEqual([
-			{ type: "prompt_result", id: "cmd", agentInvoked: false, status: "completed", sessionSettled: true },
-		]);
-	});
+	test.each([
+		{ name: "reports aborted when a real skill prompt is dropped during turn setup", withImage: false },
+		{ name: "reports aborted when a real skill prompt is dropped during image preparation", withImage: true },
+	])(
+		"$name",
+		async ({ withImage }) => {
+			const laterRelease = Promise.withResolvers<void>();
+			const {
+				session: real,
+				modelRegistry,
+				mock: model,
+			} = createTestSession({
+				responses: [
+					async () => {
+						await laterRelease.promise;
+						return { content: ["Later"] };
+					},
+				],
+			});
+			onDispose(() => laterRelease.resolve());
+			const getApiKey = modelRegistry.getApiKey;
+			let hold: { reached: Promise<void>; release: () => void };
+			if (withImage) {
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				onDispose(() => release.resolve());
+				vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+					if (images?.length) {
+						reached.resolve();
+						await release.promise;
+					}
+					return images;
+				});
+				hold = { reached: reached.promise, release: release.resolve };
+			} else {
+				hold = holdApiKey(modelRegistry);
+			}
+			const command = recordDispatch(
+				skillSession((message, options) => real.promptCustomMessage(message, options)),
+				real,
+				withImage ? [image] : undefined,
+			);
+			await withTimeout(hold.reached, WAIT_MS, "Skill did not reach the hold");
+			if (withImage) {
+				expect(command.frames).toEqual([]);
+			} else {
+				await withTimeout(command.response, WAIT_MS, "Skill was not admitted before turn setup");
+				// holdApiKey holds every call; keep this skill blocked but let Q fetch its key normally.
+				modelRegistry.getApiKey = getApiKey;
+			}
+			await withTimeout(real.abort({ reason: USER_INTERRUPT_LABEL }), WAIT_MS, "Abort did not finish");
+			const started = Promise.withResolvers<void>();
+			const unsubscribe = real.subscribe(event => {
+				if (event.type === "agent_start") started.resolve();
+			});
+			const later = real.prompt("later");
+			try {
+				await withTimeout(
+					Promise.race([
+						started.promise,
+						later.then(() => {
+							throw new Error("Q settled without starting");
+						}),
+					]),
+					WAIT_MS,
+					"Q never started",
+				);
+			} finally {
+				unsubscribe();
+			}
+			hold.release();
+			await withTimeout(command.response, WAIT_MS, "No skill command response after the drop");
+			laterRelease.resolve();
+			await withTimeout(later, WAIT_MS, "Q did not finish");
+			await withTimeout(command.reported, WAIT_MS, "No skill prompt_result");
+			const flushed = Promise.withResolvers<void>();
+			setImmediate(flushed.resolve);
+			await withTimeout(flushed.promise, WAIT_MS, "Result did not flush");
+			expect(model.calls).toHaveLength(1);
+			expect(command.frames).toEqual([
+				{ type: "response", id: "cmd", data: { agentInvoked: true } },
+				expect.objectContaining({ type: "prompt_result", id: "cmd", agentInvoked: true, status: "aborted" }),
+			]);
+		},
+		45_000,
+	);
 
 	test("forwards attached images to promptCustomMessage", async () => {
 		const { session, calls } = recordingSession();

@@ -86,7 +86,7 @@ describe("task sibling prompt-cache routing", () => {
 	 * yield; all others answer with text.
 	 */
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
-		const directory = TempDir.createSync("@omp-task-cache-");
+		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 		const authStorage = await AuthStorage.create(directory.join("auth.db"));
 		cleanups.push(() => directory.remove().catch(() => {}));

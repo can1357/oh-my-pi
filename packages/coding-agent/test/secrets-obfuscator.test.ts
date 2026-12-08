@@ -172,6 +172,43 @@ describe("Unicode empty regex matches", () => {
 	});
 });
 
+describe("SecretObfuscator stream cuts", () => {
+	it("settles only prefixes whose redaction the rest of the text cannot change", () => {
+		const obfuscator = new SecretObfuscator(
+			[
+				...builtinCredentialSecretEntries(),
+				{ type: "plain", content: "open sesame now" },
+				{ type: "regex", content: "(?:alpha|gamma)\\s+beta" },
+			],
+			"Q".repeat(43),
+		);
+		const armor = (edge: string) => `-----${edge} PRIVATE KEY-----`;
+		const text = [
+			"Intro words before anything else.",
+			"say open sesame now please",
+			`token gh${"p_"}Zx9Qm2Lp7Rt4Vb8Nc1Kd5Hf3Jg6Ws0YeAa1Bb done`,
+			`Authorization: ${"Bearer"} abcdefghijklmnopqrstuvwx1234 ok`,
+			"alpha  beta then gamma\nbeta",
+			armor("BEGIN"),
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+			armor("END"),
+			"trailing words that let everything above settle, with enough of them to pass the window.",
+		].join("\n");
+		const whole = obfuscator.obfuscate(text);
+		for (const secret of ["sesame", "Zx9Qm2", "abcdefghij", "alpha  beta", "gamma\nbeta", "MIIEvQ"]) {
+			expect(whole).not.toContain(secret);
+		}
+		let cut = 0;
+		for (let length = 1; length <= text.length; length++) {
+			const next = obfuscator.streamPrefixEnd(text.slice(0, length), cut);
+			expect(next).toBeGreaterThanOrEqual(cut);
+			cut = next;
+			expect(whole.startsWith(obfuscator.obfuscate(text.slice(0, cut)))).toBe(true);
+		}
+		expect(cut).toBeGreaterThan(text.indexOf("trailing"));
+	});
+});
+
 describe("builtinCredentialSecretEntries", () => {
 	// Issue #6968: unconfigured credential-shaped tokens must be hidden from the
 	// provider AND restored byte-exact in tool-call arguments (edit `old_string`).
@@ -409,7 +446,7 @@ describe("SecretObfuscator named secrets", () => {
 	});
 
 	it("creates a persisted placeholder key only for named secrets in auto mode and protects it one-way", async () => {
-		using dir = TempDir.createSync("@pi-named-obfuscator-");
+		using dir = TempDir.createSync("pi-named-obfuscator-");
 		const options = { cwd: dir.path(), agentDir: dir.path(), keyDir: dir.path(), includeScanner: false };
 		const configured = "not-a-session-secret";
 		await Bun.write(dir.join("secrets.yml"), `- type: plain\n  content: ${configured}\n`);
