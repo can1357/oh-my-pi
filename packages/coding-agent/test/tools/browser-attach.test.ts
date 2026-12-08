@@ -778,17 +778,18 @@ describe("pickElectronTarget", () => {
 			expect(await run(name, pageSize)).toMatchObject({ value: asked });
 			// Reopening the live tab resizes it the same way.
 			await invoke({ action: "open", name, app, viewport: { width: 400, height: 800 } });
-			expect(await run(name, pageSize)).toMatchObject({ value: { width: 400, height: 800, deviceScaleFactor: 2 } });
 			// A viewport larger than the user's window is still just emulation on this tab.
 			const emulated = await run(
 				name,
 				`const client = await page.createCDPSession();
 try {
+	const reopened = await tab.evaluate(() => ${windowSize});
 	const { windowId, bounds } = await client.send("Browser.getWindowForTarget");
 	const width = bounds.width + 200;
 	await tab.emulate({ viewport: { width, height: 800, scale: 2 } });
 	const after = await client.send("Browser.getWindowBounds", { windowId });
 	return {
+		reopened,
 		viewportApplied: (await tab.evaluate(() => innerWidth)) === width,
 		windowUnchanged: after.bounds.width === bounds.width && after.bounds.height === bounds.height,
 	};
@@ -796,7 +797,13 @@ try {
 	await client.detach();
 }`,
 			);
-			expect(emulated).toMatchObject({ value: { viewportApplied: true, windowUnchanged: true } });
+			expect(emulated).toMatchObject({
+				value: {
+					reopened: { width: 400, height: 800, deviceScaleFactor: 2 },
+					viewportApplied: true,
+					windowUnchanged: true,
+				},
+			});
 		},
 		30_000,
 	);

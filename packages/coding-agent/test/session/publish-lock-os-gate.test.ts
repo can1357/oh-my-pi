@@ -30,7 +30,7 @@ function holdGate(lockPath: string, whileHeld: () => void): void {
 }
 
 it("refuses to steal an aged contentless lock while a live holder owns the gate", () => {
-	using dir = TempDir.createSync("omp-publish-gate-");
+	using dir = TempDir.createSync("@omp-publish-gate-");
 	const { storage, sessionPath, lockPath, read } = setup(dir);
 	holdGate(lockPath, () => {
 		fs.writeFileSync(lockPath, "");
@@ -45,7 +45,7 @@ it("refuses to steal an aged contentless lock while a live holder owns the gate"
 });
 
 it("fails an append closed while another writer owns the gate, poisoning the writer", async () => {
-	using dir = TempDir.createSync("omp-publish-gate-");
+	using dir = TempDir.createSync("@omp-publish-gate-");
 	const { storage, sessionPath, lockPath, read } = setup(dir);
 	const writer = storage.openWriter(sessionPath);
 	// Appends do not claim the lockfile, so only the gate keeps them out of another process's

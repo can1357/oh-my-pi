@@ -448,7 +448,7 @@ describe("spotlight shaping", () => {
 	});
 
 	it("keeps source passages with the right signatures after command output shifts their rows", async () => {
-		await using temp = await TempDir.create("spotlight-outline");
+		await using temp = await TempDir.create("@spotlight-outline");
 		const { lines, peaks } = auditStages();
 		const code = lines.join("\n");
 		await Bun.write(temp.join("audit.ts"), code);
