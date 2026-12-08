@@ -20,6 +20,7 @@ import {
 	type OptionNote,
 } from "../../tools/html-form/data";
 import {
+	type FormBlock,
 	type FormField,
 	type HtmlForm,
 	parseHtmlForm,
@@ -27,6 +28,7 @@ import {
 	type TextField,
 } from "../../tools/html-form/parse";
 import { Block, tspSpans } from "../forms/html-form/html-form";
+import { fenced } from "../transcript/figures/svg-figure";
 import type { ToolHead, ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -197,12 +199,22 @@ function DraftField(props: { readonly field: FormField; readonly nodeKey: string
 	);
 }
 
+/**
+ * A draft content block. An `<svg>` is a fence Tern draws as it grows (the parser closes what is still open, so
+ * each update is a whole picture); the rest draw as the panel draws them, an `<img>` as its stand-in.
+ */
+function DraftBlock(props: { readonly block: FormBlock; readonly nodeKey: string }): JSXNode {
+	const { block, nodeKey } = props;
+	if (block.kind === "svg") return <md key={nodeKey} role="omp.ask.figure" text={fenced("svg", block.markup)} />;
+	return Block({ nodeKey, block, maxLines: 0 });
+}
+
 /** A draft deck card: its content over its swipe directions. */
 function DraftCard(props: { readonly card: SwipeCard; readonly nodeKey: string }): JSXNode {
 	const { card, nodeKey } = props;
 	return (
 		<col key={nodeKey} role="omp.ask.field" gap="xs">
-			{card.blocks.map((block, at) => Block({ nodeKey: `${nodeKey}.${at}`, block, maxLines: 0 }))}
+			{card.blocks.map((block, at) => DraftBlock({ block, nodeKey: `${nodeKey}.${at}` }))}
 			<text
 				key="swipe"
 				role="omp.ask.text"
@@ -218,7 +230,7 @@ function DraftCard(props: { readonly card: SwipeCard; readonly nodeKey: string }
 
 /**
  * The form as it streams in: its sections in order (legends, content, fields) and its deck's cards. Nothing is
- * answerable, and pictures stay stand-ins: the ask panel draws them once the call runs.
+ * answerable; the ask panel takes over once the call runs.
  */
 function DraftForm(props: { readonly form: HtmlForm }): JSXNode {
 	const { form } = props;
@@ -232,7 +244,7 @@ function DraftForm(props: { readonly form: HtmlForm }): JSXNode {
 					{section.blocks.map((block, at) =>
 						block.kind === "field"
 							? DraftField({ field: block.field, nodeKey: `q${form.fields.indexOf(block.field)}` })
-							: Block({ nodeKey: `c${s}.${at}`, block, maxLines: 0 }),
+							: DraftBlock({ block, nodeKey: `c${s}.${at}` }),
 					)}
 				</col>
 			))}
