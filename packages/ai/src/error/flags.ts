@@ -537,11 +537,11 @@ const ERROR_KIND_LABELS: readonly [Flag, string][] = [
 ];
 
 const STATUS_MESSAGE_PATTERNS = [
-	/\bstatus(?:_code)?[:=]\s*(\d{3})\b/i,
-	/\bstatus\s+(\d{3})\b/i,
-	/\bHTTP\s+(\d{3})\b/i,
+	/^\s*([1-5]\d{2})(?=$|[\s:])/,
+	/\bstatus(?:[ _]code)?\s*[:=#]?\s*(\d{3})\b/i,
+	/\bHTTP(?:\/\d(?:\.\d)?)?\s+(\d{3})\b/i,
 	/\bAPI error\s*\((\d{3})\)/i,
-	/\b(?:error|failed)\s*[:=]?\s*(\d{3})\b/i,
+	/\b(?:error(?:\s+code)?|code|returned|responded with|failed(?: with)?)\s*[:=#]?\s*(\d{3})\b/i,
 	/(?:^|\s)(\d{3})\s+(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)/,
 ] as const;
 
@@ -1315,6 +1315,135 @@ export function isPayloadRejection(message: AssistantMessage): boolean {
 	const { errorMessage } = message;
 	if (message.stopReason !== "error" || !errorMessage) return false;
 	return matchesPayloadRejectionText(errorMessage);
+}
+
+const IMAGE_NOUN = String.raw`(?:image(?:s|_url|_data)?|input_image)`;
+const IMAGE_MIME_PATTERN = /\bimage\/[a-z0-9.+-]+\b/i;
+const IMAGE_REJECTION_WORD = String.raw`(?:invalid|malformed|corrupt(?:ed)?|unsupported|unrecognized|unknown|unexpected|rejected|disabled|not\s+supported|not\s+enabled|only\s+supported|does\s+not\s+support|doesn't\s+support)`;
+const IMAGE_SIZE_OR_COUNT_WORD = String.raw`(?:exceed(?:s|ed|ing)?|too\s+(?:large|big|small|many)|max(?:imum)?|limit|dimensions?|pixels?|base64)`;
+const VISION_CAPABILITY_TOKEN = String.raw`(?<![A-Za-z0-9._/-])\b(?:vision|multimodal|multi-modal)\b(?![-_/A-Za-z0-9])`;
+
+const IMAGE_REJECTION_PATTERNS = [
+	new RegExp(String.raw`\b${IMAGE_REJECTION_WORD}\b[^\n]{0,100}\b${IMAGE_NOUN}\b`, "i"),
+	new RegExp(String.raw`\b${IMAGE_NOUN}\b[^\n]{0,100}\b${IMAGE_REJECTION_WORD}\b`, "i"),
+	new RegExp(
+		String.raw`\b(?:could\s+not|couldn't|cannot|can't|unable\s+to|failed\s+to)\b[^\n]{0,80}\b${IMAGE_NOUN}\b`,
+		"i",
+	),
+	new RegExp(
+		String.raw`\b${IMAGE_NOUN}\b[^\n]{0,60}\b(?:could\s+not|couldn't|cannot|can't|unable\s+to|failed\s+to)\s+(?:be\s+)?(?:processed|decoded|read|loaded|fetched|parsed)\b`,
+		"i",
+	),
+	new RegExp(
+		String.raw`\b(?:processing|decoding|reading|loading|fetching|parsing)\s+(?:error|failed)\b[^\n]{0,60}\b${IMAGE_NOUN}\b`,
+		"i",
+	),
+	new RegExp(
+		String.raw`\b${IMAGE_NOUN}\b[^\n]{0,60}\b(?:processing|decoding|reading|loading|fetching|parsing)\s+(?:error|failed)\b`,
+		"i",
+	),
+	new RegExp(String.raw`\b${IMAGE_NOUN}\b[^\n]{0,100}\b${IMAGE_SIZE_OR_COUNT_WORD}\b`, "i"),
+	new RegExp(String.raw`\b${IMAGE_SIZE_OR_COUNT_WORD}\b[^\n]{0,60}\b${IMAGE_NOUN}\b`, "i"),
+	new RegExp(
+		String.raw`\b(?:too\s+many|more\s+than\s+\d+|at\s+most\s+\d+|up\s+to\s+\d+|max(?:imum)?(?:\s+number)?\s+of|limit\s+of\s+\d+)\s+${IMAGE_NOUN}\b`,
+		"i",
+	),
+	new RegExp(
+		String.raw`\b(?:number|count)\s+of\s+${IMAGE_NOUN}\b[^\n]{0,60}\b(?:exceed(?:s|ed|ing)?|max(?:imum)?|limit|too\s+many)\b`,
+		"i",
+	),
+	new RegExp(String.raw`\b${IMAGE_NOUN}\s+count\b[^\n]{0,60}\b(?:exceed(?:s|ed|ing)?|max(?:imum)?|limit)\b`, "i"),
+	new RegExp(String.raw`\bonly\s+\d+\s+${IMAGE_NOUN}\b[^\n]{0,40}\b(?:allowed|permitted|supported)\b`, "i"),
+	new RegExp(
+		String.raw`\b(?:unsupported|invalid|unknown|unrecognized|not\s+supported)\b[^\n]{0,60}\bimage\s+(?:format|type|media[_-]?type|mime(?:[ _-]?type)?)\b`,
+		"i",
+	),
+	new RegExp(String.raw`\bimage\/[a-z0-9.+-]+\b[^\n]{0,60}\b${IMAGE_REJECTION_WORD}\b`, "i"),
+	new RegExp(String.raw`\b${IMAGE_REJECTION_WORD}\b[^\n]{0,60}\bimage\/[a-z0-9.+-]+\b`, "i"),
+	/\bimage\s+input\s+error\b/i,
+] as const;
+const VISION_REJECTION_PATTERNS = [
+	new RegExp(String.raw`\b(?:does\s+not|doesn't|do\s+not|don't)\s+support\s+${VISION_CAPABILITY_TOKEN}`, "i"),
+	new RegExp(
+		String.raw`${VISION_CAPABILITY_TOKEN}\s+(?:(?:input(?:s)?|content|requests?|capabilit(?:y|ies)|support)\s+)?(?:(?:is|are)\s+)?(?:not\s+(?:supported|enabled)|unsupported|disabled)\b`,
+		"i",
+	),
+	new RegExp(
+		String.raw`\b(?:unsupported|invalid|rejected|disabled)\s+${VISION_CAPABILITY_TOKEN}\s+(?:input(?:s)?|content|requests?)\b`,
+		"i",
+	),
+	new RegExp(String.raw`${VISION_CAPABILITY_TOKEN}\s+input\s+error\b`, "i"),
+] as const;
+const MEDIA_TYPE_REJECTION_PATTERN =
+	/\b(?:unsupported|invalid|unknown|unrecognized|not\s+supported)\b[^\n]{0,60}\b(?:media[_-]?type|mime(?:[ _-]?type)?)\b|\b(?:media[_-]?type|mime(?:[ _-]?type)?)\b[^\n]{0,60}\b(?:unsupported|invalid|unknown|unrecognized|not\s+supported)\b/i;
+const NON_IMAGE_MEDIA_TYPE_PATTERN =
+	/\b(?:media[_-]?type|mime(?:[ _-]?type)?)\s*(?:is\s+|[:=]\s*)?['"`]?(?:application|audio|video|text|font|multipart)\/[a-z0-9.+-]+\b/i;
+const MODEL_SELECTOR_ERROR_PATTERN =
+	/\b(?:invalid|unknown|unrecognized|unsupported|missing)\s+model(?:\s+(?:id|name))?\b|(?<!\b(?:for|on|by|with|in|of|to)\s+)\bmodel\s+(?!(?:is|are|was|were|be|been|being|does|doesn't|do|don't|did|didn't|can|cannot|can't|could|couldn't|has|have|had|will|won't|would|should|may|might|must|not|for|to|with|on|in|at|by|of|that|which|this|the|a|an)\b)['"`]?[A-Za-z0-9._:/-]+['"`]?\s+(?:is\s+)?(?:not\s+(?:found|available|supported|enabled|allowed)|does\s+not\s+exist|doesn't\s+exist|unavailable|unsupported|invalid|unknown|deprecated|retired)\b|\bmodel\b[^\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|unavailable|deprecated|retired)\b|\bmodel_not_found\b/i;
+const MODEL_NAMED_VISION_PATTERN = /\bmodel\s+['"`]?(?:vision|multimodal|multi-modal)\b/i;
+const TOOL_SCHEMA_PATTERN = /\b(?:tools?|functions?|input_schema|json[ _-]?schema|structured[ _-]?outputs?|strict)\b/i;
+const PROVIDER_IMAGE_CONTENT_PATH_PATTERN =
+	/\b(?:messages|input)(?:\.\d+|\[\d+\])\.content(?:\.\d+|\[\d+\])?\.(?:image|image_url|input_image)\b/i;
+const PROVIDER_TEXT_CONTENT_PATH_PATTERN = /\b(?:messages|input)(?:\.\d+|\[\d+\])\.content(?:\.\d+|\[\d+\])?\.text\b/i;
+const IMAGE_RETRY_HINT_PATTERN =
+	/\b(?:please\s+retry|try\s+again|retry\s+your\s+request|temporar(?:y|ily)(?:\s+|[_-])unavailable)\b/i;
+const IMAGE_REJECTION_VETO_FLAGS =
+	Flag.Transient |
+	Flag.AuthFailed |
+	Flag.UsageLimit |
+	Flag.Grammar |
+	Flag.AccountPolicy |
+	Flag.ContentBlocked |
+	Flag.RetriesExhausted;
+
+function hasRejectedImageEvidence(text: string): boolean {
+	if (PROVIDER_IMAGE_CONTENT_PATH_PATTERN.test(text)) return true;
+	if (
+		MODEL_SELECTOR_ERROR_PATTERN.test(text) ||
+		NON_IMAGE_MEDIA_TYPE_PATTERN.test(text) ||
+		PROVIDER_TEXT_CONTENT_PATH_PATTERN.test(text) ||
+		TOOL_SCHEMA_PATTERN.test(text)
+	) {
+		return false;
+	}
+	return (
+		IMAGE_REJECTION_PATTERNS.some(pattern => pattern.test(text)) ||
+		(MEDIA_TYPE_REJECTION_PATTERN.test(text) && IMAGE_MIME_PATTERN.test(text)) ||
+		(!MODEL_NAMED_VISION_PATTERN.test(text) && VISION_REJECTION_PATTERNS.some(pattern => pattern.test(text)))
+	);
+}
+
+function isTransientImageErrorText(text: string): boolean {
+	return IMAGE_RETRY_HINT_PATTERN.test(text) || isTimeoutText(text) || ALIYUN_MM_GATEWAY_PATTERN.test(text);
+}
+
+/** A 400/422-style rejection of an image input, not a retryable fetch or transport failure. */
+export function isImageRejection(message: AssistantMessage): boolean {
+	if (message.stopReason !== "error") return false;
+	const text = message.errorClassificationMessage ?? message.errorMessage;
+	if (!text) return false;
+	const displayText = message.errorMessage !== text ? message.errorMessage : undefined;
+	const errorStatus =
+		status(message) ??
+		statusFromId(message.errorId) ??
+		status({ message: text }) ??
+		(displayText ? status({ message: displayText }) : undefined);
+	if (errorStatus !== undefined && errorStatus !== 400 && errorStatus !== 422) return false;
+	if (
+		isTransientImageErrorText(text) ||
+		(displayText && isTransientImageErrorText(displayText)) ||
+		isSignedContentRejection(message.api, message) ||
+		!hasRejectedImageEvidence(text)
+	) {
+		return false;
+	}
+	const id = classifyMessage(message);
+	if (id & IMAGE_REJECTION_VETO_FLAGS) return false;
+	// The generic numeric limit heuristic also matches "exceeds the limit of 8000 pixels".
+	return (
+		!is(id, Flag.ContextOverflow) ||
+		(GENERIC_LIMIT_OVERFLOW_PATTERN.test(text) && !hasTokenContextOverflowEvidence(text))
+	);
 }
 
 /** Dual-flagged 413 (PayloadRejected + ContextOverflow) with no provider-reported token excess (#9235).
