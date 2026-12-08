@@ -18,8 +18,8 @@
  * compaction starts and where auto-compaction fires.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type FittedSeg, fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -29,6 +29,7 @@ import { sessionAccentHex } from "../../status/accent";
 import type { StatusContext } from "../../status/facts";
 import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
+import { hoverHighlight } from "../hover";
 import { plainSeparator } from "./status-line";
 
 const RESET = "\x1b[0m";
@@ -89,7 +90,7 @@ function embeddedWidth(context: StatusContext): number {
 }
 
 /** The gauge rule of `width` cells between the groups. */
-function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintContext): string {
+function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintContext, hovered = false): string {
 	const { theme } = cx;
 	const accentHex = look.accent ? sessionAccentHex(theme, look.accent) : undefined;
 	const lit = accentHex ? fgSgr(accentHex, theme.depth) : theme.fgSgr("borderAccent");
@@ -150,7 +151,7 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	const unused = theme.fgSgr("border");
 	const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
 	const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
-	let out = BG_DEFAULT;
+	let out = hovered ? "" : BG_DEFAULT;
 	let active = "";
 	let i = 0;
 	while (i < width) {
@@ -190,7 +191,9 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 		}
 		out += text;
 	}
-	return `${out}\x1b[39m`;
+	const rendered = `${out}\x1b[39m`;
+	if (!hovered) return rendered;
+	return hoverHighlight(theme, rendered);
 }
 
 function paintTop(node: UiNode, cx: PaintContext): Block {
@@ -234,8 +237,11 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	const sepSgr = theme.fgSgr("statusLineSep");
 	const capSgr = bg.replace("\x1b[48;", "\x1b[38;");
 	const unfaint = look.faint ? "\x1b[22m" : "";
+	const restoreBg = look.transparent ? "" : bg;
 	const group = (texts: readonly string[], separator: string): string =>
-		texts.length === 0 ? "" : `${bg}${fg} ${texts.join(` ${sepSgr}${separator}${fg} `)} ${RESET}`;
+		texts.length === 0
+			? ""
+			: `${bg}${fg} ${texts.map(text => (restoreBg ? text.replaceAll(BG_DEFAULT, restoreBg) : text)).join(` ${sepSgr}${separator}${fg} `)} ${RESET}`;
 	const left = group(
 		fit.left.map(seg => seg.text),
 		sep.left,
@@ -250,11 +256,51 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 			(caps ? `${capSgr}${unfaint}${caps.right}${RESET}` : "")
 		: "";
 	const rightRow = right ? (caps ? `${capSgr}${unfaint}${caps.left}${RESET}` : "") + right : "";
+	const hits: Hit[] = [];
+	const pushGroupHits = (slots: readonly FittedSeg[], startCol: number, separator: string): void => {
+		const sepWidth = visibleWidth(separator);
+		let col = startCol;
+		for (const slot of slots) {
+			const click = (slot.node.props() as { actions?: { readonly click?: string } }).actions?.click;
+			if (slot.hits && slot.hits.length > 0) {
+				for (const hit of slot.hits) hits.push({ ...hit, col: hit.col + col });
+			} else if (click) {
+				hits.push({ row: 0, col, width: slot.width, height: 1, node: slot.node, act: click });
+			}
+			col += slot.width + sepWidth + 2;
+		}
+	};
+	if (fit.left.length > 0) {
+		pushGroupHits(fit.left, visibleWidth(bandCap) + 1, sep.left);
+	}
 	let row: string;
-	if (width === 0 || (chip && (!leftRow || !rightRow))) row = leftRow + (leftRow && rightRow ? " " : "") + rightRow;
-	else row = leftRow + gauge(look, Math.max(1, width - fit.leftWidth - fit.rightWidth), embedded, cx) + rightRow;
+	let rightStart: number;
+	if (width === 0 || (chip && (!leftRow || !rightRow))) {
+		rightStart = leftRow ? fit.leftWidth + (rightRow ? 1 : 0) : 0;
+		row = leftRow + (leftRow && rightRow ? " " : "") + rightRow;
+	} else {
+		const gaugeLen = Math.max(1, width - fit.leftWidth - fit.rightWidth);
+		const contextNode = embedded ? look.segs.find(isContext) : undefined;
+		const gaugeHovered = contextNode !== undefined && cx.hovered(contextNode)?.item === "gauge";
+		if (contextNode) {
+			hits.push({
+				row: 0,
+				col: fit.leftWidth,
+				width: gaugeLen,
+				height: 1,
+				node: contextNode,
+				act: "status.context",
+				item: "gauge",
+			});
+		}
+		rightStart = fit.leftWidth + gaugeLen;
+		row = leftRow + gauge(look, gaugeLen, embedded, cx, gaugeHovered) + rightRow;
+	}
+	if (fit.right.length > 0) {
+		pushGroupHits(fit.right, rightStart + (caps ? visibleWidth(caps.left) : 0) + 1, sep.right);
+	}
 	if (look.faint) row = `\x1b[2m${row.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`;
-	return { rows: [row] };
+	return hits.length > 0 ? { rows: [row], hits } : { rows: [row] };
 }
 
 defineRolePainter("status", "omp.status.top", paintTop);

@@ -128,6 +128,8 @@ export interface AppFrameOptions {
 /** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
 interface LiveBar {
 	readonly actions: ComposerBarRoutes;
+	/** Terminal-specific status-bar actions overriding or extending `actions` (e.g. copy CWD, open subagents/jobs). */
+	readonly terminalActions?: Readonly<Record<string, () => void>>;
 	readonly rate?: Accessor<number | undefined>;
 	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
 	readonly providerIcon?: Accessor<boolean>;
@@ -206,15 +208,12 @@ export class AppFrame {
 				? { autocompleteMaxVisible: options.autocompleteMaxVisible }
 				: {}),
 			symbol: key => currentTheme().symbols.symbol(key),
+			onFocus: () => {
+				if (!this.chromeBlocked()) this.shell.focus(this.composer.field);
+			},
+			pointerBlocked: () => this.chromeBlocked(),
 		});
-		this.composer.addActionHandler((act, value) => {
-			if (!isComposerBarAction(act)) return false;
-			const routes = this.#barLive.peek()?.actions;
-			// The prediction's controls wait for the session's: the last click replays on releaseStartupInput.
-			if (routes) routes[act](value);
-			else this.#startupClick = { act, value };
-			return true;
-		});
+		this.composer.addActionHandler((act, value) => this.#dispatchBarAction(act, value, false));
 		// The fullscreen transcript's scroll keys go ahead of the editor's page keys (the completion
 		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
 		// brings the transcript back to its live end.
@@ -333,7 +332,15 @@ export class AppFrame {
 		const shown = (this.#barLine = signal(statusLine));
 		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
+		const line = createStatusLine({
+			settings: view.settings,
+			facts: view.facts,
+			placement,
+			onAction: act => {
+				if (this.chromeBlocked()) return;
+				this.#dispatchBarAction(act, undefined, true);
+			},
+		});
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
@@ -495,10 +502,38 @@ export class AppFrame {
 		return this.#barLive.peek() ? undefined : this.#barLine?.peek().facts().context;
 	}
 
+	/** Whether overlays or blocking dock dialogs currently own pointer/keyboard input over composer chrome. */
+	chromeBlocked(): boolean {
+		return (
+			this.shell.overlays.open() ||
+			this.editorArea() !== undefined ||
+			this.shell.dock.slot("approval").occupied() ||
+			this.shell.dock.slot("ask").occupied()
+		);
+	}
+
+	/** Route a status-bar action (terminal clicks prefer `terminalActions`; prepaint clicks buffer until release). */
+	#dispatchBarAction(act: string, value: string | undefined, terminal: boolean): boolean {
+		const liveBar = this.#barLive.peek();
+		if (terminal) {
+			const override = liveBar?.terminalActions?.[act];
+			if (override) {
+				override();
+				return true;
+			}
+		}
+		if (!isComposerBarAction(act)) return false;
+		if (liveBar) liveBar.actions[act](value);
+		else this.#startupClick = { act, value, terminal };
+		return true;
+	}
+
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
 	#startupKeys: ((replay?: boolean) => void) | undefined;
 	/** The last bar control clicked while the bar was a startup prediction. */
-	#startupClick: { readonly act: ComposerBarAction; readonly value: string | undefined } | undefined;
+	#startupClick:
+		| { readonly act: ComposerBarAction; readonly value: string | undefined; readonly terminal: boolean }
+		| undefined;
 
 	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupInput}. */
 	holdStartupKeys(release: (replay?: boolean) => void): void {
@@ -515,7 +550,14 @@ export class AppFrame {
 		this.#startupKeys = undefined;
 		this.#startupClick = undefined;
 		release?.(options?.replay);
-		if (click && options?.replay) this.#barLive.peek()?.actions[click.act](click.value);
+		if (click && options?.replay) {
+			const liveBar = this.#barLive.peek();
+			if (liveBar) {
+				const override = click.terminal ? liveBar.terminalActions?.[click.act] : undefined;
+				if (override) override();
+				else liveBar.actions[click.act](click.value);
+			}
+		}
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 

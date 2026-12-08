@@ -525,6 +525,8 @@ export interface InteractiveModeContext {
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
+	/** Whether overlays or blocking dock dialogs (`editorArea`, `approval`, `ask`) currently own input over chrome controls. */
+	chromeBlocked(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
@@ -1111,6 +1113,9 @@ export interface InteractiveModeContext {
 	/** Re-query terminal appearance for an explicit display reset, then immediately replay the display. */
 	resetDisplayAfterAppearanceRefresh(): void;
 	handleDequeue(): void;
+	handleEditQueuedMessage?(kind: "steering" | "follow-up", index: number): void;
+	handleSendQueuedMessage?(kind: "steering" | "follow-up", index: number): Promise<void>;
+	handleDeleteQueuedMessage?(kind: "steering" | "follow-up", index: number): void;
 	handleImagePaste(): Promise<boolean>;
 	/** Attach a pasted image path to the main editor or an image-accepting prompt; other prompts refuse. */
 	handleImagePathPaste(path: string): Promise<void>;

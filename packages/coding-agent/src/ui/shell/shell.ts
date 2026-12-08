@@ -250,15 +250,9 @@ export class Shell {
 		this.#unwatchMouse = createRoot(dispose => {
 			effect(() => {
 				const inline = this.#inlineMouse();
-				// Fullscreen owns button drags; native surfaces keep their existing mouse mode.
+				// Fullscreen owns pointer hover, clicks and drags; native surfaces keep their existing mouse mode.
 				const fullscreen = !host.native && options.screen?.() === "fullscreen";
-				const tracking = !fullscreen
-					? inline
-					: options.fullscreenMouse?.() === false
-						? "off"
-						: inline === "any"
-							? "any"
-							: "drag";
+				const tracking = !fullscreen ? inline : options.fullscreenMouse?.() === false ? "off" : "any";
 				host.setMouse(this.overlays.mouse() ?? tracking);
 			});
 			return dispose;

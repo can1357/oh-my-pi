@@ -139,6 +139,12 @@ export interface PaintContext {
 	 * pointer tracking (`setMouse("any")`).
 	 */
 	hovered(node: UiNode): PointerHover | undefined;
+	/**
+	 * Whether terminal pointer tracking is enabled (true while `setMouse` is not
+	 * `"off"`, false offline or when mouse reporting is off). Reading it repaints
+	 * the block when tracking toggles.
+	 */
+	readonly pointer: boolean;
 	/** Decorative motion is off (blink, fade, pulse, sweeps): such kinds draw their still frame. */
 	readonly reduceMotion: boolean;
 	/** Milliseconds per spinner frame; 0 draws spinners still (see `spinnerIndex`). */
@@ -250,6 +256,8 @@ export interface PaintEnvironment {
 	readonly images?: PaintImages;
 	/** The hit under the pointer; absent: no pointer tracking. */
 	readonly hover?: Accessor<PointerHover | null>;
+	/** Whether terminal pointer tracking is active; absent: false (offline / mouse off). */
+	readonly pointer?: Accessor<boolean>;
 }
 
 const kCache = Symbol("pi-tui.term.paint-cache");
@@ -338,6 +346,9 @@ function createContext(env: PaintEnvironment, width: number, height: number | un
 			const hover = env.hover?.();
 			return hover && hover.node === node ? hover : undefined;
 		},
+		get pointer() {
+			return env.pointer?.() ?? false;
+		},
 		get reduceMotion() {
 			return env.reduceMotion();
 		},
@@ -361,6 +372,7 @@ export interface StaticEnvironment extends PaintEnvironment {
 	setTheme(theme: Theme): void;
 	setReduceMotion(reduce: boolean): void;
 	setSpinnerInterval(interval: number): void;
+	setPointer(pointer: boolean): void;
 }
 
 /** A paint environment with fixed inputs, for tests and offline rendering. */
@@ -374,6 +386,7 @@ export function staticEnvironment(
 		hyperlinks?: boolean;
 		textSizing?: boolean;
 		images?: PaintImages;
+		pointer?: boolean;
 	},
 ): StaticEnvironment {
 	const themeSignal = signal(theme);
@@ -382,6 +395,7 @@ export function staticEnvironment(
 	const reduceMotion = signal(options?.reduceMotion ?? false);
 	const spinnerInterval = signal(options?.spinnerInterval ?? DEFAULT_SPINNER_INTERVAL_MS);
 	const hyperlinks = signal(options?.hyperlinks ?? false);
+	const pointer = signal(options?.pointer ?? false);
 	return {
 		theme: themeSignal,
 		clock,
@@ -389,6 +403,7 @@ export function staticEnvironment(
 		reduceMotion,
 		spinnerInterval,
 		hyperlinks,
+		pointer,
 		...(options?.textSizing ? { textSizing: () => true } : {}),
 		...(options?.images ? { images: options.images } : {}),
 		setFocus: node => focus.set(node),
@@ -396,5 +411,6 @@ export function staticEnvironment(
 		setTheme: next => themeSignal.set(next),
 		setReduceMotion: reduce => reduceMotion.set(reduce),
 		setSpinnerInterval: interval => spinnerInterval.set(interval),
+		setPointer: active => pointer.set(active),
 	};
 }

@@ -20,11 +20,22 @@ import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
 
+/** Per-item pointer controls enabled on a queued message (omitted flags default to true). */
+export interface QueuedItemActions {
+	readonly edit?: boolean;
+	readonly send?: boolean;
+	readonly delete?: boolean;
+}
+
 /** Queued messages under one heading. */
 export interface QueuedMessageGroup {
 	/** Which queue the messages wait in; picks the heading and the native icon. */
 	readonly kind: "steering" | "follow-up";
 	readonly messages: readonly RichText[];
+	/** Leading entries already claimed or delivering (cannot be edited, sent or deleted). */
+	readonly lockedCount?: number;
+	/** Per-item action overrides when specific items have restricted capabilities (e.g. `/compact` yield or remote session). */
+	readonly itemActions?: readonly QueuedItemActions[];
 }
 
 /** The heading of each kind of group. */
@@ -39,8 +50,27 @@ export class QueueModel {
 	readonly groups = signal<readonly QueuedMessageGroup[]>([]);
 	/** The `app.message.dequeue` key. */
 	readonly dequeueKey = signal("alt+up");
-	/** The Edit control (natively): the dequeue key's handler. */
+	/** The Edit control (natively) and footer hint: the dequeue key's handler. */
 	onEdit: (() => void) | undefined;
+	/** Edit one queued message by group and index (restores it to the composer). */
+	onEditItem: ((kind: QueuedMessageGroup["kind"], index: number) => void) | undefined;
+	/** Immediately send or promote one queued message by group and index. */
+	onSendItem: ((kind: QueuedMessageGroup["kind"], index: number) => void) | undefined;
+	/** Delete one queued message by group and index without restoring it to the composer. */
+	onDeleteItem: ((kind: QueuedMessageGroup["kind"], index: number) => void) | undefined;
+}
+
+/** Parse `<kind>:<index>` from a queued-item action payload. */
+function parseQueueTarget(
+	payload: string,
+): { readonly kind: QueuedMessageGroup["kind"]; readonly index: number } | undefined {
+	const sep = payload.lastIndexOf(":");
+	if (sep <= 0) return undefined;
+	const kind = payload.slice(0, sep);
+	if (kind !== "steering" && kind !== "follow-up") return undefined;
+	const index = Number.parseInt(payload.slice(sep + 1), 10);
+	if (!Number.isInteger(index) || index < 0) return undefined;
+	return { kind, index };
 }
 
 /** See the module docs. */
@@ -106,7 +136,27 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 				gap="xs"
 				term={{ groups, key }}
 				onAction={act => {
-					if (act === "queue.edit") model.onEdit?.();
+					if (act === "queue.edit") {
+						model.onEdit?.();
+						return;
+					}
+					if (act.startsWith("queue.edit=")) {
+						const target = parseQueueTarget(act.slice("queue.edit=".length));
+						if (target) {
+							if (model.onEditItem) model.onEditItem(target.kind, target.index);
+							else model.onEdit?.();
+						}
+						return;
+					}
+					if (act.startsWith("queue.send=")) {
+						const target = parseQueueTarget(act.slice("queue.send=".length));
+						if (target) model.onSendItem?.(target.kind, target.index);
+						return;
+					}
+					if (act.startsWith("queue.delete=")) {
+						const target = parseQueueTarget(act.slice("queue.delete=".length));
+						if (target) model.onDeleteItem?.(target.kind, target.index);
+					}
 				}}
 			>
 				{pills}

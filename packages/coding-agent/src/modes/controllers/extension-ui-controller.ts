@@ -897,8 +897,8 @@ export class ExtensionUiController {
 
 	/**
 	 * Shows a local ask above the composer, which stays; the ask takes the keys unless the composer
-	 * holds a draft. `cancel` settles it unanswered. Returns the unmount, which gives the composer its
-	 * place and the keys back.
+	 * holds a draft and currently has focus. `cancel` settles it unanswered. Returns the unmount, which
+	 * gives the composer its place and the keys back.
 	 */
 	#mountAsk(
 		view: () => JSXNode,
@@ -913,7 +913,7 @@ export class ExtensionUiController {
 		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
 		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
-		if (this.ctx.composer.text().trim()) setFocused?.(false);
+		if (this.ctx.composer.text().trim() && this.#composerFocused()) setFocused?.(false);
 		else this.focusAsk();
 		return () => {
 			if (this.#ask.peek() === ask) this.#ask.set(undefined);

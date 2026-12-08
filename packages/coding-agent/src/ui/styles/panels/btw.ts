@@ -1,10 +1,12 @@
 /** Side-answer looks: the `<inject>` card and the `/btw` sheet. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTextProps } from "@oh-my-pi/pi-wire";
+import { hoverDangerHighlight } from "../hover";
 import { boxRows, hintText, plainText, propsOf, roleOf, termOf } from "./common";
 
 defineRolePainter("card", "omp.btw.inject", (node, cx): Block => {
@@ -37,17 +39,12 @@ interface BtwSheetTerm {
 
 const TONE_COLORS: Readonly<Record<string, string>> = { success: "success", warning: "warning", error: "error" };
 
-/**
- * A titled sheet (`/btw`, `/omfg`): the `term.title` (plus a copy badge) on a
- * rounded box, the body children between the head and the footer, then the
- * footer: status and hints joined by ` · ` (all in the sheet's tone when it
- * has one).
- */
-export function paintSheet(node: UiNode, cx: PaintContext): Block {
+function sheetContent(
+	node: UiNode,
+	cx: PaintContext,
+	inner: number,
+): { readonly content: string[]; readonly title: string } {
 	const theme = cx.theme;
-	const width = cx.width;
-	if (width < 4) return EMPTY_BLOCK;
-	const inner = width - 4;
 	const term = termOf<BtwSheetTerm>(node);
 	const content: string[] = [""];
 	const children = node.children();
@@ -63,10 +60,92 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 		content.push(...wrap(footerText(node, footer, theme), inner));
 	}
 	const title = `${(term.title ?? "").replace(/[\r\n]+/g, " ")}${term.copied ? " ✓ Copied" : ""}`;
-	return { rows: boxRows(theme, title, content, width) };
+	return { content, title };
 }
 
-defineRolePainter("col", "omp.overlay.btw", paintSheet);
+/**
+ * A titled sheet (`/btw`, `/omfg`, `/cleanse`): the `term.title` (plus a copy badge) on a
+ * rounded box, the body children between the head and the footer, then the
+ * footer: status and hints joined by ` · ` (all in the sheet's tone when it
+ * has one).
+ */
+export function paintSheet(node: UiNode, cx: PaintContext): Block {
+	const width = cx.width;
+	if (width < 4) return EMPTY_BLOCK;
+	const { content, title } = sheetContent(node, cx, width - 4);
+	return { rows: boxRows(cx.theme, title, content, width) };
+}
+
+/** Interactive `/btw` sheet: focus-aware border, top-right `[×]` close button, and click shield when pointer tracking is active. */
+function paintBtwSheet(node: UiNode, cx: PaintContext): Block {
+	if (!cx.pointer) return paintSheet(node, cx);
+	const theme = cx.theme;
+	const width = cx.width;
+	if (width < 4) return EMPTY_BLOCK;
+	const inner = width - 4;
+	const { content, title } = sheetContent(node, cx, inner);
+	const borderColor = cx.focused(node) ? "borderAccent" : "border";
+	const box = theme.symbols.box;
+	const edge = (text: string): string => theme.fg(borderColor, text);
+	const closeLabel = theme.symbols.preset === "ascii" ? "[x]" : "[×]";
+	const closeWidth = visibleWidth(closeLabel);
+	const showClose = width >= closeWidth + 7;
+	const titleBudget = showClose ? Math.max(0, inner - closeWidth - 3) : inner;
+	const label = title === "" || titleBudget === 0 ? "" : truncate(` ${title} `, titleBudget, theme.symbols.ellipsis);
+	const labelWidth = visibleWidth(label);
+	const closeHovered = cx.hovered(node)?.act === "btw.close";
+	let top: string;
+	let closeCol: number | undefined;
+	if (showClose) {
+		const fill = Math.max(0, width - 3 - labelWidth - closeWidth - 3);
+		closeCol = 2 + labelWidth + fill + 1;
+		const closeText = closeHovered ? hoverDangerHighlight(theme, closeLabel) : theme.fg("dim", closeLabel);
+		top =
+			`${edge(`${box.topLeft}${box.horizontal}`)}` +
+			`${label && theme.style("strong", theme.fg("accent", label))}` +
+			`${edge(box.horizontal.repeat(fill))}` +
+			` ${closeText} ` +
+			`${edge(`${box.horizontal}${box.topRight}`)}`;
+	} else {
+		const fill = Math.max(0, width - 3 - labelWidth);
+		top =
+			`${edge(`${box.topLeft}${box.horizontal}`)}` +
+			`${label && theme.style("strong", theme.fg("accent", label))}` +
+			`${edge(`${box.horizontal.repeat(fill)}${box.topRight}`)}`;
+	}
+	const rows = [top];
+	for (const row of content)
+		rows.push(`${edge(box.vertical)} ${padTo(truncate(row, inner, ""), inner)} ${edge(box.vertical)}`);
+	rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
+	const hits: Hit[] = [{ row: 0, col: 0, width, height: rows.length, node, item: "body", act: "btw.focus" }];
+	if (closeCol !== undefined) {
+		hits.push({ row: 0, col: closeCol, width: closeWidth, height: 1, node, item: "close", act: "btw.close" });
+	}
+	return { rows, hits };
+}
+
+defineRolePainter("col", "omp.overlay.btw", paintBtwSheet);
+
+defineRoleWidget("col", "omp.overlay.btw", {
+	mouse(node, mouse, _at, cx, hit) {
+		if (mouse.action !== "press") return false;
+		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") return false;
+		if (mouse.button === "left") {
+			if (hit.act === "btw.close") {
+				cx.emit({ type: "action", key: cx.keypath, act: "btw.close", mods: mouse.mods });
+				return true;
+			}
+			if (node.handlers.onFocus) {
+				cx.emit({ type: "focus", key: cx.keypath });
+			} else {
+				cx.focus(node);
+			}
+			return true;
+		}
+		// Absorb non-left presses inside the panel so clicks never pass through to underlying regions.
+		return true;
+	},
+});
 
 function footerText(sheet: UiNode, footer: UiNode, theme: Theme): string {
 	if (footer.kind === "text") return styledText(theme, propsOf<TspTextProps>(footer).spans);
