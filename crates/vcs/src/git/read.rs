@@ -1043,9 +1043,9 @@ impl GitRepo {
 	///
 	/// The latest entry that moved HEAD never matches when a commit made it, so
 	/// content written and committed in one run counts as a change. A no-op
-	/// entry that leaves HEAD in place is skipped when the entry directly below
-	/// it created HEAD, as `git worktree add -b` leaves a `reset: moving to
-	/// HEAD`.
+	/// entry in a linked worktree that leaves HEAD in place is skipped when the
+	/// entry directly below it created HEAD, as `git worktree add -b` leaves a
+	/// `reset: moving to HEAD`.
 	/// Restoring HEAD's content over uncommitted work (`git checkout -- path`,
 	/// `git reset --hard`, an edit) replaces content no previous HEAD recorded,
 	/// so it counts too. Content is compared as `git add` would stage it (clean
@@ -1081,11 +1081,12 @@ impl GitRepo {
 				};
 				// A no-op entry leaves HEAD where it was. `git worktree add -b`
 				// writes one (`reset: moving to HEAD`) directly on top of
-				// creating the worktree's HEAD; the creation below it is the
-				// move that checked the files out. Only that immediate creation
-				// is used: a later no-op of the user's own stays the latest
-				// entry, so a discarded edit still counts.
-				if first.previous_oid == first.new_oid {
+				// creating a linked worktree's HEAD; the creation below it is
+				// the move that checked the files out. Scope this to linked
+				// worktrees: a clone's first reset sits directly above the
+				// clone's creation entry and must still count. A later no-op of
+				// the user's own stays the latest entry too.
+				if self.is_linked_worktree() && first.previous_oid == first.new_oid {
 					match lines.next() {
 						Some(Ok(line)) if line.previous_oid.is_null() => line,
 						Some(Ok(_)) | None => first,
@@ -1689,6 +1690,23 @@ mod tests {
 		fs::remove_file(branched.join("f.txt"))?;
 		git(&branched, &["reset", "-q", "--hard"])?;
 		assert!(!worktree.checked_out("f.txt", None, two)?);
+
+		// A clone's first no-op reset is not its creation either: restoring a
+		// missing tracked file must still count.
+		let clone_dir = tempfile::tempdir()?;
+		let clone_dest = clone_dir.path().join("cloned");
+		git(root, &[
+			"clone",
+			"-q",
+			"-b",
+			"main",
+			root.to_str().expect("temp path is UTF-8"),
+			clone_dest.to_str().expect("temp path is UTF-8"),
+		])?;
+		let cloned = GitRepo::require(&clone_dest)?;
+		fs::remove_file(clone_dest.join("f.txt"))?;
+		git(&clone_dest, &["reset", "-q", "--hard"])?;
+		assert!(!cloned.checked_out("f.txt", None, two)?);
 		Ok(())
 	}
 
