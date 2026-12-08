@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- IRC messages between agents now render as IRC cards (sender → recipient, collapsible body) instead of raw `<irc>…</irc>` text ([#22260](https://github.com/can1357/oh-my-pi/issues/22260))
+- Background job and other system notices now appear in dedicated blocks without exposing the `<system-notice>` wrapper ([#22260](https://github.com/can1357/oh-my-pi/issues/22260)).
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

@@ -73,6 +73,8 @@ export interface UserMessage {
 	richText?: readonly RichTextPart[];
 	/** True if the message was injected by the system (e.g. auto-continue). */
 	synthetic?: boolean;
+	/** A parent agent's IRC steer: sender and raw body; `content` holds the model-facing `<irc>` envelope. */
+	parentIrc?: { from: string; body: string };
 	/** Unix timestamp in milliseconds. */
 	timestamp: number;
 }

@@ -1,3 +1,4 @@
+import type { ImageContent, SessionEntry, TextContent } from "@oh-my-pi/pi-wire";
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import "./transcript-dom-shim";
@@ -59,6 +60,109 @@ it("renders both host strings and guest text blocks as user Markdown", () => {
 	});
 	expect(countElements(html, ".tr-row--user .tr-md code")).toBe(1);
 	expect(countElements(html, ".tr-row--user .tr-md strong")).toBe(1);
+});
+
+it("renders IRC traffic as cards with the message body, never the harness envelope", () => {
+	const irc = (id: string, customType: string, details: Record<string, unknown>, content: string): SessionEntry => ({
+		type: "custom_message",
+		id,
+		parentId: null,
+		timestamp: TIMESTAMP,
+		customType,
+		content,
+		details,
+		display: true,
+	});
+	const html = render({
+		entries: [
+			irc(
+				"in",
+				"irc:incoming",
+				{ id: "m1", from: "Scout", message: "found **two** callers" },
+				"<irc>\nIncoming IRC message from agent `Scout`:\n\nfound **two** callers\n\nIf response expected, reply via `write`\n</irc>",
+			),
+			irc(
+				"relay",
+				"irc:relay",
+				{ from: "Anna", to: "Ben", body: "rebased" },
+				"[IRC `Anna` → `Ben`]\n\nrebased",
+			),
+			message("steer", {
+				role: "user",
+				content: '[Wait interrupted by message]\n<irc from="parent" agent="Main">\nkeep going\n</irc>',
+				parentIrc: { from: "Main", body: "keep going" },
+				timestamp: 1,
+			}),
+		],
+	});
+	expect(html).not.toContain("irc&gt;");
+	expect(html).not.toContain("<irc");
+	expect(html).not.toContain("reply via");
+	expect(countElements(html, ".tr-irc")).toBe(3);
+	expect(countElements(html, ".tr-irc .tr-md strong")).toBe(1);
+	expect(html).toContain("IRC ← Scout");
+	expect(html).toContain("IRC Anna → Ben");
+	expect(html).toContain("IRC ← Main");
+	expect(html).toContain("keep going");
+	expect(countElements(html, ".tr-row--user")).toBe(0);
+});
+
+it("renders a background result as a system notice without losing its Markdown or image", () => {
+	const notice = (id: string, customType: string, content: string | (TextContent | ImageContent)[]): SessionEntry => ({
+		type: "custom_message",
+		id,
+		parentId: null,
+		timestamp: TIMESTAMP,
+		customType,
+		content,
+		display: true,
+	});
+	const html = render({
+		entries: [
+			notice("result", "async-result", [
+				{ type: "text", text: '<system-notice id="job">\nBackground job **done**.\n</system-notice>' },
+				{ type: "image", mimeType: "image/png", data: "aW1hZ2U=" },
+			]),
+			notice("notify", "async-notify", "<system-notice>\nBackground job output matched /ready/.\n</system-notice>"),
+		],
+	});
+
+	expect(html).not.toContain("system-notice");
+	expect(countElements(html, 'aside[aria-label="System notice"]')).toBe(2);
+	expect(html).toContain("Background job output matched /ready/.");
+	expect(countElements(html, 'aside[aria-label="System notice"] strong')).toBe(1);
+	expect(countElements(html, 'aside[aria-label="System notice"] img')).toBe(1);
+});
+
+it("does not turn a prompt or an incomplete envelope into a system notice", () => {
+	const html = render({
+		entries: [
+			userEntry("host", "<system-notice>Literal host text</system-notice>"),
+			{
+				type: "custom_message",
+				id: "guest",
+				parentId: null,
+				timestamp: TIMESTAMP,
+				customType: "collab-prompt",
+				content: "<system-notice>Literal guest text</system-notice>",
+				display: true,
+			},
+			{
+				type: "custom_message",
+				id: "incomplete",
+				parentId: null,
+				timestamp: TIMESTAMP,
+				customType: "async-notify",
+				content: "<system-notice>\nTruncated notice",
+				display: true,
+			},
+		],
+	});
+
+	expect(countElements(html, 'aside[aria-label="System notice"]')).toBe(0);
+	expect(html).toContain("&lt;system-notice&gt;Literal host text&lt;/system-notice&gt;");
+	expect(html).toContain("&lt;system-notice&gt;Literal guest text&lt;/system-notice&gt;");
+	expect(html).toContain("&lt;system-notice&gt;<br>Truncated notice");
 });
 
 it("follows the tail when live, but preserves manual scroll until the next reconnect", () => {
