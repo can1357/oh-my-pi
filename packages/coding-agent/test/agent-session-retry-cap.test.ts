@@ -51,7 +51,6 @@ const GPT55 = "openai/gpt-5.5";
 const CODEX = "openai-codex/gpt-5.6-sol";
 const GEMINI = "google/gemini-3.7-flash";
 const GO_FLASH = "opencode-go/deepseek-v4-flash";
-const GO_PRO = "opencode-go/deepseek-v4-pro";
 const DAY = 24 * 3_600_000;
 
 const RATE_LIMIT_ERROR =
