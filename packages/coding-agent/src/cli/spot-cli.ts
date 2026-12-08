@@ -2,8 +2,8 @@
  * `omp spot`: Stencil Spotlight's attention over one file's lines, printed
  * with each line heat-tinted by its score.
  */
-import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
-import chalk from "@oh-my-pi/pi-utils/chalk";
+import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
+import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
@@ -12,7 +12,7 @@ import { SpotlightClient, SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scoreBatches } from "../spotlight/shape/run";
 import { cfgSpotlightModel, cfgSpotlightThinking, cfgSpotlightUrl } from "../spotlight/settings";
-import { encodeHeat, SPOTLIGHT_VIEW_LINES } from "../tools/details/spotlight";
+import { encodeHeat, heatRanks, SPOTLIGHT_VIEW_LINES } from "../tools/details/spotlight";
 import { lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 
@@ -39,43 +39,107 @@ const BAR_CELLS = 3;
 /** Left-anchored block of 0–7 eighths of a cell. */
 const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
-/** Heat bar of each digit `0`–`9`: (digit + 1) tenths of {@link BAR_CELLS} cells, space-padded to them. */
-const HEAT_BARS = Array.from({ length: 10 }, (_, heat) => {
-	const eighths = Math.round(((heat + 1) * BAR_CELLS * 8) / 10);
-	return `${"█".repeat(eighths >> 3)}${EIGHTHS[eighths & 7]}`.padEnd(BAR_CELLS);
-});
+/** Heat bar of each length in eighths, 0 through {@link BAR_CELLS} full cells, space-padded to them. */
+const BARS = Array.from({ length: BAR_CELLS * 8 + 1 }, (_, eighths) =>
+	`${"█".repeat(eighths >> 3)}${EIGHTHS[eighths & 7]}`.padEnd(BAR_CELLS),
+);
 
-/** Bar of an unscored line. */
-const NO_BAR = " ".repeat(BAR_CELLS);
+/** Minimap ticks, one to eight eighths of a cell tall. */
+const TICKS = "▁▂▃▄▅▆▇█";
 
-/** Text style of one heat digit: cold lines faint, hotter lines cyan → yellow → red. */
-function heatPaint(digit: string): (text: string) => string {
-	if (digit === "-") return chalk.dim;
-	const heat = digit.charCodeAt(0) - 48;
-	if (heat >= 9) return chalk.redBright;
-	if (heat >= 8) return chalk.red;
-	if (heat >= 6) return chalk.yellow;
-	if (heat >= 3) return chalk.cyan;
-	return chalk.dim;
+/** Heat gradient by rank, cold grey → cyan → yellow → red, each stop with its 16-color stand-in. */
+const HEAT_STOPS = [
+	{ at: 0, hex: "#6e7681", basic: chalk.dim },
+	{ at: 0.33, hex: "#4fb3c8", basic: chalk.cyan },
+	{ at: 0.67, hex: "#e5c07b", basic: chalk.yellow },
+	{ at: 0.89, hex: "#f07050", basic: chalk.red },
+	{ at: 1, hex: "#ff3b3b", basic: chalk.redBright },
+];
+
+/** Steps of the smooth gradient: ranks round to the nearest. */
+const RAMP_STEPS = 32;
+
+/** Style of a heat rank (0 coldest … 1 hottest; null unscored). */
+type HeatPaint = (rank: number | null) => ChalkInstance;
+
+/** Color of the heat gradient at rank `t`, blended between its neighboring {@link HEAT_STOPS}. */
+function heatHex(t: number): string {
+	let i = 1;
+	while (i < HEAT_STOPS.length - 1 && t > HEAT_STOPS[i].at) i++;
+	const from = HEAT_STOPS[i - 1];
+	const to = HEAT_STOPS[i];
+	return mixHex(from.hex, to.hex, (t - from.at) / (to.at - from.at));
+}
+
+/**
+ * Heat styles for this terminal: the gradient in {@link RAMP_STEPS} steps with 256 colors or more; with 16, the basic
+ * color of the stop at or below the rank, since the gradient's greys would map to cyan. Unscored lines are faint.
+ */
+function heatPainter(): HeatPaint {
+	if (chalk.level < 2) {
+		return rank =>
+			rank === null ? chalk.dim : (HEAT_STOPS.findLast(stop => rank >= stop.at) ?? HEAT_STOPS[0]).basic;
+	}
+	const ramp = Array.from({ length: RAMP_STEPS + 1 }, (_, step) => chalk.hex(heatHex(step / RAMP_STEPS)));
+	return rank => (rank === null ? chalk.dim : ramp[Math.round(rank * RAMP_STEPS)]);
+}
+
+/**
+ * The whole file's heat in at most `width` cells, one run of lines per cell: each cell's tick as tall and as hot as
+ * the run's mean rank, stretched so the coldest run sits lowest and the hottest highest. A run with no scored line
+ * stays blank.
+ */
+function minimap(ranks: readonly (number | null)[], width: number, paintOf: HeatPaint): string {
+	const cells = Math.min(width, ranks.length);
+	const means: (number | null)[] = [];
+	let lo = 1;
+	let hi = 0;
+	for (let cell = 0; cell < cells; cell++) {
+		const end = Math.floor(((cell + 1) * ranks.length) / cells);
+		let sum = 0;
+		let count = 0;
+		for (let i = Math.floor((cell * ranks.length) / cells); i < end; i++) {
+			const rank = ranks[i];
+			if (rank === null) continue;
+			sum += rank;
+			count++;
+		}
+		const mean = count ? sum / count : null;
+		if (mean !== null) {
+			lo = Math.min(lo, mean);
+			hi = Math.max(hi, mean);
+		}
+		means.push(mean);
+	}
+	let out = "";
+	for (const mean of means) {
+		if (mean === null) {
+			out += " ";
+			continue;
+		}
+		const level = hi > lo ? (mean - lo) / (hi - lo) : mean;
+		out += paintOf(level)(TICKS[Math.round(level * (TICKS.length - 1))]);
+	}
+	return out;
 }
 
 /** The scored file, each line after its number, heat digit, heat bar and a `│` rule, tinted by heat. */
-function printHeat(source: readonly string[], heat: string): void {
-	const digits = heat.padEnd(source.length, "-");
+function printHeat(source: readonly string[], ranks: readonly (number | null)[], paintOf: HeatPaint): void {
 	const width = String(source.length).length;
 	// Cut to the terminal on a TTY, past the `NNN d bar │ ` gutter; keep full lines when piped.
 	const room = process.stdout.isTTY ? Math.max(1, process.stdout.columns - width - BAR_CELLS - 6) : undefined;
 	const rule = chalk.dim("│");
 	const out: string[] = [];
 	for (let i = 0; i < source.length; i++) {
-		const digit = digits[i];
-		const paint = heatPaint(digit);
+		const rank = ranks[i];
+		const paint = paintOf(rank);
 		const text = replaceTabs(source[i]);
 		const shown = room === undefined ? text : truncateToWidth(text, room);
+		// Digit as `encodeHeat` writes it; the bar from one eighth up, so a scored line never draws blank.
 		const mark =
-			digit === "-"
-				? `${chalk.dim("·")} ${NO_BAR}`
-				: `${chalk.dim(paint(digit))} ${paint(HEAT_BARS[digit.charCodeAt(0) - 48])}`;
+			rank === null
+				? `${chalk.dim("·")} ${BARS[0]}`
+				: `${chalk.dim(paint(String(Math.round(rank * 9))))} ${paint(BARS[1 + Math.round(rank * (BARS.length - 2))])}`;
 		const gutter = `${chalk.dim(String(i + 1).padStart(width))} ${mark} ${rule}`;
 		out.push(shown ? `${gutter} ${paint(shown)}` : gutter);
 	}
@@ -147,7 +211,6 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		});
 		const tokens = replies.reduce((total, reply) => total + reply.inputTokens, 0);
 		const cost = replies.reduce((total, reply) => total + reply.costUsd, 0);
-		const heat = encodeHeat(scores);
 		if (cmd.json) {
 			const payload = {
 				path: cmd.path,
@@ -157,7 +220,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 				totalLines: all.length,
 				truncated: read.truncated,
 				scores,
-				heat,
+				heat: encodeHeat(scores),
 				usage: { calls: batches.length, ms, inputTokens: tokens, costUsd: cost },
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -174,7 +237,10 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 				`spot ${cmd.path} · ${source.length} lines · ${client.model}/${thinking} · ${batches.length} request${batches.length === 1 ? "" : "s"} · ${formatDuration(ms)} · ${formatNumber(tokens)} tokens · $${cost.toFixed(4)}\n`,
 			),
 		);
-		printHeat(source, heat);
+		const ranks = heatRanks(scores);
+		const paintOf = heatPainter();
+		if (process.stderr.isTTY) process.stderr.write(`${minimap(ranks, process.stderr.columns, paintOf)}\n`);
+		printHeat(source, ranks, paintOf);
 	} catch (error) {
 		if (!(error instanceof SpotlightError)) throw error;
 		console.error(chalk.red(`Error: ${error.message}`));
