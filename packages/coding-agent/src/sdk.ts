@@ -4263,7 +4263,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolName: string,
 		): Record<string, unknown> {
 			if (
-				!obfuscator?.obfuscates() ||
+				!obfuscator?.hasSecrets() ||
 				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
 				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
 			)
@@ -4279,7 +4279,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.obfuscates()) return undefined;
+			if (!obfuscator?.hasSecrets()) return undefined;
 			return {
 				prepareArguments: (args, toolName) => prepareSecretArguments(obfuscator, args, toolName),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
