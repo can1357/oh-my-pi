@@ -8,7 +8,11 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import {
+	type CompactionMethod,
+	DEFAULT_COMPACTION_METHOD_ORDER,
+	resolveSpeculationMethod,
+} from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -88,6 +92,7 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "shake"
 		>
 	>;
 
@@ -887,6 +892,30 @@ describe("async speculative compaction", () => {
 		await maintenance.speculationCompletion();
 		expect(endpointCalls()).toBe(2);
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
+	});
+
+	it("runs no handoff beside the live loop on a text-only route without server compaction, and shakes at the threshold", async () => {
+		useModel("zai", "glm-4.7");
+		const generateHandoffDocument = vi.fn(async () => "## Goal\nContinue from the handoff.\n");
+		const shake = vi.fn(async () => ({
+			mode: "elide" as const,
+			toolResultsDropped: 4,
+			blocksDropped: 0,
+			tokensFreed: 30_000,
+		}));
+		maintenance = createMaintenance({
+			methodOrder: [...DEFAULT_COMPACTION_METHOD_ORDER],
+			generateHandoffDocument,
+			shake,
+		});
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(maintenance.speculationState).toBe("idle");
+
+		await runThreshold();
+		expect(shake).toHaveBeenCalledTimes(1);
+		expect(generateHandoffDocument).not.toHaveBeenCalled();
+		expect(compactions()).toHaveLength(0);
 	});
 
 	describe("handoff speculation", () => {

@@ -25,6 +25,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompactionDropUseless,
+	cfgCompactionIdleThresholdTokens,
 	cfgCompactionKeepRecentTokens,
 	cfgCompactionMethodOrder,
 	cfgCompactionThresholdPercent,
@@ -1006,6 +1007,62 @@ describe("AgentSession shake", () => {
 			expect(shakeSpy).toHaveBeenCalledTimes(1);
 			expect(compactSpy).toHaveBeenCalled();
 			expect(findEvent("auto_compaction_start", "context-full")).toBeDefined();
+		});
+
+		const stubSoftSummary = () =>
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "compacted after shake",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+		it("leaves history intact and moves on when it cannot save its recovery artifact", async () => {
+			useShake({ percent: 1 });
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			const original = "X ".repeat(20_000);
+			seedToolResult(original);
+			// Past the automatic pass's 16k protected tail.
+			sessionManager.appendMessage(userText(`newer context\n${"tail ".repeat(20_000)}`, Date.now() + 2));
+			syncAgent();
+			vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValue(
+				new Error("artifact directory unavailable"),
+			);
+			vi.spyOn(sessionManager, "saveArtifact").mockResolvedValue(undefined);
+			const compactSpy = stubSoftSummary();
+
+			endTurn();
+			await session.waitForIdle();
+
+			expect(branchToolResults()[0]!.content).toEqual([{ type: "text", text: original }]);
+			expect(findEvent("auto_compaction_end", "shake")).toMatchObject({
+				skipped: true,
+				errorMessage: expect.stringContaining("could not save a recovery artifact"),
+			});
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it("hands idle maintenance to the next method while shake leaves usage at the idle threshold", async () => {
+			useShake({});
+			cfgCompactionKeepRecentTokens.set(session.settings, 1);
+			cfgCompactionIdleThresholdTokens.set(session.settings, 50_000);
+			sessionManager.appendMessage(userText("seed", Date.now() - 2));
+			sessionManager.appendMessage(
+				assistant([{ type: "text", text: "alpha beta gamma delta epsilon ".repeat(3_000) }], {
+					timestamp: Date.now() - 1,
+				}),
+			);
+			syncAgent();
+			const shakeSpy = shakeResult(1_000);
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 60_000, contextWindow: 200_000, percent: 30 });
+			const compactSpy = stubSoftSummary();
+
+			await session.runIdleCompaction();
+
+			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(findEvent("auto_compaction_start", "context-full")).toMatchObject({ reason: "idle" });
 		});
 	});
 

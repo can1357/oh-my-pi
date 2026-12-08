@@ -623,7 +623,10 @@ export interface SessionMaintenanceHost {
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
-	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
+	shake(
+		mode: ShakeMode,
+		options?: { config?: ShakeConfig; signal?: AbortSignal; requireArtifact?: boolean },
+	): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
@@ -732,6 +735,14 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  * frames fail their font fit), or `failed` when the render threw.
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
+
+/** A shake that must keep its originals recoverable could not save its artifact; it rewrote nothing. */
+class ShakeArtifactUnavailableError extends Error {
+	constructor() {
+		super("shake could not save a recovery artifact");
+		this.name = "ShakeArtifactUnavailableError";
+	}
+}
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
@@ -1142,7 +1153,9 @@ export class SessionMaintenance {
 	 *   replays natively is left untouched: removing it would save nothing at
 	 *   the provider. Kept blocks are reported through {@link ShakeResult.thinkingBlocksKept}.
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
-	 *   with short placeholders that embed a `local://N.log` recovery link.
+	 *   with short placeholders that embed a `local://N.log` recovery link. When
+	 *   that artifact cannot be saved the placeholders carry no link, unless
+	 *   `requireArtifact` makes the pass throw before it rewrites anything.
 	 *
 	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
 	 * rebuilt context through the agent, and tears down provider sessions that
@@ -1279,7 +1292,7 @@ export class SessionMaintenance {
 		try {
 			reservedArtifact = await this.#host.sessionManager.allocateArtifactPath();
 		} catch {
-			if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
+			if (opts.requireArtifact) throw new ShakeArtifactUnavailableError();
 		}
 		let artifactId = reservedArtifact.id;
 		const calculateReplacementState = (id: string | undefined) => {
@@ -1309,16 +1322,14 @@ export class SessionMaintenance {
 					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions));
 					reservationFilled = true;
 				} catch {
-					if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
+					if (opts.requireArtifact) throw new ShakeArtifactUnavailableError();
 					artifactId = undefined;
 					({ replacements, replacementTokenCounts } = calculateReplacementState(artifactId));
 				}
 			} else {
 				artifactId = await this.#saveShakeArtifact(regions);
 				assertCurrent();
-				if (opts.requireArtifact && !artifactId) {
-					throw new Error("shake could not save a recovery artifact");
-				}
+				if (opts.requireArtifact && !artifactId) throw new ShakeArtifactUnavailableError();
 				({ replacements, replacementTokenCounts, savings } = calculateReplacementState(artifactId));
 				if (opts.toolResultsOnly && savings < config.minSavings) {
 					return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
@@ -7440,7 +7451,12 @@ export class SessionMaintenance {
 		const signal = controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
-			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
+			// Eliding without its recovery artifact would destroy what it replaces; leave that to the next method.
+			const result = await this.#host.shake("elide", {
+				config: DEFAULT_SHAKE_CONFIG,
+				signal,
+				requireArtifact: true,
+			});
 			if (signal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
@@ -7462,8 +7478,9 @@ export class SessionMaintenance {
 			// Same hazard for "incomplete" (the retry would re-hit the length cap) and
 			// for the existing "overflow + nothing reclaimed" case. In every recovery
 			// reason we advance to the next preferred method so the situation actually
-			// resolves; "idle" is exempt because its 60s+ timer re-checks usage before
-			// re-firing and cannot dead-loop on its own.
+			// resolves. "idle" runs once per settled stretch, so it cannot loop either: it
+			// advances while usage stays at or over the idle threshold that armed it, or
+			// a shake listed ahead of handoff would leave idle maintenance unable to summarize.
 			//
 			// #2275: the post-shake check MUST stay provider-anchored when caller
 			// usage and local estimates diverge. The local estimator undercounts
@@ -7478,7 +7495,9 @@ export class SessionMaintenance {
 			const contextWindow = this.#model?.contextWindow ?? 0;
 			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
-			if (contextWindow > 0) {
+			if (reason === "idle") {
+				stillOverThreshold = (this.#host.getContextUsage()?.tokens ?? 0) >= compactionSettings.idleThresholdTokens;
+			} else if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {
 					const correctedTokens = Math.max(0, triggerContextTokens - result.tokensFreed);
 					const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
@@ -7489,7 +7508,7 @@ export class SessionMaintenance {
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
-			const shouldFallBack = reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold);
+			const shouldFallBack = (reason === "overflow" && !reclaimed) || stillOverThreshold;
 			if (shouldFallBack) {
 				const errorMessage = reclaimed
 					? `Auto-shake reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
@@ -7565,7 +7584,12 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const message = error instanceof Error ? error.message : "shake failed";
+			const artifactUnavailable = error instanceof ShakeArtifactUnavailableError;
+			const message = artifactUnavailable
+				? "Auto-shake could not save a recovery artifact; trying the next preferred compaction method."
+				: error instanceof Error
+					? error.message
+					: "shake failed";
 			await this.#emitLifecycleEvent(
 				{
 					type: "auto_compaction_end",
@@ -7574,12 +7598,13 @@ export class SessionMaintenance {
 					aborted: false,
 					willRetry: false,
 					errorMessage: message,
-					skipped: false,
+					skipped: artifactUnavailable,
 				},
 				detachPostCommit,
 			);
-			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
+			// Without its artifact shake rewrote nothing, so the next method runs on intact history.
+			// Any other failure falls back only for overflow, which needs recovery regardless.
+			return artifactUnavailable || reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
