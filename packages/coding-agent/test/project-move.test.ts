@@ -385,8 +385,6 @@ test("refuses --memories before moving when the project's own settings choose th
 });
 
 test("--memories moves the folder's Hindsight memories to the new project tag, again on a second move", async () => {
-	// Its own repository: the temp folder sits inside this checkout, whose name would be the tag.
-	expect(Bun.spawnSync(["git", "init", "-q", source]).exitCode).toBe(0);
 	const id = crypto.randomUUID();
 	await Bun.write(sessionFile(source, id), newJournal(source, id, ""));
 	const docs = [

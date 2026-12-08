@@ -12,14 +12,21 @@
  * folder of the same path on another machine never matches. Metadata cannot change once
  * retained, so a move records each moved document's new root locally (the
  * `hindsight_document_roots` table of the history database) and later moves read that first.
+ * The record is written before any update, with the tag the document carries until its update
+ * is confirmed, so an interrupted move leaves documents a later move still finds.
  * Documents retained before `project_key` existed match through a moved session whose root lies
  * inside the moved folder.
  */
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getHistoryDbPath, relativePathWithinNormalizedRoot, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
-import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
+import {
+	getHistoryDbPath,
+	getSavedInstallId,
+	openSqliteDatabase,
+	relativePathWithinNormalizedRoot,
+	resolveEquivalentPath,
+} from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -47,7 +54,7 @@ export interface ProjectMemoryMove {
 	from: readonly string[];
 	to: string;
 	/** Roots earlier moves recorded, by document id; they win over the retained metadata. */
-	knownRoots: ReadonlyMap<string, string>;
+	knownRoots: ReadonlyMap<string, KnownRoot>;
 	/** Old roots inside the moved folder by their `project_key`: the tag each carried and its real path. */
 	keys: ReadonlyMap<string, { tag: string; root: string }>;
 	/** Tags the moved folder's documents can carry: those of the roots in `keys`. */
@@ -58,8 +65,22 @@ export interface ProjectMemoryMove {
 	scopeAfter: (directory: string) => { tag: string; root: string };
 	/** How long to wait for accepted retains before scanning; default one minute. */
 	settleMs?: number;
-	/** Persists the moved documents' new roots; called once, before any update is sent. */
-	recordRoots?: (roots: readonly { id: string; root: string }[]) => void;
+	/**
+	 * Persists the moved documents' new roots: first all of them, before any update is sent, then
+	 * those whose update was confirmed, without their pending tag.
+	 */
+	recordRoots?: (roots: readonly RootRecord[]) => Promise<void>;
+}
+
+/** A root an earlier move recorded for a document. */
+export interface KnownRoot {
+	root: string;
+	/** The old tag the document may still carry: its update was not confirmed. */
+	pending?: string;
+}
+
+export interface RootRecord extends KnownRoot {
+	id: string;
 }
 
 export interface ProjectMemoryMoveResult {
@@ -70,7 +91,7 @@ export interface ProjectMemoryMoveResult {
 	/** A listing failed, so documents of these tags may remain under the old tag. */
 	unscanned: { tag: string; error: string }[];
 	/** New roots of the documents that moved, retagged or not, for later moves. */
-	roots: { id: string; root: string }[];
+	roots: RootRecord[];
 	/** Retains were still processing when the wait ran out; documents they create keep the old tag. */
 	unsettled: boolean;
 }
@@ -139,8 +160,20 @@ export async function moveProjectMemories(
 	const result: ProjectMemoryMoveResult = { moved: [], failed: [], unscanned: [], roots: [], unsettled: false };
 	const retags = new Map<string, Retag>();
 	const seen = new Set<string>();
+	const inside = (root: string): string | undefined => {
+		for (const from of move.from) {
+			const relative = relativePathWithinNormalizedRoot(from, root);
+			if (relative !== null) return path.join(move.to, relative);
+		}
+		return undefined;
+	};
+	// A document whose update an earlier move did not confirm may still carry that move's old tag.
+	const scanTags = new Set(move.oldTags);
+	for (const { root, pending } of move.knownRoots.values())
+		if (pending !== undefined && inside(resolveEquivalentPath(root, { throughMissing: true })) !== undefined)
+			scanTags.add(pending);
 	result.unsettled = !(await retainsSettled(client, move.bankId, move.settleMs ?? SETTLE_MS).catch(() => false));
-	for (const oldTag of move.oldTags) {
+	for (const oldTag of scanTags) {
 		let documents: DocumentItem[];
 		try {
 			documents = await documentsTagged(client, move.bankId, oldTag);
@@ -156,24 +189,17 @@ export async function moveProjectMemories(
 			// The owner: a root an earlier move recorded wins; else the key's or the legacy session's.
 			// Each names the tag it carried, and a document under another tag is not this owner's.
 			const known = move.knownRoots.get(id);
-			let owner: { tag: string; root: string } | undefined;
+			let owner: { tag: string; root: string; pending?: string } | undefined;
 			if (known !== undefined)
 				owner = {
-					tag: `project:${path.basename(known).toLowerCase()}`,
-					root: resolveEquivalentPath(known, { throughMissing: true }),
+					tag: `project:${path.basename(known.root).toLowerCase()}`,
+					root: resolveEquivalentPath(known.root, { throughMissing: true }),
+					pending: known.pending,
 				};
 			else if (typeof metadata.project_key === "string") owner = move.keys.get(metadata.project_key);
 			else if (typeof metadata.session_id === "string") owner = move.sessions.get(metadata.session_id);
-			if (owner === undefined || owner.tag !== oldTag) continue;
-			const { root } = owner;
-			let movedDir: string | undefined;
-			for (const from of move.from) {
-				const relative = relativePathWithinNormalizedRoot(from, root);
-				if (relative !== null) {
-					movedDir = path.join(move.to, relative);
-					break;
-				}
-			}
+			if (owner === undefined || (owner.tag !== oldTag && owner.pending !== oldTag)) continue;
+			const movedDir = inside(owner.root);
 			if (movedDir === undefined) continue;
 			seen.add(id);
 			const after = move.scopeAfter(movedDir);
@@ -186,10 +212,13 @@ export async function moveProjectMemories(
 		}
 	}
 
-	// Recorded before any update and whatever its outcome: a PATCH that applies while its reply
-	// (or this process) is lost must not leave the document behind its recorded root.
-	for (const retag of retags.values()) result.roots.push({ id: retag.id, root: retag.root });
-	move.recordRoots?.(result.roots);
+	// Recorded before any update, with the old tag as pending: a move interrupted here, or a PATCH
+	// whose reply is lost, leaves a record that sends a later move of the new folder to that tag.
+	const records = new Map<string, RootRecord>();
+	for (const record of result.roots) records.set(record.id, record);
+	for (const retag of retags.values()) records.set(retag.id, { id: retag.id, root: retag.root, pending: retag.from });
+	await move.recordRoots?.([...records.values()]);
+	const confirmed: RootRecord[] = [];
 	const totals = new Map<string, ProjectMemoryMoveResult["moved"][number]>();
 	for (const retag of retags.values()) {
 		try {
@@ -203,57 +232,55 @@ export async function moveProjectMemories(
 				continue;
 			}
 		}
+		const record = { id: retag.id, root: retag.root };
+		records.set(retag.id, record);
+		confirmed.push(record);
 		const key = `${retag.from}\0${retag.to}`;
 		const total = totals.get(key) ?? { from: retag.from, to: retag.to, documents: 0, memories: 0 };
 		total.documents += 1;
 		total.memories += retag.memories;
 		totals.set(key, total);
 	}
+	result.roots = [...records.values()];
 	result.moved = [...totals.values()];
+	// A pending tag left behind only makes a later move list that tag too.
+	if (confirmed.length > 0) await move.recordRoots?.(confirmed).catch(() => {});
 	return result;
 }
 
 const ROOTS_TABLE =
-	"CREATE TABLE IF NOT EXISTS hindsight_document_roots (destination TEXT NOT NULL, document_id TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (destination, document_id))";
-
-function openRoots(readonly: boolean): Database | undefined {
-	const file = getHistoryDbPath();
-	if (readonly && !fs.existsSync(file)) return undefined;
-	const db = new Database(file, readonly ? { readonly: true } : { create: true });
-	db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-	return db;
-}
+	"CREATE TABLE IF NOT EXISTS hindsight_document_roots (destination TEXT NOT NULL, document_id TEXT NOT NULL, root TEXT NOT NULL, pending_tag TEXT, PRIMARY KEY (destination, document_id))";
 
 /**
  * The roots earlier moves recorded for the documents of one destination (`destinationKey`:
  * server and bank, since two servers can hold the same document id in a bank of the same name).
  */
-export function readDocumentRoots(destination: string): Map<string, string> {
-	using db = openRoots(true);
-	const roots = new Map<string, string>();
-	if (!db) return roots;
+export async function readDocumentRoots(destination: string): Promise<Map<string, KnownRoot>> {
+	const roots = new Map<string, KnownRoot>();
+	if (!fs.existsSync(getHistoryDbPath())) return roots;
+	// The shared opener retries while another process holds the database busy.
+	using db = await openSqliteDatabase(getHistoryDbPath(), (db: Database) => db);
 	if (
 		db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hindsight_document_roots'").get() === null
 	)
 		return roots;
-	for (const { document_id, root } of db
-		.query<{ document_id: string; root: string }, [string]>(
-			"SELECT document_id, root FROM hindsight_document_roots WHERE destination = ?",
+	for (const { document_id, root, pending_tag } of db
+		.query<{ document_id: string; root: string; pending_tag: string | null }, [string]>(
+			"SELECT document_id, root, pending_tag FROM hindsight_document_roots WHERE destination = ?",
 		)
 		.all(destination))
-		roots.set(document_id, root);
+		roots.set(document_id, pending_tag === null ? { root } : { root, pending: pending_tag });
 	return roots;
 }
 
 /** Records the roots a move gave one destination's documents. */
-export function writeDocumentRoots(destination: string, roots: readonly { id: string; root: string }[]): void {
+export async function writeDocumentRoots(destination: string, roots: readonly RootRecord[]): Promise<void> {
 	if (roots.length === 0) return;
-	using db = openRoots(false);
-	if (!db) return;
+	using db = await openSqliteDatabase(getHistoryDbPath(), (db: Database) => db);
 	db.run(ROOTS_TABLE);
-	const upsert = db.query("INSERT OR REPLACE INTO hindsight_document_roots VALUES (?, ?, ?)");
+	const upsert = db.query("INSERT OR REPLACE INTO hindsight_document_roots VALUES (?, ?, ?, ?)");
 	db.transaction(() => {
-		for (const { id, root } of roots) upsert.run(destination, id, root);
+		for (const { id, root, pending } of roots) upsert.run(destination, id, root, pending ?? null);
 	})();
 }
 
@@ -295,6 +322,9 @@ export async function projectMemoryMover(source: string): Promise<ProjectMemoryM
 	const given = path.resolve(source);
 	const before = target(await Settings.loadReadOnly({ cwd: given }), given);
 	if (typeof before === "string") return before;
+	// Keys hash the install id; one this process could not save matches no retained key.
+	if (getSavedInstallId() === undefined)
+		return "the install id (~/.omp/install-id) cannot be read or saved, so retained project keys cannot be matched";
 	const from = [given];
 	const keys = new Map<string, { tag: string; root: string }>();
 	const oldTags = new Set<string>();
@@ -305,7 +335,8 @@ export async function projectMemoryMover(source: string): Promise<ProjectMemoryM
 		// `projectKeyOf` canonicalizes as the retain did; the real path is what the move compares.
 		const owner = { tag, root: resolveEquivalentPath(root, { throughMissing: true }) };
 		if (!from.some(dir => relativePathWithinNormalizedRoot(dir, owner.root) !== null)) return undefined;
-		keys.set(projectKeyOf(root), owner);
+		const key = projectKeyOf(root);
+		if (key !== undefined) keys.set(key, owner);
 		oldTags.add(tag);
 		return owner;
 	};
@@ -342,7 +373,7 @@ export async function projectMemoryMover(source: string): Promise<ProjectMemoryM
 					bankId: before.bankId,
 					from,
 					to: destination,
-					knownRoots: readDocumentRoots(key),
+					knownRoots: await readDocumentRoots(key),
 					keys,
 					oldTags,
 					sessions,

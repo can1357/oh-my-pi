@@ -154,14 +154,74 @@ describe("moveProjectMemories", () => {
 		const moved = fakeBank([doc("moved-in", ["project:app"], { project_key: "key-old" })]);
 		await moveProjectMemories(
 			moved.client,
-			move({ knownRoots: new Map([["moved-in", "/src/app"]]), keys: new Map() }),
+			move({ knownRoots: new Map([["moved-in", { root: "/src/app" }]]), keys: new Map() }),
 		);
 		expect(moved.updates.map(update => update.id)).toEqual(["moved-in"]);
 
 		// Moved earlier to /src/elsewhere; a new folder at its old path must not take it back by key.
 		const away = fakeBank([doc("gone", ["project:app"], { project_key: "key-app" })]);
-		await moveProjectMemories(away.client, move({ knownRoots: new Map([["gone", "/src/elsewhere/app"]]) }));
+		await moveProjectMemories(away.client, move({ knownRoots: new Map([["gone", { root: "/src/elsewhere/app" }]]) }));
 		expect(away.updates).toEqual([]);
+	});
+
+	it("records every new root before it updates, and clears the pending tag of confirmed updates", async () => {
+		const docs = [
+			doc("a", ["project:app"], { project_key: "key-app" }),
+			doc("b", ["project:app"], { project_key: "key-app" }),
+		];
+		const { client } = fakeBank(docs, { update: new Set(["b"]) });
+		const calls: { id: string; root: string; pending?: string }[][] = [];
+
+		const result = await moveProjectMemories(
+			client,
+			move({
+				recordRoots: async roots => {
+					calls.push(roots.map(root => ({ ...root })));
+				},
+			}),
+		);
+
+		expect(calls).toEqual([
+			[
+				{ id: "a", root: "/src/web", pending: "project:app" },
+				{ id: "b", root: "/src/web", pending: "project:app" },
+			],
+			[{ id: "a", root: "/src/web" }],
+		]);
+		expect(result.roots).toEqual([
+			{ id: "a", root: "/src/web" },
+			{ id: "b", root: "/src/web", pending: "project:app" },
+		]);
+	});
+
+	it("finds the documents an interrupted move left under the old tag on the next move", async () => {
+		// The move /src/app -> /src/web recorded both roots, then stopped: "left" kept project:app;
+		// "applied" got project:web, but the move ended before it could clear the pending tag.
+		const docs = [
+			doc("left", ["project:app"], { project_key: "key-app" }),
+			doc("applied", ["project:web"], { project_key: "key-app" }),
+		];
+		const { client } = fakeBank(docs);
+
+		await moveProjectMemories(
+			client,
+			move({
+				from: ["/src/web"],
+				to: "/src/site",
+				knownRoots: new Map([
+					["left", { root: "/src/web", pending: "project:app" }],
+					["applied", { root: "/src/web", pending: "project:app" }],
+				]),
+				keys: new Map(),
+				oldTags: new Set(["project:web"]),
+				sessions: new Map(),
+			}),
+		);
+
+		expect(Object.fromEntries(docs.map(item => [item.id, item.tags]))).toEqual({
+			left: ["project:site"],
+			applied: ["project:site"],
+		});
 	});
 
 	it("ignores a legacy document of a session whose root stayed outside the moved folder", async () => {

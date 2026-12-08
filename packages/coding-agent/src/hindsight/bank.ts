@@ -22,7 +22,7 @@
 
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { getInstallId, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
+import { getSavedInstallId, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import type { HindsightClientApi } from "./client";
 import type { HindsightConfig } from "./config";
 
@@ -108,9 +108,15 @@ export function projectTagOf(directory: string): { tag: string; root: string } {
 	return { tag: `${PROJECT_TAG_PREFIX}${projectLabel(root)}`, root };
 }
 
-/** `BankScope.projectKey` of a project root; the root must exist so its real path resolves. */
-export function projectKeyOf(root: string): string {
-	const identity = `${getInstallId()}\0${resolveEquivalentPath(root, { throughMissing: true })}`;
+/**
+ * `BankScope.projectKey` of a project root; the root must exist so its real path resolves.
+ * Undefined while the install id is not saved: a key of this process alone would never match
+ * again, and a document without one still matches by its session.
+ */
+export function projectKeyOf(root: string): string | undefined {
+	const installId = getSavedInstallId();
+	if (installId === undefined) return undefined;
+	const identity = `${installId}\0${resolveEquivalentPath(root, { throughMissing: true })}`;
 	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32);
 }
 
@@ -130,6 +136,7 @@ export function computeBankScope(config: HindsightConfig, directory: string): Ba
 		case "per-project-tagged": {
 			const root = directory ? projectRootOf(directory) : "";
 			const tag = `${PROJECT_TAG_PREFIX}${root ? projectLabel(root) : UNKNOWN_PROJECT}`;
+			const projectKey = root ? projectKeyOf(root) : undefined;
 			return {
 				bankId: base,
 				retainTags: [tag],
@@ -137,7 +144,7 @@ export function computeBankScope(config: HindsightConfig, directory: string): Ba
 				// `any` keeps untagged "global" memories visible alongside the
 				// project-tagged ones; flip to `*_strict` to harden isolation.
 				recallTagsMatch: "any",
-				...(root ? { projectKey: projectKeyOf(root) } : {}),
+				...(projectKey !== undefined ? { projectKey } : {}),
 			};
 		}
 	}

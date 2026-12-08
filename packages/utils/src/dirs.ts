@@ -1425,6 +1425,8 @@ export function getSSHConfigPath(scope: "user" | "project", cwd: string = getPro
 // =============================================================================
 
 let cachedInstallId: string | null = null;
+/** Whether `cachedInstallId` is the one in the install-id file, not this process's fallback. */
+let installIdSaved = false;
 
 const INSTALL_ID_FILE = "install-id";
 /**
@@ -1463,6 +1465,7 @@ export function getInstallId(): string {
 		const existing = fs.readFileSync(filePath, "utf8").trim();
 		if (UUID_RE.test(existing)) {
 			cachedInstallId = existing;
+			installIdSaved = true;
 			return existing;
 		}
 		// File present but unparseable — fall through and overwrite below.
@@ -1485,6 +1488,7 @@ export function getInstallId(): string {
 		} finally {
 			fs.closeSync(fd);
 		}
+		installIdSaved = true;
 	} catch (err) {
 		// Lost the create race — re-read whatever the winner wrote.
 		if ((err as NodeJS.ErrnoException).code === "EEXIST") {
@@ -1492,6 +1496,7 @@ export function getInstallId(): string {
 				const existing = fs.readFileSync(filePath, "utf8").trim();
 				if (UUID_RE.test(existing)) {
 					cachedInstallId = existing;
+					installIdSaved = true;
 					return existing;
 				}
 			} catch {}
@@ -1504,7 +1509,17 @@ export function getInstallId(): string {
 	return next;
 }
 
+/**
+ * The install id when it is saved in `~/.omp/install-id`, so later processes see the same one;
+ * undefined while `getInstallId` falls back to an id of this process only.
+ */
+export function getSavedInstallId(): string | undefined {
+	const id = getInstallId();
+	return installIdSaved ? id : undefined;
+}
+
 /** Test-only: clear cached install id. Never call from production code. */
 export function __resetInstallIdCacheForTests(): void {
 	cachedInstallId = null;
+	installIdSaved = false;
 }

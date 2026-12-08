@@ -7,6 +7,7 @@ import {
 	getAgentDir,
 	getConfigRootDir,
 	getInstallId,
+	getSavedInstallId,
 	setAgentDir,
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -72,4 +73,21 @@ describe("getInstallId", () => {
 			setProfile(undefined);
 		}
 	});
+	it("reports the id as saved only when later processes can read it", async () => {
+		expect(getSavedInstallId()).toBe(getInstallId());
+	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"keeps an unsaved id to this process and reports it as not saved",
+		async () => {
+			const root = getConfigRootDir();
+			await fs.chmod(root, 0o500);
+			try {
+				expect(getInstallId()).toMatch(UUID_RE);
+				expect(getSavedInstallId()).toBeUndefined();
+			} finally {
+				await fs.chmod(root, 0o700);
+			}
+		},
+	);
 });
