@@ -12,7 +12,7 @@ import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/se
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
-const root = TempDir.createSync("@session-cursor-records-");
+const root = TempDir.createSync("session-cursor-records-");
 afterAll(() => root.removeSync());
 let storeCount = 0;
 const newStore = () => new BlobStore(path.join(root.path(), String(storeCount++)));

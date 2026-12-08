@@ -39,7 +39,7 @@ function copilotReply(text: string, nano: number): Response {
 afterEach(() => vi.restoreAllMocks());
 
 it("journals an empty completion the retry replaced, counting it and the delivered reply once each", async () => {
-	using dir = TempDir.createSync("@omp-stream-retry-journal-");
+	using dir = TempDir.createSync("omp-stream-retry-journal-");
 	// The fake Copilot token must not reach github.com through the background billing probe.
 	const authStorage = await AuthStorage.create(path.join(dir.path(), "auth.db"), { copilotBillingProbe: false });
 	authStorage.keys.setRuntime("github-copilot", "ghu_test");

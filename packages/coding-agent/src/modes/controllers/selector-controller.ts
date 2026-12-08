@@ -179,6 +179,7 @@ import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settin
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
 import { StatusBarPreview } from "../../ui/status/composer-facts";
 import type { StatusLineSettings } from "../view-model/status-line/types";
+import { isDebugTool } from "../../debug/menu";
 import {
 	bottomSheetView,
 	firstOfKind,
@@ -2840,6 +2841,17 @@ export class SelectorController {
 		);
 	}
 
+	/** Run debug tool `id` without the menu (`/debug <tool>`); closing its viewer returns to the session. */
+	async runDebugTool(id: string): Promise<void> {
+		if (!isDebugTool(id)) {
+			this.ctx.showWarning(`Unknown debug tool "${id}"; /debug lists them`);
+			return;
+		}
+		// Loaded on use, like the menu above: the tools pull in profiling and report bundling.
+		const { DebugTools } = await import("../../debug");
+		await new DebugTools(this.ctx).run(id);
+	}
+
 	/** Open the `/effort` picker for the viewed session (the focused subagent's, else main). */
 	showThinkingSelector(): void {
 		const viewed = this.ctx.viewSession;
@@ -2865,7 +2877,8 @@ export class SelectorController {
 	): void {
 		// A repeat request reuses the open hub, still honoring its deep link (`/hub` → activity).
 		const reuseOpenHub = (): boolean => {
-			if (!this.#focusOpenMenu("agent-hub")) return false;
+			// A transcript request needs this call's opener: mount a fresh hub for it.
+			if (options?.transcript || !this.#focusOpenMenu("agent-hub")) return false;
 			if (options?.initialSection) this.#agentHub?.showSection(options.initialSection);
 			return true;
 		};
@@ -2959,6 +2972,7 @@ export class SelectorController {
 					},
 				},
 			);
+			if (options?.transcript) openTranscript(options.transcript);
 		};
 
 		// The double-← gesture stays inert when neither live nor saved subagents

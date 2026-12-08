@@ -340,8 +340,7 @@ export type TspFleetKind = "agent" | "job";
 /** How an `omp.tape.span` went, or `run` while it is in flight (open, no `t1`). */
 export type TspTapeState = "run" | "ok" | "err";
 /**
- * A program a shell call ran, from the run's trace: an `omp.tape.cmd` row under its `omp.tape.span`, oldest
- * first. A command run more than once (a loop body) is one entry spanning its summed time, ending at its last run.
+ * A timed shell invocation. The Work Tape highlights at most one under its parent `omp.tape.span`.
  */
 export interface TspTapeCommand {
 	/** Epoch ms it began. */
@@ -1212,7 +1211,10 @@ export interface TspPrefsProps {
 	sections: readonly TspPrefsSection[];
 	/** Row with keyboard focus (the program's selection). */
 	focus?: string | null;
-	/** Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset) for text rows. */
+	/**
+	 * Row whose control the program has open for editing, with its draft (and its caret, a UTF-16 offset): a text
+	 * row's value, or the filter of a menu row, whose `options` the program then narrows to the matches.
+	 */
 	editing?: { row: string; draft?: string; cursor?: number; option?: string } | null;
 }
 

@@ -3045,8 +3045,12 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expires: Date.now() + 3_600_000,
 		});
 		const url = `http://127.0.0.1:${server.port}/mcp`;
+		const refreshGate = Promise.withResolvers<void>();
 		try {
 			const harness = await createHarness({ authStorage });
+			// Start reauth after the initial unauthenticated connection has failed,
+			// even when the MCP host takes longer than the default startup window.
+			cfgMcpStartupTimeoutMs.set(Settings.instance, 0);
 			const created = await harness.agent.newSession({
 				cwd: harness.cwdA,
 				mcpServers: [{ name: "expired", type: "http", url, headers: [] }],
@@ -3055,12 +3059,13 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			const session = harness.findSession(created.sessionId)!;
 
 			// Gate non-empty refreshes so the reauth prompt cannot settle while the refresh is in flight.
-			const refreshGate = Promise.withResolvers<void>();
+			const refreshStarted = Promise.withResolvers<void>();
 			const events: string[] = [];
 			session.refreshMCPTools = async tools => {
 				const names = namesOf(tools);
 				if (names.length === 0) return;
 				events.push(`refresh:start:${names.join(",")}`);
+				if (names.includes("mcp__expired_recovered_tool")) refreshStarted.resolve();
 				await refreshGate.promise;
 				events.push("refresh:done");
 			};
@@ -3070,7 +3075,14 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				return response;
 			});
 
-			await pollUntil(() => events.some(event => event.includes("mcp__expired_recovered_tool")));
+			await Promise.race([
+				refreshStarted.promise,
+				reauth.then(() => {
+					throw new Error(
+						`Reauth completed before binding recovered tools: ${harness.updates.map(chunkText).join("\n")}`,
+					);
+				}),
+			]);
 			await Bun.sleep(25);
 			expect(reauthSettled).toBe(false);
 
@@ -3083,6 +3095,7 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 				access: "fresh-access",
 			});
 		} finally {
+			refreshGate.resolve();
 			loginSpy.mockRestore();
 			await server.stop(true);
 			database.close();

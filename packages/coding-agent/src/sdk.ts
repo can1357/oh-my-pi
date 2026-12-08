@@ -212,6 +212,7 @@ import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
+import { IrcBus } from "./irc/bus";
 import {
 	type AgentKind,
 	type AgentRef,
@@ -406,7 +407,7 @@ import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
-import { EventBus } from "./utils/event-bus";
+import { EventBus, emitSubagentFrame } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
@@ -4180,6 +4181,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			{
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
+				manager: scopedAsyncJobManager,
+				agents: toolSession.agentOutputManager && {
+					registry: agentRegistry,
+					bus: () => IrcBus.global(),
+					// A custom registry is not the one the global lifecycle releases.
+					lifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+					outputManager: toolSession.agentOutputManager,
+					emitFrame: (channel, payload) => emitSubagentFrame(eventBus, subagentEventBus, channel, payload),
+				},
 			},
 			Object.freeze({
 				kind: isSubagentSession ? "sub" : "main",

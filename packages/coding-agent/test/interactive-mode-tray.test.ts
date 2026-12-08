@@ -136,7 +136,7 @@ describe("InteractiveMode tray", () => {
 		resetSettingsForTest();
 		native.set(true);
 		trayFeature.set(true);
-		tempDir = TempDir.createSync("@pi-tray-");
+		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();

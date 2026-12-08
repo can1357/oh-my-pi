@@ -52,7 +52,7 @@ import {
 import { replaceTabs } from "../utils/text-width";
 import { jobWidgetGlance } from "../ui/tools/jobs/widget";
 import { type JobWidgetView } from "../tools/details/job-widget";
-import { traceCommands } from "../tools/shell-commands";
+import { tapeHighlight, traceCommands } from "../tools/shell-commands";
 import { jobDisplayLabel } from "../async/job-label";
 import { type AgentProgress, isWaitingOnOwnWork } from "../task/task-details";
 import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -643,28 +643,14 @@ function callTarget(args: string | undefined, argsKey: string | undefined): TspF
 	return undefined;
 }
 
-/** Programs a shell call's label names before the rest count as `+N`. */
-const LABEL_PROGRAMS = 4;
-
-/**
- * A shell call's label by the programs it ran (`Bash cargo · tail · cargo`), consecutive runs of one program
- * counted (`rg ×3`); undefined unless it ran two named programs in turn, leaving the label its command gives.
- */
-function programsLabel(tool: string, commands: readonly TspTapeCommand[] | undefined): string | undefined {
-	const parts: { name: string; runs: number }[] = [];
-	for (const command of commands ?? []) {
-		if (!command.name) continue;
-		const last = parts.at(-1);
-		if (last?.name === command.name) last.runs += command.runs ?? 1;
-		else parts.push({ name: command.name, runs: command.runs ?? 1 });
-	}
-	if (parts.length < 2) return undefined;
-	const named = parts.map(part => (part.runs > 1 ? `${part.name} ×${part.runs}` : part.name));
-	const shown =
-		named.length > LABEL_PROGRAMS
-			? [...named.slice(0, LABEL_PROGRAMS - 1), `+${named.length - LABEL_PROGRAMS + 1}`]
-			: named;
-	return `${callVerbs.get(tool)} ${line(shown.join(" · "))}`;
+/** Select at the parent's end even if the last observed trace was still open. */
+function closedHighlight(
+	commands: readonly TspTapeCommand[] | undefined,
+	t1: number,
+	state: TspTapeState,
+): TspTapeCommand | undefined {
+	const command = tapeHighlight(commands, t1);
+	return command && command.t1 === undefined ? { ...command, t1, state } : command;
 }
 
 /** An open call closed at `t1`. */
@@ -673,10 +659,10 @@ function callSpan(call: NonNullable<TapeLog["call"]>, t1: number, state: TspTape
 		t0: call.t0,
 		t1,
 		state,
-		label: programsLabel(call.tool, call.commands) ?? call.label,
+		label: call.label,
 		target: call.target,
 		tool: call.tool,
-		commands: call.commands,
+		command: closedHighlight(call.commands, t1, state),
 	};
 }
 
@@ -719,11 +705,10 @@ function recordAgent(
 				t0: open?.t0 ?? Math.min(call.endMs, Math.max(log.lastEnd, run.start)),
 				t1: call.endMs,
 				state: call.isError ? "err" : "ok",
-				label:
-					programsLabel(call.tool, call.commands) ?? open?.label ?? callLabel(call.tool, call.args, call.argsKey),
+				label: open?.label ?? callLabel(call.tool, call.args, call.argsKey),
 				target: open?.target ?? callTarget(call.args, call.argsKey),
 				tool: call.tool,
-				commands: call.commands,
+				command: closedHighlight(call.commands ?? open?.commands, call.endMs, call.isError ? "err" : "ok"),
 			});
 			log.lastEnd = call.endMs;
 		}
@@ -772,7 +757,7 @@ function recordAgent(
 		label,
 		target: undefined,
 		tool: undefined,
-		commands: undefined,
+		command: undefined,
 	});
 	log.lastEnd = end;
 }
@@ -1289,10 +1274,10 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 				t0: log.call.t0,
 				t1: undefined,
 				state: "run",
-				label: programsLabel(log.call.tool, log.call.commands) ?? log.call.label,
+				label: log.call.label,
 				target: log.call.target,
 				tool: log.call.tool,
-				commands: log.call.commands,
+				command: tapeHighlight(log.call.commands, now),
 			});
 		spans.sort((a, b) => a.t0 - b.t0);
 		if (spans[0]) start = Math.min(start, spans[0].t0);
@@ -1312,6 +1297,7 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 			const end = item.duration !== undefined ? item.start + item.duration : undefined;
 			// A bash job's run starts with the job: its trace's clock runs from there.
 			const trace = job?.process?.trace?.();
+			const commands = trace && traceCommands(trace, item.start);
 			lanes.push({
 				ref: item.ref,
 				name: item.name,
@@ -1329,7 +1315,8 @@ export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly 
 								: item.command || item.name,
 						target: undefined,
 						tool: undefined,
-						commands: trace && traceCommands(trace, item.start),
+						command:
+							state === "run" ? tapeHighlight(commands, now) : closedHighlight(commands, end ?? now, state),
 					},
 				],
 			});

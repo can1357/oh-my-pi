@@ -17,6 +17,7 @@ import type { AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
@@ -1173,7 +1174,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Stopping a turn runs on the host's own session.");
 			return;
 		}
-		const handle = AgentRegistry.global().get(id)?.session;
+		const ref = AgentRegistry.global().get(id);
+		// An agent run elsewhere has no turn to stop apart from its job, and cancelling that ends it: a kill.
+		if (ref?.runsElsewhere) {
+			this.#killTrayAgent(id);
+			return;
+		}
+		const handle = ref?.session;
 		if (!handle) return;
 		handle
 			.abort({ reason: USER_INTERRUPT_LABEL })
@@ -1488,6 +1495,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.session.sessionName;
 	}
 	focusAgentSession(id: string): Promise<void> {
+		// An agent an extension runs elsewhere has no session to focus: show its transcript.
+		if (!this.collabGuest && AgentRegistry.global().get(id)?.runsElsewhere) {
+			this.showAgentHub({ transcript: id });
+			return Promise.resolve();
+		}
 		// Viewing may revive the agent through `running`: the tray must not read that as work.
 		if (!this.#trayShown() || AgentRegistry.global().get(id)?.status === "running") {
 			return this.#focusController.focusAgent(id);
@@ -1509,6 +1521,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		images?: readonly ImageContent[],
 		richText?: readonly RichTextPart[],
 	): Promise<void> {
+		// An agent an extension runs elsewhere takes the text through its extension (images cannot cross).
+		if (AgentRegistry.global().get(id)?.runsElsewhere) {
+			if (images?.length) throw new Error(`Agent ${id} runs outside this session and takes text only.`);
+			await sendOperatorMessage(id, text, { lifecycle: AgentLifecycleManager.global() });
+			const receipt = richTextToPlainCopy(obfuscateRichText(richText ?? text, this.session.obfuscator));
+			this.#recordFleetRow({
+				customType: FLEET_SENT_MESSAGE_TYPE,
+				content: `You → ${id}: ${receipt}`,
+				details: { ref: id, text: receipt } satisfies FleetSentDetails,
+			});
+			return;
+		}
 		// A parked agent revives, as a message sent to it does; the view stays where it is.
 		const live = await AgentLifecycleManager.global().ensureLive(id);
 		if (!isAgentViewSession(live)) throw new Error(`Agent ${id} is homed on another thread: open it to message it.`);
@@ -7394,6 +7418,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async showDebugSelector(): Promise<void> {
 		await this.#selectorController.showDebugSelector();
+	}
+
+	async runDebugTool(id: string): Promise<void> {
+		await this.#selectorController.runDebugTool(id);
 	}
 
 	showAgentHub(options?: AgentHubOpenOptions): void {

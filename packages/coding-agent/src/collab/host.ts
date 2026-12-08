@@ -25,6 +25,7 @@ import type {
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
@@ -1486,14 +1487,15 @@ export class CollabHost {
 					this.#send({ t: "error", message: `agent ${agentId}: empty chat message` }, fromPeer);
 					return;
 				}
-				// Mirrors the hub's #submitChatMessage: revive if parked, steer if mid-turn.
-				AgentLifecycleManager.global()
-					.ensureLive(agentId)
-					.then(session => {
+				// Mirrors the hub's chat: revive if parked, steer if mid-turn, or hand to an extension agent's receiver.
+				if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
+				sendOperatorMessage(agentId, trimmed, {
+					lifecycle: AgentLifecycleManager.global(),
+					prompt: async (session, body) => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						return session.prompt(trimmed, { streamingBehavior: "steer" });
-					})
-					.catch(fail);
+						await session.prompt(body, { streamingBehavior: "steer" });
+					},
+				}).catch(fail);
 				break;
 			}
 			case "kill": {

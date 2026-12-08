@@ -4,44 +4,47 @@
  * reply shows no progress, and the note a settled reply keeps when its
  * request was abnormal.
  *
- * - Live ({@link RequestLine}), at the tail of the pending reply: from a
- *   second after the request went out until the reply shows content, and
- *   again whenever no data arrived for {@link SILENCE_NOTICE_MS}. It names the
- *   request's phase: waiting for a response, a provider retry counting down,
- *   waiting for the first event, receiving frames, or no data (with the last
- *   keepalive ping). Expanded (natively a click; the transcript-wide expand
- *   everywhere) it adds the endpoint, request id, timeline, frame rate,
- *   counters and retries, and natively the actions: Open raw stream, Copy
- *   diagnostics, Abort & retry (F5).
+ * - Live ({@link RequestLine}), at the tail of the pending reply: a spinner
+ *   and the request's phase, from {@link LINE_DELAY_MS} after the request went
+ *   out while the reply shows nothing, or whenever no data arrived for
+ *   the same delay. The phase is waiting for a response, a provider
+ *   retry counting down, waiting for the first event, receiving events, or no
+ *   data (with the last keepalive ping). Expanded (natively a click; the
+ *   transcript-wide expand everywhere) it adds the endpoint, request id,
+ *   timeline, event rate, counters and retries, and natively the actions:
+ *   Open raw stream, Copy diagnostics, Abort & retry (F5).
  * - Settled ({@link RequestNote}): a marker when the provider retried, the
  *   stream went silent for {@link SILENCE_RECORD_MS} or more, or the first
  *   token took a minute or more.
+ * - `/debug request` ({@link RequestReport}): the session's latest request
+ *   with every fact, response headers included, refreshed each second.
  *
  * Terminal look: `omp.assistant.request` in `src/ui/styles/messages/assistant.ts`
- * (rows from `term`); the note is an `omp.marker.request` divider.
+ * (the spinner frame, then the rows from `term`); the note is an
+ * `omp.marker.request` divider.
  */
 import type { AssistantMessage, ProviderRetry } from "@oh-my-pi/pi-ai";
 import { type Accessor, computed, effect, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { type RequestTrace, SILENCE_NOTICE_MS, SILENCE_RECORD_MS } from "../../../session/request-trace";
+import { type RequestMonitor, type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
 import { MessageDivider } from "./markers";
 
-/** Wait (ms) before a request's line appears, so a prompt answer never flashes it. */
-const LINE_DELAY_MS = 1_000;
+/** Wait before showing the connection line, measured from request start or the last data frame. */
+const LINE_DELAY_MS = 20_000;
 /** Silence (ms) from which the line warns. */
 const SILENCE_WARN_MS = 30_000;
 /** First-token wait (ms) a settled reply's note reports. */
 const SLOW_FIRST_TOKEN_MS = 60_000;
-/** Repaint cadence of a live line (ms). */
+/** Repaint cadence of a live line and the debug report (ms). */
 const TICK_MS = 1_000;
-/** Seconds of frame rate the details chart. */
+/** Seconds of event rate the details chart. */
 const RATE_SECONDS = 30;
 
-/** What a live request is doing. */
+/** What a request is doing. */
 type RequestPhase =
+	| { readonly kind: "ended"; readonly agoMs: number }
 	| { readonly kind: "restarting" }
 	| { readonly kind: "retrying"; readonly retry: ProviderRetry; readonly remainingMs: number }
 	| { readonly kind: "sent"; readonly sinceMs: number; readonly attempt: number }
@@ -52,12 +55,14 @@ type RequestPhase =
 /** One row of the line as both renderers draw it; span styles are single theme colors. */
 export type RequestRow = readonly TspSpan[];
 
-/** The terminal facts of a live line: its rows, head first. */
+/** The terminal facts of a live line: its head (after the spinner) and, expanded, its details. */
 export type RequestTerm = {
-	readonly rows: readonly RequestRow[];
+	readonly head: RequestRow;
+	readonly details: readonly RequestRow[];
 };
 
 function requestPhase(trace: RequestTrace, now: number): RequestPhase {
+	if (trace.endedAt !== undefined) return { kind: "ended", agoMs: now - trace.endedAt };
 	if (trace.restarting) return { kind: "restarting" };
 	const retry = trace.retries.at(-1);
 	if (retry && now < retry.at + retry.delayMs) {
@@ -71,7 +76,7 @@ function requestPhase(trace: RequestTrace, now: number): RequestPhase {
 			: { kind: "sent", sinceMs: now - trace.attemptStartedAt, attempt: trace.retries.length + 1 };
 	}
 	const silenceMs = now - lastFrame;
-	if (silenceMs < SILENCE_NOTICE_MS) return { kind: "receiving" };
+	if (silenceMs < LINE_DELAY_MS) return { kind: "receiving" };
 	const ping = trace.lastPingAt;
 	return { kind: "silent", silenceMs, pingAgoMs: ping !== undefined && ping > lastFrame ? now - ping : undefined };
 }
@@ -93,12 +98,14 @@ function retryCause(retry: ProviderRetry): string {
 	return retry.status !== undefined ? String(retry.status) : (retry.reason ?? "failed");
 }
 
-/** The collapsed line: glyph, who, and the phase. */
+/** The collapsed line after its spinner: who, and the phase. */
 function headRow(trace: RequestTrace, phase: RequestPhase): RequestRow {
-	const symbols = currentTheme().symbols;
 	let text: string;
 	let tone = "muted";
 	switch (phase.kind) {
+		case "ended":
+			text = `ended ${ticking(phase.agoMs)} ago`;
+			break;
 		case "restarting":
 			text = "aborting to retry…";
 			tone = "warning";
@@ -114,7 +121,7 @@ function headRow(trace: RequestTrace, phase: RequestPhase): RequestRow {
 			text = `${phase.status} · waiting for the first event ${ticking(phase.sinceMs)}`;
 			break;
 		case "receiving":
-			text = `receiving · ${formatNumber(trace.frames)} frames`;
+			text = `receiving · ${formatNumber(trace.frames)} ${trace.frames === 1 ? "event" : "events"}`;
 			break;
 		case "silent":
 			text = `no data ${ticking(phase.silenceMs)}${phase.pingAgoMs !== undefined ? ` · ping ${ticking(phase.pingAgoMs)} ago` : ""}`;
@@ -122,13 +129,12 @@ function headRow(trace: RequestTrace, phase: RequestPhase): RequestRow {
 			break;
 	}
 	return [
-		{ t: `${symbols.symbol(tone === "warning" ? "status.warning" : "status.pending")} `, s: tone },
 		{ t: `${trace.provider} · ${trace.model} · `, s: "dim" },
 		{ t: text, s: tone },
 	];
 }
 
-/** The expanded rows: endpoint, request id, timeline, frame rate, counters, retries. */
+/** The expanded rows: endpoint, request id, timeline, event rate, counters, retries. */
 function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 	const rows: RequestRow[] = [];
 	const response = trace.response;
@@ -137,14 +143,19 @@ function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 	endpoint.push(`attempt ${trace.retries.length + 1}`);
 	rows.push([{ t: endpoint.join(" · "), s: "muted" }]);
 	if (response?.requestId) rows.push([{ t: `request ${response.requestId}`, s: "muted" }]);
-	const timeline = [`sent ${ticking(now - trace.startedAt)} ago`];
+	const ended = trace.endedAt;
+	const timeline = [
+		ended === undefined
+			? `sent ${ticking(now - trace.startedAt)} ago`
+			: `took ${formatDuration(ended - trace.startedAt)}`,
+	];
 	if (response) timeline.push(`headers +${formatDuration(response.at - trace.attemptStartedAt)} (${response.status})`);
 	const first = trace.firstFrameAt;
 	if (first !== undefined) {
 		timeline.push(`first event +${formatDuration(first - (response?.at ?? trace.attemptStartedAt))}`);
 	}
 	const last = trace.lastFrameAt;
-	if (last !== undefined) timeline.push(`last event ${ticking(now - last)} ago`);
+	if (last !== undefined && ended === undefined) timeline.push(`last event ${ticking(now - last)} ago`);
 	rows.push([{ t: timeline.join(" · "), s: "muted" }]);
 	if (trace.frames > 0) {
 		rows.push([
@@ -171,28 +182,26 @@ function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 	return rows;
 }
 
-/**
- * The live request as plain text for a bug report or provider support: the
- * line's facts plus every retry and the response headers.
- */
-export function requestDiagnostics(trace: RequestTrace, now = Date.now()): string {
-	const text = (row: RequestRow): string => row.map(span => span.t).join("");
-	const lines = [
-		`${trace.provider} · ${trace.model}`,
-		`sent ${new Date(trace.startedAt).toISOString()}`,
-		// The head without its glyph.
-		`now: ${text(headRow(trace, requestPhase(trace, now)).slice(1))}`,
-		...detailRows(trace, now).map(text),
+/** Every fact of `trace` as rows: the phase, when it was sent, the details, and the response headers. */
+function reportRows(trace: RequestTrace, now: number): RequestRow[] {
+	const rows: RequestRow[] = [
+		headRow(trace, requestPhase(trace, now)),
+		[{ t: `sent at ${new Date(trace.startedAt).toISOString()}`, s: "muted" }],
+		...detailRows(trace, trace.endedAt ?? now),
 	];
-	for (const retry of trace.retries) {
-		lines.push(`retry ${retry.attempt} at ${new Date(retry.at).toISOString()}: ${retry.reason ?? retryCause(retry)}`);
-	}
 	const headers = trace.response?.headers;
 	if (headers) {
-		lines.push("response headers:");
-		for (const name in headers) lines.push(`  ${name}: ${headers[name]}`);
+		rows.push([{ t: "response headers", s: "dim" }]);
+		for (const name in headers) rows.push([{ t: `  ${name}: ${headers[name]}`, s: "muted" }]);
 	}
-	return lines.join("\n");
+	return rows;
+}
+
+/** `trace` as plain text for a bug report or provider support (Copy diagnostics). */
+export function requestDiagnostics(trace: RequestTrace, now = Date.now()): string {
+	return reportRows(trace, now)
+		.map(row => row.map(span => span.t).join(""))
+		.join("\n");
 }
 
 /** What a live line shows, undefined while it is hidden. */
@@ -208,8 +217,6 @@ export function RequestLine(props: {
 	readonly content: Accessor<boolean>;
 	readonly finalized: Accessor<boolean>;
 	readonly expanded: Accessor<boolean>;
-	/** Opened by hand: the line stays while it is open. */
-	readonly pinned: Accessor<boolean>;
 	/** A host handles the line's actions. */
 	readonly actions: Accessor<boolean>;
 }): JSXNode {
@@ -236,9 +243,9 @@ export function RequestLine(props: {
 		if (!trace || trace.endedAt !== undefined || props.finalized()) return undefined;
 		const now = Date.now();
 		const phase = requestPhase(trace, now);
-		const due = now - trace.startedAt >= LINE_DELAY_MS || trace.retries.length > 0;
+		const due = now - trace.startedAt >= LINE_DELAY_MS;
 		const quiet = !props.content() || phase.kind !== "receiving";
-		if (!props.pinned() && !(due && quiet)) return undefined;
+		if (!(due && quiet)) return undefined;
 		return { head: headRow(trace, phase), details: detailRows(trace, now) };
 	});
 	const shown = computed(() => view() !== undefined);
@@ -247,15 +254,20 @@ export function RequestLine(props: {
 			<section
 				key="request"
 				role="omp.assistant.request"
-				head={() => view()?.head ?? []}
 				collapsible
 				collapsed={() => !props.expanded()}
 				term={(): RequestTerm => {
 					const current = view();
-					if (!current) return { rows: [] };
-					return { rows: props.expanded() ? [current.head, ...current.details] : [current.head] };
+					return {
+						head: current?.head ?? [],
+						details: current && props.expanded() ? current.details : [],
+					};
 				}}
 			>
+				<row key="head" gap="sm" align="center">
+					<spinner key="spin" style="orbit" />
+					<text key="text" spans={() => view()?.head ?? []} />
+				</row>
 				{() => (view()?.details ?? []).map((row, index) => <text key={`d${index}`} spans={row} />)}
 				{() =>
 					props.actions() && (
@@ -275,6 +287,46 @@ export function RequestLine(props: {
 				}
 			</section>
 		);
+}
+
+/**
+ * The session's latest request, every fact refreshed each second, following
+ * each new request as it is sent (`/debug request`). `monitor` is undefined for
+ * a session homed on another thread.
+ */
+export function RequestReport(props: { readonly monitor: RequestMonitor | undefined }): JSXNode {
+	const monitor = props.monitor;
+	if (!monitor) {
+		return (
+			<text spans={[{ t: "This session runs on another thread; its requests are traced there.", s: "muted" }]} />
+		);
+	}
+	const tick = signal(0);
+	const bump = (): void => tick.set(untrack(tick) + 1);
+	const timer = setInterval(bump, TICK_MS);
+	timer.unref?.();
+	const unsubscribe = monitor.subscribe(bump);
+	onCleanup(() => {
+		clearInterval(timer);
+		unsubscribe();
+	});
+	return (
+		<col role="omp.debug.request">
+			{() => {
+				tick();
+				const trace = monitor.last;
+				if (!trace) {
+					return (
+						<text
+							key="none"
+							spans={[{ t: "No request yet: the next one the agent sends shows here.", s: "muted" }]}
+						/>
+					);
+				}
+				return reportRows(trace, Date.now()).map((row, index) => <text key={`r${index}`} spans={row} />);
+			}}
+		</col>
+	);
 }
 
 /** The settled note's label; undefined for a request with nothing abnormal to remember. */

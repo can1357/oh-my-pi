@@ -418,8 +418,7 @@ describe("mention marks", () => {
 		let unfolds = false;
 		const { threads, items } = fleet({
 			transcript,
-			openableMentions: (refs, canOpenThread) =>
-				new Set([...refs].filter(ref => canOpenThread(ref) || unfolds)),
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(ref => canOpenThread(ref) || unfolds)),
 		});
 		items.set([agentItem("UxSettings", "running")]);
 		createRoot(dispose => {

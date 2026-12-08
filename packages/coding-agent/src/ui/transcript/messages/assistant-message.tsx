@@ -581,8 +581,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 
 	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
 	const requestFold = cardExpansion(model.requestExpanded ?? false);
-	/** The connection line was opened by hand: it stays while open, streaming or not. */
-	const requestPinned = signal(false);
 	const showsContent = (): boolean =>
 		reply()?.answer.content.some(
 			block =>
@@ -657,7 +655,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			onToggle={(collapsed, event) => {
 				if (event.key === "request") {
 					requestFold.toggle(collapsed);
-					requestPinned.set(!collapsed);
 					return;
 				}
 				if (!event.key.startsWith("k")) return;
@@ -690,7 +687,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				content={showsContent}
 				finalized={() => flag(model.finalized, false)}
 				expanded={requestFold.expanded}
-				pinned={requestPinned}
 				actions={actions}
 			/>
 			{() => {

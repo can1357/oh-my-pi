@@ -102,7 +102,7 @@ let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 
 beforeAll(async () => {
-	root = TempDir.createSync("@pi-tool-command-approval-");
+	root = TempDir.createSync("pi-tool-command-approval-");
 	authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
 	modelRegistry = new ModelRegistry(authStorage);
 });

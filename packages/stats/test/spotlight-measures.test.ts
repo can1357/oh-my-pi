@@ -9,7 +9,7 @@ import { getSessionsDir, spillFileName, spillUrl } from "@oh-my-pi/pi-utils";
 import { type ShapeSpec, SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-spotlight-measures-");
+installStatsTestIsolation("pi-stats-spotlight-measures-");
 
 const DAY = 24 * 60 * 60 * 1000;
 const T0 = Date.parse("2026-10-20T10:00:00Z");
