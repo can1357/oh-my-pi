@@ -6,7 +6,7 @@ import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-sync-serial-");
+installStatsTestIsolation("pi-stats-sync-serial-");
 
 afterEach(() => {
 	vi.restoreAllMocks();

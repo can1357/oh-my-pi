@@ -10,6 +10,7 @@ import {
 	hashPath,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
+	stripWindowsExtendedLengthPrefix,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -92,7 +93,8 @@ function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan
 }
 
 function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
-	const resolvedCwd = path.resolve(cwd);
+	// Windows forbids `?` in names: an extended-length prefix must never reach a directory name.
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
 	return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -134,7 +136,7 @@ interface DefaultSessionDirNames {
 }
 
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
-	const resolvedCwd = path.resolve(cwd);
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
 	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
 	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
 	const canonicalHome = resolveEquivalentPath(os.homedir());

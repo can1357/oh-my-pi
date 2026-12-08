@@ -17,8 +17,8 @@ function capturePayload(start: (onPayload: (payload: unknown) => void, signal: A
 const options = { apiKey: "ghu_test_copilot_token", reasoning: Effort.High };
 
 describe("GitHub Copilot reasoning request construction", () => {
-	it("keeps reasoning controls for GPT-5.4 responses requests", async () => {
-		const model = getBundledModel("github-copilot", "gpt-5.4") as Model<"openai-responses">;
+	it("keeps reasoning controls for GPT-5.2 responses requests", async () => {
+		const model = getBundledModel("github-copilot", "gpt-5.2") as Model<"openai-responses">;
 		const payload = await capturePayload((onPayload, signal) =>
 			streamOpenAIResponses(model, testContext, { ...options, signal, onPayload }),
 		);

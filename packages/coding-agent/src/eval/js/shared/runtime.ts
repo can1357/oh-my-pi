@@ -106,6 +106,7 @@ const PRELUDE_GLOBAL_KEYS = [
 	"console",
 	"print",
 	"tool",
+	"functions",
 	"completion",
 	"output",
 	"agent",

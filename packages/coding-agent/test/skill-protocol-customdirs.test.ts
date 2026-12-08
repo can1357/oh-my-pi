@@ -32,7 +32,7 @@ describe("skill:// resolution honors skills.customDirectories (#7190)", () => {
 	let temp: TempDir;
 	let root: string;
 	beforeEach(async () => {
-		temp = TempDir.createSync("@pi-skill-protocol-");
+		temp = TempDir.createSync("pi-skill-protocol-");
 		root = await fs.realpath(temp.path());
 	});
 	afterEach(async () => {

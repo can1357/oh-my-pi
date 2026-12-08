@@ -209,7 +209,7 @@ describe("AgentSession handoff", () => {
 	const countEvents = (eventType: AgentSessionEvent["type"]) => events.filter(e => e.type === eventType).length;
 
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-handoff-shared-");
+		sharedDir = TempDir.createSync("pi-handoff-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
@@ -223,7 +223,7 @@ describe("AgentSession handoff", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-handoff-");
+		tempDir = TempDir.createSync("pi-handoff-");
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		obfuscator = new SecretObfuscator([{ type: "plain", content: HANDOFF_SECRET }]);
 		build();

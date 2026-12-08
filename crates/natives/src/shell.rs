@@ -60,6 +60,8 @@ pub struct ShellVizOptions {
 	pub speed:          f64,
 	pub selected_node:  Option<String>,
 	pub expanded_nodes: Vec<String>,
+	/// The caller supplies live output separately.
+	pub omit_output:    Option<bool>,
 	/// The script is a command still streaming in, not yet run: its
 	/// unfinished end is drawn as it will most likely continue.
 	pub streaming:      Option<bool>,
@@ -107,6 +109,7 @@ impl TryFrom<ShellVizOptions> for model::Options {
 				.map(node)
 				.collect::<Result<_>>()?,
 			streaming: value.streaming.unwrap_or(false),
+			omit_output: value.omit_output.unwrap_or(false),
 		})
 	}
 }
@@ -115,7 +118,7 @@ impl TryFrom<ShellVizOptions> for model::Options {
 /// frame.
 #[napi]
 pub struct ShellVisualization {
-	inner: viz::StoredVisualization,
+	inner: Arc<viz::StoredVisualization>,
 }
 
 #[napi]
@@ -123,9 +126,18 @@ impl ShellVisualization {
 	#[napi(constructor)]
 	pub fn new(snapshot: String) -> Result<Self> {
 		Ok(Self {
-			inner: viz::StoredVisualization::from_snapshot_json(&snapshot)
-				.map_err(|error| Error::from_reason(error.to_string()))?,
+			inner: Arc::new(
+				viz::StoredVisualization::from_snapshot_json(&snapshot)
+					.map_err(|error| Error::from_reason(error.to_string()))?,
+			),
 		})
+	}
+
+	/// Decode a persisted trace without blocking the UI thread.
+	#[napi(ts_return_type = "Promise<ShellVisualization>")]
+	#[allow(clippy::use_self, reason = "napi's generated wrapper needs the class name")]
+	pub fn restore(snapshot: String) -> task::Promise<ShellVisualization> {
+		task::blocking("shell.viz.restore", (), move |_| Self::new(snapshot))
 	}
 
 	#[napi]
@@ -134,6 +146,17 @@ impl ShellVisualization {
 			.inner
 			.presentation_json(&options.try_into()?)
 			.map_err(|error| Error::from_reason(error.to_string()))
+	}
+
+	/// Reduce and render the stored trace off the UI thread.
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn present_async(&self, options: ShellVizOptions) -> task::Promise<String> {
+		let inner = Arc::clone(&self.inner);
+		task::blocking("shell.viz.present_stored", (), move |_| {
+			inner
+				.presentation_json(&options.try_into()?)
+				.map_err(|error| Error::from_reason(error.to_string()))
+		})
 	}
 }
 
@@ -496,6 +519,18 @@ impl RunTrace {
 			.inner
 			.presentation_json(&options.try_into()?)
 			.map_err(|error| Error::from_reason(error.to_string()))
+	}
+
+	/// Render a finished run off the UI thread. Callers polling snapshots of a
+	/// running command use `present` so a poll never waits behind this work.
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn present_async(&self, options: ShellVizOptions) -> task::Promise<String> {
+		let inner = Arc::clone(&self.inner);
+		task::blocking("shell.viz.present_run", (), move |_| {
+			inner
+				.presentation_json(&options.try_into()?)
+				.map_err(|error| Error::from_reason(error.to_string()))
+		})
 	}
 }
 
@@ -1069,13 +1104,14 @@ async fn await_drain(
 		return;
 	};
 	let complete = if matches!(result, Ok(result) if result.cancelled || result.timed_out) {
-		match napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle).await {
-			Ok(joined) => joined.unwrap_or(false),
-			Err(_) => {
-				handle.abort();
-				let _ = handle.await;
-				false
-			},
+		if let Ok(joined) =
+			napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle).await
+		{
+			joined.unwrap_or(false)
+		} else {
+			handle.abort();
+			let _ = handle.await;
+			false
 		}
 	} else {
 		handle.await.unwrap_or(false)

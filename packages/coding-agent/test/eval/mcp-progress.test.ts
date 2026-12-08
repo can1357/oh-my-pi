@@ -19,7 +19,7 @@ const managers: AsyncJobManager[] = [];
 
 beforeEach(() => {
 	settingsState = beginSettingsTest();
-	temp = TempDir.createSync("@eval-mcp-progress-");
+	temp = TempDir.createSync("eval-mcp-progress-");
 	setAgentDir(path.join(temp.path(), "agent"));
 });
 

@@ -46,7 +46,6 @@ test("the native composer cache fact describes the next message only when cache 
 			const { extras } = composerFacts({
 				settings: () => ({ preset: "custom", leftSegments: ["cache"], rightSegments: [] }),
 				facts,
-				click: action => ({ click: action }),
 			});
 			if (!isUiNode(extras)) throw new Error("Expected the composer extras node");
 			const native = () => describeTree(extras, env);
@@ -110,7 +109,6 @@ test("the composer model chip keeps the user's model display options", () => {
 				composerFacts({
 					settings: () => ({ preset: "default", segmentOptions: { model } }),
 					facts,
-					click: action => ({ click: action }),
 				})
 					.model()
 					.map(span => span.t)
@@ -142,7 +140,6 @@ describe.skipIf(files.length === 0)(`${SCREEN} status facts`, () => {
 				const slots = composerFacts({
 					settings: () => ({ preset: "default" }),
 					facts: signal(corpusStatusFacts()),
-					click: action => ({ click: action }),
 				});
 				const describeNode = (node: JSXNode) => (isUiNode(node) ? describeTree(node, env) : undefined);
 				corpusCase.stages.forEach((stage, index) => {

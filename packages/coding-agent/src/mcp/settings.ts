@@ -29,6 +29,17 @@ export const cfgMcpAllowedServers = register({
 	default: NO_ALLOWED_SERVERS,
 });
 
+/**
+ * ACP sessions skip on-disk MCP discovery: the host owns MCP through `session/new.mcpServers`.
+ * Servers named here are still loaded from the on-disk configs into every ACP session, merged
+ * with the host's list (a host server of the same name wins). Empty: ACP loads only host servers.
+ */
+export const cfgMcpAcpServers = register({
+	id: "mcp.acpServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
 export const cfgMcpStartupTimeoutMs = register({
 	id: "mcp.startupTimeoutMs",
 	type: "number",

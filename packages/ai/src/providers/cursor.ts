@@ -82,7 +82,7 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
@@ -245,6 +245,13 @@ export interface CursorOptions extends StreamOptions {
 	wireModelId?: string;
 	/** Run transport. `auto` starts with HTTP/2 and falls back on failed ALPN negotiation or a TLS reset. */
 	transport?: "auto" | "http2" | "http1";
+	/**
+	 * Keep the thinking text Cursor streams out of the stream and the message: each thinking block stays empty and
+	 * still ends the tool round before it. This hides the thinking; it does not remove it from storage. Cursor's own
+	 * turn records (`providerPayload.records`), which the session saves for replay, still hold the reasoning. Models
+	 * with the `replays-cursor-thinking-from-content` catalog flag (Kimi K3) keep their thinking text.
+	 */
+	hideThinkingSummary?: boolean;
 }
 
 type CursorWireMode = "normalized" | "discovered";
@@ -1075,6 +1082,10 @@ function streamCursorWithWireMode(
 				resolvedMcpToolCallIds: previousState?.resolvedMcpToolCallIds ?? new Set<string>(),
 				handedOffToolCallIds,
 				unheldExternalCalls: previousState?.unheldExternalCalls ?? (relay ? new Map() : undefined),
+				// A relayed run takes the options of the request that resumes it.
+				get omitThinking() {
+					return options?.hideThinkingSummary === true && model.replaysCursorThinkingFromContent !== true;
+				},
 				get firstTokenTime() {
 					return firstTokenTime;
 				},
@@ -1593,6 +1604,12 @@ function streamCursorWithWireMode(
 				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 60_000;
 				const delayMs = maxRetryDelayMs > 0 ? Math.min(uncappedDelayMs, maxRetryDelayMs) : uncappedDelayMs;
 				logger.debug("cursor stream retrying", { attempt: retryAttempt + 1, checkpoint: checkpointHash, delayMs });
+				notifyProviderRetry(options, model, {
+					attempt: retryAttempt + 1,
+					maxAttempts: CURSOR_MAX_STREAM_RETRIES + 1,
+					reason: error instanceof Error ? error.message : String(error),
+					delayMs,
+				});
 				let retryDelayCompleted = false;
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
@@ -1744,6 +1761,8 @@ function streamedBlockIndex(
 export interface BlockState {
 	currentTextBlock: (TextContent & { [kStreamingBlockIndex]: number }) | null;
 	currentThinkingBlock: (ThinkingContent & { [kStreamingBlockIndex]: number }) | null;
+	/** Thinking blocks stay empty: their deltas stream as `""` (`CursorOptions.hideThinkingSummary`). */
+	readonly omitThinking?: boolean;
 	currentToolCall: ToolCallState | null;
 	/** Open streamed tool-call blocks, keyed by the interaction envelope's `call_id`. */
 	openToolCalls: Map<string, ToolCallState>;
@@ -4012,7 +4031,6 @@ export function processInteractionUpdate(
 		stream.push({ type: "text_delta", contentIndex: streamedBlockIndex(output, block), delta, partial: output });
 	} else if (updateCase === "thinkingDelta") {
 		state.setFirstTokenTime();
-		const delta = value.text || "";
 		let block = state.currentThinkingBlock;
 		if (!block) {
 			block = { type: "thinking", thinking: "", [kStreamingBlockIndex]: output.content.length };
@@ -4020,6 +4038,9 @@ export function processInteractionUpdate(
 			state.setThinkingBlock(block);
 			stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
 		}
+		// Hidden thinking streams empty deltas: the block stays empty, as with Anthropic's `display: "omitted"`, still
+		// ends the tool round before it, and its events keep the idle watchdog fed.
+		const delta = state.omitThinking ? "" : value.text || "";
 		block.thinking += delta;
 		stream.push({ type: "thinking_delta", contentIndex: streamedBlockIndex(output, block), delta, partial: output });
 	} else if (updateCase === "thinkingCompleted") {
@@ -4578,13 +4599,22 @@ function isSameCursorModel(msg: AssistantMessage, targetModelId: string | undefi
 	return msg.api === "cursor-agent" && msg.provider === "cursor" && msg.model === targetModelId;
 }
 
-function isKimiK3(modelId: string | undefined): boolean {
-	return modelId !== undefined && classifyModel("cursor", modelId).family === "k3";
+/**
+ * Turns without replayable server records rebuild their reasoning from content, for models with the
+ * `replays-cursor-thinking-from-content` catalog flag.
+ */
+function canReplayCursorThinking(
+	msg: AssistantMessage,
+	{ targetModelId, replaysThinkingFromContent }: CursorReplayTarget,
+): boolean {
+	return replaysThinkingFromContent && isSameCursorModel(msg, targetModelId);
 }
 
-/** Kimi K3 turns without replayable server records rebuild their reasoning from content. */
-function canReplayCursorThinking(msg: AssistantMessage, targetModelId: string | undefined): boolean {
-	return isKimiK3(targetModelId) && isSameCursorModel(msg, targetModelId);
+/** The model a request rebuilds history for. */
+interface CursorReplayTarget {
+	targetModelId: string | undefined;
+	/** The model's `replaysCursorThinkingFromContent` catalog flag. */
+	replaysThinkingFromContent: boolean;
 }
 
 interface CursorAssistantStep {
@@ -4597,10 +4627,10 @@ interface CursorAssistantStep {
  * Split one assistant message into the model rounds it recorded: a round ends at a call followed by anything but
  * another call. A call id repeated within the message (a re-dispatched frame, #15749) is issued once.
  */
-function buildCursorAssistantSteps(msg: AssistantMessage, targetModelId: string | undefined): CursorAssistantStep[] {
+function buildCursorAssistantSteps(msg: AssistantMessage, target: CursorReplayTarget): CursorAssistantStep[] {
 	const steps: CursorAssistantStep[] = [];
 	let step: CursorAssistantStep = { content: [], callIds: [] };
-	const replayThinking = canReplayCursorThinking(msg, targetModelId);
+	const replayThinking = canReplayCursorThinking(msg, target);
 	const issuedCallIds = new Set<string>();
 	for (const item of msg.content) {
 		if (item.type === "toolCall") {
@@ -4639,10 +4669,10 @@ function buildCursorAssistantSteps(msg: AssistantMessage, targetModelId: string 
 function assertCursorKimiK3HistoryReplayable(
 	messages: Message[],
 	historyEnd: number,
-	targetModelId: string | undefined,
+	{ targetModelId, replaysThinkingFromContent }: CursorReplayTarget,
 	replays: ReadonlyMap<number, CursorRecordReplay>,
 ): void {
-	if (!isKimiK3(targetModelId)) return;
+	if (!replaysThinkingFromContent) return;
 	const missingThinkingTurns: number[] = [];
 	const newlyWarnedKeys: string[] = [];
 	let assistantTurn = 0;
@@ -4725,11 +4755,10 @@ function cursorOrphanToolResultText(result: ToolResultMessage): string {
 }
 
 /** The history a request rebuilds from `context.messages`, up to (excluding) the action's user message. */
-interface CursorHistory {
+interface CursorHistory extends CursorReplayTarget {
 	messages: Message[];
 	historyEnd: number;
 	blobStore: Map<string, Uint8Array>;
-	targetModelId: string | undefined;
 	replays: ReadonlyMap<number, CursorRecordReplay>;
 	tools: CursorToolHistory;
 }
@@ -4746,9 +4775,9 @@ function storeCursorJson(blobStore: Map<string, Uint8Array>, value: unknown): Ui
  * from `turns[]`), as Vercel-AI-SDK-shaped JSON blobs.
  */
 function buildRootPromptMessagesJson(history: CursorHistory, systemPromptIds: Uint8Array[]): Uint8Array[] {
-	const { messages, historyEnd, blobStore, targetModelId, replays } = history;
+	const { messages, historyEnd, blobStore, replays } = history;
 	const { toolResults, pairedToolCallIds } = history.tools;
-	assertCursorKimiK3HistoryReplayable(messages, historyEnd, targetModelId, replays);
+	assertCursorKimiK3HistoryReplayable(messages, historyEnd, history, replays);
 	const entries: Uint8Array[] = [...systemPromptIds];
 	const pushJson = (obj: unknown) => entries.push(storeCursorJson(blobStore, obj));
 	// Results already replayed under the step that issued their call.
@@ -4779,7 +4808,7 @@ function buildRootPromptMessagesJson(history: CursorHistory, systemPromptIds: Ui
 				for (const toolCallId of replay.toolCallIds) emittedResults.add(toolCallId);
 				continue;
 			}
-			const steps = buildCursorAssistantSteps(msg, targetModelId);
+			const steps = buildCursorAssistantSteps(msg, history);
 			for (const [stepIndex, step] of steps.entries()) {
 				pushJson({ role: "assistant", content: step.content });
 				// The final step's results stay in message order below: the following turn responds to them.
@@ -4880,7 +4909,7 @@ function assistantTextStep(text: string) {
  * user message, step and turn is a blob in the store.
  */
 function buildConversationTurns(history: CursorHistory): Uint8Array[] {
-	const { messages, historyEnd, blobStore, targetModelId, replays } = history;
+	const { messages, historyEnd, blobStore, replays } = history;
 	const { toolResults, pairedToolCallIds } = history.tools;
 	const turns: Uint8Array[] = [];
 	const isUserTurn = (msg: Message) => msg.role === "user" || msg.role === "developer";
@@ -4908,7 +4937,7 @@ function buildConversationTurns(history: CursorHistory): Uint8Array[] {
 			}
 			if (stepMsg.role !== "assistant") continue;
 			// Thinking goes into turn history only where the root prompt replays it too.
-			const replayThinking = replays.has(i) || canReplayCursorThinking(stepMsg, targetModelId);
+			const replayThinking = replays.has(i) || canReplayCursorThinking(stepMsg, history);
 			// Mirrors `buildCursorAssistantSteps`: a repeated call id is issued once.
 			const issuedCallIds = new Set<string>();
 			for (const item of stepMsg.content) {
@@ -4948,7 +4977,7 @@ function buildConversationTurns(history: CursorHistory): Uint8Array[] {
 export function buildCursorHistoryForTest(
 	messages: Message[],
 	activeUserMessageIndex = findLastUserMessageIndex(messages),
-	targetModelId?: string,
+	target?: Pick<Model<"cursor-agent">, "id" | "replaysCursorThinkingFromContent">,
 ): {
 	rootPromptMessagesJson: unknown[];
 	turnUserMessagesJson: JsonValue[];
@@ -4961,7 +4990,8 @@ export function buildCursorHistoryForTest(
 		messages,
 		historyEnd,
 		blobStore,
-		targetModelId,
+		targetModelId: target?.id,
+		replaysThinkingFromContent: target?.replaysCursorThinkingFromContent === true,
 		replays: new Map(),
 		tools: collectCursorToolHistory(messages, historyEnd),
 	};
@@ -5237,6 +5267,7 @@ function buildCursorConversationState(
 		historyEnd,
 		blobStore: state.blobStore,
 		targetModelId: model.id,
+		replaysThinkingFromContent: model.replaysCursorThinkingFromContent === true,
 		replays,
 		tools,
 	};

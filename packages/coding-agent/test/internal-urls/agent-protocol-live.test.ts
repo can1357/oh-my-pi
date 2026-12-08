@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import * as mesh from "@oh-my-pi/pi-coding-agent/irc/mesh";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -47,7 +48,7 @@ function registerSub(id: string, parentId: string, session: AgentSession, status
 	});
 }
 
-async function read(url: string): Promise<string> {
+async function read(url: string, settings = Settings.isolated()): Promise<string> {
 	const session: ToolSession = {
 		cwd: tempDir.path(),
 		hasUI: false,
@@ -58,7 +59,7 @@ async function read(url: string): Promise<string> {
 			id: "agent-read",
 			path: path.join(artifactsDir, `agent-read.log`),
 		}),
-		settings: Settings.isolated(),
+		settings,
 	};
 	const result = await new ReadTool(session).execute("agent-read", { path: url });
 	return readText(result);
@@ -73,7 +74,7 @@ function reset() {
 describe("agent:// for agents without a published output", () => {
 	beforeEach(async () => {
 		reset();
-		tempDir = TempDir.createSync("@omp-agent-live-");
+		tempDir = TempDir.createSync("omp-agent-live-");
 		rootSessionFile = path.join(tempDir.path(), "session.jsonl");
 		artifactsDir = rootSessionFile.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
@@ -87,6 +88,7 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		reset();
 		tempDir.removeSync();
 	});
@@ -152,6 +154,35 @@ describe("agent:// for agents without a published output", () => {
 		expect(text).toContain("Parked (parked)");
 		expect(text).toContain('"src/parked.ts"');
 		expect(text).toContain("parked mid-run");
+	});
+
+	// Regression: a main agent never writes `<id>.md`, yet its progress view said its run
+	// would publish one and its JSON-path read said the output was "not published yet".
+	it("reads the main agent without promising an output it never publishes", async () => {
+		const text = await read("agent://Main");
+
+		expect(text).toContain("Main (running)");
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
+		await expect(
+			InternalUrlRouter.instance().resolve("agent://Main/files", { sessionFile: rootSessionFile }),
+		).rejects.toThrow("Main is a main agent; it publishes no output");
+	});
+
+	it("reads another instance's main agent without promising an output it never publishes", async () => {
+		const peerSession = path.join(tempDir.path(), "peer.jsonl");
+		await Bun.write(
+			peerSession,
+			sessionJsonl("peer", [{ type: "message", id: "m1", message: assistantText("peer is working") }]),
+		);
+		const peer = { pid: 4242, status: "running", sessionFile: peerSession, agents: [] };
+		vi.spyOn(mesh, "agentMesh").mockReturnValue({
+			peer: (pid: number) => (pid === peer.pid ? peer : undefined),
+		} as never);
+
+		const text = await read("agent://4242", Settings.isolated({ "task.crossInstance": true }));
+
+		expect(text).toContain("peer is working");
+		expect(text).not.toMatch(/No final output yet|until the run publishes/);
 	});
 
 	it("serves the published output over progress once <id>.md exists", async () => {

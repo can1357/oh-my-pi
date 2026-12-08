@@ -28,12 +28,17 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
-import { cfgTaskAgentModelOverrides, cfgTaskCrossInstance, cfgTaskDisabledAgents } from "../task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskCrossInstance,
+	cfgTaskDisabledAgents,
+	cfgTaskPeerMessaging,
+} from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -120,8 +125,11 @@ function peersByProject(peers: MeshPeer[], own: string | undefined, now: number)
 }
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
-	const settings = context?.session?.settings ?? context?.settings;
-	return settings !== undefined && cfgTaskCrossInstance.get(settings);
+	const session = context?.session;
+	const settings = session?.settings ?? context?.settings;
+	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
+	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
+	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
 }
 
 function decodeSegment(segment: string): string {
@@ -138,6 +146,16 @@ interface ProgressSource {
 	status: string;
 	session: AgentSessionHandle | null;
 	sessionFile: string | null;
+}
+
+/** How a progress view is framed. */
+interface ProgressOptions {
+	/** The URL asks for a JSON path, which only a published output has. */
+	extraction?: boolean;
+	/** The agent published an empty `<id>.md`. */
+	publishedEmpty?: boolean;
+	/** A main agent: it never publishes an output, so none is still to come. */
+	main?: boolean;
 }
 
 /** Where {@link AgentProtocolHandler.resolve} looks up one output id. */
@@ -345,6 +363,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			.render(agentPromptDoc, {
 				subagent: host.subagent,
 				crossInstanceAgents: host.crossInstanceAgents,
+				messaging: host.agentMessaging !== false,
 			})
 			.trim();
 	}
@@ -412,7 +431,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const { model, effort } = await target.applyAgentModelChange(change);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
-		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0)) {
+		if (!isSessionIrcEnabled(session)) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
@@ -423,10 +442,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
+		// no live session yet: hold the message for its run to take on start. An
+		// agent run elsewhere never gets one; its bus receiver takes the message.
 		const recipient = registry.get(to);
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
+			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
@@ -520,7 +540,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!sessionFile) throw new Error(`Instance ${pid} has no session file; its agents cannot be read.`);
 		if (!id) {
 			if (target.segments.length > 0) throw new Error(`agent://${pid} is a main agent; it has no JSON output.`);
-			return this.#resolveProgress(url, { id: String(pid), status: peer.status, session: null, sessionFile }, false);
+			return this.#resolveProgress(
+				url,
+				{ id: String(pid), status: peer.status, session: null, sessionFile },
+				{ main: true },
+			);
 		}
 		const dir = sessionFile.slice(0, -".jsonl".length);
 		const agent = peer.agents.find(agent => agent.id === id);
@@ -556,7 +580,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, extraction);
+			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
@@ -575,7 +599,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!extraction && !rawContent.trim()) {
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, false, true);
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
 		let content = rawContent.trim()
@@ -658,12 +682,14 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async #resolveProgress(
 		url: InternalUrl,
 		ref: ProgressSource,
-		extraction: boolean,
-		publishedEmpty = false,
+		options: ProgressOptions = {},
 	): Promise<InternalResource> {
+		const { extraction, publishedEmpty = false, main = false } = options;
 		if (extraction) {
 			throw new Error(
-				`Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
+				main
+					? `${ref.id} is a main agent; it publishes no output. Read agent://${ref.id} for its progress.`
+					: `Output ${ref.id} is not published yet (status: ${ref.status}); read agent://${ref.id} for its progress.`,
 			);
 		}
 		let messages: readonly AgentMessage[] = [];
@@ -683,6 +709,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			sections,
 			lastText,
 			empty: sections.length === 0 && !lastText,
+			main,
 			publishedEmpty,
 		})}\n`;
 		return {

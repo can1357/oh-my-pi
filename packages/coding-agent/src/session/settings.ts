@@ -339,6 +339,32 @@ export const cfgOmitThinking = register({
 	},
 });
 
+export const cfgThinkingProgressUpdates = register({
+	id: "thinkingProgressUpdates",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Progress updates instead of summaries",
+		description:
+			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
+export const cfgRelocateForeignReasoning = register({
+	id: "relocateForeignReasoning",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Carry Foreign Reasoning to Claude",
+		description:
+			"After switching to Claude, keep code blocks and technical notes from other models' reasoning in their tool results instead of dropping that reasoning",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -523,19 +549,6 @@ export const cfgIncludeWorkspaceTree = register({
 		label: "Include Workspace Tree",
 		description:
 			"Render the workspace directory tree in the system prompt. WARNING: This can bust prompt caching across sessions when files are modified.",
-	},
-});
-
-/** Whether the system prompt carries a critical rule making `edit` mandatory for file edits; off omits edit guidance. */
-export const cfgEncourageEdits = register({
-	id: "encourageEdits",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "model",
-		group: "Prompt",
-		label: "Encourage Edits",
-		description: "Require the edit tool for file edits and forbid sed/perl/python edits",
 	},
 });
 
@@ -1073,6 +1086,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 		label: "Anthropic Server-Side Fallback (Fable 5)",
 		description:
 			"When a Claude Fable 5 / Mythos 5 request is blocked by Anthropic's safety classifier, retry it on Claude Opus 5 server-side (Anthropic `server-side-fallback-2026-06-01` beta). Opt-in — leaving this off preserves the pre-fallback behavior for every request.",
+	},
+});
+
+export const cfgProvidersAnthropicCacheKeepalive = register({
+	id: "providers.anthropic.cacheKeepalive",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Cache Keepalive",
+		description:
+			"Keep a Claude subscription session's 1-hour prompt cache warm while you are active, renewing it every 30 seconds (Anthropic `cache-keepalive-2026-09-03` beta, when your account offers it). While renewed, the cache expires about 5 minutes after the last renewal instead of 1 hour after the last request.",
 	},
 });
 

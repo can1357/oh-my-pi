@@ -391,7 +391,7 @@ export const cfgTuiMaxInlineImages = register({
 	type: "number",
 	default: 8,
 	description:
-		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit).",
+		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit). Terminals using the iTerm2 image protocol always keep every image.",
 });
 
 export const cfgTuiResizeScrollback = register({
@@ -688,6 +688,19 @@ export const cfgTuiTitleState = register({
 		label: "Terminal Title Run State",
 		description:
 			"Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you",
+	},
+});
+
+export const cfgTuiTitlePrefix = register({
+	id: "tui.titlePrefix",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Terminal Title Prefix",
+		description:
+			"Text put before omp's terminal title (e.g. an emoji per profile, '🔵 π > project'); empty for none. An extension's own title is shown as is",
 	},
 });
 
@@ -1349,11 +1362,46 @@ export const cfgBareSlashCommands = register({
 	},
 });
 
+/** Submitted texts that can act as the continue shortcut. */
+const CONTINUE_SHORTCUTS: readonly string[] = [".", "c"];
+
+export const cfgContinueShortcuts = register({
+	id: "input.continueShortcuts",
+	type: "array",
+	default: CONTINUE_SHORTCUTS,
+	items: { values: CONTINUE_SHORTCUTS, label: "continue shortcut" },
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Continue Shortcuts",
+		description:
+			"Submitting exactly one of these resumes the agent without sending a message, interrupting a running turn; unselected ones are sent as normal messages",
+		options: [
+			{ value: ".", label: "." },
+			{
+				value: "c",
+				label: "c",
+				description: "Sent as a normal reply while a /guided-goal interview asks questions",
+			},
+		],
+	},
+});
+
+/**
+ * Whether submitting exactly `text` is a configured continue shortcut. While the agent is
+ * `answering` questions (a /guided-goal interview) a letter or digit is a plausible reply,
+ * so only punctuation shortcuts apply.
+ */
+export function isContinueShortcut(settings: Settings, text: string, answering: boolean): boolean {
+	if (answering && /[\p{L}\p{N}]/u.test(text)) return false;
+	return cfgContinueShortcuts.get(settings).includes(text);
+}
+
 export const cfgTreeFilterMode = register({
 	id: "treeFilterMode",
 	type: "enum",
 	values: TREE_FILTER_MODES,
-	default: "default",
+	default: "branches",
 	ui: {
 		tab: "interaction",
 		group: "Input",

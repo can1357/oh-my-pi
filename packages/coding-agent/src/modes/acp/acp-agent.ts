@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
@@ -60,19 +61,23 @@ import { runExtensionCompact } from "../../extensibility/extensions/compact-hand
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
+import { loadAllMCPConfigs } from "../../mcp/config";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
 import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
+import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -104,6 +109,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -113,7 +119,12 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
-import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
+import {
+	cfgMcpAcpServers,
+	cfgMcpAllowedServers,
+	cfgMcpEnableProjectConfig,
+	cfgMcpStartupTimeoutMs,
+} from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -403,6 +414,8 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
+	prePlanModel: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined;
+	planModelSync: Promise<void> | undefined;
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -1158,7 +1171,10 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await this.#listStoredSessions(params.cwd ?? undefined);
+		// An unprompted session/new stub is not history; load by id still finds it.
+		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
+			session => !isEmptySession(session),
+		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
 		const nextOffset = offset + paged.length;
@@ -1198,13 +1214,16 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		// The client discarded this thread: a never-prompted stub goes with it. Connection
+		// teardown keeps it, since clients restore their last open thread id on restart.
+		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		this.#applyModeChange(record, params.modeId);
+		await this.#applyModeChange(record, params.modeId);
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
@@ -1221,7 +1240,7 @@ export class AcpAgent implements Agent {
 
 		switch (params.configId) {
 			case MODE_CONFIG_ID:
-				this.#applyModeChange(record, params.value);
+				await this.#applyModeChange(record, params.value);
 				break;
 			case MODEL_CONFIG_ID:
 				await this.#setModelById(record.session, params.value);
@@ -1302,6 +1321,7 @@ export class AcpAgent implements Agent {
 					await previousTurn.promise.catch(() => undefined);
 					await previousTurn.cleanup;
 				}
+				if (record.planModelSync) await record.planModelSync;
 				this.#throwIfRecordClosed(record);
 
 				const converted = this.#convertPromptBlocks(params.prompt);
@@ -1772,7 +1792,7 @@ export class AcpAgent implements Agent {
 				if (!target) {
 					return { reports: [] };
 				}
-				const reports = await target.fetchUsageReports();
+				const reports = await requestUsageReports(target);
 				return { reports: reports ?? [] };
 			}
 			case "_omp/extensions": {
@@ -2062,6 +2082,8 @@ export class AcpAgent implements Agent {
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
+			prePlanModel: undefined,
+			planModelSync: undefined,
 			promptTurn: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
@@ -2675,7 +2697,7 @@ export class AcpAgent implements Agent {
 		return session.getPlanModeState()?.enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID;
 	}
 
-	#applyModeChange(record: ManagedSessionRecord, modeId: string): void {
+	async #applyModeChange(record: ManagedSessionRecord, modeId: string): Promise<void> {
 		const session = record.session;
 		const availableModes = this.#getAvailableModes(session);
 		if (!availableModes.some(mode => mode.id === modeId)) {
@@ -2694,9 +2716,64 @@ export class AcpAgent implements Agent {
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+			if (!previous?.enabled) await this.#syncPlanModel(record);
 		} else {
 			session.setPlanProposalHandler?.(null);
 			session.setPlanModeState(undefined);
+			await this.#syncPlanModel(record);
+		}
+	}
+
+	#syncPlanModel(record: ManagedSessionRecord): Promise<void> | undefined {
+		const { session } = record;
+		if (!record.planModelSync && !record.prePlanModel && !session.settings.getModelRole("plan")) return;
+
+		// Approval can run inside the current turn. Wait for idle without blocking
+		// the tool result, and reconcile the latest mode rather than a stale switch.
+		const deferred = session.isStreaming;
+		const sync = Promise.resolve(record.planModelSync)
+			.then(async () => {
+				if (record.closedError) return;
+				if (session.isStreaming) await session.waitForIdle();
+				if (record.closedError) return;
+				await this.#applyPlanModel(record);
+				if (deferred && !record.lifetimeUpdatesReady && !record.closedError) {
+					await this.#pushConfigOptionUpdate(record);
+				}
+			})
+			.catch(error => {
+				logger.warn("Failed to reconcile ACP plan model", { acpSessionId: record.protocolSessionId, error });
+			})
+			.finally(() => {
+				if (record.planModelSync === sync) record.planModelSync = undefined;
+			});
+		record.planModelSync = sync;
+		return deferred ? undefined : sync;
+	}
+
+	async #applyPlanModel(record: ManagedSessionRecord): Promise<void> {
+		const { session } = record;
+		if (session.getPlanModeState()?.enabled) {
+			const current = session.model;
+			const resolved = session.resolveRoleModelWithThinking("plan");
+			if (!resolved.model) return;
+			if (current) {
+				record.prePlanModel ??= { model: current, thinkingLevel: session.configuredThinkingLevel() };
+			}
+			const transition = resolvePlanModelTransition(current, resolved, false);
+			if (transition.kind === "thinking") {
+				session.setThinkingLevel(transition.thinkingLevel);
+			} else if (transition.kind === "apply") {
+				await session.setModelTemporary(transition.model, transition.thinkingLevel);
+			}
+		} else if (record.prePlanModel) {
+			const { model, thinkingLevel } = record.prePlanModel;
+			if (routedModelsAreEqual(session.model, model)) {
+				session.setThinkingLevel(thinkingLevel);
+			} else {
+				await session.setModelTemporary(model, thinkingLevel);
+			}
+			record.prePlanModel = undefined;
 		}
 	}
 
@@ -2763,8 +2840,7 @@ export class AcpAgent implements Agent {
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
 		session.setPlanReferencePath(planFilePath);
-		session.setPlanProposalHandler?.(null);
-		session.setPlanModeState(undefined);
+		await this.#applyModeChange(record, ACP_DEFAULT_MODE_ID);
 		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
 		let autosaveFailed = false;
 		try {
@@ -2902,7 +2978,10 @@ export class AcpAgent implements Agent {
 					});
 				});
 			}
-			void this.#emitBootstrapUpdates(sessionId, record);
+			// The client may already be gone (it closed right after `session/new`): a failed write is not a crash.
+			void this.#emitBootstrapUpdates(sessionId, record).catch(error => {
+				logger.warn("Failed to emit ACP bootstrap updates", { error: String(error) });
+			});
 		}, ACP_BOOTSTRAP_RACE_GUARD_MS);
 	}
 
@@ -3330,7 +3409,10 @@ export class AcpAgent implements Agent {
 
 	#extractReplayContent(content: unknown, errorMessage: string | undefined): PromptRequest["prompt"] {
 		const replay: PromptRequest["prompt"] = [];
-		if (Array.isArray(content)) {
+		// User, developer and custom messages may store their body as a plain string.
+		if (typeof content === "string") {
+			if (content.length > 0) replay.push({ type: "text", text: content });
+		} else if (Array.isArray(content)) {
 			for (const item of content) {
 				if (typeof item !== "object" || item === null || !("type" in item)) {
 					continue;
@@ -3436,6 +3518,9 @@ export class AcpAgent implements Agent {
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
+				getSkills: () => record.session.skills,
+				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
+				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
@@ -3482,7 +3567,36 @@ export class AcpAgent implements Agent {
 		// stale tool set after this reconfiguration installs the new one.
 		await record.mcpRefreshChain;
 		record.mcpRefreshChain = undefined;
-		if (servers.length === 0) {
+		const configs: MCPConfigMap = {};
+		const sources: MCPSourceMap = {};
+		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
+		// them (#16783). Normal discovery resolves them, so `enabled: false`, `disabledServers` and
+		// `mcp.enableProjectConfig` still apply; a client-declared server of the same name wins below.
+		// The session's own allow-list (`mcp.allowedServers`, `--only-mcp`) still bounds them.
+		const allowed = cfgMcpAllowedServers.get(record.session.settings);
+		const acpServerNames = cfgMcpAcpServers
+			.get(record.session.settings)
+			.filter(name => allowed.length === 0 || allowed.includes(name));
+		if (acpServerNames.length > 0) {
+			const discovered = await loadAllMCPConfigs(record.session.sessionManager.getCwd(), {
+				enableProjectConfig: cfgMcpEnableProjectConfig.get(record.session.settings),
+				allowedServers: acpServerNames,
+				// A server named here is wanted as MCP: never swap it for the native Exa integration.
+				filterExa: false,
+			});
+			Object.assign(configs, discovered.configs);
+			Object.assign(sources, discovered.sources);
+		}
+		for (const server of servers) {
+			configs[server.name] = this.#toMcpConfig(server);
+			sources[server.name] = {
+				provider: "acp",
+				providerName: "ACP Client",
+				path: `acp://${server.name}`,
+				level: "project",
+			};
+		}
+		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
 			await record.session.refreshMCPTools([]);
 			return;
@@ -3519,18 +3633,6 @@ export class AcpAgent implements Agent {
 			// Failures are logged once via the stored chain's catch above.
 			enqueueMcpToolsRefresh().catch(() => {});
 		});
-		const configs: MCPConfigMap = {};
-		const sources: MCPSourceMap = {};
-		for (const server of servers) {
-			configs[server.name] = this.#toMcpConfig(server);
-			sources[server.name] = {
-				provider: "acp",
-				providerName: "ACP Client",
-				path: `acp://${server.name}`,
-				level: "project",
-			};
-		}
-
 		// Honor the user's startup window like the interactive path does
 		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
 		const result = await manager.connectServers(

@@ -9,7 +9,7 @@ interface ProbeResult {
 }
 
 test("models config validation resources are retained only for a custom config", async () => {
-	using tempDir = TempDir.createSync("@models-config-validator-");
+	using tempDir = TempDir.createSync("models-config-validator-");
 	const proc = Bun.spawn(
 		[
 			process.execPath,

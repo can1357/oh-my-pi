@@ -26,9 +26,22 @@ const DUMMY_VALUE_RE = /^(?:change[-_ ]?me|your[-_ ](?:api[-_ ]?key|token|passwo
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
-const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
-const IDENTIFIER_RE = /^[a-z]+(?:[-_][a-z]+)*$/i;
+const PATH_SEGMENTS_RE = /[^/\\]+[/\\][^/\\]+/;
+/**
+ * One `-`/`_`/`.`/`::`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word or a
+ * mixed-case word of 4+ letters (`getUserId`, `XMLHttpRequest`), each optionally ending in a number (`v2`, `Q4`,
+ * `ia32`, `sha256`, `pmovmskb128`); a number; or a tag like `1080p`. Short mixed-case groups and digits between
+ * letters (`Xk3`, `mRt`, `aZ2`, `k3j9`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ */
+const NAME_SEGMENT_RE = /^(?:(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,})\d*|\d+|\d{3,4}[a-zA-Z])$/;
+// A readable name has at least one part with lowercase words in it.
+const NAME_WORD_RE = /[a-z]{3}/;
+const NAME_SEPARATOR_RE = /[-_.]+|::/;
+// A suffix can support a filename match, but does not make an opaque stem readable.
+const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
+// Generated credentials are printable ASCII; this also rejects whitespace and unspaced non-Latin prose.
+const TOKEN_CHARS_RE = /^[\x21-\x7e]+$/;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
 export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
@@ -87,15 +100,16 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	const value = text.trim();
 	const length = value.length;
-	if (length < 20 || length > 512 || /\s/.test(value)) return;
+	if (length < 20 || length > 512 || !TOKEN_CHARS_RE.test(value)) return;
 	if (
 		PLACEHOLDER_RE.test(value) ||
 		NON_SECRET_TOKEN_RE.test(value) ||
 		EMAIL_RE.test(value) ||
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
-		((length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value)) ||
-		IDENTIFIER_RE.test(value)
+		isHexDigest(value) ||
+		// An `@` file mention is as readable as the name it mentions.
+		isReadableName(value.startsWith("@") ? value.slice(1) : value)
 	) {
 		return;
 	}
@@ -125,6 +139,29 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	if (entropy < 3.6) return;
 	const start = text.length - text.trimStart().length;
 	return { start, end: start + length, value, kind: "high-entropy", label: "High-entropy token" };
+}
+
+function isHexDigest(value: string): boolean {
+	const length = value.length;
+	return (length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value);
+}
+
+/**
+ * An identifier, slug, or file name (`PrayStation_POEM_6_DOME_v2.mp4`, a digest with an extension): every part of its
+ * stem is a word, number, or tag, and one part has lowercase words, so all-caps-and-digit codes (`ABCD-1234-EFGH`) stay
+ * suspicious.
+ */
+function isReadableName(value: string): boolean {
+	const extension = FILE_EXTENSION_RE.exec(value);
+	const stem = extension ? value.slice(0, extension.index) : value;
+	if (extension && isHexDigest(stem)) return true;
+	let worded = false;
+	for (const segment of stem.split(NAME_SEPARATOR_RE)) {
+		if (segment === "") continue;
+		if (!NAME_SEGMENT_RE.test(segment)) return false;
+		worded ||= NAME_WORD_RE.test(segment);
+	}
+	return worded;
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {

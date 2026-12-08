@@ -82,8 +82,8 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 `execute()` returns one text content block plus any image blocks. `onUpdate` streams the active cell's output and details while it runs, coalesced at 50 ms intervals.
 
-- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes.
-- Image-only success reports `(displayed N image(s); no text output)`; a cell with no visible output reports `(no output)`.
+- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes, then the newest of the cell's `log()` lines under `log():` (failed and cancelled cells included), held to the inline output budget the rest of the result left. When the budget or the cell's bounded status-event list left lines out, the block keeps the newest that fit after a line saying earlier ones were not shown; when not even that line fits, the block is left out.
+- Image-only success reports `(displayed N image(s); no text output)`; a cell with neither text nor `log()` lines reports `(no output)`.
 - A nonzero backend exit appends `[exit code N]`, marks the cell `error`, and sets `details.isError`.
 - Cancellation returns the captured output or `[aborted]`, with `details.isError=true`.
 
@@ -154,7 +154,7 @@ With `eval.autoBackground.enabled` (default `false`), a cell that outlives `eval
 ### Python (`py`)
 
 - Retained kernels are keyed by `python:${sessionId}`, normalized cwd, and interpreter. `python.kernelMode="per-call"` instead creates and shuts down a fresh kernel for each invocation.
-- The runner uses one persistent asyncio event loop, so top-level `await` works; `asyncio.run(...)` is invalid there.
+- The runner uses one persistent asyncio event loop, so top-level `await` works. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh loop, so main-thread-only APIs such as `loop.add_signal_handler()` fail inside it. An interrupt cancels the coroutine and settles the cell only once the call has stopped; a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second. The call's cleanup is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; one still running 5 s after the interrupt ends with the kernel.
 - The runner replaces `builtins.print` for stdout: printed images (omp image dicts, matplotlib figures, PIL images, `_repr_png_`/`_repr_jpeg_` objects) attach as images, and DataFrames/Series, Markdown objects, and large dicts/lists/tuples add views. A non-`None` trailing expression prints its `repr` the same way.
 - Interactive stdin is rejected with `[stdin unsupported]`.
 - Synchronous blocks use the default executor with copied ContextVars; Python bytecode still contends on the GIL.

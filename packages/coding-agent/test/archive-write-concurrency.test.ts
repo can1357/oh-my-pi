@@ -13,7 +13,7 @@ let tmp: piUtils.TempDir;
 let root: string;
 
 beforeEach(() => {
-	tmp = piUtils.TempDir.createSync("@omp-archive-write-race-");
+	tmp = piUtils.TempDir.createSync("omp-archive-write-race-");
 	root = tmp.path();
 });
 afterEach(async () => {

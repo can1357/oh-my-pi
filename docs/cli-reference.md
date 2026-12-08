@@ -169,6 +169,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--plugin-dir <dir>`              | Add a local plugin directory to discovery (repeatable).                                                                                                                                   |
 | `--no-extensions`                 | Disable extension, custom tool, and custom command module discovery (explicit `-e` paths still work).                                                                                                                             |
 | `--skills <globs>`                | Comma-separated glob patterns to filter [skills](./skills.md) (e.g. `git-*,docker`).                                                                                                      |
+| `--skill <path>`                  | Load a skill directory, `SKILL.md` file, or skills root outside discovery (repeatable); works under `--no-skills` and replaces a discovered skill of the same name. |
 | `--only-mcp <names>`              | Comma-separated MCP server names; load only these and skip every other discovered server. Overrides `mcp.allowedServers` for this run; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). |
 | `--no-skills`                     | Disable skills discovery and loading.                                                                                                                                                     |
 | `--no-rules`                      | Disable rules discovery and loading. See [context files](./context-files.md).                                                                                                             |
@@ -257,6 +258,9 @@ stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
+
+In print mode the system prompt omits TUI-only guidance (visuals, LaTeX/color
+formatting, emoji reactions, personality).
 
 The [advisor / watchdog](./advisor-watchdog.md#headless-runs) doc describes
 print-mode disposal semantics when the advisor runtime is enabled.

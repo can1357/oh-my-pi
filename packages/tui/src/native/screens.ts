@@ -185,6 +185,11 @@ export class NativeSurfaces {
 		this.#inline.redescribe(node);
 	}
 
+	/** The inline surface's `main` shows another document from the next frame on (see {@link Host.renew}). */
+	renew(): void {
+		this.#inline.renew();
+	}
+
 	/** Route `event` to the surface on top as if the terminal sent it (no interception). */
 	dispatch(event: InputEvent): void {
 		(this.#screen?.backend ?? this.#inline).dispatch(event);

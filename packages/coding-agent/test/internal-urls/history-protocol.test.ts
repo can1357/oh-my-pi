@@ -148,7 +148,7 @@ describe("history:// protocol", () => {
 		expect(resource.notes).toContain("Source: live session");
 	});
 
-	it("history://<id> narrows and compacts by query like archive.transcript", async () => {
+	it("history://<id> can select a turn and explicitly include thinking", async () => {
 		registerLive("HubAgent", [
 			userMessage("first ask"),
 			userMessage("second ask", 2),
@@ -166,6 +166,50 @@ describe("history:// protocol", () => {
 		await expect(InternalUrlRouter.instance().resolve("history://HubAgent?detail=loud")).rejects.toThrow(
 			"history:// detail takes",
 		);
+	});
+
+	it("history query options don't opt into thinking implicitly", async () => {
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([
+				{ type: "thinking", thinking: "private implementation plan" },
+				{ type: "text", text: "read the headers" },
+			]),
+			{
+				role: "toolResult",
+				toolName: "read",
+				toolCallId: "headers",
+				content: [{ type: "text", text: "header contents" }],
+				isError: false,
+				timestamp: 3,
+			},
+		]);
+		const read = (query: string) => InternalUrlRouter.instance().resolve(`history://Worker?${query}`);
+		for (const query of ["turns=1&detail=user:full", "budget=4000", "detail=full"]) {
+			const resource = await read(query);
+			expect(resource.content).toContain("Implement the overlay engine");
+			expect(resource.content).toContain("read the headers");
+			expect(resource.content).not.toContain("private implementation plan");
+		}
+		expect((await read("detail=user:full")).content).not.toContain("header contents");
+		expect((await read("detail=result:full")).content).toContain("header contents");
+	});
+
+	it("does not quote a sibling's thinking back to Claude even when requested", async () => {
+		using dir = TempDir.createSync("history-reader-");
+		registerLive("Worker", [
+			userMessage("Implement the overlay engine"),
+			assistant([{ type: "thinking", thinking: "private implementation plan" }]),
+		]);
+		const sessionFile = dir.join("session.jsonl");
+		const tool = new ReadTool(
+			makeToolSession(dir.path(), sessionFile, {
+				getActiveModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+			}),
+		);
+		const result = await tool.execute("sibling-thinking", { path: "history://Worker?detail=thinking:full" });
+		expect(readText(result)).toContain("Implement the overlay engine");
+		expect(readText(result)).not.toContain("private implementation plan");
 	});
 
 	it("preserves the existing bare history://current named-agent route", async () => {
@@ -401,7 +445,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("history://<id> renders a parked ref read-only from its session file", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const sessionFile = path.join(dir, "parked.jsonl");
 		await Bun.write(sessionFile, sessionFixtureJsonl());
@@ -497,7 +541,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("history://<id> resolves an unregistered subagent's disk transcript case-insensitively", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const artifactsDir = await diskRoot(tmp, "Sub1");
 
 		const resource = await InternalUrlRouter.instance().resolve("history://sub1");
@@ -508,7 +552,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("bare history:// and completions include on-disk agents but never advisor transcripts", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		await diskRoot(tmp, "Sub1", "__advisor");
 
 		const index = await InternalUrlRouter.instance().resolve("history://");
@@ -522,7 +566,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("resolves a nested child transcript one level deeper on disk", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		await diskRoot(tmp, "Parent/Parent.Child");
 
 		const resource = await InternalUrlRouter.instance().resolve("history://Parent.Child");
@@ -530,7 +574,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("skips a registered artifact candidate that is a file", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const candidate = path.join(dir, "not-a-directory");
 		await Bun.write(candidate, "not a directory");
@@ -540,7 +584,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("read history:// refreshes the caller root before resolving a shared parked id", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const rootA = path.join(dir, "a", "main.jsonl");
 		const rootB = path.join(dir, "b", "main.jsonl");
@@ -572,7 +616,7 @@ describe("history:// protocol", () => {
 	});
 
 	it("bare read history:// lists the caller root's persisted agents like history://<id> finds them", async () => {
-		using tmp = TempDir.createSync("@history-protocol-");
+		using tmp = TempDir.createSync("history-protocol-");
 		const dir = tmp.path();
 		const rootA = path.join(dir, "a", "main.jsonl");
 		const rootB = path.join(dir, "b", "main.jsonl");
