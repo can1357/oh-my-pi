@@ -41,6 +41,7 @@ import {
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
+import type { WorkingSpec } from "../../ui/dock";
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
@@ -410,6 +411,10 @@ export class EventController {
 	#viewRunning = false;
 	/** A focused session other than main runs an auto-compaction. False while main is viewed. */
 	#viewCompacting = false;
+	readonly #compactionWorkingSpecs = new WeakMap<
+		AgentViewSession,
+		{ kind: "compaction" | "maintenance"; spec: WorkingSpec }
+	>();
 	/** Counts main's `agent_start`s: a settle queued for an older run is superseded by a newer one. */
 	#mainRunGeneration = 0;
 	/** Counts main's `agent_end`s: a run closed without one was abandoned by a transition or dispose. */
@@ -1164,11 +1169,11 @@ export class EventController {
 		// the listener's first await, preserving the timing the coalescing
 		// tests assert on. `message_update` enqueue is itself synchronous and
 		// needs no serialization.
-		this.ctx.unsubscribe = this.ctx.session.subscribe(event => this.dispatchSessionEvent(event));
-		this.watchRequests(this.ctx.session);
+		const session = this.ctx.session;
+		this.ctx.unsubscribe = session.subscribe(event => this.dispatchSessionEvent(event, session));
+		this.watchRequests(session);
 		// Outlives focus changes, which swap only `ctx.unsubscribe` onto the viewed session.
 		this.#unwatchMainRun?.();
-		const session = this.ctx.session;
 		this.#mainRunning = session.isRunActive;
 		if (this.#mainRunning) {
 			setRunStatus({ state: "working" });
@@ -1210,10 +1215,19 @@ export class EventController {
 			case "auto_compaction_start":
 				this.#mainCompacting = true;
 				this.#syncTerminalProgress();
+				if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind !== "maintenance") {
+					this.#compactionWorkingSpecs.set(this.ctx.session, {
+						kind: "compaction",
+						spec: this.#buildAutoCompactionSpec(event),
+					});
+				}
 				return;
 			case "auto_compaction_end":
 				this.#mainCompacting = false;
 				this.#syncTerminalProgress();
+				if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
+					this.#compactionWorkingSpecs.delete(this.ctx.session);
+				}
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
@@ -1258,6 +1272,9 @@ export class EventController {
 		this.#mainRunning = false;
 		// A compaction does not outlive the run's end; a lost `auto_compaction_end` must not pin progress on.
 		this.#mainCompacting = false;
+		if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
+			this.#compactionWorkingSpecs.delete(this.ctx.session);
+		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
 		else setRunStatus(status);
 		this.#syncTerminalProgress();
@@ -1376,12 +1393,13 @@ export class EventController {
 	 * latest snapshot is meaningful; non-update events flush the pending
 	 * snapshot first so ordering is preserved.
 	 */
-	async dispatchSessionEvent(event: AgentSessionEvent): Promise<void> {
+	async dispatchSessionEvent(event: AgentSessionEvent, sourceSession?: AgentViewSession): Promise<void> {
 		if (event.type === "message_update") {
 			this.#enqueueMessageUpdate(event);
 			return;
 		}
 		await this.runSerialized(async () => {
+			if (sourceSession && this.ctx.viewSession !== sourceSession) return;
 			await this.handleEvent(event);
 		});
 	}
@@ -2854,9 +2872,8 @@ export class EventController {
 			this.#viewRunning = false;
 			if (this.ctx.session.isRunActive) {
 				// A focused worker's run ended while main's run goes on: tear down
-				// only what the viewed worker owns (its working row).
-				this.ctx.clearWorking("turn");
-				this.#syncTerminalProgress();
+				// what the viewed worker owns while preserving main's OSC 9;4/7501 `working` status.
+				await this.#finishAgentEnd(event, { focusedWorkerEnd: true });
 				return;
 			}
 			// Main is idle: the worker's run was the program's work, and its end settles the status.
@@ -2951,7 +2968,7 @@ export class EventController {
 
 	async #finishAgentEnd(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
-		options?: { interrupted?: boolean },
+		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#showingAsyncWait = false;
 		this.#syncTerminalProgress();
@@ -2960,7 +2977,7 @@ export class EventController {
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.flushAll();
 		this.ctx.clearWorking("turn");
-		await this.ctx.flushPendingModelSwitch();
+		if (!options?.focusedWorkerEnd) await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
@@ -2972,11 +2989,12 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		this.ctx.flushPendingCommandOutput();
+		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.
 		this.ctx.syncRetryHintRow();
+		if (options?.focusedWorkerEnd) return;
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
 		// the loop-mode pause) did not yield: the request goes back to the editor like other queued input.
 		if (this.ctx.yieldCompaction) {
@@ -3005,14 +3023,30 @@ export class EventController {
 		this.ctx.ensureWorkingRow();
 	}
 
-	async #handleAutoCompactionStart(
-		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
-	): Promise<void> {
-		this.composerPrediction.cancel();
-		if (this.ctx.viewSession !== this.ctx.session) {
-			this.#viewCompacting = true;
-			this.#syncTerminalProgress();
+	compactionWorkingSpec(
+		session: AgentViewSession,
+	): { kind: "compaction" | "maintenance"; spec: WorkingSpec } | undefined {
+		return this.#compactionWorkingSpecs.get(session);
+	}
+
+	setManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
+		this.#compactionWorkingSpecs.set(session, { kind: "maintenance", spec });
+	}
+
+	clearManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
+		const current = this.#compactionWorkingSpecs.get(session);
+		if (current?.kind === "maintenance" && current.spec === spec) {
+			this.#compactionWorkingSpecs.delete(session);
 		}
+	}
+
+	clearStaleAutoCompactionSpec(session: AgentViewSession): void {
+		if (this.#compactionWorkingSpecs.get(session)?.kind === "compaction") {
+			this.#compactionWorkingSpecs.delete(session);
+		}
+	}
+
+	#buildAutoCompactionSpec(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): WorkingSpec {
 		const reasonText =
 			event.reason === "overflow"
 				? "Context overflow detected, "
@@ -3031,20 +3065,47 @@ export class EventController {
 						: event.action === "snapcompact"
 							? "Auto-snapcompact"
 							: "Auto context-full maintenance";
-		// Replaces the turn's row; while a subagent is focused Esc returns to main
-		// instead of cancelling (#2819), so the row offers no cancel then.
-		this.ctx.showWorking("compaction", {
+		return {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
 			variant: { kind: "compaction" },
 			interruptKey: this.ctx.maintenanceInterruptKey(),
-		});
+		};
+	}
+
+	async #handleAutoCompactionStart(
+		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
+	): Promise<void> {
+		this.composerPrediction.cancel();
+		// Replaces the turn's row; while a subagent is focused Esc returns to main
+		// instead of cancelling (#2819), so the row offers no cancel then.
+		if (this.ctx.viewSession === this.ctx.session) {
+			const tracked = this.#compactionWorkingSpecs.get(this.ctx.session);
+			if (tracked?.kind === "maintenance") return;
+			if (tracked?.kind === "compaction") {
+				const spec = { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() };
+				this.ctx.showWorking("compaction", spec);
+				return;
+			}
+			const spec = this.#buildAutoCompactionSpec(event);
+			this.#compactionWorkingSpecs.set(this.ctx.session, { kind: "compaction", spec });
+			this.ctx.showWorking("compaction", spec);
+			return;
+		}
+		this.#viewCompacting = true;
+		this.#syncTerminalProgress();
+		const spec = this.#buildAutoCompactionSpec(event);
+		this.#compactionWorkingSpecs.set(this.ctx.viewSession, { kind: "compaction", spec });
+		this.ctx.showWorking("compaction", spec);
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
 		if (this.ctx.viewSession !== this.ctx.session) {
 			this.#viewCompacting = false;
 			this.#syncTerminalProgress();
+		}
+		if (this.#compactionWorkingSpecs.get(this.ctx.viewSession)?.kind === "compaction") {
+			this.#compactionWorkingSpecs.delete(this.ctx.viewSession);
 		}
 		this.ctx.clearWorking("compaction");
 		const isHandoffAction = event.action === "handoff";
