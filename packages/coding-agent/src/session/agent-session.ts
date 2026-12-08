@@ -7926,7 +7926,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
-		this.abortRetry();
+		this.#recovery.abortRetry();
 		this.abortCompaction();
 		// A process ending under a turn still in flight cuts it off instead of
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
@@ -13914,7 +13914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -13946,7 +13946,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.abortRetry();
+			this.#recovery.abortRetry();
 			await this.#cancelPostPromptTasks();
 			await this.#recovery.finishAbortedRetry();
 			// `/compact` disconnects the agent subscription until its finally block.
@@ -15242,9 +15242,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Auto-Retry
 	// =========================================================================
 
-	/** Cancel an in-progress retry. */
+	/**
+	 * Cancel an in-progress retry. With the retried request already in flight, the
+	 * retry is that turn: stop it too, so one cancel ends both.
+	 */
 	abortRetry(): void {
+		const retriedRequestInFlight = this.#recovery.isRetrying && this.agent.state.isStreaming;
 		this.#recovery.abortRetry();
+		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
 	}
 
 	/** Whether auto-retry is currently in progress. */

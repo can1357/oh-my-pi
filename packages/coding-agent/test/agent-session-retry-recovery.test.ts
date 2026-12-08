@@ -357,18 +357,18 @@ describe("AgentSession retry recovery", () => {
 		]);
 	});
 
-	it("does not retry again after a retry cancelled in flight fails", async () => {
+	it("one cancel stops a retried request in flight and ends the retry", async () => {
 		const inFlight = Promise.withResolvers<void>();
-		const { session, mock, retryEndEvents } = start({
+		const { session, agent, mock, retryEndEvents, prompt } = start({
 			retry: { "retry.maxRetries": 3 },
 			mock: {
 				responses: [
 					{ throw: RETRIABLE_SERVER_ERROR },
 					() => {
 						inFlight.resolve();
-						return { throw: RETRIABLE_SERVER_ERROR, delayMs: 20 };
+						return { content: ["must not finish"], delayMs: 60_000 };
 					},
-					{ content: ["must not be requested"] },
+					{ content: ["answered the next prompt"] },
 				],
 			},
 		});
@@ -377,10 +377,17 @@ describe("AgentSession retry recovery", () => {
 		session.abortRetry();
 		await retrying;
 		await session.waitForIdle();
+		expect(session.isStreaming).toBe(false);
 		expect(mock.calls).toHaveLength(2);
-		expect(retryEndEvents).toEqual([
-			expect.objectContaining({ attempt: 1, success: false, finalError: RETRIABLE_SERVER_ERROR }),
+		expect(retryEndEvents.splice(0)).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
 		]);
+
+		await prompt("Ask a new question");
+		expect(agent.state.messages.at(-1)).toMatchObject({
+			content: [{ type: "text", text: "answered the next prompt" }],
+		});
+		expect(retryEndEvents).toEqual([]);
 	});
 
 	it.each(["before dispatch", "in flight"])("ends a retry cancelled %s before the next prompt", async phase => {
