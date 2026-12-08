@@ -14,6 +14,9 @@
 - The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
+### Changed
+
+- `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 
 ### Fixed
 
@@ -31,6 +34,7 @@
 - The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
 - A session transcript deleted from outside omp while the session is open (for example with `rm`) is now recreated in full on the next save, instead of later turns going to the deleted file and being lost when omp exits ([#22160](https://github.com/can1357/oh-my-pi/pull/22160) by [@itsvedantkumar](https://github.com/itsvedantkumar))
 - Starting or resuming a session no longer hangs at `resolveActiveRepoContext` when the working directory contains a dead network mount (for example a stale ovnfs checkout in `/tmp`); the repository lookup now gives up after 5 seconds ([#22147](https://github.com/can1357/oh-my-pi/pull/22147) by [@yigithanyigit](https://github.com/yigithanyigit)).
+- `omp size-bench` no longer underestimates models that reason even with reasoning disabled: they get room to finish their answer, and replies cut off before answering are reported as unscored instead of counting as refusals or wrong guesses.
 
 ## [19.4.9] - 2026-12-08
 
