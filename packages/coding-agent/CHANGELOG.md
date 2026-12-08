@@ -14,6 +14,7 @@
 - `omp gc --archive` no longer moves a session while a running process owns it or any session nested in its artifacts ([#22121](https://github.com/can1357/oh-my-pi/issues/22121)).
 - ACP sessions now use the configured `plan` role model and thinking effort in plan mode, then restore their previous selection on exit ([#22112](https://github.com/can1357/oh-my-pi/issues/22112)).
 - Fixed terminal state (raw mode, input listeners, and playback cleanup) occasionally remaining active after exiting ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Secret placeholders the agent passes to `bash` and other tools are restored again after Hide Secrets is switched off mid-session, or after the session is forked, rewound, or branched from `/btw`, instead of reaching the shell literally ([#22131](https://github.com/can1357/oh-my-pi/issues/22131)).
 
 ## [19.4.8] - 2026-12-07
 

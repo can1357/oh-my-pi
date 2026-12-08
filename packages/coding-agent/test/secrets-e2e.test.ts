@@ -399,6 +399,54 @@ describe("session secret boundaries", () => {
 		expect(execute).toHaveBeenCalledTimes(2);
 	});
 
+	it("restores an ephemeral placeholder in bash after secrets are switched off mid-session", async () => {
+		const execute = bashEcho();
+		const model = createMockModel();
+		const target = await openSession(model, {}, ["bash"]);
+		const { placeholder, n } = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, {
+			ephemeral: true,
+		});
+		model.push({ content: ["Noted."] });
+		await target.prompt("Keep it", { richText: ["Keep ", { ...EPHEMERAL_ATOM, n }] });
+
+		cfgSecretsEnabled.override(target.settings, "off");
+		// The settings listener reconfigures on a microtask chain; no I/O is involved when turning off.
+		for (let i = 0; i < 100 && target.obfuscator?.obfuscates(); i++) await Promise.resolve();
+		expect(target.obfuscator?.obfuscates()).toBe(false);
+		model.push(context => {
+			// Without outbound projection the model reads the minted placeholder itself.
+			expect(JSON.stringify(context.messages)).toContain(JSON.stringify(placeholder).slice(1, -1));
+			return { content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${placeholder}` } }] };
+		});
+		model.push({ content: ["Done."] });
+		await target.prompt("Use it");
+
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+	});
+
+	it("keeps an ephemeral grant restorable in bash after forking at an entry", async () => {
+		const execute = bashEcho();
+		const model = createMockModel();
+		const target = await openSession(model, {}, ["bash"]);
+		const { placeholder, n } = await target.registerNamedSecret(EPHEMERAL_ATOM.id, EPHEMERAL_SECRET, {
+			ephemeral: true,
+		});
+		model.push({ content: ["Noted."] });
+		await target.prompt("Keep it", { richText: ["Keep ", { ...EPHEMERAL_ATOM, n }] });
+		const reply = target.sessionManager
+			.getBranch()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		expect(await target.fork(reply!.id)).toBe(true);
+
+		model.push({ content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${placeholder}` } }] });
+		model.push({ content: ["Done."] });
+		await target.prompt("Use it");
+
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(execute.mock.calls[0]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+	});
+
 	it("keeps task assignments masked and gives the child a fresh registry with both authorized grants", async () => {
 		const model = createMockModel({ id: "secrets-task-model" });
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({

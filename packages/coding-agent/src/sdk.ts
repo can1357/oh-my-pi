@@ -4172,12 +4172,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? call => shapeCalledTool(toolSession, call)
 			: undefined;
 		function prepareSecretArguments(
-			obfuscator: SecretObfuscator | undefined,
+			obfuscator: SecretObfuscator,
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
 			if (
-				!obfuscator?.obfuscates() ||
 				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
 				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
 			)
@@ -4193,9 +4192,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
-			if (!obfuscator?.obfuscates()) return undefined;
+			if (!obfuscator?.hasSecrets()) return undefined;
+			const prepareArguments = (args: Record<string, unknown>, toolName: string) =>
+				prepareSecretArguments(obfuscator, args, toolName);
+			// Hide Secrets switched off mid-session: placeholders the model already holds still
+			// restore (see `SecretObfuscator.setObfuscating`), but new output is no longer redacted.
+			if (!obfuscator.obfuscates()) {
+				return {
+					prepareArguments,
+					sanitizeArguments: args => args,
+					transformResult: result => result,
+					sanitizeText: text => text,
+				};
+			}
 			return {
-				prepareArguments: (args, toolName) => prepareSecretArguments(obfuscator, args, toolName),
+				prepareArguments,
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
 				sanitizeText: text => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
