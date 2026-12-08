@@ -250,22 +250,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					// Select up/down still reach the choices while editing: an in-flight
 					// draft must not trap the highlight on deny (custom bindings honored).
 					// Strict keeps the arrows as the draft's, like every other key.
-					if (!strict && bindings.matches(key, "tui.select.up")) {
-						move(-1);
-						return true;
+					if (!strict) {
+						const step = bindings.matches(key, "tui.select.up")
+							? -1
+							: bindings.matches(key, "tui.select.down")
+								? 1
+								: 0;
+						if (step !== 0) {
+							move(step);
+							return true;
+						}
 					}
-					if (!strict && bindings.matches(key, "tui.select.down")) {
-						move(1);
+					const submit = bindings.matches(key, "tui.input.submit");
+					// A navigated highlight off Deny confirms that choice; on Deny, Enter steers with the draft.
+					const highlighted = untrack(current);
+					if (submit && !strict && highlighted !== "deny") {
+						choose(highlighted);
 						return true;
 					}
 					// Strict: Enter never sends the draft, which would deny this call.
-					if (navigated() && !strict && bindings.matches(key, "tui.input.submit")) {
-						// Back on Deny the highlight means the draft again: submit steers.
-						if (untrack(selected) === "deny") draft.handleInput(key);
-						else if (armed()) choose(untrack(selected));
-						return true;
-					}
-					if (!(strict && bindings.matches(key, "tui.input.submit"))) draft.handleInput(key);
+					if (!(strict && submit)) draft.handleInput(key);
 					return true;
 				}
 				const id = selectKeyId(key);
