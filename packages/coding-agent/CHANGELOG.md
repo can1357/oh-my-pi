@@ -51,6 +51,7 @@
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 - Prewalk asks for its plan after the planning model's first turn instead of with the task, so `/prewalk`, `/prewalk restart` and auto-prewalk no longer demand a plan before any code was read
 - The connection line counts SSE keep-alive comments as pings, so a stream that is connected but quiet reads `ping Ns ago`
+- Interactive extensions can hide and restore the pending plan picker and approve the exact plan text shown by an external reviewer ([#22187](https://github.com/can1357/oh-my-pi/pull/22187) by [@petrklatik](https://github.com/petrklatik)).
 
 ### Fixed
 
@@ -171,8 +172,6 @@
 - `omp auth-gateway serve` accepts role selectors such as `@smol` in the request's `model` field. It picks the first served model from the role's `modelRoles` setting, then its `retry.fallbackChains` entry, then its built-in priority list.
 - Requests that show no progress for 20 seconds now display their status, including provider retry countdowns. Expand the status for diagnostics or use `/debug request` to follow the latest request live. Tern also lets you inspect the raw stream, copy diagnostics, or abort and retry. Replies retain a note about retries or delays of a minute or more, and the usage line shows request timing and ID on hover. Use `/debug <tool>` to open a debug tool directly.
 - Choose “Not a secret” to paste a flagged value as plain text, or press Esc to keep it protected for the session. Use `/secrets rm #<n>` to remove session-only protection and make the value visible to the model.
-- Interactive extensions can hide and restore the pending plan picker and approve the exact plan text shown by an external reviewer.
-- Interactive extensions can hide and restore the pending plan picker and approve the exact plan text shown by an external reviewer ([#22187](https://github.com/can1357/oh-my-pi/pull/22187) by [@petrklatik](https://github.com/petrklatik)).
 
 ### Changed
 
