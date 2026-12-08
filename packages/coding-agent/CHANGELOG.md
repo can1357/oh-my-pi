@@ -11,7 +11,7 @@
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
 - Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
 - Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
-- Pasted or dropped video attachments now reach models that declare video input (Qwen4-Max and Qwen4-35B-A3B on QwenCloud Token Plan and 千问AI平台, and Qwen4 rows on OpenRouter) as the media itself; every other model keeps the contact-sheet preview. Inline video is capped at 10 MB of base64 text, the provider's Data URL limit.
+- Pasted or dropped video attachments now reach models that declare video input (Qwen4-Max and Qwen4-35B-A3B on QwenCloud Token Plan and 千问AI平台, and Qwen4 rows on OpenRouter) as the media itself; every other model keeps the contact-sheet preview. Inline video is capped at 10 MB of base64 text, the provider's Data URL limit ([#22287](https://github.com/can1357/oh-my-pi/pull/22287) by [@iacore](https://github.com/iacore)).
 
 ### Changed
 
