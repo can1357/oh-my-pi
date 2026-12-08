@@ -1096,7 +1096,9 @@ describe("ModelRegistry runtime discovery", () => {
 			anthropic: {
 				baseUrl: "https://gateway.example/v1",
 				...credentials,
-				models: [{ id: "claude-sonnet-4-5" }],
+				// An `api` makes the declaration valid: without one it is skipped alone
+				// and the bundled row would stand for nothing this test declares.
+				models: [{ id: "claude-sonnet-4-5", api: "anthropic-messages" }],
 			},
 		});
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
@@ -1147,7 +1149,12 @@ describe("ModelRegistry runtime discovery", () => {
 		// own keeps the vendor catalog whenever its model list is unavailable.
 		const credentials = { ["api" + "Key"]: "gateway-key" };
 		writeRawModelsJson({
-			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials, models: [{ id: "claude-sonnet-4-5" }] },
+			anthropic: {
+				baseUrl: "https://gateway.example/v1",
+				...credentials,
+				// An id the bundled catalog lacks, so its row can only come from this declaration.
+				models: [{ id: "claude-gateway-only", name: "Gateway Only", api: "anthropic-messages" }],
+			},
 		});
 		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
 			fetch: async input => {
@@ -1158,6 +1165,7 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 
 		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-gateway-only")?.baseUrl).toBe("https://gateway.example/v1");
 		expect(registry.find("anthropic", "claude-sonnet-4-5")).toBeDefined();
 		expect(registry.find("anthropic", "claude-opus-5-5")).toBeDefined();
 	});
