@@ -387,14 +387,10 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
+		// The reader's notes already name the failure: HTTP status, wall and transport cause.
 		const status = output.status ?? 0;
-		const notes = [
-			output.status ? `Failed to fetch URL (HTTP ${output.status})` : "Failed to fetch URL",
-			...base.notes,
-			...(output.error ? [`Cause: ${output.error}`] : []),
-		];
 		const challenge = wall && status >= 200 && status < 300;
-		return result({ ...base, notes }, mime, challenge ? "blocked" : "failed", "");
+		return result(base, mime, challenge ? "blocked" : "failed", "");
 	}
 	const content = raw ? (output.content ?? "") : finalizeOutput(output.content ?? "");
 	return result(base, mime, output.strategy ?? (raw ? "raw" : "local"), content, output.truncated ?? false);
