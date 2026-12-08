@@ -20,6 +20,7 @@ import {
 	computed,
 	type JSXNode,
 	type KeyEvent,
+	onCleanup,
 	type PasteEvent,
 	signal,
 	type UiEvent,
@@ -271,6 +272,19 @@ export function SettingsWindow(props: {
 	/** Bumped when the rows rebuild (values, conditions and changed counts re-read). */
 	const version = signal(0);
 	const bump = (): void => version.set(version() + 1);
+	// Layers can change under the open panel: a watched config file reloads from
+	// disk after this panel's own write (a config.yml that is itself an overlay
+	// lands back as a layer), and other surfaces edit settings too. Re-read every
+	// row then, so displayed values never lag the merged view.
+	if (settings.onLayersChange)
+		onCleanup(
+			settings.onLayersChange(() =>
+				batch(() => {
+					version.set(version() + 1);
+					live.set(live() + 1);
+				}),
+			),
+		);
 	/**
 	 * Bumped when a value changes without the rows rebuilding: an open
 	 * multi-select applies each toggle at once, but its row text and the

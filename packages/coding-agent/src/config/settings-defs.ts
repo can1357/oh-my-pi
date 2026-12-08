@@ -124,6 +124,13 @@ export interface SettingsHost {
 	unset(path: string): void;
 	normalizeProviderLimits(value: unknown): Record<string, number>;
 	validateProviderLimits(value: unknown): Record<string, number>;
+	/**
+	 * Calls `listener` when the settings layers change outside this host's own
+	 * writes — a watched config file reloaded from disk, a cwd re-scope;
+	 * returns the unsubscribe. Optional: hosts backed by the live settings
+	 * instance offer it, plain test doubles need not.
+	 */
+	onLayersChange?(listener: () => void): () => void;
 }
 
 interface BaseSettingDef {

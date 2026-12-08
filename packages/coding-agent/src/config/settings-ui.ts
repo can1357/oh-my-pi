@@ -93,5 +93,6 @@ export function createSettingsHost(): SettingsHost {
 		unset: path => resolve(path).unset(settings),
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,
+		onLayersChange: listener => settings.onLayersChange(listener),
 	};
 }

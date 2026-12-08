@@ -1094,6 +1094,10 @@ export class SelectorController {
 			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
+		// A pick lands in config.yml and is re-read from disk (a config.yml that
+		// is itself an overlay comes back as a layer over the global write);
+		// refresh the open hub so role rows never lag the reloaded layers.
+		const unsubscribeLayers = settings.onLayersChange(() => hub?.refreshAfterExternalMutation());
 		const callbacks: ModelHubProps["callbacks"] = {
 			onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
 				const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
@@ -1362,7 +1366,12 @@ export class SelectorController {
 						hub = state;
 					},
 				}),
-			{ onClose: () => (closed = true) },
+			{
+				onClose: () => {
+					closed = true;
+					unsubscribeLayers();
+				},
+			},
 		);
 	}
 
