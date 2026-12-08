@@ -469,6 +469,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
 - `startAsyncJob(label, run, options?)` (optional; absent without a session job manager; see below)
+- `startAgent(spec, run)` (optional; absent without a session job manager; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
 - `annotations`: `/annotate` as an API, for boards and remote clients. `submit({ source, notes, deliver?, review?, focus? })` builds the feedback `/annotate` would and delivers it without any UI; `open({ source, deliver?, focus? })` mounts the annotation overlay on the source and resolves with the operator's notes (`undefined` when dismissed; `mode === "tui"` only). Text sources are `{ kind: "text", text, label? }`, `{ kind: "file", path }` (resolved against the live session cwd), or `{ kind: "last" }`; diff sources are `{ kind: "diff", diff, label? }`, `{ kind: "uncommitted" }`, or `{ kind: "pr", ref }` (`ref` is a GitHub PR or GitLab MR URL, `pr://owner/repo/N`, or `mr://<host>/<group>/<project>/N/diff`). `review`/`focus` apply to diff sources only (a type error on text sources). Text notes are `{ note, line?, quote? }` (1-based; whole-source when omitted, and the quoted line is filled in); diff notes are `{ path, note, line?, side?, occurrence?, rawLine? }` (`side` defaults to `"new"`; `rawLine` is the diff row including its `+`/`-`/space prefix). Notes that do not match their source reject rather than being dropped. `text` and `diff` sources are frozen snapshots of what you pass; `file`, `last`, `uncommitted`, and `pr` are re-read at call time and line numbers are matched against the current content, so pass `quote`/`rawLine` to reject a note (naming it) when that content drifted. `deliver` defaults to `"auto"`: pasteable notes go into the composer when the interactive TUI editor is available and are sent otherwise; an LLM review request (`review: true` on a diff) is always sent. Sending uses `pi.sendUserMessage` and queues as a follow-up while the agent is streaming. `"paste"`/`"send"` force a channel and `"none"` only returns `text`. The result is discriminated by `kind`: `"text"` carries `TextReviewAnnotation[]` and, after `open`, `editedText` when the operator replaced the source in the external editor (the feedback then refers to that text); `"diff"` carries `CodeReviewAnnotation[]` and `review` (whether `text` is an LLM review request). Both carry the rendered `text` and the `delivered` channel.
   Explicit paste requires `ctx.ui.supportsEditor === true`: the TUI and non-headless RPC expose composers; ACP and no-op UI contexts do not. Supplied diffs used for LLM review reject above 50,000 characters or 20 reviewable files before delivery, and `open` rejects such a patch before mounting the overlay; split larger patches into smaller requests. Notes-only submissions do not have this review-prompt bound.
@@ -519,6 +520,44 @@ const jobId = ctx.startAsyncJob?.(
 ```
 
 `options.intent` is the one-line purpose job views show next to the label. The label and intent are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `reportProgress(text)` replaces the job's progress text, which job views show as its output while it runs; only its last 50 KB (at most 3000 lines) is kept. `signal` also aborts when the session ends; `isShutdown()` is then `true`, so work running elsewhere can be left to finish rather than cancelled. `startAsyncJob` throws when the session's running-job limit (`async.maxJobs`) is reached. Jobs are not persisted: they end with the session.
+
+### Agents that run elsewhere (`ctx.startAgent`)
+
+`ctx.startAgent(spec, run)` shows an agent the extension drives elsewhere (a remote host, a job queue, another harness) as a subagent of the session's agent, the way a background `task` spawn is shown. It resolves with `{ id, jobId, close }` once the agent is registered.
+
+```ts
+const { id } = await ctx.startAgent!(
+	{
+		name: "RemoteReviewer",
+		agent: "reviewer",
+		description: "Review PR 42 on the review farm",
+		task: "Review PR 42",
+		model: "remote/review-model",
+		onMessage: ({ from, text }) => farm.steer(runId, `${from}: ${text}`),
+	},
+	async ({ signal, isShutdown, append, setActivity }) => {
+		const run = await farm.start(runId, { signal });
+		for await (const event of run.events()) {
+			if (event.message) append(event.message); // user, assistant and tool-result messages
+			if (event.activity) setActivity(event.activity);
+		}
+		return await run.report();
+	},
+);
+```
+
+- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript, and the tray's stop kills it.
+- omp keeps its transcript from the messages `run` appends, beside the session's other subagent transcripts. `agent://<id>`, `history://<id>`, the Agent Hub transcript view and RPC `get_subagent_messages` read it during and after the run, and after a restart. Tokens, requests, cost, tool counts and active time in its progress come from the appended assistant messages and its turns.
+- `run`'s string is its result, written to `agent://<id>` and delivered to the agent; a rejection fails it. Both are capped like `startAsyncJob`'s. `run` should honour `signal`; a turn ends at its abort either way, and a late result is dropped.
+- Messages sent while a turn runs reach `spec.onMessage`: from agents (`write agent://<id>`, peer messaging, with `broadcast: true` for a main-agent broadcast) and from the operator (Agent Hub chat, the tray composer, collab chat, RPC `steer_subagent`, with `from: "user"` and `operator: true`). Throwing there fails that send with the error; without `onMessage` the agent refuses direct messages mid-turn. A broadcast it cannot take (no `onMessage`, or between turns) is dropped rather than reported as failed. The agent cannot message back: its results reach its owner as job results, and a peer `wait`ing on a reply from it is told so.
+- omp records what the operator types to it as a user message in its transcript; set `spec.recordOperatorMessages: false` when the remote side echoes those into what `run` appends. Messages from other agents are not recorded; `append` them if the remote side does not.
+- Without `spec.onFollowUp`, the agent is parked once `run` settles: its transcript stays readable, but it cannot be revived or messaged. Start a new agent to continue.
+- With `spec.onFollowUp(message, turn)`, a turn that completes or fails leaves the agent idle, with no timeout. A direct or operator message to an idle agent starts the next turn: a new `task` job running `onFollowUp`, appending to the same transcript and delivering its result to the owner like the first. A message sent while a turn is ending is refused with a retry hint. RPC `steer_subagent`, like for local subagents, reaches only a running turn.
+- `close()` ends the agent for good, parked rather than killed, for when its remote side is gone or done: a running turn is cancelled (its result dropped), an idle agent stops taking messages.
+- Any other cancel or kill ends it as `aborted`. When the top-level session ends, a running turn's `signal` aborts with `isShutdown()` `true` and the agent, running or idle, is parked without a kill. When a subagent's session ends (its run finished or it was killed), its extension's running turns are cancelled like its other jobs and end `aborted`, while idle ones are parked. If the extension runs in a subagent worker that dies, its agents are parked (or aborted without a transcript).
+- `name` is cleaned and made unique like a `task` subagent's name; `agent` (the type label beside the name), `description` and `model` are display-only and cut to one line (a model named by appended assistant messages replaces `model`).
+
+`startAgent` rejects, leaving nothing registered, when the session's running-job limit is reached.
 
 ### Live voice on your own peer (`ctx.startLive`)
 

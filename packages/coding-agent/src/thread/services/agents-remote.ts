@@ -167,5 +167,8 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		attachReceiver: "callSync",
+		hasReceiver: "callSync",
+		handToReceiver: "call",
 	})
 	implements IrcBusApi {}
