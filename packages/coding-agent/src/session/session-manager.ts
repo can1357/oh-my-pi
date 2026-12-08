@@ -120,6 +120,7 @@ import {
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	resolveSessionFileKey,
 	type ResolveResumableSessionOptions,
 	type SessionContinuation,
 	type SessionInfo,
@@ -184,7 +185,7 @@ export interface SessionBranchOrigin {
 	branchOf: string;
 }
 
-/** Bytes read from a session file to find its header when walking a rewind's `branchOf` chain. */
+/** Initial header window for cwd preflight and a rewind's `branchOf` chain. */
 const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
 /** A fresh session id. */
@@ -1020,6 +1021,7 @@ interface SessionManagerStateSnapshot {
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	sessionFileCwd: string | undefined;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1191,6 +1193,8 @@ export class SessionManager {
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
 	#sessionFile: string | undefined;
+	/** Resolution base for an adopted raw key, retained when the host changes process cwd. */
+	#sessionFileCwd: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -2690,6 +2694,7 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			sessionFileCwd: this.#sessionFileCwd,
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
@@ -2735,6 +2740,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#sessionFileCwd = snapshot.sessionFileCwd;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -2925,6 +2931,27 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
+
+	/** The key this manager would adopt when opening `sessionFile`. */
+	resolveSessionFile(sessionFile: string): string {
+		return resolveSessionFileKey(sessionFile, this.#storage);
+	}
+
+	/** Read cwd policy before a switch stops the current turn, without loading an ordinary transcript twice. */
+	async readSessionFileCwd(sessionFile: string): Promise<string | undefined> {
+		const file = this.resolveSessionFile(sessionFile);
+		try {
+			const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
+			const header = sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
+			if (header) return header.cwd;
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		// Oversized or legacy headers use the loader's existing compatibility rules.
+		const loaded = await loadSessionFile(file, this.#storage);
+		return (loaded.entries.find(entry => entry.type === "session") as SessionHeader | undefined)?.cwd;
+	}
 	/** Switch to a different session file (resume / branch). */
 	async setSessionFile(sessionFile: string): Promise<void> {
 		await this.#setSessionFile(sessionFile);
@@ -2938,7 +2965,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		const resolvedSessionFile = path.resolve(sessionFile);
+		const resolvedSessionFile = loadedSession ? sessionFile : this.resolveSessionFile(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 		const sourceSize =
 			loaded.sourceSize !== undefined
@@ -2958,6 +2985,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
+		this.#sessionFileCwd = path.isAbsolute(resolvedSessionFile) ? undefined : process.cwd();
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
 		const { entries: fileEntries, titleSlot } = loaded;
@@ -2993,7 +3021,7 @@ export class SessionManager {
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
 		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
+			this.#sessionDir = path.dirname(path.resolve(this.#sessionFileCwd ?? "", resolvedSessionFile));
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
@@ -3754,7 +3782,9 @@ export class SessionManager {
 		const recordedCwd = this.#header.cwd;
 		if (!recordedCwd) return;
 		this.#cwd = path.resolve(recordedCwd);
-		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
+		if (this.#sessionFile) {
+			this.#sessionDir = path.dirname(path.resolve(this.#sessionFileCwd ?? "", this.#sessionFile));
+		}
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#notifyLocationListeners();
@@ -5247,6 +5277,7 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
+		filePath = resolveSessionFileKey(filePath, storage);
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Cross-project stored sessions now appear in SDK and ACP hosts, and metadata reloads show current peer titles ([#22212](https://github.com/can1357/oh-my-pi/pull/22212) by [@sjawhar](https://github.com/sjawhar)).
+- Cross-project stored sessions now appear in SDK and ACP hosts, raw stored keys reopen their own transcripts, and refused id/cwd changes preserve running work; metadata reloads show current peer titles ([#22212](https://github.com/can1357/oh-my-pi/pull/22212) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.9] - 2026-12-08
 

@@ -398,6 +398,8 @@ Wait on `prompt_result` to present a turn's answer; wait on `session_settled` (o
 
 With `sessionId` (a lowercase UUID), it opens the session carrying that id instead: found as `switch_session` finds it, or only in `sessionDir` when that is given too. When none is found it starts a fresh session under that id, in `sessionDir` when given. This lets a host key conversations by its own ids and send the same `open_session` whether or not the conversation exists yet. It fails without changing anything when the id is malformed, or when no session is found but one outside `sessionDir` carries it.
 
+The final availability check for a new caller-chosen id runs before dictation stops or `/btw` closes, for both `new_session` and create-by-id `open_session`. A failed metadata read or an id created by a peer after target lookup refuses the request without stopping either. Opening or switching to a saved session with another recorded cwd returns cancellation before aborting the current turn. RPC supplies neither `onCwdChange` nor `preserveLocalCwd`.
+
 `resumed` is `false` when a fresh session was started. The command fails when the process runs without persistence (`--no-session`).
 
 A successful `open_session` also marks still-open RPC prompt tickets aborted, even for an already-open directory; in that no-op case the underlying turn continues streaming. `cancelled: true` leaves the active session and prompt tickets unchanged.
@@ -1263,8 +1265,9 @@ command queue and cancels the running question, or a `btw` still starting
 `cancelled: false` when nothing matching is running, including for a `btw`
 still queued behind other commands. `new_session`, `switch_session`,
 `branch`, `fork`, `open_session`, extension-initiated session changes and shutdown
-cancel a running question and wait for its checkpoint first, even if the
-change is then vetoed.
+cancel a running question and wait for its checkpoint once teardown starts.
+Known preflight refusals leave the question running. These include a failed
+chosen-id check and a different recorded cwd. A later veto still cancels it.
 
 `get_btw_history` lists the current session's records newest first; a running
 record carries its partial answer, so a host that reconnects can rebuild its

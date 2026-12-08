@@ -41,6 +41,13 @@ import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessio
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
 
+/** Stored keys are identities, not filesystem aliases. Missing keys retain path-based creation behavior. */
+export function resolveSessionFileKey(sessionFile: string, storage: SessionStorage): string {
+	return !(storage instanceof FileSessionStorage) && storage.existsSync(sessionFile)
+		? sessionFile
+		: path.resolve(sessionFile);
+}
+
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
  *
@@ -1398,7 +1405,7 @@ export async function findSessionContinuation(
 	storage: SessionStorage = new FileSessionStorage(),
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
-	const target = path.resolve(sessionPath);
+	const target = resolveSessionFileKey(sessionPath, storage);
 	const start = await scanSessionFile(target, storage, false);
 	const named = parseSessionFileName(target);
 	const replaced =
@@ -1551,7 +1558,7 @@ export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
-	const target = path.resolve(sessionPath);
+	const target = resolveSessionFileKey(sessionPath, storage);
 	const picked = await scanSessionFile(target, storage, false);
 	if (!picked) return undefined;
 	// Walk the links up to the first copy.
@@ -1629,7 +1636,9 @@ async function findSessionInDirectory(
 ): Promise<SessionInfo | undefined> {
 	const files = storage.listFilesSync(dir, "*.jsonl");
 	const namedFile = files.find(file => isNamedForSession(file, id));
-	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
+	const named = namedFile
+		? await scanSessionFile(resolveSessionFileKey(namedFile, storage), storage, false)
+		: undefined;
 	if (named?.id === id) return named;
 	const otherNames = files.filter(file => !parseSessionFileName(file));
 	return (await collectSessionsFromFiles(otherNames, storage, false)).find(session => session.id === id);
@@ -1647,10 +1656,10 @@ async function continuationsAfter(
 	storage: SessionStorage,
 ): Promise<Map<string, SessionInfo[]>> {
 	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
-	const self = path.resolve(sessionFile);
+	const self = resolveSessionFileKey(sessionFile, storage);
 	const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {
 		const name = parseSessionFileName(file);
-		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
+		return name !== undefined && name.createdAt >= after && resolveSessionFileKey(file, storage) !== self;
 	});
 	const continuations = new Map<string, SessionInfo[]>();
 	const linked = await filterContinuationFiles(later, storage);

@@ -8,7 +8,7 @@
  * `IndexedSessionStorage` through overlapping metadata reloads, whose mixed refresh and reconcile calls serialize,
  * and through mutations that commit, fail or abandon publication on either side of a metadata application.
  */
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -478,6 +478,62 @@ async function connectAcp(storage: SessionStorage) {
 	}
 }
 
+describe("raw stored session directories across cwd changes", () => {
+	const dirs = useTempAgentDir("omp-raw-key-cwd-");
+	for (const adopt of [false, true]) {
+		it(
+			`keeps new and forked sessions discoverable after a raw-key cwd change (adopt=${adopt})`,
+			async () => {
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						path.join(import.meta.dir, "../fixtures/raw-key-cwd-agent.ts"),
+						dirs.dir,
+						String(adopt),
+					],
+					{
+						cwd: dirs.cwd,
+						env: { ...process.env, PI_CODING_AGENT_DIR: dirs.dir },
+						stdin: "ignore",
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
+				try {
+					const [status, output, error] = await Promise.all([
+						child.exited,
+						new Response(child.stdout).text(),
+						new Response(child.stderr).text(),
+					]);
+					expect(status, error).toBe(0);
+					const observed: {
+						adoptedKey: string;
+						raw: string;
+						adoptedCwd: string;
+						recordedCwd: string;
+						forkMessages: string[] | null;
+						freshMessages: string[] | null;
+						rawMessages: string[];
+						siblingBody: string;
+						expectedSiblingBody: string;
+					} = JSON.parse(output);
+					expect(observed.forkMessages !== null).toBe(true);
+					expect(observed.forkMessages).toEqual(["raw question", "raw follow-up"]);
+					expect(observed.freshMessages).toEqual(["new question"]);
+					expect(observed.adoptedKey).toBe(observed.raw);
+					expect(observed.adoptedCwd).toBe(observed.recordedCwd);
+					expect(observed.rawMessages).toEqual(["raw question", "raw follow-up"]);
+					expect(observed.siblingBody).toBe(observed.expectedSiblingBody);
+				} finally {
+					child.kill();
+					await child.exited;
+				}
+			},
+			TIMEOUT_MS,
+		);
+	}
+});
+
 for (const { name: backend, url } of BACKENDS) {
 	describe.skipIf(!url)(`sessions kept only in a ${backend} store, across projects`, () => {
 		const dirs = useTempAgentDir(`omp-global-stored-${backend}-`);
@@ -559,6 +615,296 @@ for (const { name: backend, url } of BACKENDS) {
 				// The SessionManager wrappers read the managed sessions root.
 				expect(idsOf(await SessionManager.listAll(reader))).toEqual(expected);
 				expect(idsOf(await (await SessionManager.listAllForPicker(reader)).complete)).toEqual(expected);
+			},
+			TIMEOUT_MS,
+		);
+
+		for (const sibling of [false, true]) {
+			it(
+				`opens a listed raw stored key without creating an absolute alias or changing its sibling (sibling=${sibling})`,
+				async () => {
+					const bucket = path.relative(process.cwd(), path.join(root, "-raw-open-bucket"));
+					const raw = [bucket, "sub", "..", "raw.jsonl"].join(path.sep);
+					const absolute = path.resolve(raw);
+					await store.writer.writeText(raw, answered(RPC_ID, projectA.cwd, "raw question", "raw answer"));
+					const siblingBody = answered(NEIGHBOR_ID, projectA.cwd, "absolute question", "absolute answer");
+					if (sibling) await store.writer.writeText(absolute, siblingBody);
+					const reader = await store.reopen();
+					const listed = (await listAllSessions(reader, root)).find(session => session.id === RPC_ID);
+					expect(listed?.path).toBe(raw);
+					const manager = SessionManager.create(projectA.cwd, undefined, reader);
+					if (sibling) await manager.setSessionFile(absolute);
+					const { session } = createTestSession({ sessionManager: manager });
+					const target = await findRpcOpenSessionTarget(session, { sessionId: RPC_ID }, reader);
+					const opened = await openRpcSession(session, target);
+					expect(session.sessionFile).toBe(raw);
+					expect(opened).toMatchObject({ cancelled: false, resumed: true, sessionId: RPC_ID, sessionFile: raw });
+					expect(textsOf(session.messages)).toEqual(["raw question", "raw answer"]);
+					manager.appendMessage({ role: "user", content: "raw follow-up", timestamp: Date.now() });
+					await manager.flush();
+					await reader.drain();
+					expect(await reader.readText(raw)).toContain("raw follow-up");
+					expect(reader.existsSync(absolute)).toBe(sibling);
+					if (sibling) expect(await reader.readText(absolute)).toBe(siblingBody);
+					// Static open must retain the same key when it passes a preloaded transcript to the manager.
+					const reopened = await SessionManager.open(raw, undefined, reader);
+					try {
+						expect(reopened.getSessionFile()).toBe(raw);
+						expect(textsOf(reopened.buildSessionContext().messages)).toEqual([
+							"raw question",
+							"raw answer",
+							"raw follow-up",
+						]);
+					} finally {
+						await reopened.close();
+					}
+				},
+				TIMEOUT_MS,
+			);
+		}
+
+		it(
+			"keeps a preloaded raw transcript bound to its selected key after a peer deletes that row",
+			async () => {
+				const bucket = path.relative(process.cwd(), path.join(root, "-raw-preloaded-bucket"));
+				const raw = [bucket, "sub", "..", "preloaded.jsonl"].join(path.sep);
+				const absolute = path.resolve(raw);
+				await store.writer.writeText(raw, answered(RPC_ID, projectA.cwd, "raw question", "raw answer"));
+				const siblingBody = answered(NEIGHBOR_ID, projectA.cwd, "absolute question", "absolute answer");
+				await store.writer.writeText(absolute, siblingBody);
+				const reader = await store.reopen();
+				const captured = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const readText = reader.readText.bind(reader);
+				let held = false;
+				const read = vi.spyOn(reader, "readText").mockImplementation(async key => {
+					const content = await readText(key);
+					if (key === raw && !held) {
+						held = true;
+						captured.resolve();
+						await release.promise;
+					}
+					return content;
+				});
+				const opening = SessionManager.open(raw, undefined, reader);
+				let manager: SessionManager | undefined;
+				try {
+					await captured.promise;
+					await store.writer.unlink(raw);
+					await store.writer.drain();
+					await reader.reconcile?.();
+					expect(reader.existsSync(raw)).toBe(false);
+					release.resolve();
+					manager = await opening;
+					expect(manager.getSessionFile()).toBe(raw);
+					expect(manager.getSessionId()).toBe(RPC_ID);
+					expect(textsOf(manager.buildSessionContext().messages)).toEqual(["raw question", "raw answer"]);
+				} finally {
+					release.resolve();
+					read.mockRestore();
+					await (manager ?? (await opening)).close();
+				}
+				expect(await reader.readText(absolute)).toBe(siblingBody);
+				expect(reader.existsSync(raw)).toBe(false);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
+			"opens only the raw key's continuation when its absolute sibling has another conversation",
+			async () => {
+				const bucket = path.relative(process.cwd(), path.join(root, "-raw-continuation-bucket"));
+				const raw = [bucket, "sub", "..", fileName(STAMP, ORIGINAL_ID)].join(path.sep);
+				const copy = [bucket, "sub", "..", fileName("2026-12-01T01-00-00-000Z", CONTINUED_ID)].join(path.sep);
+				const ancestor = [bucket, "sub", "..", fileName(STAMP, ACP_ID)].join(path.sep);
+				const absolute = path.resolve(raw);
+				const absoluteCopy = path.resolve(copy);
+				const first = [
+					{ id: "raw-u1", text: "raw question", at: "2026-12-01T00:00:01.000Z", role: "user" },
+					{ id: "raw-a1", text: "raw answer", at: "2026-12-01T00:00:02.000Z", role: "assistant" },
+				] as const;
+				const continued = [
+					...first,
+					{ id: "raw-u2", text: "raw child question", at: "2026-12-01T02:00:00.000Z", role: "user" },
+					{ id: "raw-a2", text: "raw child answer", at: "2026-12-01T02:00:01.000Z", role: "assistant" },
+				] as const;
+				const siblingBody = answered(NEIGHBOR_ID, projectA.cwd, "absolute question", "absolute answer");
+				const siblingCopyBody = transcript(
+					{
+						id: SUCCESSOR_ID,
+						cwd: projectA.cwd,
+						timestamp: "2026-12-01T01:00:00.000Z",
+						continuationOf: NEIGHBOR_ID,
+					},
+					[
+						{ id: "u1", text: "absolute question", at: "2026-12-01T00:00:00.000Z", role: "user" },
+						{ id: "a1", text: "absolute answer", at: "2026-12-01T00:00:00.000Z", role: "assistant" },
+						{ id: "u2", text: "absolute child", at: "2026-12-01T04:00:00.000Z", role: "user" },
+					],
+				);
+				const ancestorHeader = { id: ACP_ID, cwd: projectA.cwd, timestamp: "2026-12-01T00:00:00.000Z" };
+				const originalHeader = {
+					id: ORIGINAL_ID,
+					cwd: projectA.cwd,
+					timestamp: "2026-12-01T00:00:00.000Z",
+					continuationOf: ACP_ID,
+				};
+				const copyBody = transcript(
+					{
+						id: CONTINUED_ID,
+						cwd: projectA.cwd,
+						timestamp: "2026-12-01T01:00:00.000Z",
+						continuationOf: ORIGINAL_ID,
+					},
+					continued,
+				);
+				// ID and directory selection both start at the raw original, not its filename-matching sibling.
+				setSystemTime(new Date("2026-12-10T00:00:00.000Z"));
+				await store.writer.writeText(ancestor, transcript(ancestorHeader, first));
+				setSystemTime(new Date("2026-12-10T00:01:00.000Z"));
+				await store.writer.writeText(absolute, siblingBody);
+				setSystemTime(new Date("2026-12-10T00:02:00.000Z"));
+				await store.writer.writeText(absoluteCopy, siblingCopyBody);
+				setSystemTime(new Date("2026-12-10T00:03:00.000Z"));
+				await store.writer.writeText(copy, copyBody);
+				setSystemTime(new Date("2026-12-10T00:04:00.000Z"));
+				await store.writer.writeText(raw, transcript(originalHeader, first));
+				const reader = await store.reopen();
+				const manager = SessionManager.create(projectA.cwd, undefined, reader);
+				const { session } = createTestSession({ sessionManager: manager });
+				const byId = await findRpcOpenSessionTarget(session, { sessionId: ORIGINAL_ID }, reader);
+				expect(byId.resume).toBe(copy);
+				expect(await openRpcSession(session, byId)).toMatchObject({ cancelled: false, sessionFile: copy });
+				expect(textsOf(session.messages)).toEqual([
+					"raw question",
+					"raw answer",
+					"raw child question",
+					"raw child answer",
+				]);
+				// Opening records activation on the child; make the raw original the directory's pick again.
+				setSystemTime(new Date("2026-12-10T00:04:30.000Z"));
+				await store.writer.writeText(raw, transcript(originalHeader, first));
+				const byDirectory = await findRpcOpenSessionTarget(session, { sessionDir: path.dirname(absolute) }, reader);
+				expect(byDirectory.resume).toBe(copy);
+				expect(byDirectory.alreadyOpen).toBe(true);
+				// The raw ancestor then goes on without its children. Keep the original's file newest:
+				// directory continuation must read its generated-name parent under that parent's raw key.
+				setSystemTime(new Date("2026-12-10T00:05:00.000Z"));
+				await store.writer.writeText(
+					ancestor,
+					transcript(ancestorHeader, [
+						...first,
+						{ id: "raw-u3", text: "raw original went on", at: "2026-12-01T05:00:00.000Z", role: "user" },
+						{ id: "raw-a3", text: "raw original answer", at: "2026-12-01T05:00:01.000Z", role: "assistant" },
+					]),
+				);
+				setSystemTime(new Date("2026-12-10T00:06:00.000Z"));
+				await store.writer.writeText(raw, transcript(originalHeader, first));
+				const backToParent = await findRpcOpenSessionTarget(
+					session,
+					{ sessionDir: path.dirname(absolute) },
+					reader,
+				);
+				expect(backToParent.resume).toBe(ancestor);
+				expect(await openRpcSession(session, backToParent)).toMatchObject({
+					cancelled: false,
+					sessionFile: ancestor,
+				});
+				expect(textsOf(session.messages)).toEqual([
+					"raw question",
+					"raw answer",
+					"raw original went on",
+					"raw original answer",
+				]);
+				await manager.flush();
+				await reader.drain();
+				expect(await reader.readText(absolute)).toBe(siblingBody);
+				expect(await reader.readText(absoluteCopy)).toBe(siblingCopyBody);
+				expect(reader.existsSync(path.resolve(ancestor))).toBe(false);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
+			"opens an absolute sibling by id after the active raw key's stored row is deleted",
+			async () => {
+				const bucket = path.relative(process.cwd(), path.join(root, "-raw-current-bucket"));
+				const raw = [bucket, "sub", "..", "current.jsonl"].join(path.sep);
+				const absolute = path.resolve(raw);
+				await store.writer.writeText(raw, answered(OWN_ID, projectA.cwd, "raw question", "raw answer"));
+				await store.writer.writeText(
+					absolute,
+					answered(CREATED_ID, projectA.cwd, "absolute question", "absolute answer"),
+				);
+				const reader = await store.reopen();
+				const manager = SessionManager.create(projectA.cwd, undefined, reader);
+				const { session } = createTestSession({ sessionManager: manager });
+				const rawTarget = await findRpcOpenSessionTarget(session, { sessionId: OWN_ID }, reader);
+				expect(await openRpcSession(session, rawTarget)).toMatchObject({ cancelled: false, sessionFile: raw });
+				expect(textsOf(session.messages)).toEqual(["raw question", "raw answer"]);
+				await manager.flush();
+				await reader.drain();
+				// Another process deletes the active raw row; its absolute spelling still names a different session.
+				await store.writer.unlink(raw);
+				await store.writer.drain();
+				// The current key is read before the lookup reconciles: make this view miss the row first.
+				await reader.reconcile?.();
+				expect(reader.existsSync(raw)).toBe(false);
+				const target = await findRpcOpenSessionTarget(session, { sessionId: CREATED_ID }, reader);
+				expect(target.resume).toBe(absolute);
+				expect(target.alreadyOpen).toBe(false);
+				expect(await openRpcSession(session, target)).toMatchObject({
+					cancelled: false,
+					resumed: true,
+					sessionId: CREATED_ID,
+					sessionFile: absolute,
+				});
+				expect(textsOf(session.messages)).toEqual(["absolute question", "absolute answer"]);
+			},
+			TIMEOUT_MS,
+		);
+
+		it(
+			"refuses an indexed target from another cwd before aborting the real AgentSession turn",
+			async () => {
+				const reader = await store.reopen();
+				const saved = await save(store.writer, projectB, RPC_ID, "other question", "other answer");
+				const manager = SessionManager.create(projectA.cwd, undefined, reader);
+				const reached = Promise.withResolvers<void>();
+				let signal: AbortSignal | undefined;
+				const { session } = createTestSession({
+					sessionManager: manager,
+					mock: {
+						handler: (_context, options) => {
+							signal = options?.signal;
+							reached.resolve();
+							return { content: ["running answer"], delayMs: 600_000 };
+						},
+					},
+				});
+				const previousId = manager.getSessionId();
+				const previousFile = session.sessionFile;
+				const admitted = Promise.withResolvers<void>();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "message_end" && event.message.role === "user") admitted.resolve();
+				});
+				const turn = session.prompt("keep answering");
+				try {
+					await Promise.all([reached.promise, admitted.promise]);
+					const previousMessages = [...session.messages];
+					const target = await findRpcOpenSessionTarget(session, { sessionId: RPC_ID }, reader);
+					expect(target.resume).toBe(saved);
+					expect(await openRpcSession(session, target)).toMatchObject({ cancelled: true, resumed: false });
+					expect(session.isStreaming).toBe(true);
+					expect(signal?.aborted).toBe(false);
+					expect(manager.getSessionId()).toBe(previousId);
+					expect(session.sessionFile).toBe(previousFile);
+					expect(session.messages).toEqual(previousMessages);
+				} finally {
+					unsubscribe();
+					await session.abort();
+					await turn;
+				}
 			},
 			TIMEOUT_MS,
 		);

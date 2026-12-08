@@ -173,6 +173,8 @@ Empty-list render behavior:
 
 Lifecycle/state transition:
 
+Before step 1, a caller without `onCwdChange` or `preserveLocalCwd` checks the target's recorded cwd. A different cwd returns `false` before disconnecting listeners or aborting the running turn. The cwd policy is checked again after loading to catch a changed target.
+
 1. capture the previous file and emit cancellable `session_before_switch` (`reason: "resume"`, target file)
 2. disconnect agent listeners, abort active work, run the pre-switch reconciler, and flush pending bash/session writes
 3. snapshot rollback state (manager, queues, messages, model/thinking/tier, tools/prompts, provider-cache identity, and checkpoint/rewind state), then clear message queues

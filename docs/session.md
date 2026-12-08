@@ -592,6 +592,8 @@ Applied when header `version < 3`:
 
 - Missing or genuinely empty files initialize a new session at that exact path and materialize its header immediately. `SessionManager.open(..., { throwIfMissing: true })` instead rejects missing/empty input.
 - Non-empty data without a valid leading session header is rejected without modifying the file. An array-only `loadEntriesFromFile()` result of `[]` therefore does not distinguish empty from corrupt input; the manager uses `loadSessionFile()` diagnostics.
+- Existing keys in memory, SQL, and Redis stores are adopted exactly as stored, including relative or unnormalized spellings. File paths and missing keys are resolved to absolute paths. Opening a raw key never creates an absolute alias or writes into a different key at its resolved spelling. The directory for new and forked sessions stays absolute when the process changes cwd.
+- Continuation lookup and RPC's already-open comparison use the same key identity. A raw key and its normalized absolute sibling can hold different conversations; opening one follows only its own continuation family. RPC compares against the active session's key as it was adopted, so a raw key whose stored row was deleted since never stands for its absolute sibling.
 - Valid files are loaded, migrated if needed, blob refs resolved, then indexed. Migrations, skipped malformed records, and loaded OpenAI replay sanitization mark the next persistence operation for a full rewrite.
 - A recorded cwd is adopted only when it is enterable. Otherwise runtime cwd stays at the launch/current directory while the transcript remains in its original location; workspace-root edits stay runtime-only until relocation.
 
@@ -753,6 +755,8 @@ Nested calls reuse that view through `reconciled: true`. The flag is accepted by
 On reconciliation failure, `resolveResumableSession` finds no session. `resolveResumeTarget` and `resolveExplicitSessionId` reject with that error. None reads a directory or retries that reconciliation.
 
 A lookup restricted to `sessionDir` without `allowGlobalFallback` does not reconcile. Neither do `SessionManager.list`, `listForPicker`, or `continueRecent`. `AgentSession.newSession` checks a caller-chosen id again because a peer can create it after target resolution. Consequently, RPC `new_session` with `sessionId` reconciles again there. An `open_session` that creates its `sessionId` does too.
+
+That final chosen-id check runs before RPC stops dictation or closes `/btw`. A failed metadata read or a collision discovered there leaves both running. With neither `onCwdChange` nor `preserveLocalCwd`, `AgentSession.switchSession` checks the target's recorded cwd before stopping active work. The switch refuses a different recorded cwd, even if the directory is missing. It checks cwd again after loading to catch a target changed during the switch.
 
 Reconciliation neither drains queued writes nor consumes unreported writer errors. `findRpcOpenSessionTarget(session, params, storage?)` defaults to local session files. The RPC server supplies `SessionManager.getLookupStorage()`.
 

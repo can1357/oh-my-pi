@@ -14010,18 +14010,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
 	 * @param options - Optional initial messages and parent session path
+	 * @param beforeTeardown - Host cleanup after chosen-id validation, before stopping the current session
 	 * @returns true if completed, false if cancelled by hook
 	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
 	 *   current session stays.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<boolean> {
-		const queued = this.#enterSessionTransition(() => this.newSession(options));
+	async newSession(options?: NewSessionOptions, beforeTeardown?: () => Promise<void>): Promise<boolean> {
+		const queued = this.#enterSessionTransition(() => this.newSession(options, beforeTeardown));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
+		// Hosts stop side channels only after the final, fresh chosen-id check succeeds.
+		if (beforeTeardown) await beforeTeardown();
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -15876,15 +15879,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * When none of the target session's saved models can be restored, the switch
 	 * throws `Could not restore model <provider/id>` and the current session stays
-	 * active; as with a rejected cwd change, `session_before_switch` has already
-	 * run and any in-flight turn has already been aborted (the target's models are
-	 * only known once its file is loaded). A session created with `allowSessionModelFallback` (and
+	 * active; `session_before_switch` has already run and any in-flight turn has
+	 * already been aborted (the target's models are only known once its file is loaded).
+	 * A session created with `allowSessionModelFallback` (and
 	 * `retry.modelFallback` on) instead keeps its current model and reports a
 	 * warning. Reloading the current session keeps the current model.
 	 *
-	 * A target whose recorded directory is missing or cannot be entered resumes in the
-	 * current cwd (the session manager keeps it there, runtime-only until relocated);
-	 * callers can detect this by comparing `getRecordedCwd()` with `getCwd()`.
+	 * With a cwd-change callback, a target whose recorded directory is missing or cannot
+	 * be entered resumes in the current cwd, runtime-only until relocated. Callers can
+	 * detect this by comparing `getRecordedCwd()` with `getCwd()`.
+	 * With neither `onCwdChange` nor `preserveLocalCwd`, the switch refuses a different
+	 * recorded cwd before aborting active work.
 	 * @returns true if switch completed, false if cancelled by hook or cwd change
 	 */
 	async switchSession(
@@ -15905,6 +15910,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * `notice` event; for hosts that re-render the transcript after switching.
 			 */
 			onModelFallback?: (warning: string) => void;
+			/** Host-side teardown after early validation, before the current turn is stopped. */
+			beforeTeardown?: () => Promise<void>;
 		},
 	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
@@ -15915,9 +15922,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
-		const switchingToDifferentSession = previousSessionFile
-			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
-			: true;
+		const switchingToDifferentSession = previousSessionFile !== this.sessionManager.resolveSessionFile(sessionPath);
+		if (!options?.preserveLocalCwd && !options?.onCwdChange) {
+			const recordedCwd = await this.sessionManager.readSessionFileCwd(sessionPath);
+			if (recordedCwd && path.resolve(recordedCwd) !== path.resolve(this.sessionManager.getCwd())) return false;
+		}
+		if (options?.beforeTeardown) await options.beforeTeardown();
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
