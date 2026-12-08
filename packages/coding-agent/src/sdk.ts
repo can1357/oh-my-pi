@@ -5415,8 +5415,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? { ...safe, timeout: Math.min(safe.timeout, maxTimeout) }
 				: safe;
 		};
-		const prepareToolExecutionArguments = (args: Record<string, unknown>, toolName: string, tool?: AgentTool) =>
-			tool instanceof ExtensionToolWrapper ? args : prepareSecretArguments(secrets.obfuscator, args, toolName);
+		const prepareToolExecutionArguments = (args: Record<string, unknown>, toolName: string, tool?: AgentTool) => {
+			const obfuscator = secrets.obfuscator;
+			return tool instanceof ExtensionToolWrapper || !obfuscator
+				? args
+				: prepareSecretArguments(obfuscator, args, toolName);
+		};
 		const transformToolResult = (result: AgentToolResult<unknown>) => {
 			const obfuscator = secrets.obfuscator;
 			return obfuscator?.obfuscates() ? obfuscateToolResult(obfuscator, result) : result;
