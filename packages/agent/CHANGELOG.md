@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Compaction callers can enforce synchronous `beforeDispatch` admission on every summary, remote and native provider request. A caller's refusal stays terminal through native retries, prefix retries and protocol fallback, preserving the original error. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

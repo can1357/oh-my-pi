@@ -530,6 +530,7 @@ export interface SessionMaintenanceHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
@@ -4293,6 +4294,7 @@ export class SessionMaintenance {
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
 	): Promise<CompactionResult> {
+		const memoryReady = await this.#host.prepareMemoryRequest(signal);
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -4322,6 +4324,8 @@ export class SessionMaintenance {
 					{
 						...options,
 						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+						beforeDispatch: memoryReady,
 						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
@@ -4335,6 +4339,7 @@ export class SessionMaintenance {
 						// summary requests in parallel (chatgpt-codex review on
 						// #3751).
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							memoryReady();
 							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
 							// One call per provider attempt, so a retried or failed one is billed too.
@@ -6864,6 +6869,7 @@ export class SessionMaintenance {
 								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
+							const memoryReady = await this.#host.prepareMemoryRequest(autoCompactionSignal);
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,
@@ -6876,6 +6882,7 @@ export class SessionMaintenance {
 									loadExtraContext: compactionPrep.loadMemoryContext,
 									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+									beforeDispatch: memoryReady,
 									initiatorOverride: "agent",
 									codexCompaction,
 									// On the final soft fallback, split summaries recover independently: a failed
@@ -6884,6 +6891,7 @@ export class SessionMaintenance {
 									oneshotRetry: summaryRetry,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
+										memoryReady();
 										const message = await completeSimple(requestModel, requestContext, requestOptions);
 										journal?.(message);
 										return message;

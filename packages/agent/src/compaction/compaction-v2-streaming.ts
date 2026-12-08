@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -283,6 +284,8 @@ export async function requestCompactionV2Streaming(
 	options?: {
 		fetch?: FetchImpl;
 		timeoutMs?: number;
+		beforeDispatch?: () => void;
+		onDispatchRefusal?: (error: unknown) => void;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
@@ -322,6 +325,15 @@ export async function requestCompactionV2Streaming(
 		});
 	}
 	let lastError: Error | undefined;
+	// A refusal by the caller's admission ends the request: it is never retried or replaced by a later error.
+	const beforeDispatch = options?.beforeDispatch;
+	let refusal: { error: unknown } | undefined;
+	const onDispatchRefusal = beforeDispatch || options?.onDispatchRefusal
+		? (error: unknown) => {
+				refusal ??= { error };
+				options?.onDispatchRefusal?.(error);
+			}
+		: undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
@@ -332,8 +344,11 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				beforeDispatch,
+				onDispatchRefusal,
 			});
 		} catch (err) {
+			if (refusal) throw refusal.error;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -369,6 +384,8 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		beforeDispatch?: () => void;
+		onDispatchRefusal?: (error: unknown) => void;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -396,6 +413,8 @@ async function attemptCompactionV2Streaming(
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,
 			responsesLite: compactionUsesResponsesLite(model),
+			beforeDispatch: options.beforeDispatch,
+			onDispatchRefusal: options.onDispatchRefusal,
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
@@ -404,10 +423,15 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
-	const response = await fetchImpl(endpoint, {
+	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
+	const requestBody = stringifyJson(withCodexRoutingFieldsFirst(body));
+	const send = options.beforeDispatch || options.onDispatchRefusal
+		? transportFetch(model, fetchImpl, options.beforeDispatch, options.onDispatchRefusal)
+		: fetchImpl;
+	const response = await send(endpoint, {
 		method: "POST",
-		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
-		body: stringifyJson(withCodexRoutingFieldsFirst(body)),
+		headers,
+		body: requestBody,
 		signal,
 	});
 

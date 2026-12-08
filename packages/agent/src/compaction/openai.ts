@@ -37,6 +37,7 @@ import {
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -932,6 +933,8 @@ export async function requestOpenAiRemoteCompaction(
 	opts?: {
 		fetch?: FetchImpl;
 		timeoutMs?: number;
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: (error: unknown) => void;
 		sessionId?: string;
 		/**
 		 * Explicit prompt-cache identity. Feeds the Go family affinity header
@@ -1065,10 +1068,14 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const response = await fetchImpl(endpoint, {
+	const requestBody = stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request);
+	const send = opts?.beforeDispatch || opts?.onDispatchRefusal
+		? transportFetch(model, fetchImpl, opts.beforeDispatch, opts.onDispatchRefusal)
+		: fetchImpl;
+	const response = await send(endpoint, {
 		method: "POST",
 		headers,
-		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
+		body: requestBody,
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 
@@ -1146,6 +1153,8 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: (error: unknown) => void;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1180,10 +1189,25 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
+	const requestBody = stringifyJson(body);
+	let send = opts?.fetch ?? fetch;
+	if (opts?.model && (opts.beforeDispatch || opts.onDispatchRefusal)) {
+		send = transportFetch(opts.model, send, opts.beforeDispatch, opts.onDispatchRefusal);
+	} else {
+		try {
+			opts?.beforeDispatch?.();
+		} catch (error) {
+			try {
+				opts?.onDispatchRefusal?.(error);
+			} finally {
+				throw error;
+			}
+		}
+	}
+	const response = await send(endpoint, {
 		method: "POST",
 		headers,
-		body: stringifyJson(body),
+		body: requestBody,
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Native Codex compaction now checks synchronous dispatch admission at lazy WebSocket sends and attachments, after debug preparation, and on every SSE retry or compression resend. A refusal sends no payload for that attempt, preserves its error, and does not trigger transport fallback. Reusing a transport fetch preserves its admissions without duplicating them. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.9] - 2026-12-08
 
 ### Added

@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import * as requestDebug from "../src/utils/request-debug";
 import {
 	ResponsesWebSocketConnection,
 	type ResponsesWebSocketConnectionOptions,
@@ -43,6 +46,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	for (const connection of connections.splice(0)) connection.close();
+	vi.restoreAllMocks();
 	server.stop(true);
 });
 
@@ -140,6 +144,84 @@ describe("Responses physical WebSocket channel", () => {
 		expect(result).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
 		expect(sent).toHaveLength(1);
 	});
+
+	it.each(["before iteration", "during request debug", "during response debug"] as const)(
+		"refuses a withdrawn WebSocket payload %s and releases ownership for recovery",
+		async phase => {
+			using dir = TempDir.createSync("ws-dispatch-admission-");
+			const open = fs.open;
+			vi.spyOn(fs, "open").mockImplementation((file, flags, mode) =>
+				open(typeof file === "string" && file.startsWith("rr-session-") ? dir.join(file) : file, flags, mode),
+			);
+			vi.spyOn(requestDebug, "isRequestDebugEnabled").mockReturnValue(phase !== "before iteration");
+			const createSession = requestDebug.createRequestDebugSession;
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(requestDebug, "createRequestDebugSession").mockImplementation(async payload => {
+				const session = await createSession(payload);
+				if (phase === "during request debug") {
+					entered.resolve();
+					await release.promise;
+				} else {
+					const openLog = session.openResponseLog.bind(session);
+					vi.spyOn(session, "openResponseLog").mockImplementation(async (...args) => {
+						const log = await openLog(...args);
+						entered.resolve();
+						await release.promise;
+						return log;
+					});
+				}
+				return session;
+			});
+			const socket = connection();
+			await socket.connect();
+			let withdrawn = false;
+			const refusal = new RangeError("publication withdrawn");
+			const admit = () => {
+				if (withdrawn) throw refusal;
+			};
+			const reader = socket.streamRequest(
+				{ send: { type: "response.create", instructions: "WITHDRAWN MEMORY" } },
+				{},
+				undefined,
+				undefined,
+				undefined,
+				admit,
+			);
+			let pending: Promise<IteratorResult<Record<string, unknown>>> | undefined;
+			try {
+				if (phase === "before iteration") withdrawn = true;
+				pending = reader.next();
+				if (phase !== "before iteration") {
+					await entered.promise;
+					withdrawn = true;
+				}
+				release.resolve();
+				const outcome = await pending.catch(error => error);
+				expect(sent).toHaveLength(0);
+				expect(outcome).toBe(refusal);
+				expect(socket.hasActiveRequest()).toBe(false);
+				expect(socket.isHealthyForReuse()).toBe(true);
+				withdrawn = false;
+				const recovered = socket.streamRequest(
+					{ send: { type: "response.create", instructions: "RECOVERED MEMORY" } },
+					{},
+					undefined,
+					undefined,
+					undefined,
+					admit,
+				);
+				const frames = [];
+				for await (const frame of recovered) frames.push(frame);
+				expect(frames).toEqual([{ type: "response.completed", response: { id: "resp_1" } }]);
+				expect(sent).toEqual([{ type: "response.create", instructions: "RECOVERED MEMORY" }]);
+			} finally {
+				release.resolve();
+				await pending?.catch(() => {});
+				await reader.return(undefined);
+			}
+		},
+	);
 
 	it("handles controls without a reader and receives queued successors without sending or draining them", async () => {
 		const acknowledged = Promise.withResolvers<void>();

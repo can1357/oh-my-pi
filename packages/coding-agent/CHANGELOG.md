@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Custom session objects passed to `buildMemoryToolDeveloperInstructions` must expose their canonical manager's identity, cwd, branch, navigation revision and snapshot writer. `refreshMemoryToolDeveloperInstructionsCacheAfterStartup` also requires live registry mutation, publication, capture and streaming support. Its activity predicate is optional. Normal `createAgentSession` calls and cache-clear inputs are unchanged. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Local memory startup keeps each session's learned lessons and adopted summary consistent with its captured prompt and session restarts. Advisors receive only adopted memory, and a failed session switch restores the source session's advisor memory. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))

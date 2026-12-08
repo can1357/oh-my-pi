@@ -18,6 +18,7 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -150,20 +151,16 @@ describe("memories/storage", () => {
 			"memories.phase2HeartbeatSeconds": 1,
 		});
 		const settled = Promise.withResolvers<void>();
+		const sessionManager = await SessionManager.open(currentSessionFile, sessionDir);
+		await sessionManager.close();
 		const session = {
-			sessionManager: {
-				getSessionFile: () => currentSessionFile,
-				getSessionDir: () => sessionDir,
-				getSessionId: () => "current-thread",
-				getCwd: () => PROJECT_CWD,
-				getBranch: () => [],
-				appendCustomEntry: () => "",
-			},
+			sessionManager,
 			settings,
 			model,
 			refreshBaseSystemPrompt: async () => settled.resolve(),
 			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 			promptUnanswered: () => true,
+			isStreaming: false,
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {
 			find: () => model,

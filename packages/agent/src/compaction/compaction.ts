@@ -808,6 +808,10 @@ export interface SummaryOptions {
 	fetch?: FetchImpl;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Synchronous final admission, including remote/native requests that bypass completeImpl. */
+	beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+	/** Observe a native dispatch refusal; it is terminal, even when the observer throws. */
+	onDispatchRefusal?: (error: unknown) => void;
 	/**
 	 * Optional completion transport override for host-level request wrappers
 	 * (e.g. the coding-agent provider-concurrency limiter). When provided,
@@ -1072,7 +1076,14 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					onPayload: options.onPayload,
+					beforeDispatch: options.beforeDispatch,
+					onDispatchRefusal: options.onDispatchRefusal,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
@@ -1103,6 +1114,7 @@ function completeSummaryPrompt(
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
+			beforeDispatch: options?.beforeDispatch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
@@ -1387,6 +1399,7 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
+					beforeDispatch: options?.beforeDispatch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
@@ -1898,6 +1911,16 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	// A dispatch refusal belongs to the caller, not a provider protocol. Keep it terminal through native
+	// retries, prefix retries and protocol fallback, even if its text resembles a retryable provider error.
+	const beforeDispatch = options?.beforeDispatch;
+	let refusal: { error: unknown } | undefined;
+	const onDispatchRefusal = beforeDispatch || options?.onDispatchRefusal
+		? (error: unknown) => {
+				refusal ??= { error };
+				options?.onDispatchRefusal?.(error);
+			}
+		: undefined;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -1931,6 +1954,8 @@ export async function compact(
 		tools: options?.tools,
 		fetch: options?.fetch,
 		onPayload: options?.onPayload,
+		beforeDispatch,
+		onDispatchRefusal,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
@@ -2066,6 +2091,7 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
+			if (refusal) throw refusal.error;
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
@@ -2250,6 +2276,8 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
 				{ signal },
 			);
@@ -2272,6 +2300,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
+			if (refusal) throw refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2322,6 +2351,8 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
 				{ signal },
 			);
@@ -2360,6 +2391,7 @@ export async function compact(
 				usedRemoteCompaction = true;
 			}
 		} catch (err) {
+			if (refusal) throw refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2484,6 +2516,8 @@ export async function compact(
 					initiatorOverride: summaryOptions.initiatorOverride,
 					metadata: summaryOptions.metadata,
 					fetch: summaryOptions.fetch,
+					beforeDispatch: summaryOptions.beforeDispatch,
+					onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
@@ -2498,6 +2532,7 @@ export async function compact(
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
 		} catch (err) {
+			if (refusal) throw refusal.error;
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.

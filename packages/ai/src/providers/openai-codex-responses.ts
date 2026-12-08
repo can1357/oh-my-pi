@@ -77,6 +77,7 @@ import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
+import { transportFetch } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { compactGrammarDefinition } from "./grammar";
@@ -233,6 +234,8 @@ export interface OpenAICodexCompactionBody extends CodexLiteShapedBody {
 /** Transport controls for a provider-native Codex V2 compaction stream. */
 export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponsesOptions {
 	apiKey: string;
+	/** Observe a refused native attempt without wrapping or replacing the admission callback. */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -750,6 +753,12 @@ interface CodexRequestSetup {
 	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
 	websocketFirstEventTimeoutMs: number | undefined;
+	/**
+	 * Admission of a request that enters below `stream` (native compaction), checked once at each actual
+	 * WebSocket send or attachment and each HTTP attempt; a thrown refusal ends the request unsent.
+	 */
+	admitDispatch?: () => void;
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 interface CodexOpenItem {
@@ -1575,6 +1584,9 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
+	// This entry bypasses `stream`, so the caller's synchronous admission guards every actual send instead.
+	requestSetup.admitDispatch = options.beforeDispatch;
+	requestSetup.onDispatchRefusal = options.onDispatchRefusal;
 	let requestContext: CodexRequestContext;
 	let initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -1783,6 +1795,8 @@ async function openCodexWebSocketTransport(
 						onSseEvent,
 						onOwned,
 						releaseReservation,
+						requestSetup.admitDispatch,
+						requestSetup.onDispatchRefusal,
 					),
 					requestBodyForState: cloneJsonTree(requestContext.transformedBody),
 					transport: "websocket",
@@ -1879,6 +1893,8 @@ async function openCodexWebSocketTransport(
 			onSseEvent,
 			onOwned,
 			releaseReservation,
+			requestSetup.admitDispatch,
+			requestSetup.onDispatchRefusal,
 		);
 		return {
 			eventStream,
@@ -1928,11 +1944,23 @@ async function openCodexSseTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
+	const admit = requestSetup.admitDispatch;
+	let refusal: { error: unknown } | undefined;
+	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal
+	// aborts the request, so the retry loop stops instead of retrying it as a network failure.
+	const transport = admit || requestSetup.onDispatchRefusal
+		? transportFetch(model, options?.fetch, admit, error => {
+				refusal = { error };
+				requestSetup.requestAbortController.abort(error);
+				requestSetup.onDispatchRefusal?.(error);
+			})
+		: (options?.fetch ?? fetch);
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
+		let source: AsyncGenerator<Record<string, unknown>>;
+		try {
+			source = await openCodexSseEventStream(
 				requestContext.url,
 				requestContext.requestHeaders,
 				requestContext.accountId,
@@ -1948,13 +1976,17 @@ async function openCodexSseTransport(
 				requestSetup.firstEventTimeoutMs,
 				options?.codexSseMaxAttempts,
 				event => options?.onSseEvent?.(event, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+				wrapFetchForRequestCompression(transport, model),
 				options?.onResponse
 					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
 					: undefined,
 				retry => notifyProviderRetry(options, model, retry),
-			),
-		);
+			);
+		} catch (error) {
+			// The retry loop reports the abort as a network failure; the caller's refusal is the outcome.
+			throw refusal ? refusal.error : error;
+		}
+		return requestSetup.wrapCodexSseStream(source);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -3939,9 +3971,24 @@ class CodexWebSocketConnection {
 		onSseEvent?: (event: RawSseEvent) => void,
 		onOwned?: () => void,
 		releaseReservation?: () => void,
+		beforeDispatch?: () => void,
+		onDispatchRefusal?: (error: unknown) => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
+		const admit = beforeDispatch
+			? () => {
+					try {
+						beforeDispatch();
+					} catch (error) {
+						try {
+							onDispatchRefusal?.(error);
+						} finally {
+							throw error;
+						}
+					}
+				}
+			: undefined;
 		try {
 			yield* this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },
@@ -3949,6 +3996,7 @@ class CodexWebSocketConnection {
 				signal,
 				onSseEvent,
 				() => {
+					if ("attachSteerIds" in exchange) admit?.();
 					owned = true;
 					onOwned?.();
 					if ("attachSteerIds" in exchange) {
@@ -3958,6 +4006,7 @@ class CodexWebSocketConnection {
 						}
 					}
 				},
+				"send" in exchange ? admit : undefined,
 			);
 		} catch (error) {
 			CODEX_DEBUG &&

@@ -16,6 +16,7 @@ import { ZERO_USAGE } from "./helpers/agent-session-9";
 function startupSession(sessionManager: SessionManager, publishes = true) {
 	return {
 		sessionManager,
+		isStreaming: false,
 		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 		promptUnanswered: () => true,
 		refreshBaseSystemPrompt: async (commitIf?: () => boolean, options?: { onPublished?: () => void }) => {
@@ -165,6 +166,7 @@ describe("resumed session memory block (issue #15704)", () => {
 			await buildMemoryToolDeveloperInstructions(agentDir, projectA, settings, { sessionManager: session });
 
 			const moved = await SessionManager.open(sessionFile, dir.join("sessions"));
+			moved.setCwdWithoutRelocation(projectB);
 			const block = await buildMemoryToolDeveloperInstructions(agentDir, projectB, settings, {
 				sessionManager: moved,
 			});
@@ -223,7 +225,7 @@ describe("resumed session memory block (issue #15704)", () => {
 
 	// Failure mode: the startup records a summary no published prompt carried, and a resumed process sends it.
 	it("records no adopted summary for a resume when the startup rebuild publishes no prompt", async () => {
-		const dir = TempDir.createSync("@memory-snapshot-unpublished-");
+		const dir = TempDir.createSync("memory-snapshot-unpublished-");
 		try {
 			const agentDir = dir.join("agent");
 			const cwd = dir.join("project");

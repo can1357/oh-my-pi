@@ -11,6 +11,7 @@
  */
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { MEMORY_CLEAR_ENTRY_TYPE } from "./publication";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
 
@@ -118,7 +119,7 @@ export function findPersistedRecall(
 	let reported: RecalledMemory[] | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
-		if (entry.type === "reset_boundary") return undefined;
+		if (entry.type === "reset_boundary" || (entry.type === "custom" && entry.customType === MEMORY_CLEAR_ENTRY_TYPE)) return undefined;
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {

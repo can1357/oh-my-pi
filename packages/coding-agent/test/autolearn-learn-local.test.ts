@@ -25,6 +25,7 @@ let cwd: string;
 let learnedFile: string;
 let summaryFile: string;
 let settings: Settings;
+const memorySessions: SessionManager[] = [];
 
 beforeEach(() => {
 	temp = TempDir.createSync("omp-learned-");
@@ -35,7 +36,8 @@ beforeEach(() => {
 	summaryFile = path.join(root, "memory_summary.md");
 	settings = Settings.isolated({ "memory.backend": "local" });
 });
-afterEach(() => {
+afterEach(async () => {
+	for (const manager of memorySessions.splice(0)) await manager.close();
 	temp.removeSync();
 });
 
@@ -44,15 +46,9 @@ function save(content: string, context?: string) {
 }
 
 function sessionWithFile(sessionFile: string) {
-	return {
-		sessionManager: {
-			getSessionFile: () => sessionFile,
-			getSessionId: () => sessionFile,
-			getCwd: () => cwd,
-			getBranch: () => [],
-			appendCustomEntry: () => "",
-		},
-	};
+	const sessionManager = SessionManager.create(cwd, temp.join(sessionFile));
+	memorySessions.push(sessionManager);
+	return { sessionManager };
 }
 
 /**
@@ -63,6 +59,7 @@ function startupSession(sessionFile: string, capturedBeforeCommit = false) {
 	let captured = false;
 	return {
 		...sessionWithFile(sessionFile),
+		isStreaming: false,
 		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
 		promptUnanswered: () => !captured,
 		refreshBaseSystemPrompt: async (commitIf?: () => boolean, options?: { onPublished?: () => void }) => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,7 +7,8 @@ import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createRequestDebugSession } from "@oh-my-pi/pi-ai/utils/request-debug";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
+import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { removeWithRetries } from "../../utils/src/temp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
@@ -34,6 +35,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	clearCustomApis();
+	vi.restoreAllMocks();
 	process.chdir(previousCwd);
 	if (previousDebugFlag === undefined) delete Bun.env.PI_REQ_DEBUG;
 	else Bun.env.PI_REQ_DEBUG = previousDebugFlag;
@@ -92,6 +94,58 @@ function registerDebugApi(): void {
 }
 
 describe("PI_REQ_DEBUG request/response recording", () => {
+	it.each(["publication", "cancellation"] as const)(
+		"refuses HTTP %s withdrawn during awaited debug preparation before recording a dispatch",
+		async reason => {
+			const createSession = requestDebug.createFetchRequestDebugSession;
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(requestDebug, "createFetchRequestDebugSession").mockImplementation(async (...args) => {
+				const session = await createSession(...args);
+				entered.resolve();
+				await release.promise;
+				return session;
+			});
+			const controller = new AbortController();
+			const refusal = new RangeError("publication withdrawn");
+			let withdrawn = false;
+			const bodies: unknown[] = [];
+			const model = { ...debugModel, provider: `debug-refusal-${reason}` };
+			const fetch = transportFetch(
+				model,
+				async (_input, init) => {
+					bodies.push(init?.body);
+					return new Response("accepted");
+				},
+				() => {
+					if (withdrawn) throw refusal;
+				},
+			);
+			const pending = fetch("https://provider.test/refused", {
+				method: "POST",
+				signal: controller.signal,
+				body: "WITHDRAWN MEMORY",
+			});
+			try {
+				await entered.promise;
+				if (reason === "cancellation") controller.abort(refusal);
+				else withdrawn = true;
+				release.resolve();
+				const outcome = await pending.catch(error => error);
+				expect(bodies).toEqual([]);
+				expect(outcome).toBe(refusal);
+				expect(lastDispatchOrigin(model)).toBeUndefined();
+				withdrawn = false;
+				await (await fetch("https://provider.test/recovered", { method: "POST", body: "RECOVERED MEMORY" })).text();
+				expect(bodies).toEqual(["RECOVERED MEMORY"]);
+				expect(lastDispatchOrigin(model)).toBe("https://provider.test");
+			} finally {
+				release.resolve();
+				await pending.catch(() => {});
+			}
+		},
+	);
+
 	it("writes nothing when the flag is disabled", async () => {
 		delete Bun.env.PI_REQ_DEBUG;
 		await (await post(async () => new Response("ok"), "https://provider.test/off")).text();

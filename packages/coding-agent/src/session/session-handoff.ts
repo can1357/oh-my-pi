@@ -57,6 +57,7 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -112,6 +113,7 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const memoryReady = await this.#host.prepareMemoryRequest(signal);
 			const handoffSnapshot: AgentMessage[] = [
 				...(messages ?? this.#host.agent.state.messages),
 				{
@@ -137,6 +139,7 @@ export class SessionHandoff {
 				this.#host.baseSystemPrompt(),
 				signal,
 			);
+			memoryReady();
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -147,6 +150,7 @@ export class SessionHandoff {
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					initiatorOverride: "agent",
 					signal,
+					beforeDispatch: memoryReady,
 				},
 				model.provider,
 			);
@@ -157,6 +161,7 @@ export class SessionHandoff {
 				{
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						memoryReady();
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 						const message = await stream.result();
 						// One call per provider attempt, so a retried or failed one is billed too.

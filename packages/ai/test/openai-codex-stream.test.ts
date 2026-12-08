@@ -1684,6 +1684,83 @@ describe("openai-codex streaming", () => {
 		throw new Error("Compaction must reject");
 	}
 
+	it.each(["websocket", "sse"] as const)(
+		"refuses native Codex %s compaction before sending and recovers on the same session",
+		async transport => {
+			const compaction = { type: "response.output_item.done", item: { type: "compaction", encrypted_content: "enc" } };
+			const events = [compaction, completed()];
+			const ws = installScriptedWebSocket(socket => {
+				for (const event of events) socket.sendJson(event);
+			});
+			const fetchMock = captureFetch(() => sseResponse(toSse(events)));
+			let withdrawn = true;
+			const refusal = new RangeError("network error: publication withdrawn");
+			using options = wsSession(`refused-compaction-${transport}`, {
+				fetch: fetchMock,
+				beforeDispatch: () => {
+					if (withdrawn) throw refusal;
+				},
+			});
+			const model = createCodexTestModel(CHATGPT_BACKEND, { preferWebsockets: transport === "websocket" });
+			const body = { model: model.id, input: [{ type: "compaction_trigger" }], instructions: "WITHDRAWN MEMORY" };
+			const send = async () => {
+				const stream = await openCodexCompactionEventStream(model, body, options);
+				const output = [];
+				for await (const event of stream) output.push(event);
+				return output;
+			};
+			const outcome = await send().catch(error => error);
+			expect(ws.requests).toHaveLength(0);
+			expect(fetchMock.requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			body.instructions = "RECOVERED MEMORY";
+			expect(await send()).toContainEqual(compaction);
+			const payloads = [...ws.requests, ...fetchMock.requests.map(request => request.body)];
+			expect(payloads).toHaveLength(1);
+			expect(JSON.stringify(payloads[0])).toContain("RECOVERED MEMORY");
+			expect(JSON.stringify(payloads[0])).not.toContain("WITHDRAWN MEMORY");
+		},
+	);
+
+	it("refuses native Codex compaction invalidated after lazy WebSocket stream creation", async () => {
+		const compaction = { type: "response.output_item.done", item: { type: "compaction", encrypted_content: "enc" } };
+		const ws = installScriptedWebSocket(socket => {
+			socket.sendJson(compaction);
+			socket.sendJson(completed());
+		});
+		const fetchMock = captureFetch();
+		let withdrawn = false;
+		const refusal = new RangeError("publication withdrawn after stream creation");
+		using options = wsSession("refused-lazy-compaction", {
+			fetch: fetchMock,
+			beforeDispatch: () => {
+				if (withdrawn) throw refusal;
+			},
+		});
+		const model = createCodexTestModel();
+		const body = { model: model.id, input: [{ type: "compaction_trigger" }], instructions: "WITHDRAWN MEMORY" };
+		const stream = await openCodexCompactionEventStream(model, body, options);
+		try {
+			withdrawn = true;
+			const outcome = await stream.next().catch(error => error);
+			expect(ws.requests).toHaveLength(0);
+			expect(fetchMock.requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			body.instructions = "RECOVERED MEMORY";
+			const recovered = await openCodexCompactionEventStream(model, body, options);
+			const output = [];
+			for await (const event of recovered) output.push(event);
+			expect(output).toContainEqual(compaction);
+			expect(ws.requests).toHaveLength(1);
+			expect(JSON.stringify(ws.requests[0])).toContain("RECOVERED MEMORY");
+			expect(fetchMock.requests).toHaveLength(0);
+		} finally {
+			await stream.return(undefined);
+		}
+	});
+
 	it.each(["during handshake", "before request", "during request"] as const)(
 		"preserves timeout classification when compaction is aborted %s",
 		async phase => {

@@ -48,6 +48,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -1361,6 +1362,36 @@ describe("requestCompactionV2Streaming", () => {
 		expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc_123" });
 	});
 
+	test("keeps V2 admission refusal terminal even when its message resembles a transient error", async () => {
+		const model = v2Model();
+		const { fetch, requests } = recordFetch();
+		let withdrawn = true;
+		let publication = "WITHDRAWN MEMORY";
+		const refusal = new RangeError("network error: ECONNRESET");
+		const request = () => buildCompactionV2Request(model, turnBody(model, [userInput(publication)], publication));
+		const options = {
+			fetch,
+			beforeDispatch: () => {
+				if (withdrawn) throw refusal;
+			},
+			retryWait: async () => {
+				throw new Error("admission refusal entered the transient retry wait");
+			},
+		};
+		const outcome = await requestCompactionV2Streaming(model, "test-key", request(), undefined, options).catch(
+			error => error,
+		);
+		expect(requests).toHaveLength(0);
+		expect(outcome).toBe(refusal);
+		withdrawn = false;
+		publication = "RECOVERED MEMORY";
+		const recovered = await requestCompactionV2Streaming(model, "test-key", request(), undefined, options);
+		expect(recovered.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc" });
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+		expect(JSON.stringify(requests[0]?.body)).not.toContain("WITHDRAWN MEMORY");
+	});
+
 	test("does not select Codex's unsupported V1 compact endpoint by default or without explicit opt-in", () => {
 		expect(shouldUseOpenAiRemoteCompaction(v2Model({ provider: "openai-codex" }))).toBe(false);
 		const customCodex = makeModel("openai-codex-responses", {
@@ -1840,6 +1871,51 @@ describe("Responses Lite remote compaction", () => {
 		});
 	});
 
+	test("refuses invalidated WebSocket-to-SSE compaction replay without retrying the refusal, then recovers", async () => {
+		let withdrawn = false;
+		const refusal = new RangeError("network error: publication withdrawn before SSE replay");
+		const respond: CodexSocketResponder = (emit, _request, socket) => {
+			withdrawn = true;
+			emit(compactionEvents("discarded-partial")[0]!);
+			socket.terminate();
+		};
+		await withCodexSocketServer(respond, async ({ baseUrl, connections }, providerSessionState) => {
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+			const { fetch, requests } = recordFetch(() => compactionSse("recovered-sse"));
+			const request = (publication: string) =>
+				buildCompactionV2Request(model, turnBody(model, [userInput(publication)], publication), {
+					sessionId: "refused-fallback",
+				});
+			const options = {
+				fetch,
+				providerSessionState,
+				preferWebsockets: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				beforeDispatch: () => {
+					if (withdrawn) throw refusal;
+				},
+				retryWait: async () => {
+					throw new Error("admission refusal entered the native retry wait");
+				},
+			};
+			const outcome = await requestCompactionV2Streaming(
+				model, "test-key", request("WITHDRAWN MEMORY"), undefined, options,
+			).catch(error => error);
+			expect(connections.map(sent => sent.length)).toEqual([1]);
+			expect(requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			const recovered = await requestCompactionV2Streaming(
+				model, "test-key", request("RECOVERED MEMORY"), undefined, options,
+			);
+			expect(recovered.compactionItem).toEqual({ type: "compaction", encrypted_content: "recovered-sse" });
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+			expect(JSON.stringify(requests[0]?.body)).not.toContain("WITHDRAWN MEMORY");
+			expect(connections.map(sent => sent.length)).toEqual([1]);
+		});
+	});
+
 	test("V2 compaction over WebSocket keeps the first mid-turn x-codex-turn-state", async () => {
 		let responseCount = 0;
 		// A later turn-state value must not replace the turn's first sticky token.
@@ -2129,6 +2205,37 @@ function compactedBranch(summary: string, preserveData: CompactionPreparation["p
 }
 
 describe("compact() remote compaction", () => {
+	test.each(["v1", "v2", "codex-v2"])(
+		"keeps caller admission refusal out of prefix and protocol fallback (%s)",
+		async protocol => {
+			const { model, preparation } = protocolCase(protocol, { lastSummarizedEntryId: "old-prefix" });
+			const { fetch, requests } = recordFetch();
+			let withdrawn = true;
+			const refusal = new RangeError("maximum context length exceeded; network error ECONNRESET");
+			let permits = 1;
+			const admit = () => {
+				if (withdrawn) throw refusal;
+				if (permits-- <= 0) throw new Error("one payload spent its admission twice");
+			};
+			const options = {
+				fetch: transportFetch(model, fetch, admit),
+				beforeDispatch: admit,
+				onDispatchRefusal: () => {
+					throw new Error("observer must not replace caller refusal");
+				},
+				remoteSystemPrompt: ["RECOVERED MEMORY"],
+			};
+			const outcome = await runCompact(preparation, model, options).catch(error => error);
+			expect(requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			const recovered = await runCompact(preparation, model, options);
+			expect(recovered.preserveData).toBeDefined();
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+		},
+	);
+
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {
 		const compactionItem = { type: "compaction", encrypted_content: "enc-current-v1" };
 		const preparation = makePreparation({

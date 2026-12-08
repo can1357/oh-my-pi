@@ -1,5 +1,6 @@
-import { rm } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { logger } from "@oh-my-pi/pi-utils";
+import { beginMemoryClear } from "../memory-backend/publication";
 import type { MemoryBackend, MemoryBackendSearchItem, MemoryBackendStatus } from "../memory-backend/types";
 import { truncateApproxTokens } from "../mnemopi/config";
 import type { AgentSession } from "../session/agent-session";
@@ -129,8 +130,13 @@ export const sharpshooterBackend: MemoryBackend = {
 		return truncateApproxTokens(parts.join("\n\n"), cfgSharpshooterInjectionTokenLimit.get(settings));
 	},
 
-	async clear(agentDir, cwd): Promise<void> {
-		await rm(sharpshooterBankDir(agentDir, cwd), { recursive: true, force: true });
+	async clear(agentDir, cwd, session): Promise<void> {
+		const finishClear = beginMemoryClear(session);
+		try {
+			await fs.rm(sharpshooterBankDir(agentDir, cwd), { recursive: true, force: true });
+		} finally {
+			finishClear();
+		}
 	},
 
 	// `model`, `minPromptLength`, and `intervalMinutes` are read per extraction/scheduler

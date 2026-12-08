@@ -230,6 +230,73 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 });
 
 describe("compact() Anthropic native lane", () => {
+	test("keeps Anthropic native admission refusal terminal through retry and observer failures, then recovers", async () => {
+		const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;
+		const bodies: string[] = [];
+		const fetch = async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(String(init?.body));
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: "admitted-compaction",
+						type: "message",
+						role: "assistant",
+						content: [],
+						model: model.id,
+						usage: { input_tokens: 10, output_tokens: 0 },
+						stop_reason: null,
+						stop_sequence: null,
+					},
+				},
+				{
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "compaction", content: NATIVE_SUMMARY, signature: "admitted-signature" },
+				},
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "compaction", stop_sequence: null }, usage: { output_tokens: 5 } },
+				{ type: "message_stop" },
+			];
+			return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		let withdrawn = true;
+		let publication = "WITHDRAWN MEMORY";
+		const refusal = new RangeError("network error ECONNRESET: publication withdrawn");
+		const options = {
+			fetch,
+			beforeDispatch: () => {
+				if (withdrawn) throw refusal;
+			},
+			onDispatchRefusal: () => {
+				throw new Error("observer must not replace caller refusal");
+			},
+		};
+		const run = () => requestAnthropicNativeCompaction(
+			model,
+			"sk-ant-test",
+			{
+				context: { systemPrompt: [publication], messages: [user("Summarize.")] },
+				instructions: "Summarize.",
+				maxTokens: 16_384,
+			},
+			undefined,
+			options,
+		);
+		const outcome = await run().catch(error => error);
+		expect(bodies).toHaveLength(0);
+		expect(outcome).toBe(refusal);
+		withdrawn = false;
+		publication = "RECOVERED MEMORY";
+		const recovered = await run();
+		expect(recovered).toMatchObject({ content: NATIVE_SUMMARY, signature: "admitted-signature" });
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]).toContain("RECOVERED MEMORY");
+		expect(bodies[0]).not.toContain("WITHDRAWN MEMORY");
+	});
+
 	test("compacts a custom-api model through its own api", async () => {
 		const model = makeGatewayModel();
 		const { calls, run } = signedLane(model, { content: NATIVE_SUMMARY, signature: "sig_gateway" });

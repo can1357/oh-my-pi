@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { openCodexCompactionEventStream, streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withEnv } from "./helpers";
 import {
+	captureFetch,
 	createCodexTestContext,
 	createCodexTestToken,
 	createCompletedCodexSse,
 	createSseTestModel,
 	installCodexTestHooks,
+	sseResponse,
+	toSse,
+	wsSession,
 } from "./helpers/tai5";
 
 installCodexTestHooks();
@@ -99,5 +104,80 @@ describe("codex SSE request body zstd compression", () => {
 		const requests = await run({ statuses: [500, 200] });
 		expect(requests).toHaveLength(2);
 		for (const request of requests) expectZstd(request);
+	});
+});
+
+describe("native Codex compaction HTTP admission", () => {
+	const events = [
+		{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "enc-admitted" } },
+		{ type: "response.completed", response: { id: "compacted", status: "completed" } },
+	];
+
+	it.each(["SSE retry", "compression resend"] as const)(
+		"refuses invalidated native compaction on %s and later sends the recovered publication",
+		async boundary => {
+			const model = createSseTestModel();
+			let withdrawn = false;
+			const refusal = new RangeError("network error: publication withdrawn");
+			const fetch = captureFetch((_request, index) => {
+				if (index > 0) return sseResponse(toSse(events));
+				withdrawn = true;
+				return new Response("encoding unavailable", {
+					status: boundary === "SSE retry" ? 500 : 415,
+					headers: { "content-type": "text/plain", "retry-after": "0" },
+				});
+			});
+			using options = wsSession(`compaction-refused-${boundary}`, {
+				fetch: transportFetch(model, fetch),
+				beforeDispatch: () => {
+					if (withdrawn) throw refusal;
+				},
+			});
+			const body = { ...JSON.parse(PLAIN), input: [{ type: "compaction_trigger" }] };
+			const send = async () => {
+				const stream = await openCodexCompactionEventStream(model, body, options);
+				const output = [];
+				for await (const event of stream) output.push(event);
+				return output;
+			};
+			const outcome = await send().catch(error => error);
+			// The first request was valid when sent. Its response invalidates the queued retry/resend.
+			expect(fetch.requests[0]?.headers.get("content-encoding")).toBe("zstd");
+			expect(fetch.requests).toHaveLength(1);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			body.instructions = "RECOVERED MEMORY ".repeat(100);
+			expect(await send()).toContainEqual(events[0]);
+			expect(fetch.requests).toHaveLength(2);
+			expect(fetch.requests[1]?.body.instructions).toBe(body.instructions);
+		},
+	);
+
+	it("keeps a native SSE admission already installed on a stamped fetch to one permit per payload", async () => {
+		const model = createSseTestModel();
+		let permits = 1;
+		const refusal = new RangeError("publication has no dispatch permit");
+		const admit = () => {
+			if (permits-- <= 0) throw refusal;
+		};
+		const fetch = captureFetch(() => sseResponse(toSse(events)));
+		using options = wsSession("compaction-stamped-same-admission", {
+			fetch: transportFetch(model, fetch, admit),
+			beforeDispatch: admit,
+		});
+		const body = { model: model.id, input: [{ type: "compaction_trigger" }] };
+		const send = async () => {
+			const stream = await openCodexCompactionEventStream(model, body, options);
+			const output = [];
+			for await (const event of stream) output.push(event);
+			return output;
+		};
+		expect(await send()).toContainEqual(events[0]);
+		const outcome = await send().catch(error => error);
+		expect(fetch.requests).toHaveLength(1);
+		expect(outcome).toBe(refusal);
+		permits = 1;
+		expect(await send()).toContainEqual(events[0]);
+		expect(fetch.requests).toHaveLength(2);
 	});
 });
