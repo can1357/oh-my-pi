@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
@@ -388,8 +389,8 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
-type AcpCompactionNotification = {
-	method: "_omp/compaction/start" | "_omp/compaction/end";
+type AcpLifetimeNotification = {
+	method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
 	params: Record<string, unknown>;
 };
 
@@ -427,7 +428,7 @@ type ManagedSessionRecord = {
 	lifetimeUnsubscribe: (() => void) | undefined;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
-	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
+	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
@@ -2040,13 +2041,13 @@ export class AcpAgent implements Agent {
 			lifetimeUnsubscribe: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
-			pendingCompactionNotifications: undefined,
+			pendingLifetimeNotifications: undefined,
 		};
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
-		let notification: AcpCompactionNotification;
+		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
 			notification = {
 				method: "_omp/compaction/start",
@@ -2066,6 +2067,28 @@ export class AcpAgent implements Agent {
 					tokensBefore: event.result?.tokensBefore,
 				},
 			};
+		} else if (event.type === "auto_retry_start") {
+			notification = {
+				method: "_omp/retry/start",
+				params: {
+					sessionId,
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+					delayMs: event.delayMs,
+					errorMessage: stripRawHttpRequestDiagnostics(event.errorMessage),
+				},
+			};
+		} else if (event.type === "auto_retry_end") {
+			notification = {
+				method: "_omp/retry/end",
+				params: {
+					sessionId,
+					attempt: event.attempt,
+					success: event.success,
+					finalError:
+						event.finalError === undefined ? undefined : stripRawHttpRequestDiagnostics(event.finalError),
+				},
+			};
 		} else {
 			if (
 				record.lifetimeUpdatesReady &&
@@ -2075,12 +2098,11 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		// Compaction transitions cannot be rebuilt from a snapshot, so buffer them until delivery opens.
-		if (record.lifetimeUpdatesReady) this.#deliverCompactionNotification(record, notification);
-		else (record.pendingCompactionNotifications ??= []).push(notification);
+		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
+		else (record.pendingLifetimeNotifications ??= []).push(notification);
 	}
 
-	#deliverCompactionNotification(record: ManagedSessionRecord, notification: AcpCompactionNotification): void {
+	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
 		this.#trackLifetimeDelivery(
 			record,
 			notification.method,
@@ -2091,9 +2113,9 @@ export class AcpAgent implements Agent {
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
-		const pending = record.pendingCompactionNotifications;
-		record.pendingCompactionNotifications = undefined;
-		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
+		const pending = record.pendingLifetimeNotifications;
+		record.pendingLifetimeNotifications = undefined;
+		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -2875,8 +2897,8 @@ export class AcpAgent implements Agent {
 		// on stdio-only transports.
 		//
 		// Lifetime events are captured at registration. Config changes before
-		// this guard are represented in the response's snapshot; compaction
-		// transitions are buffered because no snapshot can reconstruct them.
+		// this guard are represented in the response's snapshot. Buffer compaction
+		// and retry transitions so the client can observe them once it knows the session.
 		// A prompt can open delivery sooner: it proves the client knows the id.
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
@@ -3633,7 +3655,7 @@ export class AcpAgent implements Agent {
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
-		record.pendingCompactionNotifications = undefined;
+		record.pendingLifetimeNotifications = undefined;
 		if (record.mcpManager) {
 			try {
 				await record.mcpManager.disconnectAll();

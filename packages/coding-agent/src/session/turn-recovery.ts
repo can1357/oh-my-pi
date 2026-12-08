@@ -334,7 +334,7 @@ export interface TurnRecoveryHost {
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
-	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(options: {
 		source: string;
 		delayMs?: number;
@@ -435,6 +435,7 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	#closingRetry: { settled: Promise<void>; releaseExtensionWait: () => void } | undefined;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
@@ -1064,21 +1065,28 @@ export class TurnRecovery {
 		end: RetrySagaEnd,
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
+		const settled = Promise.withResolvers<void>();
+		const extensionWaitReleased = Promise.withResolvers<void>();
+		this.#closingRetry = { settled: settled.promise, releaseExtensionWait: extensionWaitReleased.resolve };
+		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
 			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
 		} finally {
 			try {
-				await this.#host.emitSessionEvent({
+				const delivery = this.#host.emitSessionEvent({
 					type: "auto_retry_end",
 					...end,
 					...(retryErrors ? { retryErrors } : {}),
 				});
+				await Promise.race([delivery, extensionWaitReleased.promise]);
 			} finally {
 				this.#clearPendingRetryErrors();
 				this.#retryAttempt = 0;
+				this.#closingRetry = undefined;
 				this.resolveRetry();
+				settled.resolve();
 			}
 		}
 	}
@@ -3562,17 +3570,15 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
-	async #endCancelledRetry(): Promise<false> {
+	/** Closes the retry saga after an abort. */
+	async #endCancelledRetry(options?: { detachExtensions?: boolean }): Promise<false> {
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: "Retry cancelled",
-		});
+		await this.#host.emitSessionEvent(
+			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
+			options,
+		);
 		this.#clearPendingRetryErrors();
 		this.resolveRetry();
 		return false;
@@ -3647,8 +3653,18 @@ export class TurnRecovery {
 	 */
 	abortRetry(): void {
 		this.#retryAbortController?.abort();
-		// Note: _retryAttempt is reset in the catch block of _autoRetry
+		if (this.#host.abortInProgress()) this.#closingRetry?.releaseExtensionWait();
 		this.resolveRetry();
+	}
+
+	/** Settles a retry abandoned after its wait, once session abort has drained the work. */
+	async finishAbortedRetry(): Promise<void> {
+		// Wait for a completed attempt to publish its result before the next prompt can retry.
+		await this.#closingRetry?.settled;
+		// An interrupted wait owns its end event.
+		if (this.#retryAttempt > 0 && !this.#retryAbortController) {
+			await this.#endCancelledRetry({ detachExtensions: true });
+		}
 	}
 
 	async #promptAgentWithIdleRetry(
