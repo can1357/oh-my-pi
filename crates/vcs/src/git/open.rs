@@ -3,15 +3,17 @@
 //! Owns the single place a `gix::ThreadSafeRepository` is opened: isolated
 //! from ambient `GIT_DIR`/`GIT_INDEX_FILE`-style environment overrides (the
 //! wrapper always operates on the discovered repository), while still honoring
-//! user/system config for identity and diff settings. Reftable repositories
-//! must never be opened here — callers route those through [`super::cli`].
+//! user/system config for identity and diff settings. gitoxide cannot read
+//! reftable references: a reftable repository opens only for object-database
+//! and index work ([`GitRepo::gix_objects`], [`GitRepo::gix_commit`]), and
+//! every ref or revision on it resolves through [`super::cli`].
 
 use gix::{
 	open::{Options, Permissions, permissions},
 	sec::{Permission, Trust},
 };
 
-use super::GitRepo;
+use super::{GitRepo, cli};
 use crate::error::{Error, Result};
 
 impl GitRepo {
@@ -27,6 +29,14 @@ impl GitRepo {
 				"reftable repository cannot be opened in-process; use the CLI fallback",
 			));
 		}
+		self.gix_objects()
+	}
+
+	/// [`gix`](Self::gix) for work on objects and index files alone, which
+	/// opens reftable repositories too. gitoxide sees none of their refs, so
+	/// code on this handle must never resolve a ref or revision through it:
+	/// use [`resolve_ref`](Self::resolve_ref) / [`head_sha`](Self::head_sha).
+	pub(crate) fn gix_objects(&self) -> Result<gix::Repository> {
 		if let Some(repo) = self.gix.get() {
 			return Ok(repo.to_thread_local());
 		}
@@ -46,9 +56,11 @@ impl GitRepo {
 	}
 
 	/// Freshly opened handle for the commit path, with the `GIT_*` config that
-	/// [`commit_open_options`] allows. Never build pathspecs on it.
+	/// [`commit_open_options`] allows. Never build pathspecs on it. Opens
+	/// reftable repositories like [`gix_objects`](Self::gix_objects): the
+	/// commit path reads and moves `HEAD` through the backend-aware helpers.
 	pub(crate) fn gix_commit(&self) -> Result<gix::Repository> {
-		self.open_fresh(commit_open_options())
+		Ok(open_discovered(self, commit_open_options())?.to_thread_local())
 	}
 
 	fn open_fresh(&self, options: Options) -> Result<gix::Repository> {
@@ -78,7 +90,7 @@ fn open_discovered(repo: &GitRepo, options: Options) -> Result<gix::ThreadSafeRe
 
 /// Load the persisted worktree index straight from disk, reconstructing it from
 /// `HEAD^{tree}` (or an empty index when `HEAD` is unborn) if no index file
-/// exists.
+/// exists. A reftable repository's `HEAD` resolves through the CLI.
 ///
 /// Reads bypass gix's shared, mtime-gated index snapshot. The cached
 /// [`gix`](GitRepo::gix) handle shares one
@@ -98,12 +110,47 @@ pub(crate) fn load_index_or_head(
 ) -> Result<gix::index::File> {
 	match repo.open_index() {
 		Ok(index) => Ok(index),
-		Err(err) if is_missing_index_file(&err) => Ok(repo
-			.index_or_load_from_head_or_empty()
-			.map_err(|err| Error::backend(op, err))?
-			.into_owned()),
+		Err(err) if is_missing_index_file(&err) => {
+			// gitoxide cannot read a reftable `HEAD`: its stub names
+			// `refs/heads/.invalid`.
+			let reftable = repo
+				.config_snapshot()
+				.string("extensions.refStorage")
+				.is_some_and(|value| value.eq_ignore_ascii_case(b"reftable"));
+			if !reftable {
+				return Ok(repo
+					.index_or_load_from_head_or_empty()
+					.map_err(|err| Error::backend(op, err))?
+					.into_owned());
+			}
+			match reftable_head_tree(repo)? {
+				Some(tree) => repo
+					.index_from_tree(&tree)
+					.map_err(|err| Error::backend(op, err)),
+				None => Ok(repo
+					.index_or_empty()
+					.map_err(|err| Error::backend(op, err))?
+					.into_owned_or_cloned()),
+			}
+		},
 		Err(err) => Err(Error::backend(op, err)),
 	}
+}
+
+/// `HEAD^{tree}` of a reftable repository through the CLI; `None` while `HEAD`
+/// is unborn.
+fn reftable_head_tree(repo: &gix::Repository) -> Result<Option<gix::hash::ObjectId>> {
+	let args = ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"].map(str::to_owned);
+	let output = cli::run_sync(repo.git_dir(), &args, cli::COMMAND_TIMEOUT)?;
+	// `--verify --quiet` exits 1 for an unborn `HEAD`; anything else is a real
+	// failure.
+	if output.exit_code == 1 {
+		return Ok(None);
+	}
+	let output = output.into_checked(&args)?;
+	gix::hash::ObjectId::from_hex(output.stdout.trim().as_bytes())
+		.map(Some)
+		.map_err(|err| Error::backend("git rev-parse HEAD^{tree}", err))
 }
 
 fn is_missing_index_file(err: &gix::Error) -> bool {

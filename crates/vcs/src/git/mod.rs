@@ -38,8 +38,9 @@ use crate::{
 pub struct GitRepo {
 	info:           GitRepoInfo,
 	/// Lazily opened gitoxide repository. `None` until an operation needs
-	/// object database, index, or config access. Never populated for reftable
-	/// repositories (operations route through the CLI fallback instead).
+	/// object database, index, or config access. On a reftable repository it
+	/// serves objects and the index only ([`GitRepo::gix_objects`]); refs
+	/// route through the CLI.
 	pub(crate) gix: OnceLock<gix::ThreadSafeRepository>,
 }
 
