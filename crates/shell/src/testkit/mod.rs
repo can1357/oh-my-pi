@@ -21,6 +21,7 @@ mod memfs;
 pub mod program;
 mod rng;
 pub mod run;
+pub mod wait;
 
 pub use crate::testkit::{
 	conformance::store_conformance,

@@ -536,7 +536,7 @@ mod tests {
 			w.write_all(b"x").unwrap();
 			w
 		});
-		let deadline = Instant::now() + Duration::from_secs(10);
+		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
 		while !now(r.as_raw_fd(), READ).unwrap() {
 			assert!(Instant::now() < deadline);
 			thread::park_timeout(Duration::from_millis(100));

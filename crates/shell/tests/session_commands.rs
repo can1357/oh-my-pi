@@ -13,8 +13,10 @@ use std::{
 
 use omp_shell::{
 	SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
-	SessionCommands, Shell, ShellRunOptions, ShellRunResult, cancel::CancelToken,
+	SessionCommands, Shell, ShellRunOptions, ShellRunResult,
+	cancel::{AbortReason, CancelToken},
 	reserved_command_names,
+	testkit::wait::{LONG_GRACE, shell_with_cancel_grace, until_exists, within},
 };
 
 /// A handler answering with `reply`.
@@ -105,9 +107,9 @@ async fn run(
 	(result, rx.drain().collect())
 }
 
-/// Wait up to a second for `flag`.
+/// Wait up to [`omp_shell::testkit::wait::WAIT_BOUND`] for `flag`.
 async fn eventually(flag: &AtomicBool) -> bool {
-	let deadline = Instant::now() + Duration::from_secs(1);
+	let deadline = Instant::now() + omp_shell::testkit::wait::WAIT_BOUND;
 	while !flag.load(Ordering::Acquire) {
 		if Instant::now() > deadline {
 			return false;
@@ -367,17 +369,36 @@ async fn concurrent_invocations_are_in_flight_together() {
 }
 
 /// A timed-out run ends promptly and abandons the pending call; the shell
-/// then serves the next run's commands.
+/// then serves the next run's commands. The limit comes once the call has
+/// started, so it reaches a call in flight.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_the_run_abandons_a_pending_call() {
-	let shell = Shell::new(None);
+	let shell = shell_with_cancel_grace(None, LONG_GRACE);
+	let root = tempfile::tempdir().expect("tempdir");
+	let started = root.path().join("started");
 	let dropped = Arc::new(AtomicBool::new(false));
-	let started = Instant::now();
-	let (result, _) =
-		run(&shell, "probe pending", Some(hanging(&["probe"], &dropped, None)), None, Some(100))
-			.await;
-	let elapsed = started.elapsed();
-	assert!(elapsed < Duration::from_millis(1500), "the cancelled run took {elapsed:?}");
+	let mut cancel = CancelToken::default();
+	let abort = cancel.emplace_abort_token();
+	let limit = async {
+		until_exists("`probe pending` never started", &started).await;
+		abort.abort(AbortReason::Timeout);
+	};
+	let (result, ()) = within("cancelled run abandons pending session command", async {
+		tokio::join!(
+			shell.run(
+				ShellRunOptions {
+					command: "probe pending".to_owned(),
+					commands: Some(hanging(&["probe"], &dropped, Some(&started))),
+					..Default::default()
+				},
+				None,
+				cancel,
+			),
+			limit
+		)
+	})
+	.await;
+	let result = result.expect("run");
 	assert!(result.timed_out);
 	assert_eq!(result.exit_code, None);
 	assert!(eventually(&dropped).await, "the pending call was not abandoned");

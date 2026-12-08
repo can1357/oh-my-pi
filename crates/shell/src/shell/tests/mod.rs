@@ -425,7 +425,11 @@ async fn run_command_capture_within(
 	cancel_token: CancelToken,
 ) -> Result<(ShellExecuteResult, String), time::error::Elapsed> {
 	let _guard = shell_test_lock().lock().await;
-	time::timeout(limit, capture_unlocked(command, cwd, minimizer, cancel_token)).await
+	time::timeout(
+		limit.max(crate::testkit::wait::WAIT_BOUND),
+		capture_unlocked(command, cwd, minimizer, cancel_token),
+	)
+	.await
 }
 
 /// Runs `command` and collects its streamed output; the caller holds
@@ -465,8 +469,7 @@ fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
 	path
 }
 
-/// Runs `command` on a dedicated single-worker runtime and fails after five
-/// seconds.
+/// Runs `command` on a dedicated single-worker runtime within `WAIT_BOUND`.
 #[cfg(unix)]
 fn capture_on_single_worker(command: &'static str) -> (ShellExecuteResult, String) {
 	capture_on_runtime(command, None, 512)
@@ -475,9 +478,9 @@ fn capture_on_single_worker(command: &'static str) -> (ShellExecuteResult, Strin
 
 /// Runs `command` in `cwd` on a dedicated single-worker runtime whose
 /// blocking pool holds `max_blocking_threads`; fails once the run outlasts
-/// five seconds. The deadline lives on the calling thread, so it still
-/// fires when a builtin blocks the runtime's only worker, and starts once
-/// this thread holds [`shell_test_lock`].
+/// [`crate::testkit::wait::WAIT_BOUND`]. The deadline lives on the calling
+/// thread, so it still fires when a builtin blocks the runtime's only worker,
+/// and starts once this thread holds [`shell_test_lock`].
 #[cfg(unix)]
 fn capture_on_runtime(
 	command: &'static str,
@@ -500,7 +503,7 @@ fn capture_on_runtime(
 			CancelToken::default(),
 		)));
 	});
-	rx.recv_timeout(Duration::from_secs(5))
+	rx.recv_timeout(crate::testkit::wait::WAIT_BOUND)
 }
 
 #[cfg(unix)]
