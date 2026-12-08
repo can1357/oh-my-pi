@@ -10,6 +10,8 @@ import { rejectionOf } from "../helpers/rejection";
 import { createFakeRedis, type FakeRedis } from "../helpers/session-dirs-2";
 
 const redisUrl = process.env.OMP_TEST_REDIS_URL || undefined;
+/** A separate server started with `rename-command EVAL ""`, for dispatch-time unknown-command replies. */
+const noEvalRedisUrl = process.env.OMP_TEST_REDIS_NO_EVAL_URL || undefined;
 
 // Keys an older version wrote: many more than one fill batch of `scanCount`.
 const legacy: Record<string, string> = {
@@ -106,13 +108,16 @@ interface OpenOptions {
 	deny?: string;
 	/** Limit the writer's user to the original file, mtime and title keys. */
 	baseKeysOnly?: boolean;
+	/** Use the separate server whose EVAL command has been renamed away. */
+	noEvalUrl?: string;
 }
 
 /** Legacy keys under an isolated prefix, optional operator enablement, a writer and a documented read-only user. */
 async function openRedis(options: OpenOptions = {}) {
 	const id = Bun.randomUUIDv7().replaceAll("-", "").slice(-12);
 	const prefix = `omp-test-${id}:`;
-	const admin = new RedisClient(redisUrl);
+	const endpoint = options.noEvalUrl ?? redisUrl;
+	const admin = new RedisClient(endpoint);
 	const clients = [admin];
 	const users: string[] = [];
 	const baseKeys = [`~${prefix}file:*`, `~${prefix}meta`, `~${prefix}title`];
@@ -120,7 +125,7 @@ async function openRedis(options: OpenOptions = {}) {
 		const user = `omp-test-${id}-${name}`;
 		users.push(user);
 		await admin.send("ACL", ["SETUSER", user, "reset", "on", `>${id}`, ...rules]);
-		const url = new URL(redisUrl ?? "");
+		const url = new URL(endpoint ?? "");
 		url.username = user;
 		url.password = id;
 		const client = new RedisClient(url.href);
@@ -138,7 +143,7 @@ async function openRedis(options: OpenOptions = {}) {
 		const readerRules =
 			major >= 7
 				? [`%R~${prefix}*`, "+@read", "+@connection", "+eval_ro"]
-				: [`~${prefix}*`, "+@read", "+@connection", "+select", "+eval"];
+				: [`~${prefix}*`, "+@read", "+@connection", "+select", ...(options.noEvalUrl ? [] : ["+eval"])];
 		for (const [p, content] of Object.entries(legacy)) {
 			await admin.set(`${prefix}file:${p}`, content);
 			await admin.hset(`${prefix}meta`, p, "1000");
@@ -254,13 +259,13 @@ function pausingOperator(admin: RedisClient, stage: "fill" | "finish") {
  * The refusal docs/session.md gives a writer that read the prefix as filling or enabled and then lost the path
  * index: a NOPERM error that names the prefix and says to restart the writer, with Redis's refusal as its cause.
  */
-function expectRestartRefusal(error: unknown, prefix: string): void {
+function expectRestartRefusal(error: unknown, prefix: string, cause = /^NOPERM /): void {
 	expect(error).toBeInstanceOf(Error);
 	if (!(error instanceof Error)) return;
 	expect(error.message).toMatch(/^NOPERM /);
 	expect(error.message).toContain(prefix);
 	expect(error.message).toMatch(/restart the writer/i);
-	expect(error.cause).toMatchObject({ message: expect.stringMatching(/^NOPERM /) });
+	expect(error.cause).toMatchObject({ message: expect.stringMatching(cause) });
 }
 
 /** Redis's dispatch-time refusal of EVAL itself to `client`'s user, which a no-EVAL writer's scripts get. */
@@ -492,6 +497,48 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(await listed(reader)).toEqual(stored);
 		expect(calls.filter(call => call.command === "SCAN" || call.command === "STRLEN")).toEqual([]);
 		for (const p of Object.keys(stored)) expect(reader.statSync(p).mtimeMs).toBe(storage.statSync(p).mtimeMs);
+	});
+
+	it("a writer denied HGET can fill the index and publish every mutation using its HGETALL grant", async () => {
+		await using s = await openRedis({ deny: "hget" });
+		expect(await rejectionOf(s.writer.send("HGET", [`${s.prefix}meta`, "/s/a/1.jsonl"]))).toMatchObject({
+			message: expect.stringMatching(/^NOPERM .*'hget' command/i),
+		});
+		await RedisSessionStorage.enablePathIndex({ client: s.writer, prefix: s.prefix, scanCount });
+		expect(await s.readerListing()).toMatchObject({ files: expected, perKey: 0 });
+
+		const created = "/s/a/new.jsonl";
+		const content = `${serializeTitleSlot({ title: "Before", source: "auto", updatedAt: "t1" })}body ✓\n`;
+		await s.storage.writeText(created, content);
+		const appended = s.storage.openWriter("/s/b/3.jsonl");
+		await appended.append("more ✓\n");
+		await appended.close();
+		await s.storage.openWriter("/s/c/5.jsonl", { flags: "w" }).close();
+		await s.storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl");
+		await s.storage.unlink("/s/a/1.jsonl");
+		await s.storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+
+		const files = expectedWithout("/s/a/1.jsonl", "/s/a/2.jsonl", "/s/a/2/sub.jsonl", "/s/c/6.jsonl");
+		const appendedContent = `${legacy["/s/b/3.jsonl"]}more ✓\n`;
+		files[created] = { size: Buffer.byteLength(content), content };
+		files["/s/b/3.jsonl"] = { size: Buffer.byteLength(appendedContent), content: appendedContent };
+		files["/s/c/5.jsonl"] = { size: 0, content: "" };
+		files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
+		expect(await s.stored()).toEqual(files);
+		expect(await s.indexed()).toEqual(indexOf(files));
+		expect(await s.readerListing()).toMatchObject({ files, perKey: 0 });
+
+		await s.storage.updateSessionTitle(created, { title: "After", source: "user", updatedAt: "t2" });
+		const fresh = await RedisSessionStorage.create({ client: s.reader, prefix: s.prefix, scanCount });
+		const titled = await fresh.readText(created);
+		expect(JSON.parse(titled.split("\n")[0])).toMatchObject({
+			type: "title",
+			title: "After",
+			source: "user",
+			updatedAt: "t2",
+		});
+		expect(titled.slice(titled.indexOf("\n") + 1)).toBe("body ✓\n");
+		expect(await s.indexed()).toEqual(indexOf(files));
 	});
 
 	for (const acl of [
@@ -898,6 +945,87 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			expect((await s.readerListing()).files).toEqual(expected);
 			await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
 			expect((await s.readerListing()).files).toEqual(expected);
+		});
+	}
+});
+
+describe.skipIf(!noEvalRedisUrl)("RedisSessionStorage with EVAL renamed away", () => {
+	const unknownEval = /^ERR unknown command [`']EVAL[`'],/i;
+
+	it("moves, unlinks and deletes artifacts on an unmarked prefix through native commands", async () => {
+		await using s = await openRedis({ noEvalUrl: noEvalRedisUrl });
+		expect(await rejectionOf(s.writer.send("EVAL", ["return 1", "0"]))).toMatchObject({
+			message: expect.stringMatching(unknownEval),
+		});
+		const writer = tracked(s.writer);
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		await storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl");
+		await storage.unlink("/s/a/1.jsonl");
+		await storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+		expect(writer.calls.filter(call => call.command === "RENAME" || call.command === "DEL")).toEqual([
+			{
+				command: "RENAME",
+				args: [`${s.prefix}file:/s/c/6.jsonl`, `${s.prefix}file:/s/c/moved.jsonl`],
+			},
+			{ command: "DEL", args: [`${s.prefix}file:/s/a/1.jsonl`] },
+			{ command: "DEL", args: [`${s.prefix}file:/s/a/2.jsonl`, `${s.prefix}file:/s/a/2/sub.jsonl`] },
+		]);
+
+		const files = expectedWithout("/s/a/1.jsonl", "/s/a/2.jsonl", "/s/a/2/sub.jsonl", "/s/c/6.jsonl");
+		files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
+		expect(await s.stored()).toEqual(files);
+		expect(await listed(storage)).toEqual(files);
+		expect((await s.readerListing()).files).toEqual(files);
+		expect(Object.keys(await s.admin.hgetall(`${s.prefix}meta`)).sort()).toEqual(Object.keys(files).sort());
+		expect(await s.unexpectedKeys()).toEqual([]);
+	});
+
+	for (const state of ["filling", "done"] as const) {
+		it(`a ${state} marker blocks native mutations until disable and a writer restart`, async () => {
+			await using s = await openRedis({ noEvalUrl: noEvalRedisUrl });
+			const writer = tracked(s.writer);
+			const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+			// The operator cannot use EVAL on this server; seed its index state with native commands.
+			await s.admin.send("ZADD", [`${s.prefix}paths`, ...Object.keys(legacy).flatMap(path => ["0", path])]);
+			for (const [path, file] of Object.entries(expected))
+				await s.admin.hset(`${s.prefix}sizes`, path, String(file.size));
+			await s.admin.set(`${s.prefix}path-index`, `${state}:test`);
+			const before = await s.snapshot();
+			for (const mutate of [
+				() => storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl"),
+				() => storage.unlink("/s/a/1.jsonl"),
+				() => storage.deleteSessionWithArtifacts("/s/a/2.jsonl"),
+			]) {
+				expectRestartRefusal(await rejectionOf(mutate()), s.prefix, unknownEval);
+			}
+			expect(await s.snapshot()).toEqual(before);
+			expect(await listed(storage)).toEqual(expected);
+			expect(writer.calls.filter(call => call.command === "RENAME" || call.command === "DEL")).toEqual([]);
+
+			const openedAfter = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
+			expect(await listed(openedAfter)).toEqual(expected);
+			expectRestartRefusal(await rejectionOf(openedAfter.unlink("/s/a/1.jsonl")), s.prefix, unknownEval);
+			expect(await s.snapshot()).toEqual(before);
+
+			await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+			const disabled = await s.snapshot();
+			const sent = writer.calls.length;
+			expectRestartRefusal(
+				await rejectionOf(storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl")),
+				s.prefix,
+				unknownEval,
+			);
+			expect(writer.calls.slice(sent).map(callName)).toEqual(["OMP_MOVE"]);
+			expect(await s.snapshot()).toEqual(disabled);
+
+			const restarted = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
+			await restarted.rename("/s/c/6.jsonl", "/s/c/moved.jsonl");
+			await restarted.unlink("/s/a/1.jsonl");
+			const files = expectedWithout("/s/a/1.jsonl", "/s/c/6.jsonl");
+			files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
+			expect(await s.stored()).toEqual(files);
+			expect(await listed(restarted)).toEqual(files);
+			expect(await s.unexpectedKeys()).toEqual([]);
 		});
 	}
 });

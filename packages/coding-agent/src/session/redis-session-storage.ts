@@ -102,8 +102,11 @@ end`;
  * a file. Redis 6 has no ACL dry-run API: valid-arity, invalid-syntax probes
  * test HSET/ZADD at their ACTUAL target keys, and confirmed-absent removals
  * test HDEL/ZREM without changing data. No undo permission is assumed.
+ * Effects replication permits writes after Redis 6's nondeterministic HGETALL
+ * fallback, even with lua-replicate-commands=no.
  */
-const INDEX_LUA = `${STATE_LUA}
+const INDEX_LUA = `redis.replicate_commands()
+${STATE_LUA}
 local legacyHashes = {}
 local function hashField(key, field)
 	local rows = legacyHashes[key]
@@ -358,6 +361,11 @@ function commandPermissionRefused(error: unknown, command: string): boolean {
 	).test(toError(error).message);
 }
 
+/** Redis's dispatch-time unknown-command reply, without Lua/script context. */
+function commandMissing(error: unknown, command: "eval" | "eval_ro"): boolean {
+	return new RegExp(`^ERR unknown command [\`']?${command}[\`']?(?:,|$)`, "i").test(toError(error).message);
+}
+
 /**
  * The flag that ends a mutation script's reply table of `length` elements.
  * Any other shape, such as an adapter's own reply, says nothing.
@@ -507,10 +515,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * report that it may not GET the marker, selects the original keys, and only
 	 * while `#indexSeen` is false; while it is true, the write sends nothing more and
 	 * fails with `indexAccessLost`. A move or delete passes `native`, the command older
-	 * builds sent, which Redis refusing `EVAL` itself selects on the same terms, unless a
-	 * marker read that Redis allows finds the prefix filling or done. A user refused
-	 * `EVAL` cannot maintain an index, and the operator precondition forbids enabling
-	 * one it writes. Any other error propagates, so nothing is published twice.
+	 * builds sent, which Redis refusing or not recognizing `EVAL` itself selects on
+	 * the same terms, unless a marker read that Redis allows finds the prefix filling
+	 * or done. Such a writer cannot maintain an index, and the operator precondition
+	 * forbids enabling one it writes. Any other error propagates, so nothing is published twice.
 	 */
 	async #sendMutation(
 		script: string,
@@ -526,7 +534,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		try {
 			reply = await this.#client.send("EVAL", [script, String(keys.length), ...keys, ...args]);
 		} catch (error) {
-			const evalRefused = native !== undefined && commandPermissionRefused(error, "eval");
+			const evalRefused =
+				native !== undefined && (commandPermissionRefused(error, "eval") || commandMissing(error, "eval"));
 			if (!evalRefused && !keyPermissionRefused(error)) throw error;
 			if (this.#indexSeen) throw indexAccessLost(this.#prefix, error);
 			// A refused EVAL, unlike a refused index key, says nothing of the marker, so read it if Redis allows.
@@ -611,7 +620,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		try {
 			result = await this.#readIndex();
 		} catch (error) {
-			if (keyPermissionRefused(error) || commandPermissionRefused(error, "eval")) return null;
+			if (keyPermissionRefused(error) || commandPermissionRefused(error, "eval") || commandMissing(error, "eval"))
+				return null;
 			throw error;
 		}
 		if (result === null || result === false) return null;
@@ -648,7 +658,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			try {
 				return await this.#client.send("EVAL_RO", args);
 			} catch (error) {
-				if (/^ERR unknown command [`']?EVAL_RO\b/i.test(toError(error).message)) this.#evalRoMissing = true;
+				if (commandMissing(error, "eval_ro")) this.#evalRoMissing = true;
 				else if (!commandPermissionRefused(error, "eval_ro")) throw error;
 			}
 		}
