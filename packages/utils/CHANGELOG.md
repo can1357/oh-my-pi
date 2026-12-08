@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `TempDir.create()`/`createSync()` now create relative prefixes under the OS temp dir instead of the current working directory, and the `@` prefix marker is gone; pass an absolute prefix to choose another parent directory.
+
 ### Added
 
 - Added an `onRetry` callback to `fetchWithRetry` that reports the attempt number, HTTP status or error reason, and delay before each retry wait.

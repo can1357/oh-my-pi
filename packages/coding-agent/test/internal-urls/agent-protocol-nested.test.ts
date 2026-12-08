@@ -26,7 +26,7 @@ function registerRoot(dir: TempDir) {
 }
 
 it("agent:// resolves a depth-2 subagent's .md output while its session is live and artifact-manager-adopted", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// A depth-1 subagent's OWN children are written under its own
@@ -61,7 +61,7 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 });
 
 it("agent:// nested child is the dotted host; a slash on the parent is a JSON path, never a hierarchy hop", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// Parent subagent adopts the root ArtifactManager; its own children are
@@ -92,7 +92,7 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 });
 
 it("agent:// path form extracts JSON by key and array index", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir } = registerRoot(dir);
 	await Bun.write(
 		path.join(rootArtifactsDir, "Worker.md"),
@@ -113,7 +113,7 @@ it("agent:// path form extracts JSON by key and array index", async () => {
 });
 
 it("agent:// path extraction prefers the <id>.json sidecar over the markdown body", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir } = registerRoot(dir);
 	// Non-JSON body proves the fallback path could not have produced the answer.
 	await Bun.write(path.join(rootArtifactsDir, "Worker.md"), "schema_violation summary text");
@@ -136,7 +136,7 @@ it("agent:// path extraction prefers the <id>.json sidecar over the markdown bod
 });
 
 it("agent:// marks a published output as the previous run while the agent streams a newer turn", async () => {
-	await using dir = TempDir.createSync("@omp-nested-agent-repro-");
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
 	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 	const published = JSON.stringify({ status: "partial", summary: "run budget ran out" });
 	await Bun.write(path.join(rootArtifactsDir, "Visuals.md"), published);

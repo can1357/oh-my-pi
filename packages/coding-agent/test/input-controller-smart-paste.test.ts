@@ -147,7 +147,7 @@ function createProtectedSession(dir: TempDir) {
 
 describe("InputController protected paste", () => {
 	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
-		using dir = TempDir.createSync("@omp-input-secret-");
+		using dir = TempDir.createSync("omp-input-secret-");
 		await using protectedSession = createProtectedSession(dir);
 		const { settings, session } = protectedSession;
 		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
@@ -199,7 +199,7 @@ describe("InputController protected paste", () => {
 	});
 
 	it("pastes a value marked as not a secret verbatim, asking once per distinct value", async () => {
-		using dir = TempDir.createSync("@omp-input-secret-");
+		using dir = TempDir.createSync("omp-input-secret-");
 		await using protectedSession = createProtectedSession(dir);
 		const { settings, session } = protectedSession;
 		const pasted = "API_KEY=pmovmskb128-public SECRET_KEY=pmovmskb128-public";

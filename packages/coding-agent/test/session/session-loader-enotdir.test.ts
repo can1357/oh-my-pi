@@ -6,7 +6,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 // Windows reports ENOENT (not ENOTDIR) when a path component is a regular file; loadSessionFile must
 // keep the POSIX ENOTDIR rejection so a malformed session path is not masked as a missing session.
 it("rejects a session path with a regular-file component as ENOTDIR", async () => {
-	await using dir = await TempDir.create("@omp-session-enotdir-");
+	await using dir = await TempDir.create("omp-session-enotdir-");
 	const file = path.join(dir.path(), "plain-file.txt");
 	await Bun.write(file, "not a directory");
 	const sessionPath = path.join(file, "sub", "session.jsonl");

@@ -75,7 +75,7 @@ describe("logins an auth broker stores but does not serve", () => {
 		});
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@auth-broker-local-providers-");
+		temp = await TempDir.create("auth-broker-local-providers-");
 		brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
 		handle = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });
 	});

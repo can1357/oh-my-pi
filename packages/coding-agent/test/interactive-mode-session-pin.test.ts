@@ -25,7 +25,7 @@ describe("InteractiveMode session pin indicator", () => {
 	async function pinnedMode(band: boolean) {
 		initTheme();
 		resetSettingsForTest();
-		const dir = TempDir.createSync("@omp-session-pin-");
+		const dir = TempDir.createSync("omp-session-pin-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		if (band) cfgComposerShape.set(settings, "band");

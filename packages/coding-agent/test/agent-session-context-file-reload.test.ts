@@ -13,7 +13,7 @@ const promptText = (session: AgentSession) => session.systemPrompt.join("\n");
 
 /** Edits AGENTS.md, runs `reset`, and expects both the prompt and its attribution to show the new file. */
 async function expectContextReload(reset: (session: AgentSession) => Promise<unknown>): Promise<void> {
-	await using kit = new LeanSessionKit("@pi-context-reload-", { keys: ["openai"] });
+	await using kit = new LeanSessionKit("pi-context-reload-", { keys: ["openai"] });
 	await Bun.write(kit.dir.join("AGENTS.md"), "ORIGINAL_RULES");
 	// `contextFiles` unset so discovery runs against disk.
 	const session = await kit.start({ contextFiles: undefined });
@@ -81,7 +81,7 @@ describe("workspace tree in the system prompt", () => {
 		run: (session: AgentSession, kit: LeanSessionKit) => Promise<void>,
 		options: { persisted?: boolean; workspaceTree?: WorkspaceTree } = {},
 	): Promise<void> {
-		await using kit = new LeanSessionKit("@pi-workspace-tree-", { keys: ["openai"] });
+		await using kit = new LeanSessionKit("pi-workspace-tree-", { keys: ["openai"] });
 		const cwd = kit.dir.join("project");
 		await Bun.write(path.join(cwd, "original_entry.txt"), "x");
 		const session = await kit.start({

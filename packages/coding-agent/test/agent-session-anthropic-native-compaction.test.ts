@@ -121,7 +121,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		drive: (ctx: Ctx) => Promise<void>,
 		relocateForeignReasoning = false,
 	): Promise<MessagesRequest[]> {
-		using tempDir = TempDir.createSync("@pi-anthropic-native-compaction-");
+		using tempDir = TempDir.createSync("pi-anthropic-native-compaction-");
 		const model = getBundledModel("anthropic", "claude-opus-5-5");
 		if (!model) throw new Error("Expected bundled claude-opus-5-5");
 		const requests: MessagesRequest[] = [];

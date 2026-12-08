@@ -43,9 +43,9 @@ afterAll(() => {
 // own project's `secrets.enabled`, whichever session currently holds process-wide effects.
 describe("concurrent ACP sessions", () => {
 	it("redact each session's requests per its own project's secrets.enabled", async () => {
-		using launchDir = TempDir.createSync("@pi-acp-effects-launch-");
-		using projectDir = TempDir.createSync("@pi-acp-effects-project-");
-		using offDir = TempDir.createSync("@pi-acp-effects-off-");
+		using launchDir = TempDir.createSync("pi-acp-effects-launch-");
+		using projectDir = TempDir.createSync("pi-acp-effects-project-");
+		using offDir = TempDir.createSync("pi-acp-effects-off-");
 		await Bun.write(projectDir.join(".omp/config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(offDir.join(".omp/config.yml"), '"secrets.enabled": false\n');
 		// What the provider's credential-redaction pass does to a token in each request it builds.

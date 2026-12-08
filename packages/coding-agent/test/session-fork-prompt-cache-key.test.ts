@@ -80,7 +80,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("creates an agent whose prompt-cache key can differ from provider request lineage", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-sdk-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-sdk-");
 		const options = {
 			providerSessionId: "provider-lineage",
 			providerPromptCacheKey: "cache-affinity",
@@ -93,7 +93,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		await withSession(tempDir, { cwd, sessionManager: manager }, session => {
 			expect(manager.getSessionId()).not.toBe(PARENT_ID);
@@ -108,7 +108,7 @@ describe("provider prompt-cache key session affinity", () => {
 		["system", { customSystemPrompt: "Use a different provider prompt." }],
 		["tools", { toolNames: ["read"] }],
 	])("does not auto-inherit parent prompt-cache affinity when fork startup changes %s", async (_name, extra) => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-fork-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-fork-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		await withSession(tempDir, { ...extra, cwd, sessionManager: manager }, session => {
 			expect(session.agent.promptCacheKey).toBeUndefined();
@@ -116,7 +116,7 @@ describe("provider prompt-cache key session affinity", () => {
 	});
 
 	it("does not pre-pin parent prompt-cache affinity when a scoped model selects the startup route", async () => {
-		using tempDir = TempDir.createSync("@omp-prompt-cache-scoped-model-");
+		using tempDir = TempDir.createSync("omp-prompt-cache-scoped-model-");
 		const { cwd, manager } = await forkFixture(tempDir);
 		const authStorage = await AuthStorage.create(tempDir.join("scoped-auth.db"));
 		authStorage.keys.setRuntime(OPENAI_TEST_MODEL.provider, "test-key");

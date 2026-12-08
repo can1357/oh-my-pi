@@ -46,7 +46,7 @@ async function withTern(
 	session?: (cwd: string) => readonly unknown[],
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
-	await using dir = await TempDir.create("@omp-tern-");
+	await using dir = await TempDir.create("omp-tern-");
 	const socket = dir.join("control.sock");
 	const home = dir.join("home");
 	const agent = dir.join("agent");

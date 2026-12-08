@@ -12,7 +12,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 
 it("/secrets rm #<n> stops protecting only that session-only secret", async () => {
-	using dir = TempDir.createSync("@omp-secrets-rm-");
+	using dir = TempDir.createSync("omp-secrets-rm-");
 	const settings = Settings.isolated({ "secrets.enabled": "auto" });
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected built-in model");

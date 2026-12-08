@@ -13,7 +13,7 @@ let home: string;
 let agentDir: string;
 
 beforeEach(async () => {
-	root = TempDir.createSync("@omp-foreign-config-");
+	root = TempDir.createSync("omp-foreign-config-");
 	home = root.join("home");
 	agentDir = root.join("agent");
 	await fs.mkdir(agentDir, { recursive: true });
