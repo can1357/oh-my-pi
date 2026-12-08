@@ -1,15 +1,17 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Spawn, Subprocess } from "bun";
 import {
 	type EnsureRuntimeInstalledOptions,
 	ensureRuntimeInstalled,
 	installRuntimeModuleResolver,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
+	runAsBun,
 	splitBareSpecifier,
 	writeRuntimeManifest,
 } from "../src/runtime-install";
@@ -19,6 +21,7 @@ const tempDirs: string[] = [];
 const resolverUninstalls: Array<() => void> = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	// Restore the process-wide module resolver first: a leaked patch breaks
 	// `createRequire` relative requires for every later test file (Bun invokes
 	// a JS `_resolveFilename` override with `parent === undefined`).
@@ -211,6 +214,64 @@ describe("writeRuntimeManifest", () => {
 		expect("overrides" in without).toBe(false);
 		const empty = await readManifest({ dependencies: { "kokoro-js": "1.2.1" }, overrides: {} });
 		expect("overrides" in empty).toBe(false);
+	});
+});
+
+describe("runAsBun", () => {
+	function textStream(text: string): ReadableStream<Uint8Array> {
+		return new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (text.length > 0) controller.enqueue(new TextEncoder().encode(text));
+				controller.close();
+			},
+		});
+	}
+
+	test("spawns with windowsHide and ignored stdin so console-less Windows hosts never pop a console window", async () => {
+		let capturedCmd: string[] | undefined;
+		let capturedOptions: Spawn.SpawnOptions<Spawn.Writable, Spawn.Readable, Spawn.Readable> | undefined;
+		vi.spyOn(Bun, "spawn").mockImplementation(((
+			cmd: string[],
+			options?: Spawn.SpawnOptions<Spawn.Writable, Spawn.Readable, Spawn.Readable>,
+		) => {
+			capturedCmd = cmd;
+			capturedOptions = options;
+			return {
+				stdout: textStream("installed\n"),
+				stderr: textStream(""),
+				exited: Promise.resolve(0),
+			} as Subprocess;
+		}) as typeof Bun.spawn);
+
+		const result = await runAsBun(["install", "--cwd", "/runtime", "--production"], {
+			cwd: "/runtime",
+			env: { RUNTIME_TEST_FLAG: "1" },
+		});
+
+		expect(result).toEqual({ exitCode: 0, output: "" });
+		expect(capturedCmd).toEqual([process.execPath, "install", "--cwd", "/runtime", "--production"]);
+		expect(capturedOptions).toMatchObject({
+			cwd: "/runtime",
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			windowsHide: true,
+		});
+		expect(capturedOptions?.env?.BUN_BE_BUN).toBe("1");
+		expect(capturedOptions?.env?.RUNTIME_TEST_FLAG).toBe("1");
+	});
+
+	test("combines stdout and stderr into diagnostics when the child exits non-zero", async () => {
+		vi.spyOn(Bun, "spawn").mockImplementation((() => {
+			return {
+				stdout: textStream("resolving dependencies"),
+				stderr: textStream("registry timeout"),
+				exited: Promise.resolve(1),
+			} as Subprocess;
+		}) as typeof Bun.spawn);
+
+		const result = await runAsBun(["install"]);
+		expect(result).toEqual({ exitCode: 1, output: "resolving dependencies\nregistry timeout" });
 	});
 });
 

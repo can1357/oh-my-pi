@@ -426,11 +426,15 @@ export async function runAsBun(
 ): Promise<BunRunResult> {
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
+	// `windowsHide` avoids flashing a blank console window when invoked from a
+	// console-less Windows host (daemon, IDE/RPC, detached worker).
 	const proc = Bun.spawn([process.execPath, ...args], {
 		cwd: options.cwd,
 		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
+		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
+		windowsHide: true,
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(proc.stdout).text(),
