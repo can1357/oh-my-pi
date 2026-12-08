@@ -11,7 +11,6 @@ import {
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
-import { setRunStatus } from "../../utils/run-status";
 import type { InteractiveModeContext } from "../types";
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
@@ -358,12 +357,12 @@ export class SessionFocusController {
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
-		// still active: program status stays `working`, not idle because nothing streams.
-		if (target.isStreaming || target.runStartedAt !== undefined) {
+		// still active: its working row stays, not idle because nothing streams.
+		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
+		this.ctx.eventController.retargetView(target, runOpen);
+		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
-		} else {
-			setRunStatus({ state: "idle" });
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();

@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed the terminal title's run indicator, OSC 7501 status and OSC 9;4 progress (Tern's busy dot) following the viewed session instead of the program: the main session's runs and auto-compaction now report while a subagent is focused, a subagent counts only for a run of its own you watch, and progress no longer sticks on after the main session finishes or you leave a running subagent
 - Fixed Cursor native edit writes failing when targeting internal URLs such as `local://` ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
 - ACP `session/cancel` now emits terminal `failed` `tool_call_update` notifications for open tool calls so client tool cards settle instead of spinning ([#22194](https://github.com/can1357/oh-my-pi/pull/22194) by [@asuffield](https://github.com/asuffield)).
 - Fixed settled speculative compaction indicators and unfocused subagent `time_spent` meters remaining active after work stopped ([#22204](https://github.com/can1357/oh-my-pi/pull/22204) by [@asuffield](https://github.com/asuffield)).
