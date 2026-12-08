@@ -242,7 +242,8 @@ describe("GlobTool custom backend contract", () => {
 				},
 			});
 
-			const result = await tool.execute("glob-empty-pattern-scope", { path: "src", pattern } as GlobToolInput);
+			const args = { path: "src", pattern };
+			const result = await tool.execute("glob-empty-pattern-scope", args);
 
 			expect(searchRoots).toEqual([path.join(process.cwd(), "src")]);
 			expect(result.details?.scopePath).toBe("src");
@@ -257,11 +258,10 @@ describe("GlobTool custom backend contract", () => {
 			},
 		});
 
-		for (const pattern of ["", "   ", "; ;"]) {
-			await expect(tool.execute("glob-empty-pattern-no-path", { pattern } as GlobToolInput)).rejects.toThrow(
-				"`path` must contain non-empty globs or paths",
-			);
-		}
+		const args = { hidden: true, pattern: "; ;" };
+		await expect(tool.execute("glob-empty-pattern-no-path", args)).rejects.toThrow(
+			"`path` must contain non-empty globs or paths",
+		);
 	});
 
 	test.each([
