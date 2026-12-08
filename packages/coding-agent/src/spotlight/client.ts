@@ -1,3 +1,4 @@
+import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
 import { decodeJwtPayload } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -36,6 +37,30 @@ function accountOf(token: string): string {
 
 function deniedKey(url: string, token: string): string {
 	return `${url}\n${accountOf(token)}`;
+}
+
+/**
+ * What a non-200 answer says: Cloud's `{ error, message }`, else the text of whatever answered in Cloud's place. A
+ * Cloudflare challenge or an HTML page (a firewall block, a proxy's error page) reduces to one line, tagged with its
+ * `cf-ray` so the refusal can be found in Cloudflare's security events.
+ */
+function refusalOf(response: Response, text: string): { code: string | null; message: string } {
+	try {
+		const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+		return {
+			code: typeof parsed.error === "string" ? parsed.error : null,
+			message: typeof parsed.message === "string" ? parsed.message : text.slice(0, 300),
+		};
+	} catch {
+		// Not Cloud's JSON: something in front of it answered.
+	}
+	const headers = response.headers;
+	const message =
+		headers.get("cf-mitigated") === "challenge"
+			? "Cloudflare challenged the request"
+			: (summarizeHtmlErrorBody(text, response.status, headers.get("content-type")) ?? text.slice(0, 300));
+	const ray = headers.get("cf-ray");
+	return { code: null, message: ray ? `${message} (cf-ray ${ray})` : message };
 }
 
 /** Spotlight's `state`: the conversation context sent with the output. */
@@ -241,15 +266,7 @@ export class SpotlightClient {
 		const text = await response.text();
 		const ms = Math.round(performance.now() - started);
 		if (response.status !== 200) {
-			let code: string | null = null;
-			let message = text.slice(0, 300);
-			try {
-				const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-				if (typeof parsed.error === "string") code = parsed.error;
-				if (typeof parsed.message === "string") message = parsed.message;
-			} catch {
-				// A non-JSON body (proxy page) keeps its first characters as the message.
-			}
+			const { code, message } = refusalOf(response, text);
 			this.#pauseAfter(token, response, message, code);
 			throw new SpotlightError(`spotlight HTTP ${response.status}: ${message}`, response.status, code);
 		}
