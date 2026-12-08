@@ -25,3 +25,17 @@ export function generateEphemeralSecretId(existing?: ReadonlySet<string>): strin
 	} while (existing?.has(id));
 	return id;
 }
+
+/**
+ * A session-only ID that neither the session (`active`, which then holds it too) nor the saved store uses,
+ * for a detected secret the user left unnamed.
+ */
+export function allocateEphemeralSecretId(active: Set<string>, saved?: { has(id: string): boolean }): string {
+	let id = generateEphemeralSecretId(active);
+	while (saved?.has(id)) {
+		active.add(id);
+		id = generateEphemeralSecretId(active);
+	}
+	active.add(id);
+	return id;
+}

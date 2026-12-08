@@ -255,6 +255,11 @@ export class LiveCommandController {
 					void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
 				},
 				onToggleMute: () => this.#session?.toggleMute(),
+				onReference: text => {
+					if (this.#session?.addReference(text)) return true;
+					visualizer.warn("Not connected yet: nothing was added to the call");
+					return false;
+				},
 				stopKeys,
 			}),
 		);

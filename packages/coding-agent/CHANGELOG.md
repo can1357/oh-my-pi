@@ -9,6 +9,7 @@
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
 - Auto-charts show tradeoffs such as latency versus throughput with labeled points, logarithmic axes where useful, and notes for missing measurements.
 - Transition tables now draw Sankey charts showing where counts or amounts flow between states.
+- During a `/live` call, paste links, code, or other context into the field under the voice wave; the voice can discuss it and the agent receives the exact text ([#11726](https://github.com/can1357/oh-my-pi/issues/11726)).
 
 ### Changed
 

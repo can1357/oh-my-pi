@@ -1,5 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { SessionMessageEntry } from "../../../../src/session/session-entries";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
@@ -66,10 +67,16 @@ test("a session thousands of entries deep opens on its newest entry", () => {
 });
 
 test("the key help wraps instead of cutting off the keys past the panel width", () => {
-	const { roots, leaf } = build();
-	const screen = withPainted(tree(roots, leaf), paint => paint(80)).join("\n");
-	expect(screen).toContain("Ctrl+O: filter.");
-	expect(screen).toContain("Type to search");
+	// Linux spells modifiers out (`Ctrl+O`); macOS would draw `⌃O`.
+	setKeyHintPlatform("linux");
+	try {
+		const { roots, leaf } = build();
+		const screen = withPainted(tree(roots, leaf), paint => paint(80)).join("\n");
+		expect(screen).toContain("Ctrl+O: filter.");
+		expect(screen).toContain("Type to search");
+	} finally {
+		setKeyHintPlatform(undefined);
+	}
 });
 
 pickerSuite({

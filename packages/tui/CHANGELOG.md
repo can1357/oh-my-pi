@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Single-line input fields stay responsive with very long text, such as a large paste, instead of slowing down on every redraw.
 
 ## [19.4.8] - 2026-12-07
 
