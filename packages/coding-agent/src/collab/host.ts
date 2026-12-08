@@ -81,6 +81,11 @@ const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	model_changed: true,
 	advisor_cost_changed: true,
 	auto_compaction_end: true,
+	auto_compaction_start: true,
+	manual_compaction_end: true,
+	manual_compaction_start: true,
+	auto_retry_start: true,
+	auto_retry_end: true,
 };
 
 const STATE_DEBOUNCE_MS = 100;
@@ -303,6 +308,8 @@ export class CollabHost {
 	#pendingUi = new Map<number, PendingCollabUiRequest>();
 	#lastStateJson = "";
 	#stateDebounce: Timer | null = null;
+	#awaitingCompactionEnd = false;
+	#awaitingRetryEnd = false;
 	/** Shed peers whose resync notice the queue refused, retried until one is admitted. */
 	#unnotified = new Set<number>();
 	#resyncRetry: Timer | null = null;
@@ -734,6 +741,8 @@ export class CollabHost {
 		this.#registryUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
+		this.#awaitingCompactionEnd = false;
+		this.#awaitingRetryEnd = false;
 		this.#unnotified.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
@@ -1408,6 +1417,8 @@ export class CollabHost {
 		return {
 			isStreaming: session.isStreaming,
 			isAborting: session.isAborting,
+			isCompacting: session.isCompacting,
+			isRetrying: session.isRetrying,
 			queuedMessageCount: session.queuedMessageCount,
 			sessionName: session.sessionName,
 			cwd: this.#ctx.sessionManager.getCwd(),
@@ -1425,6 +1436,12 @@ export class CollabHost {
 
 	#onEventForState(event: AgentSessionEvent): void {
 		if (!STATE_TRIGGER_EVENTS[event.type]) return;
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			this.#awaitingCompactionEnd = false;
+		} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+			this.#awaitingCompactionEnd = true;
+		} else if (event.type === "auto_retry_start") this.#awaitingRetryEnd = false;
+		else if (event.type === "auto_retry_end") this.#awaitingRetryEnd = true;
 		this.#scheduleStateBroadcast();
 		if (event.type === "agent_start" && !this.#streamingInterval) {
 			this.#streamingInterval = setInterval(() => this.#scheduleStateBroadcast(), STREAMING_STATE_INTERVAL_MS);
@@ -1602,11 +1619,20 @@ export class CollabHost {
 		this.#stateDebounce = setTimeout(() => {
 			this.#stateDebounce = null;
 			const state = this.#buildState();
+			if (!state.isCompacting) this.#awaitingCompactionEnd = false;
+			if (!state.isRetrying) this.#awaitingRetryEnd = false;
 			const json = JSON.stringify(state);
-			if (json === this.#lastStateJson) return;
-			// A dropped `state` is retried and never becomes the dedupe baseline.
-			if (this.#broadcast({ t: "state", state }, true)) this.#lastStateJson = json;
-			else this.#scheduleStateBroadcast();
+			if (json !== this.#lastStateJson) {
+				// A dropped `state` is retried and never becomes the dedupe baseline.
+				if (this.#broadcast({ t: "state", state }, true)) this.#lastStateJson = json;
+				else {
+					this.#scheduleStateBroadcast();
+					return;
+				}
+			}
+			if ((this.#awaitingCompactionEnd && state.isCompacting) || (this.#awaitingRetryEnd && state.isRetrying)) {
+				this.#scheduleStateBroadcast();
+			}
 		}, STATE_DEBOUNCE_MS);
 	}
 

@@ -53,7 +53,7 @@ async function quietHost() {
 		Object.assign(fixture.ctx.session, { isStreaming: streaming });
 		fixture.emit({ type: streaming ? "agent_start" : "agent_end" } as AgentSessionEvent);
 	};
-	return { ...fixture, socket, sent, hello, setStreaming };
+	return { ...fixture, socket, send, sent, hello, setStreaming };
 }
 
 const note = (id: string) => ({
@@ -102,5 +102,32 @@ describe("collab host with no joined guest", () => {
 		h.setStreaming(true);
 		vi.advanceTimersByTime(500);
 		expect(states()).toBe(2);
+	});
+});
+
+describe("collab host compaction state broadcast", () => {
+	it("re-arms state broadcast when auto_compaction_end fires before session.isCompacting clears", async () => {
+		const h = await quietHost();
+		vi.useFakeTimers();
+		h.hello(1);
+
+		const sentStates = () =>
+			h.send.mock.calls
+				.map(([frame]) => (typeof frame === "string" ? JSON.parse(frame) : frame))
+				.filter((frame): frame is Extract<CollabFrame, { t: "state" }> => frame.t === "state");
+		Object.assign(h.ctx.session, { isCompacting: true });
+		h.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" } as AgentSessionEvent);
+		vi.advanceTimersByTime(150);
+		expect(sentStates().at(-1)?.state.isCompacting).toBe(true);
+
+		// auto_compaction_end fires while isCompacting is still true (e.g. a slow hook >100 ms).
+		h.emit({ type: "auto_compaction_end", aborted: false, willRetry: false } as AgentSessionEvent);
+		vi.advanceTimersByTime(150);
+		expect(sentStates().at(-1)?.state.isCompacting).toBe(true);
+
+		// Once the finally block clears isCompacting, the re-armed debounce emits isCompacting: false.
+		Object.assign(h.ctx.session, { isCompacting: false });
+		vi.advanceTimersByTime(150);
+		expect(sentStates().at(-1)?.state.isCompacting).toBe(false);
 	});
 });

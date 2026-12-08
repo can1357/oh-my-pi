@@ -145,6 +145,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 			dispatchSessionEvent: resolved,
 			dispatchMainEvent: resolved,
 			reconcileMainRun: noop,
+			resetMainRun: noop,
 			handleEvent: resolved,
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: noop,
