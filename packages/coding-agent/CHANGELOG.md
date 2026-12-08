@@ -308,6 +308,10 @@
 
 - `/` command autocomplete ranks commands by frecency: recent uses count more than old ones, so commands you have stopped using drift down
 
+### Changed
+
+- Bash results note when an allowed `.envrc` failed to load or timed out, so the model knows the command ran without the direnv environment, `pty` commands included; a blocked `.envrc` stays silent ([#19110](https://github.com/can1357/oh-my-pi/issues/19110), [#21220](https://github.com/can1357/oh-my-pi/pull/21220) by [@dev-dami](https://github.com/dev-dami))
+
 ### Fixed
 
 - Fixed the browser's in-page dialog watcher renewing the page's user activation twice a second during runs, which let pages open popups and pass other activation checks no one made

@@ -360,7 +360,7 @@ describe("executeBash", () => {
 	] as const)("passes the direnv-load budget for command timeout %p", async (timeout, expected) => {
 		const budget = cfgBashDirenvLoadTimeoutMs.get(await Settings.init());
 		expect(budget).toBeGreaterThan(5);
-		const spy = vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue(null);
+		const spy = vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "skipped" });
 		await run("true", { timeout });
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(spy.mock.calls[0][1]?.timeoutMs).toBe(expected === "budget" ? budget : expected);
@@ -372,7 +372,7 @@ describe("executeBash", () => {
 		[0, 30_000],
 		[undefined, 30_000],
 	])("applyDirenvPreflight clamps the load for callerTimeoutMs %p", async (callerTimeoutMs, expected) => {
-		const spy = vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue(null);
+		const spy = vi.spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "skipped" });
 		await applyDirenvPreflight("true", tempDir, { direnvSetting: "auto", timeoutMs: 30_000, callerTimeoutMs });
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(spy.mock.calls[0][1]?.timeoutMs).toBe(expected);

@@ -214,7 +214,17 @@ export const stateDefs = {
 			"ShellForkOutcome",
 			"Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.",
 		),
+		"direnvFailure?": doc(
+			"DirenvLoadFailure",
+			"The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment.",
+		),
 	},
+	DirenvLoadFailed: { type: "'failed'", envrc: "string" },
+	DirenvLoadTimeout: { type: "'timeout'", envrc: "string", timeoutMs: "number" },
+	DirenvLoadFailure: doc(
+		"DirenvLoadFailed | DirenvLoadTimeout",
+		"Why an allowed `.envrc` did not load, discriminated by `type`.",
+	),
 	ShellForkOutcome: {
 		carried: doc(
 			"boolean",

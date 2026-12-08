@@ -2673,6 +2673,8 @@ type BashResult struct {
 	Trace map[string]json.RawMessage `json:"trace,omitempty"`
 	// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
 	Fork *ShellForkOutcome `json:"fork,omitempty"`
+	// The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment.
+	DirenvFailure *DirenvLoadFailure `json:"direnvFailure,omitempty"`
 }
 
 func (v *BashResult) UnmarshalJSON(data []byte) error {
@@ -2709,10 +2711,106 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("images", &out.Images)
 	d.optional("trace", &out.Trace)
 	d.optional("fork", &out.Fork)
+	d.optional("direnvFailure", &out.DirenvFailure)
 	if d.err != nil {
 		return d.err
 	}
 	*v = out
+	return nil
+}
+
+type DirenvLoadFailed struct {
+	Envrc string `json:"envrc"`
+}
+
+func (v *DirenvLoadFailed) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DirenvLoadFailed", v.decodeFrom)
+}
+
+func (v *DirenvLoadFailed) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DirenvLoadFailed
+	d := fieldDecoder{raw: raw, owner: "DirenvLoadFailed"}
+	d.constant("type", "failed")
+	d.required("envrc", &out.Envrc)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DirenvLoadFailed) MarshalJSON() ([]byte, error) {
+	type plain DirenvLoadFailed
+	return encodeObject(plain(v), `"type":"failed"`, nil)
+}
+
+type DirenvLoadTimeout struct {
+	Envrc     string  `json:"envrc"`
+	TimeoutMs float64 `json:"timeoutMs"`
+}
+
+func (v *DirenvLoadTimeout) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DirenvLoadTimeout", v.decodeFrom)
+}
+
+func (v *DirenvLoadTimeout) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DirenvLoadTimeout
+	d := fieldDecoder{raw: raw, owner: "DirenvLoadTimeout"}
+	d.constant("type", "timeout")
+	d.required("envrc", &out.Envrc)
+	d.required("timeoutMs", &out.TimeoutMs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DirenvLoadTimeout) MarshalJSON() ([]byte, error) {
+	type plain DirenvLoadTimeout
+	return encodeObject(plain(v), `"type":"timeout"`, nil)
+}
+
+// Why an allowed `.envrc` did not load, discriminated by `type`.
+type DirenvLoadFailure struct {
+	// Value holds one variant, chosen by "type" on decode.
+	Value DirenvLoadFailureVariant
+}
+
+// DirenvLoadFailureVariant is implemented by the types DirenvLoadFailure can hold.
+type DirenvLoadFailureVariant interface {
+	isDirenvLoadFailure()
+}
+
+func (DirenvLoadFailed) isDirenvLoadFailure()  {}
+func (DirenvLoadTimeout) isDirenvLoadFailure() {}
+
+func (v DirenvLoadFailure) MarshalJSON() ([]byte, error) {
+	return encodeVariant("DirenvLoadFailure", v.Value)
+}
+
+func (v *DirenvLoadFailure) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DirenvLoadFailure", v.decodeFrom)
+}
+
+func (v *DirenvLoadFailure) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "DirenvLoadFailure", "type")
+	if err != nil {
+		return err
+	}
+	var value DirenvLoadFailureVariant
+	switch tag {
+	case "failed":
+		value, err = decodeVariant[DirenvLoadFailed](raw)
+	case "timeout":
+		value, err = decodeVariant[DirenvLoadTimeout](raw)
+	default:
+		return unknownValue("DirenvLoadFailure.type", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
 	return nil
 }
 
