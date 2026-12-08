@@ -283,7 +283,7 @@ export function buildInteractionsRequest(
 		: undefined;
 	const toolChoice = tools ? mapToolChoice(options.toolChoice) : undefined;
 	return {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		store: false,
 		stream: true,
 		...(systemPrompts.length > 0 ? { system_instruction: systemPrompts.join("\n\n") } : {}),

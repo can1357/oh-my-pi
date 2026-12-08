@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names the key to add (and `--model` at launch), instead of falling back to the default model ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
