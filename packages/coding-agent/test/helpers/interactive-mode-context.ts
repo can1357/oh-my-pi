@@ -139,6 +139,7 @@ export function createSessionStub(
 		isCompacting: false,
 		isAborting: false,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		hasPostPromptWork: false,
 		queuedMessageCount: 0,
 		isTtsrAbortPending: false,

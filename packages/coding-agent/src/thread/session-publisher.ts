@@ -532,6 +532,7 @@ export class SessionPublisher {
 			contextUsageRevision: session.contextUsageRevision,
 			contextUsage: toWireData(session.getContextUsage()),
 			isRetrying: session.isRetrying,
+			isRetryRequestInFlight: session.isRetryRequestInFlight,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
 			hasInterruptibleInput: session.hasInterruptibleInput,

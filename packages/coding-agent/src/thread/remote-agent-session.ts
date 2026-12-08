@@ -216,6 +216,7 @@ function emptyViewState(): SessionViewState {
 		contextUsageRevision: 0,
 		contextUsage: undefined,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
 		hasInterruptibleInput: false,
@@ -516,6 +517,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
+	}
+
+	get isRetryRequestInFlight(): boolean {
+		return this.#view.isRetryRequestInFlight;
 	}
 
 	get retryAttempt(): number {

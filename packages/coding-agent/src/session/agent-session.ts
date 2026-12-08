@@ -15247,7 +15247,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * retry is that turn: stop it too, so one cancel ends both.
 	 */
 	abortRetry(): void {
-		const retriedRequestInFlight = this.#recovery.isRetrying && this.agent.state.isStreaming;
+		const retriedRequestInFlight = this.isRetryRequestInFlight;
 		this.#recovery.abortRetry();
 		if (retriedRequestInFlight) void this.abort({ reason: USER_INTERRUPT_LABEL });
 	}
@@ -15255,6 +15255,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether auto-retry is currently in progress. */
 	get isRetrying(): boolean {
 		return this.#recovery.isRetrying;
+	}
+
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	get isRetryRequestInFlight(): boolean {
+		return this.#recovery.isRetrying && this.agent.state.isStreaming;
 	}
 
 	/** Whether auto-retry is enabled. */
