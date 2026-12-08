@@ -19,7 +19,7 @@ const PROXY = {
 const CAPTURE_MARKER = "Automated capture turn";
 
 it("runs the primary's snapcompact transform on the auto-learn capture request", async () => {
-	await using kit = new LeanSessionKit("@pi-autolearn-capture-context-", {
+	await using kit = new LeanSessionKit("pi-autolearn-capture-context-", {
 		registry: (authStorage, modelsPath) => {
 			// The registry reads its config as it is built, before any await could write it.
 			fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { "capture-proxy": PROXY } }));

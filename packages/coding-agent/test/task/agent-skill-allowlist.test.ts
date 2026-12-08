@@ -18,7 +18,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { mockDiscovery, quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
-const workspace = useMockWorkspace("@omp-agent-skill-allowlist-", "test/agent-skill-allowlist");
+const workspace = useMockWorkspace("omp-agent-skill-allowlist-", "test/agent-skill-allowlist");
 
 /** The parent session's skills, in its listing order. */
 const SKILL_NAMES = ["alpha", "beta", "review-code", "review-docs"];

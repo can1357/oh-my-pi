@@ -22,6 +22,7 @@ import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { scopeMCPManager } from "@oh-my-pi/pi-coding-agent/mcp/server-scope";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -566,6 +567,86 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		expect(result.exitCode).toBe(0);
 		expect(forwarded?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
+	}, 20_000);
+});
+
+describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
+	const FIXTURE_PATH = path.join(import.meta.dir, "..", "fixtures", "many-tools-mcp.ts");
+	const fixtureConfig = (): MCPStdioServerConfig => ({
+		type: "stdio",
+		command: process.execPath,
+		args: [FIXTURE_PATH],
+	});
+	const toolOf = (server: string) => `mcp__${server}_${manyToolName(0)}`;
+	/** A child that accepts the follower's MCP rebinds a late server announcement may trigger. */
+	const child = () =>
+		fakeSession({
+			onPrompt: fake => fake.emit(yieldEnd()),
+			extra: { refreshMCPTools: async () => {}, addDisposer: () => {} },
+		});
+	let workDir: string;
+	let manager: MCPManager;
+
+	beforeEach(async () => {
+		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-mcp-scope-"));
+		manager = new MCPManager(workDir);
+		await manager.connectServers({ alpha: fixtureConfig(), bravo: fixtureConfig() }, {});
+		expect(await manager.waitForStartup(0)).toEqual({ connected: ["alpha", "bravo"], pending: [], failed: [] });
+	});
+
+	afterEach(async () => {
+		await manager.disconnectAll();
+		removeSyncWithRetries(workDir);
+	});
+
+	it("gives the child only its declared servers' tools", async () => {
+		const { result, forwarded } = await spawnWith(
+			{ mcpManager: manager, agent: { ...taskAgent, mcp: ["bravo"] } },
+			child(),
+		);
+
+		expect(result.exitCode).toBe(0);
+		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		expect(names).toContain(toolOf("bravo"));
+		expect(names.some(name => name.startsWith("mcp__alpha_"))).toBe(false);
+	}, 20_000);
+
+	it("gives a child declaring `mcp: none` no MCP at all", async () => {
+		const { result, forwarded } = await spawnWith({ mcpManager: manager, agent: { ...taskAgent, mcp: [] } }, child());
+
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.mcpTools).toBeUndefined();
+		expect(forwarded?.enableMCP).toBe(false);
+	}, 20_000);
+
+	it("lets `task.agentMcp` replace the frontmatter declaration either way", async () => {
+		const settings = Settings.isolated({ "task.agentMcp": { task: "*", other: "none" } });
+		const widened = await spawnWith({ mcpManager: manager, settings, agent: { ...taskAgent, mcp: [] } }, child());
+		const names = widened.forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		expect(names).toEqual(expect.arrayContaining([toolOf("alpha"), toolOf("bravo")]));
+
+		const narrowed = await spawnWith(
+			{ mcpManager: manager, settings, agent: { ...taskAgent, name: "other" } },
+			child(),
+		);
+		expect(narrowed.forwarded?.enableMCP).toBe(false);
+	}, 20_000);
+
+	it("rejects a malformed `task.agentMcp` entry at load instead of guessing", () => {
+		expect(() => Settings.isolated({ "task.agentMcp": { scout: 42 } })).toThrow("Invalid task.agentMcp.scout");
+	});
+
+	it("never lets a nested child see a server its spawner could not", async () => {
+		const { result, forwarded } = await spawnWith(
+			{ mcpManager: scopeMCPManager(manager, ["alpha"]), agent: { ...taskAgent, mcp: ["alpha", "bravo"] } },
+			child(),
+		);
+
+		expect(result.exitCode).toBe(0);
+		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		expect(names).toContain(toolOf("alpha"));
+		expect(names.some(name => name.startsWith("mcp__bravo_"))).toBe(false);
+		expect(forwarded?.mcpServers).toEqual(["alpha"]);
 	}, 20_000);
 });
 

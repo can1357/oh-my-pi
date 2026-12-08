@@ -247,7 +247,7 @@ export async function runTrial(
 	config: TrialConfig,
 	shared: SharedInfra,
 ): Promise<ScopeRun> {
-	await using workspace = await TempDir.create("@metaharness-scope-");
+	await using workspace = await TempDir.create("metaharness-scope-");
 	const root = workspace.path();
 	await fs.cp(task.repoDir, root, { recursive: true });
 	const before = await snapshot(root);

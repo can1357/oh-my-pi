@@ -747,6 +747,41 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob("orphan-1")?.resultText).toBe("orphan result");
 	});
 
+	test("transferJobs re-owns running jobs: the new owner gets the result and the old owner's reap spares them", async () => {
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({});
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(`Main:${jobId}`);
+		});
+		manager.registerDeliverySink("Sub", jobId => {
+			delivered.push(`Sub:${jobId}`);
+		});
+		const release = Promise.withResolvers<void>();
+		const build = manager.register(
+			"bash",
+			"build",
+			async () => {
+				await release.promise;
+				return "built";
+			},
+			{ id: "build", ownerId: "Sub" },
+		);
+		const done = manager.register("bash", "done", async () => "done", { id: "done", ownerId: "Sub" });
+		await manager.getJob(done)?.promise;
+
+		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
+		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
+		expect(reap.settled).toBe(true);
+		expect(manager.getJob(build)?.status).toBe("running");
+		expect(manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id)).toEqual([build]);
+
+		release.resolve();
+		await manager.waitForAll();
+		expect(await manager.drainDeliveries({ timeoutMs: 500 })).toBe(true);
+		expect(delivered).toContain("Main:build");
+		expect(delivered).not.toContain("Sub:build");
+	});
+
 	test("delivers a completion that settled while a wait watched it but returned something else", async () => {
 		const delivered: string[] = [];
 		const manager = new AsyncJobManager({});

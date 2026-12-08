@@ -201,6 +201,7 @@ import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
+import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
@@ -211,6 +212,7 @@ import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
+import { IrcBus } from "./irc/bus";
 import {
 	type AgentKind,
 	type AgentRef,
@@ -405,7 +407,7 @@ import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
-import { EventBus } from "./utils/event-bus";
+import { EventBus, emitSubagentFrame } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
@@ -439,7 +441,6 @@ import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings"
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
 	cfgDefaultThinkingLevel,
-	cfgEncourageEdits,
 	cfgExternalThinking,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
@@ -956,6 +957,12 @@ export interface CreateAgentSessionOptions {
 	/** Existing MCP manager to reuse when MCP is enabled (skips discovery, propagates to toolSession). */
 	mcpManager?: MCPManagerApi;
 	/**
+	 * MCP servers this session sees (agent `mcp:` narrowed by its spawners): tools, instructions,
+	 * resources and the manager its own spawns inherit. Absent = every server; empty = none. A
+	 * scoped session never runs its own discovery: it only reuses {@link mcpManager}.
+	 */
+	mcpServers?: readonly string[];
+	/**
 	 * MCP tools minted from a parent's shared manager (subagent proxies). They
 	 * register as manager-owned MCP tools — active from the start and replaced
 	 * wholesale by `refreshMCPTools` — so a parent `/mcp reload` can both add
@@ -1048,14 +1055,15 @@ export interface CreateAgentSessionOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/**
 	 * Writes the specs of the root session's live job widgets. Defaults to the
-	 * `widget` model role; tests inject a fake. Ignored for child sessions,
-	 * which share their root's widgets.
+	 * `widget` model role when `hasUI` is true or `async.widgets` is set
+	 * explicitly, else none (fallback views only); tests inject a fake. Ignored
+	 * for child sessions, which share their root's widgets.
 	 */
 	jobWidgetAuthor?: JobWidgetAuthor;
 	/**
 	 * Writes the captions of the root session's long command jobs. Defaults
-	 * to the `widget` model role; ignored for child sessions, like
-	 * {@link jobWidgetAuthor}.
+	 * to the `widget` model role under the same rule as {@link jobWidgetAuthor},
+	 * else none; ignored for child sessions, like it.
 	 */
 	jobCaptionWriter?: JobCaptionWriter;
 	/**
@@ -1136,10 +1144,21 @@ export interface CreateAgentSessionOptions {
 	 */
 	tuiTranscript?: boolean;
 	/**
+	 * A one-shot print run (`-p`, `--mode json`) whose reply is read as plain text: the system prompt
+	 * drops reader-facing chrome (LaTeX/color formatting, personality). RPC and ACP clients keep it.
+	 * Default: false.
+	 */
+	printMode?: boolean;
+	/**
 	 * Name the unnamed session from the operator's messages once each reply begins
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (RPC and ACP clients), so a todo replan may name an untitled
+	 * session. `autoTitle` implies it; ignored for subagents. Default: false.
+	 */
+	showsTitle?: boolean;
 	/**
 	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
@@ -2759,14 +2778,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined;
 			},
 		};
+		// Unset, only a UI renders job widgets and captions, so headless sessions
+		// keep the local fallback views and send no `widget`-role requests. An
+		// explicit `async.widgets` decides everywhere, letting a protocol client
+		// that renders `details.jobs[].widget` opt back in.
+		const modelWidgets = cfgAsyncWidgets.isConfigured(settings)
+			? cfgAsyncWidgets.get(settings)
+			: options.hasUI === true;
 		asyncJobManager.widgets = new JobWidgets({
 			enabled: () => cfgAsyncWidgets.get(settings),
 			author:
 				options.jobWidgetAuthor ??
-				createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") }),
+				(modelWidgets
+					? createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") })
+					: undefined),
 			captioner:
 				options.jobCaptionWriter ??
-				createModelJobCaptionWriter({ ...cheapModelOptions, onUsage: usagePurpose("job-caption") }),
+				(modelWidgets
+					? createModelJobCaptionWriter({ ...cheapModelOptions, onUsage: usagePurpose("job-caption") })
+					: undefined),
 		});
 	}
 	const scopedAsyncJobManager = asyncJobManager ?? options.asyncJobManager;
@@ -3163,7 +3193,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 
 		// Restricted sessions cannot inherit or discover MCP capabilities.
-		const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+		const mcpServers = options.mcpServers;
+		const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
@@ -3178,13 +3209,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let mcpManager: MCPManagerApi | undefined = enableMCP ? options.mcpManager : undefined;
 		// A subagent worker thread never connects MCP servers itself: it reuses the main thread's manager.
 		if (enableMCP && !mcpManager && !isMainThread()) mcpManager = MCPManager.instance();
+		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, mcpServers);
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
+		toolSession.mcpServers = mcpServers;
 		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
-		const deferMCPDiscoveryForUI = enableMCP && !mcpManager && options.hasUI === true;
+		const ownsMCPDiscovery = enableMCP && !mcpManager && mcpServers === undefined;
+		const deferMCPDiscoveryForUI = ownsMCPDiscovery && options.hasUI === true;
 		const initialMcpManagerTools: CustomTool[] = [];
 		let startDeferredMCPDiscovery: ((liveSession: AgentSession) => Promise<void>) | undefined;
 		let startupMcpSuperseded = false;
@@ -3209,7 +3243,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionRoots: buildSessionExtensionRoots(),
 			allowedServers: cfgMcpAllowedServers.get(settings),
 		};
-		if (enableMCP && !mcpManager && isMainThread()) {
+		if (ownsMCPDiscovery && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
 				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
 				ownedMcpManager = deferredMCPManager;
@@ -4147,6 +4181,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			{
 				getSnapshot: () => (hasSession ? session.getAsyncJobSnapshot() : null),
 				cancel: id => hasSession && session.cancelAsyncJob(id),
+				manager: scopedAsyncJobManager,
+				agents: toolSession.agentOutputManager && {
+					registry: agentRegistry,
+					bus: () => IrcBus.global(),
+					// A custom registry is not the one the global lifecycle releases.
+					lifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+					outputManager: toolSession.agentOutputManager,
+					emitFrame: (channel, payload) => emitSubagentFrame(eventBus, subagentEventBus, channel, payload),
+				},
 			},
 			Object.freeze({
 				kind: isSubagentSession ? "sub" : "main",
@@ -4903,15 +4946,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				model: getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
-				personality: agentKind === "sub" ? "none" : cfgPersonality.get(settings),
+				personality: agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(settings),
+				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
+				mcpUriAccess: options.mcpServers?.length !== 0,
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),
 				autoGraph: tuiTranscript && cfgTuiAutoGraph.get(settings) !== "off",
 				reactions: agentKind === "main" && options.hasUI === true && cfgTuiReactions.get(settings),
-				encourageEdits: cfgEncourageEdits.get(settings),
 				activeRepoContext,
 			});
 
@@ -5482,8 +5526,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
+				// The transcript's connection line follows the request from here to its reply's message_end.
+				const request = session.requests.begin(streamModel);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					...request.instrument(merged),
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
@@ -5977,6 +6024,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorMcpResources: cursorMcpResources,
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
+			showsTitle: options.showsTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
 		session.captureInitialToolSignature();

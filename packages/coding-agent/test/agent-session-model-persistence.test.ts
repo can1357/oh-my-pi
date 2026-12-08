@@ -54,7 +54,7 @@ describe("AgentSession model persistence", () => {
 	let sharedModelRegistry: ModelRegistry;
 
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-model-persistence-shared-");
+		sharedDir = TempDir.createSync("pi-model-persistence-shared-");
 		sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 		for (const provider of ["anthropic", "zai", "openrouter", "amazon-bedrock"])
 			sharedAuthStorage.keys.setRuntime(provider, "test-key");
@@ -65,7 +65,7 @@ describe("AgentSession model persistence", () => {
 		sharedDir.removeSync();
 	});
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-model-persistence-");
+		tempDir = TempDir.createSync("pi-model-persistence-");
 	});
 	afterEach(async () => {
 		await session?.dispose();
