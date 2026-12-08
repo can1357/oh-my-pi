@@ -5139,6 +5139,8 @@ export interface ShellRunResult {
    * otherwise.
    */
   jobs: Array<ShellJobInfo>
+  /** Worktree paths created by `git worktree add` during the command. */
+  createdWorktrees?: Array<string>
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

@@ -130,7 +130,7 @@ impl GitLayers {
 		}
 	}
 
-	/// Whether any layer is on (otherwise `git` is the plain binary).
+	/// Whether any layer is on.
 	pub const fn any(self) -> bool {
 		self.smart_worktree || self.guard
 	}
@@ -179,89 +179,30 @@ impl AddRequest {
 			return None;
 		}
 
-		let mut create_branch = None;
-		let mut reset_branch = None;
-		let (mut checkout, mut lock, mut orphan) = (true, false, false);
-		let mut reason = None;
-		let mut operands = Vec::new();
-		while let Some(arg) = args.next() {
-			if arg == "--" || arg == "--end-of-options" {
-				operands.extend(args.by_ref().cloned());
-			} else if let Some(long) = arg.strip_prefix("--") {
-				let (name, inline) = match long.split_once('=') {
-					Some((name, value)) => (name, Some(value)),
-					None => (long, None),
-				};
-				let (option, negated) = long_option(&LONG_OPTIONS, name)?;
-				if option == "reason" && !negated {
-					reason = Some(match inline {
-						Some(value) => value.to_owned(),
-						None => args.next()?.clone(),
-					});
-					continue;
-				}
-				if inline.is_some() {
-					return None;
-				}
-				match option {
-					// Force only matters for targets already in use, which git
-					// handles.
-					"force" => {},
-					"orphan" => orphan = !negated,
-					"detach" => request.detach = !negated,
-					"checkout" => checkout = !negated,
-					"lock" => lock = !negated,
-					"reason" => reason = None,
-					"quiet" => request.quiet = !negated,
-					"track" => request.track = Some(!negated),
-					"guess-remote" => request.guess_remote = Some(!negated),
-					"relative-paths" => request.relative_paths = Some(!negated),
-					_ => unreachable!("LONG_OPTIONS entry without a handler"),
-				}
-			} else if let Some(shorts) = arg.strip_prefix('-').filter(|shorts| !shorts.is_empty()) {
-				for (at, flag) in shorts.char_indices() {
-					match flag {
-						'f' => {},
-						'd' => request.detach = true,
-						'q' => request.quiet = true,
-						'b' | 'B' => {
-							let rest = &shorts[at + 1..];
-							let name = if rest.is_empty() {
-								args.next()?.clone()
-							} else {
-								rest.to_owned()
-							};
-							*(if flag == 'b' {
-								&mut create_branch
-							} else {
-								&mut reset_branch
-							}) = Some(name);
-							break;
-						},
-						_ => return None,
-					}
-				}
-			} else {
-				operands.push(arg.clone());
-			}
-		}
+		let mut parsed = parse_worktree_add_args(args.as_slice())?;
+		parsed.request.dirs = request.dirs;
 
 		// git rejects these combinations; `--orphan` and `--no-checkout` leave
 		// states omp-vcs does not produce.
-		let modes = usize::from(create_branch.is_some())
-			+ usize::from(reset_branch.is_some())
-			+ usize::from(request.detach);
-		if modes > 1 || orphan || !checkout || (reason.is_some() && !lock) {
+		let modes = usize::from(parsed.create_branch.is_some())
+			+ usize::from(parsed.reset_branch.is_some())
+			+ usize::from(parsed.request.detach);
+		if modes > 1 || parsed.orphan || !parsed.checkout || (parsed.reason.is_some() && !parsed.lock)
+		{
 			return None;
 		}
-		request.reset = reset_branch.is_some();
-		request.new_branch = create_branch.or(reset_branch);
-		request.lock = lock.then(|| reason.unwrap_or_else(|| DEFAULT_LOCK_REASON.to_owned()));
+		parsed.request.reset = parsed.reset_branch.is_some();
+		parsed.request.new_branch = parsed.create_branch.or(parsed.reset_branch);
+		parsed.request.lock = parsed.lock.then(|| {
+			parsed
+				.reason
+				.unwrap_or_else(|| DEFAULT_LOCK_REASON.to_owned())
+		});
 
-		let mut operands = operands.into_iter();
-		request.path = operands.next()?;
-		request.commit_ish = operands.next();
-		operands.next().is_none().then_some(request)
+		let mut operands = parsed.operands.into_iter();
+		parsed.request.path = operands.next()?;
+		parsed.request.commit_ish = operands.next();
+		operands.next().is_none().then_some(parsed.request)
 	}
 
 	/// Creates the worktree in-process, or reports that git must. `native`
@@ -539,6 +480,11 @@ pub struct Report {
 }
 
 impl Created {
+	/// Path of the newly created worktree.
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+
 	/// What `git worktree add` prints (nothing under `-q`). The shell prints
 	/// it, then runs [`Created::hook_args`].
 	pub fn report(&self) -> Report {
@@ -581,6 +527,170 @@ impl Created {
 			"1".to_owned(),
 		])
 	}
+}
+
+/// Returns true when `argv` (including `argv[0]`, `"git"`) invokes the
+/// `worktree add` subcommand after any leading git global options.
+pub fn is_worktree_add_subcommand(argv: &[bstr::BString]) -> bool {
+	let Some(args) = argv.get(1..) else {
+		return false;
+	};
+	if !args.iter().any(|arg| arg.as_slice() == b"worktree") {
+		return false;
+	}
+	let owned: Vec<String> = args
+		.iter()
+		.map(|arg| String::from_utf8_lossy(arg.as_slice()).into_owned())
+		.collect();
+	scan_git_global_dirs(Path::new(""), &owned).is_some_and(|(_, rest)| {
+		rest.first().map(String::as_str) == Some("worktree")
+			&& rest.get(1).map(String::as_str) == Some("add")
+	})
+}
+
+/// Target worktree path from a `git [global-opts] worktree add [opts] <path>`
+/// call. Resolves relative paths against `cwd` (after any leading `-C <dir>`).
+pub fn parse_worktree_add_target(cwd: &Path, args: &[String]) -> Option<PathBuf> {
+	if !args.iter().any(|arg| arg == "worktree") {
+		return None;
+	}
+	let (base, rest) = scan_git_global_dirs(cwd, args)?;
+	if rest.first().map(String::as_str) != Some("worktree")
+		|| rest.get(1).map(String::as_str) != Some("add")
+	{
+		return None;
+	}
+	let parsed = parse_worktree_add_args(&rest[2..])?;
+	let path = parsed.operands.first()?;
+	Some(base.join(path))
+}
+
+struct ParsedWorktreeAdd {
+	request:       AddRequest,
+	create_branch: Option<String>,
+	reset_branch:  Option<String>,
+	checkout:      bool,
+	lock:          bool,
+	orphan:        bool,
+	reason:        Option<String>,
+	operands:      Vec<String>,
+}
+
+fn parse_worktree_add_args(args: &[String]) -> Option<ParsedWorktreeAdd> {
+	let mut args = args.iter();
+	let mut request = AddRequest::default();
+	let mut create_branch = None;
+	let mut reset_branch = None;
+	let (mut checkout, mut lock, mut orphan) = (true, false, false);
+	let mut reason = None;
+	let mut operands = Vec::new();
+	while let Some(arg) = args.next() {
+		if arg == "--" || arg == "--end-of-options" {
+			operands.extend(args.by_ref().cloned());
+		} else if let Some(long) = arg.strip_prefix("--") {
+			let (name, inline) = match long.split_once('=') {
+				Some((name, value)) => (name, Some(value)),
+				None => (long, None),
+			};
+			let (option, negated) = long_option(&LONG_OPTIONS, name)?;
+			if option == "reason" && !negated {
+				reason = Some(match inline {
+					Some(value) => value.to_owned(),
+					None => args.next()?.clone(),
+				});
+				continue;
+			}
+			if inline.is_some() {
+				return None;
+			}
+			match option {
+				// Force only matters for targets already in use, which git
+				// handles.
+				"force" => {},
+				"orphan" => orphan = !negated,
+				"detach" => request.detach = !negated,
+				"checkout" => checkout = !negated,
+				"lock" => lock = !negated,
+				"reason" => reason = None,
+				"quiet" => request.quiet = !negated,
+				"track" => request.track = Some(!negated),
+				"guess-remote" => request.guess_remote = Some(!negated),
+				"relative-paths" => request.relative_paths = Some(!negated),
+				_ => unreachable!("LONG_OPTIONS entry without a handler"),
+			}
+		} else if let Some(shorts) = arg.strip_prefix('-').filter(|shorts| !shorts.is_empty()) {
+			for (at, flag) in shorts.char_indices() {
+				match flag {
+					'f' => {},
+					'd' => request.detach = true,
+					'q' => request.quiet = true,
+					'b' | 'B' => {
+						let rest = &shorts[at + 1..];
+						let name = if rest.is_empty() {
+							args.next()?.clone()
+						} else {
+							rest.to_owned()
+						};
+						*(if flag == 'b' {
+							&mut create_branch
+						} else {
+							&mut reset_branch
+						}) = Some(name);
+						break;
+					},
+					_ => return None,
+				}
+			}
+		} else {
+			operands.push(arg.clone());
+		}
+	}
+	Some(ParsedWorktreeAdd {
+		request,
+		create_branch,
+		reset_branch,
+		checkout,
+		lock,
+		orphan,
+		reason,
+		operands,
+	})
+}
+
+fn scan_git_global_dirs<'a>(cwd: &Path, args: &'a [String]) -> Option<(PathBuf, &'a [String])> {
+	let mut base = cwd.to_path_buf();
+	let mut i = 0;
+	while i < args.len() {
+		let arg = args[i].as_str();
+		if arg == "--" {
+			i += 1;
+			break;
+		}
+		if !arg.starts_with('-') {
+			break;
+		}
+		match arg {
+			"-C" => {
+				base = base.join(args.get(i + 1)?);
+				i += 2;
+			},
+			"-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+			| "--attr-source" => {
+				args.get(i + 1)?;
+				i += 2;
+			},
+			"--exec-path" | "--html-path" | "--man-path" | "--info-path" | "--version" | "-v"
+			| "--help" | "-h" | "--list-cmds" => return None,
+			a if a.starts_with("--list-cmds=") => return None,
+			_ => {
+				if let Some(dir) = arg.strip_prefix("-C") {
+					base = base.join(dir);
+				}
+				i += 1;
+			},
+		}
+	}
+	Some((base, &args[i..]))
 }
 
 /// Whether git creates a branch from `start` without upstream tracking,
@@ -978,5 +1088,330 @@ mod tests {
 				|| output.contains("fatal: 'main' is already checked out at"),
 			"{output}"
 		);
+	}
+
+	#[test]
+	fn parses_worktree_add_targets_across_git_option_forms() {
+		let cwd = Path::new("/repo");
+		let target = |line: &str| {
+			let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+			parse_worktree_add_target(cwd, &args)
+		};
+		assert_eq!(target("status"), None);
+		assert_eq!(target("worktree list"), None);
+		assert_eq!(target("worktree add"), None);
+		assert_eq!(target("worktree add ../wt"), Some(PathBuf::from("/repo/../wt")));
+		assert_eq!(target("-C sub --no-pager --exec-path worktree add -qfbfeat ../wt main"), None);
+		assert_eq!(
+			target("-C sub --no-pager --exec-path=/custom worktree add -qfbfeat ../wt main"),
+			Some(PathBuf::from("/repo/sub/../wt"))
+		);
+		assert_eq!(target("--git-dir worktree -c"), None);
+		assert_eq!(target("--git-dir worktree --git-dir"), None);
+		assert!(!is_worktree_add_subcommand(&[
+			"git".into(),
+			"--git-dir".into(),
+			"worktree".into(),
+			"-c".into(),
+		]));
+		assert!(!is_worktree_add_subcommand(&["git".into(), "worktree".into(), "list".into(),]));
+		assert!(is_worktree_add_subcommand(&[
+			"git".into(),
+			"worktree".into(),
+			"add".into(),
+			"../wt".into(),
+		]));
+		assert_eq!(
+			target("-Csub --attr-source HEAD worktree add -B feat --reas why ../wt"),
+			Some(PathBuf::from("/repo/sub/../wt"))
+		);
+		assert_eq!(
+			target("worktree add --reason=busy --end-of-options -dash-wt"),
+			Some(PathBuf::from("/repo/-dash-wt"))
+		);
+		assert_eq!(target("worktree add -- -dash-wt"), Some(PathBuf::from("/repo/-dash-wt")));
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn created_worktrees_report_smart_git_and_isolate_background_runs() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		use bstr::BString;
+
+		use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+
+		let (_temp, repo) = fixture();
+		let mut env: Vec<(BString, BString)> = std::env::vars_os()
+			.filter(|(name, _)| {
+				!["PI_SMART_GIT", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS"]
+					.contains(&name.to_str().unwrap_or(""))
+			})
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		env.push(("PI_SMART_GIT".into(), "1".into()));
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(repo.as_os_str().as_bytes()),
+			fs: Box::new(crate::sys::StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			extras: None,
+		})
+		.expect("session");
+		let run_cmd = async |session: &mut Session, cmd: &str| {
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").expect("/dev/null")),
+				stdout: None,
+				stderr: None,
+			};
+			session
+				.run_with(
+					RunOptions::new(format!("unset -v \"${{!GIT_CONFIG@}}\"; {cmd}")),
+					stdio,
+					tokio_util::sync::CancellationToken::new(),
+				)
+				.await
+				.expect("run")
+		};
+		let smart = run_cmd(&mut session, "git worktree add ../smart-wt").await;
+		assert_eq!(smart.status, 0);
+		assert_eq!(smart.created_worktrees, vec![
+			repo
+				.parent()
+				.expect("parent")
+				.join("smart-wt")
+				.to_string_lossy()
+				.into_owned()
+		]);
+
+		// Background worktree creation from a prior run must not leak into the
+		// next foreground command.
+		let _bg = run_cmd(&mut session, "{ /bin/sleep 0.05; git worktree add ../bg-wt; } &").await;
+		let fg = run_cmd(&mut session, "/bin/sleep 0.15; git status >/dev/null").await;
+		assert_eq!(fg.status, 0);
+		assert!(fg.created_worktrees.is_empty(), "{:?}", fg.created_worktrees);
+
+		let parent = repo.parent().expect("parent");
+		let subshell = run_cmd(&mut session, "(git worktree add ../subshell-wt)").await;
+		assert_eq!(subshell.status, 0);
+		assert_eq!(subshell.created_worktrees, vec![
+			parent.join("subshell-wt").to_string_lossy().into_owned()
+		]);
+
+		let pipe = run_cmd(&mut session, "git worktree add ../pipe-wt | cat").await;
+		assert_eq!(pipe.status, 0);
+		assert_eq!(pipe.created_worktrees, vec![
+			parent.join("pipe-wt").to_string_lossy().into_owned()
+		]);
+
+		let timeout = run_cmd(&mut session, "timeout 10 git worktree add ../timeout-wt").await;
+		assert_eq!(timeout.status, 0);
+		assert_eq!(timeout.created_worktrees, vec![
+			parent.join("timeout-wt").to_string_lossy().into_owned()
+		]);
+
+		// Synchronized background worktree creation must not be attributed to
+		// the foreground run even after waiting for it to finish.
+		let bg_sync = run_cmd(&mut session, "{ git worktree add ../bg-sync-wt; } & wait").await;
+		assert_eq!(bg_sync.status, 0);
+		assert!(bg_sync.created_worktrees.is_empty(), "{:?}", bg_sync.created_worktrees);
+		assert!(parent.join("bg-sync-wt/.git").is_file());
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn smart_git_records_created_worktree_when_post_checkout_hook_fails() {
+		use std::os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _};
+
+		use bstr::BString;
+
+		use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+
+		let (_temp, repo) = fixture();
+		let hooks_dir = repo.join(".git/hooks");
+		std::fs::create_dir_all(&hooks_dir).expect("hooks dir");
+		let hook = hooks_dir.join("post-checkout");
+		std::fs::write(&hook, "#!/bin/sh\nexit 7\n").expect("write hook");
+		let mut perms = std::fs::metadata(&hook).expect("hook meta").permissions();
+		perms.set_mode(0o755);
+		std::fs::set_permissions(&hook, perms).expect("chmod hook");
+
+		let mut env: Vec<(BString, BString)> = std::env::vars_os()
+			.filter(|(name, _)| {
+				!["PI_SMART_GIT", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS"]
+					.contains(&name.to_str().unwrap_or(""))
+			})
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		env.push(("PI_SMART_GIT".into(), "1".into()));
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(repo.as_os_str().as_bytes()),
+			fs: Box::new(crate::sys::StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			extras: None,
+		})
+		.expect("session");
+		let stdio = RunStdio {
+			stdin:  Some(std::fs::File::open("/dev/null").expect("/dev/null")),
+			stdout: None,
+			stderr: None,
+		};
+		let out = session
+			.run_with(
+				RunOptions::new("unset -v \"${!GIT_CONFIG@}\"; git worktree add ../hook-fail-wt"),
+				stdio,
+				tokio_util::sync::CancellationToken::new(),
+			)
+			.await
+			.expect("run");
+		assert_eq!(out.status, 7);
+		assert_eq!(out.created_worktrees, vec![
+			repo
+				.parent()
+				.expect("parent")
+				.join("hook-fail-wt")
+				.to_string_lossy()
+				.into_owned()
+		]);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn type_and_command_v_resolve_git_from_path_when_layers_are_off() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		use bstr::BString;
+
+		use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+
+		let (_temp, repo) = fixture();
+		let env: Vec<(BString, BString)> = std::env::vars_os()
+			.filter(|(name, _)| {
+				!["PI_SMART_GIT", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS"]
+					.contains(&name.to_str().unwrap_or(""))
+			})
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(repo.as_os_str().as_bytes()),
+			fs: Box::new(crate::sys::StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			extras: None,
+		})
+		.expect("session");
+
+		let run_capture = async |session: &mut Session, cmd: &str| {
+			let (r, w) = std::io::pipe().expect("pipe");
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").expect("/dev/null")),
+				stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(
+					w.try_clone().expect("clone"),
+				))),
+				stderr: Some(std::fs::File::from(std::os::fd::OwnedFd::from(w))),
+			};
+			let out = session
+				.run_with(RunOptions::new(cmd), stdio, tokio_util::sync::CancellationToken::new())
+				.await
+				.expect("run");
+			let mut buf = String::new();
+			std::io::Read::read_to_string(&mut { r }, &mut buf).expect("read");
+			(out.status, buf)
+		};
+
+		let (status, out) = run_capture(&mut session, "type -t git").await;
+		assert_eq!(status, 0, "{out}");
+		assert_eq!(out.trim(), "file");
+
+		let (status, out) = run_capture(&mut session, "command -v git").await;
+		assert_eq!(status, 0, "{out}");
+		assert!(out.trim().ends_with("/git"), "{out}");
+
+		let (status, out) = run_capture(&mut session, "PATH=/nonexistent type -t git").await;
+		assert_ne!(status, 0, "{out}");
+		assert!(out.trim().is_empty(), "{out}");
+
+		let (status, out) = run_capture(&mut session, "PATH=/nonexistent command -v git").await;
+		assert_ne!(status, 0, "{out}");
+		assert!(out.trim().is_empty(), "{out}");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn created_worktrees_report_external_git_when_layers_are_off() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		use bstr::BString;
+
+		use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+
+		let (_temp, repo) = fixture();
+		let env: Vec<(BString, BString)> = std::env::vars_os()
+			.filter(|(name, _)| {
+				!["PI_SMART_GIT", "PI_GIT_GUARD", "PI_GIT_GUARD_OVNFS"]
+					.contains(&name.to_str().unwrap_or(""))
+			})
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		let mut session = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(repo.as_os_str().as_bytes()),
+			fs: Box::new(crate::sys::StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			output_decoding: None,
+			extras: None,
+		})
+		.expect("session");
+		let run_cmd = async |session: &mut Session, cmd: &str| {
+			let stdio = RunStdio {
+				stdin:  Some(std::fs::File::open("/dev/null").expect("/dev/null")),
+				stdout: None,
+				stderr: None,
+			};
+			session
+				.run_with(
+					RunOptions::new(format!("unset -v \"${{!GIT_CONFIG@}}\"; {cmd}")),
+					stdio,
+					tokio_util::sync::CancellationToken::new(),
+				)
+				.await
+				.expect("run")
+		};
+		let parent = repo.parent().expect("parent");
+		let canon = |name: &str| {
+			std::fs::canonicalize(parent.join(name))
+				.expect("canonicalize")
+				.to_string_lossy()
+				.into_owned()
+		};
+
+		let ext = run_cmd(&mut session, "git worktree add ../ext-wt").await;
+		assert_eq!(ext.status, 0);
+		assert_eq!(ext.created_worktrees, vec![canon("ext-wt")]);
+
+		let failed = run_cmd(&mut session, "git worktree add ../ext-wt").await;
+		assert_ne!(failed.status, 0);
+		assert!(failed.created_worktrees.is_empty(), "{:?}", failed.created_worktrees);
+
+		let env_wt = run_cmd(&mut session, "env FOO=1 git worktree add ../env-wt").await;
+		assert_eq!(env_wt.status, 0);
+		assert_eq!(env_wt.created_worktrees, vec![canon("env-wt")]);
+
+		let bash_wt = run_cmd(&mut session, "bash -c 'git worktree add ../bash-wt'").await;
+		assert_eq!(bash_wt.status, 0);
+		assert_eq!(bash_wt.created_worktrees, vec![canon("bash-wt")]);
+
+		let nohup_wt =
+			run_cmd(&mut session, "nohup git worktree add ../nohup-wt >/dev/null 2>&1 &").await;
+		assert_eq!(nohup_wt.status, 0);
+		assert!(nohup_wt.created_worktrees.is_empty(), "{:?}", nohup_wt.created_worktrees);
 	}
 }

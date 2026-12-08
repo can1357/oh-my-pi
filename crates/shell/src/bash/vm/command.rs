@@ -233,11 +233,7 @@ pub fn exec(
 		// `CmdEnd`'s reading when only control flow ran since
 		// (`Kernel::stamp`), and its reading starts the `CmdEnd` duration.
 		let t0 = if on { k.stamp(cx) } else { 0 };
-		let tag = CmdTag {
-			run:  vp.runs.front().map_or(RunId(0), |r| r.id),
-			vpid: vp.vpid,
-			seq:  k.next_cmd,
-		};
+		let tag = CmdTag { run: vp.fg_run().unwrap_or(RunId(0)), vpid: vp.vpid, seq: k.next_cmd };
 		k.next_cmd += 1;
 		let sc = scratch(vp);
 		let state = match sc.spare_exec.take() {
@@ -667,11 +663,7 @@ fn seeded_exec(
 	argv: Vec<BString>,
 	arrayref: Vec<u32>,
 ) -> Box<ExecState> {
-	let tag = CmdTag {
-		run:  vp.runs.front().map_or(RunId(0), |r| r.id),
-		vpid: vp.vpid,
-		seq:  k.next_cmd - 1,
-	};
+	let tag = CmdTag { run: vp.fg_run().unwrap_or(RunId(0)), vpid: vp.vpid, seq: k.next_cmd - 1 };
 	let mut e = sc
 		.spare_exec
 		.take()
@@ -2140,7 +2132,9 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
 				let target = if let Some(original) = fallback {
 					original
-				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
+				} else if exec.exec_as.is_none()
+					&& cx.host.has_path_fallback(BStr::new(&name), &exec.argv)
+					&& cx.host.defers_to_path(BStr::new(&name), &exec.argv)
 				{
 					// A deferred command whose shadowed program `PATH` lacks:
 					// the host's own command after all.
@@ -3774,8 +3768,7 @@ pub fn call_anon(
 		k.engine.intern((*f.body).clone())
 	};
 	exec::announce(k, cx, vp.vpid, vp.runs.front(), &body, body.line);
-	let tag =
-		CmdTag { run: vp.runs.front().map_or(RunId(0), |r| r.id), vpid: vp.vpid, seq: k.next_cmd };
+	let tag = CmdTag { run: vp.fg_run().unwrap_or(RunId(0)), vpid: vp.vpid, seq: k.next_cmd };
 	k.next_cmd += 1;
 	let mut state = Box::new(ExecState::new(tag, 0));
 	state.waiting = Some(Awaited::Frame);

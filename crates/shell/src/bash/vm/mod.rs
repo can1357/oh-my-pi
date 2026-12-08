@@ -1894,6 +1894,7 @@ impl Shell {
 		// The parent's global state now; a host's submission (no store) to
 		// the root takes it when the scheduler adopts the subshell, before
 		// the root runs again.
+		let has_store = store.is_some();
 		let base = match store {
 			Some(store) => {
 				let image = state::fork_image(&self.k.root, store, p);
@@ -1927,6 +1928,9 @@ impl Shell {
 			parent.lineage.run()
 		};
 		vp.lineage.set(route, root_run);
+		if has_store && !vp.lineage.detached {
+			vp.fg_run = parent.fg_run();
+		}
 		vp.source_snapshot = script.source_snapshot;
 		vp.status = status;
 		vp.mode = mode;
@@ -3238,6 +3242,7 @@ impl Vproc {
 			vpid,
 			parent,
 			runs: VecDeque::new(),
+			fg_run: None,
 			frames: Vec::new(),
 			scopes: Vec::new(),
 			fds,
@@ -3360,6 +3365,7 @@ impl Vproc {
 		vp.command.clone_from(&self.command);
 		vp.rlimits.clone_from(&self.rlimits);
 		vp.lineage.clone_from(&self.lineage);
+		vp.fg_run = self.fg_run();
 		vp.source_snapshot.clone_from(&self.source_snapshot);
 		jobctl::inherit(k, vp.vpid, self.vpid);
 		vp.mode = self.mode;
