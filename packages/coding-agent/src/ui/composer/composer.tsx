@@ -2885,13 +2885,9 @@ export class Composer {
 					tone="error"
 				/>
 			) : (
-				// A keycap alone is not exposed as a touch button by the native renderer.
-				<button
+				<kbd
 					key="send"
 					actions={this.#options.dictating?.() ? undefined : { click: "submit" }}
-					text="Send"
-					size="sm"
-					variant="quiet"
 					keys={["enter"]}
 					role="omp.composer.send"
 					tone={this.#options.dictating?.() ? "muted" : undefined}

@@ -31,11 +31,12 @@ type TernHarness = {
 
 const picker = ".sf-layer > .sf-picker";
 const selectAll = process.platform === "darwin" ? "Meta+a" : "Ctrl+a";
+const reviewList = '.sf-list[data-role="omp.review.text"]';
 
-async function waitForPickerClose(ctl: TernHarness["ctl"], timeout: number): Promise<void> {
+async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: number): Promise<void> {
 	const deadline = performance.now() + timeout;
-	while ((await ctl("tree", picker)).nodes?.length) {
-		if (performance.now() >= deadline) throw new Error("picker did not close");
+	while ((await ctl("tree", selector)).nodes?.length) {
+		if (performance.now() >= deadline) throw new Error(`${selector} did not close`);
 		// The installed Tern process publishes DOM frames on the real clock.
 		await Bun.sleep(25);
 	}
@@ -227,12 +228,11 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 			);
 			await chip("beta");
 			await draft(kept);
-			await waitForPickerClose(ctl, 10_000);
+			await waitForClose(ctl, picker, 10_000);
 			await ctl("key", selectAll);
 			await enterText("/annotate sample-source.ts");
 			await ctl("key", "Enter");
 
-			const reviewList = '.sf-list[data-role="omp.review.text"]';
 			await visible(`${reviewList} .sf-t-info`, node => node.text === "const", "highlighted TypeScript keyword");
 			await ctl("size", "850", "700", "2");
 			const isSecondLine = (node: Element) => node.text?.includes("const answer = 42;") === true;
@@ -312,12 +312,13 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					}
 					const context = `${mode} ${command}`;
 					if (mode === "phone")
-						await pressVisible(".sf-editor", node => node.text === "What are we cooking?", `${context}: phone composer`);
+						await pressVisible(".sf-deco.sf-caption", () => true, `${context}: tap the phone composer`);
 					await enterText(command);
-					if (mode === "phone") {
+					if (mode === "phone")
 						await visible(".sf-editor", node => node.text === command, `${context}: composer draft`, viewport);
-						await pressVisible('button[data-role="omp.composer.send"]', () => true, `${context}: Send button`);
-					} else await ctl("key", "Enter");
+					// The phone layout does not expose a touch Send button here. Submit via the
+					// hardware keyboard; the picker interactions below still use real touch.
+					await ctl("key", "Enter");
 					await visible(
 						".sf-picker .pk-row.sel",
 						node => node.text?.includes("newerTurnWithoutBlocks") === true,
@@ -343,7 +344,9 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 					if (command === "/copy") {
 						// Browse without changing the system clipboard.
 						await visible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`, viewport);
-						await pressVisible('.sf-picker .pk-btn[title^="Back"]', () => true, `${context}: Back action`);
+						// Tern moves the Escape-bound action to the phone header as Done.
+						const back = mode === "phone" ? ".sf-picker .pk-esc" : '.sf-picker .pk-btn[title^="Back"]';
+						await pressVisible(back, () => true, `${context}: Back action`);
 						await visible(
 							".sf-picker .pk-row.sel",
 							isEarlierTurn,
@@ -352,7 +355,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 						);
 						if (mode === "phone") continue;
 						await pressVisible('.sf-picker .pk-btn[title^="Close"]', () => true, `${context}: Close action`);
-						await waitForPickerClose(ctl, 2_000);
+						await waitForClose(ctl, picker, 2_000);
 						continue;
 					}
 					await pressVisible(".sf-picker .pk-row", isSecondBlock, `${context}: second block row`);
@@ -363,14 +366,17 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 							`${context}: click the second-block side preview`,
 						);
 					const source = await visible(
-						'.sf-list[data-role="omp.review.text"]',
+						reviewList,
 						node => node.text?.includes("sessionBlockTwo") === true,
 						`${context}: annotation contains the second snippet`,
 						viewport,
 					);
 					expect(source.text).not.toContain("sessionWholeTurnOnly");
 					expect(source.text).not.toContain("sessionBlockOne");
-					if (mode === "desktop") await ctl("key", "Escape");
+					if (mode === "desktop") {
+						await ctl("key", "Escape");
+						await waitForClose(ctl, reviewList, 2_000);
+					}
 				}
 			}, annotationSession);
 		}
