@@ -339,7 +339,7 @@ describe("resolved compat detection", () => {
 	const thinkingHealer = { streamMarkupHealingPattern: "thinking" };
 	const clamp = { clampOutputToModelMax: true };
 	const noClamp = { clampOutputToModelMax: false };
-	const localStreams = { ...clamp, streamFirstEventTimeoutMs: 0, streamIdleTimeoutMs: 300_000 };
+	const localStreams = { ...clamp, streamFirstEventTimeoutMs: undefined, streamIdleTimeoutMs: 300_000 };
 	const localQwen = { replayReasoningContent: true, qwenPreserveThinking: true, toolSchemaFlavor: "grammar" };
 	const qwenTemplate = {
 		id: "qwen3.8-27b",

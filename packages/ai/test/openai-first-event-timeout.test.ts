@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, onTestFinished, vi } from "bun:test";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -460,4 +460,88 @@ describe("OpenAI-family first-event timeouts", () => {
 			vi.useRealTimers();
 		}
 	});
+});
+
+async function drainMicrotasksUntil(predicate: () => boolean, errorMessage: string): Promise<void> {
+	for (let i = 0; i < 1000; i++) {
+		if (predicate()) return;
+		await Promise.resolve();
+	}
+	throw new Error(errorMessage);
+}
+
+// Bun.serve sends the response headers with the first body bytes; an SSE comment carries no event.
+const sseComment = new TextEncoder().encode(": keepalive\n\n");
+
+describe("loopback OpenAI-compatible endpoints", () => {
+	// A loopback URL can be a proxy in front of a remote API (the leaderboard's metering proxy at
+	// http://127.0.0.1:8787/v1): it must keep the first-event deadline, or a stalled upstream hangs the run.
+	it.each(["before", "after"] as const)(
+		"time out and replay a request that stalls %s the response headers",
+		async stall => {
+			let posts = 0;
+			const attempts = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			const server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch(request) {
+					posts++;
+					if (stall === "after") {
+						const body = new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(sseComment);
+							},
+						});
+						return new Response(body, { headers: sseHeaders });
+					}
+					attempts[posts - 1]?.resolve();
+					// Hold the request until the client gives up on it.
+					const held = Promise.withResolvers<Response>();
+					request.signal.addEventListener("abort", () => held.resolve(new Response(null, { status: 499 })));
+					return held.promise;
+				},
+			});
+			const model: Model<"openai-completions"> = buildModel({
+				id: "metered-model",
+				name: "Metered Model",
+				api: "openai-completions",
+				provider: "metered-proxy",
+				baseUrl: `http://127.0.0.1:${server.port}/v1`,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			});
+			const caller = new AbortController();
+			vi.useFakeTimers();
+			// Runs even when the runner times the test out: a stuck run must not leave its request
+			// retrying into the next test, fake timers installed, or the server listening.
+			onTestFinished(() => {
+				caller.abort();
+				vi.useRealTimers();
+				server.stop(true);
+			});
+			let responses = 0;
+			const resultPromise = streamOpenAICompletions(model, baseContext(), {
+				...key,
+				signal: caller.signal,
+				providerRetryWait: async () => {},
+				onResponse: () => attempts[responses++]?.resolve(),
+			}).result();
+			// If the stream ends before the next attempt starts (the timeout was not replayed),
+			// stop waiting and let the assertions below report it.
+			const finished = resultPromise.then(() => "finished" as const);
+			for (const attempt of attempts) {
+				if ((await Promise.race([attempt.promise.then(() => "started" as const), finished])) === "finished") break;
+				await drainMicrotasksUntil(() => vi.getTimerCount() > 0, "first-event watchdog was not armed");
+				vi.advanceTimersToNextTimer();
+			}
+			expect(await resultPromise).toMatchObject({
+				stopReason: "error",
+				errorMessage: firstTimeout("OpenAI completions"),
+			});
+			expect(posts).toBe(2);
+		},
+	);
 });

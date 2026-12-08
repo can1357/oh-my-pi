@@ -270,7 +270,9 @@ win over environment values; `0` disables that watchdog. Generic transports use
 `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS` and `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS`.
 Without an OpenAI-specific first-event override, their first-event budget is
 floored at the resolved idle budget. Catalog compat can supply provider/model
-fallbacks, including unbounded first-event waits on local backends.
+fallbacks, including unbounded first-event waits on the llama.cpp, LM Studio,
+vLLM and Ollama providers; a loopback or private base URL alone does not lift
+the first-event deadline.
 
 A pre-response timer is cleared once the HTTP attempt settles; it is not an
 absolute deadline on an actively streaming body. Retries arm a fresh timer.

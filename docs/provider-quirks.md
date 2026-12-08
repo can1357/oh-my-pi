@@ -447,7 +447,7 @@ The Ollama integration consists of two distinct provider definitions in `package
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/ollama.kdl` (more-specific selectors override provider defaults):
 
-- Provider defaults: `emptyLengthFinishIsContextError=true`, `thinking.efforts=["low","medium","high","max"]`.
+- Provider defaults: `emptyLengthFinishIsContextError=true`, `streamFirstEventTimeoutMs=0`, `thinking.efforts=["low","medium","high","max"]`.
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/ollama-cloud.kdl` (more-specific selectors override provider defaults):
 
@@ -1303,13 +1303,13 @@ LM Studio is a local OpenAI-compatible model server running on user hardware (de
 
 Provider-specific overrides in `packages/catalog/src/compat/rules/providers/lm-studio.kdl` (more-specific selectors override provider defaults):
 
-- Provider defaults: `supportsNamedToolChoice=false`.
+- Provider defaults: `supportsNamedToolChoice=false`, `streamFirstEventTimeoutMs=0`.
 
 - **Grammar Schema Normalization**: Configures `toolSchemaFlavor: "grammar"` in catalog compat (`packages/catalog/src/compat/resolve.ts`). Tool JSON schemas are sanitized via `sanitizeSchemaForGrammar` (`packages/ai/src/utils/schema/normalize.ts`), widening bare boolean `true` or `{}` subschemas in property positions into primitive unions to avoid GBNF grammar parser failures (`Unrecognized schema: true`, issue #5914).
 
 ### Stream behavior
 
-- **Watchdog Timeout Floors**: Configures `streamFirstEventTimeoutMs: 0` (`packages/catalog/src/compat/resolve.ts`) to disable the pre-response first-event watchdog during long local model cold-loads or prompt prefills, and sets `streamIdleTimeoutMs: 300_000` (300s inter-event floor; see [Provider compat reference](./provider-compat-reference.md)) to prevent stream cancellation during slow token generation.
+- **Watchdog Timeout Floors**: The provider rule sets `streamFirstEventTimeoutMs: 0` (`stream-first-event-timeout-ms 0` in `packages/catalog/src/compat/rules/providers/lm-studio.kdl`) to disable the pre-response first-event watchdog during long local model cold-loads or prompt prefills, and the resolver sets `streamIdleTimeoutMs: 300_000` (`packages/catalog/src/compat/resolve.ts`; 300s inter-event floor; see [Provider compat reference](./provider-compat-reference.md)) to prevent stream cancellation during slow token generation.
 
 ### Auth & usage
 
