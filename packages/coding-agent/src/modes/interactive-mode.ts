@@ -2847,7 +2847,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#goalContinuationReady(): boolean {
 		if (!this.onInputCallback || !this.goalModeEnabled || this.goalModePaused) return false;
 		if (this.#pendingSubmittedInput) return false;
-		if (this.composer.text().trim().length > 0 || this.composer.pendingImages.length > 0) return false;
+		if (this.#composerHasDraft()) return false;
 		const state = this.session.getGoalModeState();
 		return state?.enabled === true && state.goal.status === "active";
 	}
@@ -2903,13 +2903,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/** Automatic submissions clear the composer, so they hold while it has text or images. */
+	#composerHasDraft(): boolean {
+		return this.composer.text().trim().length > 0 || this.composer.pendingImages.length > 0;
+	}
+
 	/** A loop iteration also holds while the user is composing: its submission would replace the draft. */
 	#isLoopIterationBlocked(): boolean {
-		return (
-			this.#isAutoSubmitBlocked() ||
-			this.composer.text().trim().length > 0 ||
-			this.composer.pendingImages.length > 0
-		);
+		return this.#isAutoSubmitBlocked() || this.#composerHasDraft();
 	}
 
 	#submitLoopPromptWhenReady(prompt: string): void {
