@@ -164,9 +164,9 @@ describe("Hindsight conversation source timestamps", () => {
 describe("Hindsight conversation tags", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it("adds configured tags without duplicating project or conversation tags", async () => {
+	it("trims and deduplicates configured tags against project and conversation tags", async () => {
 		const settings = Settings.isolated({
-			"hindsight.conversationTags": ["source:chat", "harness:omp", "project:pi", "source:chat"],
+			"hindsight.conversationTags": [" source:chat", "harness:omp ", " project:pi ", "source:chat"],
 		});
 		const { items, retain } = retainHarness(SESSION_START, settings, ["project:pi"]);
 		await retain();

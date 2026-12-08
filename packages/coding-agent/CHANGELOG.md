@@ -8,6 +8,7 @@
 - `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
 - `generate_image` works with an Antigravity CLI login, after the API-key image providers
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
+- Added `hindsight.conversationTags` to label synced Hindsight conversations without changing manual memory writes or recall ([#22282](https://github.com/can1357/oh-my-pi/pull/22282) by [@jerviscui](https://github.com/jerviscui)).
 
 ### Changed
 
