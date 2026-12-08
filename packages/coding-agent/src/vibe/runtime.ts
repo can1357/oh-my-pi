@@ -1352,6 +1352,7 @@ export class VibeSessionRegistry {
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,
+			mcpServers: session.mcpServers,
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,
 			skills: [...(session.skills ?? [])],

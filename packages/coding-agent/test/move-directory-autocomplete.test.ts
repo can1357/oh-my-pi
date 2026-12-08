@@ -11,7 +11,7 @@ describe("/move directory autocomplete", () => {
 
 	beforeEach(async () => {
 		originalProjectDir = getProjectDir();
-		dir = TempDir.createSync("@omp-move-autocomplete-");
+		dir = TempDir.createSync("omp-move-autocomplete-");
 		await fs.mkdir(dir.join("project", "alpha"), { recursive: true });
 		await fs.mkdir(dir.join("project", "beta"));
 		await fs.mkdir(dir.join("sibling"));

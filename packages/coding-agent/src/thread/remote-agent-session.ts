@@ -276,6 +276,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
+	/** Request traces stay on the worker that sends the requests. */
+	readonly requests = undefined;
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;

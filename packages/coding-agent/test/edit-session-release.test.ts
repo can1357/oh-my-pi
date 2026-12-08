@@ -80,7 +80,7 @@ async function reachableAfter(
 
 beforeEach(async () => {
 	resetSettingsForTest();
-	tmp = TempDir.createSync("@omp-edit-release-");
+	tmp = TempDir.createSync("omp-edit-release-");
 	tmpDir = tmp.path();
 	await Settings.init({ inMemory: true, cwd: tmpDir });
 });

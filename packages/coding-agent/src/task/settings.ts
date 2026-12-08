@@ -781,6 +781,30 @@ export const cfgTaskAgentPrewalk = register({
 	default: {} as Record<string, string>,
 });
 
+/**
+ * Per-agent MCP servers (agent name → `mcp:` value: `"*"`, `"none"`, or server names), replacing the
+ * agent's frontmatter `mcp:` without unpacking it. Agents without an entry keep their frontmatter.
+ */
+export const cfgTaskAgentMcp = register({
+	id: "task.agentMcp",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string | boolean | string[]>,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (!isRecord(raw)) throw new Error("Invalid task.agentMcp: expected a map of agent name to MCP servers.");
+		for (const [agentName, value] of Object.entries(raw)) {
+			const valid =
+				typeof value === "string" ||
+				typeof value === "boolean" ||
+				(Array.isArray(value) && value.every(item => typeof item === "string"));
+			if (!valid) {
+				throw new Error(`Invalid task.agentMcp.${agentName}: expected "*", "none", or a list of MCP server names.`);
+			}
+		}
+	},
+});
+
 export const cfgTaskAgentPrewalkAuto = register({
 	id: "task.agentPrewalkAuto",
 	protocolDefault: ["rpc", "acp"],

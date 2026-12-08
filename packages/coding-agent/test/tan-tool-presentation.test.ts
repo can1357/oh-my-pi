@@ -25,7 +25,7 @@ const mcpTool: CustomTool = {
 describe("/tan prompt-cache tool presentation", () => {
 	for (const toolCommands of [true, false]) {
 		it(`preserves the parent's request tools with tool commands ${toolCommands ? "enabled" : "disabled"}`, async () => {
-			using dir = TempDir.createSync("@omp-tan-tools-");
+			using dir = TempDir.createSync("omp-tan-tools-");
 			const cwd = dir.path();
 			const settings = Settings.isolated({ "tools.commands": toolCommands, "marketplace.autoUpdate": "off" });
 			const auth = createInMemoryAuthStorage();

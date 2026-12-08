@@ -31,7 +31,7 @@ describe("TUI /resume and /move into another directory with Mnemopi memory", () 
 	beforeEach(() => {
 		resetSettingsForTest();
 		originalProjectDir = getProjectDir();
-		root = TempDir.createSync("@omp-resume-cwd-memory-");
+		root = TempDir.createSync("omp-resume-cwd-memory-");
 	});
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();

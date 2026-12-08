@@ -96,7 +96,7 @@ function stubCompact(
 }
 
 beforeEach(() => {
-	tempDir = TempDir.createSync("@pi-compact-current-");
+	tempDir = TempDir.createSync("pi-compact-current-");
 });
 
 afterEach(async () => {

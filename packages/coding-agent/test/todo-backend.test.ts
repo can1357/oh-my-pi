@@ -134,7 +134,7 @@ describe("todo backend", () => {
 	let sessions: AgentSession[];
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@omp-todo-backend-");
+		dir = TempDir.createSync("omp-todo-backend-");
 		sessions = [];
 	});
 

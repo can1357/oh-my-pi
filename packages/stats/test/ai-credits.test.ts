@@ -4,7 +4,7 @@ import { getOverallStats, getStatsByProvider, refreshRollups } from "@oh-my-pi/o
 import { message, minutes, USAGE } from "./helpers/ustats2";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-ai-credits-");
+installStatsTestIsolation("pi-stats-ai-credits-");
 
 const copilot = (entryId: string, at: number, usage: Partial<typeof USAGE>) =>
 	message(entryId, { provider: "github-copilot", timestamp: minutes(at), usage: { ...USAGE, ...usage } });

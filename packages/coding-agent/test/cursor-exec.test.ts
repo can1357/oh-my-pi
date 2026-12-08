@@ -1361,7 +1361,7 @@ describe("CursorExecHandlers passive tool context", () => {
 
 describe("CursorExecHandlers.write edit materialization worktree notice", () => {
 	it("attaches checkoutNotice on details and content when materializing an edit into a sibling worktree", async () => {
-		using temp = TempDir.createSync("@omp-cursor-worktree-");
+		using temp = TempDir.createSync("omp-cursor-worktree-");
 		const fixture = await initWorktreeFixture(temp, [{ name: "linked", branch: "preview" }]);
 		const h = bridge({
 			cwd: fixture.cwd,

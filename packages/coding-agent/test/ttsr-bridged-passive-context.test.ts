@@ -127,7 +127,7 @@ const REMINDER = `<system-reminder reason="rule_violation" rule="${RULE.name}"`;
 
 describe("TTSR reminders on bridged tool calls", () => {
 	it("preserves each overlapping bridge's regex excerpt through AST matching and escapes harness tags", async () => {
-		using dir = TempDir.createSync("@pi-ttsr-bridged-excerpt-");
+		using dir = TempDir.createSync("pi-ttsr-bridged-excerpt-");
 		const { session, write } = await createBridgedHarness(dir.path(), [
 			{ ...RULE, interruptMode: "always", astCondition: ["console.log($$$)"] },
 		]);
@@ -153,7 +153,7 @@ describe("TTSR reminders on bridged tool calls", () => {
 	});
 
 	it("delivers through the call's passive-context sink, leaving the result unmodified; built-in rules are worded as checks", async () => {
-		using dir = TempDir.createSync("@pi-ttsr-bridged-sink-");
+		using dir = TempDir.createSync("pi-ttsr-bridged-sink-");
 		const { session, write, context, injectedRules } = await createBridgedHarness(dir.path(), [RULE, BUILTIN_RULE]);
 		const sink: string[] = [];
 		const result = await write("probe", "FORBIDDEN_TOKEN\nBUILTIN_TOKEN\n", context(sink));
@@ -175,7 +175,7 @@ describe("TTSR reminders on bridged tool calls", () => {
 	});
 
 	it("folds the reminder into the result as a leading block when the call has no sink", async () => {
-		using dir = TempDir.createSync("@pi-ttsr-bridged-fold-");
+		using dir = TempDir.createSync("pi-ttsr-bridged-fold-");
 		const { session, write, injectedRules } = await createBridgedHarness(dir.path());
 		const control = await write("control", "fine\n");
 		const [leading, ...rest] = texts((await write("probe", "FORBIDDEN_TOKEN\n")).content);
@@ -188,7 +188,7 @@ describe("TTSR reminders on bridged tool calls", () => {
 	});
 
 	it("reaches a Cursor exec write as passive context, not tool output", async () => {
-		using dir = TempDir.createSync("@pi-ttsr-bridged-cursor-");
+		using dir = TempDir.createSync("pi-ttsr-bridged-cursor-");
 		const { session, wrappedWrite, context, injectedRules } = await createBridgedHarness(dir.path());
 		const handlers = new CursorExecHandlers({
 			cwd: dir.path(),

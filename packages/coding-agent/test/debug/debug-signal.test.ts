@@ -47,7 +47,7 @@ describe("handleDebugSignal", () => {
 	let reportsDir: string;
 
 	beforeEach(async () => {
-		tmp = await TempDir.create("@omp-debug-signal-");
+		tmp = await TempDir.create("omp-debug-signal-");
 		dir = path.join(tmp.path(), "debug");
 		reportsDir = path.join(tmp.path(), "reports");
 	});
@@ -156,7 +156,7 @@ describe("omp debug target check", () => {
 	let child: Bun.Subprocess;
 
 	beforeEach(async () => {
-		tmp = await TempDir.create("@omp-debug-target-");
+		tmp = await TempDir.create("omp-debug-target-");
 		// A live process without the handler: SIGUSR2 would kill it.
 		child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
 	});
