@@ -173,7 +173,7 @@ describe("downloadBuildFile", () => {
 	});
 
 	async function target(): Promise<string> {
-		temp = await TempDir.create("@omp-build-download-");
+		temp = await TempDir.create("omp-build-download-");
 		return path.join(temp.path(), "omp-linux-x64");
 	}
 

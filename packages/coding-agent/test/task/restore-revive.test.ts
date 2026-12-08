@@ -21,7 +21,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 
 const AGENT_ID = "Restored";
 const MOCK_API_SOURCE = "test/restore-revive";
-const workspace = useMockWorkspace("@omp-restore-revive-", MOCK_API_SOURCE, { jobs: true });
+const workspace = useMockWorkspace("omp-restore-revive-", MOCK_API_SOURCE, { jobs: true });
 
 const SPAWN_MODEL = "mock-model";
 const BACKGROUND_RESULT = "background job finished";

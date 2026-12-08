@@ -53,7 +53,8 @@ import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
-const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
+const SECRETS_USAGE =
+	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
@@ -319,6 +320,21 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		}
 
 		if (action === "rm") {
+			// `#<n>` is how `list` and the prompt's chips show a session-only secret.
+			const sessionOnly = /^#(\d+)$/.exec(name!);
+			if (sessionOnly) {
+				const n = Number(sessionOnly[1]);
+				const obfuscator = ctx.session.obfuscator;
+				const entry = obfuscator?.getNamedSecrets().find(secret => secret.ephemeral && secret.n === n);
+				if (!obfuscator || !entry) {
+					ctx.showWarning(`Session-only secret #${n} not found.`);
+					return;
+				}
+				obfuscator.removeNamedSecret(entry.id);
+				ctx.invalidateSecretsAutocomplete();
+				ctx.showStatus(`Removed ${numberedChipLabel(currentTheme().symbols.symbol("chip.secret"), n)}`);
+				return;
+			}
 			const id = normalizeSecretId(name!);
 			if (!id || isUnsafeSecretName(name!, "")) {
 				ctx.showWarning("Invalid or unsafe secret name.");
@@ -383,7 +399,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			list: "List saved and session-only secrets",
 			add: "Save a secret using hidden input",
-			rm: "Remove a saved secret",
+			rm: ["Remove a saved secret, or a session-only one by its number", "<name>|#<n>"],
 		}),
 		subcommandOptional: true,
 		allowArgs: true,
@@ -714,7 +730,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "branch",
 		aliases: ["rewind"],
 		icon: "branch",
-		description: "Rewind to a previous message in a new session, keeping this one unchanged",
+		description: "Rewind to a previous message, keeping the old path as a branch",
 		handleTui: clearThen(ctx => ctx.showUserMessageSelector()),
 	},
 	{

@@ -197,7 +197,7 @@ describe("AgentSession retry delay cap", () => {
 	const storages: AuthStorage[] = [];
 
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-retry-cap-");
+		tempDir = TempDir.createSync("pi-retry-cap-");
 		// Fake Copilot keys must not reach github.com through the background billing probe.
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"), { copilotBillingProbe: false });
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));

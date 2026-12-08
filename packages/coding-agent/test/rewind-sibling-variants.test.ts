@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useModeHarness } from "./helpers/ucodingagen28";
 
-const h = useModeHarness("@pi-rewind-siblings-", 40);
+const h = useModeHarness("pi-rewind-siblings-", 40);
 afterEach(() => vi.restoreAllMocks());
 
 it("lists the sibling branch's later turns when a usage record is the newest entry under its prompt", async () => {

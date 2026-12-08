@@ -39,7 +39,7 @@ const loader = (key: string) => `await BUNDLED_PI_MODULE_LOADERS[${JSON.stringif
 // the `omp-legacy-pi-bundled:` virtual namespace.
 describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () => {
 	it("does not evaluate unrelated host modules while loading the registry", async () => {
-		using tempDir = TempDir.createSync("@omp-legacy-pi-loaders-");
+		using tempDir = TempDir.createSync("omp-legacy-pi-loaders-");
 		const modules = ["alpha", "beta"].map(key => {
 			const file = tempDir.join(`${key}.ts`);
 			return { key, file, entry: { key, binding: `bundled_${key}`, importSpecifier: url.pathToFileURL(file).href } };

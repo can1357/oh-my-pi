@@ -2,11 +2,13 @@
 
 ## [Unreleased]
 
+## [19.4.9] - 2026-12-08
+
 ### Fixed
 
-- OpenRouter Gemini models now receive JSON-wrapped tool results, preserving surrounding tool-output text the gateway previously dropped
-- Claude models on OpenRouter no longer emit synthetic `"reasoning unavailable"` items or duplicate foreign reasoning across tool-call turns
-- Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
+- Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
+- Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
+- Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
 
 ## [19.4.8] - 2026-12-07
 

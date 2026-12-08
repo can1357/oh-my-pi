@@ -12,7 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 // `getShellConfig()` validates that `shellPath` exists (`/bin/bash` does not on Windows);
 // the ACP route only forwards the path to the stubbed client terminal.
-const stubShellDir = TempDir.createSync("@omp-acp-shell-");
+const stubShellDir = TempDir.createSync("omp-acp-shell-");
 const STUB_BASH = stubShellDir.join(process.platform === "win32" ? "bash.exe" : "bash");
 fs.writeFileSync(STUB_BASH, "");
 afterAll(() => stubShellDir.removeSync());

@@ -468,6 +468,8 @@ Handlers and tool `execute` receive `ctx` with:
 - `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
+- `startAsyncJob(label, run, options?)` (optional; absent without a session job manager; see below)
+- `startAgent(spec, run)` (optional; absent without a session job manager; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
 - `annotations`: `/annotate` as an API, for boards and remote clients. `submit({ source, notes, deliver?, review?, focus? })` builds the feedback `/annotate` would and delivers it without any UI; `open({ source, deliver?, focus? })` mounts the annotation overlay on the source and resolves with the operator's notes (`undefined` when dismissed; `mode === "tui"` only). Text sources are `{ kind: "text", text, label? }`, `{ kind: "file", path }` (resolved against the live session cwd), or `{ kind: "last" }`; diff sources are `{ kind: "diff", diff, label? }`, `{ kind: "uncommitted" }`, or `{ kind: "pr", ref }` (`ref` is a GitHub PR or GitLab MR URL, `pr://owner/repo/N`, or `mr://<host>/<group>/<project>/N/diff`). `review`/`focus` apply to diff sources only (a type error on text sources). Text notes are `{ note, line?, quote? }` (1-based; whole-source when omitted, and the quoted line is filled in); diff notes are `{ path, note, line?, side?, occurrence?, rawLine? }` (`side` defaults to `"new"`; `rawLine` is the diff row including its `+`/`-`/space prefix). Notes that do not match their source reject rather than being dropped. `text` and `diff` sources are frozen snapshots of what you pass; `file`, `last`, `uncommitted`, and `pr` are re-read at call time and line numbers are matched against the current content, so pass `quote`/`rawLine` to reject a note (naming it) when that content drifted. `deliver` defaults to `"auto"`: pasteable notes go into the composer when the interactive TUI editor is available and are sent otherwise; an LLM review request (`review: true` on a diff) is always sent. Sending uses `pi.sendUserMessage` and queues as a follow-up while the agent is streaming. `"paste"`/`"send"` force a channel and `"none"` only returns `text`. The result is discriminated by `kind`: `"text"` carries `TextReviewAnnotation[]` and, after `open`, `editedText` when the operator replaced the source in the external editor (the feedback then refers to that text); `"diff"` carries `CodeReviewAnnotation[]` and `review` (whether `text` is an LLM review request). Both carry the rendered `text` and the `delivered` channel.
   Explicit paste requires `ctx.ui.supportsEditor === true`: the TUI and non-headless RPC expose composers; ACP and no-op UI contexts do not. Supplied diffs used for LLM review reject above 50,000 characters or 20 reviewable files before delivery, and `open` rejects such a patch before mounting the overlay; split larger patches into smaller requests. Notes-only submissions do not have this review-prompt bound.
@@ -500,6 +502,62 @@ Hooks may start a side turn, including from delayed callbacks. Only `context`, `
 Tool calls are always discarded rather than executed. Pass `tools: false` to remove tool definitions after context transforms and set `toolChoice: "none"` at the provider boundary. Omitting it preserves `/btw`'s tool catalog for prompt-cache reuse; disabling it may reduce cache hits. Bedrock Converse rejects tool opt-out if the transformed history still contains tool calls or results. Existing context/provider hooks still run. It is not a sandbox or a guarantee that arbitrary extension hooks have no side effects. Model inference consumes the configured provider's resources. `dedupeReply` defaults to `true`, collapses runs of more than three identical lines, and caps the returned reply at 4 KiB. Set it to `false` to disable those transformations; `replyText` is still trimmed. Callers should use `replyText` for the final result.
 
 Use `history` only for detached prior side-turn messages; it is cloned with `structuredClone`, so pass cloneable message data. A `conversationKey` keeps related side turns on one provider lineage. Rotate it after cancellation or failure before retrying. A side turn also rejects with a retryable error if its session or exact model instance changes before dispatch; callers should retry from a new current-context snapshot rather than reuse the old one.
+
+### Agent-visible jobs (`ctx.startAsyncJob`)
+
+`ctx.startAsyncJob(label, run, options?)` runs `run` as a background job of the session's agent (also when called from an advisor's tool hooks) and returns its job id at once. The job is listed by `wait`, `proc://` and the job list like a native background job. Cancelling it (`cancel`, the job list, `ctx.cancelAsyncJob`) aborts `signal`; the string `run` resolves to is delivered to the agent as the job's result, and a rejection fails the job with its message. A result or message larger than `tools.artifactSpillThreshold` (50 KB by default) keeps its head and tail and links the full text, saved as a session artifact, as a `bash` result does.
+
+```ts
+const jobId = ctx.startAsyncJob?.(
+	"remote build",
+	async ({ signal, isShutdown, reportProgress }) => {
+		const build = await queue.submit(target, { signal });
+		for await (const line of build.log()) await reportProgress(line);
+		return await build.summary();
+	},
+	{ intent: "Build the release on the build farm" },
+);
+```
+
+`options.intent` is the one-line purpose job views show next to the label. The label and intent are each stripped of terminal escapes, collapsed to one line, and cut to 120 characters. `reportProgress(text)` replaces the job's progress text, which job views show as its output while it runs; only its last 50 KB (at most 3000 lines) is kept. `signal` also aborts when the session ends; `isShutdown()` is then `true`, so work running elsewhere can be left to finish rather than cancelled. `startAsyncJob` throws when the session's running-job limit (`async.maxJobs`) is reached. Jobs are not persisted: they end with the session.
+
+### Agents that run elsewhere (`ctx.startAgent`)
+
+`ctx.startAgent(spec, run)` shows an agent the extension drives elsewhere (a remote host, a job queue, another harness) as a subagent of the session's agent, the way a background `task` spawn is shown. It resolves with `{ id, jobId, close }` once the agent is registered.
+
+```ts
+const { id } = await ctx.startAgent!(
+	{
+		name: "RemoteReviewer",
+		agent: "reviewer",
+		description: "Review PR 42 on the review farm",
+		task: "Review PR 42",
+		model: "remote/review-model",
+		onMessage: ({ from, text }) => farm.steer(runId, `${from}: ${text}`),
+	},
+	async ({ signal, isShutdown, append, setActivity }) => {
+		const run = await farm.start(runId, { signal });
+		for await (const event of run.events()) {
+			if (event.message) append(event.message); // user, assistant and tool-result messages
+			if (event.activity) setActivity(event.activity);
+		}
+		return await run.report();
+	},
+);
+```
+
+- It is listed in the roster, the Agent Hub, the tray, the subagent HUD and RPC subagent channels; a `task` job tracks each turn, so `wait` blocks on it and `cancel`, `proc://<id>/kill`, the Agent Hub or tray kill and RPC `cancel_subagent` abort `signal`. It has no local session: opening it (Agent Hub Enter, the tray, the HUD) shows its transcript, and the tray's stop kills it.
+- omp keeps its transcript from the messages `run` appends, beside the session's other subagent transcripts. `agent://<id>`, `history://<id>`, the Agent Hub transcript view and RPC `get_subagent_messages` read it during and after the run, and after a restart. Tokens, requests, cost, tool counts and active time in its progress come from the appended assistant messages and its turns.
+- `run`'s string is its result, written to `agent://<id>` and delivered to the agent; a rejection fails it. Both are capped like `startAsyncJob`'s. `run` should honour `signal`; a turn ends at its abort either way, and a late result is dropped.
+- Messages sent while a turn runs reach `spec.onMessage`: from agents (`write agent://<id>`, peer messaging, with `broadcast: true` for a main-agent broadcast) and from the operator (Agent Hub chat, the tray composer, collab chat, RPC `steer_subagent`, with `from: "user"` and `operator: true`). Throwing there fails that send with the error; without `onMessage` the agent refuses direct messages mid-turn. A broadcast it cannot take (no `onMessage`, or between turns) is dropped rather than reported as failed. The agent cannot message back: its results reach its owner as job results, and a peer `wait`ing on a reply from it is told so.
+- omp records what the operator types to it as a user message in its transcript; set `spec.recordOperatorMessages: false` when the remote side echoes those into what `run` appends. Messages from other agents are not recorded; `append` them if the remote side does not.
+- Without `spec.onFollowUp`, the agent is parked once `run` settles: its transcript stays readable, but it cannot be revived or messaged. Start a new agent to continue.
+- With `spec.onFollowUp(message, turn)`, a turn that completes or fails leaves the agent idle, with no timeout. A direct or operator message to an idle agent starts the next turn: a new `task` job running `onFollowUp`, appending to the same transcript and delivering its result to the owner like the first. A message sent while a turn is ending is refused with a retry hint. RPC `steer_subagent`, like for local subagents, reaches only a running turn.
+- `close()` ends the agent for good, parked rather than killed, for when its remote side is gone or done: a running turn is cancelled (its result dropped), an idle agent stops taking messages.
+- Any other cancel or kill ends it as `aborted`. When the top-level session ends, a running turn's `signal` aborts with `isShutdown()` `true` and the agent, running or idle, is parked without a kill. When a subagent's session ends (its run finished or it was killed), its extension's running turns are cancelled like its other jobs and end `aborted`, while idle ones are parked. If the extension runs in a subagent worker that dies, its agents are parked (or aborted without a transcript).
+- `name` is cleaned and made unique like a `task` subagent's name; `agent` (the type label beside the name), `description` and `model` are display-only and cut to one line (a model named by appended assistant messages replaces `model`).
+
+`startAgent` rejects, leaving nothing registered, when the session's running-job limit is reached.
 
 ### Live voice on your own peer (`ctx.startLive`)
 

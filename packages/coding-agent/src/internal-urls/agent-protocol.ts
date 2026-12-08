@@ -442,10 +442,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
-		// no live session yet: hold the message for its run to take on start.
+		// no live session yet: hold the message for its run to take on start. An
+		// agent run elsewhere never gets one; its bus receiver takes the message.
 		const recipient = registry.get(to);
 		const startingJob =
-			recipient?.session || (recipient && recipient.status !== "running")
+			recipient?.session || (recipient && recipient.status !== "running") || IrcBus.global().hasReceiver(to)
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {

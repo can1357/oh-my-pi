@@ -22,7 +22,7 @@ const HUD_ROW = "Compacting context in the background (";
 
 /** An interactive session after one answered prompt: its next turn waits on `liveResponse`, a handoff summary on `handoffResponse`. */
 async function startHarness() {
-	const dir = TempDir.createSync("@pi-background-handoff-");
+	const dir = TempDir.createSync("pi-background-handoff-");
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: dir.path() });
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));

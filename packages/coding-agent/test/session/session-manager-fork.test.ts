@@ -131,7 +131,7 @@ const hasSyntheticResult = (entries: SessionEntry[]) =>
 
 describe("SessionManager.forkFrom", () => {
 	it("suppresses terminal breadcrumbs while preserving source history under a new parented session", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-");
+		using tempDir = TempDir.createSync("omp-session-fork-");
 		const previousAgentDir = getAgentDir();
 		const previousTermSessionId = process.env.TERM_SESSION_ID;
 		setAgentDir(path.join(tempDir.path(), "agent"));
@@ -165,7 +165,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("copies source artifacts recursively unless the caller opts out", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-artifacts-");
+		using tempDir = TempDir.createSync("omp-session-fork-artifacts-");
 		const source = await writeSource(tempDir.path(), "source-with-artifacts", []);
 		const sourceArtifactsDir = source.sourceFile.slice(0, -".jsonl".length);
 		await Bun.write(path.join(sourceArtifactsDir, "1.read.log"), "tool output");
@@ -181,7 +181,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("does not treat an extensionless source's parent directory as artifacts", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-extensionless-");
+		using tempDir = TempDir.createSync("omp-session-fork-extensionless-");
 		const source = await writeSource(tempDir.path(), "extensionless-source", [], "source");
 		const unrelatedFile = path.join(source.sessionDir, "unrelated.txt");
 		await Bun.write(unrelatedFile, "must not be copied");
@@ -193,7 +193,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("zeroes inherited cost while preserving token counts only when reset is requested", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-cost-");
+		using tempDir = TempDir.createSync("omp-session-fork-cost-");
 		const spend = { premiumRequests: 1, credits: { cost: 4, committedCost: 4, acuCost: 1 } };
 		const usageOf = (input: number, totalTokens: number) => ({
 			input,
@@ -295,7 +295,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("records what created each fork where the session listing reads it", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-trigger-");
+		using tempDir = TempDir.createSync("omp-session-fork-trigger-");
 		const source = await writeSource(tempDir.path(), "trigger-source", [
 			message("u1", null, user("hi")),
 			message("a1", "u1", assistant([{ type: "text", text: "ok" }], "stop")),
@@ -325,7 +325,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("nests a rewind under the session it went back into, not the rewound copy it was made from", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-branch-of-");
+		using tempDir = TempDir.createSync("omp-session-fork-branch-of-");
 		const source = await writeSource(tempDir.path(), "branch-source", [
 			message("u1", null, user("refactor")),
 			message("a1", "u1", assistant([{ type: "text", text: "ok" }], "stop")),
@@ -400,7 +400,7 @@ describe("SessionManager.forkFrom", () => {
 	])(
 		"branches a rewind off an ancestor several edits up, reading each ancestor's header ($name storage)",
 		async ({ storage, renameFirst }) => {
-			using tempDir = TempDir.createSync("@omp-session-fork-ancestor-");
+			using tempDir = TempDir.createSync("omp-session-fork-ancestor-");
 			const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"), await storage());
 			manager.appendMessage({ role: "user", content: "start", timestamp: 0 });
 			// Three continue-then-edit cycles: each edit branches off the session before it.
@@ -424,7 +424,7 @@ describe("SessionManager.forkFrom", () => {
 	);
 
 	it("marks the copied prefix of a reset fork and keeps it in sessions derived from it", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-inherited-");
+		using tempDir = TempDir.createSync("omp-session-fork-inherited-");
 		const paidUsage = { ...smallUsage, cost: { ...zeroCost, input: 1, output: 1, total: 2 } };
 		const source = await writeSource(tempDir.path(), "inherited-source", [
 			message("u1", null, user("hi")),
@@ -446,7 +446,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("records what a user fork already spent as its baseline: the whole copy, or a branch's kept entries", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-baseline-");
+		using tempDir = TempDir.createSync("omp-session-fork-baseline-");
 		const paid = (total: number) => ({ ...smallUsage, cost: { ...zeroCost, total } });
 		const source = await writeSource(tempDir.path(), "baseline-source", [
 			message("u1", null, user("one")),
@@ -473,7 +473,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("turns a pre-marker /tan clone's fork boundary into the header marker of sessions derived from it", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-legacy-tan-");
+		using tempDir = TempDir.createSync("omp-session-fork-legacy-tan-");
 		// Written before `inheritedThroughEntryId`: the copied `u1`/`a1`, the boundary, then the clone's own turn.
 		const source = await writeSource(
 			tempDir.path(),
@@ -510,7 +510,7 @@ describe("SessionManager.forkFrom", () => {
 	])(
 		"keeps independently loaded $name entries unchanged when the fork migrates and branches",
 		async ({ createStorage, padding }) => {
-			using tempDir = TempDir.createSync("@omp-session-fork-ownership-");
+			using tempDir = TempDir.createSync("omp-session-fork-ownership-");
 			const cwd = tempDir.path();
 			const sourceFile = path.join(cwd, "sessions", "source.jsonl");
 			const storage = createStorage();
@@ -583,7 +583,7 @@ describe("SessionManager.forkFrom", () => {
 			],
 		},
 	])("repairs $name with an unknown-outcome result only when requested", async ({ toolCallId, entries }) => {
-		using tempDir = TempDir.createSync("@omp-session-fork-repair-");
+		using tempDir = TempDir.createSync("omp-session-fork-repair-");
 		const source = await writeSource(tempDir.path(), "live-parent", entries);
 		const untouched = (await fork(source, "untouched")).manager.getBranch();
 		expect(collectPendingToolCalls(untouched).map(call => call.toolCallId)).toEqual([toolCallId]);
@@ -598,7 +598,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("leaves an exited source's interrupted tail to resume recovery", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-exited-");
+		using tempDir = TempDir.createSync("omp-session-fork-exited-");
 		const source = await writeSource(tempDir.path(), "crashed-parent", [
 			message("m1", null, assistant([toolCall("toolu_crashed", "bash", { command: "make" })])),
 			custom("m2", "m1", SESSION_EXIT_CUSTOM_TYPE, {
@@ -619,7 +619,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("pairs a length-stopped call without a start marker with the truncation guard", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-length-repair-");
+		using tempDir = TempDir.createSync("omp-session-fork-length-repair-");
 		const call = toolCall("toolu_truncated", "write", { path: "partial.txt", content: "incomplete payload" });
 		const source = await writeSource(tempDir.path(), "length-limited-parent", [
 			message("m1", null, assistant([call], "length")),
@@ -635,7 +635,7 @@ describe("SessionManager.forkFrom", () => {
 	});
 
 	it("leaves an already-terminal tail with a completed tool call untouched when repair is requested", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-terminal-");
+		using tempDir = TempDir.createSync("omp-session-fork-terminal-");
 		const source = await writeSource(tempDir.path(), "settled-parent", [
 			message("m1", null, assistant([toolCall("toolu_done", "bash", { command: "echo hi" })])),
 			message("m2", "m1", toolResult("toolu_done", "bash", "hi")),

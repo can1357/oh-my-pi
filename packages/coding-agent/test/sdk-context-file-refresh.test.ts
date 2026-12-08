@@ -17,7 +17,7 @@ const prompt = (session: AgentSession) => session.systemPrompt.join("\n");
 describe("context-file prompt refresh", () => {
 	let kit: LeanSessionKit;
 	beforeEach(() => {
-		kit = new LeanSessionKit("@omp-context-refresh-", { keys: ["openai"] });
+		kit = new LeanSessionKit("omp-context-refresh-", { keys: ["openai"] });
 	});
 	afterEach(() => kit[Symbol.asyncDispose]());
 

@@ -85,7 +85,7 @@ function openState(dir: TempDir, overrides: Record<string, unknown>, automaticRe
 }
 
 it("recalls by keyword instead of waiting on an embedder busy with a resumed rebuild", async () => {
-	const dir = TempDir.createSync("@mnemopi-first-turn-deadline-");
+	const dir = TempDir.createSync("mnemopi-first-turn-deadline-");
 	cleanups.push(() => dir.remove());
 	// A bank whose memories have no vectors: opening it with embeddings on resumes the rebuild.
 	const writer = openState(dir, { "mnemopi.noEmbeddings": true });

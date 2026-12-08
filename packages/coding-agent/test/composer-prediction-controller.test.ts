@@ -502,7 +502,7 @@ describe("ComposerPredictionController resume", () => {
 	}
 
 	it("restores the offered reply from the reopened file, without a request or a write", async () => {
-		using dir = TempDir.createSync("@pi-prediction-resume-");
+		using dir = TempDir.createSync("pi-prediction-resume-");
 		const manager = SessionManager.create(dir.path(), dir.path());
 		manager.appendMessage(createAssistantMessage("The change is ready."));
 		const original = harness({ alternatives: true, sessionManager: manager });

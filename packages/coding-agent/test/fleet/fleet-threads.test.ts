@@ -145,9 +145,11 @@ function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, O
 			},
 		},
 		jobs: () => undefined,
+		transcript: () => undefined,
 		toolCalls: () => [],
 		receipts: () => true,
 		record: row => rows.push(row),
+		openableMentions: refs => new Set(refs),
 		act: (act, ref) => acts.push([act, ref]),
 		now: () => 10_000,
 		...overrides,
@@ -345,22 +347,34 @@ describe("mention marks", () => {
 		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
 	});
 
+	it("leave a job id that reads as a word unmarked, and mark one with a digit or a dash", () => {
+		const jobs = new Map([
+			["test", { kind: "job" as const, status: "done" as const }],
+			["test-1", { kind: "job" as const, status: "running" as const }],
+			["bun-test", { kind: "job" as const, status: "running" as const }],
+		]);
+		expect(fleetMarks("The test passes; test-1 and bun-test still run.", jobs)).toEqual([
+			{ t: "test-1", from: 17, to: 23, href: "job://test-1", status: "running" },
+			{ t: "bun-test", from: 28, to: 36, href: "job://bun-test", status: "running" },
+		]);
+	});
+
 	it("range each whole-word mention so a longer word holding the id stays prose", () => {
-		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
-		expect(fleetMarks("Still running; run finished, nothing left running.", jobs)).toEqual([
-			{ t: "run", from: 15, to: 18, href: "job://run", status: "done" },
+		const agents = new Map([["run", { kind: "agent" as const, status: "done" as const }]]);
+		expect(fleetMarks("Still running; run finished, nothing left running.", agents)).toEqual([
+			{ t: "run", from: 15, to: 18, href: "agent://run", status: "done" },
 		]);
 	});
 
 	it("leave mentions in code, paths, URLs and links unmarked", () => {
-		const jobs = new Map([["run", { kind: "job" as const, status: "done" as const }]]);
+		const agents = new Map([["run", { kind: "agent" as const, status: "done" as const }]]);
 		const text = "`run`, npm/run, https://x.dev/run/, [run](agent://run) and\n```sh\nrun\n```\nrun ends.";
-		expect(fleetMarks(text, jobs)).toEqual([
+		expect(fleetMarks(text, agents)).toEqual([
 			{
 				t: "run",
 				from: text.lastIndexOf("run ends"),
 				to: text.lastIndexOf("run ends") + 3,
-				href: "job://run",
+				href: "agent://run",
 				status: "done",
 			},
 		]);
@@ -395,6 +409,48 @@ describe("mention marks", () => {
 			// Its result reached the parent: the card goes, the chip reads done.
 			items.set([]);
 			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "done" }]);
+			dispose();
+		});
+	});
+
+	it("re-ask the tray when the shown transcript changes, where a thread unfolds", () => {
+		const transcript = signal(0);
+		let unfolds = false;
+		const { threads, items } = fleet({
+			transcript,
+			openableMentions: (refs, canOpenThread) => new Set([...refs].filter(ref => canOpenThread(ref) || unfolds)),
+		});
+		items.set([agentItem("UxSettings", "running")]);
+		createRoot(dispose => {
+			const marks = computed(() => threads.marks("UxSettings finished the page"));
+			expect(marks()).toBeUndefined();
+			// The view swapped to a transcript holding its card.
+			unfolds = true;
+			transcript.set(1);
+			expect(marks()).toEqual([{ t: "UxSettings", from: 0, to: 10, href: "agent://UxSettings", status: "running" }]);
+			dispose();
+		});
+	});
+
+	it("mark an item only while the tray can open its mention, re-asked as the job manager changes", () => {
+		const jobs = jobManager([job("bench-1", "running")]);
+		// The tray opens a job's mention while the job manager holds it (its sheet lists it).
+		const { threads, items } = fleet({
+			jobs: () => jobs.manager,
+			openableMentions: refs => new Set([...refs].filter(ref => jobs.manager.getJob(ref))),
+		});
+		const jobItem = (status: "running" | "done") =>
+			({ item: "job", key: "job:bench-1", ref: "bench-1", name: "bench-1", status }) as unknown as TrayItem;
+		items.set([jobItem("running")]);
+		createRoot(dispose => {
+			const marks = computed(() => threads.marks("bench-1 reports a regression"));
+			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "running" }]);
+			jobs.set([job("bench-1", "completed", { endTime: 2_000 })]);
+			items.set([jobItem("done")]);
+			expect(marks()).toEqual([{ t: "bench-1", from: 0, to: 7, href: "job://bench-1", status: "done" }]);
+			// Retention evicted it: its jobs sheet would say "no such job".
+			jobs.set([]);
+			expect(marks()).toBeUndefined();
 			dispose();
 		});
 	});

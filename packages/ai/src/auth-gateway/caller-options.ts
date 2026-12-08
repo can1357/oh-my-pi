@@ -95,6 +95,8 @@ const OPTION_TIERS = {
 	onPayload: "server",
 	onResponse: "server",
 	onSseEvent: "server",
+	onProviderRetry: "server",
+	stallSignal: "server",
 	execHandlers: "server",
 	cursorExecHandlers: "server",
 	cursorOnToolResult: "server",

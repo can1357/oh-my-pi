@@ -7,7 +7,7 @@ import { closeDb, getFileOffset, initDb } from "@oh-my-pi/omp-stats/db";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-reply-links-");
+installStatsTestIsolation("pi-stats-reply-links-");
 
 const timestamp = "2026-11-10T12:00:00.000Z";
 

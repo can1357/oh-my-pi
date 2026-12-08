@@ -17,7 +17,7 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./agent-registry";
-import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import { EXTENSION_AGENT_ENTRY, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -37,6 +37,8 @@ interface PersistedAgentMetadata {
 	history?: AgentHistorySummary;
 	/** True when the file is only a SessionManager header (no session_init, no messages). */
 	incomplete?: boolean;
+	/** The transcript of an agent an extension ran elsewhere (`ctx.startAgent`): see {@link EXTENSION_AGENT_ENTRY}. */
+	ranElsewhere?: boolean;
 }
 
 interface PersistedTranscript {
@@ -357,6 +359,7 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
+	let ranElsewhere = false;
 	try {
 		await visitEntriesFromFileStream(
 			sessionFile,
@@ -378,6 +381,10 @@ async function readPersistedAgentMetadata(
 				}
 				if (record.type === "message" || record.type === "custom_message") {
 					hasConversation = true;
+					return;
+				}
+				if (record.type === "custom" && record.customType === EXTENSION_AGENT_ENTRY) {
+					ranElsewhere = true;
 					return;
 				}
 				if (record.type !== "session_init") return;
@@ -420,6 +427,7 @@ async function readPersistedAgentMetadata(
 		createdAt: createdAt ?? file?.birthtimeMs,
 		lastActivity: file?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
+		ranElsewhere,
 		history: {
 			...history,
 			...(hasOutput ? { outputPath } : {}),
@@ -670,6 +678,7 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
+					...(metadata.ranElsewhere ? { runsElsewhere: true as const } : {}),
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
 				if (vacated && registry.registerIfAvailable(input, null)) {

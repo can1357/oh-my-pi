@@ -94,7 +94,7 @@ afterEach(() => {
 
 /** Drive the change through the real `replace` engine against a file on disk, with scripted assistant turns. */
 async function run(turns: AssistantMessage[], content = SOURCE, change = "described change") {
-	const tempDir = TempDir.createSync("@omp-magic-edit-");
+	const tempDir = TempDir.createSync("omp-magic-edit-");
 	tempDirs.push(tempDir);
 	const file = path.join(tempDir.path(), "sample.ts");
 	await Bun.write(file, content);
@@ -435,7 +435,7 @@ describe("parseMagicInput", () => {
 describe("edit tool in magic mode", () => {
 	/** A temp dir holding `files`, removed after the test. */
 	async function dirWith(files: Record<string, string>): Promise<string> {
-		const tempDir = TempDir.createSync("@omp-magic-edit-tool-");
+		const tempDir = TempDir.createSync("omp-magic-edit-tool-");
 		tempDirs.push(tempDir);
 		for (const name in files) await Bun.write(path.join(tempDir.path(), name), files[name]);
 		return tempDir.path();
@@ -542,7 +542,7 @@ describe("edit tool in magic mode", () => {
 	});
 
 	it("preserves checkoutNotice on perFileResults when a multi-file magic edit touches a sibling worktree", async () => {
-		using tempDir = TempDir.createSync("@omp-magic-worktree-");
+		using tempDir = TempDir.createSync("omp-magic-worktree-");
 		const { cwd, paths } = await initWorktreeFixture(tempDir, [{ name: "linked", branch: "preview" }], {
 			files: { "local.ts": "export const value = 1;\n" },
 		});

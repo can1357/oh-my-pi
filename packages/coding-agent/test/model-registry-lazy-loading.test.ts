@@ -47,7 +47,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 	};
 
 	async function fixtureDir(name: string) {
-		const tempDir = TempDir.createSync(`@model-registry-${name}-`);
+		const tempDir = TempDir.createSync(`model-registry-${name}-`);
 		cleanup.push(() => tempDir.remove().catch(() => {}));
 		const dir = tempDir.path();
 		const authDbPath = path.join(dir, "auth.db");

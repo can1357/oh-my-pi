@@ -50,6 +50,21 @@ export interface OptionNote {
 	images?: ImageContent[];
 }
 
+/**
+ * Images pasted into a form's free-text answers, by control `name`. A `[Image #N, WxH]` marker in
+ * that control's submitted text is numbered from 1 within the field; `images[N-1]` is marker N's image.
+ */
+export type FormImages = ReadonlyMap<string, readonly ImageContent[]>;
+
+/** One submitted form: its values, plus the option notes and free-text images that ride beside them. */
+export interface HtmlFormResult {
+	data: HtmlFormData;
+	/** Notes on chosen options; present only when non-empty. */
+	notes?: OptionNote[];
+	/** Pasted images of free-text answers, by control name; present only when non-empty. */
+	images?: FormImages;
+}
+
 /** Label of the free-text answer the UI adds to radio and checkbox groups ({@link ChoiceField.other}). */
 export const OTHER_LABEL = "Other";
 

@@ -60,7 +60,6 @@ import {
 import { cfgSecretsEnabled } from "./secrets/settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import {
-	cfgEncourageEdits,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
@@ -101,7 +100,6 @@ export const cfgSystemPromptInputs = combine({
 	renderEmbeds: cfgTuiRenderEmbeds,
 	autoGraph: cfgTuiAutoGraph,
 	reactions: cfgTuiReactions,
-	encourageEdits: cfgEncourageEdits,
 	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
 	// the prompt builder (eager/batch delegation).
 	asyncEnabled: cfgAsyncEnabled,
@@ -648,8 +646,6 @@ export interface BuildSystemPromptOptions {
 	autoGraph?: boolean;
 	/** Whether the TUI lifts an opening emoji into a reaction badge on the user's message. Default: false */
 	reactions?: boolean;
-	/** Whether a critical rule makes file edits go through `edit` (sed/perl/python edits forbidden); false omits edit guidance. Default: true */
-	encourageEdits?: boolean;
 	/** Pre-resolved nested active repo context. Undefined resolves from cwd. */
 	activeRepoContext?: ActiveRepoContext | null;
 	/** Tools mounted as commands; renders the Tool Commands section when non-empty. `dynamic` marks external commands whose summary is third-party metadata. */
@@ -787,7 +783,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderEmbeds = false,
 		autoGraph = false,
 		reactions = false,
-		encourageEdits = true,
 		mountedCommands = [],
 		toolCommandDocs = "",
 		autoQaEnabled = false,
@@ -1181,7 +1176,6 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderEmbeds,
 		autoGraph,
 		reactions,
-		encourageEdits,
 		mountedCommands,
 		hasDynamicToolCommands: mountedCommands.some(mounted => mounted.dynamic === true),
 		toolCommandDocs,

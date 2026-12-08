@@ -21,7 +21,7 @@ describe("sdk edit-store session reset", () => {
 	let kit: LeanSessionKit;
 	let file: string;
 	beforeEach(() => {
-		kit = new LeanSessionKit("@omp-edit-store-reset-", { keys: ["anthropic"] });
+		kit = new LeanSessionKit("omp-edit-store-reset-", { keys: ["anthropic"] });
 		file = kit.dir.join("a.rs");
 	});
 	afterEach(() => kit[Symbol.asyncDispose](), 60_000);

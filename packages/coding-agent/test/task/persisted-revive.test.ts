@@ -63,7 +63,7 @@ const tempDirs: TempDir[] = [];
 const cleanups: Array<() => unknown> = [];
 
 function makeTempDir(): string {
-	const dir = TempDir.createSync("@pi-revive-");
+	const dir = TempDir.createSync("pi-revive-");
 	tempDirs.push(dir);
 	return dir.path();
 }

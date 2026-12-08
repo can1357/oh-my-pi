@@ -27,7 +27,7 @@ describe.skipIf(!SYMLINKS_USABLE)("a transcript that is a symlink", () => {
 	let real = "";
 
 	beforeEach(async () => {
-		root = TempDir.createSync("@omp-session-symlink-");
+		root = TempDir.createSync("omp-session-symlink-");
 		sessionsDir = root.join("sessions");
 		await fs.mkdir(sessionsDir);
 		real = await writeJsonl(root.join("src", "transcript.jsonl"), [

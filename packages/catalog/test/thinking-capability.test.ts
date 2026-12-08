@@ -169,7 +169,7 @@ describe("persisted thinking controls", () => {
 	let temp: TempDir;
 	let dbPath: string;
 	beforeEach(async () => {
-		temp = await TempDir.create("@pi-thinking-capability-");
+		temp = await TempDir.create("pi-thinking-capability-");
 		dbPath = temp.join("models.db");
 	});
 	afterEach(async () => {

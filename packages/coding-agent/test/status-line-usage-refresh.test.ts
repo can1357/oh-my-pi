@@ -290,7 +290,7 @@ describe("status line usage refresh", () => {
 
 		/** agent.db where the host records which saved resets it has warned about. */
 		function openStorage(): Promise<AgentStorage> {
-			noticeDir ??= TempDir.createSync("@omp-reset-notice-");
+			noticeDir ??= TempDir.createSync("omp-reset-notice-");
 			return AgentStorage.open(path.join(noticeDir.path(), "agent.db"));
 		}
 

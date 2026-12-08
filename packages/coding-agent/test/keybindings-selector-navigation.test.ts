@@ -105,7 +105,7 @@ function createExtension(id: string): Extension {
 }
 
 async function mountHistory(prompts: string[]) {
-	const dir = TempDir.createSync("@omp-history-nav-");
+	const dir = TempDir.createSync("omp-history-nav-");
 	tempDirs.push(dir);
 	HistoryStorage.close();
 	const storage = HistoryStorage.open(dir.join("history.db"));

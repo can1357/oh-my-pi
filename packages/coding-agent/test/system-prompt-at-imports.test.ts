@@ -29,7 +29,7 @@ describe("system prompt file @-imports", () => {
 	let previousAgentDirEnv: string | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-system-prompt-at-imports-");
+		tempDir = TempDir.createSync("omp-system-prompt-at-imports-");
 		home = tempDir.join("home");
 		cwd = tempDir.join("project");
 		previousHome = process.env.HOME;

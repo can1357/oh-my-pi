@@ -82,7 +82,7 @@ import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
@@ -1604,6 +1604,12 @@ function streamCursorWithWireMode(
 				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 60_000;
 				const delayMs = maxRetryDelayMs > 0 ? Math.min(uncappedDelayMs, maxRetryDelayMs) : uncappedDelayMs;
 				logger.debug("cursor stream retrying", { attempt: retryAttempt + 1, checkpoint: checkpointHash, delayMs });
+				notifyProviderRetry(options, model, {
+					attempt: retryAttempt + 1,
+					maxAttempts: CURSOR_MAX_STREAM_RETRIES + 1,
+					reason: error instanceof Error ? error.message : String(error),
+					delayMs,
+				});
 				let retryDelayCompleted = false;
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
