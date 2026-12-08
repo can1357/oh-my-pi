@@ -14,9 +14,10 @@ import type { SessionTitleUpdate } from "./session-title-slot";
  * without dragging the entire Bun typings into this module. `send` must forward
  * `EVAL` with the storage's Lua scripts, each named on its first line: a write
  * (`OMP_WRITE_FULL`), append (`OMP_APPEND`), title update (`OMP_UPDATE_TITLE`),
- * move (`OMP_MOVE`) or delete (`OMP_REMOVE`) is one script on every prefix.
+ * move (`OMP_MOVE`) or delete (`OMP_REMOVE`) checks the marker in its script.
  * Listing an enabled path index sends `OMP_READ_INDEX` with `EVAL_RO` (or
  * `EVAL`), and the operator methods send their own scripts.
+ * An indexed directory delete may repeat read-only discovery before its atomic deletion.
  */
 export interface RedisSessionStorageClient {
 	send(command: string, args: string[]): Promise<unknown>;
@@ -52,35 +53,25 @@ export interface RedisSessionStorageOptions {
 const DEFAULT_PREFIX = "omp:sessions:";
 const DEFAULT_SCAN_COUNT = 500;
 const MARKER_GET_DENIED = "OMP_INDEX_MARKER_GET_DENIED";
+const REMOVE_ATTEMPTS = 6;
 
-const ENABLE_INDEX_SCRIPT = `-- OMP_ENABLE_INDEX
-local state = redis.call("GET", KEYS[1])
-if state and string.match(state, "^done:.+") then return false end
-if state and string.match(state, "^filling:.+") then return state end
-if state then return redis.error_reply("ERR invalid Redis path index state") end
-redis.call("DEL", KEYS[2], KEYS[3])
-local filling = "filling:" .. ARGV[1]
-redis.call("SET", KEYS[1], filling)
-return filling`;
+const INDEX_REBUILD = "OMP_INDEX_REBUILD";
 
-const FINISH_INDEX_SCRIPT = `-- OMP_FINISH_INDEX
-local state = redis.call("GET", KEYS[1])
-local done = "done:" .. string.sub(ARGV[1], 9)
-if state == done then return 1 end
-if state ~= ARGV[1] then return 0 end
-redis.call("SET", KEYS[1], done)
-return 1`;
-
-/** Reads only, so Redis 7 and later run it with `EVAL_RO`. Returns false unless the marker is done. */
-const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
-local state = redis.call("GET", KEYS[1])
-if state and not string.match(state, "^done:.+") and not string.match(state, "^filling:.+") then
-	return redis.error_reply("ERR invalid Redis path index state")
+// The optional count suffix leaves filling/done recognizable to published readers.
+// Only a new enablement after disable creates it; old markers remain uncounted.
+const MARKER_LUA = `local function markerState(state)
+	if not state then return nil end
+	local phase, token = string.match(state, "^(%a+):(.+)$")
+	if phase ~= "filling" and phase ~= "done" then error("invalid Redis path index state") end
+	local identity, count = string.match(token, "^(.+):count:(%-?%d+)$")
+	return phase, identity or token, count and tonumber(count) or nil
 end
-if not state or not string.match(state, "^done:.+") then return false end
-return {redis.call("ZRANGE", KEYS[2], 0, -1), redis.call("HGETALL", KEYS[3])}`;
+local function markerText(phase, token, count)
+	return phase .. ":" .. token .. (count and (":count:" .. string.format("%.0f", count)) or "")
+end`;
 
-const STATE_LUA = `local function failed(reply)
+const STATE_LUA = `${MARKER_LUA}
+local function failed(reply)
 	return type(reply) == "table" and reply.err ~= nil
 end
 local function enabled(marker)
@@ -93,14 +84,44 @@ local function enabled(marker)
 		error(state.err)
 	end
 	if not state then return false end
-	if string.match(state, "^filling:.+") or string.match(state, "^done:.+") then return true end
-	error("invalid Redis path index state")
+	markerState(state)
+	return state
 end`;
+
+const ENABLE_INDEX_SCRIPT = `-- OMP_ENABLE_INDEX
+${MARKER_LUA}
+local state = redis.call("GET", KEYS[1])
+local phase, token = markerState(state)
+if phase == "done" then return false end
+if phase == "filling" then return token end
+redis.call("DEL", KEYS[2], KEYS[3])
+redis.call("SET", KEYS[1], markerText("filling", ARGV[1], 0))
+return ARGV[1]`;
+
+const FINISH_INDEX_SCRIPT = `-- OMP_FINISH_INDEX
+${MARKER_LUA}
+local state = redis.call("GET", KEYS[1])
+local phase, token, count = markerState(state)
+if token ~= ARGV[1] then return 0 end
+if phase == "done" then return 1 end
+redis.call("SET", KEYS[1], markerText("done", token, count))
+return 1`;
+
+/** Reads only, so Redis 7 and later run it with `EVAL_RO`. Never trusts an uncounted or incomplete index. */
+const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
+${MARKER_LUA}
+local phase, _, count = markerState(redis.call("GET", KEYS[1]))
+if phase ~= "done" then return false end
+if count == nil then return {"${INDEX_REBUILD}", "uncounted"} end
+local paths = redis.call("ZCARD", KEYS[2])
+local sizes = redis.call("HLEN", KEYS[3])
+if count ~= paths or count ~= sizes then return {"${INDEX_REBUILD}", "incomplete"} end
+return {redis.call("ZRANGE", KEYS[2], 0, -1), redis.call("HGETALL", KEYS[3])}`;
 
 /**
  * Preflight every index/metadata type and write permission before publishing
  * a file. Redis 6 has no ACL dry-run API: valid-arity, invalid-syntax probes
- * test HSET/ZADD at their ACTUAL target keys, and confirmed-absent removals
+ * test HSET/ZADD/SET at their ACTUAL target keys, and confirmed-absent removals
  * test HDEL/ZREM without changing data. No undo permission is assumed.
  * Effects replication permits writes after Redis 6's nondeterministic HGETALL
  * fallback, even with lua-replicate-commands=no.
@@ -139,11 +160,14 @@ end
 local function fileCommand(command)
 	return command == "SET" or command == "APPEND" or command == "RENAME" or command == "DEL"
 end
-local function run(marker, writes)
+local function run(marker, state, writes)
 	local hashTypes, setTypes, checked = {}, {}, {}
 	local prefix = marker .. ":permission-probe"
+	local phase, token, count = markerState(state)
+	local updateMarker = false
 	for _, write in ipairs(writes) do
 		local command, key = write[1], write[2]
+		if count ~= nil and (command == "ZADD" or command == "ZREM") then updateMarker = true end
 		if (command == "HSET" or command == "HDEL") and not hashTypes[key] then
 			hashField(key, write[3]); hashTypes[key] = true
 		elseif (command == "ZADD" or command == "ZREM") and not setTypes[key] then
@@ -181,6 +205,17 @@ local function run(marker, writes)
 			end
 		end
 	end
+	-- The marker SET runs after membership changes, so validate it before any publication too.
+	if updateMarker then
+		if redis.acl_check_cmd then
+			if not redis.acl_check_cmd("SET", marker, state) then
+				return redis.error_reply("NOPERM write command is not permitted: SET")
+			end
+		else
+			local probe = redis.pcall("SET", marker, state, "NX", "XX")
+			if not failed(probe) or string.lower(probe.err) ~= "err syntax error" then return probe end
+		end
+	end
 	-- A native file command either rejects without changing data or succeeds.
 	-- For a multi-file DEL, every chunk has the same first key/ACL argument.
 	-- All later index/metadata commands have already passed type/ACL checks.
@@ -190,14 +225,22 @@ local function run(marker, writes)
 			if failed(reply) then return reply end
 		end
 	end
+	local delta = 0
 	for _, write in ipairs(writes) do
-		if not fileCommand(write[1]) then redis.call(unpack(write)) end
+		if not fileCommand(write[1]) then
+			local reply = redis.call(unpack(write))
+			if write[1] == "ZADD" then delta = delta + reply
+			elseif write[1] == "ZREM" then delta = delta - reply end
+		end
+	end
+	if updateMarker and delta ~= 0 then
+		redis.call("SET", marker, markerText(phase, token, count + delta))
 	end
 	return nil
 end`;
 
-// Each mutation script ends its reply table with 1 when it maintained the
-// index (the marker was filling or done) and 0 when the marker was absent.
+// Mutation replies end with 1 when they observed an active index (filling
+// or done), including read-only directory discovery, and 0 when absent.
 
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 ${INDEX_LUA}
@@ -213,7 +256,7 @@ end
 if active then
 	local index = {KEYS[4], KEYS[5], KEYS[6]}
 	local title = ARGV[4] == "1" and {"HSET", KEYS[3], ARGV[2], ARGV[5]} or {"HDEL", KEYS[3], ARGV[2]}
-	local failure = run(index[1], {
+	local failure = run(index[1], active, {
 		{"ZADD", index[2], 0, ARGV[2]}, {"HSET", index[3], ARGV[2], string.len(ARGV[1])},
 		{"SET", KEYS[1], ARGV[1]}, {"HSET", KEYS[2], ARGV[2], ARGV[3]}, title,
 	})
@@ -234,7 +277,7 @@ local size
 if active then
 	local index = {KEYS[3], KEYS[4], KEYS[5]}
 	size = redis.call("STRLEN", KEYS[1]) + string.len(ARGV[1])
-	local failure = run(index[1], {
+	local failure = run(index[1], active, {
 		{"ZADD", index[2], 0, ARGV[2]}, {"HSET", index[3], ARGV[2], size},
 		{"APPEND", KEYS[1], ARGV[1]}, {"HSET", KEYS[2], ARGV[2], ARGV[3]},
 	})
@@ -250,7 +293,7 @@ ${INDEX_LUA}
 local active = #KEYS > 2 and enabled(KEYS[3])
 if active == "get-denied" then return {"${MARKER_GET_DENIED}"} end
 if active then
-	local failure = run(KEYS[3], {
+	local failure = run(KEYS[3], active, {
 		{"HSET", KEYS[1], ARGV[1], ARGV[2]}, {"HSET", KEYS[2], ARGV[1], ARGV[3]},
 	})
 	if failure then return failure end
@@ -281,10 +324,12 @@ local writes = {
 	{"HDEL", KEYS[4], ARGV[1]},
 }
 if title then writes[#writes + 1] = {"HSET", KEYS[4], ARGV[2], title} end
-local failure = run(index[1], writes)
+local failure = run(index[1], active, writes)
 if failure then return failure end
 return {1}`;
 
+// ARGV: lex lower bound, lex upper bound, then declared paths. A counted done index returns
+// the discovered undeclared paths as {0, paths, 1} without writing.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 ${INDEX_LUA}
 local index = {KEYS[#KEYS - 2], KEYS[#KEYS - 1], KEYS[#KEYS]}
@@ -309,25 +354,44 @@ if not active then
 	end
 	return {0}
 end
+local paths, seen = {}, {}
+for i = 3, #ARGV do
+	if not seen[ARGV[i]] then
+		seen[ARGV[i]] = true
+		paths[#paths + 1] = ARGV[i]
+	end
+end
+if ARGV[1] ~= "" then
+	local phase, _, count = markerState(active)
+	if phase == "done" and count ~= nil and
+		count == redis.call("ZCARD", index[2]) and count == redis.call("HLEN", index[3]) then
+		local extra = {}
+		for _, path in ipairs(redis.call("ZRANGEBYLEX", index[2], ARGV[1], ARGV[2])) do
+			if not seen[path] then extra[#extra + 1] = path end
+		end
+		if #extra > 0 then return {0, extra, 1} end
+	end
+end
 local writes = {}
-for _, path in ipairs(ARGV) do
+for _, path in ipairs(paths) do
 	writes[#writes + 1] = {"ZREM", index[2], path}
 	writes[#writes + 1] = {"HDEL", index[3], path}
 end
 for _, command in ipairs(fileDeletes()) do writes[#writes + 1] = command end
-for _, path in ipairs(ARGV) do
+for _, path in ipairs(paths) do
 	writes[#writes + 1] = {"HDEL", KEYS[1], path}
 	writes[#writes + 1] = {"HDEL", KEYS[2], path}
 end
-local failure = run(index[1], writes)
+local failure = run(index[1], active, writes)
 if failure then return failure end
 return {1}`;
 
 const FILL_INDEX_SCRIPT = `-- OMP_FILL_INDEX
 ${INDEX_LUA}
 local state = redis.call("GET", KEYS[1])
-if state == "done:" .. string.sub(ARGV[1], 9) then return 2 end
-if state ~= ARGV[1] then return 0 end
+local phase, token = markerState(state)
+if token ~= ARGV[1] then return 0 end
+if phase == "done" then return 2 end
 local writes = {}
 for i = 4, #KEYS do
 	local path = ARGV[i - 2]
@@ -339,7 +403,7 @@ for i = 4, #KEYS do
 		writes[#writes + 1] = {"HDEL", KEYS[3], path}
 	end
 end
-local failure = run(KEYS[1], writes)
+local failure = run(KEYS[1], state, writes)
 if failure then return failure end
 return 1`;
 
@@ -389,6 +453,23 @@ function indexAccessLost(prefix: string, cause: unknown): Error {
 /** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
 function literalGlob(text: string): string {
 	return text.replace(/[\\*?[\]]/g, "\\$&");
+}
+
+/** The inclusive start and exclusive end of a UTF-8 path prefix, in Redis's byte order. */
+function pathPrefixBounds(prefix: string): [string, string] {
+	prefix = prefix.toWellFormed();
+	for (let end = prefix.length; end > 0;) {
+		let at = end - 1;
+		const unit = prefix.charCodeAt(at);
+		if (unit >= 0xdc00 && unit <= 0xdfff) at--;
+		const point = prefix.codePointAt(at)!;
+		if (point < 0x10ffff) {
+			const next = point === 0xd7ff ? 0xe000 : point + 1;
+			return [`[${prefix}`, `(${prefix.slice(0, at)}${String.fromCodePoint(next)}`];
+		}
+		end = at;
+	}
+	return [prefix === "" ? "-" : `[${prefix}`, "+"];
 }
 
 function indexedSize(path: string, row: string): number {
@@ -477,15 +558,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	async enablePathIndex(): Promise<void> {
-		const filling = await this.#client.send("EVAL", [
+		const token = await this.#client.send("EVAL", [
 			ENABLE_INDEX_SCRIPT,
 			"3",
 			...this.#indexKeys(),
 			Bun.randomUUIDv7(),
 		]);
-		if (filling === null || filling === false) return;
-		if (typeof filling !== "string" || !filling.startsWith("filling:"))
-			throw new Error("Unexpected Redis index enable reply");
+		if (token === null || token === false) return;
+		if (typeof token !== "string" || token === "") throw new Error("Unexpected Redis index enable reply");
 		const filePrefix = this.#fileKey("");
 		// The index holds exactly this prefix's file keys, the keys its writers maintain.
 		for await (const keys of this.#scanKeys(`${literalGlob(filePrefix)}*`)) {
@@ -495,13 +575,13 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				String(keys.length + 3),
 				...this.#indexKeys(),
 				...keys,
-				filling,
+				token,
 				...keys.map(key => key.slice(filePrefix.length)),
 			]);
 			if (Number(result) === 2) return;
 			if (Number(result) !== 1) throw new Error("Redis path index enablement was cancelled");
 		}
-		const done = await this.#client.send("EVAL", [FINISH_INDEX_SCRIPT, "1", this.#markerKey(), filling]);
+		const done = await this.#client.send("EVAL", [FINISH_INDEX_SCRIPT, "1", this.#markerKey(), token]);
 		if (Number(done) !== 1) throw new Error("Redis path index enablement was cancelled");
 	}
 
@@ -596,7 +676,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			return Array.from(indexed, ([path, size]) => entry(path, size, fallbackMtimeMs));
 		}
 		const seen = new Set<string>();
-		for await (const batch of this.#scanKeys(`${filePrefix}*`)) for (const key of batch) seen.add(key);
+		// An observed marker's fallback must scan the same literal prefix as its fill.
+		// Preserve the disabled listing's existing glob behavior.
+		const pattern = `${this.#indexSeen ? literalGlob(filePrefix) : filePrefix}*`;
+		for await (const batch of this.#scanKeys(pattern)) for (const key of batch) seen.add(key);
 
 		const fallbackMtimeMs = Date.now();
 		return Promise.all(
@@ -607,9 +690,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Index rows when the marker is done, else null for the scan. The marker read
-	 * here is only a hint: the read script checks done in its own command. A user
-	 * refused the marker, the script or the index keys reads by scan.
+	 * Index rows when a counted done marker agrees with both collection lengths,
+	 * else null for the scan. The marker read here is only a hint: the read script
+	 * checks completeness in its own command. A user refused index access scans too.
 	 */
 	async #indexedSizes(): Promise<Map<string, number> | null> {
 		const state = await this.#readMarker();
@@ -625,6 +708,12 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			throw error;
 		}
 		if (result === null || result === false) return null;
+		if (Array.isArray(result) && result.length === 2 && result[0] === INDEX_REBUILD) {
+			logger.warn(
+				`Redis path index of prefix ${this.#prefix} is ${String(result[1])}; listing by file scan. Upgrade every index writer to the counted format, then disable and enable the path index to rebuild it (docs/session.md).`,
+			);
+			return null;
+		}
 		if (!Array.isArray(result) || result.length !== 2 || !Array.isArray(result[0]) || !Array.isArray(result[1]))
 			throw new Error("Unexpected Redis path index reply");
 		const paths: unknown[] = result[0];
@@ -731,19 +820,44 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		await this.writeFull(path, "", mtimeMs);
 	}
 
-	async remove(paths: string[]): Promise<void> {
+	remove(paths: string[]): Promise<void> {
+		return this.#remove(paths);
+	}
+
+	removeDirectory(paths: string[], directoryPrefix: string): Promise<void> {
+		return this.#remove(paths, directoryPrefix);
+	}
+
+	async #remove(paths: string[], directoryPrefix?: string): Promise<void> {
 		if (paths.length === 0) return;
-		const fileKeys = paths.map(path => this.#fileKey(path));
-		const result = await this.#sendMutation(
-			REMOVE_SCRIPT,
-			[this.#metaKey(), this.#titleMetaKey(), ...fileKeys],
-			paths,
-			1,
-			() => this.#client.del(...fileKeys),
-		);
-		if (indexedFlag(result, 1)) return;
-		await this.#client.hdel(this.#metaKey(), ...paths);
-		await this.#client.hdel(this.#titleMetaKey(), ...paths);
+		const declared = new Set(paths);
+		const bounds = directoryPrefix === undefined ? ["", ""] : pathPrefixBounds(directoryPrefix);
+		for (let attempt = 1; attempt <= REMOVE_ATTEMPTS; attempt++) {
+			const files = [...declared];
+			const fileKeys = files.map(path => this.#fileKey(path));
+			const result = await this.#sendMutation(
+				REMOVE_SCRIPT,
+				[this.#metaKey(), this.#titleMetaKey(), ...fileKeys],
+				[...bounds, ...files],
+				1,
+				() => this.#client.del(...fileKeys),
+			);
+			if (Array.isArray(result) && Number(result[0]) === 0 && Array.isArray(result[1]) && indexedFlag(result, 3)) {
+				// Read-only discovery observed an active index.
+				this.#indexSeen = true;
+				if (attempt === REMOVE_ATTEMPTS) {
+					throw new Error(
+						`RedisSessionStorage: directory ${directoryPrefix} kept changing; nothing was deleted after ${attempt} attempts`,
+					);
+				}
+				for (const path of result[1]) declared.add(String(path));
+				continue;
+			}
+			if (indexedFlag(result, 1)) return;
+			await this.#client.hdel(this.#metaKey(), ...files);
+			await this.#client.hdel(this.#titleMetaKey(), ...files);
+			return;
+		}
 	}
 
 	async move(src: string, dst: string, mtimeMs: number): Promise<void> {

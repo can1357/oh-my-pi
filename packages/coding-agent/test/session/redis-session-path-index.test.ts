@@ -2,9 +2,10 @@
  * The opt-in Redis path/size index, on a real Redis named by `OMP_TEST_REDIS_URL`.
  * Each case uses a key prefix and ACL users of its own and removes them afterwards.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { logger } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { rejectionOf } from "../helpers/rejection";
 import { createFakeRedis, type FakeRedis } from "../helpers/session-dirs-2";
@@ -90,6 +91,11 @@ function tracked(
 /** A recorded call's name: the storage script's `OMP_*` name for `EVAL`, else the command. */
 function callName(call: Call): string {
 	return call.command === "EVAL" ? (/^-- (OMP_\w+)/.exec(call.args[0] ?? "")?.[1] ?? "") : call.command;
+}
+
+/** The calls recorded from index `from` on whose command is one of `commands`. */
+function sent(calls: Call[], from: number, ...commands: string[]): Call[] {
+	return calls.slice(from).filter(call => commands.includes(call.command));
 }
 
 /** Delete every key that matches `pattern`, one SCAN batch at a time. */
@@ -276,7 +282,401 @@ async function evalRefusal(client: RedisClient): Promise<Error> {
 	return refusal;
 }
 
+/** A counted marker and both collection lengths must agree with the actual files. */
+async function expectCountedFiles(admin: RedisClient, prefix: string, files: Listing): Promise<void> {
+	const count = Object.keys(files).length;
+	expect(Number(await admin.send("ZCARD", [`${prefix}paths`]))).toBe(count);
+	expect(Number(await admin.send("HLEN", [`${prefix}sizes`]))).toBe(count);
+	expect((await admin.get(`${prefix}path-index`))?.match(/:count:(\d+)$/)?.[1]).toBe(String(count));
+}
+
 describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
+	for (const session of ["/s/a/2.jsonl", "/s/a/日本[?]😀.jsonl"]) {
+		it(`a counted done directory delete of ${session} atomically removes a peer-renamed child and preserves siblings`, async () => {
+			await using s = await openRedis({ enable: true });
+			const directory = `${session.slice(0, -6)}/`;
+			const artifact = `${directory}sub.jsonl`;
+			const source = "/s/c/6.jsonl";
+			const target = `${directory}peer.jsonl`;
+			const sibling = `${directory.slice(0, -1)}0/keep.txt`;
+			if (!s.storage.existsSync(session)) {
+				await s.storage.writeText(session, "transcript\n");
+				await s.storage.writeText(artifact, "artifact\n");
+			}
+			await s.storage.writeText(sibling, "sibling\n");
+			await s.storage.updateSessionTitle(session, { title: "Delete", source: "user", updatedAt: "t1" });
+			await s.storage.updateSessionTitle(source, { title: "Peer", source: "user", updatedAt: "t2" });
+			const original = await s.stored();
+			const peer = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
+			let attempts = 0;
+			let discoveredState!: Record<string, unknown>;
+			const writer = tracked(s.writer, async call => {
+				if (callName(call) !== "OMP_REMOVE") return;
+				if (++attempts === 1) {
+					await peer.rename(source, target);
+					discoveredState = await s.snapshot();
+				} else {
+					// The first script returned discovery, not a partial deletion.
+					expect(await s.snapshot()).toEqual(discoveredState);
+					const keys = call.args.slice(2, 2 + Number(call.args[1]));
+					expect(keys).toContain(`${s.prefix}file:${target}`);
+				}
+			});
+			const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+			const opened = writer.calls.length;
+			await storage.deleteSessionWithArtifacts(session);
+			const files = { ...original };
+			for (const path of [session, artifact, source]) delete files[path];
+			expect(await s.stored()).toEqual(files);
+			expect(await s.admin.get(`${s.prefix}file:${target}`)).toBeNull();
+			expect(await s.admin.get(`${s.prefix}file:${sibling}`)).toBe("sibling\n");
+			expect(attempts).toBe(2);
+			expect(await s.indexed()).toEqual(indexOf(files));
+			await expectCountedFiles(s.admin, s.prefix, files);
+			const mtimes = await s.admin.hgetall(`${s.prefix}meta`);
+			const titles = await s.admin.hgetall(`${s.prefix}title`);
+			for (const path of [session, artifact, source, target]) {
+				expect(mtimes[path]).toBeUndefined();
+				expect(titles[path]).toBeUndefined();
+			}
+			expect(sent(writer.calls, opened, "DEL", "HDEL", "SCAN")).toEqual([]);
+		});
+	}
+
+	for (const state of ["unmarked", "disabled", "filling", "uncounted", "missing paths", "missing sizes"] as const) {
+		it(`a directory delete on a ${state} prefix removes only captured paths without SCAN or lex discovery`, async () => {
+			await using s = await openRedis({ enable: state !== "unmarked" });
+			const source = "/s/c/6.jsonl";
+			const target = "/s/a/2/peer.jsonl";
+			const lost = "/s/b/4.jsonl";
+			const peer = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
+			let attempts = 0;
+			const writer = tracked(s.writer, async call => {
+				if (callName(call) !== "OMP_REMOVE") return;
+				attempts++;
+				const marker = (await s.admin.get(`${s.prefix}path-index`)) ?? "";
+				if (state === "disabled") await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+				if (state === "filling") await s.admin.set(`${s.prefix}path-index`, marker.replace(/^done:/, "filling:"));
+				if (state === "uncounted") await s.admin.set(`${s.prefix}path-index`, marker.replace(/:count:\d+$/, ""));
+				if (state === "missing paths") await s.admin.send("ZREM", [`${s.prefix}paths`, lost]);
+				if (state === "missing sizes") await s.admin.hdel(`${s.prefix}sizes`, lost);
+				await peer.rename(source, target);
+			});
+			const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+			// A forbidden call inside Lua fails too, not just a client-side SCAN.
+			await s.denyWriter("scan");
+			await s.denyWriter("zrangebylex");
+			const opened = writer.calls.length;
+			await storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+			expect(sent(writer.calls, opened, "SCAN")).toEqual([]);
+			expect(attempts).toBe(1);
+			const files = expectedWithout("/s/a/2.jsonl", "/s/a/2/sub.jsonl", source);
+			files[target] = expected[source];
+			expect(await s.stored()).toEqual(files);
+			const mtimes = await s.admin.hgetall(`${s.prefix}meta`);
+			expect(mtimes[target]).toBe("1000");
+			expect(mtimes["/s/a/2.jsonl"]).toBeUndefined();
+			expect(mtimes["/s/a/2/sub.jsonl"]).toBeUndefined();
+			if (state === "unmarked" || state === "disabled") {
+				expect(await s.unexpectedKeys()).toEqual([]);
+			} else {
+				const indexed = await s.indexed();
+				const expectedIndex = indexOf(files);
+				if (state === "missing paths") expectedIndex.paths = expectedIndex.paths.filter(path => path !== lost);
+				if (state === "missing sizes") delete expectedIndex.sizes[lost];
+				expect(indexed).toEqual(expectedIndex);
+				const marker = await s.admin.get(`${s.prefix}path-index`);
+				if (state === "uncounted") expect(marker).not.toContain(":count:");
+				else expect(marker?.match(/:count:(\d+)$/)?.[1]).toBe(String(Object.keys(files).length));
+			}
+		});
+	}
+
+	it("six consecutive directory discoveries fail without deleting any files, metadata or counted rows", async () => {
+		await using s = await openRedis({ enable: true });
+		const peer = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
+		await peer.updateSessionTitle("/s/a/2.jsonl", { title: "Keep", source: "user", updatedAt: "t1" });
+		let attempts = 0;
+		let before: Record<string, unknown> = await s.snapshot();
+		const writer = tracked(s.writer, async call => {
+			if (callName(call) !== "OMP_REMOVE") return;
+			expect(await s.snapshot()).toEqual(before);
+			const path = `/s/a/2/peer-${++attempts}.jsonl`;
+			await peer.writeText(path, `${serializeTitleSlot({ title: path, source: "user", updatedAt: "t2" })}peer\n`);
+			before = await s.snapshot();
+		});
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		const opened = writer.calls.length;
+		const error = await rejectionOf(storage.deleteSessionWithArtifacts("/s/a/2.jsonl"));
+		expect(error).toBeInstanceOf(Error);
+		expect(error).toMatchObject({
+			message: expect.stringMatching(/directory \/s\/a\/2\/.*nothing was deleted after 6 attempts/i),
+		});
+		expect(attempts).toBe(6);
+		expect(await s.snapshot()).toEqual(before);
+		const files = await s.stored();
+		expect(Object.keys(files)).toHaveLength(Object.keys(legacy).length + 6);
+		expect(files["/s/a/2.jsonl"]).toEqual(expected["/s/a/2.jsonl"]);
+		expect(files["/s/a/2/sub.jsonl"]).toEqual(expected["/s/a/2/sub.jsonl"]);
+		expect(await s.indexed()).toEqual(indexOf(files));
+		await expectCountedFiles(s.admin, s.prefix, files);
+		expect(sent(writer.calls, opened, "DEL", "HDEL")).toEqual([]);
+	});
+
+	it("disable between discovery and retry deletes the declared union and preserves a later peer child", async () => {
+		await using s = await openRedis({ enable: true });
+		const peer = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
+		const source = "/s/c/6.jsonl";
+		const discovered = "/s/a/2/discovered.jsonl";
+		const late = "/s/a/2/late.jsonl";
+		let attempts = 0;
+		const writer = tracked(s.writer, async call => {
+			if (callName(call) !== "OMP_REMOVE") return;
+			if (++attempts === 1) await peer.rename(source, discovered);
+			else if (attempts === 2) {
+				await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+				await peer.writeText(late, "after disable\n");
+			}
+		});
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		await storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+		expect(attempts).toBe(2);
+		const files = expectedWithout("/s/a/2.jsonl", "/s/a/2/sub.jsonl", source);
+		files[late] = { content: "after disable\n", size: Buffer.byteLength("after disable\n") };
+		expect(await s.stored()).toEqual(files);
+		expect(await s.admin.get(`${s.prefix}file:${discovered}`)).toBeNull();
+		expect((await s.admin.hgetall(`${s.prefix}meta`))[discovered]).toBeUndefined();
+		expect(await s.unexpectedKeys()).toEqual([]);
+	});
+
+	it("a discovery reply remembers a newly enabled index and refuses narrowed grants on retry without writes", async () => {
+		await using s = await openRedis();
+		const peer = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
+		let attempts = 0;
+		let before!: Record<string, unknown>;
+		const writer = tracked(s.writer, async call => {
+			if (callName(call) !== "OMP_REMOVE") return;
+			if (++attempts === 1) {
+				await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
+				await peer.rename("/s/c/6.jsonl", "/s/a/2/peer.jsonl");
+				before = await s.snapshot();
+			} else {
+				expect(await s.snapshot()).toEqual(before);
+				await s.setWriterIndexAccess(false);
+			}
+		});
+		// This writer has never read or maintained an enabled marker before the discovery reply.
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		const opened = writer.calls.length;
+		expectRestartRefusal(await rejectionOf(storage.deleteSessionWithArtifacts("/s/a/2.jsonl")), s.prefix);
+		expect(attempts).toBe(2);
+		expect(await s.snapshot()).toEqual(before);
+		expect(sent(writer.calls, opened, "DEL", "HDEL")).toEqual([]);
+		expect(await s.indexed()).toEqual(indexOf(await s.stored()));
+		await expectCountedFiles(s.admin, s.prefix, await s.stored());
+	});
+
+	it("a gated same-store child publishes after delete and leaves the local and Redis indexes equal without refresh", async () => {
+		await using s = await openRedis({ enable: true });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const child = "/s/a/2/new.jsonl";
+		const outside = "/s/b/independent.jsonl";
+		const writer = tracked(s.writer, async call => {
+			if (callName(call) !== "OMP_REMOVE") return;
+			started.resolve();
+			await release.promise;
+		});
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		const deleting = storage.deleteSessionWithArtifacts("/s/a/2.jsonl");
+		await started.promise;
+		storage.writeTextSync(child, "new child\n");
+		await storage.writeText(outside, "sibling\n");
+		expect(storage.existsSync(child)).toBe(true);
+		expect(await s.admin.get(`${s.prefix}file:${child}`)).toBeNull();
+		release.resolve();
+		await deleting;
+		await storage.drain();
+		const files = expectedWithout("/s/a/2.jsonl", "/s/a/2/sub.jsonl");
+		files[child] = { content: "new child\n", size: Buffer.byteLength("new child\n") };
+		files[outside] = { content: "sibling\n", size: Buffer.byteLength("sibling\n") };
+		expect(await s.stored()).toEqual(files);
+		expect(await listed(storage)).toEqual(files);
+		expect(await s.indexed()).toEqual(indexOf(files));
+		await expectCountedFiles(s.admin, s.prefix, files);
+	});
+
+	it("an inner WRONGTYPE during directory delete never replays native DEL or metadata deletion", async () => {
+		await using s = await openRedis({ enable: true });
+		const writer = tracked(s.writer);
+		const storage = await RedisSessionStorage.create({ client: writer.client, prefix: s.prefix, scanCount });
+		await s.admin.del(`${s.prefix}meta`);
+		await s.admin.set(`${s.prefix}meta`, "not a hash");
+		const before = await s.snapshot();
+		const opened = writer.calls.length;
+		await expect(storage.deleteSessionWithArtifacts("/s/a/2.jsonl")).rejects.toThrow(/WRONGTYPE/);
+		expect(await s.snapshot()).toEqual(before);
+		expect(sent(writer.calls, opened, "DEL", "HDEL")).toEqual([]);
+		expect(await s.indexed()).toEqual(indexOf(expected));
+		await expectCountedFiles(s.admin, s.prefix, expected);
+	});
+
+	for (const loss of [
+		{ name: "paths", keys: ["paths"] },
+		{ name: "sizes", keys: ["sizes"] },
+		{ name: "both collections", keys: ["paths", "sizes"] },
+	]) {
+		it(`a counted prefix scans all files after ${loss.name} are lost and a new file is written; disable/enable rebuilds it`, async () => {
+			await using s = await openRedis({ enable: true });
+			const refreshing = tracked(s.reader);
+			const reader = await RedisSessionStorage.create({ client: refreshing.client, prefix: s.prefix, scanCount });
+			const warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				await s.admin.del(...loss.keys.map(key => `${s.prefix}${key}`));
+				const beforeWrite = await s.readerListing();
+				const lossRefreshStart = refreshing.calls.length;
+				await reader.refresh();
+				const refreshedBeforeWrite = await listed(reader);
+				const lossRefreshScanned = sent(refreshing.calls, lossRefreshStart, "SCAN").length > 0;
+				const created = "/s/a/after-loss.jsonl";
+				const content = "after loss ✓\n";
+				await s.storage.writeText(created, content);
+				const files = { ...expected, [created]: { size: Buffer.byteLength(content), content } };
+				expect(await s.stored()).toEqual(files);
+
+				const fresh = await s.readerListing();
+				expect(fresh.files).toEqual(files);
+				expect(fresh.perKey).toBeGreaterThan(0);
+				expect(beforeWrite.files).toEqual(expected);
+				expect(beforeWrite.perKey).toBeGreaterThan(0);
+				expect(refreshedBeforeWrite).toEqual(expected);
+				expect(lossRefreshScanned).toBe(true);
+				const opened = refreshing.calls.length;
+				await reader.refresh();
+				expect(await listed(reader)).toEqual(files);
+				expect(sent(refreshing.calls, opened, "SCAN")).not.toEqual([]);
+				expect(
+					warn.mock.calls.some(
+						([message]) =>
+							message.includes(s.prefix) &&
+							message.includes("incomplete") &&
+							message.includes("disable and enable"),
+					),
+				).toBe(true);
+
+				// Enable alone must not invent a new count from damaged collections.
+				const damaged = await s.snapshot();
+				await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
+				expect(await s.snapshot()).toEqual(damaged);
+				expect(await s.readerListing()).toMatchObject({ files });
+				await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+				await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
+				warn.mockClear();
+				expect(await s.readerListing()).toMatchObject({ files, perKey: 0 });
+				const rebuilt = refreshing.calls.length;
+				await reader.refresh();
+				expect(await listed(reader)).toEqual(files);
+				expect(sent(refreshing.calls, rebuilt, "SCAN")).toEqual([]);
+				expect(await s.indexed()).toEqual(indexOf(files));
+				expect(warn).not.toHaveBeenCalled();
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
+
+	it("a counted create cannot hide a later lost path and size row", async () => {
+		await using s = await openRedis({ enable: true });
+		const reader = await RedisSessionStorage.create({ client: s.reader, prefix: s.prefix, scanCount });
+		const created = "/s/a/counted-create.jsonl";
+		const content = "count this create ✓\n";
+		await s.storage.writeText(created, content);
+		// Without the create's count increment, both damaged cardinalities match the old count.
+		// The file still exists and must remain visible, not just the new file and surviving rows.
+		const lost = "/s/a/1.jsonl";
+		await s.admin.send("ZREM", [`${s.prefix}paths`, lost]);
+		await s.admin.hdel(`${s.prefix}sizes`, lost);
+		const files = { ...expected, [created]: { size: Buffer.byteLength(content), content } };
+		const fresh = await s.readerListing();
+		expect(fresh.files).toEqual(files);
+		expect(fresh.perKey).toBeGreaterThan(0);
+		await reader.refresh();
+		expect(await listed(reader)).toEqual(files);
+	});
+
+	it("a genuinely empty counted prefix lists empty without a scan or a rebuild report", async () => {
+		await using s = await openRedis({ enable: true });
+		const refreshing = tracked(s.reader);
+		const reader = await RedisSessionStorage.create({ client: refreshing.client, prefix: s.prefix, scanCount });
+		for (const path of Object.keys(legacy)) await s.storage.unlink(path);
+		const before = await s.snapshot();
+		const warn = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			expect(await s.stored()).toEqual({});
+			expect(await s.readerListing()).toMatchObject({ files: {}, perKey: 0 });
+			const opened = refreshing.calls.length;
+			await reader.refresh();
+			expect(await listed(reader)).toEqual({});
+			expect(sent(refreshing.calls, opened, "SCAN")).toEqual([]);
+			expect(await s.snapshot()).toEqual(before);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	for (const phase of ["filling", "done"] as const) {
+		it(`an uncounted ${phase} marker always scans and stays uncounted until disable/enable rebuilds it`, async () => {
+			await using s = await openRedis({ enable: true });
+			const refreshing = tracked(s.reader);
+			const reader = await RedisSessionStorage.create({ client: refreshing.client, prefix: s.prefix, scanCount });
+			const marker = `${phase}:published-token`;
+			await s.admin.set(`${s.prefix}path-index`, marker);
+			const uncounted = await s.readerListing();
+			expect(uncounted.files).toEqual(expected);
+			expect(uncounted.perKey).toBeGreaterThan(0);
+			const opened = refreshing.calls.length;
+			await reader.refresh();
+			expect(await listed(reader)).toEqual(expected);
+			expect(sent(refreshing.calls, opened, "SCAN")).not.toEqual([]);
+
+			const created = "/s/a/uncounted.jsonl";
+			const content = "still uncounted ✓\n";
+			await s.storage.writeText(created, content);
+			expect(await s.admin.get(`${s.prefix}path-index`)).toBe(marker);
+			const files = { ...expected, [created]: { size: Buffer.byteLength(content), content } };
+			const afterWrite = await s.readerListing();
+			expect(afterWrite.files).toEqual(files);
+			expect(afterWrite.perKey).toBeGreaterThan(0);
+			await reader.refresh();
+			expect(await listed(reader)).toEqual(files);
+
+			// Resuming an old fill can finish it, but must not manufacture a count.
+			await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
+			expect(await s.admin.get(`${s.prefix}path-index`)).toBe("done:published-token");
+			const completed = await s.readerListing();
+			expect(completed.files).toEqual(files);
+			expect(completed.perKey).toBeGreaterThan(0);
+			await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
+			await RedisSessionStorage.enablePathIndex({ client: s.admin, prefix: s.prefix, scanCount });
+			expect(await s.readerListing()).toMatchObject({ files, perKey: 0 });
+			await reader.refresh();
+			expect(await listed(reader)).toEqual(files);
+		});
+	}
+
+	it("a scan after collection loss still remembers the enabled marker and refuses a narrowed writer", async () => {
+		await using s = await openRedis({ enable: true });
+		await s.admin.del(`${s.prefix}paths`, `${s.prefix}sizes`);
+		await s.storage.refresh();
+		expect(await listed(s.storage)).toEqual(expected);
+		await s.setWriterIndexAccess(false);
+		const before = await s.snapshot();
+		const refused = await rejectionOf(s.storage.writeText("/s/a/refused.jsonl", "refused\n"));
+		expectRestartRefusal(refused, s.prefix);
+		expect(await s.snapshot()).toEqual(before);
+	});
+
 	it("stays disabled across writer opens until the operator enables this prefix", async () => {
 		await using s = await openRedis();
 		const before = await s.snapshot();
@@ -497,6 +897,40 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(await listed(reader)).toEqual(stored);
 		expect(calls.filter(call => call.command === "SCAN" || call.command === "STRLEN")).toEqual([]);
 		for (const p of Object.keys(stored)) expect(reader.statSync(p).mtimeMs).toBe(storage.statSync(p).mtimeMs);
+	});
+
+	it("counted append creation, overwrite, self-move and replacement keep fresh and refreshed listings indexed", async () => {
+		await using s = await openRedis({ enable: true });
+		const refreshing = tracked(s.reader);
+		const reader = await RedisSessionStorage.create({ client: refreshing.client, prefix: s.prefix, scanCount });
+		const files = { ...expected };
+		const assertIndexed = async () => {
+			expect(await s.stored()).toEqual(files);
+			expect(await s.readerListing()).toMatchObject({ files, perKey: 0 });
+			const opened = refreshing.calls.length;
+			await reader.refresh();
+			expect(await listed(reader)).toEqual(files);
+			expect(sent(refreshing.calls, opened, "SCAN")).toEqual([]);
+		};
+		const created = "/s/a/append-created.jsonl";
+		const content = "append created ✓\n";
+		const writer = s.storage.openWriter(created);
+		await writer.append(content);
+		await writer.close();
+		files[created] = { size: Buffer.byteLength(content), content };
+		await assertIndexed();
+		await s.storage.writeText(created, "overwritten\n");
+		files[created] = { size: 12, content: "overwritten\n" };
+		await assertIndexed();
+		await s.storage.rename(created, created);
+		await assertIndexed();
+		await s.storage.rename(created, "/s/b/4.jsonl");
+		delete files[created];
+		files["/s/b/4.jsonl"] = { size: 12, content: "overwritten\n" };
+		await assertIndexed();
+		await s.storage.unlink("/s/b/4.jsonl");
+		delete files["/s/b/4.jsonl"];
+		await assertIndexed();
 	});
 
 	it("a writer denied HGET can fill the index and publish every mutation using its HGETALL grant", async () => {
@@ -743,12 +1177,12 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 
 			// Each operation's refused script by name, its read of the mark, then the command an older build sent.
 			const commands = ["GETRANGE", "RENAME", "DEL"];
-			const sent = writer.calls.slice(opened).flatMap(call => {
+			const sentInOrder = writer.calls.slice(opened).flatMap(call => {
 				if (call.command === "EVAL") return [callName(call)];
 				return commands.includes(call.command) ? [[call.command, ...call.args].join(" ")] : [];
 			});
 			const markRead = `GETRANGE ${key("path-index")} 0 -1`;
-			expect(sent).toEqual([
+			expect(sentInOrder).toEqual([
 				"OMP_MOVE",
 				markRead,
 				`RENAME ${key("file:/s/c/6.jsonl")} ${key("file:/s/c/moved.jsonl")}`,
@@ -880,6 +1314,11 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 				const sizes = { ...(await admin.hgetall(`${prefix}sizes`)) };
 				expect({ paths: paths.sort(), sizes }).toEqual(indexOf(files));
 				expect(await listed(await RedisSessionStorage.create({ client: admin, prefix, scanCount }))).toEqual(files);
+				const reader = await RedisSessionStorage.create({ client: admin, prefix, scanCount });
+				await admin.del(`${prefix}paths`, `${prefix}sizes`);
+				await reader.refresh();
+				expect(await listed(reader)).toEqual(files);
+				expect(await listed(await RedisSessionStorage.create({ client: admin, prefix, scanCount }))).toEqual(files);
 			}
 		} finally {
 			await deleteMatching(admin, `omp-test-${id}:*`);
@@ -909,6 +1348,18 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		{
 			name: "an append, refused at the file key",
 			deny: "append",
+			run: async s => {
+				const writer = s.openWriter(existing);
+				try {
+					await writer.append("more\n");
+				} finally {
+					await writer.close().catch(() => {});
+				}
+			},
+		},
+		{
+			name: "an append, refused at the counted marker SET",
+			deny: "set",
 			run: async s => {
 				const writer = s.openWriter(existing);
 				try {
@@ -1009,13 +1460,13 @@ describe.skipIf(!noEvalRedisUrl)("RedisSessionStorage with EVAL renamed away", (
 
 			await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
 			const disabled = await s.snapshot();
-			const sent = writer.calls.length;
+			const beforeRename = writer.calls.length;
 			expectRestartRefusal(
 				await rejectionOf(storage.rename("/s/c/6.jsonl", "/s/c/moved.jsonl")),
 				s.prefix,
 				unknownEval,
 			);
-			expect(writer.calls.slice(sent).map(callName)).toEqual(["OMP_MOVE"]);
+			expect(writer.calls.slice(beforeRename).map(callName)).toEqual(["OMP_MOVE"]);
 			expect(await s.snapshot()).toEqual(disabled);
 
 			const restarted = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });

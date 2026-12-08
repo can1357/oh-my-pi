@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added an opt-in Redis session path and size index. Enable only after upgrading every writer, granting index access, and restarting writers or draining pre-grant operations. Disable before older builds write again. Disable and restart every writer before reducing index access ([#22198](https://github.com/can1357/oh-my-pi/pull/22198) by [@sjawhar](https://github.com/sjawhar)).
+- Added an opt-in Redis session path and size index with scan fallback after index loss. On a counted, done, complete index, session deletion also removes peer-added or peer-renamed artifacts without losing same-store child writes made during the deletion. Upgrade every index writer to the counted format before a disable/enable rebuild; count-unaware writers cannot share a counted prefix, but both versions may share disabled or uncounted prefixes. Grant index access and restart writers or drain pre-grant operations before enabling. Disable and restart every writer before reducing index access ([#22198](https://github.com/can1357/oh-my-pi/pull/22198) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
