@@ -3,7 +3,7 @@
  * the caret that fit, the caret cell, and what fits after it, at a cost bound
  * by the visible width rather than the text's length.
  */
-import { expect, test } from "bun:test";
+import { afterEach, expect, test, vi } from "bun:test";
 import { inputLine } from "../../src/term/painters/prefs";
 
 const caret = (cell: string) => `\x1b[7m${cell}\x1b[27m`;
@@ -21,13 +21,21 @@ test.each([
 	expect(inputLine(text, cursor, width, prompt)).toBe(expected);
 });
 
-test("a megabyte of text renders in bounded time wherever the caret is", () => {
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+test("a megabyte of text costs grapheme lookups bound by the width, wherever the caret is", () => {
 	const text = "x".repeat(1 << 20);
-	inputLine("warm up", 3, 20);
+	const width = 80;
+	// Every grapheme `inputLine` reads is one `Intl.Segments#containing` lookup.
+	const containing = vi.spyOn(Object.getPrototypeOf(new Intl.Segmenter().segment("")), "containing");
 	for (const cursor of [text.length, text.length >> 1, 0]) {
-		const started = performance.now();
-		const line = inputLine(text, cursor, 80);
-		expect(performance.now() - started).toBeLessThan(50);
+		containing.mockClear();
+		const line = inputLine(text, cursor, width);
+		// Nonzero: the spy sees the lookups, so the bound is not vacuous.
+		expect(containing.mock.calls.length).toBeGreaterThan(0);
+		expect(containing.mock.calls.length).toBeLessThanOrEqual(2 * width + 4);
 		expect(line).toContain(caret(cursor === text.length ? " " : "x"));
 	}
 });

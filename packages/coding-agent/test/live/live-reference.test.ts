@@ -45,11 +45,15 @@ function createSession(
 
 /**
  * A call over a stubbed transport: `sent` holds what the voice model received, `heard` waits for it,
- * and `delegate` speaks a request.
+ * `delegate` speaks a request, and `phases`, `terminals` and `referenceErrors` record its callbacks.
  */
 function createCall(session: AgentSession) {
 	const sent: LiveClientMessage[] = [];
 	const listeners = new Set<() => void>();
+	const phases: string[] = [];
+	const terminals: (Error | undefined)[] = [];
+	const referenceErrors: Error[] = [];
+	const firstReferenceError = Promise.withResolvers<Error>();
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	// bun types a class export's spy implementation as `never`; a plain function called with `new` suffices.
 	const transport = vi.spyOn(liveTransport, "LiveTransport") as unknown as {
@@ -85,7 +89,16 @@ function createCall(session: AgentSession) {
 		session,
 		extractAssistantText: () => "",
 		sdpOffer: "v=0 offer",
-		callbacks: { onPhase: () => {}, onLevels: () => {}, onTranscript: () => {}, onTerminal: () => {} },
+		callbacks: {
+			onPhase: phase => phases.push(phase),
+			onLevels: () => {},
+			onTranscript: () => {},
+			onTerminal: error => terminals.push(error),
+			onReferenceError: error => {
+				referenceErrors.push(error);
+				firstReferenceError.resolve(error);
+			},
+		},
 	});
 	h.defer(() => live.stop());
 	const delegate = (text: string) =>
@@ -93,7 +106,8 @@ function createCall(session: AgentSession) {
 			type: "delegation.created",
 			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text }] },
 		});
-	return { live, sent, heard, delegate };
+	const referenceError = () => withTimeout(firstReferenceError.promise, 2_000, "no reference error was reported");
+	return { live, sent, heard, delegate, phases, terminals, referenceErrors, referenceError };
 }
 
 async function startCall(session: AgentSession) {
@@ -353,6 +367,53 @@ describe("LiveSessionController.addReference", () => {
 		const placeholder = obfuscator.obfuscate(secret);
 		expect(received).toEqual([spokenReference(`token: ${placeholder}`)]);
 		expect(message?.content).toBe(`token: ${placeholder}`);
+	});
+
+	it("reports a paste it could not protect, keeping the call and later pastes going", async () => {
+		const token = "sk-proj-Q8vT2mXk9LpR4sWz7YbN3cHd6FgJ1aKe5UiO0";
+		const { session } = createSession();
+		const { live, heard, phases, terminals, referenceErrors, referenceError } = await startCall(session);
+		const failure = new Error("secret store is locked");
+		vi.spyOn(session, "registerNamedSecret").mockImplementationOnce(async () => {
+			throw failure;
+		});
+		const done = recorded(session, 1);
+		expect(live.addReference(`curl -H "Authorization: Bearer ${token}"`)).toBe(true);
+		expect(live.addReference("plain notes")).toBe(true);
+		const [[message], received] = await Promise.all([
+			done,
+			heard(appended => appended.length >= 1),
+			referenceError(),
+		]);
+
+		expect(referenceErrors).toEqual([failure]);
+		// The unprotected paste reached neither model; the next one went through.
+		expect(received).toEqual([spokenReference("plain notes")]);
+		expect(message?.content).toBe("plain notes");
+		expect(JSON.stringify(session.messages)).not.toContain(token);
+		expect(terminals).toEqual([]);
+		expect(phases).not.toContain("error");
+	});
+
+	it("reports a paste the session could not record, keeping the call and later pastes going", async () => {
+		const { session } = createSession();
+		const { live, heard, phases, terminals, referenceErrors, referenceError } = await startCall(session);
+		const failure = new Error("session file is read-only");
+		vi.spyOn(session, "sendCustomMessage").mockImplementationOnce(async () => {
+			throw failure;
+		});
+		expect(live.addReference("lost note")).toBe(true);
+		await referenceError();
+		const done = recorded(session, 1);
+		expect(live.addReference("kept note")).toBe(true);
+		const [[message], received] = await Promise.all([done, heard(appended => appended.length >= 2)]);
+
+		expect(referenceErrors).toEqual([failure]);
+		expect(received).toEqual([spokenReference("lost note"), spokenReference("kept note")]);
+		expect(message?.content).toBe("kept note");
+		expect(session.messages.filter(isReference).map(entry => entry.content)).toEqual(["kept note"]);
+		expect(terminals).toEqual([]);
+		expect(phases).not.toContain("error");
 	});
 });
 

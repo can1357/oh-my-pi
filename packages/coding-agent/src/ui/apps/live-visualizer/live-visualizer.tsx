@@ -12,13 +12,14 @@
  * non-blank draft to `onReference`, which empties it once added. Space
  * toggles mute while the draft is empty and types a space otherwise; Escape
  * and Ctrl+C clear a draft, and end the call when there is none; the
- * configured stop chords always end it.
+ * configured stop chords always end it. While a draft is pending the Mute and
+ * End call buttons advertise no Space / Escape keycap.
  *
  * The terminal draws a rounded box with a two-row spectrum animated by the
  * call's frame counter (the `omp.app.live` look); natively the host animates
  * the wave meter, so the frame ticks leave the tree unchanged.
  */
-import { type JSXNode, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../../styles/apps/live-visualizer/look";
@@ -100,6 +101,28 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			</row>
 		);
 	};
+	// While a draft is pending Space types and Escape clears it, so the buttons advertise neither key:
+	// a host that fires a keycap before the card sees the key must not mute or end the call.
+	const drafting = computed(() => model.draft().text !== "");
+	const mute = () => (model.phase() === "muted" ? "Unmute" : "Mute");
+	const actions = (): JSXNode => {
+		const typing = drafting();
+		return untrack(() => [
+			<ActionButton
+				id="mute"
+				label={mute}
+				title={() => (typing ? mute() : `${mute()}  ${formatTooltipKey("space")}`)}
+				keys={typing ? undefined : ["space"]}
+			/>,
+			<ActionButton
+				id="end"
+				label="End call"
+				title={typing ? "End call" : "End call  esc"}
+				tone="error"
+				keys={typing ? undefined : ["escape"]}
+			/>,
+		]);
+	};
 	const root = (
 		<card
 			role="omp.app.live"
@@ -152,13 +175,7 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				{status}
 				<spacer grow={1} />
-				<ActionButton
-					id="mute"
-					label={() => (model.phase() === "muted" ? "Unmute" : "Mute")}
-					title={() => `${model.phase() === "muted" ? "Unmute" : "Mute"}  ${formatTooltipKey("space")}`}
-					keys={["space"]}
-				/>
-				<ActionButton id="end" label="End call" title="End call  esc" tone="error" keys={["escape"]} />
+				{actions}
 			</row>
 		</card>
 	) as UiNode;

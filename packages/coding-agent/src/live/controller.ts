@@ -50,6 +50,8 @@ export interface LiveSessionCallbacks {
 	onTranscript(transcript: LiveTranscript | undefined): void;
 	/** Reports one terminal stop, optionally carrying its cause. */
 	onTerminal(error?: Error): void;
+	/** A pasted text could not be added; the call continues. */
+	onReferenceError?(error: Error): void;
 }
 
 /** Dependencies and presentation callbacks for a live session. */
@@ -284,9 +286,10 @@ export class LiveSessionController {
 		if (!pasted || !this.#connected || this.#stopped) return false;
 		const reference: LiveReference = { text: pasted, sessionId: this.#session.sessionId };
 		// Chained: protecting secrets waits on the session, and references reach both models in paste order.
+		// A failed paste is reported and the chain goes on, so later pastes still deliver.
 		this.#referenceChain = this.#referenceChain
 			.then(() => this.#deliverReference(reference))
-			.catch(cause => this.#reportFailure(toError(cause)));
+			.catch(cause => this.#reportReferenceError(cause));
 		return true;
 	}
 
@@ -480,7 +483,18 @@ export class LiveSessionController {
 					{ customType: LIVE_REFERENCE_MESSAGE_TYPE, content: text, display: true, attribution: "agent" },
 					deliverAs ? { deliverAs } : undefined,
 				)
-				.catch(cause => this.#reportFailure(toError(cause)));
+				.catch(cause => this.#reportReferenceError(cause));
+		}
+	}
+
+	/** A failed paste costs only itself: the call stays up. A broken transport still ends it in {@link #queueSend}. */
+	#reportReferenceError(cause: unknown): void {
+		const error = toError(cause);
+		logger.warn("Live reference was not added", { error: error.message });
+		try {
+			this.#callbacks.onReferenceError?.(error);
+		} catch (callbackError) {
+			logger.debug("Live reference error callback threw", { error: toError(callbackError).message });
 		}
 	}
 

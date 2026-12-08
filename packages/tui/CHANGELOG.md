@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Single-line input fields stay responsive with very long text, such as a large paste, instead of slowing down on every redraw ([#22241](https://github.com/can1357/oh-my-pi/pull/22241) by [@brotherlymite](https://github.com/brotherlymite))
+
 ## [19.4.9] - 2026-12-08
 
 ### Added
@@ -10,8 +14,7 @@
 
 ### Fixed
 
-- Fixed an issue where exiting while terminal output was backed up could hang or leave synchronized output enabled ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield)).
-- Single-line input fields stay responsive with very long text, such as a large paste, instead of slowing down on every redraw.
+- Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07
 

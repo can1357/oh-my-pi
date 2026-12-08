@@ -276,6 +276,24 @@ describe("LiveCommandController", () => {
 			await controller.stop();
 		}
 	});
+
+	it("shows a failed add in the call panel and keeps the call", async () => {
+		const { ctx, dialogs } = createContext();
+		const { controller, created } = stubbed(ctx);
+		try {
+			await controller.handleCommand();
+			created[0]!.callbacks.onReferenceError?.(new Error("session write failed\nEACCES"));
+
+			const rows = panelRows(dialogs[0]!.node);
+			expect(rows.some(row => row.includes("Could not add the pasted text: session write failed EACCES"))).toBe(
+				true,
+			);
+			expect(controller.active).toBe(true);
+			expect(dialogs[0]!.closed).toBe(false);
+		} finally {
+			await controller.stop();
+		}
+	});
 });
 
 describe("LiveSessionController with a caller-owned peer", () => {

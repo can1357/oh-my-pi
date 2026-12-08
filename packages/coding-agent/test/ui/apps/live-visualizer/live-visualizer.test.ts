@@ -4,6 +4,7 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createLiveCallModel, LiveVisualizer, MAX_REFERENCE_LENGTH } from "../../../../src/ui/apps/live-visualizer";
 import { keyEvent } from "../../../helpers/input-harness";
+import { nativeShell } from "../../../helpers/native-shell";
 import { appSuite, paintAppRows } from "../harness";
 
 test("the live visualizer shows ASCII key names for mute and end", () => {
@@ -160,6 +161,39 @@ describe("the context field", () => {
 		expect(card.onReference).toHaveBeenCalledWith(full);
 		expect(card.model.draft().text).toBe("");
 	});
+});
+
+test("natively, Mute and End call advertise Space and Escape only while no draft is pending", async () => {
+	await using ui = await nativeShell();
+	const model = createLiveCallModel();
+	const panel = ui.shell.overlays.show(() =>
+		LiveVisualizer({ model, onStop: () => {}, onToggleMute: () => {}, onReference: () => true }),
+	);
+	try {
+		const buttons = () => ({ mute: ui.node("button", "mute").p, end: ui.node("button", "end").p });
+		const type = (from: number, to: number, text: string) => {
+			const len = model.draft().text.length;
+			ui.send({ ev: "edit", sf: ui.sf, id: ui.node("input").id, from, to, text, cursor: from + text.length, len });
+		};
+
+		expect(buttons().mute.keys).toEqual(["space"]);
+		expect(buttons().end).toMatchObject({ keys: ["escape"], title: "End call  esc" });
+		expect(buttons().mute.title).not.toBe("Mute");
+
+		type(0, 0, "a");
+		type(1, 1, " b");
+		expect(model.draft().text).toBe("a b");
+		expect(buttons().mute).toMatchObject({ title: "Mute" });
+		expect(buttons().mute.keys).toBeUndefined();
+		expect(buttons().end).toMatchObject({ title: "End call" });
+		expect(buttons().end.keys).toBeUndefined();
+
+		type(0, 3, "");
+		expect(buttons().mute.keys).toEqual(["space"]);
+		expect(buttons().end).toMatchObject({ keys: ["escape"], title: "End call  esc" });
+	} finally {
+		panel.close();
+	}
 });
 
 const TRANSCRIPT = "hello   world\nthis is a long transcript 日本語 ".repeat(5);

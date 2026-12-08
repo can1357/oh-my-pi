@@ -173,6 +173,11 @@ export class LiveCommandController {
 					this.#finish(session, error);
 					notifyRemote(() => remote?.onEnd?.(error));
 				},
+				onReferenceError: error => {
+					if (this.#visualizer !== visualizer) return;
+					// `warn` flattens the message to one sanitized line.
+					visualizer.warn(`Could not add the pasted text: ${error.message}`);
+				},
 			},
 		};
 		let session: LiveSessionController;
