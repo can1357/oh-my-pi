@@ -58,7 +58,9 @@ describe("read range arguments", () => {
 
 		expect(await readText({ path: "n.txt", offset: 20, limit: 3, raw: true })).toBe("line 20\nline 21\nline 22\n");
 		expect(await readText({ path: "n.txt:20-22", raw: true })).toBe("line 20\nline 21\nline 22\n");
-		expect(await readText({ path: "n.txt:20-22", offset: 20, limit: 3, raw: true })).toBe("line 20\nline 21\nline 22\n");
+		expect(await readText({ path: "n.txt:20-22", offset: 20, limit: 3, raw: true })).toBe(
+			"line 20\nline 21\nline 22\n",
+		);
 	});
 
 	it("reads normally when range arguments are sent as null or raw: false", async () => {
@@ -73,18 +75,24 @@ describe("read range arguments", () => {
 	});
 
 	it("translates range arguments after agent-loop validation", async () => {
-		const validated = validateAgentToolArguments(tool as never, {
-			type: "toolCall",
-			id: "call-1",
-			name: "read",
-			arguments: { path: "n.txt", offset: 20, limit: 3, raw: true },
-		} as never);
+		const validated = validateAgentToolArguments(
+			tool as never,
+			{
+				type: "toolCall",
+				id: "call-1",
+				name: "read",
+				arguments: { path: "n.txt", offset: 20, limit: 3, raw: true },
+			} as never,
+		);
 		expect(await readText(validated as Record<string, unknown>)).toBe("line 20\nline 21\nline 22\n");
 	});
 
 	it("translates URLs and internal URLs with proper host-port slash and scheme selector checks", () => {
 		expect(translateReadRangeArguments({ offset: 10, limit: 5 }, "https://example.com:8080")).toBe(
 			"https://example.com:8080/:10-14",
+		);
+		expect(translateReadRangeArguments({ offset: 10, limit: 5 }, "https://example.com:raw")).toBe(
+			"https://example.com/:raw:10-14",
 		);
 		expect(translateReadRangeArguments({ offset: 10, limit: 5 }, "https://example.com/a:raw")).toBe(
 			"https://example.com/a:raw:10-14",
@@ -93,7 +101,7 @@ describe("read range arguments", () => {
 		expect(translateReadRangeArguments({ offset: 10, limit: 5 }, "ssh://box/etc/hosts")).toBe(
 			"ssh://box/etc/hosts:10-14",
 		);
-		expect(() => translateReadRangeArguments({ offset: 1, limit: 5 }, "cfg://read")).toThrow(
+		expect(() => translateReadRangeArguments({ offset: 1, limit: 5 }, "mcp://server/doc")).toThrow(
 			"Put the line range in path instead:",
 		);
 	});
