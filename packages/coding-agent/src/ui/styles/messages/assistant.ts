@@ -313,7 +313,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			if (!term.head?.length) continue;
 			if (rows.length > 0) rows.push("");
 			const line = (row: RequestRow): string => row.map(span => theme.fg(span.s ?? "muted", span.t)).join("");
-			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx))} ${line(term.head)}`, cx.width));
+			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width));
 			for (const row of term.details ?? []) rows.push(...paddedText(line(row), cx.width));
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
