@@ -420,7 +420,7 @@ function writeFigure(
 	return {
 		lang,
 		source: content.replace(/\r/g, ""),
-		closed: result !== undefined || state.argsComplete,
+		closed: result !== undefined || state.argsComplete || state.cancelled === true,
 	};
 }
 
@@ -495,8 +495,8 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 				// Before the tool resolves its target, the link names the file the argument points at.
 				...(raw && args.content !== undefined ? { link: pendingLinkPath(raw) } : {}),
 				call: true,
-				streaming: !state.argsComplete,
-				spinning: !state.argsComplete,
+				streaming: !state.argsComplete && !state.cancelled,
+				spinning: !state.argsComplete && !state.cancelled,
 			},
 		};
 	},
