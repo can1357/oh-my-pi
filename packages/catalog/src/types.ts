@@ -1548,21 +1548,24 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 	? ResolvedOpenRouterCompat
-	: TApi extends "openai-completions" | "openai-images"
+	: TApi extends "openai-completions"
 		? ResolvedOpenAICompat
-		: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
-			? ResolvedOpenAIResponsesCompat
-			: TApi extends "anthropic-messages"
-				? ResolvedAnthropicCompat
-				: TApi extends "bedrock-converse-stream"
-					? ResolvedBedrockCompat
-					: TApi extends "devin-agent"
-						? ResolvedDevinCompat
-						: TApi extends "google-generative-ai" | "google-vertex"
-							? ResolvedGoogleCompat
-							: TApi extends "ollama-chat"
-								? ResolvedOllamaCompat
-								: undefined;
+		: // Image rows carry compat only when they configure `extraBody`.
+			TApi extends "openai-images"
+			? ResolvedOpenAICompat | undefined
+			: TApi extends "openai-responses" | "azure-openai-responses" | "openai-codex-responses"
+				? ResolvedOpenAIResponsesCompat
+				: TApi extends "anthropic-messages"
+					? ResolvedAnthropicCompat
+					: TApi extends "bedrock-converse-stream"
+						? ResolvedBedrockCompat
+						: TApi extends "devin-agent"
+							? ResolvedDevinCompat
+							: TApi extends "google-generative-ai" | "google-vertex"
+								? ResolvedGoogleCompat
+								: TApi extends "ollama-chat"
+									? ResolvedOllamaCompat
+									: undefined;
 
 /**
  * A configured snapcompact frame shape: a snapcompact shape variant name

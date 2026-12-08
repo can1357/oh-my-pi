@@ -32,11 +32,10 @@ export async function generateOpenAIImage(
 	const isXAI = model.provider === "xai" || model.provider === "xai-oauth";
 	// Provider-specific body params (e.g. `watermark: false` for SenseNova) ride the
 	// same `compat.extraBody` knob chat transports honor.
-	const extraBody = (model.compat as { extraBody?: Record<string, unknown> } | undefined)?.extraBody;
-	const withExtraBody = <T extends Record<string, unknown>>(body: T): T =>
-		extraBody ? ({ ...body, ...extraBody } as T) : body;
-	const generationBody = withExtraBody(
-		isXAI
+	// Hand-built models may carry no resolved compat.
+	const extraBody = (model as Model<"openai-images">).compat?.extraBody;
+	const generationBody: Record<string, unknown> = {
+		...(isXAI
 			? {
 					model: wireModelId,
 					prompt: request.prompt,
@@ -51,8 +50,9 @@ export async function generateOpenAIImage(
 					n: count,
 					...(isGptImage ? {} : { response_format: "b64_json" }),
 					...(size ? { size } : {}),
-				},
-	);
+				}),
+		...extraBody,
+	};
 	const inputImages = request.inputImages ?? [];
 	if (isXAI && inputImages.length > XAI_MAX_EDIT_IMAGES) {
 		throw new AIError.ValidationError(
