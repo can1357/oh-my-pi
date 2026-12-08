@@ -1,0 +1,206 @@
+---
+group: Using omp
+slug: voice
+title: Voice
+lede: Hold a spoken conversation with omp, dictate prompts instead of typing them, and have replies read aloud.
+---
+
+omp has three voice features. They are independent: turn on the ones you want.
+
+| You want to | Use | What it needs |
+| --- | --- | --- |
+| Talk with omp hands-free | Live voice, `/live` | A ChatGPT sign-in, or your own realtime voice server |
+| Speak a prompt instead of typing it | Dictation | `stt.enabled`, and a speech model that omp downloads once |
+| Hear omp's replies | Speech output | `speech.enabled`, and a small voice model that omp downloads once |
+
+Dictation and speech output run on your machine by default. Live voice sends your audio to the voice service.
+
+## Talk to omp live
+
+Type `/live` or press `Ctrl+L`. The composer is replaced by a call panel and omp starts listening.
+
+```text
+/live
+```
+
+Say what you want, the same way you would type it. A realtime voice model listens and answers out loud. When your request needs real work in the project, it hands the request to your normal omp session, with the same model, tools, and approvals, and then tells you the result. While a call is active, omp writes its answers as plain sentences that are easy to say, not as tables or code.
+
+| Key | During a call |
+| --- | --- |
+| `Space` | Mute or unmute your microphone |
+| `Esc` or `Ctrl+C` | End the call |
+| `Ctrl+L` | End the call |
+
+Live voice uses your ChatGPT account. Sign in with `/login openai-codex`. See [Providers](/docs/providers).
+
+### Change the voice
+
+Set `live.voice`. The default is `sol`. The other voices are `arbor`, `aube`, `breeze`, `bubbie`, `cove`, `ember`, `haetsal`, `hanul`, `himari`, `juniper`, `leher`, `maple`, `marin`, `miko`, `neer`, `porto`, `rindo`, `rio`, `rivage`, `selva`, `sonna`, `spruce`, `tinta`, `vale`, and `viola`.
+
+```sh
+omp config set live.voice maple
+```
+
+### Use your own voice server
+
+Live voice can connect to any server that speaks the OpenAI Realtime protocol over WebRTC. This works without a ChatGPT account, and with a local server it works offline.
+
+```yaml
+live:
+  endpoint: http://127.0.0.1:8080/v1
+  apiKey: MY_VOICE_KEY
+  voice: alloy
+```
+
+`live.apiKey` takes the key itself, the name of an environment variable, or a `!command` that prints the key. It is sent only to that endpoint. With a custom endpoint, `live.voice` accepts any voice name the server knows.
+
+## Dictate a prompt
+
+Dictation turns speech into text in the composer. Turn it on once:
+
+```sh
+omp config set stt.enabled true
+```
+
+Then hold `Space` in the composer. A microphone replaces the cursor while omp records. Release the key, and omp transcribes what you said into the draft. Edit it and press `Enter` as usual.
+
+A single tap of `Space` still types a space. omp recognizes a hold by the steady repeat of a held key, so your terminal must send key repeats.
+
+The first recording downloads the speech model. To choose a model and download it ahead of time, run:
+
+```sh
+omp setup speech
+```
+
+In [Tern](/docs/tern), the composer also has a microphone button, so you can dictate with a click.
+
+### Send without pressing Enter
+
+`stt.submitTrigger` decides whether dictation sends the prompt for you.
+
+| Value | Behavior |
+| --- | --- |
+| `never` (default) | Insert the text and stay in the composer. |
+| `release` | Send when you release the key, if you said two or more words. |
+| `release-complete` | Send when you release the key, if the text ends with sentence punctuation. |
+| `say-submit` | Send when you end with the word "submit". The word is removed. |
+
+### Choose a dictation model
+
+The dictation model is the `dictation` [role](/docs/roles). Set it with `modelRoles.dictation`:
+
+```yaml
+modelRoles:
+  dictation: local/parakeet-tdt-0.6b-v2
+```
+
+| Model | Download | Good for |
+| --- | --- | --- |
+| `local/fluid-speech-pro` (default) | About 800 MB | 25 European languages. Holds up with noise or music in the room. |
+| `local/parakeet-tdt-0.6b-v2` | About 650 MB | The most accurate English dictation. |
+| `local/nemotron-streaming-en-0.6b` | About 630 MB | English, with words appearing in the draft while you speak. |
+| `local/whisper-large-v3-turbo` | About 600 MB | 99 languages. |
+| `local/whisper-small` | About 190 MB | Many languages, lighter on memory. |
+| `local/whisper-base` | About 60 MB | The smallest download. |
+
+Local models keep your audio on your machine. Dictation also works with xAI speech-to-text models such as `xai-oauth/grok-voice-transcribe-2.0`, which send the recording to xAI.
+
+Run `omp models --kind stt` to list the dictation models you can use.
+
+### Change the dictation key
+
+Push-to-talk and the toggle are separate [keybindings](/docs/keybindings). To stop `Space` from recording and use a toggle key instead, put this in `~/.omp/agent/keybindings.yml`:
+
+```yaml
+app.stt.pushToTalk: []
+app.stt.toggle: Ctrl+Shift+S
+```
+
+## Hear replies
+
+Turn on `speech.enabled` and omp reads its replies aloud while they stream.
+
+```yaml
+speech:
+  enabled: true
+  mode: yield
+  voice: edwin
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `speech.enabled` | `false` | Reads replies aloud. |
+| `speech.mode` | `assistant` | What to read: `assistant` (replies), `all` (replies and thinking), or `yield` (only the final reply of a turn). |
+| `speech.voice` | `harper` | The voice. |
+| `speech.speed` | `1` | Speaking rate, from `0.8` to `1.3`. |
+| `speech.enhanced` | `false` | Rewrites each reply into natural spoken prose with a small model first. It describes code and drops links and formatting. |
+| `speech.cloud` | `false` | Speaks through the cloud speech models in the `speech` role instead of the local voice. Each spoken passage is sent to that provider. |
+
+The local voices are `harper`, `hadley`, `delia`, and `everly` (American, female); `easton`, `preston`, `miles`, and `trevor` (American, male); `maeve` and `bryony` (British, female); and `edwin` and `hugh` (British, male). The local voice model speaks English and is a download of about 68 MB.
+
+Speech output pauses during a live call.
+
+## Speak text from the shell
+
+`omp say` speaks text with the local voice, or writes it to a WAV file.
+
+```sh
+omp say "hello world"
+omp say --file notes.md --voice edwin --speed 1.2
+omp say "hello world" --out /tmp/hello.wav
+```
+
+## Let omp create audio files
+
+Turn on `speechgen.enabled` to give omp a tool that writes speech to an audio file. Ask for it in plain language:
+
+```text
+Read the release notes in CHANGELOG.md and save a one-minute spoken summary to summary.wav.
+```
+
+The tool uses the `speech` role. By default that is the local voice, which writes WAV files. Cloud speech models can also write MP3. `tts.localVoice` and `tts.localSpeed` set the local voice and rate for this tool and for `omp say`.
+
+## Settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `live.voice` | `sol` | Voice of live calls. |
+| `live.endpoint` | unset | Your own realtime voice server. Unset uses ChatGPT. |
+| `live.apiKey` | unset | Key sent to `live.endpoint`. |
+| `stt.enabled` | `false` | Turns dictation on. |
+| `stt.submitTrigger` | `never` | When dictation sends the prompt. |
+| `stt.language` | `en` | Language to transcribe. |
+| `speechgen.enabled` | `false` | Lets omp write speech to audio files. |
+| `tts.localVoice` | `harper` | Local voice for audio files and `omp say`. |
+| `tts.localSpeed` | `1` | Speaking rate for audio files and `omp say`, from `0.8` to `1.3`. |
+
+The `speech.*` settings are listed under [Hear replies](#hear-replies).
+
+## Keybindings
+
+| Action | Default key | What it does |
+| --- | --- | --- |
+| `app.live.toggle` | `Ctrl+L` | Start or stop live voice |
+| `app.stt.pushToTalk` | `Space` (hold) | Record while held, transcribe on release |
+| `app.stt.toggle` | unbound | Start or stop a recording |
+
+`Ctrl+L` does not clear the screen in omp.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| **No Codex OAuth credential is available for a live call.** | Sign in with `/login openai-codex`, or set `live.endpoint`. |
+| **Live audio requires the openai-codex session provider or live.endpoint in offline mode.** | In offline mode, live voice needs a ChatGPT session model or your own endpoint. Set `live.endpoint`. |
+| **Speech-to-text is disabled. Enable it in settings: stt.enabled** | Turn on `stt.enabled`. |
+| **End live mode before using push-to-talk speech input.** | End the call first. Dictation and live voice do not run together. |
+| Holding `Space` types spaces | Your terminal does not send key repeats. Bind `app.stt.toggle` and use that key instead. |
+| **No speech detected.** | Speak closer to the microphone, or check which input device the system uses. |
+| The first recording starts late | The speech model is loading. Later recordings start at once. |
+
+## Related
+
+- [Tern](/docs/tern): the microphone button and the call panel
+- [Models & roles](/docs/roles): the `speech` and `dictation` roles
+- [Keybindings](/docs/keybindings): how to change keys
+- [What leaves your machine](/docs/privacy): what cloud voice features send

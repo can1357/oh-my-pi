@@ -863,6 +863,8 @@ Current runtime note: `ExtensionRunner.emitResourcesDiscover(...)` is implemente
 
 `registerTool` uses `ToolDefinition` from `types.ts`. Its `parameters` field accepts omptype schemas; the injected TypeBox compatibility shim remains available for legacy extensions.
 
+For tools mounted as shell commands after `cd`, a top-level string property marked `"x-omp-path": "cwd"` receives the shell's working directory when omitted; mark it only when the tool resolves its relative paths against that property. If a top-level JSON Schema property such as `path` refers to a remote repository rather than a local filesystem, give it `"x-omp-path": false` to exempt it from the shell's working-directory check.
+
 Prefer registration in the factory, but tools discovered later (for example in
 `session_start`) are also mounted into the live registry. Registrations made
 inside a dispatched event handler are flushed before that handler completes;

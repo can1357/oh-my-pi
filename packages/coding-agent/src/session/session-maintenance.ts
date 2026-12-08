@@ -574,6 +574,7 @@ export interface SessionMaintenanceHost {
 		) => void;
 		onError?: () => void;
 	}): void;
+	onSpeculationChange?: () => void;
 	scheduleCompactionContinuation(options: {
 		generation: number;
 		autoContinue: boolean;
@@ -930,6 +931,7 @@ export class SessionMaintenance {
 		if (!run) return;
 		this.#speculation = undefined;
 		run.controller.abort();
+		this.#host.onSpeculationChange?.();
 	}
 
 	/** Assistant timestamp whose post-turn maintenance must be skipped once. */
@@ -2662,14 +2664,17 @@ export class SessionMaintenance {
 		// Keyed now: the session can switch before the run settles.
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
+		this.#host.onSpeculationChange?.();
 		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			if (this.#speculation === run) this.#speculation = undefined;
-			// Keyed by the live model even when a compaction-model candidate made the
-			// failing request: every consumer checks the live model, and a false hit
+			if (this.#speculation === run) {
+				this.#speculation = undefined;
+				this.#host.onSpeculationChange?.();
+			}
+			// Speculative compaction failures are non-fatal: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
 			// HTTP status classify by message text, so an unrecognised transient
 			// failure costs the same single early fallback.
@@ -2821,7 +2826,10 @@ export class SessionMaintenance {
 		contextTokens: number,
 	): Promise<void> {
 		const clear = () => {
-			if (this.#speculation === run) this.#speculation = undefined;
+			if (this.#speculation === run) {
+				this.#speculation = undefined;
+				this.#host.onSpeculationChange?.();
+			}
 		};
 		const model = this.#model;
 		if (!model) return clear();
@@ -2914,6 +2922,7 @@ export class SessionMaintenance {
 		}
 		if (signal.aborted || this.#speculation !== run) return;
 		run.armed = armed;
+		this.#host.onSpeculationChange?.();
 		logger.debug("Speculative compaction armed", {
 			method,
 			snapshotLeafId,
@@ -3023,6 +3032,7 @@ export class SessionMaintenance {
 		const run = this.#speculation;
 		if (!run) return undefined;
 		this.#speculation = undefined;
+		this.#host.onSpeculationChange?.();
 		if (!run.armed) {
 			run.controller.abort();
 			return undefined;
