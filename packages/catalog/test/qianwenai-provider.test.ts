@@ -12,6 +12,12 @@ describe("qianwenai provider", () => {
 		expect(providerEntry("qianwenai")?.defaultModel).toBe("qwen4-max");
 	});
 
+	test("ships the Qwen4 seeds as static models", () => {
+		const ids = (qianwenAiModelManagerOptions({ apiKey: "k" }).staticModels ?? []).map(model => model.id);
+		expect(ids).toContain("qwen4-max");
+		expect(ids).toContain("qwen4-35b-a3b");
+	});
+
 	test("discovers only with a configured key", () => {
 		expect(qianwenAiModelManagerOptions({ apiKey: "k" }).fetchDynamicModels).toBeDefined();
 		expect(qianwenAiModelManagerOptions({}).fetchDynamicModels).toBeUndefined();

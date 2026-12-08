@@ -3605,15 +3605,31 @@ export function qianfanModelManagerOptions(config?: ProviderConfig): ModelManage
 
 /** 千问AI平台: Alibaba's China-facing Model Studio endpoint (OpenAI-compatible). */
 export function qianwenAiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const staticModels = seedModels<"openai-completions">("qianwenai");
+	const seedsById = new Map(staticModels.map(model => [model.id, model]));
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "qianwenai",
 		defaultBaseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
 		config,
 		requireApiKey: true,
-		// The platform's `/models` interleaves image, video, TTS and ASR rows with chat models.
+		// The platform's `/models` rows carry no capabilities; the seeds hold the
+		// published Qwen4 limits, prices and video input, so they win over a bare id.
+		staticModels,
 		filterModel: (_entry, model) => !isExcludedModel("qianwenai", model.id),
-		mapModel: mapWithBundledReference,
+		mapModel: (entry, defaults, reference) => {
+			const seed = seedsById.get(defaults.id);
+			if (seed) {
+				return {
+					...seed,
+					id: defaults.id,
+					api: defaults.api,
+					provider: defaults.provider,
+					baseUrl: defaults.baseUrl,
+				};
+			}
+			return mapWithBundledReference(entry, defaults, reference);
+		},
 		dynamicModelsAuthoritative: true,
 	});
 }
