@@ -1,6 +1,7 @@
 /** Cumulative row positions for the app-owned fullscreen transcript (separators belong to the block below). */
 import type { UiNode } from "../node";
 import { type Accessor, computed, createRoot, onCleanup, signal, untrack } from "../reactive";
+import type { MarkdownCodeBlock } from "../text/markdown";
 
 export interface TranscriptEntry {
 	readonly node: UiNode;
@@ -8,6 +9,14 @@ export interface TranscriptEntry {
 	readonly lead: number;
 	readonly index: number;
 	readonly size: number;
+}
+
+export interface TranscriptCodeBlockHit {
+	readonly entry: TranscriptEntry;
+	readonly index: number;
+	readonly block: MarkdownCodeBlock;
+	readonly startRow: number;
+	readonly endRow: number;
 }
 
 /** One immutable layout of the transcript; {@link transcriptIndex} builds them incrementally. */
@@ -20,6 +29,7 @@ export class TranscriptDocument {
 		readonly lines: (node: UiNode) => readonly string[],
 		entries: readonly TranscriptEntry[],
 		readonly rows: number,
+		readonly codeBlocks?: (node: UiNode) => readonly MarkdownCodeBlock[] | undefined,
 	) {
 		this.#entries = entries;
 	}
@@ -48,6 +58,24 @@ export class TranscriptDocument {
 	line(row: number): string {
 		const entry = this.at(row);
 		return entry ? (this.lines(entry.node)[row - entry.top - entry.lead] ?? "") : "";
+	}
+
+	/** Fenced code block covering document `row` inside its entry, if any. */
+	codeBlockAt(row: number): TranscriptCodeBlockHit | undefined {
+		const entry = this.at(row);
+		if (!entry || !this.codeBlocks) return undefined;
+		const localRow = row - entry.top - entry.lead;
+		if (localRow < 0) return undefined;
+		const blocks = this.codeBlocks(entry.node);
+		if (!blocks?.length) return undefined;
+		for (let i = 0; i < blocks.length; i++) {
+			const block = blocks[i]!;
+			if (localRow >= block.startRow && localRow <= block.endRow) {
+				const base = entry.top + entry.lead;
+				return { entry, index: i, block, startRow: base + block.startRow, endRow: base + block.endRow };
+			}
+		}
+		return undefined;
 	}
 }
 
@@ -85,6 +113,7 @@ export function transcriptIndex(
 	main: Accessor<readonly UiNode[]>,
 	lines: (node: UiNode) => readonly string[],
 	separator: (above: UiNode, below: UiNode) => number,
+	codeBlocks?: (node: UiNode) => readonly MarkdownCodeBlock[] | undefined,
 ): TranscriptIndex {
 	return createRoot(dispose => {
 		// The live layout; every `read` that changed it hands out a copy, so a painted snapshot never moves.
@@ -269,7 +298,7 @@ export function transcriptIndex(
 						}
 					}
 				}
-				return new TranscriptDocument(lines, entries.slice(), rows);
+				return new TranscriptDocument(lines, entries.slice(), rows, codeBlocks);
 			},
 			{ equals: false },
 		);

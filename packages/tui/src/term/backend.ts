@@ -74,7 +74,13 @@ import {
 	transcriptIndex,
 } from "./transcript-document";
 import { TranscriptSearch } from "./transcript-search";
-import { TranscriptPointer } from "./transcript-pointer";
+import type { TranscriptLinkHit } from "./transcript-links";
+import {
+	type TranscriptBlockAction,
+	type TranscriptBlockActionId,
+	type TranscriptBlockActionTarget,
+	TranscriptPointer,
+} from "./transcript-pointer";
 import { type WidgetContext, widgetContext, widgetFor } from "./widgets";
 import "./painters";
 
@@ -186,6 +192,21 @@ export interface TermBackendOptions {
 	readonly exitTranscript?: Accessor<boolean>;
 	/** Whether a transcript node starts a semantic prompt. */
 	readonly isPrompt?: (node: UiNode) => boolean;
+	/** Open a link or local file path clicked in the fullscreen transcript. */
+	readonly openLink?: (link: TranscriptLinkHit) => boolean | void;
+	/** Quick actions offered on a selected/hovered fullscreen transcript block or code block (e.g. Copy, View). */
+	readonly blockActions?: (
+		node: UiNode,
+		target?: TranscriptBlockActionTarget,
+	) => readonly TranscriptBlockAction[] | undefined;
+	/** Run a quick action clicked on a fullscreen transcript block or code block. */
+	readonly onBlockAction?: (
+		node: UiNode,
+		action: TranscriptBlockActionId,
+		target?: TranscriptBlockActionTarget,
+	) => void;
+	/** Read the platform PRIMARY selection (Linux middle-click paste into editable fields). */
+	readonly readPrimarySelection?: () => Promise<string> | string;
 	/**
 	 * Mark replayed history rows again (OSC 133 prompt zones). Off where the terminal keeps the marks a
 	 * scrollback clear erased, so each replay would add another set. Default true.
@@ -269,11 +290,49 @@ function screenAbove(pin: Pin | undefined, width: number, height: number): numbe
 }
 
 interface Placed {
+	readonly node?: UiNode;
 	readonly block: Block;
 	/** Viewport row of the block's first row. */
 	readonly top: number;
 	/** Viewport column of the block's first column. */
 	readonly left: number;
+}
+
+/** First non-readonly `editor` or `input` in `node`'s subtree (for middle-click PRIMARY paste). */
+function findEditableField(node: UiNode): UiNode | undefined {
+	if (node.disposed) return undefined;
+	if (node.kind === "editor" || node.kind === "input") {
+		const props = node.props() as { readonly?: boolean; hidden?: boolean };
+		return props.readonly === true || props.hidden === true ? undefined : node;
+	}
+	if ((node.props() as { hidden?: boolean }).hidden === true) return undefined;
+	for (const child of node.children()) {
+		const found = findEditableField(child);
+		if (found) return found;
+	}
+	return undefined;
+}
+
+/** True when every node along `path` is live and visible. */
+function isVisiblePath(path: readonly UiNode[]): boolean {
+	if (path.length === 0) return false;
+	for (const node of path) {
+		if (node.disposed) return false;
+		if ((node.props() as { hidden?: boolean }).hidden === true) return false;
+	}
+	return true;
+}
+
+/** True when any node along `path` handles paste events (e.g. a dock dialog forwarding draft paste). */
+function hasPasteHandler(path: readonly UiNode[]): boolean {
+	return path.some(node => node.handlers.onPaste !== undefined);
+}
+
+/** True when every node along `path` to editable `target` is live, visible, and writable. */
+function isEditablePath(path: readonly UiNode[], target: UiNode): boolean {
+	if (!isVisiblePath(path) || path[path.length - 1] !== target) return false;
+	if (target.kind !== "editor" && target.kind !== "input") return false;
+	return (target.props() as { readonly?: boolean }).readonly !== true;
 }
 
 /**
@@ -547,6 +606,8 @@ export class TermBackend {
 	#unpin = false;
 	#nextHistoryId = 1;
 	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
+	/** Exclusive end index in `#hits` of `main` transcript hits (dock and overlay hits start here). */
+	#mainHitsEnd = 0;
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
 	#hitLayer: readonly UiNode[] | undefined;
 	/** The driver lost history: the next frame replays the committed ledger. */
@@ -559,6 +620,20 @@ export class TermBackend {
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	#pointerFocused = true;
+	/** Highest document row seen while paused above the tail (undefined while following). */
+	#seenRows: number | undefined;
+	/** Document row count from the previous fullscreen frame. */
+	#lastDocRows = 0;
+	/** Document width from the previous fullscreen frame (to avoid counting width reflow as unread). */
+	#lastDocWidth: number | undefined;
+	/** Last reported unread row count while paused above the tail. */
+	#lastUnread = 0;
+	/** Snapshot of block row positions and settle states while paused so expanding settled history blocks does not inflate unread. */
+	#seenBlockSizes: Map<UiNode, { readonly top: number; readonly size: number; readonly settled: boolean }> | undefined;
+	/** Dock block vertical extents on screen (for middle-click PRIMARY paste targeting). */
+	readonly #dockRegions: { readonly node: UiNode; top: number; bottom: number }[] = [];
+	/** True when any dock block drew a covering popup (e.g. completion menu) on the last frame. */
+	#dockHasCovering = false;
 	/** Nonmodal sheets and toasts cover transcript cells even where they have no widget hit. */
 	readonly #pointerCovers: { top: number; bottom: number; left: number; right: number; firstHit: number }[] = [];
 	/** Indices of the unsettled `main` nodes, ascending (recomputed when `main` or a settle mark changes). */
@@ -567,6 +642,8 @@ export class TermBackend {
 	/** Disposes the watcher of the last frame's reactive reads. */
 	#disposeWatch: (() => void) | undefined;
 	#running = false;
+	/** Incremented on every `stop()` to invalidate in-flight async callbacks (e.g. PRIMARY paste across suspend/resume). */
+	#runGeneration = 0;
 
 	constructor(options: TermBackendOptions) {
 		this.#surface = options.surface;
@@ -640,6 +717,7 @@ export class TermBackend {
 	stop(): void {
 		if (!this.#running) return;
 		this.#running = false;
+		this.#runGeneration++;
 		this.#leavePointerWindow();
 		this.#closeSearch();
 		clearTimeout(this.#frame);
@@ -802,6 +880,17 @@ export class TermBackend {
 			search.browse();
 			return this.scroll(event.key.id === "pageUp" ? "page-up" : "page-down");
 		}
+		if (
+			event.type === "mouse" &&
+			event.mouse.action === "press" &&
+			event.mouse.button === "middle" &&
+			event.mouse.mods.length === 0 &&
+			event.mouse.row === this.#window?.rows &&
+			this.#options.readPrimarySelection
+		) {
+			this.#pastePrimaryToSearch(search);
+			return true;
+		}
 		const action = search.input(event);
 		if (!action) return false;
 		if (action !== "handled") {
@@ -936,7 +1025,7 @@ export class TermBackend {
 	 * Every height change repaints the subtree, so the painter's last run is the block composed on
 	 * screen.
 	 */
-	#paintDock(width: number, height: number): Block[] {
+	#paintDock(width: number, height: number): { readonly node: UiNode; readonly block: Block }[] {
 		const nodes = this.#surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
@@ -964,7 +1053,7 @@ export class TermBackend {
 			total += next.rows.length - block.rows.length;
 			blocks[i] = next;
 		}
-		return blocks;
+		return nodes.map((node, i) => ({ node, block: blocks[i]! }));
 	}
 
 	/** History must be written again: the next frame prepares a replay (a batch not yet written is dropped). */
@@ -1090,17 +1179,23 @@ export class TermBackend {
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
 		const hits: { hit: Hit; top: number; left: number }[] = [];
+		this.#mainHitsEnd = 0;
 		let cursor: Cell | null = null;
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
 		const layer = flush ? [] : this.#surface.layer();
 		if (this.#hitLayer !== layer) this.#pointer?.blur();
 		this.#pointerCovers.length = 0;
+		this.#dockRegions.length = 0;
+		this.#dockHasCovering = false;
 		this.#hitLayer = layer;
 		/** Draw a layer node over `rows` (centered, or at its `top`/`bottom` anchor). */
 		const place = (rows: string[], node: UiNode): void => {
 			// Modal sheets own the pointer everywhere, including their margins and non-interactive rows.
-			if (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal) hits.length = 0;
+			if (node.kind === "overlay" && (node.props() as { modal?: boolean }).modal) {
+				hits.length = 0;
+				this.#mainHitsEnd = 0;
+			}
 			const overlayCols = node.kind === "overlay" ? overlayWidth(node, width) : width;
 			const block = this.#paint(node, overlayCols);
 			const anchor = layerAnchor(node);
@@ -1134,7 +1229,7 @@ export class TermBackend {
 		const screen = this.#options.screen?.() ?? "inline";
 		if (this.#search && (flush || !this.#searchable())) this.#closeSearch();
 		if (fullscreenAt !== -1) {
-			this.#leavePointerWindow();
+			this.#leavePointerWindow(screen === "fullscreen" && !flush);
 			const block = this.#paint(layer[fullscreenAt]!, width, height);
 			const rows = block.rows.slice(0, height);
 			while (rows.length < height) rows.push("");
@@ -1170,8 +1265,8 @@ export class TermBackend {
 		let dockRows = 0;
 		/** Dock rows drawn over the transcript (a completion popup): they take no room from `main`. */
 		let covering = 0;
-		for (const block of this.#paintDock(width, height)) {
-			dock.push({ block, top: dockRows, left: 0 });
+		for (const { node, block } of this.#paintDock(width, height)) {
+			dock.push({ node, block, top: dockRows, left: 0 });
 			dockRows += block.rows.length;
 			covering += Math.min(block.covering ?? 0, block.rows.length);
 		}
@@ -1551,10 +1646,13 @@ export class TermBackend {
 		} else if (joinedEnd > 0) dropCutImages(viewport, 0, joinedEnd);
 		const dockTop = viewport.length;
 		for (const placed of dock) {
+			const top = dockTop + placed.top;
 			viewport.push(...placed.block.rows);
-			if (placed.block.cursor)
-				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
-			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
+			if (placed.node && placed.block.rows.length > 0) {
+				this.#dockRegions.push({ node: placed.node, top, bottom: top + placed.block.rows.length });
+			}
+			if (placed.block.cursor) cursor = { row: top + placed.block.cursor.row, col: placed.block.cursor.col };
+			for (const hit of placed.block.hits ?? []) hits.push({ hit, top, left: 0 });
 		}
 		// Covering dock rows hide the live rows they draw over (still live: they come back when it closes).
 		const hidden = covering > 0 ? Math.min(dockTop, viewport.length - height) : 0;
@@ -1563,6 +1661,10 @@ export class TermBackend {
 			dropCutImages(viewport, 0, dockTop - hidden);
 			if (cursor) cursor = cursor.row >= hidden ? { row: cursor.row - hidden, col: cursor.col } : null;
 			for (const entry of hits) (entry as { top: number }).top -= hidden;
+			for (const region of this.#dockRegions) {
+				region.top -= hidden;
+				region.bottom -= hidden;
+			}
 		}
 
 		if (layer.length > 0) for (; free > 0; free--) viewport.push("");
@@ -1583,8 +1685,16 @@ export class TermBackend {
 		return true;
 	}
 
-	#leavePointerWindow(): void {
+	#leavePointerWindow(preserveUnread = false): void {
 		this.#window = undefined;
+		if (!preserveUnread) {
+			this.#seenRows = undefined;
+			this.#lastDocRows = 0;
+			this.#lastDocWidth = undefined;
+			this.#lastUnread = 0;
+			this.#seenBlockSizes = undefined;
+		}
+		this.#dockRegions.length = 0;
 		this.#pointer?.reset();
 		this.#pointer = undefined;
 		this.#index?.dispose();
@@ -1617,6 +1727,9 @@ export class TermBackend {
 			wheelLines: options.wheelLines ?? (() => 0),
 			copyOnSelect: options.copyOnSelect ?? (() => true),
 			copy: options.copySelection,
+			openLink: options.openLink,
+			blockActions: options.blockActions,
+			onBlockAction: options.onBlockAction,
 		}));
 	}
 
@@ -1628,6 +1741,7 @@ export class TermBackend {
 				this.#surface.main,
 				node => this.#paint(node, width).rows,
 				this.#options.separator ?? (() => 1),
+				node => this.#paint(node, width).codeBlocks,
 			);
 		}
 		return this.#index.read();
@@ -1648,7 +1762,8 @@ export class TermBackend {
 		const search = this.#search;
 		const dock: Placed[] = [];
 		let dockRows = search ? 1 : 0;
-		for (const block of search ? [] : this.#paintDock(screenWidth, height)) {
+		for (const { node, block } of search ? [] : this.#paintDock(screenWidth, height)) {
+			if ((block.covering ?? 0) > 0) this.#dockHasCovering = true;
 			// Inline dock painters include breathing room between the ledger and controls.
 			// On the fixed screen give leading, purely decorative blank rows back to the transcript.
 			let skip = 0;
@@ -1660,7 +1775,7 @@ export class TermBackend {
 				)
 					skip++;
 			}
-			dock.push({ block, top: dockRows - skip, left: 0 });
+			dock.push({ node, block, top: dockRows - skip, left: 0 });
 			dockRows += block.rows.length - skip;
 		}
 		const room = Math.max(0, height - dockRows);
@@ -1690,6 +1805,54 @@ export class TermBackend {
 					? placed
 					: placeReadingAnchor({ node: first.node, row: skip }, first, doc, width)
 				: undefined;
+		let unread = 0;
+		if (below > 0) {
+			const visibleEnd = Math.min(doc.rows, offset + room);
+			let snapshotStale = !this.#seenBlockSizes || doc.rows !== this.#lastDocRows || this.#lastDocWidth !== width;
+			if (this.#seenRows === undefined) {
+				this.#seenRows =
+					this.#lastDocWidth === width ? Math.min(doc.rows, Math.max(this.#lastDocRows, visibleEnd)) : doc.rows;
+			} else if (this.#lastDocWidth !== undefined && this.#lastDocWidth !== width) {
+				this.#seenRows = Math.min(doc.rows, Math.max(visibleEnd, doc.rows - this.#lastUnread));
+			} else {
+				if (this.#seenBlockSizes) {
+					let historyDelta = 0;
+					for (const [node, prev] of this.#seenBlockSizes) {
+						const entry = doc.entry(node);
+						const settled = isSettled(node);
+						if (!entry || entry.top !== prev.top || entry.size !== prev.size || settled !== prev.settled) {
+							snapshotStale = true;
+						}
+						if (prev.top + prev.size > this.#seenRows) continue;
+						if (!entry) {
+							historyDelta -= prev.size;
+							continue;
+						}
+						if (prev.settled) {
+							historyDelta += entry.size - prev.size;
+						}
+					}
+					if (historyDelta !== 0) this.#seenRows = Math.max(0, this.#seenRows + historyDelta);
+				}
+				this.#seenRows = Math.min(doc.rows, Math.max(this.#seenRows, visibleEnd));
+			}
+			unread = Math.max(0, doc.rows - this.#seenRows);
+			this.#lastUnread = unread;
+			if (snapshotStale) {
+				const sizes = new Map<UiNode, { readonly top: number; readonly size: number; readonly settled: boolean }>();
+				for (const node of main) {
+					const entry = doc.entry(node);
+					if (entry) sizes.set(node, { top: entry.top, size: entry.size, settled: isSettled(node) });
+				}
+				this.#seenBlockSizes = sizes;
+			}
+		} else {
+			this.#seenRows = undefined;
+			this.#lastUnread = 0;
+			this.#seenBlockSizes = undefined;
+		}
+		this.#lastDocRows = doc.rows;
+		this.#lastDocWidth = width;
 
 		// The window: entry rows from the top down, the indicator taking its last row while anchored.
 		const indicator = below > 0 && !lane && room > 1;
@@ -1741,11 +1904,14 @@ export class TermBackend {
 				content: Math.min(content, doc.rows - offset),
 				width,
 				scrollbar: lane && room > 0 && doc.rows > room,
+				unread,
+				jumpButton: lane && room > 1 && below > 0 && !search,
 			},
 			window,
 			this.#options.theme(),
 		);
 		const rows = window;
+		this.#mainHitsEnd = hits.length;
 		if (search) {
 			const bar = search.bar(this.#driver.columns, room);
 			rows.push(bar.text);
@@ -1753,8 +1919,12 @@ export class TermBackend {
 		}
 		const dockTop = rows.length;
 		for (const placed of dock) {
-			for (let row = Math.max(0, -placed.top); row < placed.block.rows.length; row++)
-				rows.push(placed.block.rows[row]!);
+			const startRow = Math.max(0, -placed.top);
+			const regionTop = rows.length;
+			for (let row = startRow; row < placed.block.rows.length; row++) rows.push(placed.block.rows[row]!);
+			if (placed.node && rows.length > regionTop) {
+				this.#dockRegions.push({ node: placed.node, top: regionTop, bottom: rows.length });
+			}
 			if (placed.block.cursor)
 				cursor = { row: dockTop + placed.top + placed.block.cursor.row, col: placed.block.cursor.col };
 			for (const hit of placed.block.hits ?? []) hits.push({ hit, top: dockTop + placed.top, left: 0 });
@@ -1766,6 +1936,10 @@ export class TermBackend {
 			dropCutImages(rows, 0);
 			if (cursor) cursor = cursor.row >= over ? { row: cursor.row - over, col: cursor.col } : null;
 			for (const entry of hits) entry.top -= over;
+			for (const region of this.#dockRegions) {
+				region.top -= over;
+				region.bottom -= over;
+			}
 		}
 		return { rows, cursor };
 	}
@@ -1825,6 +1999,14 @@ export class TermBackend {
 	}
 
 	#onKey(key: KeyEvent): void {
+		if (
+			key.kind !== "release" &&
+			key.id === "escape" &&
+			this.#surface.layer().length === 0 &&
+			!this.#dockHasCovering
+		) {
+			this.#pointer?.clearPinnedBlock();
+		}
 		const focused = this.#surface.focused();
 		const path = focused ? pathTo(this.#regions(), focused) : [];
 		if (bubbleKey(path, key)) return;
@@ -1833,6 +2015,161 @@ export class TermBackend {
 			if (widget?.key?.(focused, key, this.#widgetContext(path))) return;
 		}
 		this.#options.onKey?.(key);
+	}
+
+	#deliverPasteToNode(
+		target: UiNode,
+		text: string,
+		generation: number,
+		layerAtClick: readonly UiNode[] | undefined,
+		focusedAtClick: UiNode | null,
+		allowFocusTransfer: boolean,
+	): void {
+		if (
+			!text ||
+			!this.#running ||
+			generation !== this.#runGeneration ||
+			target.disposed ||
+			this.#search !== undefined ||
+			this.#surface.layer() !== layerAtClick
+		)
+			return;
+		const focusedNow = this.#surface.focused();
+		if (focusedNow !== focusedAtClick && focusedNow !== target) return;
+		if (!allowFocusTransfer && focusedNow !== null && focusedNow !== target) return;
+		const path = pathTo(this.#regions(), target);
+		if (!isEditablePath(path, target)) return;
+		batch(() => {
+			if (this.#surface.focused() !== target) this.#surface.focus(target);
+			const paste = { text };
+			if (!bubblePaste(path, paste)) widgetFor(target)?.paste?.(target, paste, this.#widgetContext(path));
+		});
+		this.requestRender();
+	}
+
+	#pastePrimary(target: UiNode, allowFocusTransfer = false): void {
+		const reader = this.#options.readPrimarySelection;
+		if (!reader) return;
+		if (!isEditablePath(pathTo(this.#regions(), target), target)) return;
+		const generation = this.#runGeneration;
+		const layerAtClick = this.#surface.layer();
+		const focusedAtClick = this.#surface.focused();
+		const result = reader();
+		if (typeof result === "string") {
+			this.#deliverPasteToNode(target, result, generation, layerAtClick, focusedAtClick, allowFocusTransfer);
+			return;
+		}
+		void result.then(
+			text => this.#deliverPasteToNode(target, text, generation, layerAtClick, focusedAtClick, allowFocusTransfer),
+			() => {},
+		);
+	}
+
+	#deliverPasteToFocused(
+		target: UiNode,
+		text: string,
+		generation: number,
+		layerAtClick: readonly UiNode[] | undefined,
+	): void {
+		if (
+			!text ||
+			!this.#running ||
+			generation !== this.#runGeneration ||
+			target.disposed ||
+			this.#search !== undefined ||
+			this.#surface.layer() !== layerAtClick ||
+			this.#surface.focused() !== target
+		)
+			return;
+		const path = pathTo(this.#regions(), target);
+		if (!isVisiblePath(path) || !hasPasteHandler(path)) return;
+		batch(() => {
+			bubblePaste(path, { text });
+		});
+		this.requestRender();
+	}
+
+	#pastePrimaryToFocused(target: UiNode): void {
+		const reader = this.#options.readPrimarySelection;
+		if (!reader) return;
+		const generation = this.#runGeneration;
+		const layerAtClick = this.#surface.layer();
+		const result = reader();
+		if (typeof result === "string") {
+			this.#deliverPasteToFocused(target, result, generation, layerAtClick);
+			return;
+		}
+		void result.then(
+			text => this.#deliverPasteToFocused(target, text, generation, layerAtClick),
+			() => {},
+		);
+	}
+
+	#pastePrimaryToSearch(search: TranscriptSearch): void {
+		const reader = this.#options.readPrimarySelection;
+		if (!reader) return;
+		const generation = this.#runGeneration;
+		const deliver = (text: string): void => {
+			if (
+				!text ||
+				!this.#running ||
+				generation !== this.#runGeneration ||
+				this.#search !== search ||
+				!this.#searchable()
+			)
+				return;
+			search.input({ type: "paste", paste: { text } });
+			this.requestRender();
+		};
+		const result = reader();
+		if (typeof result === "string") {
+			deliver(result);
+			return;
+		}
+		void result.then(deliver, () => {});
+	}
+
+	#dispatchHit(
+		entry: { readonly hit: Hit; readonly top: number; readonly left: number },
+		mouse: MouseEvent,
+		viewportRow: number,
+		middlePaste: boolean,
+		pointer: TranscriptPointer | undefined,
+	): boolean {
+		const { hit, top, left } = entry;
+		const row = viewportRow - top - hit.row;
+		const col = mouse.col - left - hit.col;
+		if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) return false;
+		const path = pathTo(this.#regions(), hit.node);
+		if (path.length === 0) return false;
+		const widget = widgetFor(hit.node);
+		if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
+			if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
+			else if (mouse.action === "move" && mouse.button === "none") pointer?.blur();
+			return true;
+		}
+		if (middlePaste) {
+			const field = findEditableField(hit.node);
+			if (field && isEditablePath(pathTo(this.#regions(), field), field)) {
+				const focused = this.#surface.focused();
+				if (focused === null || focused === field || hit.node === field) {
+					pointer?.clearBlockSelection();
+					this.#pastePrimary(field, hit.node === field);
+					return true;
+				}
+			}
+		}
+		if (mouse.action === "press" && mouse.button === "left" && hit.act) {
+			pointer?.reset();
+			bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
+			return true;
+		}
+		if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
+			pointer?.reset();
+			bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
+			return true;
+		}
+		return false;
 	}
 
 	#onMouse(mouse: MouseEvent): void {
@@ -1855,30 +2192,60 @@ export class TermBackend {
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
-		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
-			const row = viewportRow - top - hit.row;
-			const col = mouse.col - left - hit.col;
-			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
-			const path = pathTo(this.#regions(), hit.node);
-			if (path.length === 0) continue;
-			const widget = widgetFor(hit.node);
-			if (widget?.mouse?.(hit.node, mouse, { row, col }, this.#widgetContext(path), hit)) {
-				if (mouse.action === "press" && mouse.button === "left") pointer?.reset();
-				return;
-			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.act) {
-				pointer?.reset();
-				bubbleEvent(path, { type: "action", key: keypathOf(path), act: hit.act, mods: mouse.mods });
-				return;
-			}
-			if (mouse.action === "press" && mouse.button === "left" && hit.item !== undefined) {
-				pointer?.reset();
-				bubbleEvent(path, { type: "select", key: keypathOf(path), item: hit.item });
+		const upperFloor = Math.max(firstHit, this.#mainHitsEnd);
+		const overFloating = Boolean(pointer && !cover && pointer.overChrome(viewportRow, mouse.col));
+		this.#trackHover(viewportRow, mouse.col, overFloating ? upperFloor : firstHit);
+		const middlePaste =
+			mouse.action === "press" &&
+			mouse.button === "middle" &&
+			mouse.mods.length === 0 &&
+			this.#options.readPrimarySelection !== undefined;
+		// Layers and dock hits keep priority over floating transcript controls.
+		for (let i = this.#hits.length - 1; i >= upperFloor; i--) {
+			if (this.#dispatchHit(this.#hits[i]!, mouse, viewportRow, middlePaste, pointer)) return;
+		}
+		// Floating transcript controls (scrollbar, jump pill, block action pills) take priority over `main` hits.
+		if (overFloating && pointer!.interceptChrome(mouse, viewportRow)) return;
+		for (let i = Math.min(this.#hits.length, upperFloor) - 1; i >= firstHit; i--) {
+			if (this.#dispatchHit(this.#hits[i]!, mouse, viewportRow, middlePaste, pointer)) return;
+		}
+		if (middlePaste && !cover && (!this.#hitLayer?.length || this.#searchable())) {
+			const dock = this.#dockRegions.findLast(region => viewportRow >= region.top && viewportRow < region.bottom);
+			if (dock) {
+				const regions = this.#regions();
+				const field = findEditableField(dock.node);
+				const focused = this.#surface.focused();
+				if (field && isEditablePath(pathTo(regions, field), field) && (focused === null || focused === field)) {
+					pointer?.clearBlockSelection();
+					this.#pastePrimary(field, false);
+					return;
+				}
+				if (focused) {
+					const focusedPath = pathTo(regions, focused);
+					if (isVisiblePath(focusedPath)) {
+						const inDock = focusedPath[0] === dock.node;
+						if (inDock && isEditablePath(focusedPath, focused)) {
+							pointer?.clearBlockSelection();
+							this.#pastePrimary(focused, false);
+							return;
+						}
+						if (
+							(inDock ||
+								(field !== undefined &&
+									!isEditablePath(focusedPath, focused) &&
+									this.#surface.dock().includes(focusedPath[0]!))) &&
+							hasPasteHandler(focusedPath)
+						) {
+							pointer?.clearBlockSelection();
+							this.#pastePrimaryToFocused(focused);
+							return;
+						}
+					}
+				}
 				return;
 			}
 		}
+		if (cover && mouse.action === "move" && mouse.button === "none") pointer?.blur();
 		if (pointer && !cover) {
 			pointer.input(mouse, viewportRow);
 		}

@@ -16,6 +16,7 @@ import type { CellSize } from "../driver/images/fit";
 import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
 import { type Accessor, computed, createRoot, signal } from "../reactive";
+import type { MarkdownCodeBlock } from "../text/markdown";
 import type { Theme } from "../theme/contract";
 
 /** A cell position inside a block. */
@@ -72,6 +73,8 @@ export interface Block {
 	 * offset.
 	 */
 	readonly heading?: number;
+	/** Rendered row spans and clean source of Markdown fenced code blocks inside `rows`. */
+	readonly codeBlocks?: readonly MarkdownCodeBlock[];
 }
 
 /** Every observable part of the block counts, including pointer routing when no cell changed. */
@@ -108,6 +111,18 @@ function sameBlock(a: Block, b: Block): boolean {
 					x.col !== y.col ||
 					x.width !== y.width ||
 					x.height !== y.height)
+			)
+				return false;
+		}
+	}
+	if (a.codeBlocks !== b.codeBlocks) {
+		if (!a.codeBlocks || !b.codeBlocks || a.codeBlocks.length !== b.codeBlocks.length) return false;
+		for (let i = 0; i < a.codeBlocks.length; i++) {
+			const x = a.codeBlocks[i]!;
+			const y = b.codeBlocks[i]!;
+			if (
+				x !== y &&
+				(x.startRow !== y.startRow || x.endRow !== y.endRow || x.code !== y.code || x.language !== y.language)
 			)
 				return false;
 		}

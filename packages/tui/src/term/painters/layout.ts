@@ -7,6 +7,7 @@
 import type { TspSpace, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { CanvasProps, UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
+import { type MarkdownCodeBlock, shiftMarkdownCodeBlocks } from "../../text/markdown";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, type Cell, definePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "../paint";
 import { defineWidget } from "../widgets";
@@ -35,11 +36,16 @@ export function styledText(theme: Theme, content: TspText | undefined): string {
 	return out;
 }
 
-/** Shift a block's cursor and hits down by `rows` and right by `cols`. */
-export function offsetBlock(block: Block, rows: number, cols: number): { cursor?: Cell; hits?: Hit[] } {
+/** Shift a block's cursor, hits, and code blocks down by `rows` and right by `cols`. */
+export function offsetBlock(
+	block: Block,
+	rows: number,
+	cols: number,
+): { cursor?: Cell; hits?: Hit[]; codeBlocks?: readonly MarkdownCodeBlock[] } {
 	const cursor = block.cursor ? { row: block.cursor.row + rows, col: block.cursor.col + cols } : undefined;
 	const hits = block.hits?.map(hit => ({ ...hit, row: hit.row + rows, col: hit.col + cols }));
-	return { cursor, hits };
+	const codeBlocks = shiftMarkdownCodeBlocks(block.codeBlocks, rows);
+	return { cursor, hits, codeBlocks };
 }
 
 /**
@@ -52,6 +58,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 	const rows: string[] = [];
 	let cursor: Cell | undefined;
 	let hits: Hit[] | undefined;
+	let codeBlocks: MarkdownCodeBlock[] | undefined;
 	let stable = 0;
 	let open = true;
 	let covering = 0;
@@ -63,6 +70,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		const shifted = offsetBlock(block, top, 0);
 		cursor ??= shifted.cursor;
 		if (shifted.hits) (hits ??= []).push(...shifted.hits);
+		if (shifted.codeBlocks?.length) (codeBlocks ??= []).push(...shifted.codeBlocks);
 		rows.push(...block.rows);
 		if (open) {
 			const head = Math.min(block.stable ?? 0, block.rows.length);
@@ -77,6 +85,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		...(covering > 0 ? { covering } : {}),
 		...(cursor ? { cursor } : {}),
 		...(hits ? { hits } : {}),
+		...(codeBlocks ? { codeBlocks } : {}),
 	};
 }
 

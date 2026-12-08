@@ -26,6 +26,7 @@ import "./panels/agent-transcript-viewer";
 import "./panels/annotation-review";
 import "./panels/approval-dialog";
 import "./panels/ask-dialog";
+import "./panels/block-viewer";
 import "./panels/bordered-loader";
 import "./panels/btw-history-panel";
 import "./panels/btw";

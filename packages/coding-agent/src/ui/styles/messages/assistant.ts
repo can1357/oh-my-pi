@@ -29,9 +29,11 @@ import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
+	type MarkdownCodeBlock,
 	type MarkdownLook,
 	markdownLook,
 	renderMarkdownFrame,
+	shiftMarkdownCodeBlocks,
 	takeExtensionLinks,
 } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -104,6 +106,7 @@ interface ReplyFrame {
 	readonly rows: readonly string[];
 	readonly stable: number;
 	readonly hits?: readonly Hit[];
+	readonly codeBlocks?: readonly MarkdownCodeBlock[];
 }
 
 // The markdown renderer already reuses the settled paragraphs of the open block. Earlier message
@@ -177,7 +180,12 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 				hits.push({ row, col: link.start, width: link.end - link.start, height: 1, node: child, item: link.href });
 			return taken.row;
 		});
-		frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
+		frame = {
+			rows,
+			stable: frame.stable,
+			...(hits.length > 0 ? { hits } : {}),
+			...(frame.codeBlocks ? { codeBlocks: frame.codeBlocks } : {}),
+		};
 	}
 	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
 	return frame;
@@ -227,6 +235,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const rows: string[] = [];
 	const hits: Hit[] = [];
+	const codeBlocks: MarkdownCodeBlock[] = [];
 	let stable = 0;
 	let rendered = false;
 	let toolImages = false;
@@ -241,8 +250,14 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		if (rows.length > 0) rows.push("");
 		rows.push(pulseRow(cx, dots));
 	};
-	const streamed = (frame: { rows: readonly string[]; stable: number }, streaming: boolean): void => {
-		if (streaming) stable = rows.length + frame.stable;
+	const streamed = (
+		frame: { rows: readonly string[]; stable: number; codeBlocks?: readonly MarkdownCodeBlock[] },
+		streaming: boolean,
+	): void => {
+		const base = rows.length;
+		if (streaming) stable = base + frame.stable;
+		const shifted = shiftMarkdownCodeBlocks(frame.codeBlocks, base);
+		if (shifted) codeBlocks.push(...shifted);
 		rows.push(...frame.rows);
 	};
 	for (const child of node.children()) {
@@ -261,6 +276,8 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const figure = cx.paint(child, cx.width);
 			if (figure.rows.length > 0) {
 				if (rendered) rows.push("");
+				const shifted = shiftMarkdownCodeBlocks(figure.codeBlocks, rows.length);
+				if (shifted) codeBlocks.push(...shifted);
 				rows.push(...figure.rows);
 				rendered = true;
 				afterFigure = true;
@@ -332,7 +349,12 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	}
 	pulse();
 	stable = Math.min(stable, deferredAt);
-	return { rows, ...(stable > 0 ? { stable } : {}), ...(hits.length > 0 ? { hits } : {}) };
+	return {
+		rows,
+		...(stable > 0 ? { stable } : {}),
+		...(hits.length > 0 ? { hits } : {}),
+		...(codeBlocks.length > 0 ? { codeBlocks } : {}),
+	};
 }
 
 defineRolePainter("col", "omp.assistant", paintAssistant);

@@ -188,9 +188,16 @@ parser.use({
 });
 parser.use({ tokenizer: { del: () => undefined } });
 
-/** Lex a document. */
-export function lexMarkdown(source: string): TokensList {
-	return parser.lexer(source);
+/** Lex a document. When `preserveTabs` is set, runs block tokenization directly without marked's 4-space tab expansion. */
+export function lexMarkdown(source: string, options?: { readonly preserveTabs?: boolean }): TokensList {
+	if (!options?.preserveTabs || !source.includes("\t")) return parser.lexer(source);
+	const lexed = [] as unknown as TokensList;
+	lexed.links = Object.create(null);
+	const lexer = new Lexer(parser.defaults);
+	lexer.tokens = lexed;
+	lexer.blockTokens(source.includes("\r") ? source.replace(/\r\n|\r/g, "\n") : source, lexed);
+	for (const queued of lexer.inlineQueue) lexer.inlineTokens(queued.src, queued.tokens);
+	return lexed;
 }
 
 /**

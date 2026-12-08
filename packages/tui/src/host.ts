@@ -47,6 +47,10 @@ export interface HostOptions extends Pick<
 	TermBackendOptions,
 	| "screen"
 	| "isPrompt"
+	| "openLink"
+	| "blockActions"
+	| "onBlockAction"
+	| "readPrimarySelection"
 	| "copySelection"
 	| "copyOnSelect"
 	| "wheelLines"
@@ -195,6 +199,8 @@ export interface Host {
 	 * fullscreen page up, native rendering), so the caller's key can go elsewhere.
 	 */
 	scroll(by: TranscriptScroll): boolean;
+	/** Whether the fullscreen transcript window is currently scrolled up above the live tail. */
+	readonly scrolledBack?: boolean;
 	/** Open find in the visible terminal transcript. False when unavailable. */
 	openSearch(): boolean;
 	/** Copy its active selection. False when there is none. */
@@ -287,6 +293,7 @@ type Renderer = Pick<
 	| "checkoutShown"
 	| "setMouse"
 	| "scroll"
+	| "scrolledBack"
 	| "openSearch"
 	| "copySelection"
 	| "extendSelection"
@@ -427,6 +434,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			checkoutShown: () => connection.checkout(),
 			setMouse: tracking => driver.setMouse(tracking),
 			scroll: () => false,
+			scrolledBack: false,
 			openSearch: () => false,
 			copySelection: () => false,
 			extendSelection: () => false,
@@ -468,6 +476,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
 			...(options.screen ? { screen: options.screen } : {}),
 			...(options.isPrompt ? { isPrompt: options.isPrompt } : {}),
+			...(options.openLink ? { openLink: options.openLink } : {}),
+			...(options.blockActions ? { blockActions: options.blockActions } : {}),
+			...(options.onBlockAction ? { onBlockAction: options.onBlockAction } : {}),
+			...(options.readPrimarySelection ? { readPrimarySelection: options.readPrimarySelection } : {}),
 			...(options.copySelection ? { copySelection: options.copySelection } : {}),
 			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
@@ -507,6 +519,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				if (tracking === "off") backend.clearHover();
 			},
 			scroll: by => backend.scroll(by),
+			get scrolledBack() {
+				return options.screen?.() === "fullscreen" && !backend.following;
+			},
 			openSearch: () => backend.openSearch(),
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
@@ -568,6 +583,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		},
 		setMouse: tracking => renderer.setMouse(tracking),
 		scroll: by => renderer.scroll(by),
+		get scrolledBack() {
+			return renderer.scrolledBack === true;
+		},
 		openSearch: () => renderer.openSearch(),
 		copySelection: () => renderer.copySelection(),
 		extendSelection: motion => renderer.extendSelection(motion),

@@ -39,7 +39,14 @@ import {
 import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import type { TranscriptLinkHit } from "@oh-my-pi/pi-tui/term/transcript-links";
+import type {
+	TranscriptBlockAction,
+	TranscriptBlockActionId,
+	TranscriptBlockActionTarget,
+} from "@oh-my-pi/pi-tui/term/transcript-pointer";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import type { MarkdownCodeBlock } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
 /** A block in the transcript. */
@@ -161,6 +168,16 @@ export class Transcript {
 	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
 	 */
 	onAction: ((act: string, value: string | undefined) => void) | undefined;
+	/** A link or local file path clicked in the fullscreen transcript. */
+	onOpenLink: ((link: TranscriptLinkHit) => boolean | void) | undefined;
+	/** Quick actions offered on a selected/hovered fullscreen transcript block or code block. */
+	blockActions:
+		| ((block: TranscriptBlock, target?: TranscriptBlockActionTarget) => readonly TranscriptBlockAction[] | undefined)
+		| undefined;
+	/** Run a quick action clicked on a fullscreen transcript block or code block. */
+	onBlockAction:
+		| ((block: TranscriptBlock, action: TranscriptBlockActionId, target?: TranscriptBlockActionTarget) => void)
+		| undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
@@ -488,13 +505,26 @@ function paintBlock(node: UiNode, cx: PaintContext): Block {
 	while (end > start && blankRow(rows[end - 1]!)) end--;
 	if (start === 0 && end === rows.length && !bare) return painted;
 	const shift = bare ? 1 : 0;
+	const trimmedRows = rows.slice(start, end);
+	let codeBlocks: MarkdownCodeBlock[] | undefined;
+	if (painted.codeBlocks?.length && trimmedRows.length > 0) {
+		const maxRow = trimmedRows.length - 1;
+		for (const cb of painted.codeBlocks) {
+			const startRow = Math.max(0, cb.startRow - start);
+			const endRow = Math.min(maxRow, cb.endRow - start);
+			if (startRow <= endRow) {
+				(codeBlocks ??= []).push({ ...cb, startRow, endRow });
+			}
+		}
+	}
 	return {
-		rows: rows.slice(start, end),
+		rows: trimmedRows,
 		...(painted.cursor ? { cursor: { row: painted.cursor.row - start, col: painted.cursor.col + shift } } : {}),
 		...(painted.hits
 			? { hits: painted.hits.map(hit => ({ ...hit, row: hit.row - start, col: hit.col + shift })) }
 			: {}),
 		...(painted.stable !== undefined ? { stable: Math.max(0, painted.stable - start) } : {}),
+		...(codeBlocks ? { codeBlocks } : {}),
 	};
 }
 

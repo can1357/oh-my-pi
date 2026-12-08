@@ -13,7 +13,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { renderMarkdownFrame, shiftMarkdownCodeBlocks } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fillRow, propsOf, termOf } from "./fill";
@@ -64,16 +64,19 @@ function paintFrameCard(node: UiNode, cx: PaintContext): Block {
 		folded = lines.length > fold;
 		if (folded) text = lines.slice(0, fold).join("\n");
 	}
-	const { rows } = renderMarkdownFrame(replaceTabs(text), contentWidth, {
+	const frame = renderMarkdownFrame(replaceTabs(text), contentWidth, {
 		theme,
 		textStyle: "customMessageText",
 		hyperlinks: cx.hyperlinks,
 	});
-	content.push(...rows);
+	// +1 for the top border row prepended by `outlinedRows`.
+	const codeBlocks = shiftMarkdownCodeBlocks(frame.codeBlocks, content.length + 1);
+	content.push(...frame.rows);
 	if (folded) content.push("…");
 	content.push("");
 	return {
 		rows: outlinedRows(theme, content, cx.width, term.border ?? "borderMuted", "customMessageBg"),
+		...(codeBlocks ? { codeBlocks } : {}),
 	};
 }
 
@@ -83,12 +86,15 @@ function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
 		node.children().map(child => {
 			// A rows object owns its columns, as the old frame drew its component.
 			if (child.kind === "canvas") return cx.paint(child, cx.width);
-			const { rows } = cx.paint(child, inner);
-			return { rows: rows.map(row => (row === "" ? row : ` ${row}`)) };
+			const painted = cx.paint(child, inner);
+			return {
+				...painted,
+				rows: painted.rows.map(row => (row === "" ? row : ` ${row}`)),
+			};
 		}),
 		0,
 	);
-	return { rows: block.rows };
+	return { rows: block.rows, ...(block.codeBlocks ? { codeBlocks: block.codeBlocks } : {}) };
 }
 
 for (const role of ["omp.custom", "omp.custom.delegation", "omp.hook"]) {

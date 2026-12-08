@@ -351,11 +351,21 @@ async function readTextViaPowerShell(): Promise<string | null> {
 const WL_PASTE_NO_TEXT =
 	/Nothing is copied|Clipboard content is not available as requested type|No selection|No suitable type of content copied/;
 
-async function readTextFromX11Clipboard(): Promise<string> {
+export type ClipboardSelection = "clipboard" | "primary";
+
+export interface ReadClipboardTextOptions {
+	readonly selection?: ClipboardSelection;
+	readonly env?: NodeJS.ProcessEnv;
+}
+
+async function readTextFromX11Selection(
+	selection: ClipboardSelection,
+	spawnOptions?: SpawnCaptureOptions,
+): Promise<string> {
 	try {
-		return await spawnCapture(["xclip", "-selection", "clipboard", "-o"]);
+		return await spawnCapture(["xclip", "-selection", selection, "-o"], spawnOptions);
 	} catch {
-		return await spawnCapture(["xsel", "--clipboard", "--output"]);
+		return await spawnCapture(["xsel", `--${selection}`, "--output"], spawnOptions);
 	}
 }
 
@@ -425,55 +435,84 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 }
 
 /**
- * Read plain text from the system clipboard.
+ * Read plain text from the system clipboard (`"clipboard"`) or Linux X11/Wayland
+ * PRIMARY selection (`"primary"`, used for middle-click paste).
  *
  * Native Windows reads through the native addon and only falls back to
- * `powershell.exe` when that read throws.
+ * `powershell.exe` when that read throws. PRIMARY selection returns an empty
+ * string on non-Linux platforms, remote SSH sessions, Termux, WSL, headless
+ * environments, or when PRIMARY holds no text.
  */
-export async function readTextFromClipboard(): Promise<string> {
+export async function readTextFromClipboard(options?: ReadClipboardTextOptions): Promise<string> {
+	const selection = options?.selection ?? "clipboard";
+	const env = options?.env ?? process.env;
+	const spawnOptions = options?.env ? { env: options.env } : undefined;
+	if (
+		selection === "primary" &&
+		(process.platform !== "linux" ||
+			!isClipboardTerminalLocal(env) ||
+			env.TERMUX_VERSION ||
+			isWsl(process.platform, env))
+	) {
+		return "";
+	}
 	try {
-		const p = process.platform;
-		if (p === "darwin") {
-			return await spawnCapture(["pbpaste"]);
-		}
-		if (p === "win32") {
-			try {
-				return ((await nativeReadTextFromClipboard()) ?? "").replaceAll("\r\n", "\n");
-			} catch (err) {
-				logger.warn("clipboard: native Windows text read failed", { error: String(err) });
-				return (await readTextViaPowerShell()) ?? "";
+		if (selection === "clipboard") {
+			const p = process.platform;
+			if (p === "darwin") {
+				return await spawnCapture(["pbpaste"], spawnOptions);
+			}
+			if (p === "win32") {
+				try {
+					return ((await nativeReadTextFromClipboard()) ?? "").replaceAll("\r\n", "\n");
+				} catch (err) {
+					logger.warn("clipboard: native Windows text read failed", { error: String(err) });
+					return (await readTextViaPowerShell()) ?? "";
+				}
+			}
+			if (env.TERMUX_VERSION) {
+				return await spawnCapture(["termux-clipboard-get"], spawnOptions);
+			}
+			if (isWsl(process.platform, env)) {
+				const text = await readTextViaPowerShell();
+				if (text !== null) return text;
+				// Bridge failed — fall through to the wl-paste/xclip paths below.
 			}
 		}
-		if (process.env.TERMUX_VERSION) {
-			return await spawnCapture(["termux-clipboard-get"]);
-		}
-		if (isWsl()) {
-			const text = await readTextViaPowerShell();
-			if (text !== null) return text;
-			// Bridge failed — fall through to the wl-paste/xclip paths below.
-		}
-		const hasWaylandDisplay = Boolean(process.env.WAYLAND_DISPLAY);
-		const hasX11Display = Boolean(process.env.DISPLAY);
+		const hasWaylandDisplay = Boolean(env.WAYLAND_DISPLAY);
+		const hasX11Display = Boolean(env.DISPLAY);
 		if (hasWaylandDisplay) {
+			const wlArgs =
+				selection === "primary"
+					? ["wl-paste", "--primary", "--type", "text", "--no-newline"]
+					: ["wl-paste", "--type", "text", "--no-newline"];
 			try {
-				return await spawnCapture(["wl-paste", "--type", "text", "--no-newline"]);
+				return await spawnCapture(wlArgs, spawnOptions);
 			} catch (wlError) {
 				if (hasX11Display) {
 					try {
-						return await readTextFromX11Clipboard();
+						return await readTextFromX11Selection(selection, spawnOptions);
 					} catch (error) {
-						// wl-paste found no text (empty or image-only clipboard), so the X11
+						// wl-paste found no text (empty or image-only selection), so the X11
 						// tools failing too (often just a missing xsel) is not worth a warning.
 						if (WL_PASTE_NO_TEXT.test(String(wlError))) return "";
 						throw error;
 					}
 				}
+				if (selection === "primary") {
+					if (WL_PASTE_NO_TEXT.test(String(wlError))) return "";
+					throw wlError;
+				}
 			}
 		} else if (hasX11Display) {
-			return await readTextFromX11Clipboard();
+			return await readTextFromX11Selection(selection, spawnOptions);
 		}
 	} catch (error) {
-		logger.warn("clipboard: failed to read clipboard text", { error: String(error) });
+		if (selection === "primary") {
+			logger.debug("clipboard: PRIMARY selection unavailable or empty", { error: String(error) });
+		} else {
+			logger.warn("clipboard: failed to read clipboard text", { error: String(error) });
+		}
 	}
 	return "";
 }
