@@ -53,7 +53,7 @@ describe("a bash call's shell presentation", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-tool-shell-trace-");
+		tempDir = TempDir.createSync("pi-tool-shell-trace-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	});
 
@@ -76,6 +76,37 @@ describe("a bash call's shell presentation", () => {
 		call.updateResult({ content: [{ type: "text", text: "Command aborted" }], isError: true }, false);
 		expect(presentation().timeline.length).toBe(steps);
 		expect(presentation().output).toBe("Command aborted");
+	});
+
+	// A backgrounded job's card on a plain terminal takes the job's frames as settled results.
+	it("follows a running job's trace and its final frame without falling back to the plain command", async () => {
+		const command = "for n in 1 2 3 4; do echo $n; sleep 0.1; done";
+		const call = new ToolCall({ id: "parked", name: "bash", args: { command } });
+		call.setExecutionStarted();
+		expect(presentationOf(call)).toBeDefined();
+		const drawn: { frame: ShellVizPresentation | undefined; running: boolean; steps: number }[] = [];
+		const run = await executeBash(command, {
+			cwd: tempDir.path(),
+			timeout: 5000,
+			onTrace: trace => {
+				const running = trace.status === undefined;
+				const state = running ? "running" : "completed";
+				const details = { trace, async: { state, jobId: "parked", type: "bash" } };
+				call.updateResult({ content: [{ type: "text", text: "" }], details }, false);
+				drawn.push({ frame: presentationOf(call), running, steps: trace.history?.length ?? 0 });
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(drawn.filter(entry => entry.running).length).toBeGreaterThan(1);
+		expect(drawn.at(-1)?.running).toBe(false);
+		for (const { frame, running, steps } of drawn) {
+			// The finished run renders off-thread; until it lands the card keeps its last frame.
+			expect(frame).toBeDefined();
+			// A running one is drawn at once, from the revision just polled.
+			if (running) expect(frame!.timeline.length).toBeGreaterThanOrEqual(steps);
+		}
+		// The finished run's frame lands.
+		await nextPresentation(call, frame => !frame.executing);
 	});
 
 	it("paints a reconstructed command before its archived frame is ready and replays journal output", async () => {

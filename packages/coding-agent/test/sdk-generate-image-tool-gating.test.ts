@@ -30,7 +30,7 @@ const commandNames = (session: AgentSession) => session.getToolCommandEntries().
 // regardless of the `toolNames` filter. Before the fix, `generate_image` survived `--no-tools` (an empty
 // `toolNames`), any explicit whitelist that omitted it, and had no `generate_image.enabled` settings toggle.
 describe("generate_image tool gating", () => {
-	const kit = new LeanSessionKit("@pi-generate-image-gating-");
+	const kit = new LeanSessionKit("pi-generate-image-gating-");
 	afterEach(() => kit.disposeSessions());
 	afterAll(() => kit[Symbol.asyncDispose]());
 

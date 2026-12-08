@@ -103,6 +103,12 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostState } {
 	return { ctx, state };
 }
 
+/**
+ * The real publisher, captured before any spy: after an abandoned afterEach skips restoreAllMocks, reading it in
+ * beforeEach would capture the stale spy, which spyOn hands back again, and `redirected` would call itself forever.
+ */
+const realPublishCollabHost = registry.publishCollabHost;
+
 let tmp: string;
 let publishSpy: Mock<typeof registry.publishCollabHost>;
 let redirected: typeof registry.publishCollabHost;
@@ -119,18 +125,41 @@ beforeEach(async () => {
 			capturedSockets.push(this);
 		}
 	} as unknown as typeof WebSocket;
-	const real = registry.publishCollabHost;
-	redirected = (source, options) => real(source, { ...options, dir: tmp });
+	redirected = (source, options) => realPublishCollabHost(source, { ...options, dir: tmp });
 	publishSpy = spyOn(registry, "publishCollabHost").mockImplementation(redirected);
 	host = undefined;
 });
 
+/**
+ * Upper bound on the host's teardown in afterEach, well under the hook timeout so the remaining cleanup always runs.
+ * A real timer on purpose: it only fires when `stop()` hangs (a settled stop clears it), and fake timers would freeze
+ * the host's own teardown timers.
+ */
+const STOP_DEADLINE_MS = 2_000;
+
+/** Stop `room`, throwing instead of hanging the hook when `stop()` never settles. */
+async function stopWithinDeadline(room: CollabHost): Promise<void> {
+	const deadline = Promise.withResolvers<"timeout">();
+	const timer = setTimeout(() => deadline.resolve("timeout"), STOP_DEADLINE_MS);
+	try {
+		const outcome = await Promise.race([room.stop("test cleanup").catch(() => undefined), deadline.promise]);
+		if (outcome === "timeout") throw new Error(`host.stop() did not settle within ${STOP_DEADLINE_MS}ms`);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 afterEach(async () => {
-	await runDeferred();
-	await host?.stop("test cleanup").catch(() => {});
-	uninstallInMemoryRelay();
+	// First, before anything that can hang: a timed-out hook never runs its later lines, and a spy left
+	// installed carries into the next test.
 	vi.restoreAllMocks();
-	await fs.rm(tmp, { recursive: true, force: true });
+	try {
+		await runDeferred();
+		if (host) await stopWithinDeadline(host);
+	} finally {
+		uninstallInMemoryRelay();
+		await fs.rm(tmp, { recursive: true, force: true });
+	}
 });
 
 const listed = () => registry.listCollabHosts({ dir: tmp });

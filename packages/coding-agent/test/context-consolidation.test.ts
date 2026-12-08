@@ -22,7 +22,7 @@ describe("Context usage consolidation", () => {
 	const tempDirs: TempDir[] = [];
 
 	beforeAll(async () => {
-		sharedDir = TempDir.createSync("@pi-context-shared-");
+		sharedDir = TempDir.createSync("pi-context-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
@@ -81,7 +81,7 @@ describe("Context usage consolidation", () => {
 	}
 
 	function createSession(systemPrompt: string[] = ["You are a helpful assistant."]) {
-		const tempDir = TempDir.createSync("@context-consolidation-");
+		const tempDir = TempDir.createSync("context-consolidation-");
 		tempDirs.push(tempDir);
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		const agent = new Agent({

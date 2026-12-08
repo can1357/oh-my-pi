@@ -199,7 +199,7 @@ interface EvalEnv {
 }
 
 function evalEnv(sessionSettings?: Settings): EvalEnv {
-	const tempDir = TempDir.createSync("@omp-eval-agent-");
+	const tempDir = TempDir.createSync("omp-eval-agent-");
 	tempDirs.push(tempDir);
 	const sessionFile = path.join(tempDir.path(), "session.jsonl");
 	const artifactsDir = sessionFile.slice(0, -6);

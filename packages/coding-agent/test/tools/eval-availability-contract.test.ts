@@ -23,7 +23,7 @@ describe("eval Python availability contract", () => {
 	let savedJs: string | undefined;
 
 	beforeEach(() => {
-		dir = TempDir.createSync("@eval-availability-contract-");
+		dir = TempDir.createSync("eval-availability-contract-");
 		savedPy = Bun.env.PI_PY;
 		savedJs = Bun.env.PI_JS;
 		delete Bun.env.PI_PY;

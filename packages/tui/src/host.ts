@@ -23,7 +23,7 @@ import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOp
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
-import { isTernPane } from "./driver/caps/identity";
+import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
@@ -150,6 +150,13 @@ export interface Host {
 	 * dropped its description, gets it again (a plain terminal replays history instead).
 	 */
 	redescribe(node: UiNode): void;
+	/**
+	 * The main region shows another document from the next frame on (another session's
+	 * transcript): Tern gets its nodes under fresh wire ids and starts the view at its end instead
+	 * of holding the old reading position on whatever took the old nodes' places. Nothing in a
+	 * plain terminal, where a history replay already starts at the end.
+	 */
+	renew(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
@@ -274,6 +281,7 @@ type Renderer = Pick<
 	| "contentInHistory"
 	| "replayHistory"
 	| "redescribe"
+	| "renew"
 	| "dispatch"
 	| "feature"
 	| "checkoutShown"
@@ -413,6 +421,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: () => false,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
+			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
@@ -449,6 +458,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
+			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
@@ -486,6 +496,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			contentInHistory: node => backend.contentInHistory(node),
 			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
+			renew: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
 			checkoutShown: () => false,
@@ -541,6 +552,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		contentInHistory: node => renderer.contentInHistory(node),
 		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
+		renew: () => renderer.renew(),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),

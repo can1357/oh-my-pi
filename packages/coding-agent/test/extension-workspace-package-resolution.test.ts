@@ -33,7 +33,7 @@ function useCompiledFallback(): void {
 }
 
 test.each([false, true])("resolves workspace exports unless an installed copy shadows them (%s)", async installed => {
-	await using temp = await TempDir.create("@omp-workspace-resolve-");
+	await using temp = await TempDir.create("omp-workspace-resolve-");
 	const repo = temp.join("plugins", "node_modules", "monorepo-plugin");
 	const member = path.join(repo, "packages", "contracts");
 	const alternate = path.join(repo, "alternate", "contracts");
@@ -63,7 +63,7 @@ test.each([false, true])("resolves workspace exports unless an installed copy sh
 });
 
 test("caches fallback entry points until plugin discovery clears its caches", async () => {
-	await using root = await TempDir.create("@omp-legacy-cache-");
+	await using root = await TempDir.create("omp-legacy-cache-");
 	const importer = await source(root.path(), "extension/src/entry.ts");
 	const dep = root.join("extension", "node_modules", "left-pad");
 	const update = (main: string) => writeJson(path.join(dep, "package.json"), { name: "left-pad", main });

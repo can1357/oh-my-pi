@@ -15,7 +15,7 @@ describe("locateBinjaInstall", () => {
 	let serial = 0;
 
 	beforeAll(() => {
-		root = TempDir.createSync("@pi-binja-install-");
+		root = TempDir.createSync("pi-binja-install-");
 	});
 
 	afterAll(() => {

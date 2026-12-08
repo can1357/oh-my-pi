@@ -6,6 +6,19 @@
 
 - Added the Stav provider: `/login stav` or `STAV_API_KEY`, with the workspace's models and Routers (`auto`, `auto:eea`, `@workspace/router`) discovered from `https://api.stav.ai/v1/models` ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
 - Added the `context-window-fallback` catalog rule, which seeds `contextWindow` only when the row reports none, and `selector-colon-literal`, which keeps an unknown `:suffix` on a host whose ids carry literal colon parts from falling back to the base id ([#21964](https://github.com/can1357/oh-my-pi/pull/21964) by [@rolandrabben-prog](https://github.com/rolandrabben-prog))
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed Gemini models on OpenRouter losing text that accompanies structured tool results.
+- Fixed Claude models on OpenRouter showing spurious “reasoning unavailable” messages or repeating reasoning across tool-call turns.
+- Fixed Antigravity CLI plan usage showing $0 instead of the equivalent pay-as-you-go cost based on model API list prices.
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed the thinking levels offered for local Qwen4 models on llama.cpp, LM Studio, and vLLM-compatible engines: `low`, `high`, and `xhigh` are now available instead of the previous options that included the unsupported `medium` level ([#22030](https://github.com/can1357/oh-my-pi/issues/22030)).
 
 ## [19.4.7] - 2026-12-06
 

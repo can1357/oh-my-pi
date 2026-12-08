@@ -129,7 +129,7 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 
 let temp: TempDir;
 beforeEach(() => {
-	temp = TempDir.createSync("@omp-binary-metadata-");
+	temp = TempDir.createSync("omp-binary-metadata-");
 });
 afterEach(() => {
 	vi.restoreAllMocks();
