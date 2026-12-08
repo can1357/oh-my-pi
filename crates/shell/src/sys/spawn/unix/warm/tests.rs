@@ -11,8 +11,9 @@ use std::{
 };
 
 use bstr::{BString, ByteSlice};
+use parking_lot::Mutex;
 
-use super::{Mode, Parsed, is_python, parse, ready_spares};
+use super::{Mode, Parsed, digest, is_python, parse, ready_spares};
 use crate::{
 	bash::{EnvView, ExitStatus, ExtProc, FdRef, SigSet, Signal, StdioSpec},
 	sys::spawn::{
@@ -60,12 +61,23 @@ fn spawner(warm: bool) -> NativeSpawner {
 	NativeSpawner::new(SpawnConfig { warm_python: warm, ..SpawnConfig::default() })
 }
 
-/// The pid of a ready spare for interpreter options `flags`, waiting for
-/// one to finish starting.
-fn ready_spare(flags: &[&str]) -> i32 {
+/// Held by every test that starts spares. The pool is process-wide and
+/// keeps at most [`MAX_SPARES`](super::MAX_SPARES) while the harness runs
+/// tests on parallel threads: concurrent tests would evict or serve each
+/// other's spares.
+static SPARES: Mutex<()> = Mutex::new(());
+
+/// The pid of a ready spare for interpreter options `flags` in `env`,
+/// waiting for one to finish starting. Spares of earlier tests stay in the
+/// pool, so the environment must match too.
+fn ready_spare(env: &EnvView, flags: &[&str]) -> i32 {
 	let deadline = Instant::now() + Duration::from_secs(30);
+	let env = digest(env);
 	loop {
-		if let Some(&(pid, _)) = ready_spares().iter().find(|(_, key)| key.flags == flags) {
+		if let Some(&(pid, _)) = ready_spares()
+			.iter()
+			.find(|(_, key)| key.flags == flags && key.env == env)
+		{
 			return pid;
 		}
 		assert!(Instant::now() < deadline, "no spare became ready");
@@ -162,6 +174,7 @@ print(repr(sys.stdin.read()))
 #[test]
 fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
 	let dir = tempfile::tempdir().unwrap();
 	let dir = dir.path().canonicalize().unwrap();
 	write(&dir, "probe.py", PROBE);
@@ -213,7 +226,7 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 			.copied()
 			.take_while(|a| ["-u", "-B"].contains(a))
 			.collect();
-		let spare = ready_spare(&flags);
+		let spare = ready_spare(&job_env, &flags);
 		let (served, pid) = run(&warm, &python, &dir, &job_env, case);
 		assert_eq!(pid, spare, "{:?}: the spare served it", case.args);
 		assert_eq!(served, fresh, "{:?}", case.args);
@@ -226,6 +239,7 @@ fn a_spare_runs_every_kind_of_program_as_a_fresh_interpreter() {
 #[test]
 fn process_listings_show_the_job_not_the_spare() {
 	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
 	let dir = std::env::temp_dir();
 	let warm = spawner(true);
 	let cold = spawner(false);
@@ -233,11 +247,10 @@ fn process_listings_show_the_job_not_the_spare() {
 		args: &["-c", "pass"],
 		..Case::default()
 	});
-	let spare = ready_spare(&[]);
+	let env = env(&[("OMP_BASH_SESSION", "job@2")]);
+	let spare = ready_spare(&env, &[]);
 	assert_eq!(listed(spare), ["omp: idle interpreter"]);
 	assert_eq!(session(spare), None, "an idle spare belongs to no session");
-
-	let env = env(&[("OMP_BASH_SESSION", "job@2")]);
 	let argv: Vec<BString> = [python.as_slice(), b"-c", b"import time; time.sleep(60)", b"marker"]
 		.iter()
 		.map(|a| BString::from(*a))
@@ -281,13 +294,14 @@ fn session(pid: i32) -> Option<Vec<u8>> {
 #[test]
 fn a_directory_shadowing_a_preloaded_module_gets_a_fresh_interpreter() {
 	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
 	let dir = tempfile::tempdir().unwrap();
 	write(dir.path(), "json.py", "LOCAL = True\n");
 	write(dir.path(), "x.py", "import json\nprint(getattr(json, 'LOCAL', False))\n");
 	let warm = spawner(true);
 	let env = env(&[]);
 	run(&warm, &python, dir.path(), &env, &Case { args: &["-c", "pass"], ..Case::default() });
-	let spare = ready_spare(&[]);
+	let spare = ready_spare(&env, &[]);
 	let (outcome, pid) =
 		run(&warm, &python, dir.path(), &env, &Case { args: &["x.py"], ..Case::default() });
 	assert_eq!(outcome.stdout, "True\n");
@@ -299,13 +313,14 @@ fn a_directory_shadowing_a_preloaded_module_gets_a_fresh_interpreter() {
 #[test]
 fn an_install_after_the_spare_started_reaches_the_next_program() {
 	let Some(python) = python() else { return };
+	let _spares = SPARES.lock();
 	let site = tempfile::tempdir().unwrap();
 	let site_path = site.path().canonicalize().unwrap();
 	let env = env(&[("PYTHONPATH", site_path.to_str().unwrap())]);
 	let warm = spawner(true);
 	let pass = Case { args: &["-c", "pass"], ..Case::default() };
 	run(&warm, &python, Path::new("/"), &env, &pass);
-	ready_spare(&[]);
+	ready_spare(&env, &[]);
 	write(&site_path, "sitecustomize.py", "print('customized')\n");
 	let (outcome, _) = run(&warm, &python, Path::new("/"), &env, &pass);
 	assert_eq!(outcome.stdout, "customized\n");
