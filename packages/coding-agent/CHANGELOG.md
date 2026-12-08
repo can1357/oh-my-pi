@@ -45,6 +45,7 @@
 ### Fixed
 
 - Images sent to Refuseless models are now sent inline instead of as remote image links, which Refuseless rejects with a 400 error.
+- Pasted code identifiers such as `__builtin_ia32_pmovmskb128`, `EVP_sha256_digest_init` and `std::collections::HashMap` are no longer flagged as secrets.
 - SVG pictures in `ask` forms now draw their gradients, clip paths and filters instead of dropping them.
 
 - `/shake thinking` keeps reasoning already held in the live Antigravity CLI conversation and no longer counts it as freed context ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
