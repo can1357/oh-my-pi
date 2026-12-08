@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed Cursor native edit writes failing when targeting internal URLs such as `local://` ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
 - ACP `session/cancel` now emits terminal `failed` `tool_call_update` notifications for open tool calls so client tool cards settle instead of spinning ([#22194](https://github.com/can1357/oh-my-pi/pull/22194) by [@asuffield](https://github.com/asuffield)).
 - Fixed settled speculative compaction indicators and unfocused subagent `time_spent` meters remaining active after work stopped ([#22204](https://github.com/can1357/oh-my-pi/pull/22204) by [@asuffield](https://github.com/asuffield)).
 - Fixed MCP connection status banners, `/mcp` inline connecting spinners, and add-server wizard health-check timers getting stuck when connections abort, fail during tool refresh, or are cancelled ([#22202](https://github.com/can1357/oh-my-pi/pull/22202) by [@asuffield](https://github.com/asuffield)).
@@ -157,7 +158,6 @@
 - Fixed print, RPC, ACP and SDK sessions without a UI sending background-job widget and caption model requests on `wait` or `proc://` reads (an explicit `async.widgets: true` still asks for them), and print and SDK sessions naming an untitled session after a todo replan although nothing displays the title ([#22063](https://github.com/can1357/oh-my-pi/pull/22063) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
-- Fixed Cursor native edit writes failing when targeting internal URLs such as `local://` ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.8] - 2026-12-07
 
