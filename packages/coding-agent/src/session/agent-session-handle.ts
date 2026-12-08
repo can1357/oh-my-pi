@@ -317,6 +317,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly isCompacting: boolean;
 	/** Speculative compaction state. */
 	readonly compactionSpeculation: "idle" | "running" | "armed";
+	/** Subscribe to speculative-compaction state changes; returns the unsubscribe function. */
+	subscribeSpeculationState?(listener: () => void): () => void;
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
