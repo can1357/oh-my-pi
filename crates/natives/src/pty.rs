@@ -354,7 +354,10 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command:    PtyCommand::Argv { application: options.application, args: options.args },
+			command:    PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
 			cwd:        options.cwd,
 			env:        options.env,
 			env_remove: options.env_remove.unwrap_or_default(),
@@ -1113,7 +1116,13 @@ fn run_pty_sync(
 	let mut env = env::Env::inherited();
 	env.remove(&omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS);
 	if !config.env_remove.is_empty() {
-		env.remove(&config.env_remove.iter().map(String::as_str).collect::<Vec<_>>());
+		env.remove(
+			&config
+				.env_remove
+				.iter()
+				.map(String::as_str)
+				.collect::<Vec<_>>(),
+		);
 	}
 	for (key, value) in config.env.iter().flatten() {
 		env.set(key, value);
