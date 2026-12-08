@@ -4,18 +4,15 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
-import * as path from "node:path";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
-	ClientSideConnection,
-	ndJsonStream,
+	type ClientSideConnection,
 	type PromptResponse,
 	RequestError,
 	type SessionConfigOption,
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
-import { ProviderHttpError } from "../../error/classes";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -27,6 +24,14 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
+import {
+	type AgyAcpProcess,
+	FINAL_NOTICE,
+	quotaNotice,
+	rateLimitError,
+	spawnAgyAcp,
+	writeAgentDefinition,
+} from "./acp";
 import agentDefinition from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
@@ -35,7 +40,6 @@ import {
 	forkConversation,
 	readConversationCheckpoint,
 } from "./conversation-store";
-import { agyCredentialEnv } from "./credentials";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
 	inputBlocks,
@@ -60,11 +64,8 @@ const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
 // agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
-// agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line.
-const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
-const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -935,71 +936,32 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	await writeAgentDefinition(options.geminiDir);
+	await writeAgentDefinition(options.geminiDir, AGENT_NAME, agentDefinition);
 	options.signal.throwIfAborted();
-	let closeProcess: (() => void) | undefined;
-	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
+	let agy: AgyAcpProcess | undefined;
+	const bridge = new McpBridge(options.tools, options.onCall, () => agy?.close());
 	try {
-		const child = Bun.spawn(
-			[
-				binary,
-				"acp",
-				"--agent",
-				AGENT_NAME,
-				"--gemini-dir",
-				options.geminiDir,
-				"--ide-mcp-port",
-				String(bridge.port),
-				"--dangerously-skip-permissions",
-			],
-			{
-				cwd: options.cwd,
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
-			},
-		);
-		let closed = false;
-		const close = () => {
-			if (closed) return;
-			closed = true;
-			bridge.close();
-			child.kill("SIGKILL");
-		};
-		closeProcess = close;
-		try {
-			const input = new WritableStream<Uint8Array>({
-				write: async chunk => {
-					child.stdin.write(chunk);
-					await child.stdin.flush();
-				},
-				close: async () => {
-					await child.stdin.end();
-				},
-			});
-			const connection = new ClientSideConnection(
-				() => ({
-					requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
-					sessionUpdate: options.onUpdate,
-				}),
-				ndJsonStream(input, child.stdout),
-			);
-			return { connection, exited: child.exited, close };
-		} catch (error) {
-			close();
-			throw error;
-		}
+		agy = spawnAgyAcp({
+			binary,
+			agent: AGENT_NAME,
+			geminiDir: options.geminiDir,
+			cwd: options.cwd,
+			args: ["--ide-mcp-port", String(bridge.port)],
+			onUpdate: options.onUpdate,
+		});
 	} catch (error) {
 		bridge.close();
 		throw error;
 	}
-}
-
-async function writeAgentDefinition(geminiDir: string): Promise<void> {
-	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
-	if ((await file.exists()) && (await file.text()) === agentDefinition) return;
-	await Bun.write(file, agentDefinition);
+	const process = agy;
+	return {
+		connection: process.connection,
+		exited: process.exited,
+		close: () => {
+			bridge.close();
+			process.close();
+		},
+	};
 }
 
 function systemMeta(system: string): Record<string, unknown> {
@@ -1040,21 +1002,6 @@ function toMcpTool(tool: Tool): McpToolDefinition {
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
-}
-
-/**
- * The quota detail of an agy notice matched by `notice`: a RETRY_NOTICE such as
- * "⚠ API error (attempt 7): RESOURCE_EXHAUSTED (code 429): …" or a FINAL_NOTICE such as
- * "⚠ Individual quota reached. … Resets in 124h22m23s.".
- */
-function quotaNotice(notice: RegExp, text: string): string | undefined {
-	const detail = notice.exec(text)?.[1]?.trim();
-	return detail && QUOTA_EXHAUSTED.test(detail) ? detail : undefined;
-}
-
-/** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
-function rateLimitError(detail: string): ProviderHttpError {
-	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */

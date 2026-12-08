@@ -142,6 +142,7 @@ function focusHarness(): FocusHarness {
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView() {},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {
