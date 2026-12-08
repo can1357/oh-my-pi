@@ -2257,6 +2257,210 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("emits terminal failed tool_call_update for open tool calls on session/cancel and clears toolArgsById", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const toolStarted = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-open-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			toolStarted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run slow tool");
+		await toolStarted.promise;
+		const beforeCancel = harness.updates.length;
+
+		await harness.agent.cancel({ sessionId });
+		expect((await promptPromise).stopReason).toBe("cancelled");
+
+		const cancelUpdates = updatesOf(harness, "tool_call_update", sessionId, beforeCancel);
+		expect(cancelUpdates).toEqual([
+			{
+				sessionUpdate: "tool_call_update",
+				toolCallId: "tc-open-1",
+				status: "failed",
+			},
+		]);
+		expectAcpNotifications(harness.updates.slice(beforeCancel));
+
+		// A second cancel must not re-emit terminal updates for the already cleared tool call.
+		const afterCancel = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect(updatesOf(harness, "tool_call_update", sessionId, afterCancel)).toEqual([]);
+		finishPrompt();
+	});
+	it("bounds hung sessionUpdate tool_call_update notifications within cancelCleanupTimeoutMs", async () => {
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: notification => {
+				if (
+					notification.update.sessionUpdate === "tool_call_update" &&
+					notification.update.toolCallId === "tc-hung-1" &&
+					notification.update.status === "failed"
+				) {
+					return Promise.withResolvers<void>().promise;
+				}
+			},
+		});
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const toolStarted = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-hung-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			toolStarted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run slow tool");
+		await toolStarted.promise;
+
+		vi.useFakeTimers();
+		const cancelPromise = harness.agent.cancel({ sessionId });
+		vi.advanceTimersByTime(10_000);
+		await expect(cancelPromise).resolves.toBeUndefined();
+		expect((await promptPromise).stopReason).toBe("cancelled");
+		finishPrompt();
+		vi.useRealTimers();
+		const followUpStarted = Promise.withResolvers<void>();
+		const finishFollowUp = holdPromptStreaming(session);
+		const heldFollowUp = session.prompt;
+		session.prompt = async text => {
+			followUpStarted.resolve();
+			return heldFollowUp(text);
+		};
+		const followUpPromise = promptText(harness, sessionId, "follow up");
+		await followUpStarted.promise;
+		finishFollowUp();
+		expect((await followUpPromise).stopReason).toBe("end_turn");
+	});
+
+	it("does not re-open backgrounded tool calls on in_progress update and clears openToolCallIds across turns", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const finishTurn1 = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const turn1Ready = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				args: { command: "sleep 10" },
+			});
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				result: {
+					content: [{ type: "text", text: "backgrounded" }],
+					details: { async: { state: "running", jobId: "j1" } },
+				},
+				isError: false,
+			});
+			session.emit({
+				type: "tool_execution_update",
+				toolCallId: "tc-bg-1",
+				toolName: "bash",
+				partialResult: {
+					content: [{ type: "text", text: "still running" }],
+					details: { async: { state: "running", jobId: "j1" } },
+				},
+			});
+			turn1Ready.resolve();
+			return heldPrompt(text);
+		};
+
+		const turn1Promise = promptText(harness, sessionId, "run bg tool");
+		await turn1Ready.promise;
+
+		const beforeCancel1 = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect((await turn1Promise).stopReason).toBe("cancelled");
+		expect(updatesOf(harness, "tool_call_update", sessionId, beforeCancel1)).toEqual([]);
+		finishTurn1();
+
+		// Turn 2: a fresh prompt + cancel must not re-emit Turn 1's tc-bg-1.
+		const finishTurn2 = holdPromptStreaming(session);
+		const turn2Started = Promise.withResolvers<void>();
+		session.prompt = async text => {
+			turn2Started.resolve();
+			return heldPrompt(text);
+		};
+		const turn2Promise = promptText(harness, sessionId, "second turn");
+		await turn2Started.promise;
+		const beforeCancel2 = harness.updates.length;
+		await harness.agent.cancel({ sessionId });
+		expect((await turn2Promise).stopReason).toBe("cancelled");
+		expect(updatesOf(harness, "tool_call_update", sessionId, beforeCancel2)).toEqual([]);
+		finishTurn2();
+	});
+
+	it("does not emit failed tool_call_update for suppressed agent:// calls or completed calls with in-flight delivery", async () => {
+		const releaseCompletedDelivery = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: notification => {
+				if (
+					notification.update.sessionUpdate === "tool_call_update" &&
+					notification.update.toolCallId === "tc-done-1" &&
+					notification.update.status === "completed"
+				) {
+					return releaseCompletedDelivery.promise;
+				}
+			},
+		});
+		const finishPrompt = holdPromptStreaming(session);
+		const heldPrompt = session.prompt;
+		const eventsEmitted = Promise.withResolvers<void>();
+
+		session.prompt = async text => {
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-agent-suppressed",
+				toolName: "write",
+				args: { path: "agent://peer-1", content: "hi" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "tc-done-1",
+				toolName: "bash",
+				args: { command: "echo ok" },
+			});
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "tc-done-1",
+				toolName: "bash",
+				result: { content: [{ type: "text", text: "ok" }] },
+				isError: false,
+			});
+			eventsEmitted.resolve();
+			return heldPrompt(text);
+		};
+
+		const promptPromise = promptText(harness, sessionId, "run suppressed and completed tools");
+		await eventsEmitted.promise;
+		const beforeCancel = harness.updates.length;
+
+		await harness.agent.cancel({ sessionId });
+		expect((await promptPromise).stopReason).toBe("cancelled");
+		releaseCompletedDelivery.resolve();
+
+		const failedUpdates = updatesOf(harness, "tool_call_update", sessionId, beforeCancel).filter(
+			update => update.status === "failed",
+		);
+		expect(failedUpdates).toEqual([]);
+		finishPrompt();
+	});
+
 	it("maps agent-busy rejections to a typed session_busy error instead of internalError", async () => {
 		const { harness, sessionId, session } = await openSession();
 		// An autonomous turn streams without an owning ACP promptTurn, so no implicit cancel fires.
