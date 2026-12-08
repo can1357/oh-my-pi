@@ -84,6 +84,31 @@ describe("approval navigation with a draft", () => {
 		}
 	});
 
+	it("keeps the navigated choice while the draft is edited", () => {
+		let now = 1_700_000_000_000;
+		const text = signal("a");
+		const dialog = mount({
+			now: () => now,
+			draft: {
+				// Like the composer: the draft flag derives from text that changes on every keystroke.
+				hasDraft: () => text().length > 0,
+				handleInput: key => text.set(`${text.peek()}${key.id}`),
+				handlePaste: () => {},
+			},
+		});
+		now += 10_000;
+		try {
+			dialog.press(DOWN);
+			dialog.press(DOWN);
+			dialog.press("b");
+			dialog.press(ENTER);
+			expect(dialog.answers).toEqual([{ kind: "once" }]);
+			expect(text.peek()).toBe("ab");
+		} finally {
+			dialog.dispose();
+		}
+	});
+
 	it("keeps strict mode's arrows inside the draft", () => {
 		let now = 1_700_000_000_000;
 		const forwarded: KeyEvent[] = [];

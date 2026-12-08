@@ -13,6 +13,7 @@
  */
 import {
 	type Accessor,
+	computed,
 	effect,
 	type JSXNode,
 	type KeyEvent,
@@ -136,7 +137,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		"deny",
 	];
 	const selected = signal("once");
-	const drafting = () => options.draft?.hasDraft() ?? false;
+	// Memoized so edits to an existing draft do not re-run the reset below; only its start does.
+	const drafting = computed(() => options.draft?.hasDraft() ?? false);
 	const strict = options.strictKeys === true;
 	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
 	// Navigating while drafting lifts that: the highlight follows the selection and
