@@ -2903,13 +2903,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/** A loop iteration also holds while the user is composing: its submission would replace the draft. */
+	#isLoopIterationBlocked(): boolean {
+		return (
+			this.#isAutoSubmitBlocked() ||
+			this.composer.text().trim().length > 0 ||
+			this.composer.pendingImages.length > 0
+		);
+	}
+
 	#submitLoopPromptWhenReady(prompt: string): void {
 		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
 		if (isLoopDurationExpired(this.loopLimit)) {
 			this.disableLoopMode("Loop time limit reached. Loop mode disabled.");
 			return;
 		}
-		if (this.#isAutoSubmitBlocked()) {
+		if (this.#isLoopIterationBlocked()) {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
@@ -2938,10 +2947,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (vibeBlocksReset()) return this.disableLoopMode(vibeResetMessage);
 		// An exhausted budget ends the loop before the condition command runs one last time for nothing.
 		if (isLoopLimitExhausted(this.loopLimit)) return this.disableLoopMode("Loop limit reached. Loop mode disabled.");
+		// A draft holds the iteration but never outlives the budget.
+		if (this.#isLoopIterationBlocked()) return defer();
 		// The gate precedes the budget consume (a halt never burns an iteration) and follows the blocked check.
 		if (this.loopCondition && !(await this.#passesLoopCondition(prompt))) return;
 		// The gate awaited a child process: a turn or /vibe may have started meanwhile.
-		if (this.#isAutoSubmitBlocked()) return defer();
+		if (this.#isLoopIterationBlocked()) return defer();
 		if (vibeBlocksReset()) return this.disableLoopMode(vibeResetMessage);
 
 		if (!consumeLoopLimitIteration(this.loopLimit)) {
