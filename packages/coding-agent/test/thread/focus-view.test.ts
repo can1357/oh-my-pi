@@ -138,9 +138,11 @@ function focusHarness(): FocusHarness {
 				events.push(event);
 			},
 			resetTranscriptAnchors() {},
+			watchRequests() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView() {},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {
@@ -180,6 +182,8 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 	const editor = new Composer();
 	const ctx = {
 		composer: editor,
+		settings: Settings.isolated(),
+		isGuidedGoalInterviewActive: () => false,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,

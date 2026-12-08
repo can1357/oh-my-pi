@@ -85,7 +85,7 @@ function hasRole(ui: Ui, node: NativeNode, role: string): boolean {
 }
 
 describe("native rewind page and session reset", () => {
-	const fixture = interactiveFixture("@pi-rewind-page-");
+	const fixture = interactiveFixture("pi-rewind-page-");
 
 	beforeEach(() => {
 		const manager = fixture.session.sessionManager;

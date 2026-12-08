@@ -50,6 +50,7 @@ import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } fr
 import {
 	blockUsageReports,
 	dedupeUsageReports,
+	isBlockDerivedReport,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
 	usageReportMetadataValue,
@@ -956,8 +957,8 @@ export class UsageService implements UsageApi {
 		// less-throttled IP, and falling back to the local per-credential fetch
 		// would defeat the point of routing through it. API-key credentials do
 		// not have a broker per-credential hook, so they use the normal cached
-		// provider fetch path.
-		if (credential.type === "oauth") {
+		// provider fetch path, as do providers the store keeps on this machine.
+		if (credential.type === "oauth" && !this.#deps.store.localUsageProviders?.().has(provider)) {
 			const storeHook = this.#deps.store.getUsageReport?.bind(this.#deps.store);
 			if (storeHook) {
 				const report = await storeHook(provider, credential, options?.signal);
@@ -1093,12 +1094,19 @@ export class UsageService implements UsageApi {
 					? fetched.filter(report => report.provider === options.provider)
 					: fetched;
 			if (reports) this.#deps.blocks.reconcileReports(reports);
-			const ownLocal = [...this.#runtimeUsageProviderOverrides.keys(), ...this.#configuredUsageProviders.keys()];
+			const ownLocal = [
+				...this.#runtimeUsageProviderOverrides.keys(),
+				...this.#configuredUsageProviders.keys(),
+				...(this.#deps.store.localUsageProviders?.() ?? []),
+			];
 			if (!reports || ownLocal.length === 0) return reports;
 
-			// The broker owns its reported providers; only extension and configured
-			// providers absent from its response need local credentials and a local probe.
-			const brokerProviders = new Set(reports.map(report => report.provider));
+			// The broker owns the providers it probed; extension and configured providers
+			// it only knows from retry-after blocks, and providers the store keeps on this
+			// machine, still get a local probe, whose report wins.
+			const brokerProviders = new Set(
+				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
+			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
 				if (options?.provider !== undefined && provider !== options.provider) continue;
@@ -1106,7 +1114,9 @@ export class UsageService implements UsageApi {
 			}
 			if (localProviders.size === 0) return reports;
 			const localReports = await this.#fetchLocalReports(options, localProviders);
-			return localReports?.length ? [...reports, ...localReports] : reports;
+			if (!localReports?.length) return reports;
+			const probed = new Set(localReports.map(report => report.provider));
+			return [...reports.filter(report => !probed.has(report.provider)), ...localReports];
 		}
 		return this.#fetchLocalReports(
 			options,

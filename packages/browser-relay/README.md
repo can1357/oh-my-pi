@@ -31,7 +31,7 @@ After that, updates need no action. omp keeps registered folders current: `omp u
 ## Limitations
 
 - `chrome://`, DevTools, Web Store, and other-extension pages are not attachable and are hidden from the agent.
-- Chrome shows its "is debugging this browser" infobar while any tab is attached; dismissing it detaches that tab until it navigates again.
+- Chrome shows its "is debugging this browser" infobar while any tab is attached; dismissing it detaches that tab until it navigates again. `omp browser-relay chill` (macOS and Linux) restarts Chrome with `--silent-debugger-extension-api`, which hides the infobar, and restores its tabs; it gives up rather than force-quit Chrome held open by a "Leave site?" dialog.
 - A tab with DevTools open can't be attached (one debugger per tab — the constraint the relay multiplexes around for its own clients).
 - Chrome refuses the debugger in a tab while another extension's frame, such as a password manager's inline menu, is in it. In a tab omp drives, the extension empties and hides that frame so omp can continue; your other tabs keep theirs. The call that ran into the frame, or a later one on that tab, names the extension and the frame's page, so the agent can tell you what was hidden.
 - Anything that can reach the relay port can drive your logged-in browser. The relay binds loopback only.

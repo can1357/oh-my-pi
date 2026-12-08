@@ -67,7 +67,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 	let endpoints: number;
 
 	beforeEach(() => {
-		tmp = TempDir.createSync("@omp-binja-worker-test-");
+		tmp = TempDir.createSync("omp-binja-worker-test-");
 		live = [];
 		endpoints = 0;
 	});

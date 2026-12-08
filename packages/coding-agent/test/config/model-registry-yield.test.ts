@@ -37,7 +37,7 @@ describe("ModelRegistry sliced discovery merge", () => {
 	});
 
 	async function createRegistry(): Promise<ModelRegistry> {
-		const tempDir = TempDir.createSync("@model-registry-yield-");
+		const tempDir = TempDir.createSync("model-registry-yield-");
 		tempDirs.push(tempDir);
 		const modelsPath = path.join(tempDir.path(), "models.yml");
 		await Bun.write(modelsPath, MODELS_YML);

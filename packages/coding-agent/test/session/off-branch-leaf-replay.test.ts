@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
 
 it("keeps the active branch when a late bash result lands on an abandoned branch, across reopen", async () => {
-	await using root = await TempDir.create("@pi-off-branch-leaf-");
+	await using root = await TempDir.create("pi-off-branch-leaf-");
 	const manager = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
 	const sessionFile = manager.getSessionFile()!;
 	const firstUser = manager.appendMessage(userMsg("first prompt"));

@@ -31,7 +31,7 @@ describe("interactive extension suspension", () => {
 
 	beforeEach(async () => {
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-text-renderer-suspension-");
+		tempDir = TempDir.createSync("pi-text-renderer-suspension-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);

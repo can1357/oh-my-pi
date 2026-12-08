@@ -477,9 +477,10 @@ export async function buildInMemoryTextResult(
 	const joinSelectedLines = (): string =>
 		(allLines ? allLines.slice(startLine, endLine) : selectedRange.split("\n")).join("\n");
 	const userLimitedLines = limit !== undefined ? endLine - startLine : undefined;
-	// Any display short of the whole text shows block context around it.
+	// Any numbered display short of the whole text shows block context around it; plain rows could not tell
+	// an off-window block boundary from the selection.
 	if (
-		!rawDisplay &&
+		displayMode.lineNumbers &&
 		options.sourcePath &&
 		options.sourceStartLine === undefined &&
 		!truncation.firstLineExceedsLimit &&
@@ -528,10 +529,12 @@ export async function buildInMemoryTextResult(
 		return prependHashlineHeader(formatted, hashContext);
 	};
 	const buildLineEntries = (lines: readonly string[], endLineDisplay: number): LineEntry[] =>
-		buildLineEntriesWithBlockContext(lines, [{ startLine: startLineDisplay, endLine: endLineDisplay }], {
-			path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
-			text,
-		});
+		buildLineEntriesWithBlockContext(
+			lines,
+			[{ startLine: startLineDisplay, endLine: endLineDisplay }],
+			{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
+			{ blockContext: displayMode.lineNumbers },
+		);
 
 	let outputText: string;
 	let truncationInfo: { result: TruncationResult; options: TruncationMetaInput } | undefined;
@@ -681,6 +684,7 @@ export async function buildInMemoryMultiRangeResult(
 		outputText = rawParts.join("");
 	} else if (visibleSpans.length > 0) {
 		if (
+			displayMode.lineNumbers &&
 			options.sourcePath &&
 			options.sourceStartLine === undefined &&
 			!spansCoverEveryLine(visibleSpans, totalLines)
@@ -688,10 +692,12 @@ export async function buildInMemoryMultiRangeResult(
 			await warmBlockContext({ path: options.sourcePath, text });
 		}
 		const entries = offsetLineEntries(
-			buildLineEntriesWithBlockContext(allLines, visibleSpans, {
-				path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
-				text,
-			}),
+			buildLineEntriesWithBlockContext(
+				allLines,
+				visibleSpans,
+				{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
+				{ blockContext: displayMode.lineNumbers },
+			),
 			(options.sourceStartLine ?? 1) - 1,
 		);
 		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
