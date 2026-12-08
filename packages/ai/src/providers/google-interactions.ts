@@ -515,6 +515,34 @@ function httpError(
 	return fail(appendRetryAfterHint(`Gemini API error (${status}${code}): ${detail}`, headers));
 }
 
+/**
+ * Whether `fetchWithRetry` may replay a refused per-user quota request: every
+ * retryable status except a 429 for a spent allowance or a zero quota, which
+ * never clears in time. Shared by the chat transport and Gemini web search.
+ */
+export function isRetryableInteractionResponse(response: Response, bodyText: string): boolean {
+	if (response.status !== 429) return true;
+	const error = parseInteractionsErrorBody(bodyText);
+	const waitMs = statedWaitMs(error, response.headers);
+	return classifyQuotaRefusal(error, error?.message ?? bodyText, waitMs) === "burst";
+}
+
+/**
+ * Error for a refused per-user quota request, with the plan's own copy for a
+ * spent allowance, plan eligibility, a declined scope and unsupported regions.
+ * A grant missing the plan scope also makes the next sign-in force Google's
+ * consent screen. Shared by the chat transport and Gemini web search.
+ */
+export async function interactionRefusal(
+	response: Response,
+	bodyText: string,
+	modelId: string,
+): Promise<AIError.GoogleApiError> {
+	const error = parseInteractionsErrorBody(bodyText);
+	if (isScopeInsufficient(response.status, error, error?.message ?? bodyText)) await requestGoogleAiUltraReconsent();
+	return httpError(response.status, error, bodyText, response.headers, modelId);
+}
+
 function streamError(error: InteractionError | undefined, provider: string): Error {
 	const message = error?.message?.trim() || "unknown error";
 	const code = error?.code !== undefined ? ` (${error.code})` : "";
@@ -821,13 +849,7 @@ const streamGoogleInteractionsOnce = (
 						maxAttempts: TRANSIENT_MAX_ATTEMPTS,
 						defaultDelayMs: TRANSIENT_RETRY_DELAYS_MS,
 						maxDelayMs: options.maxRetryDelayMs,
-						// Only a per-minute burst clears in time; a spent allowance or a zero quota never replays.
-						shouldRetryResponse: (retried, bodyText) => {
-							if (retried.status !== 429) return true;
-							const error = parseInteractionsErrorBody(bodyText);
-							const waitMs = statedWaitMs(error, retried.headers);
-							return classifyQuotaRefusal(error, error?.message ?? bodyText, waitMs) === "burst";
-						},
+						shouldRetryResponse: isRetryableInteractionResponse,
 						fetch: options.fetch,
 						timeout: false,
 					});
@@ -855,11 +877,7 @@ const streamGoogleInteractionsOnce = (
 				}
 				transportOwnedStatus = AIError.isTransientStatus(response.status);
 				transportRetriedStatus = response.status === 503 || response.status === 504;
-				// The next user-initiated sign-in must force Google's consent screen.
-				if (isScopeInsufficient(response.status, error, error?.message ?? bodyText)) {
-					await requestGoogleAiUltraReconsent();
-				}
-				throw httpError(response.status, error, bodyText, response.headers, model.id);
+				throw await interactionRefusal(response, bodyText, model.id);
 			}
 			await notifyProviderResponse(options, response, model, response.headers.get("x-goog-request-id"));
 			if (!response.body) {

@@ -575,11 +575,13 @@ behavior {
 		model "openai-codex/gpt-image-2"
 		model "xai/grok-imagine-image"
 		model "xai-oauth/grok-imagine-image"
-		model "openrouter/google/gemini-3-pro-image"
-		model "google/gemini-3-pro-image"
+		model "openrouter/google/gemini-nano-banana-3"
+		model "google/gemini-nano-banana-3"
 		model "deepinfra/black-forest-labs/FLUX-2-pro"
-		// Factory Droid last, in the CLI's own preference order: a Factory
-		// login alone can generate, and no other provider's turn moves.
+		// Subscription logins last, so no API-key provider's turn moves: an
+		// Antigravity CLI login generates through agy's own image tool, then
+		// Factory Droid in the CLI's own preference order.
+		model "antigravity-cli/gemini-nano-banana-3"
 		model "factory-droid/gpt-image-2.6-sunburst"
 		model "factory-droid/gpt-image-2.6-flare"
 		model "factory-droid/gpt-image-2.5-sunburst"
