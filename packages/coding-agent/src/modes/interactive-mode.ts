@@ -2274,6 +2274,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				error: event.error,
 				sourcePath: event.sourcePath,
 			});
+		} else if (event.type === "disconnected") {
+			status.delete(event.serverName);
 		} else {
 			status.set(event.serverName, event.type === "connected" ? "connected" : "pending");
 		}
@@ -2286,7 +2288,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			failedServers: entries.flatMap(([, value]) => (typeof value === "object" ? [value] : [])),
 		});
 		// A toast per change is noise on Tern, so it stays in the transcript; keyed to update in place.
-		if (message) this.showStatus(message, { toast: false, key: "mcp-status" });
+		if (message) {
+			this.showStatus(message, { toast: false, key: "mcp-status" });
+		} else if (this.#uiHelpers.clearKeyedStatus("mcp-status") === "retired") {
+			this.showStatus("MCP connections cancelled.", { toast: false, key: "mcp-status" });
+		}
 	}
 
 	playWelcomeIntro(): void {
