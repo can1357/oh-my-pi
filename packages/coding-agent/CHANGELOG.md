@@ -46,7 +46,7 @@
 - `omp size-bench` no longer underestimates models that reason even with reasoning disabled: they get room to finish their answer, and replies cut off before answering are reported as unscored instead of counting as refusals or wrong guesses.
 ### Fixed
 
-- Prevented `edit.autoRepair` from overwriting concurrent file saves and stopped `edit.autoRepair` and magic edits from journaling file excerpts into `model_usage` session entries ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
+- Stopped `edit.autoRepair` from overwriting files saved concurrently while the repair model runs, and omitted prompt and reply payloads from `model_usage.completion` entries for `edit.autoRepair` and magic edits ([#22270](https://github.com/can1357/oh-my-pi/pull/22270) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.9] - 2026-12-08
 
