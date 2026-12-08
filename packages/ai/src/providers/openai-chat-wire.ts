@@ -217,6 +217,21 @@ export interface ChatCompletionContentPartImageImageURL {
 	detail?: "auto" | "low" | "high";
 }
 
+/** Video content part (Qwen video understanding and other compat endpoints). */
+export interface ChatCompletionContentPartVideo {
+	video_url: ChatCompletionContentPartVideoVideoURL;
+	/** Always `video_url`. */
+	type: "video_url";
+	/** Explicit prompt-cache breakpoint; omitted for hosts that do not accept it. */
+	prompt_cache_breakpoint?: { mode: "explicit" };
+}
+
+/** SDK `ChatCompletionContentPartVideo.VideoURL`. */
+export interface ChatCompletionContentPartVideoVideoURL {
+	/** A public video URL or a base64 `data:video/...;base64,` URL. */
+	url: string;
+}
+
 /** Audio content part (gpt-4o-audio). */
 export interface ChatCompletionContentPartInputAudio {
 	input_audio: ChatCompletionContentPartInputAudioInputAudio;
@@ -267,6 +282,7 @@ export interface ChatCompletionContentPartRefusal {
 export type ChatCompletionContentPart =
 	| ChatCompletionContentPartText
 	| ChatCompletionContentPartImage
+	| ChatCompletionContentPartVideo
 	| ChatCompletionContentPartInputAudio
 	| ChatCompletionContentPartFile;
 

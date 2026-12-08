@@ -58,6 +58,7 @@ import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
 import type {
+	InputModality,
 	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -2684,7 +2685,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image")[];
+	input: InputModality[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */

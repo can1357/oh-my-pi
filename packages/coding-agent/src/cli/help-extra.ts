@@ -54,6 +54,7 @@ export function getExtraHelpText(): string {
   AI_GATEWAY_API_KEY         - Vercel AI Gateway
   STEPFUN_API_KEY            - StepFun Step models
   HELMCODE_API_KEY           - Helmcode private EU inference
+  QIANWENAI_API_KEY          - 千问AI平台 (Alibaba Model Studio China) models
   WAFER_SERVERLESS_API_KEY   - Wafer Serverless (pay-as-you-go)
   YOLO_AUTO_API_KEY          - Yolo-Auto flat-rate Qwen models
   SINGULARITYAPI_DEV_API_KEY - SingularityAPI universal gateway (300+ models)

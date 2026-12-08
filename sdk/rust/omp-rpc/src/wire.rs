@@ -282,6 +282,7 @@ pub struct ImageContent {
 	pub mime_type: Option<String>,
 	pub detail: Option<ImageContentDetail>,
 	pub url: Option<String>,
+	pub video: Option<Map<String, Value>>,
 	pub provider_file: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -305,6 +306,9 @@ impl Serialize for ImageContent {
 		if let Some(value) = &self.url {
 			map.serialize_entry("url", value)?;
 		}
+		if let Some(value) = &self.video {
+			map.serialize_entry("video", value)?;
+		}
 		if let Some(value) = &self.provider_file {
 			map.serialize_entry("providerFile", value)?;
 		}
@@ -315,6 +319,7 @@ impl Serialize for ImageContent {
 				"mimeType" if self.mime_type.is_some() => continue,
 				"detail" if self.detail.is_some() => continue,
 				"url" if self.url.is_some() => continue,
+				"video" if self.video.is_some() => continue,
 				"providerFile" if self.provider_file.is_some() => continue,
 				_ => {}
 			}
@@ -333,6 +338,7 @@ impl<'de> Deserialize<'de> for ImageContent {
 			mime_type: take(&mut extra, "mimeType"),
 			detail: take(&mut extra, "detail"),
 			url: take(&mut extra, "url"),
+			video: take(&mut extra, "video"),
 			provider_file: take(&mut extra, "providerFile"),
 			extra,
 		})

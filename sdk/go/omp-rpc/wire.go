@@ -155,6 +155,7 @@ type ImageContent struct {
 	MimeType     string                     `json:"mimeType"`
 	Detail       *ImageContentDetail        `json:"detail,omitempty"`
 	URL          *string                    `json:"url,omitempty"`
+	Video        map[string]json.RawMessage `json:"video,omitempty"`
 	ProviderFile map[string]json.RawMessage `json:"providerFile,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
@@ -173,6 +174,7 @@ func (v *ImageContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("mimeType", &out.MimeType)
 	d.optional("detail", &out.Detail)
 	d.optional("url", &out.URL)
+	d.optional("video", &out.Video)
 	d.optional("providerFile", &out.ProviderFile)
 	out.Extra = d.rest()
 	if d.err != nil {

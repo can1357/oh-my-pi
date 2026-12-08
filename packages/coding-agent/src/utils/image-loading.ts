@@ -14,7 +14,16 @@ import { $which, isRecord, logger, readImageMetadata } from "@oh-my-pi/pi-utils"
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatDimensionNote, type ImageResizeOptions, resizeImage } from "./image-resize";
-import { decodeStillImageJpeg, VideoError } from "./video";
+import { imageAttachmentSource } from "./image-source";
+import { decodeStillImageJpeg, VideoError, videoMimeForPath } from "./video";
+
+/**
+ * Largest video attached inline as base64. Model Studio caps a video Data URL
+ * at 10 MB of base64 text, so the raw bytes may not exceed three quarters of
+ * that; a longer clip must be sent as a public URL instead and keeps its
+ * contact-sheet preview.
+ */
+const MAX_VIDEO_INPUT_BYTES = 7_500_000;
 
 /** Largest edge rasterized from SVG before it enters the image pipeline. */
 const SVG_IMAGE_MAX_EDGE_PX = 2048;
@@ -265,6 +274,41 @@ function webpConversionResize(autoResize: boolean, resize?: ImageResizeOptions):
 }
 
 /**
+ * Attach the native video a preview block stands for, when the target model
+ * declares `video` input. Providers without video input keep the contact-sheet
+ * image, and an oversized or unreadable file stays a preview too; the hidden
+ * video-attachment notice still gives the model the file path.
+ *
+ * Runs once at admission: the payload rides the persisted user message, so a
+ * later replay onto the same model re-sends the video without another read.
+ */
+async function attachModelBoundaryVideo(image: ImageContent, model: Model | undefined): Promise<ImageContent> {
+	if (!model?.input.includes("video") || image.video) return image;
+	const source = imageAttachmentSource(image);
+	if (source?.kind !== "video") return image;
+	try {
+		const resolved = await resolveReadPath(source.path, process.cwd());
+		const file = Bun.file(resolved);
+		const stat = await file.stat();
+		const mimeType = videoMimeForPath(resolved);
+		if (!mimeType || stat.size === 0 || stat.size > MAX_VIDEO_INPUT_BYTES) {
+			logger.warn("Video attachment kept as preview frames", {
+				path: resolved,
+				bytes: stat.size,
+				limit: MAX_VIDEO_INPUT_BYTES,
+				reason: mimeType ? "size" : "unsupported-container",
+			});
+			return image;
+		}
+		const data = Buffer.from(await file.arrayBuffer()).toBase64();
+		return { ...image, video: { data, mimeType } };
+	} catch (error) {
+		logger.warn("Video attachment could not be loaded for native input", { path: source.path, err: error });
+		return image;
+	}
+}
+
+/**
  * Normalize image blocks before they enter agent/model context. This keeps
  * provider request construction from having to resize an unbounded batch of
  * large images on the streaming hot path. Images are processed sequentially on
@@ -282,6 +326,7 @@ export async function normalizeModelContextImages(
 		: options.resize;
 	const normalized: ImageContent[] = [];
 	for (const image of images) {
+		let entry = image;
 		try {
 			if (excludesWebP && isWebPImage(image)) {
 				const converted = await memoizedStbImageNormalization(
@@ -291,20 +336,17 @@ export async function normalizeModelContextImages(
 				// Mixed-content callers reassemble normalized images positionally, so
 				// preserve one output slot per input. The provider-boundary pass replaces
 				// an undecodable WebP with an omission note before dispatch.
-				normalized.push(converted ?? image);
-				continue;
+				entry = converted ?? image;
+			} else if (options.autoResize) {
+				const resized = await resizeImage(image, resize);
+				entry = { ...image, data: resized.data, mimeType: resized.mimeType };
 			}
-			if (!options.autoResize) {
-				normalized.push(image);
-				continue;
-			}
-			const resized = await resizeImage(image, resize);
-			normalized.push({ ...image, data: resized.data, mimeType: resized.mimeType });
 		} catch {
 			// Preserve existing caller behavior for decode/resize failures: keep the
 			// user's image block rather than dropping it from the turn.
-			normalized.push(image);
 		}
+		// A video-backed preview carries the media a model with `video` input reads.
+		normalized.push(await attachModelBoundaryVideo(entry, options.model));
 	}
 	return normalized;
 }

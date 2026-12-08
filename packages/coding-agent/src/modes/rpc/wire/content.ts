@@ -36,6 +36,7 @@ export const messageDefs = {
 			mimeType: "string",
 			"detail?": "'auto' | 'low' | 'high' | 'original'",
 			"url?": "string",
+			"video?": JSON_OBJECT,
 			"providerFile?": JSON_OBJECT,
 		},
 		"Inline image; also the shape hosts send with prompts.",

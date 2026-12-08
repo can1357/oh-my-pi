@@ -43,6 +43,15 @@ export function isOpenAICompletionsVisionSupported(model: Model<"openai-completi
 }
 
 /**
+ * Whether an OpenAI-compatible model reads native video on the wire. Only
+ * models whose catalog row declares the `video` input send `video_url`; every
+ * other model receives the video attachment's preview frames as an image.
+ */
+export function isOpenAICompletionsVideoSupported(model: Model<"openai-completions" | "openrouter">): boolean {
+	return model.input.includes("video");
+}
+
+/**
  * Whether the transport that will carry `model` sends image content on the wire.
  *
  * The `pi-native` transport forwards the original context (images included) to

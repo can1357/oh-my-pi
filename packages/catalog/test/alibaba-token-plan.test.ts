@@ -61,6 +61,13 @@ describe("QwenCloud Token Plan provider", () => {
 		});
 	});
 
+	test("declares video input for Qwen4-Max from the published contract", async () => {
+		// qwen4-max's documented capabilities list text, image and video input,
+		// while its /models row carries no modality metadata.
+		const models = await discover([{ id: "qwen4-max" }]).models;
+		expect(buildModel(models.get("qwen4-max")!).input).toEqual(["text", "image", "video"]);
+	});
+
 	test("discovers subscribed chat models from the native models endpoint", async () => {
 		const run = discover(
 			[
@@ -99,10 +106,13 @@ describe("QwenCloud Token Plan provider", () => {
 			compat: { ...QWEN_THINKING, replayReasoningContent: true },
 		};
 		expect(buildModel(models.get("qwen3.8-flash")!)).toMatchObject(built);
+		// Qwen4-Max reads video as well as images; the catalog row must keep both
+		// so the attachment's contact-sheet preview stays a fallback.
+		const qwen4Built = { ...built, input: ["text", "image", "video"] };
 		for (const id of ["qwen4-max-preview", "qwen4.0-max-preview"]) {
-			expect(buildModel(models.get(id)!)).toMatchObject({ ...built, thinking: QWEN_EFFORTS });
+			expect(buildModel(models.get(id)!)).toMatchObject({ ...qwen4Built, thinking: QWEN_EFFORTS });
 		}
-		expect(buildModel(models.get("qwen4-max")!)).toMatchObject({ ...built, thinking: QWEN4_EFFORTS });
+		expect(buildModel(models.get("qwen4-max")!)).toMatchObject({ ...qwen4Built, thinking: QWEN4_EFFORTS });
 		expect(run.options.dynamicModelsAuthoritative).toBe(true);
 	});
 

@@ -38,6 +38,7 @@ import {
 	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
+	type InputModality,
 	type Model,
 	type ModelKind,
 	type ModelSpec,
@@ -1282,7 +1283,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: InputModality[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -3600,6 +3601,21 @@ export function qwenPortalModelManagerOptions(config?: ProviderConfig): ModelMan
 
 export function qianfanModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	return createSimpleOpenAICompletionsOptions("qianfan", "https://qianfan.baidubce.com/v2", config);
+}
+
+/** 千问AI平台: Alibaba's China-facing Model Studio endpoint (OpenAI-compatible). */
+export function qianwenAiModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "qianwenai",
+		defaultBaseUrl: "https://maas.qianwenaiapi.com/compatible-mode/v1",
+		config,
+		requireApiKey: true,
+		// The platform's `/models` interleaves image, video, TTS and ASR rows with chat models.
+		filterModel: (_entry, model) => !isExcludedModel("qianwenai", model.id),
+		mapModel: mapWithBundledReference,
+		dynamicModelsAuthoritative: true,
+	});
 }
 
 export function cloudflareAiGatewayModelManagerOptions(

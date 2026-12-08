@@ -17,6 +17,7 @@
 ### Changed
 
 - Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+- Video attachments now reach OpenAI-compatible models whose catalog row declares `video` input as native `video_url` content parts (inline base64 or a remote URL) instead of only their contact-sheet preview frames.
 
 ### Fixed
 

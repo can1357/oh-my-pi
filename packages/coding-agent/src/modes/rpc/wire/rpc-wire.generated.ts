@@ -33,6 +33,7 @@ export interface ImageContent {
 	mimeType: string;
 	detail?: "auto" | "low" | "high" | "original";
 	url?: string;
+	video?: Record<string, unknown>;
 	providerFile?: Record<string, unknown>;
 }
 

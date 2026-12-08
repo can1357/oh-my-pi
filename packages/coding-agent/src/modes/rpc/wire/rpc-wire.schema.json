@@ -976,6 +976,11 @@
 				"url": {
 					"type": "string"
 				},
+				"video": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
 				"providerFile": {
 					"type": "object",
 					"properties": {},

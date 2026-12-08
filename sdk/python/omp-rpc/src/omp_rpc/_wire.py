@@ -234,6 +234,7 @@ class ImageContent(TypedDict):
     mimeType: str
     detail: NotRequired[Literal["auto", "low", "high", "original"]]
     url: NotRequired[str]
+    video: NotRequired[JsonObject]
     providerFile: NotRequired[JsonObject]
 
 
