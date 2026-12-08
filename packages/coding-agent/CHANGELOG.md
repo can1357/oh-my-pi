@@ -54,7 +54,6 @@
 ### Fixed
 
 - Browser number fields accept valid values with surrounding whitespace or a leading plus.
-- Tern phone users can send messages and navigate back in nested pickers.
 - Images now work with Refuseless models by being sent inline rather than as remote links.
 - Pasting common code identifiers no longer triggers false secret warnings.
 - SVG images in `ask` forms now render gradients, clip paths, and filters correctly.
