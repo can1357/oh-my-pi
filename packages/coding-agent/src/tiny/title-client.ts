@@ -282,11 +282,9 @@ export class TinyTitleClient {
 	#progressListeners = new Set<(event: TinyTitleProgressEvent) => void>();
 	#downloads = new ModelDownloadActivity(modelKey => getTinyLocalModelSpec(modelKey)?.label ?? modelKey);
 	#nextRequestId = 0;
-	#generation = 0;
 
-	async #openSpec(modelKey: TinyLocalModelKey, isActive: () => boolean): Promise<InferOpenSpec> {
-		const generation = this.#generation;
-		const active = (): boolean => this.#generation === generation && isActive();
+	/** `active` turns false once the worker opening this spec was replaced or terminated. */
+	async #openSpec(modelKey: TinyLocalModelKey, active: () => boolean): Promise<InferOpenSpec> {
 		const modelEnv = tinyModelEnv();
 		if (tinyWorkerUsesMlx()) {
 			try {
@@ -439,7 +437,6 @@ export class TinyTitleClient {
 	}
 
 	async terminate(): Promise<void> {
-		this.#generation++;
 		const workers = [...this.#workers.values()];
 		this.#workers.clear();
 		for (const pending of this.#pending.values()) this.#fail(pending, undefined);
