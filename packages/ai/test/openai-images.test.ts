@@ -102,3 +102,35 @@ test("preserves legacy response_format for multipart DALL-E edits", async () => 
 	);
 	expect(form?.get("response_format")).toBe("b64_json");
 });
+
+test("merges compat.extraBody into generations and JSON edit bodies", async () => {
+	const extraBody = { watermark: false, seed: 7 };
+	const model = testModel({
+		id: "sensenova-u1.6-lite",
+		api: "openai-images",
+		provider: "sensenova",
+		baseUrl: "https://sensenova.example/v1",
+		kind: "image",
+		input: ["text"],
+		compat: { extraBody },
+	});
+
+	const bodies: Array<Record<string, unknown>> = [];
+	const fetch: FetchImpl = async (input, init) => {
+		expect(String(input)).toContain("/images/");
+		bodies.push(JSON.parse(String(init?.body)));
+		return success();
+	};
+
+	await generateOpenAIImage(model, { prompt: "paint" }, { apiKey: "test", fetch });
+	await generateOpenAIImage(model, { prompt: "paint", inputImages: [image] }, { apiKey: "test", fetch });
+
+	expect(bodies).toHaveLength(2);
+	for (const body of bodies) {
+		expect(body.watermark).toBe(false);
+		expect(body.seed).toBe(7);
+		expect(body.model).toBe("sensenova-u1.6-lite");
+	}
+	// Edit references stay authoritative over extraBody.
+	expect(bodies[1]?.images).toEqual([{ image_url: `data:image/png;base64,${data}` }]);
+});

@@ -260,6 +260,11 @@ export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
 	},
 };
 
+/** A session arg naming a file rather than an id. */
+export function isSessionPathArg(arg: string): boolean {
+	return arg.includes("/") || arg.includes("\\") || arg.endsWith(".jsonl");
+}
+
 /** Whether an optional-value flag consumes `next`. */
 export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
 	return next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0);

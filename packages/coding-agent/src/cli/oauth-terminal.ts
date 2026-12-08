@@ -228,7 +228,8 @@ export function loginFollowUps(
 			text: `${connectedProviderName(providerId)} is off: the sign-in did not grant it. Run ${loginCommand} to turn it on.`,
 		});
 	} else if (notice) {
-		lines.push({ tone: "dim", text: notice });
+		// The terms a sign-in agrees to: shown once, so it must not read as boilerplate.
+		lines.push({ tone: "warning", text: notice });
 	}
 	const manageUrl = providerManageUrl(providerId);
 	if (manageUrl) lines.push({ tone: "dim", text: `Manage ${APP_NAME}'s access: ${manageUrl}` });
