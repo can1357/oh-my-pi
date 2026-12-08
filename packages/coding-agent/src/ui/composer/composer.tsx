@@ -103,7 +103,8 @@ import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
 import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
-import { type AttachmentLoad, collapsesPaste, type DraftImage, draftImageBlob, type PixelSize } from "./attachments";
+import { type AttachmentLoad, collapsesPaste, type DraftImage, type PixelSize } from "./attachments";
+import { nativeAtomDecoration } from "./atom-decor";
 import {
 	AtomDocument,
 	type ComposerClipboard,
@@ -2669,20 +2670,9 @@ export class Composer {
 		const nativeDecor = computed((): TspEditorDecoration[] | undefined => {
 			const shellDraft = shell();
 			const { atoms, extra } = decorations();
-			const out: TspEditorDecoration[] = atoms.map(({ from, to, data, image }) => {
-				const chip = formatAtomChip(data, this.#symbols);
-				// Loading placeholders must not register an empty blob.
-				const blob = image?.data && !this.#loads.has(image) ? draftImageBlob(image) : chip.blob;
-				return {
-					from,
-					to,
-					s: chip.style,
-					atom: true,
-					richAtom: data,
-					plain: chip.plainCopy,
-					...(blob ? { blob } : {}),
-				};
-			});
+			const out = atoms.map(atom =>
+				nativeAtomDecoration(atom, this.#symbols, atom.image && this.#loads.has(atom.image)),
+			);
 			if (shellDraft) {
 				const sigil = SHELL_SIGIL.exec(this.#text())?.[0].length ?? 0;
 				if (sigil > 0) out.push({ from: 0, to: sigil, s: "hide" });

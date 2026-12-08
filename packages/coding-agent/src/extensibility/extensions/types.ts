@@ -200,17 +200,15 @@ export type {
 	ExtensionAskDialogResult,
 } from "../../modes/view-model/overlays/ask-dialog";
 
-import type { HtmlFormData, OptionNote } from "../../tools/html-form/data";
-export type { HtmlFormData, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
+import type { HtmlFormResult } from "../../tools/html-form/data";
+export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
-/** A submitted {@link ExtensionUIContext.formDialog}: form values and optional notes on selected options. */
-export interface ExtensionFormDialogResult {
-	data: HtmlFormData;
-	/**
-	 * Notes on selected options, separate from `data`. Only the interactive form
-	 * dialog collects them; ACP elicitation and field-by-field hosts never do.
-	 */
-	notes?: OptionNote[];
+/**
+ * A submitted {@link ExtensionUIContext.formDialog}: the form's {@link HtmlFormResult} answers, plus
+ * whether its countdown ran out before they were given. Notes, images and `timedOut` come only from
+ * the interactive form dialog; ACP elicitation and field-by-field hosts never set them.
+ */
+export interface ExtensionFormDialogResult extends HtmlFormResult {
 	timedOut?: boolean;
 }
 
@@ -289,7 +287,7 @@ export interface ExtensionUIDialogOptions {
 	 *  trailing options (e.g. "Other"/"Done" actions) keep the plain cursor.
 	 *  Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
-	/** Allow image pastes in rich ask-dialog custom-answer and note prompts, and in `formDialog` option notes. */
+	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
 	acceptImages?: boolean;
 }
 
