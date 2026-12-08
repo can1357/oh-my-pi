@@ -4,6 +4,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
 import type { ToolRenderHost } from "../../tool-render";
+import { IrcBlock, ircCard } from "./IrcBlock";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
@@ -88,6 +89,21 @@ function MsgContent({ content }: { content: string | readonly (TextContent | Ima
 			})}
 		</>
 	);
+}
+
+/** Unwrap one complete notice at the start of a custom entry, keeping its attachments. */
+function systemNotice(content: string | (TextContent | ImageContent)[]): typeof content | undefined {
+	const first = typeof content === "string" ? undefined : content[0];
+	const text = typeof content === "string" ? content : first?.type === "text" ? first.text : undefined;
+	const closingTag = "</system-notice>";
+	const trimmed = text?.trim();
+	if (!trimmed?.endsWith(closingTag)) return undefined;
+	const opening = /^<system-notice(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*>/.exec(trimmed);
+	if (!opening) return undefined;
+	const body = trimmed.slice(opening[0].length, -closingTag.length);
+	return typeof content === "string"
+		? body
+		: content.map((part, i) => (i === 0 ? { type: "text", text: body } : part));
 }
 
 function AssistantBody({
@@ -177,6 +193,13 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 			const msg = entry.message;
 			switch (msg.role) {
 				case "user":
+					if (msg.parentIrc) {
+						return (
+							<Row kind="custom" gutter="" title={entry.timestamp}>
+								<IrcBlock card={{ kind: "incoming", from: msg.parentIrc.from, body: msg.parentIrc.body }} />
+							</Row>
+						);
+					}
 					return (
 						<Row kind="user" gutter="host" title={entry.timestamp}>
 							<MsgContent content={msg.content} />
@@ -209,6 +232,25 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 				);
 			}
 			if (!entry.display) return null;
+			const irc = ircCard(entry.customType, entry.details);
+			if (irc) {
+				return (
+					<Row kind="custom" gutter="" title={entry.timestamp}>
+						<IrcBlock card={irc} />
+					</Row>
+				);
+			}
+			const notice = systemNotice(entry.content);
+			if (notice !== undefined) {
+				return (
+					<Row kind="custom" gutter="" title={entry.timestamp}>
+						<aside className="tr-notice" aria-label="System notice">
+							<span className="tr-chip">System notice · {entry.customType}</span>
+							<MsgContent content={notice} />
+						</aside>
+					</Row>
+				);
+			}
 			return (
 				<Row kind="custom" gutter="" title={entry.timestamp}>
 					<div className="tr-custom">

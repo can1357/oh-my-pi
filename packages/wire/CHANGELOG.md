@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `UserMessage.parentIrc` carries the sender and body of a parent agent's IRC steer ([#22260](https://github.com/can1357/oh-my-pi/issues/22260))
+
 ## [19.4.9] - 2026-12-08
 
 ### Added

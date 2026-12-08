@@ -85,6 +85,62 @@
 	gap: 4px;
 }
 
+/* ---- IRC ---- */
+
+.tr-irc {
+	align-self: stretch;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 4px 0 4px 10px;
+	border-left: 2px solid var(--accent-muted);
+}
+
+.tr-irc-head {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 0;
+	border: none;
+	background: none;
+	color: var(--fg-muted);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	text-align: left;
+}
+
+button.tr-irc-head {
+	cursor: pointer;
+}
+
+button.tr-irc-head:hover {
+	color: var(--fg);
+}
+
+.tr-irc-title {
+	color: var(--accent);
+	font-weight: 600;
+}
+
+.tr-irc-tag {
+	color: var(--fg-faint);
+}
+
+.tr-notice {
+	align-self: stretch;
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 4px;
+	padding: 6px 10px;
+	border-left: 2px solid var(--accent);
+	background: var(--bg-raised);
+}
+
+.tr-notice > .tr-md {
+	align-self: stretch;
+}
+
 .tr-msg-img {
 	max-height: 240px;
 	max-width: 100%;
