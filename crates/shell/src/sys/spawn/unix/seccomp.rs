@@ -1246,4 +1246,28 @@ mod tests {
 			change("two.txt", None, Some("two\n")),
 		]);
 	}
+
+	/// A spawn `launch` forks anyway (here a umask other than the host's,
+	/// which `posix_spawn` cannot set) keeps the hook: the helper would only
+	/// add its exec to that fork.
+	#[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+	#[test]
+	fn a_spawn_launch_forks_anyway_keeps_the_hook() {
+		let Some(tracked) = Tracked::new(&[]) else {
+			return;
+		};
+		let argv = argv(&["/bin/sh", "-c", "echo x > x.txt"]);
+		let env = EnvView::default();
+		let mut spec = spec(&argv, &env, NEW);
+		spec.cwd = tracked.log.root.as_os_str().as_bytes().into();
+		spec.umask ^= 0o002;
+		// A helper launch would be counted here (and refused).
+		track::REFUSING.set(true);
+		let spawned = NativeSpawner::default()
+			.spawn_tracked(spec, Some(SpawnChanges::Shared(tracked.collector.clone())));
+		track::REFUSING.set(false);
+		assert_eq!(wait(&mut spawned.unwrap()), ExitStatus::Exited(0));
+		assert_eq!(track::REFUSALS.get(), 0, "the spawn tried the helper");
+		assert_eq!(tracked.changes(), [change("x.txt", None, Some("x\n"))]);
+	}
 }
