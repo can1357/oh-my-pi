@@ -93,6 +93,7 @@ function stubSession() {
 		isBashRunning: false,
 		isEvalRunning: false,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		queuedMessageCount: 0,
 		messages: [] as unknown[],
 		extensionRunner: undefined as unknown,

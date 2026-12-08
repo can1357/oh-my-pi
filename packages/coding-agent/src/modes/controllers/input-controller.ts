@@ -1160,7 +1160,10 @@ export class InputController {
 				aborted = true;
 			}
 			if (viewSession.isRetrying) {
-				safeAbort("retry", () => viewSession.abortRetry());
+				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
+				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
+				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
+				else cancelRetry();
 				aborted = true;
 			}
 			if (aborted) return;

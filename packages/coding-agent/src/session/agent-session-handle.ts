@@ -321,6 +321,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly contextUsageRevision: number;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
+	/** Whether the pending retry's request is already running, so cancelling it also stops the turn. */
+	readonly isRetryRequestInFlight: boolean;
 	/** Current retry attempt (0 when not retrying). */
 	readonly retryAttempt: number;
 	/** Whether a TTSR abort is pending. */
