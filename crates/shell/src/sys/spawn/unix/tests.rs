@@ -1495,6 +1495,7 @@ fn parked_spawner(grace: Duration) -> NativeSpawner {
 		sessions: Sessions::Inherit,
 		exits: crate::sys::Exits::Park,
 		umask: None,
+		warm_python: false,
 	})
 }
 
