@@ -889,31 +889,36 @@ describe("replayed Responses reasoning", () => {
 	test.each([
 		["moonshotai/kimi-k2.5", true],
 		["anthropic/claude-sonnet-4.5", false],
-	] as const)("prices filtered tool-call thinking for %s according to its reconstruction policy", async (id, rebuilds) => {
-		// Force filtering on two routes: Kimi requires synthetic reasoning for tool calls,
-		// while Claude must not receive synthetic reasoning.
-		const model = bundled<"openrouter">("openrouter", id);
-		const openRouter = { ...model, compat: { ...model.compat, filterReasoningHistory: true } };
-		const tokenizer = new Tokenizer(openRouter);
-		const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
-			// When required, the whole thinking text rides as `reasoning_text`, never a placeholder.
-			[toolCall, "toolUse", [...(rebuilds ? [THINKING] : []), "read", '{"path":"a.ts"}']],
-			// Without a tool call nothing is rebuilt and the thinking text is dropped.
-			[{ type: "text", text: "answer" }, "stop", ["answer"]],
-		];
-		for (const [last, stopReason, expected] of cases) {
-			const turn = responsesTurn(
-				openRouter,
-				undefined,
-				[{ type: "thinking", thinking: THINKING }, last],
-				stopReason,
-			);
-			const sent = assistantWireText(await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }));
-			expect(sent).toEqual(expected);
-			expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
-			expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
-		}
-	});
+	] as const)(
+		"prices filtered tool-call thinking for %s according to its reconstruction policy",
+		async (id, rebuilds) => {
+			// Force filtering on two routes: Kimi requires synthetic reasoning for tool calls,
+			// while Claude must not receive synthetic reasoning.
+			const model = bundled<"openrouter">("openrouter", id);
+			const openRouter = { ...model, compat: { ...model.compat, filterReasoningHistory: true } };
+			const tokenizer = new Tokenizer(openRouter);
+			const cases: Array<[AssistantMessage["content"][number], AssistantMessage["stopReason"], string[]]> = [
+				// When required, the whole thinking text rides as `reasoning_text`, never a placeholder.
+				[toolCall, "toolUse", [...(rebuilds ? [THINKING] : []), "read", '{"path":"a.ts"}']],
+				// Without a tool call nothing is rebuilt and the thinking text is dropped.
+				[{ type: "text", text: "answer" }, "stop", ["answer"]],
+			];
+			for (const [last, stopReason, expected] of cases) {
+				const turn = responsesTurn(
+					openRouter,
+					undefined,
+					[{ type: "thinking", thinking: THINKING }, last],
+					stopReason,
+				);
+				const sent = assistantWireText(
+					await responsesWireInput(openRouter, turn, undefined, { reasoning: "high" }),
+				);
+				expect(sent).toEqual(expected);
+				expect(tokenizer.countMessage(turn)).toBe(tokenizer.countTokens(sent));
+				expect(tokenizer.countMessage(turn, floored)).toBe(tokenizer.countTokens(sent));
+			}
+		},
+	);
 
 	test("charges nothing, signature included, for a turn whose replay sends no reasoning", () => {
 		const tokenizer = new Tokenizer(sol);
