@@ -543,8 +543,11 @@ const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
 
 afterEach(async () => {
 	vi.useRealTimers();
-	for (const harness of harnesses.splice(0)) harness.abortController.abort();
-	await Bun.sleep(0);
+	// Aborting the connection starts the agent's dispose; await it so MCP server children
+	// started in a test's cwd have exited: Windows cannot delete a directory a live process uses.
+	const closing = harnesses.splice(0);
+	for (const harness of closing) harness.abortController.abort();
+	await Promise.all(closing.map(harness => harness.agent.dispose()));
 	if (originalAgentDir) {
 		setAgentDir(originalAgentDir);
 	} else {
