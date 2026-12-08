@@ -18,6 +18,7 @@ import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $which } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, git, initRepo, tempDir, trackTempPath } from "./helpers/tcodingagen38";
+import { $ } from "bun";
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -26,6 +27,7 @@ afterEach(async () => {
 
 const CHANGELOG = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Fixed an old bug\n";
 const jjBinary = $which("jj");
+const supportsReftable = (await $`git init -h`.quiet().nothrow().text()).includes("--ref-format");
 const posixOnly = it.skipIf(process.platform === "win32");
 
 /** Raw bytes of one committed blob, so binary content can be compared exactly. */
@@ -62,11 +64,11 @@ async function jj(cwd: string, args: readonly string[]): Promise<void> {
 }
 
 /** Repository without commits, with helpers that edit files the way agent edit tools do: journaled. */
-async function emptyRepo() {
+async function emptyRepo(refFormat?: "reftable") {
 	const root = await tempDir("omp-selective-");
 	const artifacts = await tempDir("omp-selective-artifacts-");
 	// Drafts convert content in-process, reading the developer's global config, where `core.autocrlf` may be set.
-	await initRepo(root);
+	await initRepo(root, refFormat);
 	const journal = ChangeJournal.at(artifacts);
 	const at = (file: string) => path.join(root, file);
 	const write = async (agent: string, parent: string | undefined, file: string, after: string) => {
@@ -1266,6 +1268,30 @@ describe("selective commit flow", () => {
 		const amended = await repo.commit(await repo.draft(), { subject: "feat: a and b", amend: true });
 		expect(amended).toMatchObject({ amended: first.sha, parent: seed, paths: ["a.txt", "b.txt"] });
 		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("2\n");
+	});
+
+	it.skipIf(!supportsReftable)("commits and amends in a reftable repository (#22238)", async () => {
+		const repo = await emptyRepo("reftable");
+		expect((await repo.git("rev-parse", "--show-ref-format")).trim()).toBe("reftable");
+		await repo.seed({ "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" });
+		const seed = await repo.head();
+		await Bun.write(repo.at("b.ts"), "export const b = 2;\n");
+		await repo.git("add", "b.ts");
+		await repo.edit({ "a.ts": "export const a = 2;\n", "c.ts": "export const c = 1;\n" });
+
+		const first = await repo.commit(await repo.draft(), "feat: a and c");
+		expect(first).toMatchObject({ parent: seed, paths: ["a.ts", "c.ts"] });
+		expect(await repo.head()).toBe(first.sha);
+		expect(await repo.git("show", "HEAD:a.ts")).toBe("export const a = 2;\n");
+		// The user's staged edit stays staged and out of the commit.
+		expect(await repo.git("show", "HEAD:b.ts")).toBe("export const b = 1;\n");
+		expect(await repo.git("diff", "--cached", "--name-only")).toBe("b.ts\n");
+
+		await repo.edit({ "a.ts": "export const a = 3;\n" });
+		const amended = await repo.commit(await repo.draft(), { subject: "feat: a and c", amend: true });
+		expect(amended).toMatchObject({ amended: first.sha, parent: seed, paths: ["a.ts", "c.ts"] });
+		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("2\n");
+		expect(await repo.git("show", "HEAD:a.ts")).toBe("export const a = 3;\n");
 	});
 
 	it("compares and commits worktree content in its git form", async () => {

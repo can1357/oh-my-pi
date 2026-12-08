@@ -3,8 +3,10 @@
 //! Owns the single place a `gix::ThreadSafeRepository` is opened: isolated
 //! from ambient `GIT_DIR`/`GIT_INDEX_FILE`-style environment overrides (the
 //! wrapper always operates on the discovered repository), while still honoring
-//! user/system config for identity and diff settings. Reftable repositories
-//! must never be opened here — callers route those through [`super::cli`].
+//! user/system config for identity and diff settings. Reftable refs are
+//! unreadable in-process: [`GitRepo::gix`] refuses such repositories, and only
+//! [`GitRepo::gix_objects`] and [`GitRepo::gix_commit`] open them, for work
+//! whose refs callers resolve through [`super::cli`].
 
 use gix::{
 	open::{Options, Permissions, permissions},
@@ -18,15 +20,20 @@ impl GitRepo {
 	/// Thread-local gitoxide repository for this checkout, opening the shared
 	/// thread-safe handle on first use.
 	///
-	/// Errors on reftable repositories: they are unreadable in-process and
-	/// every operation on them must use the CLI fallback instead.
+	/// Errors on reftable repositories: their refs are unreadable in-process
+	/// and every operation on them must use the CLI fallback instead.
 	pub(crate) fn gix(&self) -> Result<gix::Repository> {
 		if self.info().is_reftable {
-			return Err(Error::backend(
-				"git open",
-				"reftable repository cannot be opened in-process; use the CLI fallback",
-			));
+			return Err(reftable_refused());
 		}
+		self.gix_objects()
+	}
+
+	/// [`Self::gix`] that also opens reftable repositories, for object, index,
+	/// config, and filter work. Never read or write a ref through it: on a
+	/// reftable repository gitoxide fails on `HEAD` and finds no other ref.
+	/// Resolve revisions with [`Self::resolve_ref`]/[`Self::head_sha`] first.
+	pub(crate) fn gix_objects(&self) -> Result<gix::Repository> {
 		if let Some(repo) = self.gix.get() {
 			return Ok(repo.to_thread_local());
 		}
@@ -42,24 +49,26 @@ impl GitRepo {
 	/// must observe out-of-band mutations (config writes, remote edits) pay
 	/// for a fresh open instead.
 	pub(crate) fn gix_fresh(&self) -> Result<gix::Repository> {
-		self.open_fresh(open_options())
+		if self.info().is_reftable {
+			return Err(reftable_refused());
+		}
+		Ok(open_discovered(self, open_options())?.to_thread_local())
 	}
 
 	/// Freshly opened handle for the commit path, with the `GIT_*` config that
-	/// [`commit_open_options`] allows. Never build pathspecs on it.
+	/// [`commit_open_options`] allows. Never build pathspecs on it. Opens
+	/// reftable repositories too: the commit path reads and moves `HEAD`
+	/// itself, through the CLI on those (see [`Self::gix_objects`]).
 	pub(crate) fn gix_commit(&self) -> Result<gix::Repository> {
-		self.open_fresh(commit_open_options())
+		Ok(open_discovered(self, commit_open_options())?.to_thread_local())
 	}
+}
 
-	fn open_fresh(&self, options: Options) -> Result<gix::Repository> {
-		if self.info().is_reftable {
-			return Err(Error::backend(
-				"git open",
-				"reftable repository cannot be opened in-process; use the CLI fallback",
-			));
-		}
-		Ok(open_discovered(self, options)?.to_thread_local())
-	}
+fn reftable_refused() -> Error {
+	Error::backend(
+		"git open",
+		"reftable repository cannot be opened in-process; use the CLI fallback",
+	)
 }
 
 /// Open the discovered `.git` entry (directory, or gitfile for linked

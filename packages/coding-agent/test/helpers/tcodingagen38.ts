@@ -54,9 +54,12 @@ export async function git(
 	return out;
 }
 
-/** `git init` on branch main with a test identity, no signing, and no CRLF conversion. */
-export async function initRepo(root: string): Promise<void> {
-	await git(root, ["init", "-q", "-b", "main"]);
+/**
+ * `git init` on branch main with a test identity, no signing, and no CRLF conversion; `refFormat`
+ * picks the ref storage (`git init --ref-format`).
+ */
+export async function initRepo(root: string, refFormat?: "files" | "reftable"): Promise<void> {
+	await git(root, ["init", "-q", "-b", "main", ...(refFormat ? [`--ref-format=${refFormat}`] : [])]);
 	for (const [name, value] of [
 		["user.email", "test@example.com"],
 		["user.name", "Test"],
