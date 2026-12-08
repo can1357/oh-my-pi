@@ -1512,10 +1512,15 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 	} else if (specUsesApi(spec, "openai-completions")) {
 		compat = resolveOpenAICompletionsPolicy(spec, facts, axes);
 	} else if (specUsesApi(spec, "openai-images")) {
-		// Image rows are OpenAI-compatible endpoints. They only read
-		// `compat.extraBody` (body passthrough), but resolving the shared policy keeps
-		// one compat shape for every OpenAI-compatible API.
-		compat = resolveOpenAICompletionsPolicy(spec as unknown as ModelSpec<"openai-completions">, facts, axes);
+		// Image endpoints read only `compat.extraBody` (e.g. SenseNova's `watermark: false`); a row
+		// configuring one resolves the shared OpenAI-compatible record, the rest keep no compat.
+		compat = spec.compat?.extraBody
+			? resolveOpenAICompletionsPolicy(
+					{ ...spec, api: "openai-completions", remoteCompaction: undefined },
+					facts,
+					axes,
+				)
+			: undefined;
 	} else if (
 		specUsesApi(spec, "openai-responses") ||
 		specUsesApi(spec, "azure-openai-responses") ||
