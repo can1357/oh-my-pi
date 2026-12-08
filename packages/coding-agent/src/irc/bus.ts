@@ -13,6 +13,7 @@ import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
@@ -331,6 +332,15 @@ export class IrcBus implements IrcBusApi {
 				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
 			};
 		}
+		const recipientSession = ref.session;
+		if (recipientSession && isLocalAgentSession(recipientSession) && recipientSession.isCollabGuest) {
+			return {
+				to: message.to,
+				outcome: "failed",
+				error: "The target is a collab guest replica. IRC messages are not forwarded to the host.",
+			};
+		}
+
 		// Advisor refs are observability-only transcripts, never messageable peers.
 		if (ref.kind === "advisor") {
 			return {

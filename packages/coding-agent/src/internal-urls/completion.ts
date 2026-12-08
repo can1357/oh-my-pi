@@ -26,6 +26,8 @@ export interface InternalUrlCallerContext {
 	cwd?: string;
 	sessionFile?: string;
 	sessionId?: string;
+	/** The composer submits prompts on the collab host, not on this machine. */
+	collabGuest?: boolean;
 }
 
 /** Decode a completion `value` for fuzzy matching (the inserted value may be
@@ -69,10 +71,12 @@ export async function getInternalUrlSuggestions(
 	if (signal?.aborted) return null;
 	const ctx = extractInternalUrlContext(textBeforeCursor);
 	if (!ctx) return null;
+	const caller = getCaller?.();
+	if (caller?.collabGuest && (ctx.scheme === "agent" || ctx.scheme === "session")) return null;
 
 	const candidates = await InternalUrlRouter.instance().complete(ctx.scheme, ctx.query, {
 		...(cwd === undefined ? {} : { cwd }),
-		...getCaller?.(),
+		...caller,
 		...(signal ? { signal } : {}),
 	});
 	if (!candidates || candidates.length === 0) return null;

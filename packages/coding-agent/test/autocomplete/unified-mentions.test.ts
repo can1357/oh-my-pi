@@ -32,6 +32,7 @@ import type { SlashCommand } from "../../src/autocomplete/autocomplete";
 import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import * as ghCommon from "../../src/tools/gh-common";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
+import { getInternalUrlSuggestions } from "../../src/internal-urls/completion";
 import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
@@ -89,7 +90,7 @@ const ask = (text: string): MentionQuery => parseMentionQuery(text)!;
 const inserts = (r: { items: readonly MentionItem[] } | null | undefined) => r?.items.map(item => item.insertText);
 const signal = () => new AbortController().signal;
 
-it("lists cross-project peers before indexed and unindexed history, even when history matches better", async () => {
+it("ranks local peers before history and hides local chat targets while joined", async () => {
 	const temp = TempDir.createSync("pi-session-mentions-");
 	const cwd = temp.path();
 	const indexed = "01900000-0000-7000-8000-000000000001";
@@ -118,9 +119,11 @@ it("lists cross-project peers before indexed and unindexed history, even when hi
 			status: "idle",
 			agents: [],
 		};
+		let collabGuest = false;
 		const source = new ChatMentionSource({
 			getCwd: () => cwd,
 			mesh: () => ({ project: cwd, peers: ({ allProjects } = {}) => (allProjects ? [other] : []) }),
+			showLocalChats: () => !collabGuest,
 		});
 		await source.warm();
 		const query = ask("@chat:Indexed");
@@ -130,6 +133,14 @@ it("lists cross-project peers before indexed and unindexed history, even when hi
 			`session://${indexed}`,
 			`session://${unindexed}`,
 		]);
+		const suggestByUrl = () => getInternalUrlSuggestions("session://", cwd, undefined, () => ({ collabGuest }));
+		expect((await suggestByUrl())?.items.map(item => item.value)).toContain(`session://${indexed}`);
+
+		collabGuest = true;
+		expect(inserts(source.querySync(query))).toEqual([]);
+		expect(inserts(await source.queryAsync(query, signal()))).toEqual([]);
+		expect(await suggestByUrl()).toBeNull();
+		collabGuest = false;
 		expect(inserts(source.querySync(ask("@chat:Unindexed")))).toEqual([`session://${unindexed}`]);
 	} finally {
 		for (const spy of spies) spy.mockRestore();

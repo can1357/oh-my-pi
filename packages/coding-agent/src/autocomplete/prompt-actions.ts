@@ -193,6 +193,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 				? new UnifiedMentionEngine({
 						getBasePath: () => this.#internalUrlCaller().cwd ?? basePath,
 						getCurrentSessionId: () => this.#internalUrlCaller().sessionId,
+						showLocalChats: () => !this.#internalUrlCaller().collabGuest,
 						models: mentionOptions.mentionModels,
 						secrets: mentionOptions.secrets,
 						recentFiles: mentionOptions.recentFiles,

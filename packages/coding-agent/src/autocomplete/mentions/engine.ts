@@ -42,6 +42,8 @@ export interface UnifiedMentionSnapshot {
 export interface UnifiedMentionEngineOptions {
 	readonly getBasePath: () => string;
 	readonly getCurrentSessionId?: () => string | undefined;
+	/** Whether the receiving agent can resolve this machine's live peers and history. */
+	readonly showLocalChats?: () => boolean;
 	readonly models?: ModelsMentionHost;
 	readonly secrets?: SecretsMentionHost;
 	readonly recentFiles?: () => readonly string[];
@@ -92,6 +94,7 @@ export class UnifiedMentionEngine {
 		const chatSource = new ChatMentionSource({
 			getCwd: options.getBasePath,
 			getCurrentSessionId: options.getCurrentSessionId,
+			showLocalChats: options.showLocalChats,
 		});
 		const gitSource = new GitMentionSource(options.getBasePath, gitRefs);
 		const sources: MentionSource[] = [filesSource];

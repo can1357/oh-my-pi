@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Writing an IRC message to a collab guest replica now reports that it cannot receive messages instead of starting a local turn. Guest completion no longer suggests local peer or session targets ([#22248](https://github.com/can1357/oh-my-pi/issues/22248)).
 - Cancelling an automatic retry (Esc on the retry indicator, RPC `abort_retry`) now always stops it: a cancel that arrives as the retry is announced, once its wait is over, or while the retried request is in flight no longer lets another attempt start, and the retry indicator always clears.
 - Writing a plan and running `propose` in the same message reviews the plan just written instead of an older one; a `read`, `bash` or other command after a `local://` write in the same message now waits for it ([#22180](https://github.com/can1357/oh-my-pi/issues/22180))
 - Resuming a session file stored under a named profile (`--resume ~/.omp/profiles/<name>/…`) now opens it in that profile; a conflicting `--profile` is refused ([#22120](https://github.com/can1357/oh-my-pi/issues/22120))

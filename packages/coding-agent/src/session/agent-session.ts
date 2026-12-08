@@ -1457,6 +1457,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#asyncDeliveryEpoch = 0;
 
+	/** Whether a collab guest owns this session, from join through local restoration. */
+	isCollabGuest = false;
+
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
 		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
