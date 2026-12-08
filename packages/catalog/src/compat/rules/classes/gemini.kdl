@@ -207,7 +207,7 @@ class "gemini" {
 		revision ">=2" {
 			web-search "gemini"
 			web-search-model "gemini-2.5-flash"
-			image-model "gemini-3-pro-image"
+			image-model "gemini-nano-banana-3"
 		}
 	}
 }

@@ -16,9 +16,11 @@ import type { MappedExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibili
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgSpeechEnabled, cfgSpeechMode } from "@oh-my-pi/pi-coding-agent/tts/settings";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { assistantMessage, runDeferred, type ScriptedRoom, scriptedRoom } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
@@ -168,6 +170,45 @@ describe("collab guest extension lifecycle mirror", () => {
 		const ends = ofType("agent_end");
 		expect(ends).toHaveLength(1);
 		expect(ends[0]!.willContinue).toBeUndefined();
+	});
+
+	it("publishes the host's run as the guest's run status and OSC 9;4 progress", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		cfgTerminalShowProgress.set(settings, true);
+		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const setProgress = vi.fn((_busy: boolean) => {});
+		const controller = new EventController(createInteractiveModeContext({ setTerminalProgress: setProgress }));
+		const room = await openRoom({ eventController: controller });
+		sendEvents(room, { type: "agent_start" });
+		await room.barrier();
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		sendEvents(room, { ...agentEnd, messages: [assistantMessage("result")] });
+		await room.barrier();
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "done" });
+		expect(setProgress.mock.calls.map(([busy]) => busy)).toEqual([true, false]);
+	});
+
+	it("drops the host's run from the run status and progress when the guest leaves mid-run", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		cfgTerminalShowProgress.set(settings, true);
+		const report = spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
+		const setProgress = vi.fn((_busy: boolean) => {});
+		const controller = new EventController(createInteractiveModeContext({ setTerminalProgress: setProgress }));
+		const room = await openRoom({ eventController: controller });
+		sendEvents(room, { type: "agent_start" });
+		await room.barrier();
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "working" });
+
+		await room.guest.leave("mid-run");
+		await drained(controller);
+		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
+		expect(setProgress.mock.calls.map(([busy]) => busy)).toEqual([true, false]);
 	});
 
 	it("applies a mirrored stream tail in order through the event controller", async () => {

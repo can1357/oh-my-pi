@@ -1,0 +1,164 @@
+---
+group: Sessions & context
+slug: context
+title: Context & compaction
+lede: See what fills your context window, let automatic compaction keep long sessions moving, and use /compact, /handoff, and /shake deliberately.
+---
+
+Every model has a finite context window. In a long session, file reads, command output, and conversation turns eventually fill it. Automatic compaction is enabled by default so omp keeps working without manual intervention.
+
+Inspect your current usage and active compaction threshold at any time:
+
+```text
+/context
+```
+
+When a session has already compacted, the status-line context gauge also shows how many times it has compacted.
+
+## What fills the context
+
+Your active context window holds:
+
+- The system prompt, loaded context files (`AGENTS.md`, `CLAUDE.md`), and enabled tool/skill listings.
+- Conversation messages, tool calls, and reasoning blocks.
+- Tool outputs—file contents, command logs, and search results.
+- Attached images (and bitmap archive frames if `snapcompact` ran).
+
+To opt into larger advertised context windows where a provider offers them (which may carry premium pricing), toggle `/extended-context [on|off|status]` or set `extendedContext: true` (default `false`).
+
+## How automatic compaction works
+
+Before calling a compaction method, omp automatically trims stale copies of files that were read again (`compaction.supersedeReads`, default `true`) and elides consumed results with no useful content, such as empty searches or timed-out waits (`compaction.dropUseless`, default `true`).
+
+When usage still crosses the trigger, omp walks `compaction.methodOrder` in order and falls through if a method is unavailable or fails. The default order is:
+
+1. `remote`: provider-native server compaction when the active route supports it.
+2. `snapcompact`: archives older history locally onto dense bitmap images for vision-capable models, with no summarization request.
+3. `handoff`: generates a structured continuation brief covering goals, decisions, progress, and next steps.
+4. `shake`: replaces eligible bulky tool outputs and large blocks with short, recoverable `local://N.log` spill references without calling a model.
+5. `soft`: summarizes older history locally with a model.
+
+Whichever method succeeds, omp keeps recent turns verbatim (targeted by `compaction.keepRecentTokens`, default `20000`) and replaces only older history in the model's live window. Normal compaction never deletes your saved session history—earlier turns remain navigable in [Session tree](/docs/session-tree).
+
+### Current trigger rules
+
+- **Default rule (`thresholdPercent: -1`, `thresholdTokens: -1`)**: omp compacts at the active model's **context window minus its reserve, capped at 690,000 tokens**. Million-token models therefore compact at 690K tokens by default rather than waiting for 1M.
+- **Reserve sizing**: when `compaction.reserveTokens` is unset, omp reserves the larger of 16,384 tokens or 15% of the window (smaller windows use the proportional reserve).
+- **Explicit overrides**: `compaction.thresholdTokens` (fixed token count) overrides `compaction.thresholdPercent`. Per-model entries in `compaction.modelThresholds` (also editable in `/models`) override global thresholds for exact `provider/model-id` or `provider/*` prefix matches.
+- **When checks fire**: after a turn crosses the threshold, at safe mid-turn boundaries during long tool loops (`compaction.midTurnEnabled: true`), on context-overflow or incomplete-output recovery (followed by an automatic retry), and optionally while idle (`compaction.idleEnabled: false`).
+
+By default, `compaction.asyncEnabled: true` speculatively prepares eligible summaries shortly before the threshold to shrink the pause, and `compaction.autoContinue: true` continues automatically after post-turn threshold compaction.
+
+### What you see on screen
+
+During compaction, omp displays a status indicator; press `Escape` to cancel it. Once complete, a slim divider appears in the transcript—such as `soft-compacted`, `remote-compacted`, or `handed-off`—alongside the token reduction. Pre-compaction turns collapse behind the divider by default (`display.collapseCompacted: true`); press `Ctrl+O` to expand and read the summary.
+
+## Manual recovery: `/compact`, `/handoff`, and `/shake`
+
+Choose the lightest command that fits what is wrong:
+
+| Situation | Command | What happens |
+| --- | --- | --- |
+| You want more room or want to steer what survives | `/compact [focus]` | Compacts older context using `compaction.methodOrder` (falling back to `soft`), inserts a divider, and waits for your next prompt. |
+| You want one specific method for this pass | `/compact <soft\|remote\|snapcompact\|handoff> [focus]` | Runs that method once without changing saved settings (`snapcompact` does not accept focus text). |
+| You are moving to a new phase and want a structured brief | `/handoff [focus]` | Alias for `/compact handoff`: generates a structured continuation brief in the background and compacts the **current session in place**. |
+| Bulky command logs, images, or reasoning are crowding the window | `/shake [elide\|images\|thinking]` | Strips the selected heavy content in place without summarizing the conversation. |
+| You want a clean slate inside the same session | `/clear` | Drops live conversation context in place while keeping the session ID and file. |
+
+While a turn is streaming, you can queue `/compact` with the follow-up key (`Ctrl+Q` or `Ctrl+Enter`) so compaction runs as soon as the agent yields. Manual `/compact`, `/handoff`, and `/shake` work even when `compaction.enabled` is `false`.
+
+### Direct a compaction with focus text
+
+Add plain-language instructions after `/compact` or `/handoff` when one thread matters more than the rest:
+
+```text
+/compact Preserve the API decisions, unresolved test failure, and exact next steps. Treat benchmark runs as disposable.
+```
+
+### Structured checkpoints with `/handoff`
+
+Use `/handoff` at natural phase boundaries—such as moving from investigation to implementation, or returning after a pause—when you want a task-oriented brief (goals, completed work, key decisions, constraints, next steps):
+
+```text
+/handoff Preserve the failing test output, hypotheses ruled out, and the next two files to update.
+```
+
+> **Note:** Despite the name, `/handoff` compacts the **current session in place**. Your session ID, title, and branch stay the same, and it does not open a new session or save a Markdown file by default (`compaction.handoffSaveToDisk: true` saves Markdown artifacts for *automatic* handoffs only). To start a separate session, use `/fork` or `/new` on [Sessions](/docs/sessions).
+
+Because `/handoff` prepares its summary in the background, it does not abruptly tear down a running turn. Press `Escape` while it generates to cancel without modifying context.
+
+### Drop bulk without summarizing (`/shake`)
+
+| Command | Removes | Recovery |
+| --- | --- | --- |
+| `/shake` or `/shake elide` | Eligible tool outputs and large fenced/XML blocks | Saved to recoverable `local://N.log` spill files in persisted sessions. |
+| `/shake images` | Image blocks from the active context | Not recoverable (no spill file created). |
+| `/shake thinking` | Stored reasoning blocks not required for native provider replay | Not recoverable (no spill file created). |
+
+If a result removed by `/shake elide` becomes important later, ask omp to read the `local://N.log` reference from its placeholder.
+
+## Configure compaction
+
+Most sessions work well with the defaults. To tune thresholds or enable idle compaction, use `/settings` under **Context → Compaction**, `omp config set`, or `config.yml`:
+
+```yaml
+compaction:
+  enabled: true
+  idleEnabled: true
+  idleThresholdTokens: 200000
+  idleTimeoutSeconds: 300
+  modelThresholds:
+    anthropic/claude-opus-*: 500000
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `compaction.enabled` | `true` | Enables automatic context maintenance. Manual commands still work when `false`. |
+| `compaction.methodOrder` | `[remote, snapcompact, handoff, shake, soft]` | Ordered fallback list for automatic maintenance. |
+| `compaction.thresholdPercent` | `-1` | Trigger as a percentage (1–99). `-1` uses window minus reserve, capped at 690K tokens. |
+| `compaction.thresholdTokens` | `-1` | Fixed token trigger when positive; overrides `thresholdPercent`. |
+| `compaction.modelThresholds` | `{}` | Per-model map of `provider/model-id` or `provider/*` to a token base (`500000`), fixed trigger (`"f500000"`), or percentage (`"80%"`). |
+| `compaction.reserveTokens` | unset | Headroom used by reserve-based sizing (default: larger of 16,384 or 15% of window). |
+| `compaction.summaryMaxTokens` | unset | Output token cap for generated summaries (unset caps at `min(0.8 * reserve, 16384)`). |
+| `compaction.keepRecentTokens` | `20000` | Approximate recent conversation kept verbatim after compaction. |
+| `compaction.midTurnEnabled` | `true` | Checks thresholds at safe boundaries during long tool loops. |
+| `compaction.asyncEnabled` | `true` | Speculatively prepares eligible summaries shortly before the threshold. |
+| `compaction.autoContinue` | `true` | Continues automatically after post-turn threshold maintenance. |
+| `compaction.idleEnabled` | `false` | Compacts while idle once context exceeds `idleThresholdTokens`. |
+| `compaction.idleThresholdTokens` | `200000` | Minimum context size for idle compaction. |
+| `compaction.idleTimeoutSeconds` | `300` | Idle delay before compacting (for a 1-hour prompt cache, compacts just before cache expiry instead). |
+| `compaction.supersedeReads` | `true` | Prunes older copies of a file after it is read again. |
+| `compaction.dropUseless` | `true` | Elides consumed tool results flagged as uneventful (empty searches, timed-out waits). |
+| `compaction.handoffSaveToDisk` | `false` | Saves Markdown handoff files to session artifacts for *automatic* handoffs. |
+| `compaction.handoffTimeoutSeconds` | `0` | Wall-clock timeout in seconds for generating a handoff (`0` disables). |
+| `contextPromotion.enabled` | `false` | Promotes to a model's larger-context target on overflow before compacting. |
+| `extendedContext` | `false` | Uses larger advertised context windows where supported (may incur premium pricing). |
+| `display.collapseCompacted` | `true` | Collapses pre-compaction history behind the divider in the live transcript. |
+
+## Keep sessions lean
+
+- **Start `/new` or `/clear` for unrelated work.** A fresh context is faster, cheaper, and sharper than compacting unrelated history.
+- **Keep tangents off the main thread.** Use `?` (`/btw`) for quick side questions and `/tan` for tangential fixes.
+- **Hide local inspection from the model.** Use `!!` and `$$` when running commands only for your own eyes.
+- **Delegate noisy investigation.** Subagents absorb large searches and test logs and return only a concise summary.
+- **Shake before compacting.** When one giant build log is the only problem, `/shake` reclaims space without summarizing your conversation.
+- **Handoff at phase boundaries.** Run `/handoff <focus>` between exploration and implementation so decisions stay crisp.
+- **Keep standing instructions short.** Put occasional workflows in [Skills](/docs/skills) rather than stuffing everything into `AGENTS.md`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Automatic compaction did not trigger | Run `/context` to check estimated usage against the resolved threshold, and verify `compaction.enabled` is `true`. Remember `compaction.idleEnabled` defaults to `false`. |
+| `/compact` says session is too small or already compacted | Not enough older history exists past the latest boundary. Continue working and compact later. |
+| `snapcompact` fails | Snapcompact requires a vision-capable model and a font covering the text. Run `/compact soft` or `/compact remote` instead. |
+| Context is still nearly full after compaction | Run `/shake` to clear bulky outputs or images, lower `compaction.keepRecentTokens`, or run `/compact soft` with a tight focus. |
+| An important earlier detail went missing | Press `Ctrl+O` on the compaction divider to inspect the summary, or open `/tree` to revisit the full pre-compaction history. |
+| `/handoff` failed or timed out | Read the reported provider error; original context stays intact. Retry once credentials or network recover, or increase `compaction.handoffTimeoutSeconds`. |
+
+## Related
+
+- [Sessions](/docs/sessions): start fresh sessions, fork, export, and clean up saved history.
+- [Session tree](/docs/session-tree): revisit turns before a compaction boundary or switch branches.
+- [Memory](/docs/memory): store durable facts across separate sessions.
+- [Context files](/docs/context-files): keep `AGENTS.md` and standing instructions lean.

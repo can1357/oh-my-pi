@@ -22,6 +22,8 @@ import {
 	APP_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
+	normalizeProfileName,
+	profileOwningPath,
 	resolveProfileEnv,
 	setProfile,
 	VERSION,
@@ -40,6 +42,7 @@ import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
+import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
@@ -517,8 +520,26 @@ export async function runCli(argv: string[]): Promise<void> {
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
 		resolvedArgv = extracted.argv;
+		// A session file under a named profile's root resumes in that profile: its models and
+		// credentials live there (#22120). An ID prefix names no file and picks nothing.
+		const owner =
+			extracted.resume !== undefined && isSessionPathArg(extracted.resume)
+				? profileOwningPath(extracted.resume)
+				: undefined;
 		if (extracted.profile !== undefined) {
+			const requested = normalizeProfileName(extracted.profile);
+			if (owner !== undefined && requested !== owner) {
+				throw new Error(
+					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
+				);
+			}
 			setProfile(extracted.profile);
+		} else if (owner !== undefined) {
+			const inherited = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+			if (inherited !== undefined && inherited !== owner) {
+				process.stderr.write(`Resuming in profile "${owner}", which owns the session file (not "${inherited}")\n`);
+			}
+			setProfile(owner);
 		} else {
 			// No explicit --profile: activate any OMP_PROFILE/PI_PROFILE inherited
 			// from the environment. Module-load resolution deliberately swallows an

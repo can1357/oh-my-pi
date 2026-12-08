@@ -74,6 +74,9 @@ describe("parseToolArgs", () => {
 		[["--no-no-cache"], noCache, { no_cache: false }],
 		[["--no-cache"], cache, { cache: false }],
 		[["--cache=false"], cache, { cache: false }],
+		[["--cache", "true"], cache, { cache: true }],
+		[["--cache", "false"], cache, { cache: false }],
+		[["--no-cache", "true"], obj({ cache: bool, text: str }, ["text"]), { cache: false, text: "true" }],
 		// Root help/json are CLI metadata (JSON-only); nested ones stay flags.
 		[
 			["--json", '{"help":true,"json":false}', "--nested.help", "--nested.json=false"],
@@ -249,7 +252,9 @@ describe("tool command help and runner", () => {
 		[["-h"], help, []],
 		[[], usage("missing required argument `text`\nfixture: run `fixture --help`"), []],
 		[["--bogus"], usage("unknown flag `--bogus`\nfixture: run `fixture --help`"), []],
-		[["hello", "--help"], usage("--help cannot be combined with invocation arguments"), []],
+		[["hello", "--help"], help, []],
+		[["--text", "hello", "-h"], help, []],
+		[["--", "--help"], { stdout: "ok\n", stderr: "", exitCode: 0 }, [{ text: "--help", i: "Invoking fixture" }]],
 		// Executes with parsed arguments and the injected protocol intent.
 		[["hello"], { stdout: "ok\n", stderr: "", exitCode: 0 }, [{ text: "hello", i: "Invoking fixture" }]],
 	])("answers %j from the live definition", async (argv, expected, expectedCalls) => {

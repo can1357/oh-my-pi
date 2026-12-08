@@ -1352,6 +1352,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				async: {
 					state: asyncCallState(spawns, progress),
 					jobId,
+					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
 					type: "task",
 				},
 			};

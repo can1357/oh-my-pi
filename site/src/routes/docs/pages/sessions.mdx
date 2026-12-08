@@ -1,0 +1,181 @@
+---
+group: Sessions & context
+slug: sessions
+title: Sessions
+lede: Resume work across projects, name and pin important threads, move or schedule sessions, export or share copies, and clean up old history.
+---
+
+omp saves your conversation automatically as messages and tool calls finish—there is no Save command. Each saved session belongs to the working directory where you started it.
+
+Quit at any time and pick up where you left off in the same folder:
+
+```sh
+cd ~/work/api
+omp -c
+```
+
+`-c` continues this terminal's last session in the current directory (or the most recently modified session for that directory, or starts a new one if none exists). If you never want a run written to disk, launch with `omp --no-session`.
+
+## Start, continue, and resume
+
+| You want to… | Command |
+| --- | --- |
+| Start a new saved session | `omp`, or `/new` inside omp |
+| Clear model context while keeping the same session | `/clear` |
+| Reset provider stream state without changing your transcript | `/fresh` |
+| Continue the latest session in this directory | `omp -c` |
+| Pick a saved session interactively | `omp -r`, or `/resume` inside omp |
+| Resume a specific session by ID prefix or file path | `omp -r <id-or-path>`, or `/resume <id>` |
+| Always resume the latest session on startup | `omp config set autoResume true` |
+| Import a local Claude Code or Codex session | `omp --from-claude`, `omp --from-codex`, or `/resume @claude`, `/resume @codex` |
+
+Use `/session info` to display the active session's ID, title, file path, working directory, and active modes. A short unique ID prefix works with `-r`, `/resume`, `/pin`, `/unpin`, and `--fork`.
+
+## Search and navigate the resume picker
+
+Run `omp -r` from the shell or `/resume` inside omp. By default, the picker opens on sessions for your current repository (`session.worktreeScope: repo`, which includes sibling worktrees; set it to `directory` for the exact folder only).
+
+Type to search by title, session ID, folder path, or matching passages—including prompts from deep in long sessions. Pinned sessions stay at the top, and status badges such as **interrupted**, **aborted**, or **error** flag unfinished runs.
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | Resume the highlighted session. |
+| `Tab` | Switch between **current folder** and **all projects** (the all-projects view prefixes each result with its folder). |
+| `Up` / `Down`, `PageUp` / `PageDown` | Move through results. |
+| `Home` / `End` | Jump to the first or last result. |
+| `F2` | Rename the highlighted session. |
+| `Alt+K` / `Alt+Shift+K` | Pin or unpin the highlighted session. |
+| `Delete`, or `Backspace` on an empty search | Delete the highlighted session after confirmation. |
+| `Escape` | Clear the search query first, then close the picker. |
+
+When you resume a session from another existing directory, omp switches its working directory to match. If that recorded directory no longer exists, interactive startup offers to re-root the session into your current directory.
+
+## Name, pin, and delete
+
+### Name and pin
+
+Give important sessions a clear title instead of relying on their first-message preview:
+
+```text
+/rename Streaming importer investigation
+/pin
+```
+
+- `/rename [title]` sets the title; omit `<title>` to generate one from the conversation.
+- `/pin [session-id]` toggles pinning a session to the top of the resume list.
+- `/unpin [session-id]` unpins a session explicitly.
+
+Pins follow a session when you move it to another folder.
+
+> **Note:** `/session pin [account]` is separate from `/pin`: it pins a stored OAuth account to the current provider for this session rather than pinning the session in the resume picker.
+
+### Delete
+
+| Action | What happens |
+| --- | --- |
+| `Delete` / `Backspace` in `/resume` | Deletes the highlighted session and its artifacts after confirmation. |
+| `/session delete` | Deletes the current session and returns to the session picker. |
+| `/delete` | Deletes the current session and immediately starts a new one. |
+| `/new` | Keeps the current session on disk and starts a new one. |
+
+Deletion is permanent. If you might need a transcript later, run `/export` or copy the JSONL file shown by `/session info` first.
+
+## Move sessions, folders, and machines
+
+- **Move the current session to another directory**: run `/move <path>`. omp moves the saved session and its artifacts, updates its working directory, and lists it under the target folder.
+- **Move the current session into a new worktree**: run `/wt [branch]` (alias `/worktree`) to create a worktree with your current changes included and relocate the session into it.
+- **Move a project folder on disk**: close open omp sessions in that folder, then run `omp mv <source> <destination>`. It moves the directory on the same filesystem along with its saved omp sessions, prompt history, and recaps.
+- **Add extra workspace directories**: use `/add-dir <path>`, `/remove-dir <path>`, and `/dirs` to work across multiple roots in one session.
+- **Transfer a session to another machine**:
+
+```sh
+omp session pack <session-id-or-jsonl> /tmp/session.tar
+omp session unpack /tmp/session.tar --cwd ~/src/project
+omp session moved <session-id-or-jsonl> --to cloud
+```
+
+`pack` bundles the session with its artifacts and image blobs. `unpack` installs it under `--cwd` (printing the new session file path). `moved` marks the copy left behind as stale so resuming it later forks cleanly instead of diverging silently. Use `omp session lease [--json] -- <session-id>...` to check whether a running omp process currently owns a session.
+
+## Schedule a prompt for later
+
+Use `/schedule` to send a prompt automatically after a delay, at a local clock time, or when your provider's rate limit resets:
+
+```text
+/schedule 45m Check whether the staging deploy finished and summarize any errors
+/schedule 14:05 Run the integration suite and open a PR if green
+/schedule reset Continue migrating the remaining callers
+```
+
+Accepted timing formats:
+
+- **Duration**: combinations of `d`, `h`, `m`, `s` (for example, `30m`, `2h30m`, `1d`).
+- **Clock time**: 24-hour or 12-hour local time (for example, `14:05`, `9pm`, `7:30am`), targeting the next occurrence.
+- **Rate-limit reset**: `reset` or `limit` schedules the prompt 30 seconds after the current provider's rate-limit window resets.
+
+Scheduled prompts persist with the session across restarts and resumes. If a prompt is due while a turn is running, it queues behind that turn; if it came due while omp was closed, it fires when you resume interactively. Inspect or cancel pending prompts with `/schedule` (or `/schedule list`) and `/schedule cancel <id>|all`.
+
+## Export, share, and inspect artifacts
+
+- **Export local HTML**: `/export [path]` (or `omp --export <session.jsonl> <out.html>`) writes a self-contained, read-only HTML file. HTML exports cannot be resumed.
+- **Share an encrypted link**: `/share` (or `omp share <session-id-or-path>`) encrypts the snapshot in your client and uploads the encrypted blob. The decryption key stays in the URL fragment and is not sent to the server. Secret redaction runs by default, but anyone with the complete URL can read the snapshot—review before sharing.
+- **Copy or dump transcripts**:
+  - `/dump` copies the plain-text transcript to your clipboard and writes the raw LLM request JSON to a temporary file.
+  - `/dump all` writes a zip containing the main transcript, LLM request JSON, and subagent files.
+  - `/dump anon` (or `omp anonymize`) writes a redacted zip with contents replaced by consistent mock tokens while preserving metadata.
+- **Hand off an editable copy**: send the JSONL file reported by `/session info`. The recipient forks it cleanly into their checkout with `omp --fork ./received-session.jsonl`.
+- **Inspect session files and traces**: run `/local [name]` (or press `Alt+G`) to open a session `local://` scratch or spill file in `$EDITOR`, or `/trace` to open this session's trace in the local stats dashboard.
+
+## Restart and crash recovery
+
+- **Restart cleanly**: run `/restart` inside omp to relaunch with the same launch flags and resume the current session and its running subagents.
+- **Restore after a crash or terminal restart**: launch with `omp --restore` (automatic in [Tern](/docs/tern)), or return to the project directory and run `omp -c`.
+- **Verify after an abrupt stop**: omp preserves every entry completed before a crash and ignores incomplete trailing records. Check sessions marked **interrupted** in `omp -r`, read any pending-tool warning, and confirm external side effects before re-running commands.
+
+## Clean up old sessions (`omp gc`)
+
+Run `omp gc` to inspect storage cleanup (dry run by default), then add `--apply` to execute:
+
+```sh
+omp gc
+omp gc --apply
+omp gc --stale --compress --apply
+```
+
+By default, `omp gc --apply` sweeps unreferenced blobs (`--blobs`), archives cold sessions (`--archive`), and checkpoints database WAL files (`--wal`). Three additional phases are opt-in:
+
+- `--stale`: prunes dangling session markers and old debug reports or collab replicas.
+- `--compress`: applies transparent filesystem compression (APFS, NTFS) to idle session files.
+- `--strip`: strips provider replay data (signatures, encrypted reasoning, cached responses) from old idle sessions.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `autoResume` | `false` | Automatically continues the latest project session on bare `omp`. |
+| `session.worktreeScope` | `repo` | `repo` includes sibling Git worktrees in the resume picker's current folder; `directory` restricts to the exact directory. |
+| `gc.coldArchiveAfterDays` | `30` | Minimum session age in days before `omp gc --archive` archives it. |
+| `gc.retainNewestGlobal` | `20` | Minimum newest sessions kept unarchived globally. |
+| `gc.retainNewestPerCwd` | `10` | Minimum newest sessions kept unarchived per working directory. |
+| `gc.autoCompress` | `false` | Runs a detached `omp gc --compress --apply` at most once a day on interactive startup. |
+
+## Profiles, locations, and privacy
+
+Sessions are scoped by **profile** (`omp --profile <name>`) and **working directory**. The default profile stores sessions under `~/.omp/agent/sessions/`; named profiles store them under `~/.omp/profiles/<name>/agent/sessions/`. Pass `--session-dir <path>` to store and resume sessions in a custom directory.
+
+Saved sessions can include source excerpts, tool output, file paths, and secrets printed by commands. Treat your session directory with the same care as source code and credentials.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Resume picker says there are no sessions | Press `Tab` to view all projects, confirm you launched with the same `--profile` or `--session-dir`, or check `/session info` in the original session. |
+| `omp -c` opened the wrong session | `-c` favors this terminal's last session, then the latest session in the folder. Use `omp -r`, or `/rename` and `/pin` your primary session. |
+| A session ID is not found | Press `Tab` in `/resume` to search across all projects, use a longer ID prefix, or switch back to the original `--profile`. |
+| `/fork` or `/delete` is unavailable | Wait for or abort any streaming turn. Sessions started with `--no-session` have no file to fork or delete, and a brand-new empty session has no saved file yet. |
+| `/schedule reset` says reset time is unknown | Your current provider has not reported a reset time. Supply a duration (`2h30m`) or clock time (`14:05`) instead. |
+| A project folder was renamed outside omp | Resume by ID from an interactive terminal to re-root the session into your current directory, or use `omp mv` next time to move the folder and sessions together. |
+
+## Related
+
+- [Session tree](/docs/session-tree): rewind to an earlier turn, branch in place, or fork into a new session.
+- [Context & compaction](/docs/context): compact, hand off, or shake long sessions as the context fills.
+- [Memory](/docs/memory): let omp carry facts across separate sessions.
+- [Session format](/docs/session-format): the on-disk JSONL structure for scripts and tooling.
