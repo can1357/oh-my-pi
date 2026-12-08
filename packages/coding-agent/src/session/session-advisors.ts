@@ -1346,6 +1346,15 @@ export class SessionAdvisors {
 		if (descriptors.length !== this.#advisors.length) return false;
 		for (let i = 0; i < descriptors.length; i++) {
 			if (descriptors[i].signature !== this.#advisors[i].signature) return false;
+			// Catalog refreshes can replace metadata without changing the selector.
+			// Synthesized routed models (e.g. `@upstream` pins) allocate a fresh object per resolution,
+			// so compare effective metadata rather than object identity alone.
+			if (
+				descriptors[i].model !== this.#advisors[i].model &&
+				!Bun.deepEquals(descriptors[i].model, this.#advisors[i].model, true)
+			) {
+				return false;
+			}
 		}
 		return true;
 	}

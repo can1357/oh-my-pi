@@ -584,6 +584,26 @@ export interface ModelRegistryRefreshOptions {
 	keepSuppressedSelectors?: boolean;
 }
 
+/**
+ * Config-sourced override state captured before a static reload clears it, so
+ * a malformed models.yml (parse error) can restore the last-good layer.
+ */
+interface LastGoodConfigOverrides {
+	providerOverrides: Map<string, ProviderOverride>;
+	modelOverrides: Map<string, Map<string, ModelOverride>>;
+	keylessProviders: Set<string>;
+	discoverableProviders: DiscoveryProviderConfig[];
+	configuredProviders: Set<string>;
+	configEndpointProbes: Map<string, EndpointProbeTarget>;
+	/** `!cmd` header/key configs per provider, so a 401 retry can still invalidate them after a failed parse. */
+	commandConfigsByProvider: Map<string, Set<string>>;
+}
+
+/** Deep copy of the per-provider command-config index (the value Sets are mutated in place). */
+function cloneCommandConfigs(source: ReadonlyMap<string, ReadonlySet<string>>): Map<string, Set<string>> {
+	return new Map([...source].map(([provider, configs]) => [provider, new Set(configs)]));
+}
+
 /** Authentication material returned to legacy extensions for one model request. */
 export type ResolvedRequestAuth =
 	| {
@@ -627,6 +647,8 @@ export class ModelRegistry {
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
+	/** Subset of `#customProviderApiKeys` sourced from models.yml (excludes runtime-registered fallback keys). */
+	#configProviderApiKeys: Map<string, string> = new Map();
 	// Every command-backed (`!cmd`) config value a provider carries — apiKey plus
 	// provider/model-override header values — keyed by provider. The 401 auth
 	// retry invalidates these command caches so the request-boundary resolver
@@ -634,6 +656,8 @@ export class ModelRegistry {
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+	/** Provider names explicitly declared in the last successful models.yml parse. */
+	#configuredProviders: Set<string> = new Set();
 	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
 	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
 	/** Runtime-registered providers likewise; they survive static reloads. */
@@ -1862,9 +1886,28 @@ export class ModelRegistry {
 			};
 		}
 		this.#modelsConfigFile.invalidate();
+		// Snapshot the config-sourced state BEFORE the clear so a malformed
+		// models.yml (parse error) can restore it: the last-good provider keys,
+		// override maps, keyless set, and discoverable providers must survive
+		// until the file is repaired, not vanish with the failed parse.
+		// #loadModels records its own snapshot by reference, so clearing first
+		// would leave it holding emptied maps (and, for the discoverable list,
+		// the empty array assigned below).
+		const lastGoodConfigApiKeys = new Map(this.#configProviderApiKeys);
+		const lastGoodOverrides: LastGoodConfigOverrides = {
+			providerOverrides: new Map(this.#providerOverrides),
+			modelOverrides: new Map(this.#modelOverrides),
+			keylessProviders: new Set(this.#keylessProviders),
+			discoverableProviders: [...this.#discoverableProviders],
+			configuredProviders: new Set(this.#configuredProviders),
+			configEndpointProbes: new Map(this.#configEndpointProbes),
+			commandConfigsByProvider: cloneCommandConfigs(this.#commandConfigsByProvider),
+		};
 		this.#customProviderApiKeys.clear();
+		this.#configProviderApiKeys.clear();
 		this.#keylessProviders.clear();
 		this.#discoverableProviders = [];
+		this.#configuredProviders.clear();
 		// Drop config-sourced apiKeys from AuthStorage before reload; entries
 		// removed from models.yml must actually disappear from the resolver, not
 		// linger from the previous parse. The post-load setters below repopulate.
@@ -1878,7 +1921,7 @@ export class ModelRegistry {
 		this.#modelOverrides.clear();
 		this.#configError = undefined;
 		this.#providerDiscoveryStates.clear();
-		this.#loadModels();
+		this.#loadModels({ lastGoodConfigApiKeys, lastGoodOverrides });
 		if (!preservedRuntimeState) return;
 
 		const preservedProviderIds = preservedRuntimeState.runtimeProviderIds;
@@ -1964,7 +2007,23 @@ export class ModelRegistry {
 		}
 	}
 
-	#loadModels() {
+	#loadModels(options?: { lastGoodConfigApiKeys?: Map<string, string>; lastGoodOverrides?: LastGoodConfigOverrides }) {
+		// Snapshot the last-good custom layer BEFORE reset so a malformed
+		// models.yml (status "error") restores the previous valid catalog instead
+		// of installing the empty custom layer + dropped config keys. The override
+		// maps may already have been cleared by #reloadStaticModels before this
+		// call, so the caller's pre-clear snapshot wins over the live fields.
+		const lastGood = {
+			customModels: this.#customModelOverlays,
+			providerOverrides: options?.lastGoodOverrides?.providerOverrides ?? new Map(this.#providerOverrides),
+			modelOverrides: options?.lastGoodOverrides?.modelOverrides ?? new Map(this.#modelOverrides),
+			keylessProviders: options?.lastGoodOverrides?.keylessProviders ?? new Set(this.#keylessProviders),
+			discoverableProviders: options?.lastGoodOverrides?.discoverableProviders ?? this.#discoverableProviders,
+			configuredProviders: options?.lastGoodOverrides?.configuredProviders ?? new Set(this.#configuredProviders),
+			configEndpointProbes: options?.lastGoodOverrides?.configEndpointProbes ?? new Map(this.#configEndpointProbes),
+			commandConfigsByProvider:
+				options?.lastGoodOverrides?.commandConfigsByProvider ?? cloneCommandConfigs(this.#commandConfigsByProvider),
+		};
 		this.#resetStaticComposition();
 		// Load custom config first (to know which providers to override).
 		const {
@@ -1977,13 +2036,33 @@ export class ModelRegistry {
 			error: configError,
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
-		this.#keylessProviders = keylessProviders;
-		this.#discoverableProviders = discoverableProviders;
-		this.#customModelOverlays = customModels;
-		this.#providerOverrides = this.#internProviderOverrides(overrides);
-		this.#modelOverrides = modelOverrides;
+		// On a parse failure keep the last-good custom layer: dropping it loses
+		// every valid custom model/provider until the file is repaired. The error
+		// still surfaces via getError() so the reload reports the failure; the
+		// prior catalog stays live. Config-sourced API keys are restored too.
+		if (configError) {
+			this.#customModelOverlays = lastGood.customModels;
+			this.#providerOverrides = lastGood.providerOverrides;
+			this.#modelOverrides = lastGood.modelOverrides;
+			this.#keylessProviders = lastGood.keylessProviders;
+			this.#discoverableProviders = lastGood.discoverableProviders;
+			this.#configuredProviders = lastGood.configuredProviders;
+			this.#configEndpointProbes = lastGood.configEndpointProbes;
+			this.#commandConfigsByProvider = lastGood.commandConfigsByProvider;
+			for (const [provider, keyConfig] of options?.lastGoodConfigApiKeys ?? []) {
+				this.#configProviderApiKeys.set(provider, keyConfig);
+				this.#installProviderApiKey(provider, keyConfig);
+			}
+		} else {
+			this.#keylessProviders = keylessProviders;
+			this.#discoverableProviders = discoverableProviders;
+			this.#configuredProviders = configuredProviders;
+			this.#customModelOverlays = customModels;
+			this.#providerOverrides = this.#internProviderOverrides(overrides);
+			this.#modelOverrides = modelOverrides;
+		}
 
-		this.#addImplicitDiscoverableProviders(configuredProviders);
+		this.#addImplicitDiscoverableProviders(this.#configuredProviders);
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
 		this.#pendingStandardCacheProviders = new Set(
 			STARTUP_MODEL_CACHE_PROVIDER_IDS.filter(
@@ -2936,27 +3015,35 @@ export class ModelRegistry {
 			: Bun.env.OLLAMA_HOST?.trim()
 				? "OLLAMA_HOST"
 				: undefined;
+		// Implicit entries are appended after every load; on an error-path reload
+		// the restored last-good list already carries them, so skip pushing a
+		// duplicate while still repopulating implicit bookkeeping (ordering + env warnings).
+		const presentProviders = new Set(this.#discoverableProviders.map(provider => provider.provider));
 		if (!configuredProviders.has("ollama") && !disabledProviders.has("ollama")) {
-			this.#discoverableProviders.push({
-				provider: "ollama",
-				api: "openai-responses",
-				baseUrl: getImplicitOllamaBaseUrl(),
-				discovery: { type: "ollama" },
-				optional: ollamaEndpointEnv === undefined,
-			});
+			if (!presentProviders.has("ollama")) {
+				this.#discoverableProviders.push({
+					provider: "ollama",
+					api: "openai-responses",
+					baseUrl: getImplicitOllamaBaseUrl(),
+					discovery: { type: "ollama" },
+					optional: ollamaEndpointEnv === undefined,
+				});
+			}
 			this.#keylessProviders.add("ollama");
 			this.#implicitLocalProviders.add("ollama");
 			if (ollamaEndpointEnv) this.#implicitProviderEndpointEnv.set("ollama", ollamaEndpointEnv);
 		}
 		if (!configuredProviders.has("llama.cpp") && !disabledProviders.has("llama.cpp")) {
-			this.#discoverableProviders.push({
-				provider: "llama.cpp",
-				api: "openai-responses",
-				baseUrl: Bun.env.LLAMA_CPP_BASE_URL || LLAMA_CPP_DEFAULT_BASE_URLS[0],
-				discovery: { type: "llama.cpp" },
-				optional: !Bun.env.LLAMA_CPP_BASE_URL,
-				fallbackBaseUrls: Bun.env.LLAMA_CPP_BASE_URL ? undefined : LLAMA_CPP_DEFAULT_BASE_URLS.slice(1),
-			});
+			if (!presentProviders.has("llama.cpp")) {
+				this.#discoverableProviders.push({
+					provider: "llama.cpp",
+					api: "openai-responses",
+					baseUrl: Bun.env.LLAMA_CPP_BASE_URL || LLAMA_CPP_DEFAULT_BASE_URLS[0],
+					discovery: { type: "llama.cpp" },
+					optional: !Bun.env.LLAMA_CPP_BASE_URL,
+					fallbackBaseUrls: Bun.env.LLAMA_CPP_BASE_URL ? undefined : LLAMA_CPP_DEFAULT_BASE_URLS.slice(1),
+				});
+			}
 			// Only mark as keyless if no API key is configured
 			if (this.authStorage.keys.source("llama.cpp") === undefined) {
 				this.#keylessProviders.add("llama.cpp");
@@ -2970,24 +3057,28 @@ export class ModelRegistry {
 			!configuredProviders.has("apple") &&
 			!disabledProviders.has("apple")
 		) {
-			this.#discoverableProviders.push({
-				provider: "apple",
-				api: "apple-foundation-models",
-				baseUrl: "local://apple-foundation-models",
-				discovery: { type: "apple-foundation-models" },
-				optional: true,
-			});
+			if (!presentProviders.has("apple")) {
+				this.#discoverableProviders.push({
+					provider: "apple",
+					api: "apple-foundation-models",
+					baseUrl: "local://apple-foundation-models",
+					discovery: { type: "apple-foundation-models" },
+					optional: true,
+				});
+			}
 			this.#keylessProviders.add("apple");
 			this.#implicitLocalProviders.add("apple");
 		}
 		if (!configuredProviders.has("lm-studio") && !disabledProviders.has("lm-studio")) {
-			this.#discoverableProviders.push({
-				provider: "lm-studio",
-				api: "openai-completions",
-				baseUrl: Bun.env.LM_STUDIO_BASE_URL || "http://127.0.0.1:1234/v1",
-				discovery: { type: "lm-studio" },
-				optional: !Bun.env.LM_STUDIO_BASE_URL,
-			});
+			if (!presentProviders.has("lm-studio")) {
+				this.#discoverableProviders.push({
+					provider: "lm-studio",
+					api: "openai-completions",
+					baseUrl: Bun.env.LM_STUDIO_BASE_URL || "http://127.0.0.1:1234/v1",
+					discovery: { type: "lm-studio" },
+					optional: !Bun.env.LM_STUDIO_BASE_URL,
+				});
+			}
 			this.#keylessProviders.add("lm-studio");
 			this.#implicitLocalProviders.add("lm-studio");
 			if (Bun.env.LM_STUDIO_BASE_URL) this.#implicitProviderEndpointEnv.set("lm-studio", "LM_STUDIO_BASE_URL");
@@ -3154,6 +3245,7 @@ export class ModelRegistry {
 			// bearer in models.yml (e.g. for an auth-gateway baseUrl), that bearer
 			// must authenticate the outbound request.
 			if (providerConfig.apiKey) {
+				this.#configProviderApiKeys.set(providerName, providerConfig.apiKey);
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
 			}
 
@@ -4760,6 +4852,7 @@ export class ModelRegistry {
 			const modelDefs = providerConfig.models ?? [];
 			if (modelDefs.length === 0) continue; // Override-only, no custom models
 			if (providerConfig.apiKey) {
+				this.#configProviderApiKeys.set(providerName, providerConfig.apiKey);
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
 			}
 			for (const modelDef of modelDefs) {
