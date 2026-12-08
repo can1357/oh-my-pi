@@ -81,7 +81,7 @@ omp usage accounts                # OAuth identity keys for account pools (no to
 omp usage invalidate              # clear cached usage reports
 ```
 
-> **Note:** Usage reporting depends on what each provider exposes. Providers that do not publish quota numbers—such as Google AI Ultra—do not appear in `/usage`.
+> **Note:** Usage reporting depends on what each provider exposes. Providers that do not publish quota numbers, such as pay-as-you-go API keys, do not appear in `/usage`.
 
 ## Spend saved rate-limit resets
 
@@ -178,7 +178,7 @@ Prompt caching lowers both latency and token cost on long sessions. Two settings
 | Symptom | Fix |
 |---|---|
 | `Fast mode is unavailable for the current model.` | The active model or provider route does not support priority/fast serving (for example Claude on Bedrock or Vertex). Switch models or run at standard speed. |
-| `/usage` omits a provider you are signed in to | That provider does not expose a quota API (such as Google AI Ultra or standard pay-as-you-go API keys). Run `omp usage invalidate` if a supported provider shows stale numbers. |
+| `/usage` omits a provider you are signed in to | That provider does not expose a quota API (such as standard pay-as-you-go API keys). Run `omp usage invalidate` if a supported provider shows stale numbers. |
 | Cost shows `$0` for a model | Subscription plans marked **included** or custom models without pricing metadata do not report per-token USD charges. |
 | `omp --max-cost` finishes slightly above the cap | Requests already in flight when the limit is crossed are allowed to complete before omp stops sending new requests. |
 
