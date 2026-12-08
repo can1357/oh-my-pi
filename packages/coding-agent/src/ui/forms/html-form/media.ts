@@ -1,7 +1,7 @@
 /**
  * Pictures of a form and of its `<booldeck>` cards: an inline `<svg>` is ready
- * at once (its markup, sized from its viewBox) and rasterized in the
- * background for terminals; an `<img>` loads from its source (an http(s) or
+ * at once (its markup in the theme's colors, sized from its viewBox) and
+ * rasterized in the background for terminals; an `<img>` loads from its source (an http(s) or
  * `data:` URL, a `file:` URL, or a path relative to the working directory).
  * A card's pictures also decode to a few pixels, which the terminal draws
  * onto the card as characters.
@@ -43,18 +43,18 @@ export type MediaState =
 
 type ReadyMedia = Extract<MediaState, { readonly kind: "ready" }>;
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
-
-/** An inline svg as a standalone document: a namespace, and a size from its viewBox when it has none. */
+/**
+ * An inline svg as a standalone document drawn in the current theme: its figure tokens (`var(--fg)` …) resolved
+ * ({@link prepareSvg}), since a native host draws the markup as is, and a size from its viewBox when it has none.
+ */
 function standaloneSvg(markup: string): string {
 	const open = /<svg\b[^>]*>/i.exec(markup)?.[0];
-	if (!open) return markup;
-	const added: string[] = [];
-	if (!/\bxmlns\s*=/i.test(open)) added.push(`xmlns="${SVG_NAMESPACE}"`);
-	const box = /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open);
-	if (box && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open))
-		added.push(`width="${box[1]}"`, `height="${box[2]}"`);
-	return added.length > 0 ? markup.replace(/<svg\b/i, `<svg ${added.join(" ")}`) : markup;
+	const box =
+		open && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open)
+			? /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open)
+			: null;
+	const sized = box ? markup.replace(/<svg\b/i, `<svg width="${box[1]}" height="${box[2]}"`) : markup;
+	return prepareSvg(sized, figurePalette(currentTheme()));
 }
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -132,11 +132,7 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 			} as const;
 			set(key, ready);
 			void trackFigureWork(
-				rasterizeFigure(
-					prepareSvg(svg, figurePalette(currentTheme())),
-					options.cell ?? DEFAULT_FIGURE_CELL,
-					options.maxRows,
-				).then(
+				rasterizeFigure(svg, options.cell ?? DEFAULT_FIGURE_CELL, options.maxRows).then(
 					raster => {
 						const rastered = { ...ready, raster };
 						set(key, rastered);
