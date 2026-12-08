@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic compaction now tries shake before a handoff (default `compaction.methodOrder`: `remote, snapcompact, shake, handoff, soft`), so on models without server compaction or image input, old tool results become recoverable `local://` links first and no handoff is generated in the background while the session works ([#22215](https://github.com/can1357/oh-my-pi/pull/22215) by [@abilliontokens](https://github.com/abilliontokens)).
+- Idle compaction now moves on from shake to the next configured method when shake leaves context above 80% of `compaction.idleThresholdTokens`, so a `compaction.methodOrder` that lists `shake` before `handoff` or `soft` can summarize at idle instead of keeping idle compaction local ([#22215](https://github.com/can1357/oh-my-pi/pull/22215) by [@abilliontokens](https://github.com/abilliontokens)).
+
+### Fixed
+
+- Automatic shake leaves history unchanged and moves on to the next compaction method when it cannot save the recovery artifact for what it would replace ([#22215](https://github.com/can1357/oh-my-pi/pull/22215) by [@abilliontokens](https://github.com/abilliontokens)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes
