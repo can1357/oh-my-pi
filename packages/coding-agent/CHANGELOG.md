@@ -8,12 +8,14 @@
 - Fixed `read` of a URL behind a login or bot wall labeling the HTTP 200 page a failed fetch and repeating a headless browser startup error as its cause ([#22236](https://github.com/can1357/oh-my-pi/issues/22236))
 - `glob` keeps the requested search path when its separate `pattern` is empty or whitespace-only instead of failing with an empty-path error ([#22232](https://github.com/can1357/oh-my-pi/pull/22232) by [@eggpeat](https://github.com/eggpeat))
 - ACP clients now show saved user, developer and custom messages stored as plain text when loading a session ([#22225](https://github.com/can1357/oh-my-pi/pull/22225) by [@sjawhar](https://github.com/sjawhar)).
+- Approval prompts keep an in-flight composer draft from forcing the highlight onto Deny: while you type, the select up/down keys reach the approval choices and Enter confirms the highlighted one, and Enter on Deny still sends (steers) the draft ([#22074](https://github.com/can1357/oh-my-pi/issues/22074)).
+- Model fallback now runs when quota retries are exhausted, even if another account is due to become available soon ([#22136](https://github.com/can1357/oh-my-pi/pull/22136) by [@dagurval](https://github.com/dagurval)).
+- Fixed a `/loop` iteration wiping a message you were typing: the next iteration now waits until the composer is empty, so a draft is never replaced by the loop prompt ([#22216](https://github.com/can1357/oh-my-pi/pull/22216) by [@Quentin-M](https://github.com/Quentin-M)).
+- The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
 
 ### Changed
 
 - The system prompt's commit guidance now names `await d.only(*globs)` for committing only some paths, so agents stop calling nonexistent draft methods such as `d.select(...)` or `d.commit(..., paths=...)` ([#22186](https://github.com/can1357/oh-my-pi/pull/22186) by [@MonsieurBarti](https://github.com/MonsieurBarti)).
-- Fixed a `/loop` iteration wiping a message you were typing: the next iteration now waits until the composer is empty, so a draft is never replaced by the loop prompt ([#22216](https://github.com/can1357/oh-my-pi/pull/22216) by [@Quentin-M](https://github.com/Quentin-M)).
-- The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
 
 ## [19.4.9] - 2026-12-08
 
@@ -108,14 +110,12 @@
 - `wait` and `proc://` report when a subagent is retrying without feeding its temporary provider error to the parent; terminal failures still report what went wrong.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
-- Approval prompts keep an in-flight composer draft from forcing the highlight onto Deny: while you type, the select up/down keys reach the approval choices and Enter confirms the highlighted one, and Enter on Deny still sends (steers) the draft ([#22074](https://github.com/can1357/oh-my-pi/issues/22074)).
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.
 - Codex and OpenAI remote compaction on GPT-6 models now stays cached after you change the thinking level mid-session.
 - File-tracking hook scripts and JavaScript eval package environments now live under `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled, instead of the agent configuration directory ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 - The browser relay's "Another debugger is already attached" error now names the actual cause, another omp session holding the tab through an outdated omp extension, instead of blaming other extensions.
 - Files changed by a backgrounded `bash` command or `eval` cell (`async`, or moved to the background) now show as edit and write cards once its job finishes, and stay visible after a rebuild, after resuming, in the Agent Hub viewer, and in the copy and rewind pickers.
 - Cards of backgrounded calls now keep their job's final output after resuming a session, in the Agent Hub viewer, and in the copy and rewind pickers, instead of reverting to the "backgrounded" notice.
-- Model fallback now runs when quota retries are exhausted, even if another account is due to become available soon ([#22136](https://github.com/can1357/oh-my-pi/pull/22136) by [@dagurval](https://github.com/dagurval)).
 - Web reads now accept compressed responses on the first request instead of fetching binary-looking pages twice.
 - With secrets configured, replies the agent writes to `out://` mid-turn stream in as response text again instead of a `write` card, and no longer label the working row.
 - Fixed `omp read proc://` exiting without reconnecting when an older daemon disconnects immediately after its welcome ([#22111](https://github.com/can1357/oh-my-pi/issues/22111)).
