@@ -4,13 +4,13 @@
 
 ### Added
 
-- Added `onRetry` to `fetchWithRetry` options, called with the attempt, status or error reason, and delay before each retry wait
-- Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added an `onRetry` callback to `fetchWithRetry` that reports the attempt number, HTTP status or error reason, and delay before each retry wait.
+- Added `getAgentCacheDir()` to locate the cache directory for regenerable per-agent files. It returns `$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ### Fixed
 
-- Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
-- `parseHTML` keeps the case of camel-case SVG element names (`linearGradient`, `clipPath`, `foreignObject`, …) instead of lowercasing them, so serialized SVG still draws its gradients, clip paths and filters
+- `fetchWithRetry` now retries connection resets and related socket errors even when the error message omits the error code ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- `parseHTML` now preserves the case of SVG element names such as `linearGradient` and `clipPath`, so gradients, clip paths, and filters render correctly after serialization.
 
 ## [19.4.8] - 2026-12-07
 
