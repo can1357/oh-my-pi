@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `resolveProfileForSessionPath()`, which maps a session file inside a named profile's session store to that profile, so a resumed session can load its owning profile's configuration ([#22120](https://github.com/can1357/oh-my-pi/issues/22120), [#22161](https://github.com/can1357/oh-my-pi/pull/22161) by [@koeria](https://github.com/koeria)).
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

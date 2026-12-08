@@ -10,8 +10,10 @@ import {
 } from "../src/cli/args";
 import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
+	OPTIONAL_FLAGS,
 	OPTIONAL_VALUE_FLAGS,
 	restartArgv,
+	SESSION_RESUME_FLAGS,
 	STRING_VALUE_FLAGS,
 } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
@@ -45,6 +47,17 @@ describe("flag consumption agrees with the restart tables", () => {
 			expect(inline.messages).toEqual(["work"]);
 		});
 	}
+	it("keeps every session-resume flag an optional-value flag", () => {
+		// session-profile.ts treats these as taking an optional path, so a flag missing
+		// from OPTIONAL_FLAGS would either consume the following argument or never be
+		// seen by the bootstrap that resolves the owning profile.
+		for (const flag of SESSION_RESUME_FLAGS) {
+			expect(OPTIONAL_FLAGS[flag]).toBeDefined();
+		}
+		for (const flag of ["--resume", "-r", "--session", "--restore"]) {
+			expect(SESSION_RESUME_FLAGS.has(flag)).toBe(true);
+		}
+	});
 });
 
 it.each([

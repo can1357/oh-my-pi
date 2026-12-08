@@ -748,6 +748,91 @@ export function getAgentDir(): string {
 	return dirs.agentDir;
 }
 
+/**
+ * Map a session file path to the named profile whose agent sessions directory contains it.
+ *
+ * Resuming a session by path must run under the profile that owns the session file:
+ * the file's model registry, API keys and settings live in that profile's config root,
+ * not the active one. Candidate roots are every named profile's `agent/sessions`
+ * directory (both the config-root layout and the XDG-migrated layout), resolved through
+ * `DirResolver` so XDG relocation is honored. Symlinked profile directories are handled
+ * by realpathing both sides before the containment check. Returns `undefined` when the
+ * path does not exist, is not a file inside any named profile's session store, or no
+ * profiles are configured — the default-profile resume path stays untouched.
+ */
+export function resolveProfileForSessionPath(sessionPath: string): string | undefined {
+	if (!sessionPath) return undefined;
+	let target: string;
+	try {
+		target = fs.realpathSync(sessionPath);
+	} catch {
+		return undefined;
+	}
+	let entries: string[] = [];
+	try {
+		entries = fs.readdirSync(path.join(getBaseConfigRoot(), "profiles"));
+	} catch {
+		// No config-root profiles: XDG-migrated profiles may still exist below.
+	}
+	// A profile migrated to XDG (`omp config init-xdg`) can live only under
+	// $XDG_DATA_HOME/omp/profiles, so enumerate that root too.
+	const xdgProfilesRoot = process.env.XDG_DATA_HOME
+		? path.join(process.env.XDG_DATA_HOME, APP_NAME, "profiles")
+		: undefined;
+	if (xdgProfilesRoot) {
+		try {
+			for (const entry of fs.readdirSync(xdgProfilesRoot)) {
+				if (!entries.includes(entry)) entries.push(entry);
+			}
+		} catch {
+			// No XDG profiles root.
+		}
+	}
+	let symlinkMatch: string | undefined;
+	for (const entry of entries) {
+		let profile: string | undefined;
+		try {
+			profile = normalizeProfileName(entry);
+		} catch {
+			continue;
+		}
+		if (!profile) continue;
+		const entryPath = path.join(getBaseConfigRoot(), "profiles", entry);
+		let isSymlink = false;
+		try {
+			isSymlink = fs.lstatSync(entryPath).isSymbolicLink();
+		} catch {
+			// XDG-migrated profile: no config-root entry, treat as a canonical directory.
+		}
+		const resolver = new DirResolver({ profile });
+		// Both layouts: config-root `agent/sessions` and the XDG-migrated data dir.
+		const candidates = [
+			resolver.agentSubdir(undefined, "sessions", "data"),
+			resolver.agentSubdir(undefined, "sessions"),
+		];
+		for (const candidate of candidates) {
+			let base = candidate;
+			try {
+				base = fs.realpathSync(candidate);
+			} catch {
+				// Unmigrated profile: the not-yet-created directory is still the canonical
+				// location, so fall through to the unresolved prefix check.
+			}
+			if (target === base || target.startsWith(base + path.sep)) {
+				// A symlinked profile directory resolves to the same real location as the
+				// canonical profile it aliases; prefer the canonical name.
+				if (isSymlink) {
+					symlinkMatch ??= profile;
+				} else {
+					return profile;
+				}
+				break;
+			}
+		}
+	}
+	return symlinkMatch;
+}
+
 /** Get the project-local config directory (.omp). */
 export function getProjectAgentDir(cwd: string = getProjectDir()): string {
 	return path.join(cwd, CONFIG_DIR_NAME);

@@ -260,6 +260,14 @@ export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
 	},
 };
 
+/**
+ * Optional-value flags whose value names the session to reopen. Kept next to
+ * {@link OPTIONAL_FLAGS} so the session-selector set cannot drift from the parser
+ * table: `--restore` selects its session exactly as `--resume` does, and every
+ * entry here must also be an `OPTIONAL_FLAGS` key (asserted by the flag-table test).
+ */
+export const SESSION_RESUME_FLAGS: ReadonlySet<string> = new Set(["--resume", "-r", "--session", "--restore"]);
+
 /** Whether an optional-value flag consumes `next`. */
 export function optionalFlagTakes(config: OptionalFlagConfig, next: string | undefined): boolean {
 	return next !== undefined && !next.startsWith("-") && !(config.rejectEmpty === true && next.length === 0);

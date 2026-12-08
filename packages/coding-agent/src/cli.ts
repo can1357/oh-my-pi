@@ -41,6 +41,7 @@ import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
+import { findSessionProfileMatch } from "./cli/session-profile";
 import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
@@ -519,6 +520,16 @@ export async function runCli(argv: string[]): Promise<void> {
 		resolvedArgv = extracted.argv;
 		if (extracted.profile !== undefined) {
 			setProfile(extracted.profile);
+			// An explicit `--profile` naming another profile than the one that owns the
+			// resumed session file would silently run the session under the wrong model
+			// registry (issue #22120): fail loudly instead.
+			const sessionMatch = findSessionProfileMatch(resolvedArgv);
+			if (sessionMatch && sessionMatch.profile !== extracted.profile) {
+				throw new Error(
+					`Session file ${sessionMatch.value} belongs to profile "${sessionMatch.profile}", ` +
+						`but --profile "${extracted.profile}" was given. Re-run without --profile, or with --profile ${sessionMatch.profile}.`,
+				);
+			}
 		} else {
 			// No explicit --profile: activate any OMP_PROFILE/PI_PROFILE inherited
 			// from the environment. Module-load resolution deliberately swallows an
@@ -528,7 +539,28 @@ export async function runCli(argv: string[]): Promise<void> {
 			// validation here turns `OMP_PROFILE=.. omp --version` into a clean error;
 			// calling setProfile keeps every later path helper on the env-selected
 			// profile instead of the default agent directory.
-			setProfile(resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE));
+			// Reverse case: a session file that lives in the *default* store maps to no
+			// profile (resolveProfileForSessionPath returns undefined), so the inherited
+			// OMP_PROFILE/PI_PROFILE selection stands. The default session store is
+			// shared across profiles and does not identify an owner, unlike a named
+			// profile's store — there is nothing to switch to.
+			const envProfile = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
+			const sessionMatch = findSessionProfileMatch(resolvedArgv);
+			if (sessionMatch && sessionMatch.profile !== envProfile) {
+				// The session file's owning profile wins over the environment: its model
+				// registry and settings live in that profile's config root, so resuming
+				// under the env-selected profile fails to resolve the session's model.
+				setProfile(sessionMatch.profile);
+				process.stderr.write(
+					`${APP_NAME}: resuming a session owned by profile "${sessionMatch.profile}"; ` +
+						(envProfile
+							? `overriding OMP_PROFILE="${envProfile}".`
+							: `activating it instead of the default profile.`) +
+						"\n",
+				);
+			} else {
+				setProfile(envProfile);
+			}
 		}
 		if (extracted.aliasName !== undefined) {
 			// Command boundary: shell/path setup is used only by --alias.
