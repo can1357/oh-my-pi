@@ -34,6 +34,7 @@
 - Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 - F5 (Alt+R) during a request aborts it and lets automatic retry send it again, instead of reporting "Nothing to retry".
+- Automatically named background jobs whose name is a single word are now numbered (`test-1`, `sleep-1`), so replies can mention them; two-word names such as `bun-test` are unchanged.
 
 ### Fixed
 
@@ -41,6 +42,8 @@
 
 - `/shake thinking` keeps reasoning already held in the live Antigravity CLI conversation and no longer counts it as freed context ([#22164](https://github.com/can1357/oh-my-pi/issues/22164)).
 - Rewinding (Esc Esc) or forking to a notice row, such as a background job or agent completion, no longer fails with "Invalid entry ID for forking".
+- A word in a reply that matches a background job's name (`test`, `build`) is no longer drawn as that job's chip; only job names with a digit or `-` are.
+- Agent and job mentions in replies no longer stay chips once nothing would open them (the job was cleared, or the agent left the tray and its session ended); clicking an agent mention no longer opens the jobs sheet, and a job mention opens the jobs sheet that lists the job (the main session's, while viewing a subagent whose jobs do not include it).
 - Interrupting a running `bash` command or `eval` cell backgrounds it again instead of cancelling it, including when the interrupt reaches the call before it starts waiting for the job.
 - `history://` queries no longer copy agent thinking into tool results unless explicitly requested by a compatible model, avoiding Claude refusals when reading a sibling's assignment.
 - `wait` and `proc://` report when a subagent is retrying without feeding its temporary provider error to the parent; terminal failures still report what went wrong.

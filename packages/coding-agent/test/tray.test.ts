@@ -909,13 +909,15 @@ function host(f: Fixture, main = () => f.main) {
 		focusAgent: vi.fn(),
 		showAgentHub: vi.fn(),
 		showJobsSheet: vi.fn(),
+		sheetJobs: () => new Set(f.jobs.map(job => job.id)),
 		steer: vi.fn(),
 		stopTurn: vi.fn(),
 		killAgent: vi.fn(),
 		retryAgent: vi.fn(),
 		retryJob: vi.fn(),
 		cancelJob: vi.fn(),
-		openThread: vi.fn((_ref: string) => false),
+		openThread: vi.fn((_ref: string) => {}),
+		canOpenThread: vi.fn((_ref: string) => false),
 		showTape: vi.fn(),
 	} satisfies TrayHost;
 }
@@ -1011,11 +1013,16 @@ describe("TrayFeed", () => {
 		expect(refs(after)).toEqual(["Scout", "bg_1", "done"]);
 		expect(JSON.stringify(children(after).find(node => prop(node, "ref") === "done"))).toContain('"2 done"');
 
+		// A dismissed job has no card but the sheet still lists it: its mention opens the sheet on it.
+		expect([...tray.feed.openableMentions(["bg_2"], () => false)]).toEqual(["bg_2"]);
+		tray.act("fleet.open", "bg_2");
+		expect(host.showJobsSheet).toHaveBeenLastCalledWith("bg_2");
+
 		// A host that shows no tray (Tern's phone) opens the hub through it.
 		tray.act("agents.open", "");
 		expect(host.showAgentHub).toHaveBeenCalledTimes(1);
 		tray.act("jobs.open", "");
-		expect(host.showJobsSheet).toHaveBeenCalledTimes(2);
+		expect(host.showJobsSheet).toHaveBeenCalledTimes(3);
 	});
 
 	it("opens a mentioned agent's chat; a mentioned job or agent with no chat unfolds its thread", () => {
@@ -1033,8 +1040,16 @@ describe("TrayFeed", () => {
 
 		tray.act("fleet.open", "bg_1");
 		tray.act("fleet.open", "Advisor");
-		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.canOpenThread.mock.calls.map(call => call[0])).toEqual(["bg_1", "Advisor"]);
+		expect(host.openThread).not.toHaveBeenCalled();
 		expect(host.focusAgent).toHaveBeenCalledTimes(1);
+
+		// An agent with no chat to open unfolds at its card in the transcript, when there is one.
+		host.canOpenThread.mockImplementation(ref => ref === "Advisor");
+		tray.act("fleet.open", "Advisor");
+		expect(host.openThread.mock.calls).toEqual([["Advisor"]]);
+		expect([...tray.feed.openableMentions(["Advisor"], ref => ref === "Advisor")]).toEqual(["Advisor"]);
+		expect([...tray.feed.openableMentions(["Advisor"], () => false)]).toEqual([]);
 	});
 
 	it("drops the closer look when its card goes, and ignores a peek at no card", () => {
@@ -1344,14 +1359,31 @@ describe("fleet", () => {
 		expect(host.steer.mock.calls).toEqual([["Live"]]);
 
 		// The thread unfolds where the host can; else the closer look, else the jobs sheet.
-		host.openThread.mockImplementation(ref => ref === "Live");
+		host.canOpenThread.mockImplementation(ref => ref === "Live");
 		tray.act("tray.thread", "Live");
 		expect(tray.describe().p?.peek).toBeUndefined();
 		tray.act("tray.thread", "bg_2");
 		expect(tray.describe().p?.peek).toBe("bg_2");
+		// A ref the sheet does not list, or an agent with no card and no chat, opens nothing.
 		tray.act("tray.thread", "bg_9");
-		expect(host.showJobsSheet).toHaveBeenCalledWith("bg_9");
-		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9"]);
+		f.refs.push(ref("Gone", "idle", 4));
+		tray.act("tray.thread", "Gone");
+		expect(host.showJobsSheet).not.toHaveBeenCalled();
+		expect(host.openThread.mock.calls.map(call => call[0])).toEqual(["Live"]);
+		expect(host.canOpenThread.mock.calls.map(call => call[0])).toEqual(["Live", "bg_2", "bg_9", "Gone"]);
+		// A mention is a chip exactly where its click goes somewhere.
+		const mentions = ["Live", "Broke", "Fine", "bg_1", "bg_2", "bg_9", "Gone", "done", ""];
+		const routed = () =>
+			host.focusAgent.mock.calls.length + host.openThread.mock.calls.length + host.showJobsSheet.mock.calls.length;
+		const clicked = mentions.filter(mention => {
+			tray.act("tray.peek", "");
+			const before = routed();
+			tray.act("fleet.open", mention);
+			return routed() > before || tray.describe().p?.peek !== undefined;
+		});
+		// `Gone` now sits in the done card, whose entry opens its chat.
+		expect(clicked).toEqual(["Live", "Broke", "Fine", "bg_1", "bg_2", "Gone"]);
+		expect([...tray.feed.openableMentions(mentions, ref => ref === "Live")]).toEqual(clicked);
 	});
 
 	it("records the Tape: each call from start to end, the result, and a job's life", () => {

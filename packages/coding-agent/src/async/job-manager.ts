@@ -1308,9 +1308,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 
 		const base = sanitizeJobSlug(request.slug) ?? deriveJobSlug(request.type, request.label, request.command);
-		if (!this.#jobs.has(base) && !this.#usedAutoIds.has(base)) return base;
+		// A one-word id (`test`, `sleep`) reads as a prose word wherever a reply mentions it, so it is
+		// always numbered (`test-1`); a two-word id (`bun-test`) is distinct as is.
+		const oneWord = !base.includes("-");
+		if (!oneWord && !this.#jobs.has(base) && !this.#usedAutoIds.has(base)) return base;
 
-		let suffix = 2;
+		let suffix = oneWord ? 1 : 2;
 		let candidate = `${base}-${suffix}`;
 		while (this.#jobs.has(candidate) || this.#usedAutoIds.has(candidate)) {
 			suffix += 1;
