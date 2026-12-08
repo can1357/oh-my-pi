@@ -12,6 +12,7 @@
 - Model fallback now runs when quota retries are exhausted, even if another account is due to become available soon ([#22136](https://github.com/can1357/oh-my-pi/pull/22136) by [@dagurval](https://github.com/dagurval)).
 - Fixed a `/loop` iteration wiping a message you were typing: the next iteration now waits until the composer is empty, so a draft is never replaced by the loop prompt ([#22216](https://github.com/can1357/oh-my-pi/pull/22216) by [@Quentin-M](https://github.com/Quentin-M)).
 - The status line's `cache` marker now turns cold when the prompt-cache entry expires, even when no `time` segment is shown ([#22211](https://github.com/can1357/oh-my-pi/issues/22211)).
+- A session transcript deleted from outside omp while the session is open (for example with `rm`) is now recreated in full on the next save, instead of later turns going to the deleted file and being lost when omp exits ([#22160](https://github.com/can1357/oh-my-pi/pull/22160) by [@itsvedantkumar](https://github.com/itsvedantkumar))
 
 ### Changed
 
