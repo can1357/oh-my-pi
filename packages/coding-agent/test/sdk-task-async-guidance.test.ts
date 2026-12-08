@@ -35,7 +35,7 @@ const taskWrapper: ExtensionFactory = pi => {
 };
 
 beforeEach(() => {
-	kit = new LeanSessionKit("@pi-task-guidance-", { keys: ["mock"] });
+	kit = new LeanSessionKit("pi-task-guidance-", { keys: ["mock"] });
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
 });

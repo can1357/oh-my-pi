@@ -23,7 +23,7 @@ function session(file: string | null = null): ToolSession {
 }
 
 beforeEach(() => {
-	dir = TempDir.createSync("@omp-bash-job-");
+	dir = TempDir.createSync("omp-bash-job-");
 	manager = new AsyncJobManager({});
 });
 

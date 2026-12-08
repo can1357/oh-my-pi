@@ -778,6 +778,15 @@ export interface ToolCallContext {
 	 */
 	steeringSignal?: AbortSignal;
 	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
+	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
 	 * after the batch's tool results, in assistant tool-call order, before the

@@ -58,7 +58,7 @@ interface ProfileFixture {
 export function testProfileReads({ name, input, summary, symbol, rawMarker, edit }: ProfileFixture): void {
 	describe(`read tool ${name}`, () => {
 		it("summarizes a profile unless raw or ranged text is requested", async () => {
-			using tmp = TempDir.createSync("@omp-profile-");
+			using tmp = TempDir.createSync("omp-profile-");
 			const file = Bun.file(path.join(tmp.path(), name));
 			await file.write(input);
 			const session = profileSession(tmp.path());
@@ -85,7 +85,7 @@ export function testProfileReads({ name, input, summary, symbol, rawMarker, edit
 		});
 
 		it("falls back to plain text when the profile cannot be parsed", async () => {
-			using tmp = TempDir.createSync("@omp-profile-");
+			using tmp = TempDir.createSync("omp-profile-");
 			await Bun.write(path.join(tmp.path(), name), "these are just notes\n");
 			const result = await new ReadTool(profileSession(tmp.path())).execute("read", { path: name });
 			expect(resultText(result)).toContain("these are just notes");

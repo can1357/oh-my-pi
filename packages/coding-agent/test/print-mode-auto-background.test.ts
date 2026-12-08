@@ -13,7 +13,7 @@ async function runSlowBashCall(
 	settings: object,
 	extraArgs: string[],
 ): Promise<{ exitCode: number; toolResult: string | undefined }> {
-	using tempDir = TempDir.createSync("@omp-print-auto-bg-");
+	using tempDir = TempDir.createSync("omp-print-auto-bg-");
 	let toolResult: string | undefined;
 	const chunk = (delta: object, finish: string | null) =>
 		`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;

@@ -80,6 +80,9 @@ export class SessionFocusController {
 	async focusAgent(id: string): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
 		if (id === MAIN_AGENT_ID) return this.unfocus();
+		if (this.registry.get(id)?.runsElsewhere) {
+			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
+		}
 		return this.#focus(id, ++this.#focusRequestSeq);
 	}
 
@@ -287,6 +290,7 @@ export class SessionFocusController {
 					await this.ctx.eventController.handleEvent(event);
 				});
 			});
+			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
 				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);

@@ -202,6 +202,11 @@ function holdUntilSettled(hold: PasteHold): PasteHold {
 /** Longest a pasted video's probe and preview may take before its path lands as text instead. */
 const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
+/** Choices for a value the paste detector flagged; cancelling picks the session-only one. */
+const PASTED_SECRET_SESSION = "Protect for this session";
+const PASTED_SECRET_SAVE = "Save as named secret";
+const PASTED_SECRET_PLAIN = "Not a secret";
+
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
 	sink: ImagePasteSink;
@@ -502,15 +507,16 @@ export class InputController {
 		const sessionId = session.sessionId;
 		const store = await session.userSecretStore.catch(() => undefined);
 		const lock = currentTheme().symbols.symbol("chip.secret");
-		const named = new Map<string, Extract<RichTextAtom, { type: "secret" }>>();
+		// Each distinct value's atom, or `undefined` once the user said it is not a secret.
+		const decided = new Map<string, Extract<RichTextAtom, { type: "secret" }> | undefined>();
 		const activeIds = new Set(session.obfuscator?.getNamedSecrets().map(entry => entry.id));
 		const total = new Set(spans.map(span => span.value)).size;
 		const parts: RichTextPart[] = [];
 		let end = 0;
 		for (const span of spans) {
 			if (session.sessionId !== sessionId) return [];
-			let atom = named.get(span.value);
-			if (!atom) {
+			let atom = decided.get(span.value);
+			if (!decided.has(span.value)) {
 				const activeId = session.obfuscator?.findNamedSecretIdByValue(span.value);
 				const existingId = activeId ?? store?.findIdByValue(span.value);
 				if (existingId) {
@@ -521,11 +527,30 @@ export class InputController {
 						`Reused secret ${numberedChipLabel(lock, info?.ephemeral ? (info.n ?? 1) : existingId)}`,
 					);
 				} else {
-					const progress = total > 1 ? ` (${named.size + 1}/${total})` : "";
-					const name = await this.ctx.showHookInput(
-						`Secret detected (${span.label}, ${span.value.length} chars)${progress}\nName to save for @s:<name>, or Esc / blank for session-only`,
-						span.suggestedName ?? "e.g. stripe-api-key",
+					const progress = total > 1 ? ` (${decided.size + 1}/${total})` : "";
+					const choice = await this.ctx.showHookSelector(
+						`Secret detected (${span.label}, ${span.value.length} chars)${progress}`,
+						[
+							{ label: PASTED_SECRET_SESSION, description: "Hide it from the model until this session ends" },
+							{ label: PASTED_SECRET_SAVE, description: "Store it as @s:<name> for later sessions too" },
+							{ label: PASTED_SECRET_PLAIN, description: "Paste it as ordinary text the model can read" },
+						],
+						{
+							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
+						},
 					);
+					if (session.sessionId !== sessionId) return [];
+					if (choice === PASTED_SECRET_PLAIN) {
+						decided.set(span.value, undefined);
+						continue;
+					}
+					const name =
+						choice === PASTED_SECRET_SAVE
+							? await this.ctx.showHookInput(
+									"Name to save for @s:<name>, or Esc / blank for session-only",
+									span.suggestedName ?? "e.g. stripe-api-key",
+								)
+							: undefined;
 					if (session.sessionId !== sessionId) return [];
 					let id = name?.trim() ? normalizeSecretId(name) : undefined;
 					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
@@ -562,8 +587,10 @@ export class InputController {
 						this.ctx.showStatus(`Protected as ephemeral ${numberedChipLabel(lock, n ?? 1)} (this session only)`);
 					}
 				}
-				named.set(span.value, atom);
+				decided.set(span.value, atom);
 			}
+			// Not a secret: the value stays in the plain text sliced before the next span.
+			if (!atom) continue;
 			if (span.start > end) parts.push(text.slice(end, span.start));
 			parts.push(atom);
 			end = span.end;
@@ -2442,11 +2469,32 @@ export class InputController {
 			this.ctx.showStatus("/retry is host-only during a collab session");
 			return;
 		}
+		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
+		if (this.ctx.viewSession.requests?.live) {
+			this.restartRequest();
+			return;
+		}
 		const didRetry = await this.ctx.viewSession.retry();
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus("Nothing to retry");
 		}
+	}
+
+	/**
+	 * Fail the viewed session's provider request in flight as a stream stall, so the
+	 * session's automatic retry sends it again (F5 mid-request, the connection
+	 * line's Abort & retry).
+	 */
+	restartRequest(): void {
+		if (this.ctx.collabGuest) {
+			this.ctx.showStatus("Restarting a request is host-only during a collab session");
+			return;
+		}
+		const live = this.ctx.viewSession.requests?.live;
+		if (!live) this.ctx.showStatus("No request in flight");
+		else if (live.restart()) this.ctx.showStatus("Aborting the request to retry it");
+		else this.ctx.showStatus("The request is already being aborted");
 	}
 
 	/**

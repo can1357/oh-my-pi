@@ -91,7 +91,7 @@ describe("SessionManager usage statistics", () => {
 	});
 
 	it("replays a dangling late-usage leaf to the newest real entry", async () => {
-		using tempDir = TempDir.createSync("@omp-dangling-usage-leaf-");
+		using tempDir = TempDir.createSync("omp-dangling-usage-leaf-");
 		const { session, owner, successor } = withSuccessor(SessionManager.create(tempDir.path(), tempDir.path()));
 		ingestUsage(session, owner, "removed-entry");
 		const entries = session.getEntries();

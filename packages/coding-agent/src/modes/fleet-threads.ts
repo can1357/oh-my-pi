@@ -64,12 +64,19 @@ export interface FleetThreadsHost {
 	};
 	/** The main session's job manager, when it has one. */
 	jobs(): AsyncJobManagerApi | undefined;
+	/** Changes whenever the shown transcript's blocks do (reactive): its cards are where threads unfold. */
+	readonly transcript: Accessor<unknown>;
 	/** The tool calls the shown transcript holds, in order. */
 	toolCalls(): Iterable<ToolCall>;
 	/** Receipts are drawn: a native host draws the tray. */
 	receipts(): boolean;
 	/** Draw `row` at the end of the main transcript now and record it in the session. */
 	record(row: FleetRow): void;
+	/**
+	 * The refs among `refs` whose mention's click (`fleet.open`) opens something, as the tray routes
+	 * the click; `canOpenThread` answers whether the transcript can unfold one ({@link FleetThreads.canOpen}).
+	 */
+	openableMentions(refs: Iterable<string>, canOpenThread: (ref: string) => boolean): ReadonlySet<string>;
 	/** Run a tray act (`tray.thread`, `tray.stop`, `tray.kill`, …) on item `ref`, as the tray feed does. */
 	act(act: string, ref: string): void;
 	now(): number;
@@ -124,13 +131,17 @@ function cardJobId(call: ToolCall): string | undefined {
 	return typeof async.jobId === "string" ? async.jobId : undefined;
 }
 
+/** A job id that cannot be a plain word: it holds a digit or a `-` (`test-1`, `bg_4`, `bun-test`). */
+const JOB_ID_SHAPE = /[\d-]/;
+
 /** A Markdown link or image, its text and destination together. */
 const MARKDOWN_LINK = /!?\[[^\]\n]*\]\([^)\n]*\)/g;
 
 /**
  * The fleet marks of Markdown `text`: one `agent://<id>` or `job://<id>` span with its state and
- * exact range per standalone prose mention of a known item's id (Main and ids under three
- * characters, which read as words, never), in text order; undefined when it mentions none.
+ * exact range per standalone prose mention of a known item's id (Main, ids under three characters
+ * and job ids with no digit or `-`, which read as words, never), in text order; undefined when it
+ * mentions none.
  * Mentions inside a word, a path or URL, code, HTML, a Markdown link or a `taken` mark's range
  * stay unmarked, and where ids overlap the longest earliest one wins. The range keeps the renderer
  * from re-finding the id inside a longer word (`run` in "running").
@@ -141,7 +152,13 @@ export function fleetMarks(
 	taken: readonly TspSpan[] = [],
 ): TspSpan[] | undefined {
 	if (known.size === 0 || text === "") return undefined;
-	const refs = [...known.keys()].filter(ref => ref !== MAIN_AGENT_ID && ref.length >= MENTION_MIN_LENGTH);
+	const refs: string[] = [];
+	for (const [ref, item] of known) {
+		if (ref === MAIN_AGENT_ID || ref.length < MENTION_MIN_LENGTH) continue;
+		// A job id is a slug of its command or title: a bare word (`test`, `build`) is prose.
+		if (item.kind === "job" && !JOB_ID_SHAPE.test(ref)) continue;
+		refs.push(ref);
+	}
 	if (refs.length === 0) return undefined;
 	// Standalone prose words, as magic keywords are found: never in code, HTML or a path.
 	const ranges = magicKeywordRanges(text, refs);
@@ -180,6 +197,16 @@ export class FleetThreads implements FleetView {
 	readonly #jobsTick = signal(0);
 	/** Every item the tray showed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
+	/**
+	 * The {@link #known} items whose mention a click still opens ({@link FleetThreadsHost.openableMentions}):
+	 * only these mark prose, so a chip never outlives what it opens.
+	 */
+	readonly #reachable: Signal<ReadonlyMap<string, Known>>;
+	/**
+	 * The job manager's jobs as id, agent and status, one per line: what moves a mention's route (which
+	 * jobs exist, and which settled ones a jobs sheet still lists); progress does not.
+	 */
+	readonly #jobIds = signal("");
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
@@ -189,12 +216,21 @@ export class FleetThreads implements FleetView {
 	constructor(host: FleetThreadsHost) {
 		this.#host = host;
 		this.#known = signal<ReadonlyMap<string, Known>>(new Map(), { equals: sameKnown });
+		this.#reachable = signal<ReadonlyMap<string, Known>>(new Map(), { equals: sameKnown });
 		this.#items = host.items;
 		createRoot(dispose => {
 			this.#disposers.push(dispose);
 			effect(() => {
 				const items = this.#items();
 				untrack(() => this.#remember(items));
+			});
+			// A click's route follows the tray's cards, the shown transcript's cards and which jobs exist.
+			effect(() => {
+				this.#known();
+				this.#items();
+				this.#host.transcript();
+				this.#jobIds();
+				untrack(() => this.#syncReachable());
 			});
 		});
 		this.#disposers.push(host.observers.onChange(() => this.#onObservers()));
@@ -242,7 +278,7 @@ export class FleetThreads implements FleetView {
 	}
 
 	marks(text: string, taken?: readonly TspSpan[]): readonly TspSpan[] | undefined {
-		return fleetMarks(text, this.#known(), taken);
+		return fleetMarks(text, this.#reachable(), taken);
 	}
 
 	openMention(ref: string): void {
@@ -269,22 +305,40 @@ export class FleetThreads implements FleetView {
 	 * tool card (a background subagent's job unfolds the agent). False when neither is there.
 	 */
 	open(ref: string): boolean {
+		const thread = this.#threadAt(ref);
+		if (!thread) return false;
+		if (thread.agent !== undefined) {
+			const agent = thread.agent;
+			thread.card.toggle(false);
+			this.#open.update(open => new Map(open).set(agent, (open.get(agent) ?? 0) + 1));
+			return true;
+		}
+		const reveal = (this.#jobThreads.get(ref)?.reveal ?? 0) + 1;
+		this.#jobThreads.set(ref, { call: thread.card, reveal });
+		thread.card.setThread({ reveal, buttons: jobThreadButtons(ref, thread.job.status === "running") });
+		return true;
+	}
+
+	/** Whether {@link open} has a card in the shown transcript to unfold item `ref` at. */
+	canOpen(ref: string): boolean {
+		return this.#threadAt(ref) !== undefined;
+	}
+
+	/** The card item `ref` unfolds at: its agent's task card, else its own job card; undefined when neither is shown. */
+	#threadAt(
+		ref: string,
+	):
+		| { readonly agent: string; readonly card: ToolCall }
+		| { readonly agent?: undefined; readonly card: ToolCall; readonly job: AsyncJob }
+		| undefined {
 		const job = this.#host.jobs()?.getJob(ref);
 		const agent = job?.agentId ?? (job ? undefined : ref);
 		if (agent !== undefined) {
 			const card = this.#taskCard(agent);
-			if (!card) return false;
-			card.toggle(false);
-			this.#open.update(open => new Map(open).set(agent, (open.get(agent) ?? 0) + 1));
-			return true;
+			return card && { agent, card };
 		}
-		const shown = this.#jobThreads.get(ref);
-		const call = shown?.call ?? this.#jobCard(ref);
-		if (!call || !job) return false;
-		const reveal = (shown?.reveal ?? 0) + 1;
-		this.#jobThreads.set(ref, { call, reveal });
-		call.setThread({ reveal, buttons: jobThreadButtons(ref, job.status === "running") });
-		return true;
+		const card = this.#jobThreads.get(ref)?.call ?? this.#jobCard(ref);
+		return card && job ? { card, job } : undefined;
 	}
 
 	/** What the composer shows of agent `id` when a draft addresses it: its state and what it is doing. */
@@ -327,6 +381,14 @@ export class FleetThreads implements FleetView {
 			next.set(ref, isActive(known.status) ? { kind: known.kind, status: this.#ended(ref, known) } : known);
 		}
 		this.#known.set(next);
+	}
+
+	#syncReachable(): void {
+		const known = this.#known.peek();
+		const openable = this.#host.openableMentions(known.keys(), ref => this.canOpen(ref));
+		const next = new Map<string, Known>();
+		for (const [ref, item] of known) if (openable.has(ref)) next.set(ref, item);
+		this.#reachable.set(next);
 	}
 
 	/** How item `ref`, last seen under way, ended. */
@@ -400,13 +462,16 @@ export class FleetThreads implements FleetView {
 	/** Follow the main agent's background agents: one that settles after it was seen running gets a receipt. */
 	#syncJobs(jobs: AsyncJobManagerApi): void {
 		const settled: [AsyncJob, string][] = [];
+		let ids = "";
 		for (const job of jobs.getAllJobs()) {
 			const agent = job.agentId;
+			ids += `${job.id} ${agent ?? ""} ${job.status}\n`;
 			if (job.foreground || job.request !== undefined || agent === undefined) continue;
 			if (job.ownerId !== undefined && job.ownerId !== MAIN_AGENT_ID) continue;
 			if (job.status === "running") this.#running.add(job.id);
 			else if (this.#running.delete(job.id)) settled.push([job, agent]);
 		}
+		this.#jobIds.set(ids);
 		batch(() => {
 			for (const [id, thread] of this.#jobThreads) {
 				const live = jobs.getJob(id)?.status === "running";

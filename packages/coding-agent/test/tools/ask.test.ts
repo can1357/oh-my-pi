@@ -137,6 +137,36 @@ describe("AskTool form dialog", () => {
 		});
 	});
 
+	it("carries free-text images as content blocks and renumbers their markers past the notes'", async () => {
+		const image = { type: "image" as const, data: TINY_PNG_BASE64, mimeType: "image/png" };
+		const note = {
+			name: "store",
+			question: "Session store",
+			option: "SQLite",
+			value: "sqlite",
+			text: "[Image #1] no service needed",
+			images: [image],
+		};
+		const result = await ask({
+			formDialog: async () => ({
+				data: { store: "sqlite", ttl: "[Image #1] from the board" },
+				notes: [note],
+				images: new Map([["ttl", [image]]]),
+			}),
+		});
+
+		// The note keeps #1; the field's marker shifts past the note's image.
+		expect(text(result)).toBe(
+			`User answers:\n${JSON.stringify({ store: "sqlite", ttl: "[Image #2] from the board" }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — [Image #1] no service needed`,
+		);
+		expect(result.content.map(block => block.type)).toEqual(["text", "image", "image"]);
+		expect(result.details?.answers[1]).toEqual({
+			name: "ttl",
+			question: "Lifetime (days)",
+			answer: "[Image #2] from the board",
+		});
+	});
+
 	it("passes the configured timeout, except in plan mode", async () => {
 		const timeouts: (number | undefined)[] = [];
 		const formDialog: FormDialog = async (_html, options) => {
@@ -648,7 +678,7 @@ describe("AskTool option note images", () => {
 		let tempDir: TempDir;
 
 		beforeEach(async () => {
-			tempDir = await TempDir.create("@omp-ask-describe-");
+			tempDir = await TempDir.create("omp-ask-describe-");
 			vi.spyOn(ai, "completeSimple").mockImplementation(
 				(async () =>
 					({

@@ -23,7 +23,7 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const AGENT_ID = "ParkedRelease";
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
 
-const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
+const workspace = useMockWorkspace("omp-parked-release-", MOCK_API_SOURCE);
 
 /** Kept out of the test body so no strong local binding outlives the capture. */
 function weakRefToLiveSession(id: string): WeakRef<AgentSession> {

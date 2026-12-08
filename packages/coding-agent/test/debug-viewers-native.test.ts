@@ -87,7 +87,7 @@ async function until(ready: () => boolean): Promise<void> {
 }
 
 describe("debug viewers in a Tern terminal", () => {
-	const fixture = interactiveFixture("@pi-debug-viewers-");
+	const fixture = interactiveFixture("pi-debug-viewers-");
 
 	/** Open the debug menu and pick `entry` from it. */
 	const pick = async (ui: NativeDocument, entry: string): Promise<void> => {

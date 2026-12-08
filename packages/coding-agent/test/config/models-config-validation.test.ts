@@ -160,7 +160,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		JSON.stringify({ providers: { openrouter: { baseUrl, apiKey: "sk-test", api: "openai-completions", models } } });
 
 	function writeModelsFile(...models: { id: string; input: unknown[] }[]): string {
-		const file = path.join(TempDir.createSync("@models-config-input-").path(), "models.yml");
+		const file = path.join(TempDir.createSync("models-config-input-").path(), "models.yml");
 		fs.writeFileSync(file, modelsJson(...models));
 		return file;
 	}
@@ -218,7 +218,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 
 describe("models.yml values older files may carry", () => {
 	test("an unknown endpoint type or reasoningDisableMode maps to the closest value, or is ignored when none is close", () => {
-		const file = path.join(TempDir.createSync("@models-config-lenient-").path(), "models.yml");
+		const file = path.join(TempDir.createSync("models-config-lenient-").path(), "models.yml");
 		fs.writeFileSync(
 			file,
 			JSON.stringify({

@@ -22,7 +22,7 @@ const call = (name: string, args: Record<string, unknown>): MockResponse => ({
 
 describe("SDK session dialogs and the computer display hold", () => {
 	initTheme();
-	const kit = new LeanSessionKit("@pi-computer-user-wait-", { keys: ["openai"] });
+	const kit = new LeanSessionKit("pi-computer-user-wait-", { keys: ["openai"] });
 	let unregister: (() => void) | undefined;
 	afterEach(async () => {
 		unregister?.();

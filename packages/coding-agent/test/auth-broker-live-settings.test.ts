@@ -47,7 +47,7 @@ describe("auth broker settings take effect live", () => {
 	beforeEach(() => {
 		// A settings instance an earlier file left driving effects would own the pause set.
 		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-auth-broker-live-");
+		tempDir = TempDir.createSync("pi-auth-broker-live-");
 		restoreEnv = saveEnv(BROKER_ENV);
 		for (const key of BROKER_ENV) delete process.env[key];
 		// No snapshot cache: every connection must hit its broker.

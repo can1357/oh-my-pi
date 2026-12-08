@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
+	computed,
 	createRoot,
 	effect,
 	type JSXNode,
@@ -59,8 +60,8 @@ import {
 	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
+	type HtmlFormResult,
 	type HtmlFormValue,
-	type OptionNote,
 	textValue,
 } from "../../tools/html-form/data";
 import {
@@ -163,10 +164,6 @@ function focusKind(...kinds: string[]): OverlayOptions {
 	};
 }
 
-function withNotes(data: HtmlFormData, notes: OptionNote[]): ExtensionFormDialogResult {
-	return { data, ...(notes.length ? { notes } : {}) };
-}
-
 /**
  * The clock an ask's countdown reads, ticking while one runs (`timeout` set). Call inside the ask's view: its
  * cleanup stops the ticks.
@@ -180,21 +177,17 @@ function askClock(timeout: number | undefined): () => number {
 	return now;
 }
 
-/** What a form held beyond its defaults (changed values, saved notes); undefined when nothing was given. */
-function givenFormAnswers(
-	form: HtmlForm,
-	current: HtmlFormData,
-	notes: OptionNote[],
-): ExtensionFormDialogResult | undefined {
+/** What a form held beyond its defaults (changed values, saved notes, pasted images); undefined when nothing was given. */
+function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormDialogResult | undefined {
 	const defaults = defaultFormData(form);
 	const data: HtmlFormData = {};
-	let changed = notes.length > 0;
-	for (const name in current) {
-		if (Bun.deepEquals(current[name], defaults[name])) continue;
-		data[name] = current[name]!;
+	let changed = (given.notes?.length ?? 0) > 0 || (given.images?.size ?? 0) > 0;
+	for (const name in given.data) {
+		if (Bun.deepEquals(given.data[name], defaults[name])) continue;
+		data[name] = given.data[name]!;
 		changed = true;
 	}
-	return changed ? withNotes(data, notes) : undefined;
+	return changed ? { ...given, data } : undefined;
 }
 
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
@@ -945,12 +938,12 @@ export class ExtensionUiController {
 			const model = new HtmlFormModel(
 				form,
 				{
-					onSubmit: (data, notes) => settle(withNotes(data, notes)),
+					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
-					onTimeout: (data, notes) => {
+					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ ...withNotes(data, notes), timedOut: true });
+						settle({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -988,18 +981,19 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
-			// Option notes take pasted images while one is being written.
+			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
 			const askNode = this.#ask.peek()?.node;
-			const stopNotePaste =
+			const stopImagePaste =
 				dialogOptions.acceptImages && askNode
 					? createRoot(dispose => {
+							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+								node: askNode,
+								attachImage: (image, dims) => void model.attachImage(image, dims),
+								setText: text => void model.setBoxText(text),
+							};
+							const takesImages = computed(() => model.imagesTaken());
 							effect(() => {
-								if (model.note())
-									this.ctx.promptPasteTarget = {
-										node: askNode,
-										attachImage: (image, dims) => void model.attachNoteImage(image, dims),
-										setText: text => void model.setNoteText(text),
-									};
+								if (takesImages()) this.ctx.promptPasteTarget = target;
 								else this.#releasePromptPasteTarget(askNode);
 							});
 							return () => {
@@ -1009,10 +1003,10 @@ export class ExtensionUiController {
 						})
 					: undefined;
 			return () => {
-				stopNotePaste?.();
+				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), model.notes());
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();
@@ -1064,7 +1058,7 @@ export class ExtensionUiController {
 			return () => {
 				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
+					const given = givenFormAnswers(form, { data: model.data() });
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();

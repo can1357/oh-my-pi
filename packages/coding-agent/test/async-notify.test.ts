@@ -231,7 +231,7 @@ describe("notify delivery", () => {
 	let mock: MockModel;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-async-notify-");
+		tempDir = TempDir.createSync("pi-async-notify-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		manager = new AsyncJobManager({});

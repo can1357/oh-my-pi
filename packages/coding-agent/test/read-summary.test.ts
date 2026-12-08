@@ -23,7 +23,7 @@ const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`
 describe("read summary", () => {
 	let temp: TempDir;
 	beforeEach(() => {
-		temp = TempDir.createSync("@read-summary-test-");
+		temp = TempDir.createSync("read-summary-test-");
 	});
 	afterEach(() => {
 		temp.removeSync();

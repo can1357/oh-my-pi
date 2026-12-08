@@ -15,6 +15,7 @@ import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, 
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
 	isRecord,
 	logger,
@@ -38,6 +39,7 @@ import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
+import { sameCommands, traceCommands } from "../tools/shell-commands";
 import {
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
@@ -66,7 +68,9 @@ import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "..
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
+import { parseAgentMcp } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
+import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -171,6 +175,7 @@ import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants 
 import { assembleYieldResult } from "./yield-sections";
 import {
 	cfgTaskPrewalk,
+	cfgTaskAgentMcp,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
 	cfgTaskSoftRequestBudgetNotice,
@@ -651,6 +656,8 @@ export interface ExecutorOptions {
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers the spawning session is limited to (absent = every server); the child's `mcp:` narrows it further. */
+	mcpServers?: readonly string[];
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
 	/** Secret tokens the spawning session has authorized for this child. */
@@ -1013,6 +1020,13 @@ function isEditTool(toolName: string): boolean {
 function editResultStats(result: unknown): { added: number; removed: number } | undefined {
 	const details = isRecord(result) ? result.details : undefined;
 	return isRecord(details) && typeof details.diff === "string" && details.diff ? diffStats(details.diff) : undefined;
+}
+
+/** The shell trace a bash call's result or frame carries (`details.trace`), when valid. */
+function resultTrace(result: unknown): ShellTrace | undefined {
+	const details = isRecord(result) ? result.details : undefined;
+	const trace = isRecord(details) ? details.trace : undefined;
+	return isShellTrace(trace) ? trace : undefined;
 }
 
 /** Raw characters a long argument's preview reads first; it reads further only while that cannot fill the row. */
@@ -2226,7 +2240,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 */
 	const activeTools = new Map<
 		string,
-		{ tool: string; args?: string; argsKey?: string; intent?: string; startMs: number }
+		{
+			tool: string;
+			args?: string;
+			argsKey?: string;
+			intent?: string;
+			startMs: number;
+			/** Epoch ms its shell run started, fixed by the first trace it reported. */
+			runStartMs?: number;
+			/** Programs its shell run started so far. */
+			commands?: TspTapeCommand[];
+		}
 	>();
 	let visibleToolCallId: string | undefined;
 	// Providers that run the tool loop server-side (Cursor) execute tools while
@@ -2322,6 +2346,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				progress.currentToolArgs = preview?.value;
 				progress.currentToolArgsKey = preview?.key;
 				progress.currentToolStartMs = now;
+				progress.currentToolCommands = undefined;
 				const intent = event.intent?.trim() || undefined;
 				// Per call: intent-optional tools (e.g. MCP) start without one, and
 				// `lastIntent` would otherwise label them with the previous call's.
@@ -2356,6 +2381,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				activeTools.delete(event.toolCallId);
 				if (finished) {
 					const changed = !event.isError && isEditTool(event.toolName) ? editResultStats(event.result) : undefined;
+					const trace = event.toolName === "bash" ? resultTrace(event.result) : undefined;
+					const commands = trace && traceCommands(trace, finished.runStartMs ?? now - trace.t_ns / 1e6);
 					const entry = {
 						tool: finished.tool,
 						args: finished.args ?? "",
@@ -2363,6 +2390,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						intent: finished.intent,
 						isError: event.isError,
 						...changed,
+						...(commands?.length ? { commands } : {}),
 						endMs: now,
 					};
 					// Keep only last 5
@@ -2393,6 +2421,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.currentToolArgsKey = visible?.argsKey;
 					progress.currentToolIntent = visible?.intent;
 					progress.currentToolStartMs = visible?.startMs;
+					progress.currentToolCommands = visible?.commands;
 				}
 				// The finalized TaskToolDetails will be captured below into
 				// `extractedToolData.task`; drop the in-flight snapshot so the
@@ -2525,6 +2554,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			}
 
 			case "tool_execution_update": {
+				// A shell run's frames carry its trace: the programs it has started so far.
+				const active = event.toolName === "bash" ? activeTools.get(event.toolCallId) : undefined;
+				const trace = active && resultTrace(event.partialResult);
+				if (active && trace) {
+					active.runStartMs ??= now - trace.t_ns / 1e6;
+					const commands = traceCommands(trace, active.runStartMs);
+					if (!sameCommands(active.commands, commands)) {
+						active.commands = commands;
+						if (visibleToolCallId === event.toolCallId) progress.currentToolCommands = commands;
+					}
+				}
 				// Surface nested-subagent progress mid-flight. The child task
 				// tool emits incremental `onUpdate` calls carrying its current
 				// `TaskToolDetails` (results + progress); we stash the latest
@@ -5181,7 +5221,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
 			? followMCPTools(
-					mcpManager,
+					scopeMCPManager(mcpManager, capture.spec.options.mcpServers),
 					{
 						scope: reopened.getSessionId(),
 						grants: expectedAgentRef.history?.mcpToolGrants,
@@ -5273,6 +5313,13 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+	// A server-scoped manager view never leaves its thread: the run carries the process manager plus the scope as data.
+	if (options.mcpManager) {
+		const { manager, servers } = unscopeMCPManager(options.mcpManager);
+		if (servers !== undefined) {
+			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
+		}
+	}
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -5862,7 +5909,21 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				}
 			}
 
-			const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
+			const mcpOverrides = cfgTaskAgentMcp.get(settings);
+			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
+				? parseAgentMcp(mcpOverrides[agent.name])
+				: agent.mcp;
+			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
+			const parentMcp = options.mcpManager;
+			if (declaredMcp?.length && parentMcp) {
+				// Looks up only the declared names: `listServers()` would summarize every server's tools per spawn.
+				const unknown = declaredMcp.filter(name => parentMcp.describeServer(name) === undefined);
+				if (unknown.length > 0) {
+					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
+				}
+			}
+			const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 			const mcpManager = enableMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -5960,6 +6021,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
+					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
 					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
@@ -5997,7 +6059,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// session startup is replayed on bind instead of lost.
 			const mcpFollower = mcpManager
 				? followMCPTools(
-						mcpManager,
+						scopeMCPManager(mcpManager, mcpServers),
 						{
 							scope: sessionManager.getSessionId(),
 							seed: options.mcpToolScope,
@@ -6181,6 +6243,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				outputSchema,
 				outputSchemaMode: options.outputSchemaMode,
 				restrictToolNames: restrictToolNames || undefined,
+				mcpServers: mcpServers && [...mcpServers],
 				// Isolated runs are never revivable (worktree merged + cleaned):
 				// stamp the contract so cold revival leaves them transcript-only
 				// even when the workspace was retained for recovery.

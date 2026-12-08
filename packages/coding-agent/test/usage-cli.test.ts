@@ -1053,7 +1053,7 @@ describe("formatUsageHistory", () => {
 
 describe("usage command configuration", () => {
 	it("uses PI_CONFIG_FILES account policies during auth discovery", async () => {
-		using tempDir = TempDir.createSync("@omp-usage-overlay-");
+		using tempDir = TempDir.createSync("omp-usage-overlay-");
 		const overlayPath = tempDir.join("overlay.yml");
 		const policy = (email: string, extra: Record<string, unknown>) => ({
 			auth: { accountPolicies: [{ provider: "openai-codex", account: { email }, ...extra }] },
@@ -1131,7 +1131,7 @@ describe("omp usage account policy", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-usage-policy-");
+		tempDir = TempDir.createSync("omp-usage-policy-");
 		setAgentDir(tempDir.path());
 	});
 
@@ -1368,7 +1368,7 @@ describe("omp usage reset", () => {
 	beforeEach(async () => {
 		requests = [];
 		listed = Promise.withResolvers<void>();
-		tempDir = TempDir.createSync("@omp-usage-reset-");
+		tempDir = TempDir.createSync("omp-usage-reset-");
 		setAgentDir(tempDir.path());
 		codexConsume = { status: 200, body: { code: "reset" } };
 		codexListFaults = {};

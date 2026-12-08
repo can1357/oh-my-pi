@@ -26,6 +26,7 @@ import { resolveToCwd } from "../tools/path-utils";
 import { commandConsumed, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
+import { DEBUG_TOOLS } from "../debug/menu";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -654,7 +655,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "debug",
 		icon: "bug",
 		description: "Open debug tools selector",
-		handleTui: thenClear(ctx => ctx.showDebugSelector()),
+		subcommands: DEBUG_TOOLS.map(tool => ({ name: tool.id, description: tool.detail })),
+		allowArgs: true,
+		// `/debug <tool>` runs that tool; bare `/debug` opens the menu.
+		handleTui: thenClear((ctx, command) => {
+			const tool = command.args.trim();
+			return tool ? ctx.runDebugTool(tool) : ctx.showDebugSelector();
+		}),
 	},
 	{
 		name: "memory",

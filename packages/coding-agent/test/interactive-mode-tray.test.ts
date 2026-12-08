@@ -136,7 +136,7 @@ describe("InteractiveMode tray", () => {
 		resetSettingsForTest();
 		native.set(true);
 		trayFeature.set(true);
-		tempDir = TempDir.createSync("@pi-tray-");
+		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		eventBus = new EventBus();
@@ -466,6 +466,22 @@ describe("InteractiveMode tray", () => {
 		expect(described.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
 		const focused = mode.shell.focused();
 		expect(focused !== null && nodesOf(sheet.node).includes(focused)).toBe(true);
+	});
+
+	it("opens the jobs sheet on a main job from the main session's tree while a subagent whose tree lacks it is viewed", async () => {
+		const mode = await open();
+		await seed();
+		spyOn(session, "getAsyncJobTree").mockImplementation(options => asyncJobTree(manager, undefined, options));
+		const subagent = { getAsyncJobTree: () => ({ running: [], recent: [], agents: [] }) };
+		Object.defineProperty(mode, "viewSession", { get: () => subagent, configurable: true });
+		try {
+			mode.showJobsSheet("bg_2");
+			const sheet = mode.shell.overlays.top()!;
+			const listed = nodes(describeTree(sheet.node, staticEnvironment(currentTheme())) as NativeNode);
+			expect(listed.find(node => node.k === "list")?.p?.selected).toBe("bg_2");
+		} finally {
+			Reflect.deleteProperty(mode, "viewSession");
+		}
 	});
 
 	it("names the model a live agent's session runs on now, so a /switch shows on the next frame", async () => {

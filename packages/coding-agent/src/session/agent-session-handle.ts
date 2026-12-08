@@ -23,6 +23,7 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { TokenRateReading } from "../utils/token-rate";
+import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
@@ -300,6 +301,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
 	readonly tokenRate: TokenRateReading;
+	/** The main loop's request in flight; undefined for a session homed on another thread (no trace crosses threads). */
+	readonly requests: RequestMonitor | undefined;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */

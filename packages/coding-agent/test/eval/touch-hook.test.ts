@@ -312,7 +312,7 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"writes the touch hook preload into the XDG cache",
 	async () => {
-		using temp = TempDir.createSync("@omp-touch-hook-xdg-");
+		using temp = TempDir.createSync("omp-touch-hook-xdg-");
 		const xdg = temp.join("xdg-cache");
 		await fs.promises.mkdir(path.join(xdg, "omp"), { recursive: true });
 		const child = Bun.spawn(
@@ -350,7 +350,7 @@ console.log(await touchHookDir());`,
 
 // Windows refuses to rename over a file another process holds open (#21819).
 it("keeps the hook file a concurrent call published when the rename over it is refused", async () => {
-	const temp = TempDir.createSync("@omp-touch-hook-stage-");
+	const temp = TempDir.createSync("omp-touch-hook-stage-");
 	const previousAgentDir = getAgentDir();
 	setAgentDir(temp.path());
 	const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (_staging, target) => {

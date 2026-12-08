@@ -12,6 +12,7 @@
  */
 
 import type { RichTextPart } from "./rich-text";
+import type { TspTapeCommand } from "./tsp";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Content blocks
@@ -272,6 +273,8 @@ export interface AgentProgress {
 	/** Intent the model attached to the current call; undefined when that call carried none. */
 	currentToolIntent?: string;
 	currentToolStartMs?: number;
+	/** Slowest finished and oldest running bash invocations, for the Work Tape's highlight. */
+	currentToolCommands?: TspTapeCommand[];
 	recentTools: {
 		tool: string;
 		args: string;
@@ -281,6 +284,8 @@ export interface AgentProgress {
 		/** Lines an edit call added and removed, by its diff; absent for other calls and failed ones. */
 		added?: number;
 		removed?: number;
+		/** Long-running bash invocation selected from the finished call's trace. */
+		commands?: TspTapeCommand[];
 		endMs: number;
 	}[];
 	recentOutput: string[];
