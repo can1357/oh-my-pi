@@ -8,10 +8,13 @@
 - Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
 - Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan allowance
 - Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
+- Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
+- Added Google Search grounding to Google AI Ultra plan models
 
 ### Changed
 
 - `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
+- The default Gemini image model is now Nano Banana 3 instead of Nano Banana Pro
 
 ### Fixed
 
