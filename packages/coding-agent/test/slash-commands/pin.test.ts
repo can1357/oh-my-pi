@@ -23,7 +23,12 @@ afterEach(async () => {
 
 const harness = (activeSessionId: string, sessionDir = tempDir) =>
 	tuiSlash({
-		sessionManager: { getCwd: () => tempDir, getSessionDir: () => sessionDir, getSessionId: () => activeSessionId },
+		sessionManager: {
+			getCwd: () => tempDir,
+			getSessionDir: () => sessionDir,
+			getSessionId: () => activeSessionId,
+			getLookupStorage: () => new FileSessionStorage(),
+		},
 		applySessionPin: vi.fn(),
 	});
 const pinned = async (id: string) => (await loadPinnedSessionIds(path.join(tempDir, "agent"))).has(id);

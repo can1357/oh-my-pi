@@ -57,7 +57,7 @@ async function resume(argument: string, cwd = tempDir, sessionDir = tempDir) {
 	const h = tuiSlash({
 		showSessionSelector: vi.fn(),
 		handleResumeSession: vi.fn(async () => {}),
-		sessionManager: { getCwd: () => cwd, getSessionDir: () => sessionDir },
+		sessionManager: { getCwd: () => cwd, getSessionDir: () => sessionDir, getLookupStorage: () => storage },
 	});
 	expect(await h.run(`/resume${argument}`)).toBe(true);
 	expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });

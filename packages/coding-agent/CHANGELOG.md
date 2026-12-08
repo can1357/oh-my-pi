@@ -30,6 +30,7 @@
 - Auto-charts reserve Sankey diagrams for flows between recurring states, use scatter plots for genuine tradeoffs, and skip single-series charts with fewer than three values.
 - Auto-charts no longer plot identifiers, settings, or the first figure of a bundled specification as measurements. Timing values with speedup annotations and bars with upper bounds now plot correctly, and prices in different currencies no longer share an axis.
 - Auto-charts keep row numbers, model versions, HTTP status codes, and benchmark settings off measurement axes.
+- Fixed cross-project SQL, Redis, and memory session lookups in SDK hosts, including ACP hosts that pass `sessionStorage`.
 
 ## [19.4.8] - 2026-12-07
 

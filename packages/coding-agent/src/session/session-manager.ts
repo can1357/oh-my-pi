@@ -120,6 +120,7 @@ import {
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	type ResolveResumableSessionOptions,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -3909,6 +3910,15 @@ export class SessionManager {
 		return this.#sessionStorageDirs;
 	}
 
+	/**
+	 * Where saved sessions are looked up for this manager (by id, in a directory, across projects): its own storage
+	 * when it persists sessions. A manager that persists nothing holds no saved session in its storage, so its
+	 * lookups read the session files, as they do for every non-persistent session.
+	 */
+	getLookupStorage(): SessionStorage {
+		return this.#persist ? this.#storage : new FileSessionStorage();
+	}
+
 	#rememberSessionStorageDir(dir: string): void {
 		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
 			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
@@ -3921,13 +3931,25 @@ export class SessionManager {
 
 	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
-	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 * directory, then in every project directory, listed through {@link getLookupStorage}.
+	 * Session-starting entry points run it before taking a caller's id. A caller that already reconciled a storage in
+	 * this request ({@link SessionStorage.reconcile}) passes it as `reconciledStorage`; when it is the lookup storage,
+	 * the check reads that view instead of reconciling again.
 	 */
-	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+	async assertSessionIdAvailable(
+		sessionId: string,
+		sessionDir?: string,
+		reconciledStorage?: SessionStorage,
+	): Promise<void> {
+		const storage = this.getLookupStorage();
 		await resolveExplicitSessionId(
 			sessionId,
-			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
-			this.#storage,
+			{
+				sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+				resume: "never",
+				reconciled: reconciledStorage === storage,
+			},
+			storage,
 		);
 	}
 
@@ -5535,9 +5557,15 @@ export class SessionManager {
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 
-	/** List all sessions across all project directories, pinned sessions first. */
-	static async listAll(storage: SessionStorage = new FileSessionStorage()): Promise<SessionInfo[]> {
-		const sessions = await listAllSessions(storage);
+	/**
+	 * List all sessions across all project directories, pinned sessions first. `options.reconciled`: see
+	 * {@link ResolveResumableSessionOptions.reconciled}.
+	 */
+	static async listAll(
+		storage: SessionStorage = new FileSessionStorage(),
+		options: Pick<ResolveResumableSessionOptions, "reconciled"> = {},
+	): Promise<SessionInfo[]> {
+		const sessions = await listAllSessions(storage, undefined, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 

@@ -318,7 +318,10 @@ async function relocateHeadlessSession(
 	return failure;
 }
 
-/** Session id `/pin` and `/unpin` act on (the argument's match, else the active session), or the usage result. */
+/**
+ * Session id `/pin` and `/unpin` act on (the argument's match, else the active session), or the usage result. The
+ * argument is looked up where the active session finds saved sessions (`SessionManager.getLookupStorage`).
+ */
 async function resolvePinTarget(
 	command: ParsedSlashCommand,
 	runtime: SlashCommandRuntime,
@@ -326,9 +329,14 @@ async function resolvePinTarget(
 ): Promise<string | SlashCommandResult> {
 	const sessionArg = command.args.trim();
 	if (sessionArg) {
-		const match = await resolveResumableSession(sessionArg, runtime.cwd, runtime.sessionManager.getSessionDir(), {
-			allowGlobalFallback: true,
-		});
+		const { sessionManager } = runtime;
+		const match = await resolveResumableSession(
+			sessionArg,
+			runtime.cwd,
+			sessionManager.getSessionDir(),
+			sessionManager.getLookupStorage(),
+			{ allowGlobalFallback: true },
+		);
 		return match ? match.session.id : usage(`Session "${sessionArg}" not found.`, runtime);
 	}
 	return runtime.sessionManager.getSessionId() || usage(`No active session to ${verb}.`, runtime);
@@ -554,6 +562,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				ctx.sessionManager.getCwd(),
 				ctx.sessionManager.getSessionDir(),
 				{ allowGlobalFallback: true },
+				ctx.sessionManager.getLookupStorage(),
 			);
 			if (!target) {
 				ctx.showError(`Session "${sessionArg}" not found`);

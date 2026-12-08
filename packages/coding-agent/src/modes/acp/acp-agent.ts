@@ -79,6 +79,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -476,6 +477,15 @@ type CreateAcpSession = (
 	cwd: string,
 	options?: { interactivePrompts?: boolean },
 ) => Promise<AgentSession | AcpSessionHandle>;
+
+/** What an embedder tells an {@link AcpAgent} besides its session factory. */
+export interface AcpAgentOptions {
+	/**
+	 * The storage the factory's sessions keep their files in. `session/list`, the `_omp/*` session listings, and
+	 * load, resume and fork by id find stored sessions through it. Default: the local session files.
+	 */
+	sessionStorage?: SessionStorage;
+}
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
@@ -1058,11 +1068,18 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
+	readonly #sessionStorage: SessionStorage;
 
-	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
+	constructor(
+		connection: AgentSideConnection,
+		createSession: CreateAcpSession,
+		initialSession?: AgentSession,
+		options: AcpAgentOptions = {},
+	) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
+		this.#sessionStorage = options.sessionStorage ?? new FileSessionStorage();
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -1686,15 +1703,15 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				const sessions = await this.#listStoredSessions();
+				const page = sessions.slice(0, limit);
 				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
+					sessions: page.map(s => this.#toSessionInfo(s)),
 					total: sessions.length,
 				};
 			}
 			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
+				const sessions = await SessionManager.listAll(this.#sessionStorage);
 				const buckets = new Map<
 					string,
 					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
@@ -1725,9 +1742,9 @@ export class AcpAgent implements Agent {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(500, params.limit as number)) : 100;
-				const sessions = await SessionManager.list(cwd);
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
-				return { sessions: sorted.map(s => this.#toSessionInfo(s)) };
+				const sessions = await this.#listStoredSessions(cwd);
+				const page = sessions.slice(0, limit);
+				return { sessions: page.map(s => this.#toSessionInfo(s)) };
 			}
 			case "_omp/usage": {
 				const [firstRecord] = this.#sessions.values();
@@ -1910,6 +1927,8 @@ export class AcpAgent implements Agent {
 	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
 		await this.#handleWrites;
 		const moved = (await readAcpSessionHandles())[handle];
+		// One reconciliation serves every lookup below, in the cwd's directory and across projects.
+		await this.#sessionStorage.reconcile?.();
 		const stored =
 			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
 			(await this.#findStoredSession(handle, cwd));
@@ -3049,13 +3068,22 @@ export class AcpAgent implements Agent {
 		return usage;
 	}
 
-	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+	/**
+	 * Stored sessions, newest first: those in `cwd`'s session directory, else those in every project directory.
+	 * `reconciled`: this request already reconciled the storage's metadata view. Otherwise the cwd scan reconciles it
+	 * first, and the listing across projects reconciles it itself; neither drains pending writes.
+	 */
+	async #listStoredSessions(cwd?: string, reconciled = false): Promise<StoredSessionInfo[]> {
+		if (cwd && !reconciled) await this.#sessionStorage.reconcile?.();
+		const sessions = cwd
+			? await SessionManager.list(cwd, undefined, this.#sessionStorage)
+			: await SessionManager.listAll(this.#sessionStorage, { reconciled });
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
+	/** The stored session `sessionId` names, read from the view the caller reconciled in this request. */
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions(cwd);
+		const sessions = await this.#listStoredSessions(cwd, true);
 		const scoped = sessions.find(session => session.id === sessionId);
 		if (scoped) {
 			return scoped;
@@ -3065,11 +3093,11 @@ export class AcpAgent implements Agent {
 		// (the 17.2.5+ scheme reverted in #7656) live elsewhere, so fall back to a
 		// global by-id scan: the session id is globally unique, and
 		// #openStoredSession reopens the file with the request cwd. See #7779.
-		return this.#findStoredSessionById(sessionId);
+		return this.#findStoredSessionById(sessionId, true);
 	}
 
-	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
+	async #findStoredSessionById(sessionId: string, reconciled = false): Promise<StoredSessionInfo | undefined> {
+		const sessions = await this.#listStoredSessions(undefined, reconciled);
 		return sessions.find(session => session.id === sessionId);
 	}
 

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	findRpcOpenSessionTarget,
 	openRpcSession,
@@ -10,6 +9,7 @@ import {
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { sessionOver } from "./helpers/protocol-session";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
@@ -18,36 +18,6 @@ const ID = "019ea530-5e55-7000-8000-00000000c001";
 /** `open_session` as the RPC dispatcher runs it: find the target, then open it. */
 async function open(session: RpcOpenSessionSession, params: { sessionDir?: string; sessionId?: string }) {
 	return openRpcSession(session, await findRpcOpenSessionTarget(session, params));
-}
-
-/** AgentSession stand-in whose session transitions run against a real SessionManager. */
-function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession; transitions: string[] } {
-	const transitions: string[] = [];
-	const session: RpcOpenSessionSession = {
-		get sessionFile() {
-			return manager.getSessionFile();
-		},
-		sessionManager: manager,
-		get messages(): AgentMessage[] {
-			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-		},
-		model: undefined,
-		async setModel() {
-			transitions.push("setModel");
-			return { switched: true };
-		},
-		async newSession(options) {
-			transitions.push("new");
-			await manager.newSession(options);
-			return true;
-		},
-		async switchSession(sessionPath) {
-			transitions.push("switch");
-			await manager.setSessionFile(sessionPath);
-			return true;
-		},
-	};
-	return { session, transitions };
 }
 
 describe("openRpcSession", () => {
