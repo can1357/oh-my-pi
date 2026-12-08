@@ -37,6 +37,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // - SETTLE_HOLD_PAUSED_JOB=1: register a long-lived owned background job so a finished turn yields paused;
 // - SETTLE_HOLD_PROVIDER_SESSION_ID=<id>: pin AgentSession's providerSessionId;
 // - SETTLE_HOLD_SLOW_LOAD_MS=<ms>: delay every session-file load (a switch's target load) by that long.
+// - SETTLE_HOLD_LOAD_CWD=<cwd>: replace the target header's cwd after the slow-load delay, before loading.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -49,6 +50,14 @@ if (slowLoadMs > 0) {
 	const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
 	sessionManager.setSessionFile = async sessionFile => {
 		await Bun.sleep(slowLoadMs);
+		if (Bun.env.SETTLE_HOLD_LOAD_CWD) {
+			const lines = (await Bun.file(sessionFile).text()).split("\n");
+			const headerIndex = lines.findIndex(line => line && JSON.parse(line).type === "session");
+			const header = JSON.parse(lines[headerIndex]);
+			header.cwd = Bun.env.SETTLE_HOLD_LOAD_CWD;
+			lines[headerIndex] = JSON.stringify(header);
+			await Bun.write(sessionFile, lines.join("\n"));
+		}
 		await setSessionFile(sessionFile);
 	};
 }

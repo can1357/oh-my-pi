@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	findRpcOpenSessionTarget,
 	openRpcSession,
@@ -10,44 +9,16 @@ import {
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { sessionOver } from "./helpers/protocol-session";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const ID = "019ea530-5e55-7000-8000-00000000c001";
 
 /** `open_session` as the RPC dispatcher runs it: find the target, then open it. */
 async function open(session: RpcOpenSessionSession, params: { sessionDir?: string; sessionId?: string }) {
 	return openRpcSession(session, await findRpcOpenSessionTarget(session, params));
-}
-
-/** AgentSession stand-in whose session transitions run against a real SessionManager. */
-function sessionOver(manager: SessionManager): { session: RpcOpenSessionSession; transitions: string[] } {
-	const transitions: string[] = [];
-	const session: RpcOpenSessionSession = {
-		get sessionFile() {
-			return manager.getSessionFile();
-		},
-		sessionManager: manager,
-		get messages(): AgentMessage[] {
-			return manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-		},
-		model: undefined,
-		async setModel() {
-			transitions.push("setModel");
-			return { switched: true };
-		},
-		async newSession(options) {
-			transitions.push("new");
-			await manager.newSession(options);
-			return true;
-		},
-		async switchSession(sessionPath) {
-			transitions.push("switch");
-			await manager.setSessionFile(sessionPath);
-			return true;
-		},
-	};
-	return { session, transitions };
 }
 
 describe("openRpcSession", () => {
@@ -66,6 +37,7 @@ describe("openRpcSession", () => {
 	});
 
 	afterEach(async () => {
+		await disposeTestSessions();
 		restoreSettingsTestState(settingsState);
 		await dir.remove();
 	});
@@ -114,6 +86,50 @@ describe("openRpcSession", () => {
 		const { session, transitions } = sessionOver(manager);
 		await expect(open(session, { sessionDir: threadDir })).rejects.toThrow(/requires session persistence/);
 		expect(transitions).toEqual([]);
+	});
+
+	it("refuses a file target from another cwd before aborting the real AgentSession turn", async () => {
+		const otherCwd = dir.join("other-cwd");
+		await fs.mkdir(otherCwd);
+		const saved = SessionManager.create(otherCwd, threadDir, undefined, { sessionId: ID });
+		saved.appendMessage({ role: "user", content: "other question", timestamp: 1 });
+		saved.appendMessage(makeAssistantMessage());
+		await saved.flush();
+		await saved.close();
+		const manager = SessionManager.create(cwd);
+		const reached = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		const { session } = createTestSession({
+			sessionManager: manager,
+			mock: {
+				handler: (_context, options) => {
+					signal = options?.signal;
+					reached.resolve();
+					return { content: ["running answer"], delayMs: 600_000 };
+				},
+			},
+		});
+		const previousId = manager.getSessionId();
+		const previousFile = session.sessionFile;
+		const admitted = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "message_end" && event.message.role === "user") admitted.resolve();
+		});
+		const turn = session.prompt("keep answering");
+		try {
+			await Promise.all([reached.promise, admitted.promise]);
+			const previousMessages = [...session.messages];
+			expect(await open(session, { sessionDir: threadDir })).toMatchObject({ cancelled: true, resumed: false });
+			expect(session.isStreaming).toBe(true);
+			expect(signal?.aborted).toBe(false);
+			expect(manager.getSessionId()).toBe(previousId);
+			expect(session.sessionFile).toBe(previousFile);
+			expect(session.messages).toEqual(previousMessages);
+		} finally {
+			unsubscribe();
+			await session.abort();
+			await turn;
+		}
 	});
 
 	describe("by sessionId", () => {

@@ -251,7 +251,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
-- `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
+- `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, both read through the storage the active session saves its sessions in (an SDK host's SQL or Redis store included; local session files when it saves none), and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
 - `{ id?, type: "branch", entryId: string }`
 - `{ id?, type: "fork", entryId?: string }`
 - `{ id?, type: "navigate_tree", entryId: string, summarize?: boolean, customInstructions?: string }` → `data: { cancelled: boolean, aborted?: true, editorText?: string }`
@@ -390,13 +390,15 @@ Wait on `prompt_result` to present a turn's answer; wait on `session_settled` (o
 
 ### `open_session` payload
 
-`open_session` binds the process to a host-keyed conversation directory — the runtime equivalent of `--session-dir <dir> --continue`, so a pre-spawned process can adopt a thread after startup. It continues the newest non-empty session in `sessionDir` (or, like `--continue` in a terminal with no record of its last session, the copy of that session's conversation with the newest turn when it went on in another file), or starts a fresh session there when none exists. Reopening the session that is already active (including a still-empty fresh session in the same directory) is a no-op that does not interrupt a running turn; otherwise the current run is aborted as with `switch_session`, and open prompts complete with `status: "aborted"`.
+`open_session` binds the process to a host-keyed conversation directory — the runtime equivalent of `--session-dir <dir> --continue`, so a pre-spawned process can adopt a thread after startup. It continues the newest non-empty session in `sessionDir` (or, like `--continue` in a terminal with no record of its last session, the copy of that session's conversation with the newest turn when it went on in another file), or starts a fresh session there when none exists. The directory is read through the storage the active session keeps its sessions in (an SDK host's SQL or Redis store included). Reopening the session that is already active (including a still-empty fresh session in the same directory) is a no-op that does not interrupt a running turn; otherwise the current run is aborted as with `switch_session`, and open prompts complete with `status: "aborted"`.
 
 ```json
 { "cancelled": false, "resumed": true, "sessionId": "01a0...", "sessionFile": "/srv/threads/t1/2026-...jsonl" }
 ```
 
 With `sessionId` (a lowercase UUID), it opens the session carrying that id instead: found as `switch_session` finds it, or only in `sessionDir` when that is given too. When none is found it starts a fresh session under that id, in `sessionDir` when given. This lets a host key conversations by its own ids and send the same `open_session` whether or not the conversation exists yet. It fails without changing anything when the id is malformed, or when no session is found but one outside `sessionDir` carries it.
+
+The final availability check for a new caller-chosen id runs before dictation stops or `/btw` closes, for both `new_session` and create-by-id `open_session`. A failed metadata read or an id created by a peer after target lookup refuses the request without stopping either. Opening or switching to a saved session with another recorded cwd returns cancellation before aborting the current turn. RPC supplies neither `onCwdChange` nor `preserveLocalCwd`.
 
 `resumed` is `false` when a fresh session was started. The command fails when the process runs without persistence (`--no-session`).
 
@@ -1263,8 +1265,9 @@ command queue and cancels the running question, or a `btw` still starting
 `cancelled: false` when nothing matching is running, including for a `btw`
 still queued behind other commands. `new_session`, `switch_session`,
 `branch`, `fork`, `open_session`, extension-initiated session changes and shutdown
-cancel a running question and wait for its checkpoint first, even if the
-change is then vetoed.
+cancel a running question and wait for its checkpoint once teardown starts.
+Known preflight refusals leave the question running. These include a failed
+chosen-id check and a different recorded cwd. A later veto still cancels it.
 
 `get_btw_history` lists the current session's records newest first; a running
 record carries its partial answer, so a host that reconnects can rebuild its

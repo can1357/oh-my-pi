@@ -120,6 +120,8 @@ import {
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	resolveSessionFileKey,
+	type ResolveResumableSessionOptions,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -184,7 +186,7 @@ export interface SessionBranchOrigin {
 	branchOf: string;
 }
 
-/** Bytes read from a session file to find its header when walking a rewind's `branchOf` chain. */
+/** Initial header window for cwd preflight and a rewind's `branchOf` chain. */
 const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
 /** A fresh session id. */
@@ -1020,6 +1022,7 @@ interface SessionManagerStateSnapshot {
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	sessionFileCwd: string | undefined;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1191,6 +1194,8 @@ export class SessionManager {
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
 	#sessionFile: string | undefined;
+	/** Resolution base for an adopted raw key, retained when the host changes process cwd. */
+	#sessionFileCwd: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -2698,6 +2703,7 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			sessionFileCwd: this.#sessionFileCwd,
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
@@ -2743,6 +2749,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#sessionFileCwd = snapshot.sessionFileCwd;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -2933,6 +2940,27 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
+
+	/** The key this manager would adopt when opening `sessionFile`. */
+	resolveSessionFile(sessionFile: string): string {
+		return resolveSessionFileKey(sessionFile, this.#storage);
+	}
+
+	/** Read cwd policy before a switch stops the current turn, without loading an ordinary transcript twice. */
+	async readSessionFileCwd(sessionFile: string): Promise<string | undefined> {
+		const file = this.resolveSessionFile(sessionFile);
+		try {
+			const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
+			const header = sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
+			if (header) return header.cwd;
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		// Oversized or legacy headers use the loader's existing compatibility rules.
+		const loaded = await loadSessionFile(file, this.#storage);
+		return (loaded.entries.find(entry => entry.type === "session") as SessionHeader | undefined)?.cwd;
+	}
 	/** Switch to a different session file (resume / branch). */
 	async setSessionFile(sessionFile: string): Promise<void> {
 		await this.#setSessionFile(sessionFile);
@@ -2946,7 +2974,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		const resolvedSessionFile = path.resolve(sessionFile);
+		const resolvedSessionFile = loadedSession ? sessionFile : this.resolveSessionFile(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 		const sourceSize =
 			loaded.sourceSize !== undefined
@@ -2966,6 +2994,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
+		this.#sessionFileCwd = path.isAbsolute(resolvedSessionFile) ? undefined : process.cwd();
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
 		const { entries: fileEntries, titleSlot } = loaded;
@@ -3001,7 +3030,7 @@ export class SessionManager {
 		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
 		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
 			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
+			this.#sessionDir = path.dirname(path.resolve(this.#sessionFileCwd ?? "", resolvedSessionFile));
 			this.#fallbackRuntimeOnly = false;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 		} else if (headerCwd && headerCwd !== path.resolve(this.#cwd)) {
@@ -3762,7 +3791,9 @@ export class SessionManager {
 		const recordedCwd = this.#header.cwd;
 		if (!recordedCwd) return;
 		this.#cwd = path.resolve(recordedCwd);
-		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
+		if (this.#sessionFile) {
+			this.#sessionDir = path.dirname(path.resolve(this.#sessionFileCwd ?? "", this.#sessionFile));
+		}
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#notifyLocationListeners();
@@ -3918,6 +3949,15 @@ export class SessionManager {
 		return this.#sessionStorageDirs;
 	}
 
+	/**
+	 * Where saved sessions are looked up for this manager (by id, in a directory, across projects): its own storage
+	 * when it persists sessions. A manager that persists nothing holds no saved session in its storage, so its
+	 * lookups read the session files, as they do for every non-persistent session.
+	 */
+	getLookupStorage(): SessionStorage {
+		return this.#persist ? this.#storage : new FileSessionStorage();
+	}
+
 	#rememberSessionStorageDir(dir: string): void {
 		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
 			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
@@ -3930,13 +3970,25 @@ export class SessionManager {
 
 	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
-	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 * directory, then in every project directory, listed through {@link getLookupStorage}.
+	 * Session-starting entry points run it before taking a caller's id. A caller that already reconciled a storage in
+	 * this request ({@link SessionStorage.reconcile}) passes it as `reconciledStorage`; when it is the lookup storage,
+	 * the check reads that view instead of reconciling again.
 	 */
-	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+	async assertSessionIdAvailable(
+		sessionId: string,
+		sessionDir?: string,
+		reconciledStorage?: SessionStorage,
+	): Promise<void> {
+		const storage = this.getLookupStorage();
 		await resolveExplicitSessionId(
 			sessionId,
-			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
-			this.#storage,
+			{
+				sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+				resume: "never",
+				reconciled: reconciledStorage === storage,
+			},
+			storage,
 		);
 	}
 
@@ -5234,6 +5286,7 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
+		filePath = resolveSessionFileKey(filePath, storage);
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
@@ -5544,9 +5597,15 @@ export class SessionManager {
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 
-	/** List all sessions across all project directories, pinned sessions first. */
-	static async listAll(storage: SessionStorage = new FileSessionStorage()): Promise<SessionInfo[]> {
-		const sessions = await listAllSessions(storage);
+	/**
+	 * List all sessions across all project directories, pinned sessions first. `options.reconciled`: see
+	 * {@link ResolveResumableSessionOptions.reconciled}.
+	 */
+	static async listAll(
+		storage: SessionStorage = new FileSessionStorage(),
+		options: Pick<ResolveResumableSessionOptions, "reconciled"> = {},
+	): Promise<SessionInfo[]> {
+		const sessions = await listAllSessions(storage, undefined, options);
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 

@@ -73,8 +73,9 @@ import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	resolveResumeTarget,
+	resolveSessionFileKey,
 } from "../../session/session-listing";
-import { probeSessionLeases } from "../../session/session-storage";
+import { FileSessionStorage, probeSessionLeases, type SessionStorage } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -949,29 +950,32 @@ export async function handleRpcSessionChange(
 	command: RpcSessionChangeCommand,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	requestedModel?: Model,
+	beforeTeardown?: () => Promise<void>,
 ): Promise<RpcSessionChangeResult> {
 	switch (command.type) {
 		case "new_session": {
 			const options = { parentSession: command.parentSession || undefined, sessionId: command.sessionId };
-			const cancelled = !(await session.newSession(options));
+			const cancelled = !(await session.newSession(options, beforeTeardown));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "new_session", data: { cancelled } };
 		}
 
 		case "switch_session": {
-			const options = requestedModel ? { model: requestedModel } : undefined;
+			const options = requestedModel || beforeTeardown ? { model: requestedModel, beforeTeardown } : undefined;
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "switch_session", data: { cancelled } };
 		}
 
 		case "branch": {
+			await beforeTeardown?.();
 			const result = await session.branch(command.entryId);
 			if (!result.cancelled) subagentRegistry?.clear();
 			return { type: "branch", data: { text: result.selectedText, cancelled: result.cancelled } };
 		}
 
 		case "fork": {
+			await beforeTeardown?.();
 			// RPC forks are snapshots: refuse while work could still write into the transcript.
 			// fork() rechecks after its awaits; interactive /fork keeps carrying running bash across.
 			const cancelled = !(await session.fork(command.entryId, { requireIdle: true }));
@@ -1011,6 +1015,7 @@ export interface RpcOpenSessionTarget {
  * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
  *   or a fresh session under that id, in `sessionDir` when given — so a host can key conversations by its own ids.
  *
+ * `storage` defaults to local files; the RPC server passes `SessionManager.getLookupStorage()`.
  * The active session is already open when it is the target, or for `sessionDir` alone, a still-empty fresh session
  * in that directory.
  *
@@ -1021,27 +1026,33 @@ export interface RpcOpenSessionTarget {
 export async function findRpcOpenSessionTarget(
 	session: RpcOpenSessionSession,
 	params: { sessionDir?: string; sessionId?: string },
+	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<RpcOpenSessionTarget> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const { sessionId } = params;
 	const dir = params.sessionDir === undefined ? undefined : path.resolve(params.sessionDir);
-	const current = path.resolve(session.sessionFile);
+	// The active key was adopted already; a stored row deleted since must not turn it into its absolute sibling.
+	const current = storage instanceof FileSessionStorage ? path.resolve(session.sessionFile) : session.sessionFile;
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
-		const recent = await findMostRecentNonEmptySession(dir);
-		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+		// Reconcile the store's metadata view before the directory-only scan; do not drain its queued writes.
+		await storage.reconcile?.();
+		const recent = await findMostRecentNonEmptySession(dir, storage);
+		const resume = recent ? ((await findRecentSessionContinuation(recent, storage))?.session.path ?? recent) : null;
 		const alreadyOpen = resume
-			? current === path.resolve(resume)
-			: path.dirname(current) === dir && session.messages.length === 0;
+			? current === resolveSessionFileKey(resume, storage)
+			: path.dirname(path.resolve(current)) === dir && session.messages.length === 0;
 		return { resume, alreadyOpen, fresh: { sessionDir: dir } };
 	}
 	assertSessionIdFormat(sessionId);
 	const manager = session.sessionManager;
-	const resume = (await findSessionFileById(manager, sessionId, dir)) ?? null;
-	if (resume) return { resume, alreadyOpen: current === path.resolve(resume) };
+	// One reconciliation serves the whole lookup: the local match, the search across projects and the id check.
+	await storage.reconcile?.();
+	const resume = (await findSessionFileById(manager, sessionId, storage, dir)) ?? null;
+	if (resume) return { resume, alreadyOpen: current === resolveSessionFileKey(resume, storage) };
 	// A session started under this id has no file to find until its first write.
 	if (manager.getSessionId() === sessionId) return { resume: null, alreadyOpen: true };
-	await manager.assertSessionIdAvailable(sessionId, dir);
+	await manager.assertSessionIdAvailable(sessionId, dir, storage);
 	return { resume: null, alreadyOpen: false, fresh: { sessionDir: dir, sessionId } };
 }
 
@@ -1058,13 +1069,16 @@ export async function openRpcSession(
 	target: RpcOpenSessionTarget,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	model?: Model,
+	beforeTeardown?: () => Promise<void>,
 ): Promise<RpcOpenSessionResult> {
 	const { resume, alreadyOpen } = target;
 	let cancelled = false;
-	if (!alreadyOpen) {
+	if (alreadyOpen) {
+		await beforeTeardown?.();
+	} else {
 		cancelled = resume
-			? !(await session.switchSession(resume, model ? { model } : undefined))
-			: !(await session.newSession(target.fresh));
+			? !(await session.switchSession(resume, model || beforeTeardown ? { model, beforeTeardown } : undefined))
+			: !(await session.newSession(target.fresh, beforeTeardown));
 		if (!cancelled) subagentRegistry?.clear();
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
@@ -1104,6 +1118,7 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
 async function resolveRpcSessionPath(
 	sessionManager: RpcSessionLookup,
 	command: { sessionPath?: string; sessionId?: string },
+	storage: SessionStorage,
 ): Promise<string> {
 	const { sessionPath, sessionId } = command;
 	if (sessionPath !== undefined) {
@@ -1111,25 +1126,31 @@ async function resolveRpcSessionPath(
 		return sessionPath;
 	}
 	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
-	const found = await findSessionFileById(sessionManager, sessionId);
+	// The local match must also reflect another process's create, rename or delete before global fallback.
+	await storage.reconcile?.();
+	const found = await findSessionFileById(sessionManager, sessionId, storage);
 	if (!found) throw new Error(`Session ${JSON.stringify(sessionId)} not found`);
 	return found;
 }
 
 /**
  * The file of the session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
- * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's.
+ * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's,
+ * each read through `storage`, which the caller already reconciled for this request. The RPC server passes
+ * `SessionManager.getLookupStorage()`.
  */
 async function findSessionFileById(
 	sessionManager: RpcSessionLookup,
 	sessionId: string,
+	storage: SessionStorage,
 	sessionDir?: string,
 ): Promise<string | undefined> {
 	const target = await resolveResumeTarget(
 		sessionId,
 		sessionManager.getCwd(),
 		sessionDir ?? (sessionManager.getSessionDir() || undefined),
-		{ allowGlobalFallback: sessionDir === undefined },
+		{ allowGlobalFallback: sessionDir === undefined, reconciled: true },
+		storage,
 	);
 	return target?.session.path;
 }
@@ -2552,19 +2573,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
 				const change: RpcSessionChangeCommand =
 					command.type === "switch_session"
-						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						? {
+								...command,
+								sessionPath: await resolveRpcSessionPath(
+									session.sessionManager,
+									command,
+									session.sessionManager.getLookupStorage(),
+								),
+							}
 						: command;
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
 				}
-				// Validation first: a refused change must not cancel the running side question.
-				await stopDictationForSessionChange();
-				await btw.close();
-				await goalController.beginSessionChange();
+				// The final AgentSession validation must also precede host-side teardown.
+				let changeBegun = false;
+				const beforeTeardown = async (): Promise<void> => {
+					await stopDictationForSessionChange();
+					await btw.close();
+					changeBegun = true;
+					await goalController.beginSessionChange();
+				};
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
 				try {
-					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
+					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel, beforeTeardown);
 				} catch (err) {
 					// fork() refuses when work started while its transition awaited.
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
@@ -2576,11 +2608,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// hook has started another turn since), or if no turn streams any more. A refusal (vibe mode, for
 					// example) throws before the change stops the turn, so the turn's agent_end still comes.
 					const detaches = command.type !== "branch" && command.type !== "fork";
-					await goalController.endSessionChange({
-						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
-					});
-					// Respond only once this change's reattach (and any queued ahead of it) has run.
-					await goalController.settled();
+					if (changeBegun) {
+						await goalController.endSessionChange({
+							detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
+						});
+						// Respond only once this change's reattach (and any queued ahead of it) has run.
+						await goalController.settled();
+					}
 				}
 				if (!result.data.cancelled) {
 					inputGate.commitSessionChange(command);
@@ -2665,19 +2699,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "open_session": {
 				const requestedModel = await resolveRequestedRpcModel(session, command);
 				// Validation first, as for the other session changes.
-				const target = await findRpcOpenSessionTarget(session, command);
-				await stopDictationForSessionChange();
+				const target = await findRpcOpenSessionTarget(session, command, session.sessionManager.getLookupStorage());
 				const fileBeforeOpen = session.sessionFile;
-				await btw.close();
-				await goalController.beginSessionChange();
+				let changeBegun = false;
+				const beforeTeardown = async (): Promise<void> => {
+					await stopDictationForSessionChange();
+					await btw.close();
+					changeBegun = true;
+					await goalController.beginSessionChange();
+				};
 				let result: RpcOpenSessionResult | undefined;
 				try {
-					result = await openRpcSession(session, target, subagentRegistry, requestedModel);
+					result = await openRpcSession(session, target, subagentRegistry, requestedModel, beforeTeardown);
 				} finally {
-					// Opening the session that is already open leaves a live run going (see below).
-					await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
-					// Respond only once this change's reattach (and any queued ahead of it) has run.
-					await goalController.settled();
+					if (changeBegun) {
+						// Opening the session that is already open leaves a live run going (see below).
+						await goalController.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });
+						// Respond only once this change's reattach (and any queued ahead of it) has run.
+						await goalController.settled();
+					}
 				}
 				if (!result.cancelled) {
 					inputGate.commitSessionChange(command);

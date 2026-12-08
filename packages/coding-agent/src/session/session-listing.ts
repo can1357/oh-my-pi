@@ -19,6 +19,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { setSessionScanCacheInvalidator } from "./_internal/scan-cache-invalidation";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
 	parseSessionForkTrigger,
@@ -39,6 +40,13 @@ import {
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
+
+/** Stored keys are identities, not filesystem aliases. Missing keys retain path-based creation behavior. */
+export function resolveSessionFileKey(sessionFile: string, storage: SessionStorage): string {
+	return !(storage instanceof FileSessionStorage) && storage.existsSync(sessionFile)
+		? sessionFile
+		: path.resolve(sessionFile);
+}
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -125,10 +133,9 @@ const SESSION_LIST_MAX_WORKERS = 16;
  * refreshes (resume picker opens, startup recent-sessions, cross-project
  * scans) skip the open+read+parse for unchanged files. The stat still
  * runs on every scan — it IS the invalidation check: a hit requires both
- * `mtimeMs` and `size` to match. This covers the two mutation paths:
- * - streaming appends grow `size` (and bump `mtimeMs`);
- * - `updateSessionTitle` rewrites the fixed-width title slot in place via
- *   `writeSync`, which leaves `size` unchanged but updates `mtimeMs`.
+ * `mtimeMs` and `size` to match. Appends grow `size`; local title-slot writes
+ * bump `mtimeMs`. Indexed stores also invalidate the changed path when a
+ * metadata reload discovers a title change with the same size and mtime.
  * Negative results (unparseable files) are cached too, as `undefined` info.
  * Budget the retained metadata and text rather than a fixed number of paths:
  * most rows are small, but first prompts and search excerpts vary in size.
@@ -172,7 +179,15 @@ interface StorageWithScanCache extends SessionStorage {
 function getSessionScanCache(storage: SessionStorage): SessionScanCache {
 	if (storage instanceof FileSessionStorage) return fileSessionScanCache;
 	const holder = storage as StorageWithScanCache;
-	if (!holder[kScanCache]) holder[kScanCache] = createSessionScanCache();
+	if (!holder[kScanCache]) {
+		const cache = createSessionScanCache();
+		holder[kScanCache] = cache;
+		setSessionScanCacheInvalidator(storage, path => {
+			cache.delete(`s\0${path}`);
+			cache.delete(`h\0${path}`);
+			cache.delete(`c\0${path}`);
+		});
+	}
 	return holder[kScanCache];
 }
 
@@ -954,21 +969,26 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
 	return scanSessionDirReadOnly(sessionDir, storage, true);
 }
 
-/** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
+/**
+ * List the terminal's sessions across all project directories of `storage` (newest first); see
+ * {@link isForeignSession}.
+ */
 export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
+	options: Pick<ResolveResumableSessionOptions, "reconciled"> = {},
 ): Promise<SessionInfo[]> {
-	return (await scanAllSessions(storage, sessionsRoot)).filter(session => !isForeignSession(session));
+	return (await scanAllSessions(storage, sessionsRoot, options)).filter(session => !isForeignSession(session));
 }
 
 /** Every session across all project directories (newest first), {@link isForeignSession}s included. */
 async function scanAllSessions(
 	storage: SessionStorage,
-	sessionsRoot: string = getSessionsDir(),
+	sessionsRoot: string,
+	options: Pick<ResolveResumableSessionOptions, "reconciled">,
 ): Promise<SessionInfo[]> {
 	try {
-		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
+		const files = await listBucketSessionFiles(storage, sessionsRoot, "*.jsonl", options);
 		return await collectSessionsFromFiles(files, storage, true);
 	} catch {
 		return [];
@@ -1051,7 +1071,7 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
 }
 
-/** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
+/** {@link listSessionsForPicker} across every project directory of `storage` under `sessionsRoot`. */
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
@@ -1059,11 +1079,14 @@ export async function listAllSessionsForPicker(
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		files = storage.listBucketFiles
+			? await storage.listBucketFiles(sessionsRoot, "*.jsonl")
+			: await scanBucketFiles(sessionsRoot, "*.jsonl");
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds, true);
+	// A storage's keys name each session once; only a filesystem scan reaches one transcript by two names.
+	return pickerListing(files, storage, pinnedIds, !storage.listBucketFiles);
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1382,7 +1405,7 @@ export async function findSessionContinuation(
 	storage: SessionStorage = new FileSessionStorage(),
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
-	const target = path.resolve(sessionPath);
+	const target = resolveSessionFileKey(sessionPath, storage);
 	const start = await scanSessionFile(target, storage, false);
 	const named = parseSessionFileName(target);
 	const replaced =
@@ -1457,20 +1480,27 @@ export interface ResumeTarget {
  * records, so a file that now holds another session is followed to the copies
  * that continue the named one. A file that no longer reads as a session is
  * not listed at all; it is found here by its generated name, in the same
- * scopes the listing searched.
+ * scopes the listing searched. Every scope is read through `storage`, and the
+ * search by name reads the metadata view the listing read, reconciled once as
+ * {@link resolveResumableSession} reconciles it.
+ * @throws The reconciliation's error, before any scope is read, when that one
+ *   reconciliation fails; no scope is read from a view it did not refresh.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
 	cwd: string,
 	sessionDir?: string,
 	options: ResolveResumableSessionOptions = {},
+	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<ResumeTarget | undefined> {
-	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, new FileSessionStorage(), options);
+	// One reconciliation serves the listing and the search by name of a key it does not list.
+	const view = await reconcileResumeLookup(storage, sessionDir, options);
+	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, storage, view);
 	const continuation = match
-		? await findSessionContinuation(match.session.path, undefined, {
+		? await findSessionContinuation(match.session.path, storage, {
 				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
 			})
-		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options);
+		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, view, storage);
 	const session = continuation?.session ?? match?.session;
 	return session ? { session, continuation } : undefined;
 }
@@ -1482,22 +1512,24 @@ export async function resolveResumeTarget(
  * The session listing skips such a file, but the copies that continue it
  * still name its id. Looks in `sessionDir` (else `cwd`'s default session
  * directory) and then, when the global fallback applies, in every project
- * directory, as {@link resolveResumableSession} does.
+ * directory, as {@link resolveResumableSession} does. A directory is listed by
+ * `*.jsonl`, the pattern every storage matches, and its names are picked here.
  */
 async function findUnlistedSessionContinuation(
 	idPrefix: string,
 	cwd: string,
 	sessionDir: string | undefined,
 	options: ResolveResumableSessionOptions,
-	storage: SessionStorage = new FileSessionStorage(),
+	storage: SessionStorage,
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const globalToo = !sessionDir || options.allowGlobalFallback === true;
-	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
+	for (const scope of reachesOtherProjects(sessionDir, options) ? ["local", "global"] : ["local"]) {
 		const files =
-			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
+			scope === "local"
+				? storage.listFilesSync(localDir, "*.jsonl")
+				: await findSessionFiles(prefix, undefined, storage, options);
 		for (const file of files) {
 			if (!parseSessionFileName(file)?.id.startsWith(prefix)) continue;
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
@@ -1526,7 +1558,7 @@ export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
-	const target = path.resolve(sessionPath);
+	const target = resolveSessionFileKey(sessionPath, storage);
 	const picked = await scanSessionFile(target, storage, false);
 	if (!picked) return undefined;
 	// Walk the links up to the first copy.
@@ -1594,16 +1626,21 @@ export async function findRecentSessionContinuation(
  * The session with id `id` in directory `dir`. A session file is named
  * `<time>_<id>.jsonl`, except one a session resumed by path keeps writing
  * (`current.jsonl`), so only files with other names are read when that name misses.
+ * The directory is listed by `*.jsonl`, the pattern every storage matches, and the
+ * `*_<id>.jsonl` name is picked here.
  */
 async function findSessionInDirectory(
 	dir: string,
 	id: string,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
-	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
-	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
+	const files = storage.listFilesSync(dir, "*.jsonl");
+	const namedFile = files.find(file => isNamedForSession(file, id));
+	const named = namedFile
+		? await scanSessionFile(resolveSessionFileKey(namedFile, storage), storage, false)
+		: undefined;
 	if (named?.id === id) return named;
-	const otherNames = storage.listFilesSync(dir, "*.jsonl").filter(file => !parseSessionFileName(file));
+	const otherNames = files.filter(file => !parseSessionFileName(file));
 	return (await collectSessionsFromFiles(otherNames, storage, false)).find(session => session.id === id);
 }
 
@@ -1619,10 +1656,10 @@ async function continuationsAfter(
 	storage: SessionStorage,
 ): Promise<Map<string, SessionInfo[]>> {
 	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
-	const self = path.resolve(sessionFile);
+	const self = resolveSessionFileKey(sessionFile, storage);
 	const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {
 		const name = parseSessionFileName(file);
-		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
+		return name !== undefined && name.createdAt >= after && resolveSessionFileKey(file, storage) !== self;
 	});
 	const continuations = new Map<string, SessionInfo[]>();
 	const linked = await filterContinuationFiles(later, storage);
@@ -1699,6 +1736,14 @@ function sessionIdFromSessionPath(file: string): string | undefined {
 	const sep = base.lastIndexOf("_");
 	if (sep <= 0) return undefined;
 	return base.slice(sep + 1, -".jsonl".length) || undefined;
+}
+
+/**
+ * Whether `file`'s name ends in `_<id>.jsonl`, as session `id`'s generated `<file-safe-timestamp>_<id>.jsonl`
+ * name does. Unlike {@link sessionIdFromSessionPath}, a bare `_<id>.jsonl` matches too.
+ */
+function isNamedForSession(file: string, id: string): boolean {
+	return path.basename(file).endsWith(`_${id}.jsonl`);
 }
 
 /**
@@ -1782,6 +1827,23 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		}),
 	);
 	return buckets.flat();
+}
+
+/**
+ * Files matching `pattern` in every project bucket of `root`, one name per session: the storage's own keys
+ * when it lists them ({@link SessionStorage.listBucketFiles}, or its view as it stands when `reconciled`), else
+ * {@link scanBucketFiles} with the names that reach one transcript through a symlink collapsed
+ * ({@link dedupeRealPaths}).
+ */
+async function listBucketSessionFiles(
+	storage: SessionStorage,
+	root: string,
+	pattern: string,
+	options: Pick<ResolveResumableSessionOptions, "reconciled">,
+): Promise<string[]> {
+	if (!storage.listBucketFiles) return dedupeRealPaths(await scanBucketFiles(root, pattern));
+	if (options.reconciled && storage.listBucketFilesSync) return storage.listBucketFilesSync(root, pattern);
+	return storage.listBucketFiles(root, pattern);
 }
 
 /** A session file with its stat identity, before any content scan. */
@@ -2005,12 +2067,20 @@ export async function listRecentProjects(
 
 /**
  * Session files under every project directory whose session id starts with
- * `idPrefix`, located by filename without reading content. Prefixes outside
- * `[A-Za-z0-9_-]` match nothing, so the prefix is never interpreted as a glob.
+ * `idPrefix`, located through `storage` by filename without reading content.
+ * Prefixes outside `[A-Za-z0-9_-]` match nothing, so the prefix is never
+ * interpreted as a glob.
  */
-export async function findSessionFiles(idPrefix: string, sessionsRoot: string = getSessionsDir()): Promise<string[]> {
+export async function findSessionFiles(
+	idPrefix: string,
+	sessionsRoot: string = getSessionsDir(),
+	storage: SessionStorage = new FileSessionStorage(),
+	options: Pick<ResolveResumableSessionOptions, "reconciled"> = {},
+): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
-	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
+	// A storage matches a name only literally or by its suffix (see `listFilesSync`), so it lists every transcript.
+	const pattern = storage.listBucketFiles ? "*.jsonl" : `*_${idPrefix}*.jsonl`;
+	const files = await listBucketSessionFiles(storage, sessionsRoot, pattern, options);
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
 }
@@ -2039,19 +2109,34 @@ export function assertSessionIdFormat(sessionId: string): void {
 
 /**
  * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
- * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * all project buckets of `storage`; `resume` controls which hits may be opened, never where collisions are rejected.
+ * Both checks read `storage`'s metadata view after one reconciliation ({@link SessionStorage.reconcile}), which
+ * `options.reconciled` skips, so an id another process saved since is found in `sessionDir` too, a custom directory
+ * outside every project bucket included.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
+ * @throws The reconciliation's error, before either check, so no id is taken on a view that could not be refreshed.
  */
 export async function resolveExplicitSessionId(
 	sessionId: string,
-	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	options: Pick<ResolveResumableSessionOptions, "reconciled"> & {
+		sessionDir?: string;
+		resume: "never" | "local" | "global";
+	},
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+	if (!options.reconciled) await storage.reconcile?.();
+	if (
+		sessionDir !== undefined &&
+		storage.listFilesSync(sessionDir, "*.jsonl").some(file => isNamedForSession(file, sessionId))
+	) {
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+	} else if (
+		(await findSessionFiles(sessionId, undefined, storage, { reconciled: true })).some(
+			file => sessionIdFromSessionPath(file) === sessionId,
+		)
+	) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";
@@ -2116,20 +2201,36 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 	return fileSessionId.startsWith(normalizedArg);
 }
 
-/** Controls cross-directory fallback for resumable session lookup. */
+/** Controls the cross-directory part of a resumable session lookup. */
 export interface ResolveResumableSessionOptions {
 	/** Search default global session buckets after the active/custom session directory misses. */
 	allowGlobalFallback?: boolean;
+	/**
+	 * The caller already brought `storage`'s synchronous metadata view up to date in this request
+	 * ({@link SessionStorage.reconcile}), so the lookup reads that view without reconciling it again.
+	 * Default: a lookup that can reach other projects, or that checks an explicit id, reconciles it first.
+	 */
+	reconciled?: boolean;
 }
 
 function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions): value is SessionStorage {
 	return "listFilesSync" in value;
 }
 
+/** Whether a lookup can reach other projects: without `sessionDir`, or with `allowGlobalFallback`. */
+function reachesOtherProjects(sessionDir: string | undefined, options: ResolveResumableSessionOptions): boolean {
+	return !sessionDir || options.allowGlobalFallback === true;
+}
+
 /**
  * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
- * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
- * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory,
+ * each read through `storage`. An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ *
+ * A lookup that can reach other projects reads both scopes from one metadata view, reconciled first unless
+ * `options.reconciled`: a session another process saved in the local directory since the last reconciliation wins
+ * over a newer match in another project, as one saved before it does. When that reconciliation fails, the lookup
+ * finds no session, as a failed listing across projects finds none: it reads no directory and does not retry.
  */
 export async function resolveResumableSession(
 	sessionArg: string,
@@ -2140,6 +2241,12 @@ export async function resolveResumableSession(
 ): Promise<ResolvedSessionMatch | undefined> {
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
+	let view: ResolveResumableSessionOptions;
+	try {
+		view = await reconcileResumeLookup(storage, sessionDir, resolvedOptions);
+	} catch {
+		return undefined;
+	}
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const localSessions = await scanSessionDir(localSessionDir, storage, true);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
@@ -2147,15 +2254,32 @@ export async function resolveResumableSession(
 		return { session: localMatch, scope: "local" };
 	}
 
-	if (sessionDir && resolvedOptions.allowGlobalFallback !== true) {
+	if (!reachesOtherProjects(sessionDir, view)) {
 		return undefined;
 	}
 
-	const globalSessions = await scanAllSessions(storage);
+	const globalSessions = await scanAllSessions(storage, getSessionsDir(), view);
 	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (!globalMatch) {
 		return undefined;
 	}
 
 	return { session: globalMatch, scope: "global" };
+}
+
+/**
+ * `options` for a resume-key lookup through `storage`, with its metadata view reconciled once
+ * ({@link SessionStorage.reconcile}) and `reconciled` set when the lookup can reach other projects and the caller
+ * has not reconciled it.
+ * @throws The reconciliation's error.
+ */
+async function reconcileResumeLookup(
+	storage: SessionStorage,
+	sessionDir: string | undefined,
+	options: ResolveResumableSessionOptions,
+): Promise<ResolveResumableSessionOptions> {
+	const globalToo = reachesOtherProjects(sessionDir, options);
+	if (options.reconciled || !globalToo || !storage.reconcile) return options;
+	await storage.reconcile();
+	return { ...options, reconciled: true };
 }

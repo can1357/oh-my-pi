@@ -213,6 +213,26 @@ export interface SessionStorage {
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
+	/**
+	 * The files matching `pattern` (by the {@link listFilesSync} rule) in every directory directly under `root`:
+	 * the project buckets of a sessions root, which the listings and lookups across all projects read. A storage
+	 * that keeps sessions outside the local filesystem implements it, so those listings find its sessions. Each
+	 * call first brings the synchronous metadata view up to date ({@link reconcile}), then lists that view.
+	 * Optional: without it, the listings scan the local filesystem under `root`.
+	 */
+	listBucketFiles?(root: string, pattern: string): Promise<string[]>;
+	/**
+	 * {@link listBucketFiles} from the synchronous metadata view as it stands, for a request that already ran
+	 * {@link reconcile}. Optional: without it, such a request lists through {@link listBucketFiles}.
+	 */
+	listBucketFilesSync?(root: string, pattern: string): string[];
+	/**
+	 * Bring the synchronous metadata view ({@link existsSync}, {@link statSync}, {@link listFilesSync},
+	 * {@link listBucketFilesSync}) to the files as they are now, other processes' writes included, plus this
+	 * storage's own queued writes; unlike {@link drain}, it neither waits for nor reports their publication.
+	 * Optional: a storage whose synchronous calls read the store itself has no view to bring up to date.
+	 */
+	reconcile?(): Promise<void>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
@@ -1637,12 +1657,18 @@ export class FileSessionStorage implements SessionStorage {
 	}
 }
 
-function matchesPattern(name: string, pattern: string): boolean {
+/** Whether `name` matches `pattern` in a key-indexed listing: `*`, `*.<suffix>`, or the exact name. */
+export function matchesPattern(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
 	if (pattern.startsWith("*.")) {
 		return name.endsWith(pattern.slice(1));
 	}
 	return name === pattern;
+}
+
+function keyFileName(key: string): string | undefined {
+	const name = path.basename(key);
+	return !name || name.includes("/") || name.includes("\\") ? undefined : name;
 }
 
 /**
@@ -1652,9 +1678,27 @@ function matchesPattern(name: string, pattern: string): boolean {
  * `path.join`-built `\sessions\x\…` keys must list as the same directory.
  */
 export function directChildKeyName(resolvedDir: string, key: string): string | undefined {
-	const name = path.basename(key);
-	if (!name || name.includes("/") || name.includes("\\")) return undefined;
+	const name = keyFileName(key);
+	if (name === undefined) return undefined;
 	return path.resolve(path.dirname(key)) === resolvedDir ? name : undefined;
+}
+
+/**
+ * The keys, in `keys` order and as spelled, that sit directly inside a directory one level below `root` (a
+ * sessions root, whose subdirectories are project buckets) and whose names match `pattern` by the
+ * {@link SessionStorage.listFilesSync} rule. A key's directory is placed by the same rule as
+ * {@link directChildKeyName}, so a key lists under the bucket that `listFilesSync` lists it in.
+ */
+export function bucketChildKeys(keys: Iterable<string>, root: string, pattern: string): string[] {
+	const resolvedRoot = path.resolve(root);
+	const out: string[] = [];
+	for (const key of keys) {
+		const bucket = path.resolve(path.dirname(key));
+		if (bucket === resolvedRoot || path.dirname(bucket) !== resolvedRoot) continue;
+		const name = keyFileName(key);
+		if (name !== undefined && matchesPattern(name, pattern)) out.push(key);
+	}
+	return out;
 }
 
 class MemorySessionStorageWriter implements SessionStorageWriter {
@@ -1919,6 +1963,14 @@ export class MemorySessionStorage implements SessionStorage {
 			files.push(key);
 		}
 		return files;
+	}
+
+	listBucketFiles(root: string, pattern: string): Promise<string[]> {
+		return Promise.resolve(this.listBucketFilesSync(root, pattern));
+	}
+
+	listBucketFilesSync(root: string, pattern: string): string[] {
+		return bucketChildKeys(this.#files.keys(), root, pattern);
 	}
 
 	exists(path: string): Promise<boolean> {

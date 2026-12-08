@@ -487,6 +487,7 @@
 			"types": "./src/session/*.ts",
 			"import": "./src/session/*.ts"
 		},
+		"./session/_internal/*": null,
 		"./slash-commands/*": {
 			"types": "./src/slash-commands/*.ts",
 			"import": "./src/slash-commands/*.ts"
