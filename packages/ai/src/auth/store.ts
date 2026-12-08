@@ -191,6 +191,13 @@ export interface CredentialUpstream {
 		reason?: OAuthRefreshReason,
 	): Promise<OAuthCredentials>;
 	/**
+	 * Whether {@link refreshOAuthCredential} exchanges `credentialId`'s refresh
+	 * token in this process, so a refresh mints a token `AuthStorage` may reuse
+	 * for auth recovery. Absent, every row refreshed through the hook counts as
+	 * delegated (a broker refresh may hand back a cached token).
+	 */
+	refreshMintsLocally(credentialId: number): boolean;
+	/**
 	 * Optional async pre-read hook invoked after AuthStorage selects a stored
 	 * credential but before it returns that credential for an outbound request.
 	 * Remote broker stores use this to wait out imminent rotations and refresh
@@ -224,6 +231,13 @@ export interface CredentialUpstream {
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
+	/**
+	 * Whether {@link getUsageReport}, {@link fetchUsageReports}, and
+	 * {@link ingestUsageReport} answer for `credential`. A login lent by a
+	 * `CredentialSource` is not the upstream's: `AuthStorage` probes and caches
+	 * its usage on this machine. Absent, the hooks cover every credential.
+	 */
+	coversUsage(provider: Provider, credential: OAuthCredential): boolean;
 	/**
 	 * Providers whose usage {@link fetchUsageReports} and {@link getUsageReport}
 	 * do not cover, because the store keeps their logins on this machine.
