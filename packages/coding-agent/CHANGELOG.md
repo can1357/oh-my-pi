@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- ACP clients now show saved user prompts stored as plain text when loading a session.
+- ACP clients now show saved user prompts stored as plain text when loading a session ([#22225](https://github.com/can1357/oh-my-pi/pull/22225) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.9] - 2026-12-08
 
