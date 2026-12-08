@@ -75,7 +75,7 @@ describe("one-shot CLI command settlement", () => {
 	it.each(["real", "resume-after-drain"] as const)(
 		"writes config and exits 0 (%s)",
 		async mode => {
-			using tempDir = TempDir.createSync("@omp-cli-settled-");
+			using tempDir = TempDir.createSync("omp-cli-settled-");
 			const run = await runConfigSet(tempDir, mode);
 			expect(run.exitCode, run.stderr).toBe(0);
 			expect(run.stdout).toContain("Set collab.autoStart = control");
@@ -88,7 +88,7 @@ describe("one-shot CLI command settlement", () => {
 	);
 
 	it("exits 1 with a diagnostic when a command never settles", async () => {
-		using tempDir = TempDir.createSync("@omp-cli-unsettled-");
+		using tempDir = TempDir.createSync("omp-cli-unsettled-");
 		const run = await runConfigSet(tempDir, "stall");
 		expect(run.exitCode, run.stderr).toBe(1);
 		expect(run.stderr).toContain(`\`omp config\` ${DIAGNOSTIC}`);
@@ -98,7 +98,7 @@ describe("one-shot CLI command settlement", () => {
 	}, 30_000);
 
 	it("keeps an explicit exit's code when the loop resumed after a premature beforeExit", async () => {
-		using tempDir = TempDir.createSync("@omp-cli-exited-");
+		using tempDir = TempDir.createSync("omp-cli-exited-");
 		const run = await runConfigSet(tempDir, "exit-after-drain");
 
 		expect(run.exitCode, run.stderr).toBe(0);

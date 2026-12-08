@@ -368,7 +368,8 @@ describe("OpenRouter Responses leaked tool-call healing", () => {
 describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 	// Meta (via OpenRouter Responses) validates reasoning ids against its own store and rejects a minted `rs_…`
 	// ("Referenced reasoning item … was not found or has expired"), so Muse's compat forbids synthetic reasoning;
-	// targets that still require one get it id-less. A Claude/Bedrock turn is foreign; compaction drops thinking.
+	// targets that still require one get it id-less. Claude doesn't require synthetic items: unsigned own-turn
+	// thinking and foreign Bedrock thinking must not be reconstructed as reasoning. Compaction drops thinking.
 	const MUSE = "meta/muse-spark-1.3";
 	const FOREIGN_CALL = "tooluse_1PyTNHRXRnPxuFbunJ5ham";
 	const DEEPSEEK = "deepseek/deepseek-v4-pro";
@@ -388,7 +389,8 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 		{ id: MUSE, turn: "compacted", replayed: [] },
 		{ id: MUSE, turn: "foreign", replayed: [] },
 		{ id: "moonshotai/kimi-k2.5", turn: "foreign", replayed: [PLACEHOLDER] },
-		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: ["running command"] },
+		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: [] },
+		{ id: "anthropic/claude-sonnet-4", turn: "foreign", replayed: [] },
 		{ id: DEEPSEEK, turn: "deepseek thinking trace", replayed: ["deepseek thinking trace"] },
 		{ id: DEEPSEEK, turn: "compacted", replayed: [PLACEHOLDER] },
 	])("$id after a $turn turn", ({ id, turn, replayed }) => {

@@ -62,9 +62,22 @@ export interface ToolResultFrame {
 }
 
 /**
- * Settle a parked card ({@link parksAsBackground}) with its job's last frame
- * ({@link isSettledJobFrame}): a completed or failed job is the call's result; a cancelled one
- * keeps the output it got to and seals the card as cancelled.
+ * A job's last frame ({@link isSettledJobFrame}) as its call's result: a completed or failed job is
+ * final; a cancelled one keeps the output it got to, unfinished (`partial`).
+ */
+export function jobFrameResult(frame: ToolResultFrame): {
+	result: ToolResultFrame & { isError: boolean };
+	partial: boolean;
+} {
+	const state = asyncJobState(frame.details);
+	return state === "cancelled"
+		? { result: { ...frame, isError: frame.isError ?? false }, partial: true }
+		: { result: { ...frame, isError: state === "failed" }, partial: false };
+}
+
+/**
+ * Settle a parked card ({@link parksAsBackground}) with its job's last frame ({@link jobFrameResult}),
+ * sealing a cancelled job's card.
  */
 export function settleWithJobFrame(
 	tool: {
@@ -74,13 +87,56 @@ export function settleWithJobFrame(
 	frame: ToolResultFrame,
 	toolCallId: string,
 ): void {
-	const state = asyncJobState(frame.details);
-	if (state === "cancelled") {
-		tool.updateResult({ ...frame, isError: frame.isError ?? false }, true, toolCallId);
-		tool.seal();
-		return;
+	const { result, partial } = jobFrameResult(frame);
+	tool.updateResult(result, partial, toolCallId);
+	if (partial) tool.seal();
+}
+
+/**
+ * `customType` of the session entry holding the last frame of a job that settled after its call
+ * returned. The call's persisted result is the job's "running" start, so this frame is the call's final
+ * state: transcripts rebuilt from the session settle its card with it and draw the files it changed.
+ * `AgentSession` writes it.
+ */
+export const JOB_RESULT_CUSTOM_TYPE = "job_result";
+
+/** A {@link JOB_RESULT_CUSTOM_TYPE} entry's data. */
+export interface JobResultData {
+	toolCallId: string;
+	toolName: string;
+	/** The job's last frame ({@link isSettledJobFrame}). */
+	result: ToolResultFrame;
+}
+
+/** `entry`'s data when it holds a job's last frame ({@link JOB_RESULT_CUSTOM_TYPE}). */
+export function jobResultOf(entry: {
+	readonly type: string;
+	readonly customType?: string;
+	readonly data?: unknown;
+}): JobResultData | undefined {
+	if (entry.type !== "custom" || entry.customType !== JOB_RESULT_CUSTOM_TYPE || !isRecord(entry.data)) {
+		return undefined;
 	}
-	tool.updateResult({ ...frame, isError: state === "failed" }, false, toolCallId);
+	const { toolCallId, toolName, result } = entry.data;
+	if (typeof toolCallId !== "string" || typeof toolName !== "string") return undefined;
+	if (!isRecord(result) || !Array.isArray(result.content)) return undefined;
+	return {
+		toolCallId,
+		toolName,
+		result: { content: result.content, details: result.details, isError: result.isError === true },
+	};
+}
+
+/** The last frames of jobs that settled after their calls returned, by call id, as `entries` recorded them. */
+export function jobResults(
+	entries: readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[],
+): Map<string, JobResultData> {
+	const recorded = new Map<string, JobResultData>();
+	for (const entry of entries) {
+		const data = jobResultOf(entry);
+		if (data) recorded.set(data.toolCallId, data);
+	}
+	return recorded;
 }
 
 /** The disk file a tool result's image was read from (`read` details `mediaPath`), when it has one. */

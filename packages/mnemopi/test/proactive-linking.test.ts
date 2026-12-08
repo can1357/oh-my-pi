@@ -204,7 +204,7 @@ describe("proactive memory linking", () => {
 	// frame, so the frame count separates one commit from one-per-edge.
 	it("links a new memory against an on-disk bank in a single commit", () => {
 		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
-		const dir = TempDir.createSync("@mnemopi-proactive-commit-");
+		const dir = TempDir.createSync("mnemopi-proactive-commit-");
 		const beam = new BeamMemory({ sessionId: "proactive-commit", dbPath: dir.join("bank.db") });
 		try {
 			const seeded = 60;

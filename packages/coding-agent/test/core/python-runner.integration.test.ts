@@ -92,7 +92,7 @@ async function startPipless(dir: string, fakes: PiplessFakes) {
 
 /** Starts a kernel in a fresh temp dir (or `cwd`); `await using` shuts it down and removes the dir. */
 async function startKernel(options: { cwd?: string; pipless?: PiplessFakes } = {}) {
-	const tempDir = TempDir.createSync("@python-runner-");
+	const tempDir = TempDir.createSync("python-runner-");
 	const dir = tempDir.path();
 	const started = options.pipless
 		? await startPipless(dir, options.pipless)
@@ -193,7 +193,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 	});
 
 	it("does not replay a crashed cell's file write and accepts the next cell in a fresh kernel", async () => {
-		using tempDir = TempDir.createSync("@python-runner-crash-");
+		using tempDir = TempDir.createSync("python-runner-crash-");
 		const effects = Bun.file(path.join(tempDir.path(), "effects.txt"));
 		const options = {
 			cwd: tempDir.path(),
@@ -335,7 +335,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 	it.skipIf(process.platform === "win32")(
 		"%pip has uv install pip into the kernel's interpreter when ensurepip fails, then runs pip with the cell's arguments",
 		async () => {
-			using logDir = TempDir.createSync("@python-runner-uv-log-");
+			using logDir = TempDir.createSync("python-runner-uv-log-");
 			const uvLog = path.join(logDir.path(), "uv.log");
 			await using k = await startKernel({
 				pipless: {

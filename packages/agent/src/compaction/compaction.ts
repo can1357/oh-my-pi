@@ -56,6 +56,7 @@ import {
 import {
 	buildCompactionV2Request,
 	buildCompactionV2RequestFromBody,
+	compactionUsesResponsesLite,
 	compactionV2Api,
 	getCompactionV2PreserveData,
 	type ResponsesCompactionUsage,
@@ -791,6 +792,12 @@ export interface SummaryOptions {
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
 	preferWebsockets?: boolean;
+	/**
+	 * The `text.verbosity` the session's normal turns send. V2 remote compaction
+	 * re-issues the normal turn's body, and the backend keys its prompt cache on
+	 * that field too: omitting it there drops every cached token.
+	 */
+	textVerbosity?: OpenAIResponsesOptions["textVerbosity"];
 	/** Daybreak Blue request on Codex remote compaction; see `StreamOptions.codexAccessPrograms`. */
 	codexAccessPrograms?: boolean;
 	/** Classification shared by every provider request in this logical compaction. */
@@ -1768,7 +1775,9 @@ function openAiCompatSupportsImageDetailOriginal(model: Model): boolean {
 async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	context: Context,
-	options: Pick<OpenAIResponsesOptions, "reasoning" | "sessionId" | "promptCacheKey">,
+	options: Pick<OpenAIResponsesOptions, "reasoning" | "sessionId" | "promptCacheKey" | "textVerbosity">,
+	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
+	providerSessionState?: Map<string, ProviderSessionState>,
 ): Promise<OpenAICodexCompactionBody> {
 	const api = compactionV2Api(model);
 	// Serializers load only when building a native compaction request, not at session policy setup.
@@ -1788,8 +1797,8 @@ async function buildCompactionV2TurnBody(
 	const { params } = responses.buildParams(
 		model as Model<"openai-responses">,
 		codexInstructions ? { ...context, systemPrompt: undefined } : context,
-		options,
-		undefined,
+		{ ...options, forkEffortControls: true },
+		responses.getOpenAIResponsesProviderSessionState(model as Model<"openai-responses">, providerSessionState),
 	);
 	return {
 		...params,
@@ -1916,6 +1925,7 @@ export async function compact(
 				: options?.promptCacheKey,
 		providerSessionState: options?.providerSessionState,
 		preferWebsockets: options?.preferWebsockets,
+		textVerbosity: options?.textVerbosity,
 		codexAccessPrograms: options?.codexAccessPrograms,
 		codexCompaction: options?.codexCompaction,
 		tools: options?.tools,
@@ -2144,10 +2154,12 @@ export async function compact(
 					{
 						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
 						forceReasoningOff: summaryOptions.thinkingLevel === ThinkingLevel.Off,
-						responsesLite: model.useResponsesLite,
+						responsesLite: compactionUsesResponsesLite(model),
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
 						providerSessionState: summaryOptions.providerSessionState,
+						forkEffortControls: true,
+						textVerbosity: summaryOptions.textVerbosity,
 						codexCompaction: createOpenAICodexCompactionRequestContext({
 							context: summaryOptions.codexCompaction,
 							implementation: "responses_compaction_v2",
@@ -2161,7 +2173,7 @@ export async function compact(
 					const userBody = await buildTransformedCodexRequestBody(
 						model,
 						{ messages: [message] },
-						{ responsesLite: model.useResponsesLite },
+						{ responsesLite: compactionUsesResponsesLite(model) },
 					);
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
@@ -2171,11 +2183,13 @@ export async function compact(
 				reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				textVerbosity: summaryOptions.textVerbosity,
 			};
 			const turnBody = await buildCompactionV2TurnBody(
 				model,
 				{ systemPrompt, messages, tools: requestTools },
 				turnOptions,
+				summaryOptions.providerSessionState,
 			);
 			if (summaryOptions.thinkingLevel === ThinkingLevel.Off) {
 				// Off sends no reasoning: a normal turn retries an effort the host

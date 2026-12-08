@@ -81,7 +81,7 @@ describe("--service-tier", () => {
 	});
 
 	it("persists the OpenAI override on resume without changing other families", async () => {
-		await using dir = await TempDir.create("@omp-service-tier-resume-");
+		await using dir = await TempDir.create("omp-service-tier-resume-");
 		const { auth, registry } = await fixture();
 		const open = () => SessionManager.open(dir.join("session.jsonl"), dir.path());
 		try {

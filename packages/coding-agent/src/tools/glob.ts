@@ -27,7 +27,7 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "./path-utils";
-import { searchApprovalCacheTargets } from "./search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
 import { toPathList } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
@@ -148,6 +148,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			},
 		);
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] =>
+		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
